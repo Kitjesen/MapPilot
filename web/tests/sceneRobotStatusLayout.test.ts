@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import test from 'node:test'
+import { runInNewContext } from 'node:vm'
+import { createElement, type ComponentType } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import ts from 'typescript'
 
 const sceneSource = readFileSync(
   new URL('../src/components/SceneView.tsx', import.meta.url),
@@ -127,4 +132,30 @@ test('keyboard mode stays beside the scene and outside the inspector', () => {
   assert.match(sceneSource, /teleopMode && !drawerOpen/)
   assert.match(hudSource, /aria-pressed=\{teleopMode\}/)
   assert.doesNotMatch(sceneSource, /teleopPanelOpen|<FloatingWidget/)
+})
+
+test('measurement keeps paused navigation visible', () => {
+  const load = createRequire(new URL('../src/components/scene/SceneHud.tsx', import.meta.url))
+  const exports: { SceneHud?: ComponentType<Record<string, unknown>> } = {}
+  const { outputText } = ts.transpileModule(hudSource, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+  })
+  runInNewContext(outputText, {
+    exports,
+    require: (id: string) => id.endsWith('.css') ? { default: {} } : load(id),
+  })
+  const render = (observe: boolean) => renderToStaticMarkup(createElement(exports.SceneHud!, {
+    activeTask: { state: 'PAUSED', label: '已暂停' },
+    selectedGoalDistance: 91.2,
+    activeGoalFloorLabel: '2F',
+    onStopActiveGoal() {},
+    rulerMode: true, rulerPointCount: 1, observe,
+    layers: {}, connected: false, fallbackOdom: null,
+  }))
+  const active = render(false)
+  assert.match(active, /点选第二点/)
+  assert.match(active, /data-task="PAUSED"[^>]*>.*已暂停.*2F.*停止导航/)
+  // A pending map selection is not the robot's active destination.
+  assert.doesNotMatch(active.match(/data-task="PAUSED".*?<\/div>/)?.[0] ?? '', /91\.2/)
+  assert.doesNotMatch(render(true), /停止导航/)
 })

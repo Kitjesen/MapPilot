@@ -11,7 +11,9 @@ import {
   CircleAlert,
   Cpu,
   Download,
+  Languages,
   Network,
+  PanelsTopLeft,
   Palette,
   Pencil,
   RefreshCw,
@@ -208,26 +210,49 @@ function writeStoredPermission(botId: string, permissionMode: ConversationPermis
 }
 
 function ThemePreview({ theme }: { theme: Theme }) {
-  const clipId = useId()
-  const canvas = (dark: boolean) => <g>
-    <rect width="180" height="112" rx="9" fill={dark ? '#141416' : '#fafafa'} />
-    <path d="M0 25H180M48 25V112" stroke={dark ? '#2d2d32' : '#dedede'} />
-    <circle cx="12" cy="13" r="2.5" fill={dark ? '#777' : '#bbb'} />
-    <circle cx="21" cy="13" r="2.5" fill={dark ? '#555' : '#ddd'} />
-    <rect x="9" y="37" width="29" height="6" rx="3" fill={dark ? '#6b6b6b' : '#c1c1c1'} />
-    <rect x="9" y="53" width="23" height="5" rx="2.5" fill={dark ? '#3f3f3f' : '#e2e2e2'} />
-    <rect x="9" y="68" width="26" height="5" rx="2.5" fill={dark ? '#3f3f3f' : '#e2e2e2'} />
-    <rect x="61" y="38" width="76" height="7" rx="3.5" fill={dark ? '#dedede' : '#414141'} />
-    <rect x="61" y="54" width="98" height="5" rx="2.5" fill={dark ? '#525252' : '#d4d4d4'} />
-    <rect x="61" y="66" width="82" height="5" rx="2.5" fill={dark ? '#525252' : '#d4d4d4'} />
-    <rect x="61" y="85" width="31" height="13" rx="4" fill={dark ? '#ededed' : '#303030'} />
-  </g>
-  return <svg className={styles.themePreview} viewBox="0 0 180 112" aria-hidden="true">
+  const id = useId()
+  const walls = 'M22 62 106 22 174 54 90 94Z M54 47 84 61 66 70 M106 22l28 13-31 15 M122 78 97 66l16-8 M141 47l15 7-21 10'
+  const canvas = (dark: boolean) => {
+    const panel = dark ? '#203349' : '#fff'
+    const line = dark ? '#6db9fd' : '#3479b9'
+    const route = dark ? '#72e6c3' : '#007968'
+    return <g>
+      <rect width="200" height="118" fill={dark ? '#0c1726' : '#e9f0f9'} />
+      <rect width="200" height="118" fill={`url(#${id}-grid)`} />
+      <path d={walls} fill={dark ? '#18304a' : '#c9e2f4'} stroke={line} strokeWidth="1.2" />
+      <g fill="none" stroke={line} strokeWidth="1.6" strokeLinecap="round" strokeDasharray="0.4 3.2">
+        <path d={walls} transform="translate(0 -4)" opacity=".65" />
+        <path d={walls} transform="translate(0 -8)" />
+      </g>
+      <path d="M77 77 55 66 96 46 115 55 143 42" fill="none" stroke={route} strokeWidth="2.4" strokeLinejoin="round" />
+      <circle cx="143" cy="42" r="4.5" fill={panel} stroke={route} strokeWidth="2.5" />
+      <g transform="translate(77 77) rotate(-58)">
+        <circle r="8.5" fill={route} />
+        <path d="M0-5 4 4 0 2-4 4Z" fill={dark ? '#123745' : '#fff'} />
+      </g>
+      <g fill={panel} stroke={line} strokeOpacity=".35">
+        <rect x="6" y="6" width="43" height="12" rx="4" />
+        <rect x="72" y="6" width="56" height="12" rx="4" />
+        <rect x="182" y="36" width="12" height="45" rx="4" />
+      </g>
+      <g fill={line}>
+        <circle cx="13" cy="12" r="2.5" />
+        <rect x="19" y="10.5" width="23" height="3" rx="1.5" />
+        <rect x="94" y="9" width="15" height="6" rx="2" />
+        <path d="M185 42h6v3h-6zm0 9h6v3h-6zm0 9h6v3h-6zm0 9h6v3h-6z" />
+      </g>
+      <rect x="6" y="101" width="22" height="10" rx="3" fill="#bd2336" />
+    </g>
+  }
+  return <svg className={styles.themePreview} viewBox="0 0 200 118" aria-hidden="true">
+    <defs>
+      <pattern id={`${id}-grid`} width="32" height="16" patternUnits="userSpaceOnUse">
+        <path d="M0 0 32 16M32 0 0 16" stroke="#7193b4" opacity=".28" strokeWidth=".7" />
+      </pattern>
+      {theme === 'system' && <clipPath id={id}><path d="M116 0H200V118H84Z" /></clipPath>}
+    </defs>
     {canvas(theme === 'dark')}
-    {theme === 'system' && <>
-      <defs><clipPath id={clipId}><rect x="90" width="90" height="112" /></clipPath></defs>
-      <g clipPath={`url(#${clipId})`}>{canvas(true)}</g>
-    </>}
+    {theme === 'system' && <g clipPath={`url(#${id})`}>{canvas(true)}</g>}
   </svg>
 }
 
@@ -686,7 +711,7 @@ export function SettingsMenu({
   open,
   onClose,
   theme,
-  resolvedTheme: _resolvedTheme,
+  resolvedTheme,
   onThemeChange,
   locale,
   onLocaleChange,
@@ -699,7 +724,6 @@ export function SettingsMenu({
   initialLogsOpen = false,
   openNonce = 0,
 }: SettingsMenuProps) {
-  void _resolvedTheme
   const panel = useRef<HTMLElement>(null)
   const pointerDownOnBackdropRef = useRef(false)
   const openKey = `${open}:${openNonce}:${initialSection}`
@@ -785,8 +809,15 @@ export function SettingsMenu({
       <div className={styles.body}>
         <div className={`${styles.content} ${activeDebugTool ? styles.diagnosticContent : ''}`}>
           {section === 'general' && <>
-            <div className={styles.sectionHeading}><h3>{text(locale, 'Theme', '主题')}</h3></div>
-            <div className={styles.themeOptions}>{THEMES.map(option => (
+            <div className={styles.sectionHeading}>
+              <h3>{text(locale, 'Theme', '主题')}</h3>
+              {theme === 'system' && (
+                <span className={styles.currentTheme}>
+                  {resolvedTheme === 'dark' ? text(locale, 'Using dark', '当前为深色') : text(locale, 'Using light', '当前为浅色')}
+                </span>
+              )}
+            </div>
+            <div className={styles.themeOptions} role="group" aria-label={text(locale, 'Theme', '主题')}>{THEMES.map(option => (
               <button key={option.value} type="button"
                 className={styles.themeOption} aria-pressed={theme === option.value}
                 onClick={() => onThemeChange(option.value)}>
@@ -798,14 +829,17 @@ export function SettingsMenu({
               </button>
             ))}</div>
             <section className={styles.languageSection}>
-              <h3>{text(locale, 'Language', '语言')}</h3>
+              <h3><Languages size={17} aria-hidden="true" />{text(locale, 'Language', '语言')}</h3>
               <div className={styles.segmented} role="group" aria-label={text(locale, 'Language', '语言')}>
                 <button type="button" aria-pressed={locale === 'zh'} onClick={() => onLocaleChange('zh')}>中文</button>
                 <button type="button" aria-pressed={locale === 'en'} onClick={() => onLocaleChange('en')}>English</button>
               </div>
             </section>
             <div className={styles.resetRow}>
-              <h3>{text(locale, 'Layout', '界面布局')}</h3>
+              <div>
+                <h3><PanelsTopLeft size={17} aria-hidden="true" />{text(locale, 'Layout', '界面布局')}</h3>
+                <p>{text(locale, 'Reset floating panels to their original size and position, then reload.', '恢复浮窗的默认大小和位置，页面将刷新。')}</p>
+              </div>
               <button type="button" className={styles.actionButton} onClick={resetAllLayouts}>
                 <RefreshCw size={14} />{text(locale, 'Reset', '恢复默认')}
               </button>

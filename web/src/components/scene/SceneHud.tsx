@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react'
 import { Camera, ChevronDown, Command, Compass, Crosshair, Gamepad2, Info, Layers, Layers2, LocateFixed, Map as MapIcon, MapPin, MapPinned, Maximize2, Minus, Plus, RefreshCw, Route, Ruler, Save, Square, UserCheck, Video } from 'lucide-react'
 import type { CameraMediaStatus, OdometryEvent, ProductName, RobotStatusEvent } from '../../types'
+import type { NavigationStatusPresentation } from '../../services/navigationStatus.ts'
 import type { MotionTelemetryStream } from '../../services/motionTelemetryStream.ts'
 import { freshScenePose, projectScenePose } from '../../services/sceneTelemetry.ts'
 import { supportsWebTeleop } from '../../services/teleopControl.ts'
@@ -151,9 +152,10 @@ export interface SceneHudProps {
   onToggleRuler?: () => void
   onClearRuler?: () => void
   onOpenCommandPalette?: () => void
-  hasActiveGoal?: boolean
+  activeTask?: NavigationStatusPresentation['task']
   activeGoalFloorLabel?: string | null
   onStopActiveGoal?: () => void
+  onAlertTarget?: (node: HTMLDivElement | null) => void
   notificationBell?: ReactNode
   teleopDock?: ReactNode
 }
@@ -216,6 +218,7 @@ const CenterTelemetryBar = memo(function CenterTelemetryBar({
   onOpenLocalizationDrawer?: () => void
   onOpenLocationsDrawer?: () => void
 }) {
+  const [metricsOpen, setMetricsOpen] = useState(false)
   const [locPopoverOpen, setLocPopoverOpen] = useState(false)
   const locPopoverRef = useRef<HTMLDivElement>(null)
   const speedIntRef = useRef<HTMLSpanElement>(null)
@@ -363,15 +366,12 @@ const CenterTelemetryBar = memo(function CenterTelemetryBar({
     applyDisplay(false)
   }, [applyDisplay, connected, env, localization, rasterNowS, fallbackOdom, motionTelemetry])
 
-  useEffect(() => {
-    applyDisplay(true)
-  }, [applyDisplay, canOpenLocPopover, hasLocAnchor])
-
   const { fresh, speedInt, speedDec, posX, posY, heightZ, yawDeg, distance } = initialDisplay
 
   return (
-    <div className={styles.centerTelemetry} aria-label="运行数据">
+    <div className={styles.centerTelemetry} aria-label="运行数据" data-expanded={metricsOpen || undefined}>
       <div className={styles.speedHero} title="实时前进速度">
+        <span ref={liveDotRef} className={styles.telemetryDot} data-live={fresh || undefined} aria-hidden="true" />
         <span className={styles.speedValue}>
           <span ref={speedIntRef} className={styles.speedInt}>{speedInt}</span>
           <span ref={speedDecRef} className={styles.speedDec} hidden={speedDec === null}>{speedDec !== null ? `.${speedDec}` : ''}</span>
@@ -383,25 +383,24 @@ const CenterTelemetryBar = memo(function CenterTelemetryBar({
           </span>
         )}
       </div>
-      {hasLocAnchor && (
+      <button type="button" className={styles.telemetryToggle} aria-expanded={metricsOpen}
+        aria-label={metricsOpen ? '收起运行数据' : '展开运行数据'}
+        onClick={() => { setMetricsOpen(open => !open); setLocPopoverOpen(false) }}>
+        <ChevronDown size={15} aria-hidden="true" />
+      </button>
+      <span ref={distanceWrapRef} className={styles.tripDistance} title="本次累计里程">
+        <span>里程</span><strong>{distance}</strong><small>m</small>
+      </span>
+      {hasLocAnchor && canOpenLocPopover && (
         <div ref={locPopoverRef} className={styles.telemetryLocAnchor} onPointerDown={event => event.stopPropagation()}>
-          {canOpenLocPopover ? (
-            <button type="button" className={styles.telemetryLocTrigger}
-              aria-expanded={locPopoverOpen} aria-label="定位与重定位操作"
-              onClick={() => setLocPopoverOpen(open => !open)}>
-              <span ref={liveDotRef} className={styles.telemetryDot} data-live={fresh || undefined} aria-hidden="true" />
-              {mapShort && <span className={styles.telemetryMapName}>{mapShort}</span>}
-              {poseLabel && <span className={styles.telemetryPoseLabel}>{poseLabel}</span>}
-              <ChevronDown size={13} className={styles.telemetryLocChevron} data-open={locPopoverOpen || undefined} aria-hidden="true" />
-            </button>
-          ) : (
-            <div className={styles.telemetryContext}>
-              <span ref={liveDotRef} className={styles.telemetryDot} data-live={fresh || undefined} aria-hidden="true" />
-              {mapShort && <span className={styles.telemetryMapName}>{mapShort}</span>}
-              {poseLabel && <span className={styles.telemetryPoseLabel}>{poseLabel}</span>}
-            </div>
-          )}
-          {canOpenLocPopover && locPopoverOpen && (
+          <button type="button" className={styles.telemetryLocTrigger}
+            aria-expanded={locPopoverOpen} aria-label="定位与重定位操作"
+            title={[mapShort, poseLabel].filter(Boolean).join(' · ')}
+            onClick={() => setLocPopoverOpen(open => !open)}>
+            <LocateFixed size={15} aria-hidden="true" />定位
+            <ChevronDown size={13} className={styles.telemetryLocChevron} data-open={locPopoverOpen || undefined} aria-hidden="true" />
+          </button>
+          {locPopoverOpen && (
             <div className={styles.locPopover} data-loc-popover="true" role="dialog" aria-label="快捷重定位">
               <div className={styles.locPopoverHead}>
                 <span className={styles.locPopoverMap}>{mapShort || '未加载地图'}</span>
@@ -460,7 +459,6 @@ const CenterTelemetryBar = memo(function CenterTelemetryBar({
         <span><span>航向</span><strong>{yawDeg}</strong></span>
       </div>
       <div className={styles.telemetryRow}>
-        <span ref={distanceWrapRef} title="本次累计里程"><span>里程</span><strong>{distance}</strong><small>m</small></span>
         {fsmLabel && (
           <span title={robotStatusTitle || fsmLabel}><span>机身</span><strong>{fsmLabel}</strong></span>
         )}
@@ -499,18 +497,13 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
     cameraViewMode = 'orbit', onToggleChaseCam,
     rulerMode = false, rulerMetrics = null, rulerPointCount = 0, onToggleRuler, onClearRuler,
     onOpenCommandPalette,
-    hasActiveGoal = false, activeGoalFloorLabel = null, onStopActiveGoal,
-    notificationBell, teleopDock,
+    activeTask, activeGoalFloorLabel = null, onStopActiveGoal,
+    notificationBell, teleopDock, onAlertTarget,
   } = props
 
   const showSpatialRail = !mapEditing && !stairEditing && !inspectorOpen && !(drawerOpen && !observe)
   const orderedFloors = mapFloors.length >= 2 ? [...mapFloors].reverse() : []
-  const showStatusIsland = !mapEditing && !stairEditing && (
-    rulerMode
-    || explodedView
-    || cameraViewMode === 'chase'
-    || (hasActiveGoal && !observe)
-  )
+  const showViewStatus = !mapEditing && !stairEditing && (rulerMode || explodedView || cameraViewMode === 'chase')
 
   return (
     <>
@@ -588,91 +581,6 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
         )}
       </div>
 
-      <div className={styles.mapTools} onPointerDown={event => event.stopPropagation()}>
-        <div className={styles.sceneToolGroup} role="group" aria-label="场景工具">
-          {!observe && !mapEditing && !stairEditing && (isMappingWorkspace || canSaveLiveMap) && onOpenSaveModal && (
-            <>
-              <button type="button" className={styles.sceneSaveBtn}
-                disabled={Boolean(saveBlockedReason) || Boolean(saveActive)}
-                aria-label={saveActive ? '保存中' : '保存地图'}
-                title={saveBlockedReason || '保存地图'}
-                onClick={onOpenSaveModal}>
-                <Save size={16} aria-hidden="true" /><span>{saveActive ? '保存中…' : '保存地图'}</span>
-              </button>
-              <span className={styles.toolHairline} aria-hidden="true" />
-            </>
-          )}
-          {!observe && !mapEditing && !stairEditing && onOpenSavedMap && (
-            <>
-              <button type="button" className={styles.cameraToggle}
-                aria-label="地图库" title="地图库"
-                onClick={onOpenSavedMap}>
-                <MapIcon size={16} aria-hidden="true" /><span>地图库</span>
-              </button>
-              <span className={styles.toolHairline} aria-hidden="true" />
-            </>
-          )}
-          {!observe && !mapEditing && !stairEditing && canFollow && onToggleFollow && (
-            <>
-              <button type="button" className={styles.cameraToggle}
-                data-active={followActive || undefined}
-                aria-label={followActive ? '停止跟人' : '跟人'}
-                aria-pressed={followActive}
-                disabled={followBusy}
-                title={followActive ? '停止跟人' : '目标跟随'}
-                onClick={onToggleFollow}>
-                <UserCheck size={16} aria-hidden="true" /><span>{followActive ? '停止跟人' : '跟人'}</span>
-              </button>
-              <span className={styles.toolHairline} aria-hidden="true" />
-            </>
-          )}
-          {!observe && canUseRoutes && !mapEditing && !stairEditing && onToggleRouteMode && (
-            <>
-              <button type="button" className={styles.cameraToggle}
-                data-active={routeMode || undefined}
-                aria-label={routeMode ? '退出多点路线' : '多点巡检路线'}
-                aria-pressed={routeMode}
-                title={routeMode ? '返回单点导航' : '多点巡检路线'}
-                onClick={onToggleRouteMode}>
-                <Route size={16} aria-hidden="true" /><span>路线</span>
-              </button>
-              <span className={styles.toolHairline} aria-hidden="true" />
-            </>
-          )}
-          {cameraAvailable && (
-            <>
-              <button ref={cameraToggleRef} type="button" id="scene-camera-toggle" className={`${styles.cameraToggle} ${styles.cameraEntry}`}
-                aria-label={cameraVisible ? '收起相机' : '显示相机'} aria-pressed={cameraVisible}
-                title={cameraVisible ? cameraPipLabel : '显示相机'}
-                onClick={onToggleCamera}>
-                <Camera size={17} aria-hidden="true" /><span>相机</span>
-                {cameraVisible && (
-                  <small className={styles.cameraState} role="status" aria-label={cameraPipLabel}
-                    title={isDebugMode() && cameraStatus?.available
-                      ? `${cameraPipLabel} · 彩色 ${cameraStatus.color.fps.toFixed(0)} fps · 深度 ${cameraStatus.depth.fps.toFixed(0)} fps`
-                      : cameraPipLabel}>
-                    {cameraHasFrame ? '实时' : cameraLastFrameAt ? '中断' : '等待'}
-                  </small>
-                )}
-              </button>
-              <span className={styles.toolHairline} aria-hidden="true" />
-            </>
-          )}
-          <button ref={layerTriggerRef} type="button" className={styles.cameraToggle} aria-label="图层" title="图层"
-            onPointerEnter={onCancelLayerDismiss} onPointerLeave={onLeaveLayers}
-            aria-expanded={inspectorOpen && !drawerOpen} aria-controls="scene-inspector"
-            onClick={onToggleLayers}>
-            <Layers2 size={17} aria-hidden="true" /><span>图层</span>
-          </button>
-          {notificationBell && (
-            <>
-              <span className={styles.toolHairline} aria-hidden="true" />
-              {notificationBell}
-            </>
-          )}
-        </div>
-      </div>
-
       {!observe && supportsWebTeleop(currentProduct) && (
         <button type="button" className={styles.teleopDockBtn}
           aria-label={teleopMode ? (teleopIsTakeover ? '退出接管' : '退出遥控') : (teleopIsTakeover ? '人工接管' : '遥控')}
@@ -685,82 +593,170 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
         </button>
       )}
 
-      {!mapEditing && !stairEditing && (
-        <CenterTelemetryBar
-          observe={observe}
-          isMappingWorkspace={isMappingWorkspace}
-          isMappingSession={isMappingSession}
-          connected={connected}
-          env={env}
-          localization={localization}
-          rasterNowS={rasterNowS}
-          fallbackOdom={fallbackOdom}
-          motionTelemetry={motionTelemetry}
-          activeMapName={activeMapName}
-          poseLabel={poseLabel}
-          robotStatus={robotStatus}
-          selectedGoalDistance={selectedGoalDistance}
-          canRelocalize={canRelocalize}
-          savedMapRelocalizeSupported={savedMapRelocalizeSupported}
-          quickRelocPick={quickRelocPick}
-          quickRelocPending={quickRelocPending}
-          onOpenSavedMap={onOpenSavedMap}
-          onGlobalRelocalize={onGlobalRelocalize}
-          onToggleQuickReloc={onToggleQuickReloc}
-          onOpenLocalizationDrawer={onOpenLocalizationDrawer}
-          onOpenLocationsDrawer={onOpenLocationsDrawer}
-        />
-      )}
-
-      {showStatusIsland && (
-        <div className={styles.statusIsland} role="status" aria-live="polite" onPointerDown={event => event.stopPropagation()}>
-          {rulerMode ? (
-            <>
-              <span className={styles.islandDot} data-tone="accent" aria-hidden="true" />
-              <span className={styles.islandText}>
-                {rulerMetrics
-                  ? `${rulerMetrics.directDistanceM.toFixed(2)}m · ΔZ ${rulerMetrics.deltaZM >= 0 ? '+' : ''}${rulerMetrics.deltaZM.toFixed(2)}m · ${rulerMetrics.slopeDeg.toFixed(1)}°`
-                  : rulerPointCount === 1 ? '点选第二点' : '点选两点测距'}
-              </span>
-              {rulerPointCount > 0 && onClearRuler && (
-                <button type="button" className={styles.islandBtn} onClick={onClearRuler}>清空</button>
-              )}
-              {onToggleRuler && (
-                <button type="button" className={styles.islandBtnPrimary} onClick={onToggleRuler}>完成</button>
-              )}
-            </>
-          ) : explodedView ? (
-            <>
-              <span className={styles.islandDot} data-tone="accent" aria-hidden="true" />
-              <span className={styles.islandText}>分层展开</span>
-              {onToggleExplodedView && (
-                <button type="button" className={styles.islandBtnPrimary} onClick={onToggleExplodedView}>合拢</button>
-              )}
-            </>
-          ) : cameraViewMode === 'chase' ? (
-            <>
-              <span className={styles.islandDot} data-tone="live" aria-hidden="true" />
-              <span className={styles.islandText}>追尾视角</span>
-              {onToggleChaseCam && (
-                <button type="button" className={styles.islandBtn} onClick={onToggleChaseCam}>退出</button>
-              )}
-            </>
-          ) : (
-            <>
-              <span className={styles.islandDot} data-tone="live" aria-hidden="true" />
-              <span className={styles.islandText}>
-                {activeGoalFloorLabel ? `前往 ${activeGoalFloorLabel}` : '导航中'}
-                {selectedGoalDistance != null && Number.isFinite(selectedGoalDistance) ? ` · ${selectedGoalDistance.toFixed(1)}m` : ''}
-              </span>
+      <div className={styles.hudLayout}>
+        <div className={styles.mapTools} onPointerDown={event => event.stopPropagation()}>
+          <div className={styles.sceneToolGroup} role="group" aria-label="场景工具">
+            {!observe && !mapEditing && !stairEditing && (isMappingWorkspace || canSaveLiveMap) && onOpenSaveModal && (
+              <>
+                <button type="button" className={styles.sceneSaveBtn}
+                  disabled={Boolean(saveBlockedReason) || Boolean(saveActive)}
+                  aria-label={saveActive ? '保存中' : '保存地图'}
+                  title={saveBlockedReason || '保存地图'}
+                  onClick={onOpenSaveModal}>
+                  <Save size={16} aria-hidden="true" /><span>{saveActive ? '保存中…' : '保存地图'}</span>
+                </button>
+                <span className={styles.toolHairline} aria-hidden="true" />
+              </>
+            )}
+            {!observe && !mapEditing && !stairEditing && onOpenSavedMap && (
+              <>
+                <button type="button" className={styles.cameraToggle}
+                  aria-label="地图库" title="地图库"
+                  onClick={onOpenSavedMap}>
+                  <MapIcon size={16} aria-hidden="true" /><span>地图库</span>
+                </button>
+                <span className={styles.toolHairline} aria-hidden="true" />
+              </>
+            )}
+            {!observe && !mapEditing && !stairEditing && canFollow && onToggleFollow && (
+              <>
+                <button type="button" className={styles.cameraToggle}
+                  data-active={followActive || undefined}
+                  aria-label={followActive ? '停止跟人' : '跟人'}
+                  aria-pressed={followActive}
+                  disabled={followBusy}
+                  title={followActive ? '停止跟人' : '目标跟随'}
+                  onClick={onToggleFollow}>
+                  <UserCheck size={16} aria-hidden="true" /><span>{followActive ? '停止跟人' : '跟人'}</span>
+                </button>
+                <span className={styles.toolHairline} aria-hidden="true" />
+              </>
+            )}
+            {!observe && canUseRoutes && !mapEditing && !stairEditing && onToggleRouteMode && (
+              <>
+                <button type="button" className={styles.cameraToggle}
+                  data-active={routeMode || undefined}
+                  aria-label={routeMode ? '退出多点路线' : '多点巡检路线'}
+                  aria-pressed={routeMode}
+                  title={routeMode ? '返回单点导航' : '多点巡检路线'}
+                  onClick={onToggleRouteMode}>
+                  <Route size={16} aria-hidden="true" /><span>路线</span>
+                </button>
+                <span className={styles.toolHairline} aria-hidden="true" />
+              </>
+            )}
+            {cameraAvailable && (
+              <>
+                <button ref={cameraToggleRef} type="button" id="scene-camera-toggle" className={`${styles.cameraToggle} ${styles.cameraEntry}`}
+                  aria-label={cameraVisible ? '收起相机' : '显示相机'} aria-pressed={cameraVisible}
+                  title={cameraVisible ? cameraPipLabel : '显示相机'}
+                  onClick={onToggleCamera}>
+                  <Camera size={17} aria-hidden="true" /><span>相机</span>
+                  {cameraVisible && (
+                    <small className={styles.cameraState} role="status" aria-label={cameraPipLabel}
+                      title={isDebugMode() && cameraStatus?.available
+                        ? `${cameraPipLabel} · 彩色 ${cameraStatus.color.fps.toFixed(0)} fps · 深度 ${cameraStatus.depth.fps.toFixed(0)} fps`
+                        : cameraPipLabel}>
+                      {cameraHasFrame ? '实时' : cameraLastFrameAt ? '中断' : '等待'}
+                    </small>
+                  )}
+                </button>
+                <span className={styles.toolHairline} aria-hidden="true" />
+              </>
+            )}
+            <button ref={layerTriggerRef} type="button" className={styles.cameraToggle} aria-label="图层" title="图层"
+              onPointerEnter={onCancelLayerDismiss} onPointerLeave={onLeaveLayers}
+              aria-expanded={inspectorOpen && !drawerOpen} aria-controls="scene-inspector"
+              onClick={onToggleLayers}>
+              <Layers2 size={17} aria-hidden="true" /><span>图层</span>
+            </button>
+            {notificationBell && (
+              <>
+                <span className={styles.toolHairline} aria-hidden="true" />
+                {notificationBell}
+              </>
+            )}
+          </div>
+        </div>
+        {!mapEditing && !stairEditing && (
+          <CenterTelemetryBar
+            observe={observe}
+            isMappingWorkspace={isMappingWorkspace}
+            isMappingSession={isMappingSession}
+            connected={connected}
+            env={env}
+            localization={localization}
+            rasterNowS={rasterNowS}
+            fallbackOdom={fallbackOdom}
+            motionTelemetry={motionTelemetry}
+            activeMapName={activeMapName}
+            poseLabel={poseLabel}
+            robotStatus={robotStatus}
+            selectedGoalDistance={selectedGoalDistance}
+            canRelocalize={canRelocalize}
+            savedMapRelocalizeSupported={savedMapRelocalizeSupported}
+            quickRelocPick={quickRelocPick}
+            quickRelocPending={quickRelocPending}
+            onOpenSavedMap={onOpenSavedMap}
+            onGlobalRelocalize={onGlobalRelocalize}
+            onToggleQuickReloc={onToggleQuickReloc}
+            onOpenLocalizationDrawer={onOpenLocalizationDrawer}
+            onOpenLocationsDrawer={onOpenLocationsDrawer}
+          />
+        )}
+        <div className={styles.hudNotices}>
+          <div className={styles.alertSlot} ref={onAlertTarget} />
+          {activeTask && !observe && (
+            <div className={styles.statusIsland} role="status" data-task={activeTask.state}
+              onPointerDown={event => event.stopPropagation()}>
+              <Route size={16} aria-hidden="true" />
+              <span className={styles.islandText}>{activeTask.label}</span>
+              {activeGoalFloorLabel && <span className={styles.destination}>{activeGoalFloorLabel}</span>}
               {onStopActiveGoal && (
                 <button type="button" className={styles.islandBtnDanger} onClick={onStopActiveGoal}>
-                  <Square size={11} aria-hidden="true" /><span>停止</span>
+                  <Square size={11} aria-hidden="true" /><span>停止导航</span>
                 </button>
               )}
-            </>
+            </div>
+          )}
+          {showViewStatus && (
+            <div className={styles.statusIsland} role="status" aria-live="polite" onPointerDown={event => event.stopPropagation()}>
+              {rulerMode ? (
+                <>
+                  <Ruler size={15} aria-hidden="true" />
+                  <span className={styles.islandText}>
+                    {rulerMetrics
+                      ? `${rulerMetrics.directDistanceM.toFixed(2)}m · ΔZ ${rulerMetrics.deltaZM >= 0 ? '+' : ''}${rulerMetrics.deltaZM.toFixed(2)}m · ${rulerMetrics.slopeDeg.toFixed(1)}°`
+                      : rulerPointCount === 1 ? '点选第二点' : '点选两点测距'}
+                  </span>
+                  {rulerPointCount > 0 && onClearRuler && (
+                    <button type="button" className={styles.islandBtn} onClick={onClearRuler}>清空</button>
+                  )}
+                  {onToggleRuler && (
+                    <button type="button" className={styles.islandBtnPrimary} onClick={onToggleRuler}>完成</button>
+                  )}
+                </>
+              ) : explodedView ? (
+                <>
+                  <Layers size={15} aria-hidden="true" />
+                  <span className={styles.islandText}>分层展开</span>
+                  {onToggleExplodedView && (
+                    <button type="button" className={styles.islandBtnPrimary} onClick={onToggleExplodedView}>合拢</button>
+                  )}
+                </>
+              ) : (
+                <>
+                  <Video size={15} aria-hidden="true" />
+                  <span className={styles.islandText}>跟随视角</span>
+                  {onToggleChaseCam && (
+                    <button type="button" className={styles.islandBtn} onClick={onToggleChaseCam}>退出</button>
+                  )}
+                </>
+              )}
+            </div>
           )}
         </div>
-      )}
+      </div>
 
       {showSpatialRail && (
         <aside className={styles.spatialRail} aria-label="视角与楼层控制" onPointerDown={event => event.stopPropagation()}>
@@ -775,21 +771,28 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
               >
                 全层
               </button>
-              {orderedFloors.map(floor => (
-                <button
-                  key={floor.index}
-                  type="button"
-                  className={styles.railFloorBtn}
-                  aria-pressed={activeFloorIndex === floor.index && !explodedView}
-                  title={`${floor.label} (Z ${floor.z.toFixed(1)}m)`}
-                  onClick={() => onSelectFloor(floor)}
-                >
-                  <span>{floor.label}</span>
-                  {robotFloorIndex === floor.index && (
-                    <i className={styles.railRobotDot} aria-label="机器人所在楼层" />
-                  )}
-                </button>
-              ))}
+              {orderedFloors.map(floor => {
+                const storyColor = floor.index === 0 ? '#3b82f6'
+                  : floor.index === 1 ? '#14b8a6'
+                    : floor.index === 2 ? '#f59e0b'
+                      : '#818cf8'
+                return (
+                  <button
+                    key={floor.index}
+                    type="button"
+                    className={styles.railFloorBtn}
+                    aria-pressed={activeFloorIndex === floor.index && !explodedView}
+                    title={`${floor.label} (Z ${floor.z.toFixed(1)}m)`}
+                    onClick={() => onSelectFloor(floor)}
+                  >
+                    <i className={styles.railFloorSwatch} style={{ background: storyColor }} aria-hidden="true" />
+                    <span>{floor.label}</span>
+                    {robotFloorIndex === floor.index && (
+                      <i className={styles.railRobotDot} aria-label="机器人所在楼层" />
+                    )}
+                  </button>
+                )
+              })}
               {onToggleExplodedView && (
                 <>
                   <span className={styles.railDivider} aria-hidden="true" />
@@ -808,14 +811,14 @@ export const SceneHud = memo(function SceneHud(props: SceneHudProps) {
             </div>
           )}
           {(onRecenterRobot || onToggleChaseCam || onToggleTopView || onFitMap || onZoomIn || onZoomOut) && (
-            <div className={styles.railGroup} role="group" aria-label="视角控制">
+            <div className={`${styles.railGroup} ${styles.viewRail}`} role="group" aria-label="视角控制">
               {onToggleChaseCam && (
                 <button
                   type="button"
                   className={styles.railBtn}
                   aria-pressed={cameraViewMode === 'chase'}
-                  aria-label="追尾视角"
-                  title="追尾视角 (V)"
+                  aria-label="跟随视角"
+                  title="跟随视角 (V)"
                   onClick={onToggleChaseCam}
                 >
                   <Video size={16} aria-hidden="true" />

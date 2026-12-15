@@ -185,6 +185,7 @@ interface SceneViewProps {
   agentGoalPreview?: AgentGoalPreview | null
   agentRecipePoints?: readonly AgentRecipeSpatialMarker[]
   focusRequest?: { x: number; y: number; z: number; nonce: number } | null
+  onAlertTarget?: (node: HTMLDivElement | null) => void
   notificationBell?: ReactNode
   canFollow?: boolean
   followActive?: boolean
@@ -199,7 +200,7 @@ function SceneViewComponent(props: SceneViewProps) {
     motionStartBlockedReason, instructionActive, onElevationSubscriptionChange,
     onOpenSavedMap, initialRoute, onRouteSaved, onStartMapping, onNavigateMap, productSwitchAllowed,
     productSwitchReason, modeSnapshot = null, agentGoalPreview = null, agentRecipePoints, focusRequest = null, notificationBell = null,
-    canFollow = false, followActive = false, followBusy = false, onToggleFollow,
+    canFollow = false, followActive = false, followBusy = false, onToggleFollow, onAlertTarget,
   } = props
 
   const isMappingWorkspace = workspace === 'mapping'
@@ -267,7 +268,7 @@ function SceneViewComponent(props: SceneViewProps) {
   const [envelopeConfig, setEnvelopeConfig] = useState<{ session: string; shape: SafetyEnvelope | null; supportHeight: number | null } | null>(null)
   const [maps, setMaps] = useState<MapInfo[]>([])
   const [mapListStatus, setMapListStatus] = useState<'loading' | 'ready' | 'error'>('loading')
-  const [pointSize, setPointSize] = useState(0.10)
+  const [pointSize, setPointSize] = useState(0.18)
   const [cloudColorMode, setCloudColorMode] = useState<'structure' | 'height' | 'neutral'>('structure')
   const [edlEnabled, setEdlEnabled] = useState(true)
   const [explodedView, setExplodedView] = useState(false)
@@ -676,6 +677,7 @@ function SceneViewComponent(props: SceneViewProps) {
     setExplodedView(false)
     if (!floor) {
       setCloudHeightModePreference('all')
+      if (explodedView) scene3DRef.current?.fitMap(false)
       return
     }
     const mid = (floor.minZ + floor.maxZ) / 2
@@ -690,21 +692,20 @@ function SceneViewComponent(props: SceneViewProps) {
       above: floor.maxZ - mid,
     })
     scene3DRef.current?.focusFloor(floor.z)
-  }, [cloudHeightKey])
+  }, [cloudHeightKey, explodedView])
 
   const handleToggleExplodedView = useCallback(() => {
     if (mapFloors.length < 2) return
-    setExplodedView(prev => {
-      const next = !prev
-      if (next) {
-        setCloudHeightModePreference('all')
-        setFollowRobot(false)
-        setCameraViewMode('orbit')
-        setIsTopView(false)
-      }
-      return next
-    })
-  }, [mapFloors.length])
+    const next = !explodedView
+    setExplodedView(next)
+    if (next) {
+      setCloudHeightModePreference('all')
+      setFollowRobot(false)
+      setCameraViewMode('orbit')
+      setIsTopView(false)
+    }
+    scene3DRef.current?.fitMap(next)
+  }, [explodedView, mapFloors.length])
 
   const handleToggleChaseCam = useCallback(() => {
     setCameraViewMode(prev => {
@@ -1326,7 +1327,7 @@ function SceneViewComponent(props: SceneViewProps) {
 
   const handleStopActiveGoal = useCallback(() => {
     void api.cancelNavigation('hud_stop').then(
-      () => showToast('已停止导航', 'info'),
+      res => showToast(api.formatCommandAck(res, '停止导航请求'), res.ok ? 'info' : 'error'),
       (err: unknown) => showToast(api.formatCommandError(err, '停止失败'), 'error'),
     )
   }, [showToast])
@@ -1449,7 +1450,7 @@ function SceneViewComponent(props: SceneViewProps) {
       {
         id: 'cam-chase',
         group: '视角',
-        label: cameraViewMode === 'chase' ? '退出追尾视角' : '开启追尾视角',
+        label: cameraViewMode === 'chase' ? '退出跟随视角' : '开启跟随视角',
         keywords: 'chase fsd follow 追尾 跟随',
         shortcut: 'V',
         active: cameraViewMode === 'chase',
@@ -1973,9 +1974,10 @@ function SceneViewComponent(props: SceneViewProps) {
               onToggleRuler={handleToggleRuler}
               onClearRuler={handleClearRuler}
               onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-              hasActiveGoal={hasGoal}
+              activeTask={hasGoal ? navigationView.task : undefined}
               activeGoalFloorLabel={activeGoalFloorLabel}
               onStopActiveGoal={handleStopActiveGoal}
+              onAlertTarget={onAlertTarget}
               notificationBell={notificationBell}
             />
 
@@ -2341,12 +2343,6 @@ function SceneViewComponent(props: SceneViewProps) {
         danger
         onConfirm={() => void handleDeleteMap()}
         onCancel={() => setDeleteTarget(null)}
-      />
-
-      <CommandPalette
-        open={commandPaletteOpen}
-        commands={paletteCommands}
-        onClose={() => setCommandPaletteOpen(false)}
       />
 
       <ConfirmModal

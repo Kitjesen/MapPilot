@@ -421,15 +421,15 @@
 }
 
 .controlBadge[data-owner='autonomy'] {
-  background: color-mix(in srgb, var(--hud-ok) 16%, transparent);
-  color: var(--hud-ok);
+  background: var(--hud-selection);
+  color: var(--hud-selected);
 }
 
 .collapsed {
   width: max-content;
-  max-width: min(420px, calc(100vw - 16px));
-  height: 46px;
-  padding: 3px;
+  max-width: min(420px, calc(100vw - 20px));
+  height: 48px;
+  padding: 4px;
   border: 0;
   border-radius: var(--hud-radius);
   background: var(--hud-surface);
@@ -457,6 +457,7 @@
 
 .compactMark {
   flex: 0 0 auto;
+  color: var(--hud-selected);
 }
 
 .compactIdentity {
@@ -507,6 +508,8 @@
 
 .compactLocMeta {
   flex: 0 0 auto;
+  padding-left: 9px;
+  border-left: 1px solid var(--hud-edge);
   color: var(--hud-muted);
   font-size: 12.5px;
   font-weight: 500;
@@ -667,15 +670,15 @@
   align-items: center;
   justify-content: center;
   gap: 9px;
-  min-width: 98px;
+  width: 98px;
   height: 52px;
   min-height: 52px;
-  padding: 0 18px;
+  padding: 0 8px;
+  white-space: nowrap;
   border: 0;
   border-radius: var(--hud-radius);
-  background: var(--hud-surface);
-  backdrop-filter: blur(26px) saturate(165%);
-  color: var(--hud-fg);
+  background: #bd2336;
+  color: #fff;
   font: 600 15px/1 var(--font-ui);
   box-shadow: var(--hud-shadow);
   cursor: pointer;
@@ -684,7 +687,7 @@
 .emergencyStop svg {
   width: 14px;
   height: 14px;
-  color: #ef4545;
+  color: currentColor;
 }
 
 .emergencyStop:focus-visible {
@@ -693,7 +696,7 @@
 }
 
 .emergencyStop:hover {
-  background: color-mix(in oklch, var(--hud-danger) 20%, var(--hud-surface));
+  background: #a6192d;
 }
 
 @keyframes dock-open {
@@ -742,6 +745,10 @@
     animation: none;
     transition: none;
   }
+}
+
+@media (min-width: 1200px) {
+  .collapsed { max-width: min(420px, calc(50vw - 226px)); }
 }
 
 @media (max-width: 700px) {
@@ -807,14 +814,17 @@
     width: 8px;
     height: 8px;
   }
+}
 
+@media (max-width: 760px) {
   .emergencyStop {
     left: 12px;
     bottom: max(14px, env(safe-area-inset-bottom));
-    min-width: 88px;
+    width: 88px;
     height: 48px;
     min-height: 48px;
-    padding: 0 14px;
+    padding: 0 6px;
+    gap: 6px;
   }
 }
 

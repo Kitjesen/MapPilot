@@ -1,5 +1,27 @@
 # LingTu Web — UI and interaction design
 
+## Scene and settings — 2026-12-15
+
+Keep the centre of the map clear. The upper left identifies the map,
+localization and control owner. The speed panel below it holds mileage and
+pose. Narrow screens keep the speed visible and expand the other readings
+on demand. The mode selector, scene tools and independent emergency stop
+must remain reachable in portrait and landscape.
+
+Place alerts, the current task and view tools in one stack. An operator can
+measure a distance or separate floors without losing the active task or its
+stop action. Show the task state supplied by navigation. A successful
+cancellation request confirms submission only.
+
+Use the floor rail and point cloud together. The selected floor and the
+robot's floor are distinct. Separate floors for viewing only, fit the camera
+to the displayed bounds, and keep the locator aligned with the model.
+Missing pose data must not leave a live position marker.
+
+Use the same map illustration to preview light, dark and system themes.
+Keep engineering metadata out of General settings. Explain which layout
+preferences will reset before the page reloads.
+
 ## Business workspaces — 2026-11-10 (current)
 
 Primary navigation contains four workspaces: Control, Mapping, Navigation and

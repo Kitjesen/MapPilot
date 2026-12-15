@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
-import { X } from 'lucide-react'
+import { createPortal } from 'react-dom'
+import { AlertTriangle, CircleAlert, Info, X } from 'lucide-react'
 import { text, type Locale } from '../i18n'
 import type { NavigationStatusResponse, SSEState } from '../types'
 import { deriveSystemAlerts, pruneDismissedAlerts, type SystemAlert } from '../services/systemAlerts.ts'
@@ -7,6 +8,7 @@ import type { ModeSnapshot } from '../services/modeControl.ts'
 import styles from './SystemAlertStrip.module.css'
 
 export interface SystemAlertStripProps {
+  target?: HTMLDivElement | null
   sseState: SSEState
   modeSnapshot?: ModeSnapshot | null
   liveNavigation: NavigationStatusResponse | null
@@ -22,6 +24,7 @@ export interface SystemAlertStripProps {
 }
 
 export const SystemAlertStrip = memo(function SystemAlertStrip({
+  target,
   sseState,
   modeSnapshot,
   liveNavigation,
@@ -56,9 +59,10 @@ export const SystemAlertStrip = memo(function SystemAlertStrip({
   const visible = alerts.filter(alert => !alert.dismissible || !dismissed[alert.id])
   if (hidden || visible.length === 0) return null
 
-  return (
+  const strip = (
     <div
       className={styles.strip}
+      data-inline={target ? true : undefined}
       data-system-alerts="true"
       role="status"
       aria-live="polite"
@@ -66,7 +70,11 @@ export const SystemAlertStrip = memo(function SystemAlertStrip({
     >
       {visible.map(alert => (
         <div key={alert.id} className={styles.item} data-severity={alert.severity}>
-          <span className={styles.dot} aria-hidden="true" />
+          {alert.severity === 'danger'
+            ? <CircleAlert className={styles.severityIcon} size={16} aria-hidden="true" />
+            : alert.severity === 'warn'
+              ? <AlertTriangle className={styles.severityIcon} size={16} aria-hidden="true" />
+              : <Info className={styles.severityIcon} size={16} aria-hidden="true" />}
           <span className={styles.label}>{alert.label}</span>
           {typeof alert.progress === 'number' && Number.isFinite(alert.progress) && (
             <span className={styles.progressTrack} aria-hidden="true">
@@ -97,4 +105,5 @@ export const SystemAlertStrip = memo(function SystemAlertStrip({
       ))}
     </div>
   )
+  return target ? createPortal(strip, target) : strip
 })

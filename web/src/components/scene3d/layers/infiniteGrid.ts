@@ -84,8 +84,8 @@ export function createInfiniteGridLayer(darkTheme = true): InfiniteGridLayer {
     uMajorColor: { value: new THREE.Color(darkTheme ? 0x475569 : 0x94a3b8) },
     uAxisXColor: { value: new THREE.Color(darkTheme ? 0x38bdf8 : 0x0284c7) },
     uAxisYColor: { value: new THREE.Color(darkTheme ? 0x34d399 : 0x059669) },
-    uMinorOpacity: { value: darkTheme ? 0.20 : 0.46 },
-    uMajorOpacity: { value: darkTheme ? 0.36 : 0.72 },
+    uMinorOpacity: { value: darkTheme ? 0.13 : 0.44 },
+    uMajorOpacity: { value: darkTheme ? 0.25 : 0.68 },
     uFadeRadius: { value: 68.0 },
     uCenterXZ: { value: new THREE.Vector2(0, 0) },
   }
@@ -112,8 +112,8 @@ export function createInfiniteGridLayer(darkTheme = true): InfiniteGridLayer {
       uniforms.uMajorColor.value.setHex(nextDark ? 0x475569 : 0x94a3b8)
       uniforms.uAxisXColor.value.setHex(nextDark ? 0x38bdf8 : 0x0284c7)
       uniforms.uAxisYColor.value.setHex(nextDark ? 0x34d399 : 0x059669)
-      uniforms.uMinorOpacity.value = nextDark ? 0.20 : 0.46
-      uniforms.uMajorOpacity.value = nextDark ? 0.36 : 0.72
+      uniforms.uMinorOpacity.value = nextDark ? 0.13 : 0.44
+      uniforms.uMajorOpacity.value = nextDark ? 0.25 : 0.68
     },
     setFadeCenter(x, z) {
       uniforms.uCenterXZ.value.set(x, z)

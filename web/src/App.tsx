@@ -2,6 +2,7 @@ import { isObservationMode } from './services/observationMode.ts'
 import { initialMapEntry } from './services/mapEntry.ts'
 import { lazy, Suspense, useState, useEffect, useCallback, useMemo, useRef, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
+import { ChevronDown } from 'lucide-react'
 import { useSSE } from './hooks/useSSE'
 import { useToast } from './hooks/useToast'
 import { useModeControl } from './hooks/useModeControl'
@@ -96,6 +97,7 @@ function Dashboard() {
   const [mapEntry] = useState(() => initialMapEntry(window.location.search))
   const [taskPanelTarget, setTaskPanelTarget] = useState<HTMLDivElement | null>(null)
   const [missionPanelTarget, setMissionPanelTarget] = useState<HTMLDivElement | null>(null)
+  const [sceneAlertTarget, setSceneAlertTarget] = useState<HTMLDivElement | null>(null)
   const [globalTaskPanelTarget, setGlobalTaskPanelTarget] = useState<HTMLDivElement | null>(null)
   const [elevationSubscription, setElevationSubscription] = useState(false)
   const {
@@ -753,6 +755,7 @@ function Dashboard() {
           onAgentOptionsChanged={handleAgentOptionsChanged}
         />
         <SystemAlertStrip
+          target={sceneWorkspace ? sceneAlertTarget : null}
           sseState={sseState}
           modeSnapshot={modeControl.snapshot}
           liveNavigation={liveNavigation}
@@ -806,7 +809,7 @@ function Dashboard() {
                         else openNavMapPicker()
                       }}
                     >
-                      ▾
+                      <ChevronDown size={14} aria-hidden="true" />
                     </button>
                     {navMapPickerOpen && (
                       <div className="mode-map-popover" role="menu" aria-label={text(locale, 'Navigation maps', '选择导航地图')}>
@@ -927,6 +930,7 @@ function Dashboard() {
                   agentGoalPreview={effectiveAgentGoal}
                   agentRecipePoints={visibleAgentRecipe?.spatialPoints}
                   focusRequest={sceneFocusRequest}
+                  onAlertTarget={setSceneAlertTarget}
                   notificationBell={inlineNotificationBell}
                   canFollow={modeCapabilities.canFollow}
                   followActive={Boolean(activeFollowRef)}

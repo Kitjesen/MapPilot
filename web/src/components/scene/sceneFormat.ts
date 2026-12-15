@@ -3,7 +3,7 @@ import type {
   MapLifecycleResponse,
   PlanPreviewResponse,
 } from '../../types'
-import { operatorReasonMessage } from '../../services/navigationStatus'
+import { operatorReasonMessage } from '../../services/navigationStatus.ts'
 
 export interface SceneLayers {
   grid: boolean

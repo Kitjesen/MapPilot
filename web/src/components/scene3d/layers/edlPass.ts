@@ -44,9 +44,10 @@ void main() {
   vec4 centerSample = texture2D(tColor, vUv);
   float depth = texture2D(tDepth, vUv).r;
 
-  // Background pixels (no opaque depth written): pass through untouched.
+  // Background pixels (no opaque depth written): pass through with output colorspace encoding.
   if (depth >= 0.9999) {
     gl_FragColor = centerSample;
+    #include <colorspace_fragment>
     return;
   }
 
@@ -103,6 +104,7 @@ void main() {
   // Pure depth-crevice AO without additive white rim washout keeps architectural colors saturated and legible.
   color = color * shade;
   gl_FragColor = vec4(color, centerSample.a);
+  #include <colorspace_fragment>
 }
 `
 

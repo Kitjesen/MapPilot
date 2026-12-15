@@ -145,7 +145,7 @@ export interface Scene3DHandle {
   zoomOut(): void
   resetCamera(): void
   topView(height?: number): void
-  fitMap(): void
+  fitMap(expanded?: boolean): void
   mapEditView(view: MapEditView): void
 }
 
@@ -513,7 +513,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       }
       markActivity()
     },
-    fitMap() {
+    fitMap(expanded) {
       const camera = cameraRef.current, controls = controlsRef.current
       const raster = mappingObservationRef.current
       const points = raster ? raster._group ?? raster
@@ -521,22 +521,31 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
           : structuralMeshRef.current?.root.visible ? structuralMeshRef.current.root
             : liveCloudRef.current)
       if (!camera || !controls || !points) return
-      const bounds = points instanceof THREE.Points
+      // A floor change can still be animating. Frame the destination, not the last rendered slice.
+      const spread = points === savedMapRef.current && points instanceof THREE.Points
+        && (expanded ?? explodeAnimRef.current.target > 0)
+      const bounds = points instanceof THREE.Points && !spread
         ? visibleCloudBounds(points) : new THREE.Box3().setFromObject(points)
       if (bounds.isEmpty()) return
+      if (spread) {
+        const floors = mapFloorsRef.current
+        bounds.min.y += computeFloorExplodeOffset(bounds.min.y, floors, DEFAULT_EXPLODE_GAP_M)
+        bounds.max.y += computeFloorExplodeOffset(bounds.max.y, floors, DEFAULT_EXPLODE_GAP_M)
+      }
       const center = bounds.getCenter(new THREE.Vector3())
-      const size = bounds.getSize(new THREE.Vector3())
-      const radius = size.length() / 2
-      const distance = Math.max(controls.minDistance, pcdCameraDistance(radius, camera.aspect))
+      const radius = bounds.getSize(new THREE.Vector3()).length() / 2
+      // Portrait views need room beside the map for the floor rail and robot label.
+      const fitAspect = camera.aspect < 1 ? camera.aspect * 0.82 : camera.aspect
+      const fit = pcdCameraDistance(radius, fitAspect)
+      const distance = Math.max(controls.minDistance, spread ? fit * 1.12 : fit)
       controls.maxDistance = Math.max(controls.maxDistance, distance * 1.4)
       camera.far = Math.max(camera.far, distance + radius * 2.5)
       camera.updateProjectionMatrix()
       // Oblique 3/4 view preserves multi-floor elevation separation instead of flattening floors.
-      const nextPos = new THREE.Vector3(
-        center.x - distance * 0.45,
-        center.y + distance * 0.72,
-        center.z + distance * 0.56,
-      )
+      const direction = spread
+        ? new THREE.Vector3(-0.58, 0.42, 0.7)
+        : new THREE.Vector3(-0.45, 0.72, 0.56)
+      const nextPos = direction.setLength(distance).add(center)
       if (typeof flyCameraRef !== 'undefined' && flyCameraRef.current) {
         flyCameraRef.current(nextPos, center, 340)
       } else {
@@ -720,6 +729,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     let lastFrameWallMs = performance.now()
     let emaFrameMs = 12
     let lastJointPositions: Record<string, number> | null = null
+    let lastWheelPose: { x: number; y: number } | null = null
     lastActivityAtRef.current = performance.now()
 
     let lastTopState = false
@@ -928,6 +938,15 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
           const ori = pose.orientation
           if (ori) robot.quaternion.set(ori[0], ori[2], -ori[1], ori[3]).normalize()
           else robot.rotation.set(0, pose.yaw, 0)
+          if (lastWheelPose) {
+            const dx = pose.x - lastWheelPose.x
+            const dy = pose.y - lastWheelPose.y
+            const forwardDelta = dx * Math.cos(pose.yaw) + dy * Math.sin(pose.yaw)
+            if (Math.abs(forwardDelta) > 1e-4 && Math.abs(forwardDelta) < 1.5) {
+              ;(robot as THREE.Group & { spinFallbackWheels?: (d: number) => void }).spinFallbackWheels?.(forwardDelta)
+            }
+          }
+          lastWheelPose = { x: pose.x, y: pose.y }
         }
         const footOffset = supportHeightRef.current ?? nominalFootOffsetM(robotModelRef.current) ?? 0.39
         robotPulseActive = robotFx.update(position.x, position.y - footOffset, position.z, robotVisibleNow, frameNowMs)
@@ -1012,9 +1031,14 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       updateGoalBeaconVisuals(activeGoalVisualRef.current, camera, frameNowMs)
       const pill = egoPillRef.current
       if (pill) {
-        if (egoCausalStatusRef.current && pose && robotVisibleRef.current) {
-          egoAnchor.set(pose.x, pose.z + 0.62, -pose.y).project(camera)
-          if (egoAnchor.z > -1 && egoAnchor.z < 1) {
+        const onFloor = activeFloorIndexRef.current === null || activeFloorIndexRef.current === robotFloorIndexRef.current
+        const pixelsPerMetre = h * camera.projectionMatrix.elements[5] / (2 * camera.position.distanceTo(posePosition))
+        const overview = pixelsPerMetre < 52
+        if (robotVisibleNow && (egoCausalStatusRef.current || (overview && onFloor && !mapEditRef.current))) {
+          egoAnchor.copy(posePosition)
+          egoAnchor.y += 0.62
+          egoAnchor.project(camera)
+          if (Math.abs(egoAnchor.x) < 1 && Math.abs(egoAnchor.y) < 1 && Math.abs(egoAnchor.z) < 1) {
             const px = (egoAnchor.x * 0.5 + 0.5) * w
             const py = (-egoAnchor.y * 0.5 + 0.5) * h
             if (!lastPillVisible) {
@@ -1140,7 +1164,10 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
   useEffect(() => { robotValidRef.current = robotValid }, [robotValid])
   useEffect(() => { robotModelRef.current = robotModel }, [robotModel])
   useEffect(() => { robotCorridorWidthRef.current = robotCorridorWidth }, [robotCorridorWidth])
-  useEffect(() => { egoCausalStatusRef.current = egoCausalStatus }, [egoCausalStatus])
+  useEffect(() => {
+    egoCausalStatusRef.current = egoCausalStatus
+    markActivity()
+  }, [egoCausalStatus])
   useEffect(() => {
     for (const ribbon of [globalPathPoolRef.current, localPathPoolRef.current, previewRibbonRef.current, agentRibbonRef.current]) {
       ribbon?.setTheme(darkTheme)
@@ -1156,41 +1183,6 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       markActivity()
     }
   }, [cameraViewMode])
-
-  useEffect(() => {
-    const canExplode = Boolean(explodedView && !editingMap && (mapFloors?.length ?? 0) >= 2)
-    const targetGap = canExplode ? DEFAULT_EXPLODE_GAP_M : 0
-    const anim = explodeAnimRef.current
-    if (Math.abs(targetGap - anim.target) > 1e-4) {
-      const reduced = typeof window !== 'undefined'
-        && typeof window.matchMedia === 'function'
-        && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-      anim.from = anim.current
-      anim.target = targetGap
-      anim.startedAt = performance.now()
-      anim.moving = !reduced
-      if (reduced) {
-        anim.current = targetGap
-        explodeGapRef.current = targetGap
-      }
-      markActivity()
-    }
-    const gap = explodeAnimRef.current.current
-    for (const pts of [savedMapRef.current, liveCloudRef.current]) {
-      if (pts) setCloudFloorExplode(pts.material as THREE.Material, mapFloors, gap, lodStrideRef.current)
-    }
-    if (scanCloudRef.current) setCloudFloorExplode(scanCloudRef.current.material as THREE.Material, mapFloors, gap, 1)
-    for (const ribbon of [globalPathPoolRef.current, localPathPoolRef.current, previewRibbonRef.current, agentRibbonRef.current]) {
-      ribbon?.setFloorExplode(mapFloors, gap)
-    }
-    floorPlatesRef.current?.updateState({
-      explodeGap: gap,
-      activeFloorIndex,
-      robotFloorIndex,
-      darkTheme,
-    })
-    markActivity()
-  }, [explodedView, editingMap, mapFloors, activeFloorIndex, robotFloorIndex, darkTheme, displayMapFlat, cloud, scanCloud, layers.cloud, scanVisible])
 
   // Translucent architectural floorplates for multi-story buildings.
   useEffect(() => {
@@ -2167,6 +2159,42 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     markActivity()
   }, [cloudColorRange, liveCloudHeightRange, cloudColorMode, darkTheme, displayMapFlat, cloud, layers.cloud, liveCloudFrameAllowed, pointSize])
 
+  // Sync GPU floor elevations & explode offset AFTER createSavedMapLayer mounts savedMapRef so per-floor coloring works on initial load.
+  useEffect(() => {
+    const canExplode = Boolean(explodedView && !editingMap && (mapFloors?.length ?? 0) >= 2)
+    const targetGap = canExplode ? DEFAULT_EXPLODE_GAP_M : 0
+    const anim = explodeAnimRef.current
+    if (Math.abs(targetGap - anim.target) > 1e-4) {
+      const reduced = typeof window !== 'undefined'
+        && typeof window.matchMedia === 'function'
+        && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      anim.from = anim.current
+      anim.target = targetGap
+      anim.startedAt = performance.now()
+      anim.moving = !reduced
+      if (reduced) {
+        anim.current = targetGap
+        explodeGapRef.current = targetGap
+      }
+      markActivity()
+    }
+    const gap = explodeAnimRef.current.current
+    for (const pts of [savedMapRef.current, liveCloudRef.current]) {
+      if (pts) setCloudFloorExplode(pts.material as THREE.Material, mapFloors, gap, lodStrideRef.current)
+    }
+    if (scanCloudRef.current) setCloudFloorExplode(scanCloudRef.current.material as THREE.Material, mapFloors, gap, 1)
+    for (const ribbon of [globalPathPoolRef.current, localPathPoolRef.current, previewRibbonRef.current, agentRibbonRef.current]) {
+      ribbon?.setFloorExplode(mapFloors, gap)
+    }
+    floorPlatesRef.current?.updateState({
+      explodeGap: gap,
+      activeFloorIndex,
+      robotFloorIndex,
+      darkTheme,
+    })
+    markActivity()
+  }, [explodedView, editingMap, mapFloors, activeFloorIndex, robotFloorIndex, darkTheme, displayMapFlat, cloud, scanCloud, layers.cloud, scanVisible])
+
   useEffect(() => {
     const scene = sceneRef.current
     if (!scene || !editingMap || !savedMapVisible) return
@@ -2256,11 +2284,12 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
         ref={egoPillRef}
         role="status"
         aria-live="polite"
-        data-ego-causal={egoCausalStatus?.tone ?? 'hidden'}
+        aria-hidden={!egoCausalStatus}
+        data-ego-causal={egoCausalStatus?.tone ?? 'position'}
         style={{
           position: 'absolute', left: 0, top: 0, zIndex: 14, pointerEvents: 'none',
           opacity: 0, willChange: 'transform, opacity',
-          display: egoCausalStatus ? 'inline-flex' : 'none', alignItems: 'center', gap: 6,
+          display: robotValid && layers.robot ? 'inline-flex' : 'none', alignItems: 'center', gap: 6,
           padding: '4px 10px', borderRadius: 999,
           background: 'var(--hud-surface-elevated)',
           backdropFilter: 'blur(var(--hud-blur)) saturate(120%)',
@@ -2275,10 +2304,10 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
           style={{
             width: 6, height: 6, borderRadius: '50%', flexShrink: 0,
             background: egoCausalStatus?.tone === 'danger' ? 'var(--hud-danger)'
-              : egoCausalStatus?.tone === 'amber' ? 'var(--hud-warn, #d48a1f)' : 'var(--hud-accent)',
+              : egoCausalStatus?.tone === 'amber' ? 'var(--hud-warn)' : 'var(--hud-ok)',
           }}
         />
-        <span>{egoCausalStatus?.label ?? ''}</span>
+        <span>{egoCausalStatus?.label ?? ['机器人', mapFloors?.find(floor => floor.index === robotFloorIndex)?.label].filter(Boolean).join(' ')}</span>
       </div>
       <div ref={robotLoadStatusRef} role="status"
         style={{

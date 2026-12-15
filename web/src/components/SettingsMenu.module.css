@@ -16,26 +16,20 @@
 }
 
 .panel {
-  width: min(680px, 100%);
+  width: min(712px, 100%);
   min-height: min(440px, calc(100dvh - 48px));
   max-height: min(740px, calc(100dvh - 48px));
   display: flex;
   flex-direction: column;
   overflow: hidden;
   padding: 0;
-  background: rgba(255, 255, 255, 0.78);
-  backdrop-filter: blur(28px) saturate(170%);
-  border: 0;
-  border-radius: 18px;
-  box-shadow: var(--hud-shadow);
+  background: var(--hud-surface-elevated);
+  border: 1px solid var(--hud-edge);
+  border-radius: 21px;
+  box-shadow: var(--shadow-lg);
   color: var(--hud-fg);
   outline: none;
   animation: panel-reveal var(--duration-panel) var(--ease-out);
-}
-
-:global([data-theme='dark']) .panel {
-  background: rgba(18, 18, 20, 0.76);
-  backdrop-filter: blur(28px) saturate(150%);
 }
 
 .panel:has(.themeOptions) {
@@ -53,7 +47,8 @@
   flex-shrink: 0;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  padding: 14px 18px 12px;
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--hud-edge);
   gap: 16px;
   border-radius: var(--hud-radius) var(--hud-radius) 0 0;
   background: transparent;
@@ -61,7 +56,7 @@
 
 .header h2 {
   margin: 0;
-  font-size: 18px;
+  font-size: 20px;
   font-weight: 600;
   letter-spacing: -0.02em;
   white-space: nowrap;
@@ -74,7 +69,7 @@
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   justify-self: center;
-  width: min(380px, 100%);
+  width: min(396px, 100%);
   min-width: 0;
   gap: var(--category-gap);
   margin: 0;
@@ -90,7 +85,8 @@
   inset: 3px auto 3px 3px;
   width: calc((100% - 6px - var(--category-gap) * 3) / 4);
   border-radius: 8px;
-  background: var(--hud-accent-fill);
+  background: var(--hud-selection);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hud-selected-edge) 55%, transparent);
   pointer-events: none;
   transition: transform 220ms var(--ease-out);
 }
@@ -135,7 +131,7 @@
 }
 
 .categories button[aria-current="page"] {
-  color: var(--hud-fg);
+  color: var(--hud-selected);
   font-weight: 600;
 }
 
@@ -181,7 +177,7 @@
   flex: 1;
   min-width: 0;
   overflow-y: auto;
-  padding: 18px 20px 22px;
+  padding: 22px 24px 24px;
 }
 
 .content h3 {
@@ -250,85 +246,79 @@
 .themeOptions {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-  padding: 6px;
-  border: 0;
-  border-radius: 16px;
-  background: var(--hud-field);
+  gap: 12px;
+}
+
+.currentTheme {
+  color: var(--hud-muted);
+  font-size: var(--type-caption);
 }
 
 .themeOption {
-  position: relative;
   min-width: 0;
-  padding: 7px;
-  border: 0;
-  border-radius: 12px;
+  padding: 5px;
+  border: 1px solid var(--hud-edge);
+  border-radius: 14px;
+  background: var(--hud-field);
   color: var(--hud-muted);
-  background: transparent;
   cursor: pointer;
-  text-align: left;
   font: inherit;
-  transition: background-color 160ms var(--ease-out), color 160ms var(--ease-out), transform 160ms var(--ease-out);
+  transition: background-color 160ms var(--ease-out), border-color 160ms var(--ease-out);
 }
 
 .themePreview {
   display: block;
   width: 100%;
   height: auto;
-  max-height: 84px;
   overflow: hidden;
-  border-radius: 10px;
+  border-radius: 9px;
 }
 
-.themeOption:hover {
-  color: var(--hud-fg);
-  background: var(--hud-hover);
-}
+.themeOption:hover { border-color: var(--hud-selected-edge); }
 
 .themeOption[aria-pressed="true"] {
-  color: var(--hud-fg);
-  background: var(--hud-accent-fill);
-}
-
-.themeOption:active {
-  transform: scale(0.985);
+  background: var(--hud-selection);
+  border-color: var(--hud-selected-edge);
+  color: var(--hud-selected);
 }
 
 .themeLabel {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 6px 0 1px;
-  font-size: 13.5px;
-  font-weight: 500;
+  justify-content: space-between;
+  padding: 9px 7px 4px;
+  font-size: var(--type-secondary);
+  font-weight: 550;
 }
 
 .selectedMark {
-  position: absolute;
-  top: 10px;
-  right: 10px;
   display: grid;
   place-items: center;
-  width: 20px;
-  height: 20px;
-  border: 0;
+  width: 17px;
+  height: 17px;
+  border: 1px solid var(--hud-edge);
   border-radius: 50%;
-  color: var(--hud-fg);
-  background: var(--hud-surface-elevated);
-  opacity: 0;
-  transform: scale(0.85);
-  transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
+  transition: background-color 160ms var(--ease-out);
 }
 
-.selectedMark svg {
-  display: block;
-}
-
+.selectedMark svg { opacity: 0; }
 .themeOption[aria-pressed="true"] .selectedMark {
-  opacity: 1;
-  transform: none;
+  background: #1269b6;
+  border-color: transparent;
+  color: #fff;
 }
+.themeOption[aria-pressed="true"] .selectedMark svg { opacity: 1; }
+
+.languageSection h3,
+.resetRow h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+}
+.languageSection h3 svg,
+.resetRow h3 svg { color: var(--hud-muted); }
+.resetRow p { margin: 3px 0 0 26px; }
+.resetRow .actionButton { min-height: 38px; }
 
 .languageSection,
 .resetRow,
@@ -343,7 +333,7 @@
 }
 
 .languageSection {
-  margin-top: 18px;
+  margin-top: 22px;
 }
 
 .resetRow {
@@ -361,7 +351,8 @@
 }
 
 .segmented button {
-  padding: 6px 12px;
+  min-height: 33px;
+  padding: 6px 14px;
   border: 0;
   border-radius: 8px;
   color: var(--hud-muted);
@@ -377,8 +368,8 @@
 }
 
 .segmented button[aria-pressed="true"] {
-  background: var(--hud-accent-fill);
-  color: var(--hud-accent);
+  background: var(--hud-selection);
+  color: var(--hud-selected);
   font-weight: 600;
 }
 
@@ -814,6 +805,16 @@
 }
 
 @media (max-width: 560px) {
+  .themeOptions { gap: 6px; }
+  .themeOption { border-radius: 11px; padding: 3px; }
+  .themePreview { border-radius: 7px; }
+  .themeLabel { padding: 8px 3px 4px; font-size: 12.5px; }
+  .selectedMark { width: 15px; height: 15px; }
+  .resetRow, .languageSection { gap: 8px; align-items: center; }
+  .resetRow p { margin-left: 0; }
+  .resetRow .actionButton { padding-inline: 10px; }
+  .languageSection .segmented button { padding-inline: 9px; }
+
   .header .categories {
     grid-column: 1 / -1;
     grid-row: 2;
