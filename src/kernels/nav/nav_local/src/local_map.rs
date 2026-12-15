@@ -4093,6 +4093,159 @@ impl LocalObstacleMap {
         {
             return 0;
         }
+        // Batched dirty-slice SWAR 2D dilation for byte-aligned grids (`sx % 8 == 0`):
+        // dilates each unique Z-slice once via 64-bit word shifts and ORs non-zero words into `inflated_out`.
+        if points_xyz.len() >= 8
+            && (self.sx & 7) == 0
+            && self.row_words <= 4
+            && self.dilate_slots <= 16
+        {
+            let mut pts: Vec<(u16, u16, u16)> = Vec::with_capacity(points_xyz.len());
+            let mut added = 0usize;
+            for p in points_xyz {
+                if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                    continue;
+                }
+                let Some((lx, ly, lz)) = self.world_to_logical(p[0], p[1], p[2]) else {
+                    continue;
+                };
+                let lin = (lz * self.sy + ly) * self.sx + lx;
+                let byte = lin >> 3;
+                let mask = 1u8 << (lin & 7);
+                if (measured_out[byte] & mask) == 0 {
+                    measured_out[byte] |= mask;
+                    added += 1;
+                }
+                pts.push((lz as u16, ly as u16, lx as u16));
+            }
+            if pts.is_empty() {
+                return added;
+            }
+            pts.sort_unstable_by_key(|p| p.0);
+
+            let rw = self.row_words;
+            let sy = self.sy;
+            let row_bytes = self.sx >> 3;
+            let plane_bytes = self.plane_xy >> 3;
+            let full_w = row_bytes >> 3;
+            let rem_b = row_bytes & 7;
+            let tail_mask = self.row_tail_mask;
+            let max_dy = self
+                .span_slots
+                .iter()
+                .map(|&(dy, _)| dy.unsigned_abs() as usize)
+                .max()
+                .unwrap_or(0);
+            let mut src_plane = vec![0u64; sy * rw];
+            let mut dst_plane = vec![0u64; sy * rw];
+            let mut sbuf = [[0u64; 4]; 16];
+
+            let mut idx = 0usize;
+            while idx < pts.len() {
+                let lz = pts[idx].0 as usize;
+                let mut ly_min = sy;
+                let mut ly_max = 0usize;
+                while idx < pts.len() && pts[idx].0 as usize == lz {
+                    let ly = pts[idx].1 as usize;
+                    let lx = pts[idx].2 as usize;
+                    src_plane[ly * rw + (lx >> 6)] |= 1u64 << (lx & 63);
+                    if ly < ly_min {
+                        ly_min = ly;
+                    }
+                    if ly > ly_max {
+                        ly_max = ly;
+                    }
+                    idx += 1;
+                }
+
+                let z0 = (lz as i32 + self.dz_min).max(0);
+                let z1 = (lz as i32 + self.dz_max).min(self.sz as i32 - 1);
+                if z0 <= z1 {
+                    let y_lo = ly_min.saturating_sub(max_dy);
+                    let y_hi = (ly_max + max_dy).min(sy - 1);
+                    dst_plane[y_lo * rw..(y_hi + 1) * rw].fill(0);
+                    let sy_u = sy as u32;
+                    for ly in ly_min..=ly_max {
+                        let r = ly * rw;
+                        let mut any = 0u64;
+                        let mut row4 = [0u64; 4];
+                        for k in 0..rw {
+                            let v = src_plane[r + k];
+                            row4[k] = v;
+                            any |= v;
+                        }
+                        if any == 0 {
+                            continue;
+                        }
+                        sbuf[0] = row4;
+                        for step in &self.dilate_plan {
+                            let a = sbuf[step.src];
+                            let d = step.d;
+                            let sh = 64 - d;
+                            let mut out4 = [0u64; 4];
+                            if rw == 1 {
+                                out4[0] = (a[0] | (a[0] << d) | (a[0] >> d)) & tail_mask;
+                            } else {
+                                out4[0] = a[0] | (a[0] << d) | (a[0] >> d) | (a[1] << sh);
+                                for k in 1..(rw - 1) {
+                                    out4[k] = a[k]
+                                        | (a[k] << d)
+                                        | (a[k - 1] >> sh)
+                                        | (a[k] >> d)
+                                        | (a[k + 1] << sh);
+                                }
+                                let last = rw - 1;
+                                out4[last] = (a[last]
+                                    | (a[last] << d)
+                                    | (a[last - 1] >> sh)
+                                    | (a[last] >> d))
+                                    & tail_mask;
+                            }
+                            sbuf[step.dst] = out4;
+                        }
+                        let ly_i = ly as i32;
+                        for &(dy, slot) in &self.span_slots {
+                            let ny = ly_i + dy;
+                            if (ny as u32) < sy_u {
+                                let base = (ny as usize) * rw;
+                                let b = sbuf[slot];
+                                for k in 0..rw {
+                                    dst_plane[base + k] |= b[k];
+                                }
+                            }
+                        }
+                    }
+
+                    for nz in z0 as usize..=z1 as usize {
+                        let slice_off = nz * plane_bytes;
+                        for ly in y_lo..=y_hi {
+                            let r = ly * rw;
+                            let o = slice_off + ly * row_bytes;
+                            for k in 0..full_w {
+                                let w = dst_plane[r + k];
+                                if w != 0 {
+                                    let dst_b = &mut inflated_out[o + k * 8..o + k * 8 + 8];
+                                    let cur = u64::from_le_bytes(dst_b.try_into().unwrap());
+                                    dst_b.copy_from_slice(&(cur | w).to_le_bytes());
+                                }
+                            }
+                            if rem_b > 0 {
+                                let w = dst_plane[r + full_w];
+                                if w != 0 {
+                                    let wb = w.to_le_bytes();
+                                    let dst_tail = &mut inflated_out[o + full_w * 8..o + row_bytes];
+                                    for bi in 0..rem_b {
+                                        dst_tail[bi] |= wb[bi];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                src_plane[ly_min * rw..(ly_max + 1) * rw].fill(0);
+            }
+            return added;
+        }
         let mut added = 0usize;
         for p in points_xyz {
             if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {

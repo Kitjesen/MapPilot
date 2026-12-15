@@ -3270,11 +3270,16 @@ impl ScanGrid {
         }
         let swept_length = (speed + self.cylinder_offset * wz.abs()) * effective_duration;
         let spacing = (0.5 * self.effective_resolution()).max(1e-3);
+        let spatial_samples = (swept_length / spacing)
+            .max(wz.abs() * effective_duration / 0.05);
+        // Only enforce 100 Hz temporal oversampling when timed dynamic predictions exist.
         let samples = 1.max(
-            (swept_length / spacing)
-                .max(wz.abs() * effective_duration / 0.05)
-                .max(duration / 0.01)
-                .ceil() as i32,
+            if self.predictions.is_empty() {
+                spatial_samples
+            } else {
+                spatial_samples.max(duration / 0.01)
+            }
+            .ceil() as i32,
         );
 
         let mut prev_pos = body_pos;

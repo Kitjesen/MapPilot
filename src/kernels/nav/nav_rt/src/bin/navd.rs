@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -2806,9 +2806,11 @@ impl NavdRuntime {
     }
 
     fn write_status_file(&self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
+        let body = self.build_status_json();
+        persist_status_json(path, &body);
+    }
+
+    fn build_status_json(&self) -> Value {
         let now_s = now_seconds();
         let mono_s = self.start_instant.elapsed().as_secs_f64();
         let (gate_ready, gate_reason, require_loc_health) = self.evaluate_gate(mono_s);
@@ -3121,16 +3123,80 @@ impl NavdRuntime {
         });
         body["terrain_semantics_static_cells"] = json!(self.combined_terrain.static_len());
         body["terrain_semantics_live_cells"] = json!(self.combined_terrain.live_len());
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, format!("{body}\n")).is_ok() {
-            for attempt in 0..4 {
-                if fs::rename(&tmp, path).is_ok() {
+        body
+    }
+}
+
+fn persist_status_json(path: &Path, body: &Value) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if fs::write(&tmp, format!("{body}\n")).is_ok() {
+        for attempt in 0..4 {
+            if fs::rename(&tmp, path).is_ok() {
+                break;
+            }
+            if attempt < 3 {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+/// Coalescing background writer so periodic `nav_status.json` formatting and disk I/O
+/// never introduce 15-120 ms deadline overruns on the 100 Hz control thread.
+struct StatusFileWriter {
+    state: Arc<(Mutex<(Option<Value>, bool)>, Condvar)>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl StatusFileWriter {
+    fn spawn(path: PathBuf) -> Self {
+        let state = Arc::new((Mutex::new((None::<Value>, false)), Condvar::new()));
+        let bg = Arc::clone(&state);
+        let handle = thread::Builder::new()
+            .name("navd-status-io".to_owned())
+            .spawn(move || loop {
+                let pending = {
+                    let (lock, cv) = &*bg;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while guard.0.is_none() && !guard.1 {
+                        guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let next = guard.0.take();
+                    let stop = guard.1;
+                    (next, stop)
+                };
+                if let Some(body) = pending.0 {
+                    persist_status_json(&path, &body);
+                }
+                if pending.1 {
                     break;
                 }
-                if attempt < 3 {
-                    thread::sleep(Duration::from_millis(1));
-                }
-            }
+            })
+            .ok();
+        Self { state, handle }
+    }
+
+    fn publish(&self, body: Value) {
+        let (lock, cv) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            guard.0 = Some(body);
+            cv.notify_one();
+        }
+    }
+}
+
+impl Drop for StatusFileWriter {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            guard.1 = true;
+            cv.notify_one();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -3480,9 +3546,10 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         });
     }
 
-    if let Some(ref p) = rt.cfg.status_file {
+    let status_writer = rt.cfg.status_file.as_ref().map(|p| {
         rt.write_status_file(p);
-    }
+        StatusFileWriter::spawn(p.clone())
+    });
 
     let tick_period = Duration::from_secs_f64(1.0 / rt.cfg.tick_hz);
     let status_period = Duration::from_secs_f64(rt.cfg.status_s);
@@ -4206,9 +4273,9 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             last_global_path_repub = Instant::now();
         }
 
-        if let Some(ref p) = rt.cfg.status_file {
+        if let Some(ref writer) = status_writer {
             if status_dirty || last_status.elapsed() >= status_period {
-                rt.write_status_file(p);
+                writer.publish(rt.build_status_json());
                 last_status = Instant::now();
             }
         }
@@ -4257,6 +4324,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         cmd_vel_msg.twist = twist_to_msg(LtNavTwist::default());
         let _ = cmd_vel_pub.publish(&cmd_vel_msg);
     }
+    drop(status_writer);
     if let Some(ref p) = rt.cfg.status_file {
         rt.write_status_file(p);
     }

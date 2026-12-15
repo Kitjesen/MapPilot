@@ -18,7 +18,32 @@ const INV_BIN_RAD: f64 = (N_BINS as f64) / (2.0 * PI);
 
 const SPEC_INTENSITY_MIN: f32 = 155.0;
 const MIN_RANGE_M: f64 = 0.22;
+const MIN_RANGE_SQ: f64 = MIN_RANGE_M * MIN_RANGE_M;
+const MAX_SCAN_RANGE_SQ: f64 = 64.0;
 const MAX_RANGE_M: f64 = 4.80;
+
+// Minimax 9th-order octant atan2 (~0.005 deg max error vs 2.0 deg azimuth bins, zero libm call).
+#[inline(always)]
+fn fast_atan2_f32(y: f32, x: f32) -> f32 {
+    let ax = x.abs();
+    let ay = y.abs();
+    let swap = ay > ax;
+    let z = if swap { ax / ay } else { ay / ax };
+    let z2 = z * z;
+    let poly = z
+        * (0.999_866_0
+            + z2 * (-0.330_299_5
+                + z2 * (0.180_141_0 + z2 * (-0.085_133_0 + z2 * 0.020_835_1))));
+    let mut a = if swap {
+        std::f32::consts::FRAC_PI_2 - poly
+    } else {
+        poly
+    };
+    if x < 0.0 {
+        a = std::f32::consts::PI - a;
+    }
+    if y < 0.0 { -a } else { a }
+}
 const MIN_HEIGHT_M: f64 = 0.18;
 const MAX_HEIGHT_M: f64 = 1.75;
 const RAIL_MIN_H_M: f64 = 0.04;
@@ -416,11 +441,13 @@ impl SpecularGlassDetector {
             }
             let dx = (wx as f64) - ox;
             let dy = (wy as f64) - oy;
-            let r = dx.hypot(dy);
-            if !(MIN_RANGE_M..=8.0).contains(&r) {
+            let r2 = dx * dx + dy * dy;
+            if !(MIN_RANGE_SQ..=MAX_SCAN_RANGE_SQ).contains(&r2) {
                 continue;
             }
-            let mut b = ((dy.atan2(dx) + PI) * INV_BIN_RAD).floor() as isize;
+            let r = r2.sqrt();
+            let ang = fast_atan2_f32(dy as f32, dx as f32);
+            let mut b = (((ang + std::f32::consts::PI) as f64) * INV_BIN_RAD) as isize;
             if b < 0 {
                 b = 0;
             } else if b >= N_BINS as isize {

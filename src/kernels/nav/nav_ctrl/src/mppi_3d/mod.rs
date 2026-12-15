@@ -152,6 +152,7 @@ struct PrecompPred {
     dyn_buf: f64,
     dyn_buf_sq: f64,
     near_r: f64,
+    inv_near_span: f64,
     stop_r: f64,
     stop_r_sq: f64,
     tube_r: f64,
@@ -176,7 +177,7 @@ impl Default for PrecompPred {
     fn default() -> Self {
         Self {
             min_z: 0.0, max_z: 0.0, hard_r: 0.0, hard_r_sq: 0.0,
-            dyn_buf: 0.0, dyn_buf_sq: 0.0, near_r: 0.0, stop_r: 0.0, stop_r_sq: 0.0,
+            dyn_buf: 0.0, dyn_buf_sq: 0.0, near_r: 0.0, inv_near_span: 1.0 / 0.08, stop_r: 0.0, stop_r_sq: 0.0,
             tube_r: 0.0, tube_r_sq: 0.0, tube_cull_r_sq: 0.0, inv_tube_r: 0.0, inv_rlen: 0.0,
             broad_cull_sq: 0.0, broad_cull_early_sq: 0.0, rdx: 0.0, rdy: 0.0, inv_rlen_sq: 0.0,
             has_tube: false, init_sep_sq: f64::INFINITY,

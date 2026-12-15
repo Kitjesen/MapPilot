@@ -477,7 +477,7 @@ fn eval_cached_pred<const RELAXED_DYN: bool>(
         let pen = (pred.dyn_buf - d_dyn) * (1.0 / 0.42);
         delta += 22.0 * pen * pen * DT;
         if d_dyn < pred.near_r {
-            let npen = (pred.near_r - d_dyn) * (1.0 / 0.08);
+            let npen = (pred.near_r - d_dyn) * pred.inv_near_span;
             delta += 60.0 * npen * npen * DT;
         }
     }
@@ -815,6 +815,9 @@ impl Mppi3dController {
             slot.dyn_buf = dyn_buf;
             slot.dyn_buf_sq = dyn_buf * dyn_buf;
             slot.near_r = hard_r + 0.08 + 0.5 * age_pad + 0.55 * cp_pad;
+            // Normalize only the conformal expansion so stale-sensor `age_pad`
+            // keeps its steep near-field penalty while `cp_pad` widens smoothly.
+            slot.inv_near_span = 1.0 / (0.08 + 0.55 * cp_pad);
             slot.stop_r = stop_r;
             slot.stop_r_sq = stop_r * stop_r;
             slot.tube_r = tube_r;
