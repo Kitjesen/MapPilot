@@ -1247,7 +1247,7 @@ class NativeEvidence:
         traversability = _load_json(traversability_path)
         if nav:
             self.samples += 1
-            if collect_motion_health or self.last_nav is None or bool(nav.get("has_odom")):
+            if collect_motion_health or not self.last_nav or nav.get("has_odom") is not False:
                 self.last_nav = nav
             self.plan_accepted = self.plan_accepted or bool((nav.get("last_plan") or {}).get("accepted"))
             self.local_path_found = self.local_path_found or bool((nav.get("last_local") or {}).get("path_found"))
@@ -4294,7 +4294,7 @@ def _terminal_driver_stop_evidence(
 
 def _component_native_environment(manifest: Mapping[str, Any]) -> dict[str, str]:
     """Match the nav Product's collision-only Mapd and explicit body envelope."""
-    environment = {"LINGTU_MAPD_EXTENDED_LAYERS": "0"}
+    environment = {"LINGTU_MAPD_EAGER_LAYERS": "0"}
     geometry = manifest.get("collision_geometry")
     if not geometry:
         return environment

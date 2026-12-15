@@ -278,7 +278,7 @@ def workbench_tools(gw, *, client_id: str = "web"):
                 return result
             if name == "preview_navigation":
                 result = ControlCommandService(gw).preview_plan(PlanPreviewRequest(
-                    x=args["x"], y=args["y"], z=args.get("z", 0.0),
+                    x=args["x"], y=args["y"], z=args.get("z"),
                     acceptance_radius_m=args.get("acceptance_radius_m"),
                 ))
                 return result
@@ -288,7 +288,7 @@ def workbench_tools(gw, *, client_id: str = "web"):
                 bind_agent_task(task_id=task_id, request_id=request_id, run_id=run_id,
                                 conversation_id=conversation_id, turn_id=turn_id, kind="navigation")
                 body = GoalRequest(
-                    x=args["x"], y=args["y"], z=args.get("z", 0.0), yaw=args.get("yaw"),
+                    x=args["x"], y=args["y"], z=args.get("z"), yaw=args.get("yaw"),
                     acceptance_radius_m=args.get("acceptance_radius_m"),
                     max_speed_mps=args.get("max_speed_mps"), source="api", target_type="coordinate",
                     instruction="Agent native navigation", client_id=client_id,

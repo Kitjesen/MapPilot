@@ -450,6 +450,72 @@ pub fn sync_tree(root: &Path) {
     sync_path_best_effort(root);
 }
 
+/// Hard-links a regular file on the same filesystem, falling back to a full copy across filesystems.
+pub fn hard_link_or_copy_file(src: &Path, dst: &Path) -> Result<(), String> {
+    if fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, dst)
+        .map(|_| ())
+        .map_err(|e| format!("failed to copy {}: {e}", src.display()))
+}
+
+/// Moves a file via same-FS `rename`, falling back to `copy` across filesystems.
+pub fn move_or_copy_file(src: &Path, dst: &Path) -> Result<(), String> {
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, dst)
+        .map(|_| ())
+        .map_err(|e| format!("failed to stage {}: {e}", src.display()))
+}
+
+/// Moves a directory via same-FS `rename`, falling back to recursive copy across filesystems.
+pub fn move_or_copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    copy_dir_recursive(src, dst)
+}
+
+/// Stages an isolated capture work directory: skips control/stale-chunk dirs and hard-links
+/// immutable `patches/` files on the same filesystem (with automatic copy fallback).
+pub fn copy_capture_dir_for_work(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_capture_dir_inner(src, dst, false)
+}
+
+fn copy_capture_dir_inner(src: &Path, dst: &Path, link_files: bool) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("failed to read {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        if name == ".builds" || name == ".save_lock" || name == ".chunks" {
+            continue;
+        }
+        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        if file_type.is_symlink() {
+            return Err(format!(
+                "symlinks are not allowed in map snapshots: {}",
+                entry.path().display()
+            ));
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        if file_type.is_dir() {
+            let child_link = link_files || name == "patches";
+            copy_capture_dir_inner(&src_path, &dst_path, child_link)?;
+        } else if file_type.is_file() {
+            if link_files {
+                hard_link_or_copy_file(&src_path, &dst_path)?;
+            } else {
+                fs::copy(&src_path, &dst_path)
+                    .map_err(|e| format!("failed to copy {}: {e}", src_path.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Copies regular files and subdirectories recursively, rejecting symlinks and skipping control dirs.
 pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("failed to create {}: {e}", dst.display()))?;

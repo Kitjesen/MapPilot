@@ -172,12 +172,28 @@ class YOLOEDetector(DetectorBase):
 
             if boxes is not None and len(boxes) > 0:
                 h, w = rgb.shape[:2]
+                # Batch GPU->CPU transfers once per frame instead of syncing per detection.
+                n_boxes = len(boxes)
+                xyxy_batch = boxes.xyxy.cpu().numpy() if hasattr(boxes, "xyxy") else None
+                conf_batch = boxes.conf.cpu().numpy() if hasattr(boxes, "conf") else None
+                cls_batch = boxes.cls.cpu().numpy() if hasattr(boxes, "cls") else None
+                masks_batch = (
+                    masks.data.cpu().numpy()
+                    if masks is not None and hasattr(masks, "data")
+                    else None
+                )
+                cv2_mod = None
 
-                for i in range(len(boxes)):
-                    box = boxes[i]
-                    xyxy = box.xyxy[0].cpu().numpy()
-                    conf = float(box.conf[0])
-                    cls_id = int(box.cls[0])
+                for i in range(n_boxes):
+                    if xyxy_batch is not None and conf_batch is not None and cls_batch is not None:
+                        xyxy = xyxy_batch[i]
+                        conf = float(conf_batch[i])
+                        cls_id = int(cls_batch[i])
+                    else:
+                        box = boxes[i]
+                        xyxy = box.xyxy[0].cpu().numpy()
+                        conf = float(box.conf[0])
+                        cls_id = int(box.cls[0])
 
                     if self._open_vocabulary:
                         label = classes[cls_id] if cls_id < len(classes) else f"class_{cls_id}"
@@ -193,12 +209,17 @@ class YOLOEDetector(DetectorBase):
 
                     instance_mask = None
                     if masks is not None and i < len(masks):
-                        raw_mask = masks[i].data[0].cpu().numpy()
+                        raw_mask = (
+                            masks_batch[i]
+                            if masks_batch is not None and i < len(masks_batch)
+                            else masks[i].data[0].cpu().numpy()
+                        )
                         if raw_mask.shape != (h, w):
-                            import cv2
-                            raw_mask = cv2.resize(
+                            if cv2_mod is None:
+                                import cv2 as cv2_mod
+                            raw_mask = cv2_mod.resize(
                                 raw_mask.astype(np.float32), (w, h),
-                                interpolation=cv2.INTER_NEAREST,
+                                interpolation=cv2_mod.INTER_NEAREST,
                             )
                         instance_mask = raw_mask > 0.5
 

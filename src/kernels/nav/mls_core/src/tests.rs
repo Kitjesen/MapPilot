@@ -3734,3 +3734,213 @@ fn coarse_res_rejects_same_layer_curb() {
         assert!((wp.point.z - (0.21 + sh)).abs() < 0.05, "unexpected elevation {:?}", wp.point);
     }
 }
+
+// P2-4: plan_route pads no_go_regions by body_offset_m (matching verify.rs / ScanGrid::no_go_pose)
+// without narrowing physical doorways or axial ext_regions.
+#[test]
+fn nogo_respects_body_offset() {
+    let res = 0.20;
+    let mut occupied = Vec::new();
+    for x in -10_i32..=10 {
+        for y in -10_i32..=10 {
+            occupied.push(SurfaceCell::new(x, y, 0));
+        }
+    }
+    let mut cfg = session::default_planner_config();
+    cfg.robot_radius = 0.25;
+    cfg.body_offset_m = 0.19;
+    cfg.support_height_m = 0.35;
+    cfg.body_clearance_below_m = 0.10;
+    cfg.body_clearance_above_m = 0.24;
+    let (state, bounds) = planner_state_from_cells(occupied, Vec::new(), &cfg, res);
+    let no_go = [LtMlsMetricRegion {
+        min: LtMlsPoint { x: -0.20, y: -0.20, z: 0.0 },
+        max: LtMlsPoint { x: 0.20, y: 0.20, z: 1.0 },
+    }];
+    let reach = cfg.robot_radius + cfg.body_offset_m;
+
+    // Planned route around the centered no-go box must stay clear by full robot_radius + body_offset_m.
+    let (route, meta) = planner::plan_route(
+        &state,
+        &cfg,
+        res,
+        bounds,
+        pt_pose(-1.40, 0.0, 0.20 + cfg.support_height_m),
+        pt_pose(1.40, 0.0, 0.20 + cfg.support_height_m),
+        &no_go,
+        &[],
+        || false,
+    )
+    .expect("plan_route succeeds");
+    assert_eq!(meta.outcome, planner::LT_MLS_OUTCOME_FOUND);
+    for wp in &route {
+        let dx = (no_go[0].min.x - wp.point.x).max(0.0).max(wp.point.x - no_go[0].max.x);
+        let dy = (no_go[0].min.y - wp.point.y).max(0.0).max(wp.point.y - no_go[0].max.y);
+        assert!(
+            dx.max(dy) >= reach - 1e-4,
+            "waypoint {:?} breached robot_radius + body_offset_m ({reach:.2}) of no-go zone",
+            wp.point
+        );
+    }
+
+    // Start pose at 0.35 m from no-go box (> robot_radius 0.25, < reach 0.44) must fail start attach.
+    let (blocked_route, blocked_meta) = planner::plan_route(
+        &state,
+        &cfg,
+        res,
+        bounds,
+        pt_pose(-0.55, 0.0, 0.20 + cfg.support_height_m),
+        pt_pose(1.40, 0.0, 0.20 + cfg.support_height_m),
+        &no_go,
+        &[],
+        || false,
+    )
+    .expect("plan_route returns blocked meta");
+    assert!(blocked_route.is_empty());
+    assert_eq!(blocked_meta.outcome, planner::LT_MLS_OUTCOME_EXHAUSTED);
+    assert_eq!(
+        blocked_meta.start_failure,
+        planner::LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY
+    );
+}
+
+#[test]
+#[ignore]
+fn bench_lane2_mls() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let scfg = SurfaceConfig {
+        clearance_cells: 4,
+        closing_passes: 0,
+        closing_radius_cells: 0.0,
+    };
+    let gcfg = GraphConfig {
+        node_spacing_cells: 3,
+        max_link_cells: 6,
+        wall_clearance_cells: 1,
+        wall_buffer_cells: 2,
+        wall_buffer_weight: 0.5,
+        step_penalty_weight: 4.0,
+        max_slope: 0.0,
+        max_step_cells: 1,
+        horizontal_hop_cells: 1,
+    };
+
+    // 160x160 two-floor building with perimeter + interior walls (~65k occupied cells).
+    let mut occ = Vec::with_capacity(70_000);
+    for x in 0..160 {
+        for y in 0..160 {
+            occ.push(SurfaceCell::new(x, y, 0));
+            if x >= 80 {
+                occ.push(SurfaceCell::new(x, y, 12));
+            }
+            if x == 0 || y == 0 || x == 159 || y == 159 || (x == 80 && (y < 60 || y > 100)) {
+                for z in 1..=6 {
+                    occ.push(SurfaceCell::new(x, y, z));
+                }
+            }
+        }
+    }
+    let mut state = PlannerState::new(occ.clone(), Vec::new(), scfg, gcfg);
+    let qcfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.31,
+        body_height: 0.74,
+        max_step: 0.23,
+        max_slope: 0.0,
+        z_tolerance: 0.45,
+        max_snap_cells: 4,
+        max_iterations: 200_000,
+        smooth: 1,
+    };
+    let start = LtMlsPose {
+        point: LtMlsPoint { x: 1.5, y: 16.0, z: 0.2 },
+        yaw: 0.0,
+        has_yaw: 0,
+    };
+    let goal = LtMlsPose {
+        point: LtMlsPoint { x: 30.5, y: 16.0, z: 0.2 },
+        yaw: 0.0,
+        has_yaw: 0,
+    };
+    let _ = state.query_ground(start, goal, qcfg, &[], || false).expect("warmup");
+
+    // 1. Incremental update_region (10 small 5x5 dynamic-obstacle patches with active geometry_index).
+    let t0 = Instant::now();
+    for iter in 0..10 {
+        let bx = 30 + (iter % 5) * 6;
+        let by = 40 + (iter / 5) * 6;
+        let region = RegionBounds::new(bx, bx + 4, by, by + 4, 0, 8);
+        let mut repl = Vec::new();
+        for x in bx..=bx + 4 {
+            for y in by..=by + 4 {
+                repl.push(SurfaceCell::new(x, y, 0));
+                if iter % 2 == 0 && x == bx + 2 && y == by + 2 {
+                    for z in 1..=4 {
+                        repl.push(SurfaceCell::new(x, y, z));
+                    }
+                }
+            }
+        }
+        let rep = state.update_region(region, &repl, &[]).expect("update_region");
+        black_box(rep.surface_cells_rebuilt);
+    }
+    let update_ms = t0.elapsed().as_secs_f64() * 1e3 / 10.0;
+
+    // 2. Cache save + load round-trip on 160x160 state.
+    let cache_path = std::env::temp_dir().join(format!("lingtu_bench_mls_{}.bin", std::process::id()));
+    let profile = [0.20_f64, 0.31, 0.74, 0.23];
+    let cmeta = CacheMeta {
+        map_id: "bench_160",
+        content_epoch: 1,
+        frame_id: "map",
+        source_file_size: 1024,
+        source_mtime_ns: 99,
+        profile: &profile,
+    };
+    let t_save = Instant::now();
+    for _ in 0..5 {
+        crate::cache::save_to_file(&state, 1, &cache_path, &cmeta).expect("save cache");
+    }
+    let cache_save_ms = t_save.elapsed().as_secs_f64() * 1e3 / 5.0;
+    let t_load = Instant::now();
+    for _ in 0..5 {
+        let (loaded, _) = crate::cache::load_from_file(&cache_path, &cmeta).expect("load cache");
+        black_box(loaded.artifact.graph.nodes.len());
+    }
+    let cache_load_ms = t_load.elapsed().as_secs_f64() * 1e3 / 5.0;
+    let _ = std::fs::remove_file(&cache_path);
+
+    // 3. Long straight corridor ground_query smoothing (collinear pruning stress).
+    let gcfg_dense = GraphConfig {
+        node_spacing_cells: 1,
+        max_link_cells: 1,
+        ..gcfg
+    };
+    let mut corr = Vec::with_capacity(600 * 7);
+    for x in 0..600 {
+        for y in 0..7 {
+            corr.push(SurfaceCell::new(x, y, 0));
+            if y == 0 || y == 6 {
+                for z in 1..=4 {
+                    corr.push(SurfaceCell::new(x, y, z));
+                }
+            }
+        }
+    }
+    let corr_state = PlannerState::new(corr, Vec::new(), scfg, gcfg_dense);
+    let cs = LtMlsPose { point: LtMlsPoint { x: 0.7, y: 0.7, z: 0.2 }, yaw: 0.0, has_yaw: 0 };
+    let cg = LtMlsPose { point: LtMlsPoint { x: 119.1, y: 0.7, z: 0.2 }, yaw: 0.0, has_yaw: 0 };
+    let _ = corr_state.query_ground(cs, cg, qcfg, &[], || false).expect("corr warmup");
+    let t_corr = Instant::now();
+    for _ in 0..10 {
+        let r = corr_state.query_ground(cs, cg, qcfg, &[], || false).expect("corr route");
+        black_box(r.len());
+    }
+    let corr_smooth_ms = t_corr.elapsed().as_secs_f64() * 1e3 / 10.0;
+
+    println!(
+        "[LANE2_BENCH mls_core] update_region_5x5={update_ms:.3}ms | cache_save={cache_save_ms:.3}ms | cache_load={cache_load_ms:.3}ms | corr_smooth_600={corr_smooth_ms:.3}ms"
+    );
+}

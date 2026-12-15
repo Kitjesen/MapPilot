@@ -21,6 +21,21 @@ def _status(counts: dict[str, int]) -> str:
     return next(iter(counts), "unknown") if len(counts) <= 1 else "partial"
 
 
+def _unique_grid_axis(start: int, stop: int, side: int) -> list[int]:
+    """Return sorted unique rounded integer grid coordinates matching linspace(start, stop, side)."""
+    if side <= 1 or start == stop:
+        return [int(start)]
+    step = (stop - start) / (side - 1)
+    out: list[int] = []
+    prev = -1
+    for i in range(side):
+        val = int(round(start + i * step))
+        if val != prev:
+            out.append(val)
+            prev = val
+    return out
+
+
 def reference_points(
     depth_m: np.ndarray,
     intrinsics: np.ndarray,
@@ -35,13 +50,45 @@ def reference_points(
     height, width = depth_m.shape
     if not (0 <= x0 <= x1 < width and 0 <= y0 <= y1 < height):
         raise ValueError("reference patch must lie inside the depth image")
-    u, v = np.meshgrid(np.linspace(x0, x1, side).round().astype(int), np.linspace(y0, y1, side).round().astype(int))
-    uv = np.unique(np.column_stack((v.ravel(), u.ravel())), axis=0)
-    v, u = uv.T
-    z = depth_m[v, u] * scale
-    valid = np.isfinite(z) & (z > 0)
-    rays = np.column_stack((u[valid], v[valid], np.ones(valid.sum()))) @ np.linalg.inv(intrinsics).T
-    world: np.ndarray = (rays * z[valid, None]) @ map_from_camera[:3, :3].T + map_from_camera[:3, 3]
+
+    u_uniq = _unique_grid_axis(x0, x1, side)
+    v_uniq = _unique_grid_axis(y0, y1, side)
+    nu = len(u_uniq)
+    nv = len(v_uniq)
+    z_grid = depth_m[np.ix_(v_uniq, u_uniq)]
+    if scale != 1.0:
+        z_flat = np.asarray(z_grid, dtype=np.float64).ravel() * scale
+    else:
+        z_flat = np.asarray(z_grid, dtype=np.float64).ravel()
+    valid = np.isfinite(z_flat) & (z_flat > 0.0)
+    if not np.any(valid):
+        return np.empty((0, 3), dtype=np.float64)
+
+    u_arr = np.tile(np.asarray(u_uniq, dtype=np.float64), nv)[valid]
+    v_arr = np.repeat(np.asarray(v_uniq, dtype=np.float64), nu)[valid]
+    zz = z_flat[valid]
+
+    # Analytical pinhole inverse avoids np.linalg.inv(K) per patch.
+    if (
+        intrinsics[0, 1] == 0.0
+        and intrinsics[1, 0] == 0.0
+        and intrinsics[2, 0] == 0.0
+        and intrinsics[2, 1] == 0.0
+        and intrinsics[2, 2] == 1.0
+    ):
+        fx = float(intrinsics[0, 0])
+        fy = float(intrinsics[1, 1])
+        cx = float(intrinsics[0, 2])
+        cy = float(intrinsics[1, 2])
+        cam = np.empty((zz.shape[0], 3), dtype=np.float64)
+        cam[:, 0] = (u_arr - cx) * (zz / fx)
+        cam[:, 1] = (v_arr - cy) * (zz / fy)
+        cam[:, 2] = zz
+    else:
+        rays = np.column_stack((u_arr, v_arr, np.ones(zz.shape[0]))) @ np.linalg.inv(intrinsics).T
+        cam = rays * zz[:, None]
+
+    world: np.ndarray = cam @ map_from_camera[:3, :3].T + map_from_camera[:3, 3]
     return world
 
 

@@ -2316,7 +2316,30 @@ async fn navigation_tasks_plan_directed_and_map_operations() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cancelled["state"], "CANCELLED");
 
-    // 3. Directed exploration.
+    // 3. Directed exploration requires an active exploration run and forwards its identity.
+    let (st, idle_dir) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/explore/directed",
+        &[],
+        Some(json!({"x": 5.0, "y": -2.0, "ttl_s": 20.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(idle_dir["error"], "exploration_not_active");
+
+    let (st, exp_started) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/exploration/start",
+        &[],
+        Some(json!({"route": "live"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let active_run_id = exp_started["run_id"].as_str().unwrap().to_owned();
+    assert!(!active_run_id.is_empty());
+
     let (st, dir_resp) = http_json(
         srv.addr,
         Method::POST,
@@ -2336,6 +2359,11 @@ async fn navigation_tasks_plan_directed_and_map_operations() {
     assert_eq!(directed.len(), 2);
     assert_eq!(directed[0], Some((5.0, -2.0, 20.0)));
     assert_eq!(directed[1], None);
+    let dir_ids = srv.mock.recorded_directed_identities();
+    assert_eq!(dir_ids[0].0, active_run_id);
+    assert!(!dir_ids[0].1.is_empty());
+    assert_eq!(dir_ids[1].0, active_run_id);
+    assert_eq!(dir_ids[1].1, dir_ids[0].1);
 
     // 4. Global map points (JSON + PCLD v2 binary).
     srv.state
@@ -5962,4 +5990,333 @@ async fn recording_history_routes_work() {
         assert_eq!(st, StatusCode::CONFLICT, "active {sub} must reject with 409: {err}");
         assert_eq!(err["code"], "recording_not_terminal");
     }
+}
+
+// Verifies P0-2: E-STOP hits navd immediately without waiting for explore STOP, and sends
+// explore STOP asynchronously with the active exploration_run_id and product_session_id.
+#[tokio::test]
+async fn estop_navd_first_explore_async() {
+    use lingtu_zenoh_bus::generated::enums;
+
+    let srv = spawn_server("estop_order", |_, _| {}).await;
+    {
+        let mut tel = srv.state.telemetry.write();
+        tel.exploration.active = true;
+        tel.exploration.run_id = "run-stair-42".to_owned();
+        tel.exploration.product_session_id = "sess-stair-9".to_owned();
+        tel.exploration.state = "running".to_owned();
+    }
+    // Simulate a slow/unresponsive explore daemon (400 ms) that must not delay navd E-STOP.
+    srv.mock.set_explore_stop_delay(Some(Duration::from_millis(400)));
+
+    let started = std::time::Instant::now();
+    let (st, res) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/safety/estop",
+        &[],
+        Some(json!({"reason": "stair_emergency"})),
+    )
+    .await;
+    let estop_elapsed = started.elapsed();
+
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["estop_latched"], true);
+    assert!(
+        estop_elapsed < Duration::from_millis(300),
+        "E-STOP waited for slow explore STOP ({estop_elapsed:?})"
+    );
+
+    let estop_tag = format!("nav:{}", enums::NavigationCommandKind::ESTOP);
+    assert_eq!(
+        srv.mock.recorded_command_timeline().first().map(String::as_str),
+        Some(estop_tag.as_str()),
+        "navd E-STOP must be dispatched before explore STOP"
+    );
+
+    assert!(
+        wait_until(1500, || !srv.mock.recorded_explore_stops().is_empty()).await,
+        "async explore STOP was not dispatched"
+    );
+    let stops = srv.mock.recorded_explore_stops();
+    assert_eq!(
+        stops[0],
+        (
+            "run-stair-42".to_owned(),
+            "sess-stair-9".to_owned(),
+            "stair_emergency".to_owned(),
+        )
+    );
+    let timeline = srv.mock.recorded_command_timeline();
+    let nav_idx = timeline.iter().position(|e| e == &estop_tag).unwrap();
+    let exp_idx = timeline
+        .iter()
+        .position(|e| e == "explore_stop:run-stair-42")
+        .unwrap();
+    assert!(nav_idx < exp_idx, "expected navd E-STOP before explore STOP: {timeline:?}");
+}
+
+// Verifies 2D REST goal/preview requests that omit `z` inherit live robot odom.z instead of
+// sending `z = 0.0` (which would sit below the floor on Go2/Thunder mapless navigation).
+#[tokio::test]
+async fn goal_omitted_z_uses_live_odom() {
+    let srv = spawn_server("goal_2d_z", |_, _| {}).await;
+    {
+        let mut tel = srv.state.telemetry.write();
+        tel.odom.z = 0.35;
+        tel.odom.updated_at = Some(std::time::Instant::now());
+    }
+
+    let (st, res_2d) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/goal",
+        &[],
+        Some(json!({"x": 2.0, "y": 0.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res_2d["goal"]["z"], 0.35);
+
+    let (st, res_3d) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/goal",
+        &[],
+        Some(json!({"x": 2.0, "y": 0.0, "z": 1.15})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res_3d["goal"]["z"], 1.15);
+
+    let goals = srv.mock.recorded_goals();
+    assert!((goals[0].z - 0.35).abs() < 1e-6);
+    assert!((goals[1].z - 1.15).abs() < 1e-6);
+}
+
+// Verifies P0-2: exploration START sends pre-generated run_id + product_session_id,
+// STOP/directed-clear reject with 409 without clearing active state when backend rejects.
+#[tokio::test]
+async fn explore_lifecycle_ids_and_acks() {
+    let srv = spawn_server("explore_p02", |_, _| {}).await;
+
+    let (st, started) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/exploration/start",
+        &[],
+        Some(json!({"route": "live"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let run_id = started["run_id"].as_str().unwrap().to_owned();
+    let sess_id = started["product_session_id"].as_str().unwrap().to_owned();
+    assert!(run_id.starts_with("exp-"));
+    assert!(!sess_id.is_empty());
+    let starts = srv.mock.recorded_explore_starts();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].0, run_id);
+    assert_eq!(starts[0].1, sess_id);
+
+    // Directed clear rejection must return 409 instead of faking cleared=true.
+    srv.mock.set_fail_directed_clear(true);
+    let (st, clr_rej) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/explore/directed/clear",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(clr_rej["error"], "directed_clear_rejected");
+
+    // STOP rejection must return 409 and preserve active=true.
+    srv.mock.set_fail_explore_stop(true);
+    let (st, stop_rej) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/exploration/stop",
+        &[],
+        Some(json!({"reason": "operator_cancel"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(stop_rej["error"], "exploration_stop_rejected");
+    assert!(srv.state.telemetry.read().exploration.active);
+
+    // Accepted STOP clears active state and sends matching IDs.
+    srv.mock.set_fail_explore_stop(false);
+    let (st, stop_ok) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/exploration/stop",
+        &[],
+        Some(json!({"reason": "operator_cancel"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(stop_ok["active"], false);
+    assert!(!srv.state.telemetry.read().exploration.active);
+    let stops = srv.mock.recorded_explore_stops();
+    assert_eq!(stops.len(), 2);
+    assert_eq!(stops[1].0, run_id);
+    assert_eq!(stops[1].1, sess_id);
+}
+
+// Verifies P1-15(2): SaveMap status query error fails closed with HTTP 503.
+#[tokio::test]
+async fn save_map_query_error_returns_503() {
+    let srv = spawn_server("savemap_503", |_, ws| {
+        let dir = ws.maps_dir.join("office");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("map.pcd"), "VERSION 0.7\n").unwrap();
+    })
+    .await;
+    srv.mock.set_fail_save_map_query(true);
+
+    let (st, sw) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "map"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(sw["error"], "map_save_status_unavailable");
+
+    let (st, del) =
+        http_json(srv.addr, Method::DELETE, "/api/v1/maps/office", &[], None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(del["error"], "map_save_status_unavailable");
+}
+
+// Verifies P1-15(4): X-Operator-Id satisfies active control lease across lease-checked routes.
+#[tokio::test]
+async fn operator_id_satisfies_lease() {
+    let srv = spawn_server("op_lease", |_, _| {}).await;
+    let (st, lease) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/lease",
+        &[],
+        Some(json!({"action": "acquire", "client_id": "web-op", "ttl": 30.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(lease["holder"], "web-op");
+
+    // Missing header is rejected with 403.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "map"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // X-Operator-Id satisfies lease on mode/switch, goal, commands/motion, and inspection/tasks.
+    let op_hdr = [("x-operator-id", "web-op")];
+    let (st, sw) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &op_hdr,
+        Some(json!({"mode": "map"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sw["mode"], "map");
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/goal",
+        &op_hdr,
+        Some(json!({"x": 1.0, "y": 2.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/commands/motion",
+        &op_hdr,
+        Some(json!({"vx": 0.2, "vy": 0.0, "wz": 0.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Inspection task route should pass lease check (400/404 for unknown route, NOT 403).
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/tasks",
+        &op_hdr,
+        Some(json!({"route_id": "missing_route"})),
+    )
+    .await;
+    assert_ne!(st, StatusCode::FORBIDDEN);
+}
+
+// Verifies P1-15(1): inspection route points omitting z inherit live robot odom.z.
+#[tokio::test]
+async fn inspection_omitted_z_uses_odom() {
+    let srv = spawn_server("insp_z", |_, _| {}).await;
+    {
+        let mut tel = srv.state.telemetry.write();
+        tel.odom.z = 2.4;
+        tel.odom.updated_at = Some(std::time::Instant::now());
+    }
+    let (st, res) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/routes",
+        &[],
+        Some(json!({
+            "id": "r_upper",
+            "map_id": "office",
+            "points": [
+                {"id": "p1", "x": 1.0, "y": 2.0},
+                {"id": "p2", "x": 3.0, "y": 4.0, "z": 0.0}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pts = res["route"]["points"].as_array().unwrap();
+    assert!((pts[0]["z"].as_f64().unwrap() - 2.4).abs() < 1e-6);
+    assert!((pts[1]["z"].as_f64().unwrap() - 0.0).abs() < 1e-6);
+}
+
+// Verifies P2-3: person following is blocked in raw teleop mode (matching Python Gateway).
+#[tokio::test]
+async fn follow_blocked_in_raw_teleop() {
+    let srv = spawn_server("follow_raw_teleop", |_, _| {}).await;
+    srv.state.follow.set_capabilities(true, false, false, false);
+    let (st, sw) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "teleop", "teleop_avoid": false})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sw["mode"], "teleop");
+
+    let (st, blocked) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/visual_servo",
+        &[],
+        Some(json!({"mode": "follow", "target": "person", "request_id": "req-teleop-blk"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(blocked["error"], "follow_blocked_in_teleop_mode");
 }

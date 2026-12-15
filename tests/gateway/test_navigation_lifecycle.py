@@ -297,3 +297,26 @@ def test_task_query_never_infers_terminal_state_from_ledger_summary() -> None:
     assert result["reason"] == "native_task_status_not_observed"
     assert result["status"] is None
     assert gateway.events == []
+
+
+# Omitted z resolves to live odom.z, while explicit z=0.0 is preserved.
+def test_omitted_z_uses_live_odom() -> None:
+    from types import SimpleNamespace
+
+    from gateway.navigation.goals import construct_goal_from_request, resolve_goal_z
+    from gateway.schemas import ClickNavRequest, GoalRequest, PlanPreviewRequest
+
+    gw = SimpleNamespace(_odom={"z": 1.42})
+    assert resolve_goal_z(gw, None) == pytest.approx(1.42)
+    assert resolve_goal_z(gw, 0.0) == 0.0
+    assert resolve_goal_z(SimpleNamespace(_odom=None), None) == 0.0
+
+    for cls in (GoalRequest, ClickNavRequest):
+        omitted = cls(x=1.0, y=2.0)
+        assert omitted.z is None
+        assert construct_goal_from_request(omitted, gw=gw).z == pytest.approx(1.42)
+        explicit = cls(x=1.0, y=2.0, z=0.0)
+        assert construct_goal_from_request(explicit, gw=gw).z == 0.0
+
+    preview = PlanPreviewRequest(x=1.0, y=2.0)
+    assert preview.z is None

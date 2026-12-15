@@ -35,7 +35,10 @@ async fn metrics_middleware(
 }
 
 async fn fallback_static(State(state): State<Arc<GatewayState>>, req: Request) -> Response {
-    state.static_ui.serve(req.method(), req.uri()).await
+    state
+        .static_ui
+        .serve_with_headers(req.method(), req.uri(), req.headers())
+        .await
 }
 
 pub fn build_router(state: Arc<GatewayState>) -> Router {

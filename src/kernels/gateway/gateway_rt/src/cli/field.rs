@@ -8,6 +8,9 @@ const TARGET: &str = "lt-stack.target";
 pub trait Runner {
     fn stop_motion(&self) -> Result<()>;
     fn active(&self, unit: &str) -> Result<bool>;
+    fn active_batch(&self, units: &[String]) -> Result<Vec<bool>> {
+        units.iter().map(|u| self.active(u)).collect()
+    }
     fn change(&self, verb: &str, units: &[String]) -> Result<()>;
 }
 pub struct Systemctl;
@@ -42,6 +45,31 @@ impl Runner for Systemctl {
                 String::from_utf8_lossy(&out.stderr)
             ),
         }
+    }
+    fn active_batch(&self, units: &[String]) -> Result<Vec<bool>> {
+        if units.is_empty() {
+            return Ok(Vec::new());
+        }
+        let out = self.run("is-active", units)?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
+        if !matches!(out.status.code(), Some(0 | 3 | 4)) || lines.len() != units.len() {
+            bail!(
+                "cannot determine unit states ({}): {} {}",
+                units.join(" "),
+                stdout,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let mut states = Vec::with_capacity(units.len());
+        for (unit, line) in units.iter().zip(lines) {
+            match line {
+                "active" => states.push(true),
+                "inactive" | "failed" | "unknown" => states.push(false),
+                other => bail!("cannot determine {unit} state: {other}"),
+            }
+        }
+        Ok(states)
     }
     fn change(&self, verb: &str, units: &[String]) -> Result<()> {
         let out = self.run(verb, units)?;
@@ -226,11 +254,16 @@ impl<R: Runner> Field<'_, R> {
             self.runner.stop_motion()?;
         }
         self.runner.change("stop", &[TARGET.into()])?;
-        // PartOf handles an active target. Also clean up independently started units.
-        for unit in deploy.stop_before_start.iter().map(String::as_str) {
-            if self.runner.active(unit)? {
-                self.runner.change("stop", &[unit.into()])?;
-            }
+        // PartOf handles an active target. Also clean up independently started units in one check.
+        let active_flags = self.runner.active_batch(&deploy.stop_before_start)?;
+        let active_units: Vec<String> = deploy
+            .stop_before_start
+            .iter()
+            .zip(active_flags)
+            .filter_map(|(u, active)| active.then(|| u.clone()))
+            .collect();
+        if !active_units.is_empty() {
+            self.runner.change("stop", &active_units)?;
         }
         for path in [
             self.args.session.join("session.env"),
@@ -312,19 +345,26 @@ impl<R: Runner> Field<'_, R> {
         }
         if up {
             // Do not replace calibration or an already running stack's session parameters.
+            let stack_check = [TARGET.to_owned(), "lt-nav.service".to_owned()];
+            let stack_active = self.runner.active_batch(&stack_check)?;
             ensure!(
-                !self.runner.active(TARGET)? && !self.runner.active("lt-nav.service")?,
+                !stack_active[0] && !stack_active[1],
                 "stack already running; use mode, or down before changing profile"
             );
             ensure!(
                 !a.session.join("session.env").exists() && !a.current.try_exists()?,
                 "existing session.env; run down before replacing the session"
             );
-            for unit in deploy.conflicts.iter().chain(&required).chain(&optional) {
-                ensure!(
-                    !self.runner.active(unit)?,
-                    "service already active outside stack: {unit}"
-                );
+            let pre_units: Vec<String> = deploy
+                .conflicts
+                .iter()
+                .chain(&required)
+                .chain(&optional)
+                .cloned()
+                .collect();
+            let pre_active = self.runner.active_batch(&pre_units)?;
+            for (unit, active) in pre_units.iter().zip(pre_active) {
+                ensure!(!active, "service already active outside stack: {unit}");
             }
             let record = self.write_session()?;
             let result: Result<()> = async {
@@ -363,11 +403,9 @@ impl<R: Runner> Field<'_, R> {
                     mode["mode"] == "teleop_avoid",
                     "Gateway is not in boot mode"
                 );
-                for unit in &required {
-                    ensure!(
-                        self.runner.active(unit)?,
-                        "required service inactive: {unit}"
-                    );
+                let req_active = self.runner.active_batch(&required)?;
+                for (unit, active) in required.iter().zip(req_active) {
+                    ensure!(active, "required service inactive: {unit}");
                 }
                 if let Some(record) = record {
                     let temp = a.current.with_extension("json.tmp");

@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use crate::http_util::{error_response, json_response, unix_now_s};
 use crate::proxy::forward_request;
 use crate::routes::maps::{load_pois_for_dir, read_active_map_file};
+use crate::routes::navigation::resolve_goal_z;
 use crate::state::{GatewayState, GoalDispatch, NavTaskRecord};
 
 /// Direct Rust robot tool executor wired onto `GatewayState` via `Weak` (zero IPC / zero Python).
@@ -32,6 +33,85 @@ impl GatewayToolExecutor {
         self.state
             .upgrade()
             .ok_or_else(|| "gateway state dropped".to_owned())
+    }
+
+    async fn dispatch_pose(
+        state: Arc<GatewayState>,
+        x: f64,
+        y: f64,
+        z: Option<f64>,
+        yaw: Option<f64>,
+    ) -> Result<Value, String> {
+        if !x.is_finite()
+            || !y.is_finite()
+            || z.is_some_and(|v| !v.is_finite())
+            || yaw.is_some_and(|v| !v.is_finite())
+        {
+            return Err("goal coordinates must be finite".to_owned());
+        }
+        if state.is_estop_latched() {
+            return Err("cannot navigate while E-stop is latched".to_owned());
+        }
+        let goal_z = resolve_goal_z(&state, z);
+        let task_id = format!("agent-goal-{}", uuid::Uuid::new_v4());
+        let dispatch = GoalDispatch {
+            x,
+            y,
+            z: goal_z,
+            yaw,
+            task_id: task_id.clone(),
+            acceptance_radius_m: 0.0,
+            max_speed_mps: 0.0,
+            continue_motion: false,
+        };
+        let backend = Arc::clone(&state.backend);
+        let dispatch_clone = dispatch.clone();
+        let outcome =
+            tokio::task::spawn_blocking(move || backend.send_nav_goal(&dispatch_clone))
+                .await
+                .map_err(|e| format!("nav task join failed: {e}"))??;
+        if !outcome.accepted {
+            return Err(format!("navigation goal rejected: {}", outcome.reason));
+        }
+        let now = unix_now_s();
+        {
+            let mut tel = state.telemetry.write();
+            tel.nav.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
+            tel.nav.active_task_id = outcome.task_id.clone();
+            tel.nav.active_request_id = outcome.request_id.clone();
+            tel.nav.goal = Some([x, y, goal_z, yaw.unwrap_or(0.0)]);
+            tel.nav.updated_at = Some(Instant::now());
+        }
+        {
+            let mut tasks = state.nav_tasks.write();
+            tasks.push(NavTaskRecord {
+                task_id: outcome.task_id.clone(),
+                request_id: outcome.request_id.clone(),
+                state: "EXECUTING".to_owned(),
+                goal: [x, y, goal_z, yaw.unwrap_or(0.0)],
+                acceptance_radius_m: 0.0,
+                max_speed_mps: 0.0,
+                created_at: now,
+                updated_at: now,
+                reason: outcome.reason.clone(),
+            });
+        }
+        state.runtime_logs.record(
+            &format!("Rust agent dispatched nav goal: {}", outcome.task_id),
+            "ok",
+            "agent",
+            &format!("({x:.2}, {y:.2}, {goal_z:.2})"),
+            "agent",
+        );
+        Ok(json!({
+            "ok": true,
+            "accepted": true,
+            "task_id": outcome.task_id,
+            "x": x,
+            "y": y,
+            "z": goal_z,
+            "yaw": yaw.unwrap_or(0.0),
+        }))
     }
 }
 
@@ -76,70 +156,7 @@ impl RobotToolExecutor for GatewayToolExecutor {
     ) -> BoxFuture<'_, Result<Value, String>> {
         Box::pin(async move {
             let state = self.upgrade()?;
-            if !x.is_finite() || !y.is_finite() || yaw.is_some_and(|v| !v.is_finite()) {
-                return Err("goal coordinates must be finite".to_owned());
-            }
-            if state.is_estop_latched() {
-                return Err("cannot navigate while E-stop is latched".to_owned());
-            }
-            let task_id = format!("agent-goal-{}", uuid::Uuid::new_v4());
-            let dispatch = GoalDispatch {
-                x,
-                y,
-                z: 0.0,
-                yaw,
-                task_id: task_id.clone(),
-                acceptance_radius_m: 0.0,
-                max_speed_mps: 0.0,
-                continue_motion: false,
-            };
-            let backend = Arc::clone(&state.backend);
-            let dispatch_clone = dispatch.clone();
-            let outcome =
-                tokio::task::spawn_blocking(move || backend.send_nav_goal(&dispatch_clone))
-                    .await
-                    .map_err(|e| format!("nav task join failed: {e}"))??;
-            if !outcome.accepted {
-                return Err(format!("navigation goal rejected: {}", outcome.reason));
-            }
-            let now = unix_now_s();
-            {
-                let mut tel = state.telemetry.write();
-                tel.nav.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
-                tel.nav.active_task_id = outcome.task_id.clone();
-                tel.nav.active_request_id = outcome.request_id.clone();
-                tel.nav.goal = Some([x, y, 0.0, yaw.unwrap_or(0.0)]);
-                tel.nav.updated_at = Some(Instant::now());
-            }
-            {
-                let mut tasks = state.nav_tasks.write();
-                tasks.push(NavTaskRecord {
-                    task_id: outcome.task_id.clone(),
-                    request_id: outcome.request_id.clone(),
-                    state: "EXECUTING".to_owned(),
-                    goal: [x, y, 0.0, yaw.unwrap_or(0.0)],
-                    acceptance_radius_m: 0.0,
-                    max_speed_mps: 0.0,
-                    created_at: now,
-                    updated_at: now,
-                    reason: outcome.reason.clone(),
-                });
-            }
-            state.runtime_logs.record(
-                &format!("Rust agent dispatched nav goal: {}", outcome.task_id),
-                "ok",
-                "agent",
-                &format!("({x:.2}, {y:.2})"),
-                "agent",
-            );
-            Ok(json!({
-                "ok": true,
-                "accepted": true,
-                "task_id": outcome.task_id,
-                "x": x,
-                "y": y,
-                "yaw": yaw.unwrap_or(0.0),
-            }))
+            Self::dispatch_pose(state, x, y, None, yaw).await
         })
     }
 
@@ -169,8 +186,7 @@ impl RobotToolExecutor for GatewayToolExecutor {
                     query, active_map, names
                 ));
             };
-            let mut res = self
-                .navigate_to_pose(poi.x, poi.y, Some(poi.yaw))
+            let mut res = Self::dispatch_pose(state, poi.x, poi.y, Some(poi.z), Some(poi.yaw))
                 .await?;
             if let Some(obj) = res.as_object_mut() {
                 obj.insert("poi_name".to_owned(), json!(poi.name));
@@ -184,18 +200,10 @@ impl RobotToolExecutor for GatewayToolExecutor {
         let reason_owned = reason.to_owned();
         Box::pin(async move {
             let state = self.upgrade()?;
-            if let Some((active_id, active_sess)) = state.follow.active_follow_ref() {
-                let _ = state
-                    .follow
-                    .cancel_follow_task(&active_id, &active_sess, &reason_owned, "")
-                    .await;
-            } else {
-                let _ = state.follow.stop_servo("", &state.session_id).await;
-            }
+            let explore_target = state.active_explore_identity();
             let backend = Arc::clone(&state.backend);
-            let run_id = state.telemetry.read().exploration.run_id.clone();
-            let sess_id = state.product_session_id.clone();
             let r = reason_owned.clone();
+            // Send navd STOP first so motion halts before Follow or Explore teardown waits.
             let outcome = tokio::task::spawn_blocking(move || {
                 let _ = backend.send_operator_sample(
                     "gateway-agent-stop",
@@ -208,18 +216,22 @@ impl RobotToolExecutor for GatewayToolExecutor {
                     false,
                     100,
                 );
-                let _ = backend.send_explore_command(
-                    enums::ExplorationCommandKind::STOP,
-                    &run_id,
-                    &sess_id,
-                    "",
-                    "",
-                    &r,
-                );
-                backend.send_nav_simple(enums::NavigationCommandKind::STOP, "", &r)
+                let nav_res = backend.send_nav_simple(enums::NavigationCommandKind::STOP, "", &r);
+                if let Some((run_id, sess_id)) = explore_target {
+                    let _ = backend.send_explore_stop(&run_id, &sess_id, &r);
+                }
+                nav_res
             })
             .await
             .map_err(|e| format!("stop task failed: {e}"))??;
+            if let Some((active_id, active_sess)) = state.follow.active_follow_ref() {
+                let _ = state
+                    .follow
+                    .cancel_follow_task(&active_id, &active_sess, &reason_owned, "")
+                    .await;
+            } else {
+                let _ = state.follow.stop_servo("", &state.session_id).await;
+            }
             Ok(json!({
                 "ok": true,
                 "accepted": outcome.accepted,
@@ -234,6 +246,9 @@ impl RobotToolExecutor for GatewayToolExecutor {
             let state = self.upgrade()?;
             if state.is_estop_latched() {
                 return Err("cannot start follow while E-stop is latched".to_owned());
+            }
+            if let Some(blocker) = state.mode_controller.follow_mode_blocker() {
+                return Err(blocker.to_owned());
             }
             let receipt = state
                 .follow
@@ -265,27 +280,29 @@ impl RobotToolExecutor for GatewayToolExecutor {
                 return Err("cannot start exploration while E-stop is latched".to_owned());
             }
             let run_id = format!("exp-run-{}", uuid::Uuid::new_v4().simple());
-            let sess_id = state.product_session_id.clone();
+            let product_session_id = state.product_session_id.clone();
             let run_c = run_id.clone();
+            let sess_c = product_session_id.clone();
             let backend = Arc::clone(&state.backend);
             let outcome = tokio::task::spawn_blocking(move || {
-                backend.send_explore_command(
-                    enums::ExplorationCommandKind::START,
-                    &run_c,
-                    &sess_id,
-                    "live",
-                    "",
-                    "rust_agent",
-                )
+                backend.send_explore_start(&run_c, &sess_c, "live", "", "rust_agent")
             })
             .await
             .map_err(|e| format!("explore task failed: {e}"))??;
             if outcome.accepted {
+                let effective_run_id = if outcome.task_id.is_empty() {
+                    run_id
+                } else {
+                    outcome.task_id
+                };
                 let mut tel = state.telemetry.write();
                 tel.exploration.active = true;
-                tel.exploration.run_id = run_id;
+                tel.exploration.run_id = effective_run_id;
+                tel.exploration.product_session_id = product_session_id;
                 tel.exploration.state = "running".to_owned();
-                tel.exploration.updated_at = Some(std::time::Instant::now());
+                tel.exploration.route = "live".to_owned();
+                tel.exploration.reason = outcome.reason.clone();
+                tel.exploration.updated_at = Some(Instant::now());
             }
             Ok(json!({
                 "ok": outcome.accepted,
@@ -299,19 +316,17 @@ impl RobotToolExecutor for GatewayToolExecutor {
         let reason = reason.to_owned();
         Box::pin(async move {
             let state = self.upgrade()?;
-            let run_id = state.telemetry.read().exploration.run_id.clone();
-            let sess_id = state.product_session_id.clone();
+            let Some((run_id, sess_id)) = state.active_explore_identity() else {
+                return Ok(json!({
+                    "ok": true,
+                    "accepted": true,
+                    "reason": "exploration_already_stopped",
+                }));
+            };
             let backend = Arc::clone(&state.backend);
             let r = reason.clone();
             let outcome = tokio::task::spawn_blocking(move || {
-                backend.send_explore_command(
-                    enums::ExplorationCommandKind::STOP,
-                    &run_id,
-                    &sess_id,
-                    "",
-                    "",
-                    &r,
-                )
+                backend.send_explore_stop(&run_id, &sess_id, &r)
             })
             .await
             .map_err(|e| format!("explore stop task failed: {e}"))??;
@@ -319,7 +334,8 @@ impl RobotToolExecutor for GatewayToolExecutor {
                 let mut tel = state.telemetry.write();
                 tel.exploration.active = false;
                 tel.exploration.state = "cancelled".to_owned();
-                tel.exploration.updated_at = Some(std::time::Instant::now());
+                tel.exploration.reason = outcome.reason.clone();
+                tel.exploration.updated_at = Some(Instant::now());
             }
             Ok(json!({
                 "ok": outcome.accepted,

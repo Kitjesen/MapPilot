@@ -49,6 +49,7 @@ pub struct LtlioFrontendConfig {
     pub imu_from_lidar_translation: [f64; 3],
     pub blind_m: f64,
     pub max_range_m: f64,
+    pub body_self_filter_box: Option<[f64; 6]>,
     pub point_filter_num: i32,
     pub skip_first: bool,
     pub check_livox_tag: bool,
@@ -107,6 +108,7 @@ impl Default for LtlioFrontendConfig {
             imu_from_lidar_translation: [0.0; 3],
             blind_m: 0.5,
             max_range_m: 100.0,
+            body_self_filter_box: None,
             point_filter_num: 1,
             skip_first: true,
             check_livox_tag: true,
@@ -257,6 +259,8 @@ fn elevator_phase_name(phase: i32) -> &'static str {
 
 pub struct LtlioFrontend {
     cfg: LtlioFrontendConfig,
+    r_bl: [[f64; 3]; 3],
+    t_bl: [f64; 3],
     imu: ImuProcess,
     ikd_map: IkdMap,
     match_cache: ScanMatchCache,
@@ -315,8 +319,12 @@ impl LtlioFrontend {
             ..ElevatorStatus::default()
         };
         let imu = ImuProcess::new(cfg.imu);
+        let r_bl = row_major_to_mat3(&cfg.imu_from_lidar_rotation);
+        let t_bl = cfg.imu_from_lidar_translation;
         Self {
             cfg,
+            r_bl,
+            t_bl,
             imu,
             ikd_map,
             match_cache: ScanMatchCache::new(),
@@ -358,8 +366,15 @@ impl LtlioFrontend {
 
     pub fn configure(&mut self, mut cfg: LtlioFrontendConfig) {
         Self::sync_elevator_flags(&mut cfg);
+        self.r_bl = row_major_to_mat3(&cfg.imu_from_lidar_rotation);
+        self.t_bl = cfg.imu_from_lidar_translation;
         self.cfg = cfg;
         self.reset();
+    }
+
+    pub fn set_body_from_lidar(&mut self, r_bl: [[f64; 3]; 3], t_bl: [f64; 3]) {
+        self.r_bl = r_bl;
+        self.t_bl = t_bl;
     }
 
     pub fn reset(&mut self) {
@@ -716,6 +731,26 @@ impl LtlioFrontend {
         let selected_count = select_timed_points(&raw_points, &deskew_cfg, &mut selected)
             .map_err(|e| format!("select_points_failed: {e}"))?;
         selected.truncate(selected_count);
+        if let Some([x_min, x_max, y_min, y_max, z_min, z_max]) = self.cfg.body_self_filter_box {
+            let r = &self.r_bl;
+            let t = self.t_bl;
+            // Drop robot chassis/limb returns in instantaneous body frame before deskew
+            // so swinging legs never pollute ESKF updates, maps, or registered clouds.
+            selected.retain(|p| {
+                let px = p.x as f64;
+                let py = p.y as f64;
+                let pz = p.z as f64;
+                let bx = r[0][0] * px + r[0][1] * py + r[0][2] * pz + t[0];
+                let by = r[1][0] * px + r[1][1] * py + r[1][2] * pz + t[1];
+                let bz = r[2][0] * px + r[2][1] * py + r[2][2] * pz + t[2];
+                !(bx >= x_min
+                    && bx <= x_max
+                    && by >= y_min
+                    && by <= y_max
+                    && bz >= z_min
+                    && bz <= z_max)
+            });
+        }
         if selected.is_empty() {
             return Err("no_valid_lidar_points".to_owned());
         }
@@ -730,24 +765,40 @@ impl LtlioFrontend {
             _ => prior.time,
         };
 
-        // Elevator door detector on selected raw points.
+        // Elevator door detector on selected raw points (skip flat-XYZ copy when disabled/inactive).
         let mut exit_from_elevator = false;
-        let mut raw_xyz_flat = Vec::with_capacity(selected.len() * 3);
-        for p in &selected {
-            raw_xyz_flat.push(p.x);
-            raw_xyz_flat.push(p.y);
-            raw_xyz_flat.push(p.z);
-        }
-        let door_out = self.door_detector.process(
-            &raw_xyz_flat,
-            selected.len(),
-            scan_end_s,
-            prior.p,
-            prior.in_elevator != 0,
-            self.elevator_trigger,
-            self.map_ready,
-            &self.cfg.door_config,
-        );
+        let door_out = if self.cfg.door_config.elevator_enable != 0
+            && self.cfg.door_config.door_detector_enable != 0
+            && self.map_ready
+        {
+            let mut raw_xyz_flat = Vec::with_capacity(selected.len() * 3);
+            for p in &selected {
+                raw_xyz_flat.push(p.x);
+                raw_xyz_flat.push(p.y);
+                raw_xyz_flat.push(p.z);
+            }
+            self.door_detector.process(
+                &raw_xyz_flat,
+                selected.len(),
+                scan_end_s,
+                prior.p,
+                prior.in_elevator != 0,
+                self.elevator_trigger,
+                self.map_ready,
+                &self.cfg.door_config,
+            )
+        } else {
+            self.door_detector.process(
+                &[],
+                0,
+                scan_end_s,
+                prior.p,
+                prior.in_elevator != 0,
+                self.elevator_trigger,
+                self.map_ready,
+                &self.cfg.door_config,
+            )
+        };
         if door_out.trigger_enter != 0 {
             self.elevator_trigger = true;
         }
@@ -1136,16 +1187,9 @@ impl LtlioFrontend {
         }
 
         let (_, _, pos_cov_trace) = cov_checks(&final_state.cov);
-        let registered_points_imu = self.lidar_to_imu_points(&selected);
-        let registered_points_world = Self::transform_imu_points(
-            &registered_points_imu,
-            final_state.q_wxyz,
-            [
-                final_state.p[0],
-                final_state.p[1],
-                final_state.p[2] + final_state.z,
-            ],
-        );
+        // Dead 20k-pt IMU/world transforms removed (zero callers in workspace); preserve empty fields.
+        let registered_points_imu = Vec::new();
+        let registered_points_world = Vec::new();
 
         self.last_elevator = ElevatorStatus {
             mode: self.cfg.elevator_mode.clone(),

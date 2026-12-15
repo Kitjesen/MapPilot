@@ -3,21 +3,23 @@
 use std::collections::BTreeMap;
 
 use lingtu_follow_core::candidates::{
-    candidate_geometry_with_dims as core_candidate_geometry_with_dims,
-    parse_person_review as core_parse_review,
+    candidate_geometry_with_dims as core_candidate_geometry_with_dims, linspace_truncated_usize,
+    parse_person_review as core_parse_review, percentile_sorted, point_cloud_plane_rms,
 };
 use lingtu_follow_core::counting::PersonTrackCounter as CorePersonTrackCounter;
 use lingtu_follow_core::motion::{
     wrap_angle as core_wrap_angle, FollowGoalPolicy as CoreFollowGoalPolicy,
     LostTargetSearch as CoreLostTargetSearch, SearchAction,
 };
+use lingtu_follow_core::projection::undistort_normalized_ray;
 use lingtu_follow_core::{
     CameraIntrinsics, DepthBuffer, DepthPixels, ObservationStatus, SemanticObservation,
 };
-use pyo3::buffer::{ElementType, PyUntypedBuffer};
+use pyo3::buffer::{ElementType, PyUntypedBuffer, ReadOnlyCell};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use serde_json::{json, Value};
 
 use crate::py_array::{numpy, read_f32_vec};
 
@@ -374,6 +376,150 @@ fn read_u16_vec(arr: &Bound<'_, PyAny>) -> PyResult<Vec<u16>> {
         .collect())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn depth_evidence_sampled<F: Fn(usize, usize) -> Option<f64>>(
+    width: u32,
+    height: u32,
+    buf_len: usize,
+    depth_ts: f64,
+    image_ts: f64,
+    scale_m: f64,
+    min_d: f64,
+    max_d: f64,
+    bbox: [f64; 4],
+    cam_info: Option<&CameraIntrinsics>,
+    depth_m_at: F,
+) -> Value {
+    if !(scale_m.is_finite() && scale_m > 0.0 && min_d.is_finite() && max_d.is_finite()) {
+        return json!({"available": false, "reason": "depth_units_unknown"});
+    }
+    let expected = (width as usize).saturating_mul(height as usize);
+    if width == 0 || height == 0 || buf_len < expected {
+        return json!({"available": false, "reason": "depth_not_aligned"});
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let x1 = (bbox[0] as isize).clamp(0, w as isize) as usize;
+    let y1 = (bbox[1] as isize).clamp(0, h as isize) as usize;
+    let x2 = (bbox[2] as isize).clamp(0, w as isize) as usize;
+    let y2 = (bbox[3] as isize).clamp(0, h as isize) as usize;
+    if x2 <= x1 || y2 <= y1 {
+        return json!({"available": false, "reason": "invalid_bbox"});
+    }
+
+    let us = linspace_truncated_usize(x1, x2 - 1, (x2 - x1).min(32));
+    let vs = linspace_truncated_usize(y1, y2 - 1, (y2 - y1).min(32));
+    let total_samples = us.len() * vs.len();
+    let mut valid_samples: Vec<(usize, usize, f64)> = Vec::with_capacity(total_samples);
+    for &v in &vs {
+        for &u in &us {
+            if let Some(d) = depth_m_at(v, u) {
+                valid_samples.push((u, v, d));
+            }
+        }
+    }
+
+    let skew = (depth_ts - image_ts).abs();
+    let valid_fraction = (valid_samples.len() as f64) / (total_samples.max(1) as f64);
+    let mut evidence = json!({
+        "available": !valid_samples.is_empty(),
+        "valid_fraction": valid_fraction,
+        "sample_count": total_samples,
+        "source_skew_s": skew,
+        "median_m": Value::Null,
+        "p10_m": Value::Null,
+        "p90_m": Value::Null,
+        "background_median_m": Value::Null,
+        "foreground_gap_m": Value::Null,
+        "plane_rms_m": Value::Null,
+        "planar_hint": Value::Null,
+    });
+    if valid_samples.is_empty() {
+        evidence["reason"] = json!("no_valid_depth");
+        return evidence;
+    }
+
+    let mut sorted_z: Vec<f64> = valid_samples.iter().map(|&(_, _, d)| d).collect();
+    sorted_z.sort_unstable_by(f64::total_cmp);
+    let p10 = percentile_sorted(&sorted_z, 10.0);
+    let med = percentile_sorted(&sorted_z, 50.0);
+    let p90 = percentile_sorted(&sorted_z, 90.0);
+    evidence["median_m"] = json!(med);
+    evidence["p10_m"] = json!(p10);
+    evidence["p90_m"] = json!(p90);
+
+    let dx = ((x2 - x1) / 5).max(1);
+    let dy = ((y2 - y1) / 5).max(1);
+    let ru = linspace_truncated_usize(x1.saturating_sub(dx), (w - 1).min(x2 + dx), 32);
+    let rv = linspace_truncated_usize(y1.saturating_sub(dy), (h - 1).min(y2 + dy), 32);
+    let mut bg = Vec::new();
+    for &v in &rv {
+        for &u in &ru {
+            if u < x1 || u >= x2 || v < y1 || v >= y2 {
+                if let Some(d) = depth_m_at(v, u) {
+                    bg.push(d);
+                }
+            }
+        }
+    }
+    let mut fg_gap_val: Option<f64> = None;
+    if !bg.is_empty() {
+        bg.sort_unstable_by(f64::total_cmp);
+        let bg_med = percentile_sorted(&bg, 50.0);
+        let fg_gap = bg_med - med;
+        fg_gap_val = Some(fg_gap);
+        evidence["background_median_m"] = json!(bg_med);
+        evidence["foreground_gap_m"] = json!(fg_gap);
+    }
+
+    let mut plane_rms_val: Option<f64> = None;
+    if valid_samples.len() >= 12 {
+        if let Some(k) = cam_info {
+            if k.fx > 0.0 && k.fy > 0.0 && k.width == width && k.height == height {
+                let pts: Vec<[f64; 3]> = valid_samples
+                    .iter()
+                    .map(|&(u, v, z)| {
+                        let [rx, ry] = undistort_normalized_ray(u as f64, v as f64, k);
+                        [rx * z, ry * z, z]
+                    })
+                    .collect();
+                let rms = point_cloud_plane_rms(&pts);
+                plane_rms_val = Some(rms);
+                evidence["plane_rms_m"] = json!(rms);
+            }
+        }
+    }
+
+    if let (Some(gap), Some(rms)) = (fg_gap_val, plane_rms_val) {
+        if skew <= 0.10 && valid_samples.len() >= 64 && valid_fraction >= 0.80 {
+            let is_planar = rms <= 0.015 && (p90 - p10) <= 0.08 && gap.abs() <= 0.05;
+            evidence["planar_hint"] = json!(is_planar);
+        }
+    }
+
+    evidence
+}
+
+#[inline]
+fn sample_depth_cell<T: Copy + pyo3::buffer::Element, F: Fn(T) -> f64>(
+    slice: &[ReadOnlyCell<T>],
+    width: usize,
+    row: usize,
+    col: usize,
+    scale_m: f64,
+    min_d: f64,
+    max_d: f64,
+    to_f64: F,
+) -> Option<f64> {
+    let idx = row.checked_mul(width)?.checked_add(col)?;
+    let z = to_f64(slice.get(idx)?.get()) * scale_m;
+    if z.is_finite() && z > 0.0 && z >= min_d && z <= max_d {
+        Some(z)
+    } else {
+        None
+    }
+}
+
 #[pyfunction]
 #[pyo3(signature = (depth_arr, is_f32, width, height, depth_ts, image_ts, scale_m, min_d, max_d, bbox, fx = 0.0, fy = 0.0, cx = 0.0, cy = 0.0, dist = None))]
 #[allow(clippy::too_many_arguments)]
@@ -394,21 +540,74 @@ pub fn candidate_depth_stats(
     cy: f64,
     dist: Option<[f64; 5]>,
 ) -> PyResult<String> {
+    let py = depth_arr.py();
+    let cam_info =
+        (fx.is_finite() && fy.is_finite() && fx > 0.0 && fy > 0.0).then_some(CameraIntrinsics {
+            width,
+            height,
+            fx,
+            fy,
+            cx,
+            cy,
+            depth_scale: scale_m,
+            dist: dist.unwrap_or([0.0; 5]),
+        });
+
+    // Zero-copy fast path: sample only the <=2048 bbox/ring pixels from the contiguous buffer
+    // instead of copying the full depth frame into a Vec.
+    if let Ok(untyped) = PyUntypedBuffer::get(depth_arr) {
+        let fmt = ElementType::from_format(untyped.format());
+        let w = width as usize;
+        if is_f32 && fmt == (ElementType::Float { bytes: 4 }) {
+            if let Ok(buf) = untyped.into_typed::<f32>() {
+                #[allow(deprecated)]
+                if let Some(slice) = buf.as_slice(py) {
+                    let ev = depth_evidence_sampled(
+                        width,
+                        height,
+                        slice.len(),
+                        depth_ts,
+                        image_ts,
+                        scale_m,
+                        min_d,
+                        max_d,
+                        bbox,
+                        cam_info.as_ref(),
+                        |r, c| sample_depth_cell(slice, w, r, c, scale_m, min_d, max_d, |v| v as f64),
+                    );
+                    return serde_json::to_string(&ev)
+                        .map_err(|e| PyValueError::new_err(e.to_string()));
+                }
+            }
+        } else if !is_f32 && fmt == (ElementType::UnsignedInteger { bytes: 2 }) {
+            if let Ok(buf) = untyped.into_typed::<u16>() {
+                #[allow(deprecated)]
+                if let Some(slice) = buf.as_slice(py) {
+                    let ev = depth_evidence_sampled(
+                        width,
+                        height,
+                        slice.len(),
+                        depth_ts,
+                        image_ts,
+                        scale_m,
+                        min_d,
+                        max_d,
+                        bbox,
+                        cam_info.as_ref(),
+                        |r, c| sample_depth_cell(slice, w, r, c, scale_m, min_d, max_d, |v| v as f64),
+                    );
+                    return serde_json::to_string(&ev)
+                        .map_err(|e| PyValueError::new_err(e.to_string()));
+                }
+            }
+        }
+    }
+
     let pixels = if is_f32 {
         DepthPixels::F32(read_f32_vec(depth_arr)?)
     } else {
         DepthPixels::U16(read_u16_vec(depth_arr)?)
     };
-    let cam_info = (fx.is_finite() && fy.is_finite() && fx > 0.0 && fy > 0.0).then_some(CameraIntrinsics {
-        width,
-        height,
-        fx,
-        fy,
-        cx,
-        cy,
-        depth_scale: scale_m,
-        dist: dist.unwrap_or([0.0; 5]),
-    });
     let obs = SemanticObservation {
         product_session_id: String::new(),
         sequence: 0,

@@ -186,26 +186,60 @@ _ROS_IMAGE_ENCODING = {
 }
 
 
-def _nv12_to_color(data: Any, *, to_rgb: bool) -> Any:
-    try:
-        import cv2  # type: ignore[import-untyped]
+_CV2_SENTINEL = object()
+_CV2_MOD: Any = _CV2_SENTINEL
+_RUST_VOXEL_FIRST_SENTINEL = object()
+_RUST_VOXEL_FIRST: Any = _RUST_VOXEL_FIRST_SENTINEL
 
+
+def _get_cv2() -> Any:
+    global _CV2_MOD
+    if _CV2_MOD is _CV2_SENTINEL:
+        try:
+            import cv2  # type: ignore[import-untyped]
+            _CV2_MOD = cv2
+        except ImportError:
+            _CV2_MOD = None
+    return _CV2_MOD
+
+
+def _swap_rb(data: Any) -> Any:
+    """Fast RGB<->BGR channel swap using OpenCV SIMD when available."""
+    cv2 = _get_cv2()
+    if cv2 is not None and is_numpy_array(data) and data.ndim == 3 and data.shape[2] == 3 and data.dtype == np.uint8:
+        return cv2.cvtColor(np.ascontiguousarray(data), cv2.COLOR_RGB2BGR)
+    return data[..., ::-1].copy()
+
+
+def _get_voxel_first_indices_fn() -> Any:
+    global _RUST_VOXEL_FIRST
+    if _RUST_VOXEL_FIRST is _RUST_VOXEL_FIRST_SENTINEL:
+        try:
+            from kernels.perception.vision_core.loader import load_vision_fn
+            _RUST_VOXEL_FIRST = load_vision_fn("voxel_first_indices", None)
+        except Exception:
+            _RUST_VOXEL_FIRST = None
+    return _RUST_VOXEL_FIRST
+
+
+def _nv12_to_color(data: Any, *, to_rgb: bool) -> Any:
+    cv2 = _get_cv2()
+    if cv2 is not None:
         code = cv2.COLOR_YUV2RGB_NV12 if to_rgb else cv2.COLOR_YUV2BGR_NV12
         return cv2.cvtColor(np.ascontiguousarray(data), code)
-    except ImportError:
-        arr = np.asarray(data)
-        h = (int(arr.shape[0]) * 2) // 3
-        w = int(arr.shape[1])
-        y = arr[:h, :w].astype(np.float32)
-        uv = arr[h : h + h // 2, :w].reshape(h // 2, w // 2, 2).astype(np.float32)
-        u = np.repeat(np.repeat(uv[:, :, 0], 2, axis=0), 2, axis=1) - 128.0
-        v = np.repeat(np.repeat(uv[:, :, 1], 2, axis=0), 2, axis=1) - 128.0
-        y_adj = 1.164383 * np.maximum(y - 16.0, 0.0)
-        r = np.clip(y_adj + 1.596027 * v, 0.0, 255.0).astype(np.uint8)
-        g = np.clip(y_adj - 0.391762 * u - 0.812968 * v, 0.0, 255.0).astype(np.uint8)
-        b = np.clip(y_adj + 2.017232 * u, 0.0, 255.0).astype(np.uint8)
-        channels = (r, g, b) if to_rgb else (b, g, r)
-        return np.stack(channels, axis=-1)
+    arr = np.asarray(data)
+    h = (int(arr.shape[0]) * 2) // 3
+    w = int(arr.shape[1])
+    y = arr[:h, :w].astype(np.float32)
+    uv = arr[h : h + h // 2, :w].reshape(h // 2, w // 2, 2).astype(np.float32)
+    u = np.repeat(np.repeat(uv[:, :, 0], 2, axis=0), 2, axis=1) - 128.0
+    v = np.repeat(np.repeat(uv[:, :, 1], 2, axis=0), 2, axis=1) - 128.0
+    y_adj = 1.164383 * np.maximum(y - 16.0, 0.0)
+    r = np.clip(y_adj + 1.596027 * v, 0.0, 255.0).astype(np.uint8)
+    g = np.clip(y_adj - 0.391762 * u - 0.812968 * v, 0.0, 255.0).astype(np.uint8)
+    b = np.clip(y_adj + 2.017232 * u, 0.0, 255.0).astype(np.uint8)
+    channels = (r, g, b) if to_rgb else (b, g, r)
+    return np.stack(channels, axis=-1)
 
 
 @dataclass
@@ -328,7 +362,7 @@ class Image:
             return self
         if self.format is ImageFormat.BGR:
             return Image(
-                data=self.data[..., ::-1].copy(),
+                data=_swap_rb(self.data),
                 format=ImageFormat.RGB,
                 ts=self.ts,
                 frame_id=self.frame_id,
@@ -370,54 +404,39 @@ class Image:
         raise ValueError(f"Cannot convert {self.format} to RGB")
 
     def to_bgr(self) -> Image:
-        """Convert to BGR format."""
+        """Convert to BGR format (caches result lazily per underlying data buffer)."""
         if self.format is ImageFormat.BGR:
             return self
+        cache = getattr(self, "_bgr_cache", None)
+        data_id = id(self.data)
+        if cache is not None and cache[0] == data_id and cache[1] is self.format:
+            return cache[2]
         if self.format is ImageFormat.RGB:
-            return Image(
-                data=self.data[..., ::-1].copy(),
-                format=ImageFormat.BGR,
-                ts=self.ts,
-                frame_id=self.frame_id,
-                is_bigendian=self.is_bigendian,
-                source_generation=self.source_generation,
-                source_sequence=self.source_sequence,
-                upright=self.upright,
-            )
-        if self.format is ImageFormat.RGBA:
-            return Image(
-                data=self.data[..., :3][..., ::-1].copy(),
-                format=ImageFormat.BGR,
-                ts=self.ts,
-                frame_id=self.frame_id,
-                is_bigendian=self.is_bigendian,
-                source_generation=self.source_generation,
-                source_sequence=self.source_sequence,
-                upright=self.upright,
-            )
-        if self.format is ImageFormat.GRAY:
-            return Image(
-                data=np.stack([self.data] * 3, axis=-1),
-                format=ImageFormat.BGR,
-                ts=self.ts,
-                frame_id=self.frame_id,
-                is_bigendian=self.is_bigendian,
-                source_generation=self.source_generation,
-                source_sequence=self.source_sequence,
-                upright=self.upright,
-            )
-        if self.format is ImageFormat.NV12:
-            return Image(
-                data=_nv12_to_color(self.data, to_rgb=False),
-                format=ImageFormat.BGR,
-                ts=self.ts,
-                frame_id=self.frame_id,
-                is_bigendian=self.is_bigendian,
-                source_generation=self.source_generation,
-                source_sequence=self.source_sequence,
-                upright=self.upright,
-            )
-        raise ValueError(f"Cannot convert {self.format} to BGR")
+            converted = _swap_rb(self.data)
+        elif self.format is ImageFormat.RGBA:
+            cv2 = _get_cv2()
+            if cv2 is not None and is_numpy_array(self.data) and self.data.ndim == 3 and self.data.dtype == np.uint8:
+                converted = cv2.cvtColor(np.ascontiguousarray(self.data), cv2.COLOR_RGBA2BGR)
+            else:
+                converted = self.data[..., :3][..., ::-1].copy()
+        elif self.format is ImageFormat.GRAY:
+            converted = np.stack([self.data] * 3, axis=-1)
+        elif self.format is ImageFormat.NV12:
+            converted = _nv12_to_color(self.data, to_rgb=False)
+        else:
+            raise ValueError(f"Cannot convert {self.format} to BGR")
+        out = Image(
+            data=converted,
+            format=ImageFormat.BGR,
+            ts=self.ts,
+            frame_id=self.frame_id,
+            is_bigendian=self.is_bigendian,
+            source_generation=self.source_generation,
+            source_sequence=self.source_sequence,
+            upright=self.upright,
+        )
+        self._bgr_cache = (data_id, self.format, out)
+        return out
 
     def luma_plane(self) -> np.ndarray:
         """Return a 2-D uint8 luma view without copying when already NV12 or GRAY."""
@@ -598,24 +617,35 @@ class CameraIntrinsics:
     @property
     def D_vector(self) -> np.ndarray:
         """5-element distortion vector ``[k1, k2, p1, p2, k3]`` (OpenCV order)."""
-        return np.array([self.dist_k1, self.dist_k2, self.dist_p1,
-                         self.dist_p2, self.dist_k3], dtype=np.float64)
+        key = (self.dist_k1, self.dist_k2, self.dist_p1, self.dist_p2, self.dist_k3)
+        cache = getattr(self, "_d_vec_cache", None)
+        if cache is not None and cache[0] == key:
+            return cache[1]
+        arr = np.array(key, dtype=np.float64)
+        self._d_vec_cache = (key, arr)
+        return arr
 
     @property
     def has_distortion(self) -> bool:
         """True if any distortion coefficient is non-zero."""
         return any(abs(v) > 1e-12 for v in
-                   [self.dist_k1, self.dist_k2, self.dist_p1,
-                    self.dist_p2, self.dist_k3])
+                   (self.dist_k1, self.dist_k2, self.dist_p1,
+                    self.dist_p2, self.dist_k3))
 
     @property
     def K_matrix(self) -> np.ndarray:
         """3×3 intrinsic matrix ``K``."""
-        return np.array([
+        key = (self.fx, self.fy, self.cx, self.cy)
+        cache = getattr(self, "_k_mat_cache", None)
+        if cache is not None and cache[0] == key:
+            return cache[1]
+        arr = np.array([
             [self.fx, 0.0, self.cx],
             [0.0, self.fy, self.cy],
             [0.0, 0.0, 1.0],
         ], dtype=np.float64)
+        self._k_mat_cache = (key, arr)
+        return arr
 
     @property
     def header(self) -> Header:
@@ -972,9 +1002,24 @@ class PointCloud2:
             )
 
         xyz = self.points[:, :3]
-        keys = np.floor(xyz / voxel_size).astype(np.int64)
-        # unique voxel keys → keep first point per voxel
-        _, idx = np.unique(keys, axis=0, return_index=True)
+        scaled = np.floor(xyz / voxel_size)
+        rust_fn = _get_voxel_first_indices_fn()
+        idx = None
+        if (
+            rust_fn is not None
+            and scaled.shape[0] >= 64
+            and np.isfinite(scaled).all()
+            and float(scaled.min()) >= -2_000_000_000.0
+            and float(scaled.max()) <= 2_000_000_000.0
+        ):
+            try:
+                idx = np.asarray(rust_fn(np.ascontiguousarray(scaled, dtype=np.int32)), dtype=np.int64)
+            except Exception:
+                idx = None
+        if idx is None:
+            keys = scaled.astype(np.int64)
+            # unique voxel keys → keep first point per voxel
+            _, idx = np.unique(keys, axis=0, return_index=True)
         idx.sort()  # preserve original ordering
         return PointCloud2(
             points=self.points[idx].copy(),

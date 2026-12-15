@@ -1,4 +1,5 @@
 use anyhow::{bail, ensure, Context, Result};
+use lingtu_nav_client::client::now_boottime_ns;
 use serde_json::Value;
 use std::{
     env, fs,
@@ -7,9 +8,16 @@ use std::{
 };
 
 fn confirmed(v: &Value, id: &str, now: f64) -> bool {
-    v["stamp_s"]
-        .as_f64()
-        .is_some_and(|stamp| (-0.5..=1.0).contains(&(now - stamp)))
+    let fresh = match v["boottime_ns"].as_u64().filter(|&bt| bt > 0) {
+        Some(bt) => {
+            let age_s = (now_boottime_ns() as i128 - bt as i128) as f64 * 1e-9;
+            (-0.05..=1.0).contains(&age_s)
+        }
+        None => v["stamp_s"]
+            .as_f64()
+            .is_some_and(|stamp| (-0.5..=1.0).contains(&(now - stamp))),
+    };
+    fresh
         && v["motion_stop_evidence"]["request_id"] == id
         && v["motion_stop_evidence"]["state"]
             .as_str()

@@ -8,7 +8,7 @@ use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::http_util::{json_response, JsonBody, OptionalJsonBody};
+use crate::http_util::{caller_client_id, json_response, JsonBody, OptionalJsonBody};
 use crate::mode_controller::ModeSwitchRequest;
 use crate::state::GatewayState;
 
@@ -27,10 +27,7 @@ pub async fn post_mode_switch(
     headers: HeaderMap,
     JsonBody(req): JsonBody<ModeSwitchRequest>,
 ) -> Response {
-    let caller = req
-        .client_id
-        .as_deref()
-        .or_else(|| headers.get("x-client-id").and_then(|v| v.to_str().ok()));
+    let caller = caller_client_id(req.client_id.as_deref(), &headers);
     if let Err(resp) = state.check_control_lease(caller) {
         return resp;
     }

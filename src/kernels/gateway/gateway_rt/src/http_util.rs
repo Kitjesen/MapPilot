@@ -190,6 +190,32 @@ pub fn parse_cookies(headers: &HeaderMap) -> HashMap<String, String> {
     out
 }
 
+/// Resolves caller client identity from `x-client-id`, falling back to `x-operator-id`.
+pub fn header_client_id(headers: &HeaderMap) -> Option<&str> {
+    for name in ["x-client-id", "x-operator-id"] {
+        if let Some(val) = headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+/// Prefers non-blank JSON `client_id` over `x-client-id` / `x-operator-id` headers.
+pub fn caller_client_id<'a>(
+    body_id: Option<&'a str>,
+    headers: &'a HeaderMap,
+) -> Option<&'a str> {
+    body_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| header_client_id(headers))
+}
+
 pub fn unix_now_s() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

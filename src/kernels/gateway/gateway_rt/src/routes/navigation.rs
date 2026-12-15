@@ -13,7 +13,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::http_util::{
-    error_response, is_safe_id, json_response, unix_now_s, JsonBody, OptionalJsonBody,
+    caller_client_id, error_response, header_client_id, is_safe_id, json_response, unix_now_s,
+    JsonBody, OptionalJsonBody,
 };
 use crate::state::{GatewayState, GoalDispatch, NavTaskRecord};
 use crate::zenoh_bridge::{nav_status_file, traversability_status_file};
@@ -23,7 +24,7 @@ pub struct GoalRequest {
     pub x: f64,
     pub y: f64,
     #[serde(default)]
-    pub z: f64,
+    pub z: Option<f64>,
     #[serde(default)]
     pub yaw: Option<f64>,
     #[serde(default)]
@@ -60,8 +61,17 @@ pub struct ExplorationRequest {
     pub client_id: Option<String>,
 }
 
-fn header_client_id(headers: &HeaderMap) -> Option<&str> {
-    headers.get("x-client-id").and_then(|v| v.to_str().ok())
+// Resolve omitted 2D goal/preview/waypoint Z to live robot elevation instead of forcing 0.0 underground.
+pub(crate) fn resolve_goal_z(state: &GatewayState, z: Option<f64>) -> f64 {
+    if let Some(v) = z {
+        return v;
+    }
+    let tel = state.telemetry.read();
+    if tel.odom.updated_at.is_some() && tel.odom.z.is_finite() {
+        tel.odom.z
+    } else {
+        0.0
+    }
 }
 
 pub async fn post_nav_goal(
@@ -69,13 +79,13 @@ pub async fn post_nav_goal(
     headers: HeaderMap,
     JsonBody(req): JsonBody<GoalRequest>,
 ) -> Response {
-    let caller = req.client_id.as_deref().or_else(|| header_client_id(&headers));
+    let caller = caller_client_id(req.client_id.as_deref(), &headers);
     if let Err(resp) = state.check_control_lease(caller) {
         return resp;
     }
     if !req.x.is_finite()
         || !req.y.is_finite()
-        || !req.z.is_finite()
+        || req.z.is_some_and(|v| !v.is_finite())
         || req.yaw.is_some_and(|y| !y.is_finite())
     {
         return error_response(
@@ -84,6 +94,7 @@ pub async fn post_nav_goal(
             "goal coordinates must be finite",
         );
     }
+    let goal_z = resolve_goal_z(&state, req.z);
     if state.is_estop_latched() {
         return error_response(
             StatusCode::CONFLICT,
@@ -109,7 +120,7 @@ pub async fn post_nav_goal(
     let dispatch = GoalDispatch {
         x: req.x,
         y: req.y,
-        z: req.z,
+        z: goal_z,
         yaw: req.yaw,
         task_id: task_id.clone(),
         acceptance_radius_m: req.acceptance_radius_m.unwrap_or(0.0),
@@ -131,7 +142,7 @@ pub async fn post_nav_goal(
                 tel.nav.active_request_id = outcome.request_id.clone();
                 tel.nav.progress = 0.0;
                 tel.nav.failure_code.clear();
-                tel.nav.goal = Some([req.x, req.y, req.z, req.yaw.unwrap_or(0.0)]);
+                tel.nav.goal = Some([req.x, req.y, goal_z, req.yaw.unwrap_or(0.0)]);
                 tel.nav.updated_at = Some(Instant::now());
             }
             record_nav_task(
@@ -140,7 +151,7 @@ pub async fn post_nav_goal(
                     task_id: outcome.task_id.clone(),
                     request_id: outcome.request_id.clone(),
                     state: "PLANNING".to_owned(),
-                    goal: [req.x, req.y, req.z, req.yaw.unwrap_or(0.0)],
+                    goal: [req.x, req.y, goal_z, req.yaw.unwrap_or(0.0)],
                     acceptance_radius_m: dispatch.acceptance_radius_m,
                     max_speed_mps: dispatch.max_speed_mps,
                     created_at: now,
@@ -152,7 +163,7 @@ pub async fn post_nav_goal(
                 &format!("Navigation goal dispatched: {}", outcome.task_id),
                 "ok",
                 "nav",
-                &format!("({:.2}, {:.2}, {:.2})", req.x, req.y, req.z),
+                &format!("({:.2}, {:.2}, {:.2})", req.x, req.y, goal_z),
                 "navigation",
             );
             let nav_status = {
@@ -171,7 +182,7 @@ pub async fn post_nav_goal(
                     "request_id": outcome.request_id,
                     "reason": outcome.reason,
                 },
-                "goal": {"x": req.x, "y": req.y, "z": req.z, "yaw": req.yaw.unwrap_or(0.0)},
+                "goal": {"x": req.x, "y": req.y, "z": goal_z, "yaw": req.yaw.unwrap_or(0.0)},
                 "reason": outcome.reason,
             });
             state.emit_event("goal", payload.clone());
@@ -237,7 +248,7 @@ pub async fn post_nav_resume(
     headers: HeaderMap,
     OptionalJsonBody(req): OptionalJsonBody<CancelRequest>,
 ) -> Response {
-    let caller = req.client_id.as_deref().or_else(|| header_client_id(&headers));
+    let caller = caller_client_id(req.client_id.as_deref(), &headers);
     if let Err(resp) = state.check_control_lease(caller) {
         return resp;
     }
@@ -293,7 +304,7 @@ pub async fn post_exploration_start(
     headers: HeaderMap,
     OptionalJsonBody(req): OptionalJsonBody<ExplorationRequest>,
 ) -> Response {
-    let caller = req.client_id.as_deref().or_else(|| header_client_id(&headers));
+    let caller = caller_client_id(req.client_id.as_deref(), &headers);
     if let Err(resp) = state.check_control_lease(caller) {
         return resp;
     }
@@ -310,20 +321,14 @@ pub async fn post_exploration_start(
         .reason
         .unwrap_or_else(|| "operator start exploration".to_owned());
     let run_id = format!("exp-run-{}", uuid::Uuid::new_v4().simple());
-    let sess_id = state.product_session_id.clone();
+    let product_session_id = state.product_session_id.clone();
     let backend = Arc::clone(&state.backend);
     let route_c = route.clone();
     let map_c = map_id.clone();
     let run_c = run_id.clone();
+    let sess_c = product_session_id.clone();
     let res = tokio::task::spawn_blocking(move || {
-        backend.send_explore_command(
-            enums::ExplorationCommandKind::START,
-            &run_c,
-            &sess_id,
-            &route_c,
-            &map_c,
-            &reason,
-        )
+        backend.send_explore_start(&run_c, &sess_c, &route_c, &map_c, &reason)
     })
     .await;
 
@@ -338,6 +343,7 @@ pub async fn post_exploration_start(
                 let mut tel = state.telemetry.write();
                 tel.exploration.active = true;
                 tel.exploration.run_id = effective_run_id.clone();
+                tel.exploration.product_session_id = product_session_id.clone();
                 tel.exploration.state = "running".to_owned();
                 tel.exploration.route = route.clone();
                 tel.exploration.map_id = map_id.clone();
@@ -349,6 +355,7 @@ pub async fn post_exploration_start(
                 "accepted": true,
                 "active": true,
                 "run_id": effective_run_id,
+                "product_session_id": product_session_id,
                 "state": "running",
                 "route": route,
                 "map_id": map_id,
@@ -378,18 +385,29 @@ pub async fn post_exploration_stop(
     let reason = req
         .reason
         .unwrap_or_else(|| "operator stop exploration".to_owned());
-    let run_id = state.telemetry.read().exploration.run_id.clone();
-    let sess_id = state.product_session_id.clone();
+    let Some((run_id, product_session_id)) = state.active_explore_identity() else {
+        {
+            let mut tel = state.telemetry.write();
+            tel.exploration.active = false;
+            tel.exploration.state = "idle".to_owned();
+            tel.exploration.updated_at = Some(Instant::now());
+        }
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "accepted": true,
+                "active": false,
+                "state": "idle",
+                "reason": "exploration_already_stopped",
+            }),
+        );
+    };
     let backend = Arc::clone(&state.backend);
+    let run_c = run_id.clone();
+    let sess_c = product_session_id.clone();
     let res = tokio::task::spawn_blocking(move || {
-        backend.send_explore_command(
-            enums::ExplorationCommandKind::STOP,
-            &run_id,
-            &sess_id,
-            "",
-            "",
-            &reason,
-        )
+        backend.send_explore_stop(&run_c, &sess_c, &reason)
     })
     .await;
 
@@ -406,6 +424,8 @@ pub async fn post_exploration_stop(
                 "ok": true,
                 "accepted": true,
                 "active": false,
+                "run_id": run_id,
+                "product_session_id": product_session_id,
                 "state": "cancelled",
                 "request_id": outcome.request_id,
                 "reason": outcome.reason,
@@ -473,7 +493,7 @@ pub struct PlanPreviewRequest {
     pub x: f64,
     pub y: f64,
     #[serde(default)]
-    pub z: f64,
+    pub z: Option<f64>,
     #[serde(default)]
     pub acceptance_radius_m: Option<f64>,
     #[serde(default)]
@@ -485,7 +505,7 @@ pub struct GoalCandidateRequest {
     pub x: f64,
     pub y: f64,
     #[serde(default)]
-    pub z: f64,
+    pub z: Option<f64>,
     #[serde(default)]
     pub yaw: Option<f64>,
     #[serde(default)]
@@ -664,7 +684,7 @@ pub async fn post_nav_plan(
 ) -> Response {
     if !req.x.is_finite()
         || !req.y.is_finite()
-        || !req.z.is_finite()
+        || req.z.is_some_and(|v| !v.is_finite())
         || req.acceptance_radius_m.is_some_and(|v| !v.is_finite() || v < 0.0)
         || req.timeout_s.is_some_and(|v| !v.is_finite() || v <= 0.0)
     {
@@ -677,7 +697,7 @@ pub async fn post_nav_plan(
     let backend = Arc::clone(&state.backend);
     let radius = req.acceptance_radius_m.unwrap_or(0.5);
     let timeout_s = req.timeout_s.unwrap_or(3.0).clamp(0.2, 15.0);
-    let (x, y, z) = (req.x, req.y, req.z);
+    let (x, y, z) = (req.x, req.y, resolve_goal_z(&state, req.z));
     let res = tokio::task::spawn_blocking(move || {
         backend.send_plan_preview(x, y, z, radius, timeout_s)
     })
@@ -704,7 +724,7 @@ pub async fn post_nav_goal_candidate(
     let ts = unix_now_s();
     if !req.x.is_finite()
         || !req.y.is_finite()
-        || !req.z.is_finite()
+        || req.z.is_some_and(|v| !v.is_finite())
         || req.yaw.is_some_and(|y| !y.is_finite())
     {
         return json_response(
@@ -722,11 +742,12 @@ pub async fn post_nav_goal_candidate(
             }),
         );
     }
+    let goal_z = resolve_goal_z(&state, req.z);
 
     let target = json!({
         "x": req.x,
         "y": req.y,
-        "z": req.z,
+        "z": goal_z,
         "yaw": req.yaw.unwrap_or(0.0),
         "label": req.label,
         "frame_id": "map",
@@ -752,7 +773,7 @@ pub async fn post_nav_goal_candidate(
 
     let backend = Arc::clone(&state.backend);
     let radius = req.acceptance_radius_m.unwrap_or(0.5);
-    let (x, y, z) = (req.x, req.y, req.z);
+    let (x, y, z) = (req.x, req.y, goal_z);
     let res =
         tokio::task::spawn_blocking(move || backend.send_plan_preview(x, y, z, radius, 3.0)).await;
     match res {
@@ -1026,7 +1047,7 @@ pub async fn post_nav_task_speed_limit(
             "Invalid navigation task_id",
         );
     }
-    let caller = req.client_id.as_deref().or_else(|| header_client_id(&headers));
+    let caller = caller_client_id(req.client_id.as_deref(), &headers);
     if let Err(resp) = state.check_control_lease(caller) {
         return resp;
     }
@@ -1275,16 +1296,21 @@ pub async fn post_explore_directed(
             "Cannot dispatch directed exploration while E-stop is latched",
         );
     }
+    let Some((run_id, product_session_id)) = state.active_explore_identity() else {
+        return error_response(
+            StatusCode::CONFLICT,
+            "exploration_not_active",
+            "No active exploration run for directed target",
+        );
+    };
     let ttl_s = req.ttl_s.unwrap_or(30.0).clamp(1.0, 600.0);
     let reason = req
         .reason
         .unwrap_or_else(|| "operator directed exploration".to_owned());
-    let run_id = state.telemetry.read().exploration.run_id.clone();
-    let sess_id = state.product_session_id.clone();
     let backend = Arc::clone(&state.backend);
     let (x, y) = (req.x, req.y);
     let res = tokio::task::spawn_blocking(move || {
-        backend.send_directed_exploration(&run_id, &sess_id, Some((x, y, ttl_s)), &reason)
+        backend.send_directed_exploration(&run_id, &product_session_id, Some((x, y, ttl_s)), &reason)
     })
     .await;
 
@@ -1317,14 +1343,19 @@ pub async fn post_explore_directed_clear(
     State(state): State<Arc<GatewayState>>,
     OptionalJsonBody(req): OptionalJsonBody<TaskControlRequest>,
 ) -> Response {
+    let Some((run_id, product_session_id)) = state.active_explore_identity() else {
+        return error_response(
+            StatusCode::CONFLICT,
+            "exploration_not_active",
+            "No active exploration run to clear directed target",
+        );
+    };
     let reason = req
         .reason
         .unwrap_or_else(|| "operator clear directed exploration".to_owned());
-    let run_id = state.telemetry.read().exploration.run_id.clone();
-    let sess_id = state.product_session_id.clone();
     let backend = Arc::clone(&state.backend);
     let res = tokio::task::spawn_blocking(move || {
-        backend.send_directed_exploration(&run_id, &sess_id, None, &reason)
+        backend.send_directed_exploration(&run_id, &product_session_id, None, &reason)
     })
     .await;
     match res {

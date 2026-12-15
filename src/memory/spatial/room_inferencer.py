@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -109,8 +110,8 @@ class RoomInferencer:
                 if obj is None or obj.features.size == 0:
                     continue
                 f = np.asarray(obj.features, dtype=np.float64)
-                f_norm = np.linalg.norm(f)
-                if f_norm == 0:
+                f_norm = math.sqrt(float(np.dot(f, f)))
+                if f_norm == 0.0:
                     continue
                 f = f / f_norm
                 if room_clip is None:
@@ -120,8 +121,8 @@ class RoomInferencer:
                 feat_count += 1
 
             if room_clip is not None:
-                norm = np.linalg.norm(room_clip)
-                if norm > 0:
+                norm = math.sqrt(float(np.dot(room_clip, room_clip)))
+                if norm > 0.0:
                     room_clip = room_clip / norm
 
             rooms.append(
@@ -152,17 +153,20 @@ class RoomInferencer:
             return []
 
         q = np.asarray(embedding, dtype=np.float64).ravel()
-        q_norm = np.linalg.norm(q)
-        if q_norm == 0:
+        q_norm = math.sqrt(float(np.dot(q, q)))
+        if q_norm == 0.0:
             return []
         q = q / q_norm
 
-        scored: list[tuple[RoomNode, float]] = []
-        for room in rooms:
-            if room.clip_feature is None:
-                continue
-            score = float(np.dot(q, room.clip_feature))
-            scored.append((room, score))
+        valid_rooms = [room for room in rooms if room.clip_feature is not None]
+        if not valid_rooms:
+            return []
+        if len(valid_rooms) >= 2:
+            mat = np.stack([room.clip_feature for room in valid_rooms])
+            scores = (mat @ q).tolist()
+            scored = list(zip(valid_rooms, scores))
+        else:
+            scored = [(valid_rooms[0], float(np.dot(q, valid_rooms[0].clip_feature)))]
 
         scored.sort(key=lambda x: x[1], reverse=True)
         return scored[:top_k]

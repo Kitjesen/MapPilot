@@ -1063,20 +1063,15 @@ impl LocalEsdf3d {
         let nx = self.nx;
         let mut hits = 0usize;
 
-        // Fast path for byte-stride rows (e.g. production sx=200) whose ESDF width <= 120 bits:
-        // uses two native 64-bit registers (`row_lo`, `row_hi`) with zero inner shifts and
-        // single-instruction 64-bit `trailing_zeros` / `blsr` bit extraction.
+        // Fast path for any grid whose ESDF width <= 120 bits: uses two 64-bit registers
+        // (`row_lo`, `row_hi`) and single-instruction 64-bit `trailing_zeros` / `blsr` extraction.
+        // Byte-stride grids (`sx % 8 == 0`, e.g. 200) shift once outside the Z/Y OR loop;
+        // half-byte/general grids (e.g. production `sx = 220`) shift inline per row (`rsh <= 7`,
+        // `rsh + width <= 127 < 128`, so two 64-bit loads always cover every bit).
         let shift = (gx0 & 7) as u32;
         let last_byte_needed =
             (((gz_max - 1) * plane_scan + (gy1 - 1) * sx + gx0) >> 3) + 16;
-        if (sx & 7) == 0
-            && width <= 120
-            && shift + (width as u32) <= 128
-            && last_byte_needed <= measured.len()
-        {
-            let row_stride_bytes = sx >> 3;
-            let plane_stride_bytes = plane_scan >> 3;
-            let x_byte_off = gx0 >> 3;
+        if width <= 120 && last_byte_needed <= measured.len() {
             let hi_bits = width.saturating_sub(64);
             let lo_mask: u64 = if width >= 64 {
                 u64::MAX
@@ -1094,23 +1089,53 @@ impl LocalEsdf3d {
             self.row_lo.resize(n_gy, 0u64);
             self.row_hi.resize(n_gy, 0u64);
             const PAIR_MASK_64: u64 = 0x5555_5555_5555_5555;
+            let byte_stride_rows = (sx & 7) == 0 && shift + (width as u32) <= 128;
 
             for r_idx in 0..self.gz_runs.len() {
                 let (gz_lo, gz_hi, z_mask) = self.gz_runs[r_idx];
                 self.row_lo[..n_gy].fill(0);
                 self.row_hi[..n_gy].fill(0);
-                for z_i in gz_lo..gz_hi {
-                    let z_byte = z_i * plane_stride_bytes + x_byte_off;
-                    for (ry, &(gy_lo, gy_hi, _)) in self.gy_runs.iter().enumerate() {
-                        let mut acc_lo = self.row_lo[ry];
-                        let mut acc_hi = self.row_hi[ry];
-                        for y_i in gy_lo..gy_hi {
-                            let off = z_byte + y_i * row_stride_bytes;
-                            acc_lo |= load_u64_exact(measured, off);
-                            acc_hi |= load_u64_exact(measured, off + 8);
+                if byte_stride_rows {
+                    let row_stride_bytes = sx >> 3;
+                    let plane_stride_bytes = plane_scan >> 3;
+                    let x_byte_off = gx0 >> 3;
+                    for z_i in gz_lo..gz_hi {
+                        let z_byte = z_i * plane_stride_bytes + x_byte_off;
+                        for (ry, &(gy_lo, gy_hi, _)) in self.gy_runs.iter().enumerate() {
+                            let mut acc_lo = self.row_lo[ry];
+                            let mut acc_hi = self.row_hi[ry];
+                            for y_i in gy_lo..gy_hi {
+                                let off = z_byte + y_i * row_stride_bytes;
+                                acc_lo |= load_u64_exact(measured, off);
+                                acc_hi |= load_u64_exact(measured, off + 8);
+                            }
+                            self.row_lo[ry] = acc_lo;
+                            self.row_hi[ry] = acc_hi;
                         }
-                        self.row_lo[ry] = acc_lo;
-                        self.row_hi[ry] = acc_hi;
+                    }
+                } else {
+                    for z_i in gz_lo..gz_hi {
+                        let z_bit = z_i * plane_scan + gx0;
+                        for (ry, &(gy_lo, gy_hi, _)) in self.gy_runs.iter().enumerate() {
+                            let mut acc_lo = self.row_lo[ry];
+                            let mut acc_hi = self.row_hi[ry];
+                            for y_i in gy_lo..gy_hi {
+                                let bit = z_bit + y_i * sx;
+                                let off = bit >> 3;
+                                let rsh = (bit & 7) as u32;
+                                let r0 = load_u64_exact(measured, off);
+                                let r1 = load_u64_exact(measured, off + 8);
+                                if rsh == 0 {
+                                    acc_lo |= r0;
+                                    acc_hi |= r1;
+                                } else {
+                                    acc_lo |= (r0 >> rsh) | (r1 << (64 - rsh));
+                                    acc_hi |= r1 >> rsh;
+                                }
+                            }
+                            self.row_lo[ry] = acc_lo;
+                            self.row_hi[ry] = acc_hi;
+                        }
                     }
                 }
                 for (ry, &(_, _, iy)) in self.gy_runs.iter().enumerate() {
@@ -1119,12 +1144,17 @@ impl LocalEsdf3d {
                     if (raw_lo | raw_hi) == 0 {
                         continue;
                     }
-                    let mut w0 = if shift == 0 {
-                        raw_lo
+                    let (mut w0, mut w1) = if byte_stride_rows {
+                        let lo = if shift == 0 {
+                            raw_lo
+                        } else {
+                            (raw_lo >> shift) | (raw_hi << (64 - shift))
+                        } & lo_mask;
+                        let hi = (raw_hi >> shift) & hi_mask;
+                        (lo, hi)
                     } else {
-                        (raw_lo >> shift) | (raw_hi << (64 - shift))
-                    } & lo_mask;
-                    let mut w1 = (raw_hi >> shift) & hi_mask;
+                        (raw_lo & lo_mask, raw_hi & hi_mask)
+                    };
                     if pair_2to1 {
                         w0 = (w0 | (w0 >> 1)) & PAIR_MASK_64;
                         w1 = (w1 | (w1 >> 1)) & PAIR_MASK_64;
@@ -1368,9 +1398,30 @@ impl LocalEsdf3d {
 
         let mut any_occ_mask = 0u32;
         let mut changed_adj_mask = 0u32;
-        for &c in &self.col_occ {
-            any_occ_mask |= c;
-            changed_adj_mask |= c ^ (c >> 1);
+        let mut layer_hash = [0u64; 32];
+        let hash_dedup = active_mask.count_ones() >= 3 || self.solved_mask != 0;
+        if hash_dedup {
+            for (idx, &c) in self.col_occ.iter().enumerate() {
+                if c != 0 {
+                    any_occ_mask |= c;
+                    changed_adj_mask |= c ^ (c >> 1);
+                    let h = (idx as u64)
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .rotate_left(17)
+                        ^ 0x517C_C1B7_2722_0A95;
+                    let mut m = c;
+                    while m != 0 {
+                        let iz = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        layer_hash[iz] ^= h;
+                    }
+                }
+            }
+        } else {
+            for &c in &self.col_occ {
+                any_occ_mask |= c;
+                changed_adj_mask |= c ^ (c >> 1);
+            }
         }
 
         // Seed deduplication list with already-solved non-empty layers on incremental expansion.
@@ -1412,9 +1463,14 @@ impl LocalEsdf3d {
                 available_mask |= z_bit;
                 continue;
             }
-            // Exact non-adjacent layer deduplication (e.g., identical walls above/below an overhang).
+            // Exact non-adjacent layer deduplication (e.g., identical walls above/below an overhang);
+            // filter via 1-pass per-layer hash and verify bit-for-bit only on hash hit.
             let mut matched_prev = None;
+            let h_iz = layer_hash[iz];
             for &prev_iz in &solved_layers[..solved_count] {
+                if hash_dedup && layer_hash[prev_iz] != h_iz {
+                    continue;
+                }
                 let mut identical = true;
                 for &c in &self.col_occ {
                     if (((c >> iz) ^ (c >> prev_iz)) & 1) != 0 {
@@ -1526,10 +1582,23 @@ impl LocalEsdf3d {
                     if (unique_mask & chunk_mask) == 0 && (empty_mask & chunk_mask) == 0 {
                         return;
                     }
-                    let mut row_dist = vec![0u16; nx];
-                    let mut plane_sq = vec![0u16; plane];
-                    let mut edt_v = vec![0u16; ny];
-                    let mut edt_z = vec![0.0f32; ny + 1];
+                    let mut row_dist_buf = [0u16; 128];
+                    let mut edt_v_buf = [0u16; 128];
+                    let mut edt_z_buf = [0.0f32; 129];
+                    let mut plane_stack = [0u16; 4096];
+                    let mut plane_heap = if plane > 4096 {
+                        vec![0u16; plane]
+                    } else {
+                        Vec::new()
+                    };
+                    let plane_sq: &mut [u16] = if plane <= 4096 {
+                        &mut plane_stack[..plane]
+                    } else {
+                        &mut plane_heap
+                    };
+                    let row_dist = &mut row_dist_buf[..nx];
+                    let edt_v = &mut edt_v_buf[..ny];
+                    let edt_z = &mut edt_z_buf[..=ny];
                     for off in 0..count {
                         let iz = iz_start + off;
                         let z_bit = 1u32 << iz;
@@ -1542,10 +1611,10 @@ impl LocalEsdf3d {
                                 col_occ,
                                 inv_2d,
                                 sqrt_lut,
-                                &mut row_dist,
-                                &mut plane_sq,
-                                &mut edt_v,
-                                &mut edt_z,
+                                row_dist,
+                                plane_sq,
+                                edt_v,
+                                edt_z,
                                 dist_slice,
                             );
                         }
@@ -1946,8 +2015,11 @@ impl LocalEsdf3d {
 
         let eval_4 = |px: [f64; 4], py: [f64; 4], pz: [f64; 4]| -> [f32; 4] {
             let mut out = [max_d; 4];
+            let lo_band = lo_f - 0.5;
+            let hi_band = hi_f + 0.5;
             for i in 0..4 {
-                if !self.gz_in_solved_band(pz[i]) {
+                let fz = ((pz[i] - orig_z) as f32) * inv_res;
+                if fz < lo_band || fz > hi_band {
                     out[i] = oob_d;
                     continue;
                 }
@@ -1963,12 +2035,10 @@ impl LocalEsdf3d {
                 let tx = cx - x0 as f32;
                 let ty = cy - y0 as f32;
 
-                let fz = ((pz[i] - orig_z) as f32) * inv_res;
                 let cz = fz.clamp(lo_f, hi_f);
                 let z0 = (cz as usize).clamp(lo, hi);
                 let z1 = (z0 + 1).min(hi);
-                let z0_base = z0 * plane;
-                let r00 = z0_base + y0 * nx + x0;
+                let r00 = z0 * plane + y0 * nx + x0;
                 let s0 = &dist[r00..r00 + nx + 2];
                 let a0 = s0[0] + tx * (s0[1] - s0[0]);
                 let a1 = s0[nx] + tx * (s0[nx + 1] - s0[nx]);

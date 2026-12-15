@@ -33,8 +33,8 @@ const K_NOISE_TOTAL: usize = K_FINE_NOISE + K_BROAD_NOISE;
 const K_ANNEAL_NOISE: usize = 12;
 const K_CFREE_SEEDS: usize = 4;
 const K_ESCAPE_SEEDS: usize = 8;
-const K_MAX_SEEDS: usize = 64;
-const K_MAX_REV_SEEDS: usize = 26;
+const K_MAX_SEEDS: usize = 72;
+const K_MAX_REV_SEEDS: usize = 30;
 const K_MAX_TOTAL: usize =
     K_NOISE_TOTAL + K_MAX_SEEDS + K_MAX_REV_SEEDS + K_ANNEAL_NOISE + K_CFREE_SEEDS + K_ESCAPE_SEEDS;
 const MAX_FAST_PREDS: usize = 16;
@@ -191,6 +191,9 @@ impl Default for PrecompPred {
 struct RolloutEval {
     feasible: bool,
     cost: f64,
+    esdf_soft_cost: f64,
+    cvar_cost: f64,
+    pruned_by_cost: bool,
     end_s: f64,
     end_goal_dist: f64,
     min_clearance_m: f64,
@@ -216,6 +219,7 @@ struct RolloutCtx<'a> {
     align_terminal_yaw: bool,
     v_max: f64,
     vy_max: f64,
+    acc_rad: f64,
     cyl_rad: f64,
     cyl_off: f64,
     rect_corner_guard: Option<(f64, f64, f64, f64)>,
@@ -226,6 +230,7 @@ struct RolloutCtx<'a> {
     ref_blocked_ahead: bool,
     bypass_lat: f64,
     reverse_yield: bool,
+    threat_hits_pos: bool,
     start_esdf: f64,
     departure_floor: f64,
     esdf_valid: bool,
@@ -266,6 +271,7 @@ pub struct Mppi3dController {
     costs: [f64; K_MAX_TOTAL],
     feasible: [bool; K_MAX_TOTAL],
     lateral_bias: [f64; K_MAX_TOTAL],
+    seed_evals: [RolloutEval; K_MAX_SEEDS],
     pred_cache: [PrecompPred; MAX_FAST_PREDS],
     pred_cache_len: usize,
     ref_local: [RefSample; MAX_REF_SAMPLES],
@@ -276,6 +282,8 @@ pub struct Mppi3dController {
     ref_back_z: [f64; MAX_BACK_SAMPLES],
     ref_back_len: usize,
     ref_back_max_d: f64,
+    ref_cum_s: Vec<f64>,
+    ref_cum_key: (usize, usize, [u64; 9]),
     path_cursor: usize,
     last_cmd: LtNavTwist,
     cmd_hist: [(LtNavTwist, f64); 6],
@@ -285,11 +293,15 @@ pub struct Mppi3dController {
     last_yaw_error_rad: f64,
     aligning_heading: bool,
     align_turn_dir: i8,
+    last_static_backing_out: bool,
     goal_checker: GoalChecker,
     progress_checker: ProgressChecker,
     detour_restart: Option<[f64; 3]>,
     detour_side: i8,
     detour_hold_until_s: f64,
+    reverse_yield_until_s: f64,
+    dyn_turn_dir: i8,
+    dyn_turn_hold_until_s: f64,
     consecutive_blocked: u32,
     disturb_gain: [f64; 3],
     disturb_steady_s: [f64; 3],
@@ -316,6 +328,7 @@ impl Mppi3dController {
             costs: [INFEASIBLE_COST; K_MAX_TOTAL],
             feasible: [false; K_MAX_TOTAL],
             lateral_bias: [0.0; K_MAX_TOTAL],
+            seed_evals: [RolloutEval::infeasible(0.0); K_MAX_SEEDS],
             pred_cache: [PrecompPred::default(); MAX_FAST_PREDS],
             pred_cache_len: 0,
             ref_local: [RefSample::default(); MAX_REF_SAMPLES],
@@ -326,6 +339,8 @@ impl Mppi3dController {
             ref_back_z: [0.0; MAX_BACK_SAMPLES],
             ref_back_len: 0,
             ref_back_max_d: 0.0,
+            ref_cum_s: Vec::new(),
+            ref_cum_key: (0, 0, [0; 9]),
             path_cursor: 0,
             last_cmd: LtNavTwist::default(),
             cmd_hist: [(LtNavTwist::default(), 0.0); 6],
@@ -335,11 +350,15 @@ impl Mppi3dController {
             last_yaw_error_rad: 0.0,
             aligning_heading: false,
             align_turn_dir: 0,
+            last_static_backing_out: false,
             goal_checker: GoalChecker::default(),
             progress_checker: ProgressChecker::default(),
             detour_restart: None,
             detour_side: 0,
             detour_hold_until_s: -1.0,
+            reverse_yield_until_s: -1.0,
+            dyn_turn_dir: 0,
+            dyn_turn_hold_until_s: -1.0,
             consecutive_blocked: 0,
             disturb_gain: [1.0; 3],
             disturb_steady_s: [0.0; 3],
@@ -371,6 +390,8 @@ impl Mppi3dController {
         self.ref_is_straight = false;
         self.ref_back_len = 0;
         self.ref_back_max_d = 0.0;
+        self.ref_cum_s.clear();
+        self.ref_cum_key = (0, 0, [0; 9]);
         self.path_cursor = 0;
         self.reset_shaper();
         self.last_step_s = None;
@@ -378,11 +399,15 @@ impl Mppi3dController {
         self.last_yaw_error_rad = 0.0;
         self.aligning_heading = false;
         self.align_turn_dir = 0;
+        self.last_static_backing_out = false;
         self.goal_checker.reset();
         self.progress_checker.reset();
         self.detour_restart = None;
         self.detour_side = 0;
         self.detour_hold_until_s = -1.0;
+        self.reverse_yield_until_s = -1.0;
+        self.dyn_turn_dir = 0;
+        self.dyn_turn_hold_until_s = -1.0;
         self.consecutive_blocked = 0;
         self.reset_disturbance();
         self.escape_scratch.clear();
@@ -392,6 +417,23 @@ impl Mppi3dController {
         self.last_cmd = LtNavTwist::default();
         self.cmd_hist = [(LtNavTwist::default(), 0.0); 6];
         self.cmd_hist_len = 0;
+    }
+
+    /// Hand off an applied twist from another mode or smoother without zero-snapping slew state.
+    pub fn sync_last_cmd(&mut self, cmd: LtNavTwist) {
+        let clean = LtNavTwist {
+            vx: if cmd.vx.is_finite() { cmd.vx } else { 0.0 },
+            vy: if cmd.vy.is_finite() { cmd.vy } else { 0.0 },
+            wz: if cmd.wz.is_finite() { cmd.wz } else { 0.0 },
+        };
+        self.last_cmd = clean;
+        if self.cmd_hist_len == 0 {
+            self.cmd_hist[0] = (clean, 0.02);
+            self.cmd_hist_len = 1;
+        } else {
+            let last = (self.cmd_hist_len as usize) - 1;
+            self.cmd_hist[last].0 = clean;
+        }
     }
 
     /// Match the next acceleration step to the command actually sent after arbitration.
@@ -405,17 +447,26 @@ impl Mppi3dController {
     /// Clear path-indexed state on replan while keeping actuator continuity.
     pub fn on_new_path(&mut self) {
         self.path_cursor = 0;
+        self.ref_cum_s.clear();
+        self.ref_cum_key = (0, 0, [0; 9]);
+        self.aligning_heading = false;
         self.align_turn_dir = 0;
+        self.last_static_backing_out = false;
         self.goal_checker.on_new_path();
         self.progress_checker.on_new_path();
         self.detour_restart = None;
         self.detour_side = 0;
         self.detour_hold_until_s = -1.0;
+        self.reverse_yield_until_s = -1.0;
+        self.dyn_turn_dir = 0;
+        self.dyn_turn_hold_until_s = -1.0;
         self.consecutive_blocked = 0;
         self.escape_scratch.clear();
     }
 
     #[inline] pub fn last_yaw_error_rad(&self) -> f64 { self.last_yaw_error_rad }
+    #[inline] pub fn aligning_heading(&self) -> bool { self.aligning_heading }
+    #[inline] pub fn is_static_backing_out(&self) -> bool { self.last_static_backing_out }
     #[inline] pub fn consecutive_blocked(&self) -> u32 { self.consecutive_blocked }
     #[inline] pub fn detour_side(&self) -> i8 { self.detour_side }
     /// Lifetime solves, including failed targets. Cached guidance is not a solve.
@@ -452,9 +503,12 @@ impl Mppi3dController {
         start_cy: f64,
         start_sy: f64,
         v_rev_max: f64,
+        eff_v_rev_max: f64,
         vy_max: f64,
         w_max: f64,
         narrow_bottleneck: bool,
+        rev_shoulder_room_m: f64,
+        wall_pad: f64,
     ) -> usize {
         if axial_stair {
             self.build_stair_retreat_seeds(
@@ -462,7 +516,8 @@ impl Mppi3dController {
             )
         } else {
             self.build_reverse_yield_seeds(
-                start_idx, pos, start_cy, start_sy, v_rev_max, vy_max, w_max, narrow_bottleneck,
+                start_idx, pos, start_cy, start_sy, eff_v_rev_max, vy_max, w_max,
+                narrow_bottleneck, rev_shoulder_room_m, wall_pad,
             )
         }
     }
@@ -645,6 +700,9 @@ impl Mppi3dController {
         let side_f = self.detour_side as f64;
         let (mut nearest_same, mut nearest_opp) = (f64::INFINITY, f64::INFINITY);
         for p in &self.pred_cache[..self.pred_cache_len] {
+            if pos[2] < p.min_z || pos[2] > p.max_z {
+                continue;
+            }
             let (dx, dy) = (p.end_xy[0][0] - pos[0], p.end_xy[0][1] - pos[1]);
             let fwd = dx * start_tan_cos + dy * start_tan_sin;
             if !(-0.10..=3.40).contains(&fwd) {
@@ -762,9 +820,9 @@ impl Mppi3dController {
             if start_yaw_err.abs() <= exit_rad || (has_corridor_preds && start_yaw_err.abs() < 1.75) {
                 self.aligning_heading = false;
                 self.align_turn_dir = 0;
-            } else if self.align_turn_dir != 0
-                && start_yaw_err.abs() < 1.4
-                && start_yaw_err * (self.align_turn_dir as f64) < 0.0
+            } else if self.align_turn_dir == 0
+                || (start_yaw_err.abs() < PI - 0.25
+                    && start_yaw_err * (self.align_turn_dir as f64) < 0.0)
             {
                 self.align_turn_dir = if start_yaw_err >= 0.0 { 1 } else { -1 };
             }
@@ -774,7 +832,11 @@ impl Mppi3dController {
             && d_goal_xy > acc_rad * 1.4
         {
             self.aligning_heading = true;
-            self.align_turn_dir = if start_yaw_err.abs() > PI - 0.35 && self.last_cmd.wz.abs() > 0.08 {
+            // Never inherit a reverse-arc yaw rate when entering forward heading alignment.
+            self.align_turn_dir = if start_yaw_err.abs() > PI - 0.35
+                && self.last_cmd.vx >= -0.05
+                && self.last_cmd.wz.abs() > 0.08
+            {
                 if self.last_cmd.wz > 0.0 { 1 } else { -1 }
             } else if start_yaw_err >= 0.0 {
                 1
@@ -788,7 +850,7 @@ impl Mppi3dController {
     }
 
     /// Phase 5a: dynamic choke reverse-yield, open-hall threat escape, and blocked-stair retreat.
-    /// Returns `Ok((relaxed_dyn, reverse_yielding, threat_hits_pos))` or `Err(reason)` if blocked.
+    /// Returns `Ok((relaxed_dyn, reverse_yielding, tucked_on_shoulder))` or `Err(reason)` if blocked.
     #[allow(clippy::too_many_arguments)]
     fn run_dynamic_yield(
         &mut self,
@@ -805,16 +867,18 @@ impl Mppi3dController {
         ref_here_esdf: f64,
         start_esdf: f64,
         cyl_rad: f64,
-        cyl_off: f64,
         v_rev_max: f64,
         vy_max: f64,
         w_max: f64,
+        now_s: f64,
         on_stair_now: bool,
         on_stair_footing: bool,
         has_preds: bool,
         has_corridor_preds: bool,
+        threat_hits_pos: bool,
         flat_fast: bool,
         prune_margin: f64,
+        grid: &ScanGridView<'_>,
         esdf: &LocalEsdf3d,
         best: &mut EvalBest,
         total_k: &mut usize,
@@ -831,12 +895,32 @@ impl Mppi3dController {
         let narrow_bottleneck = start_esdf < cyl_rad + 0.38 && start_cross.abs() < 0.18;
         let aligned_with_choke = (start_cy * start_tan_cos + start_sy * start_tan_sin) > 0.65;
         let tight_lane_here = ref_here_esdf < cyl_rad + 0.65;
-        let tight_lane_ahead = aligned_with_choke && start_cross.abs() < 0.55 && ref_ahead_esdf < cyl_rad + 0.65;
+        let corridor_seals_here = ref_here_esdf < cyl_rad + 0.85;
+        let corridor_seals_ahead =
+            aligned_with_choke && start_cross.abs() < 0.55 && ref_ahead_esdf < cyl_rad + 0.85;
         let corridor_half_w = ref_here_esdf.min(ref_ahead_esdf);
-        let (mut actor_closing_ahead, mut actor_seals_tight_lane) = (false, false);
+        let rear_ref_pt = [
+            ref_here_pt[0] - 0.90 * start_tan_cos,
+            ref_here_pt[1] - 0.90 * start_tan_sin,
+            ref_here_pt[2],
+        ];
+        let rev_shoulder_room_m = if has_preds {
+            (ref_here_esdf.max(esdf.distance_m(rear_ref_pt) as f64) - cyl_rad).max(0.0)
+        } else {
+            (corridor_half_w - cyl_rad).max(0.0)
+        };
+        let wall_pad = (0.5 * grid.grid.resolution() + 0.04).max(0.07);
+        let rev_shoulder_max = (rev_shoulder_room_m - wall_pad).clamp(0.18, 0.90);
+        let mut actor_closing_ahead = false;
+        let mut actor_in_front_lane = false;
+        let mut actor_in_shoulder_lane = false;
+        let mut actor_close_sealed = false;
         let max_yield_fwd = if on_stair_footing || (on_stair_now && tight_lane_here) { 3.6 } else { 2.8 };
         if has_preds {
             for p in &self.pred_cache[..self.pred_cache_len] {
+                if pos[2] < p.min_z || pos[2] > p.max_z {
+                    continue;
+                }
                 let (dx, dy) = (p.end_xy[0][0] - pos[0], p.end_xy[0][1] - pos[1]);
                 let fwd = dx * start_tan_cos + dy * start_tan_sin;
                 let lat = -dx * start_tan_sin + dy * start_tan_cos;
@@ -844,24 +928,64 @@ impl Mppi3dController {
                 let vy_p = (p.end_xy[3][1] - p.end_xy[0][1]) / (3.0 * HORIZON_DT_S);
                 if fwd > -0.15 && fwd < max_yield_fwd && lat.abs() < 0.65 && dx * vx_p + dy * vy_p < -0.10 {
                     actor_closing_ahead = true;
-                    if tight_lane_here || tight_lane_ahead {
+                    if corridor_seals_here || corridor_seals_ahead {
                         let lat_ref = -(p.end_xy[0][0] - ref_here_pt[0]) * start_tan_sin
                             + (p.end_xy[0][1] - ref_here_pt[1]) * start_tan_cos;
                         if (corridor_half_w - cyl_rad) + lat_ref.abs() < p.hard_r + 0.12 {
-                            actor_seals_tight_lane = true;
+                            let force_rev_fwd = if on_stair_footing || (on_stair_now && tight_lane_here) {
+                                max_yield_fwd
+                            } else {
+                                1.85
+                            };
+                            let headon_closing = (vx_p * start_tan_cos + vy_p * start_tan_sin) < -0.15;
+                            if fwd > 0.05 && fwd < force_rev_fwd && headon_closing {
+                                actor_close_sealed = true;
+                                let clear_lat = (p.hard_r - 0.12)
+                                    .min((rev_shoulder_max - 0.06).max(0.45));
+                                if lat.abs() < clear_lat {
+                                    actor_in_front_lane = true;
+                                }
+                                if lat.abs() < 0.38 {
+                                    actor_in_shoulder_lane = true;
+                                }
+                            }
                         }
                     }
                 }
             }
         }
+        let tucked_on_shoulder = has_preds
+            && !on_stair_footing
+            && !narrow_bottleneck
+            && !actor_in_shoulder_lane
+            && rev_shoulder_room_m >= 0.65
+            && start_cross.abs() >= (rev_shoulder_max - 0.05).max(0.58)
+            && (start_cy * start_tan_cos + start_sy * start_tan_sin) > 0.94;
+        let eff_v_rev_max = if tucked_on_shoulder {
+            v_rev_max.min(0.22)
+        } else {
+            v_rev_max
+        };
         let in_choke = narrow_bottleneck
             || (aligned_with_choke && start_cross.abs() < 0.55 && ref_ahead_esdf < cyl_rad + 0.38)
-            || actor_seals_tight_lane;
-        let sealed_here = narrow_bottleneck || (actor_seals_tight_lane && tight_lane_here);
-        let forward_stalled_in_choke = best.best_k.is_none()
-            || (on_stair_footing && sealed_here && actor_seals_tight_lane)
-            || ((best.best_eval.end_s - start_s) < if sealed_here && actor_seals_tight_lane { 0.85 } else { 0.45 }
-                && (sealed_here || best.best_eval.lateral_bias.abs() < 0.50));
+            || actor_close_sealed;
+        let sealed_here = narrow_bottleneck || (actor_close_sealed && corridor_seals_here);
+        let forward_stalled_in_choke = match best.best_k {
+            None => true,
+            Some(_) => {
+                if on_stair_footing && sealed_here && actor_close_sealed {
+                    true
+                } else if tucked_on_shoulder {
+                    false
+                } else if sealed_here && actor_in_front_lane {
+                    true
+                } else {
+                    let stall_s = if sealed_here && actor_close_sealed { 0.85 } else { 0.45 };
+                    (best.best_eval.end_s - start_s) < stall_s
+                        && (sealed_here || best.best_eval.lateral_bias.abs() < 0.50)
+                }
+            }
+        };
 
         if has_preds && in_choke && (best.best_k.is_none() || (forward_stalled_in_choke && actor_closing_ahead)) {
             let saved_seq = best.best_k.map(|k| self.candidates[k]);
@@ -870,7 +994,8 @@ impl Mppi3dController {
             let rear_pt = [pos[0] - 0.55 * start_tan_cos, pos[1] - 0.55 * start_tan_sin, pos[2]];
             let rear_confined = (esdf.distance_m(rear_pt) as f64) < cyl_rad + 0.58;
             let rev_k = self.append_retreat_seeds(
-                0, axial_stair, pos, start_cy, start_sy, v_rev_max, vy_max, w_max, sealed_here && rear_confined,
+                0, axial_stair, pos, start_cy, start_sy, v_rev_max, eff_v_rev_max,
+                vy_max, w_max, sealed_here && rear_confined, rev_shoulder_room_m, wall_pad,
             );
             ctx.on_stair_now = axial_stair;
             ctx.reverse_yield = true;
@@ -895,7 +1020,6 @@ impl Mppi3dController {
             }
         }
 
-        let threat_hits_pos = has_preds && self.threat_hits_stationary(pos, start_cy, start_sy, cyl_off);
         let wide_open_dyn = (start_esdf >= cyl_rad + 1.05 && ref_here_esdf >= cyl_rad + 1.05)
             || (self.pred_cache_len >= 4 && !tight_lane_here && !narrow_bottleneck);
         let frozen_under_threat = threat_hits_pos
@@ -907,16 +1031,29 @@ impl Mppi3dController {
                 0.25 * (c[0][0].hypot(c[0][1]) + c[1][0].hypot(c[1][1]) + c[2][0].hypot(c[2][1]) + c[3][0].hypot(c[3][1]))
                     < 0.15
             });
+        let rev_dwell_active = has_preds
+            && !in_choke
+            && !tucked_on_shoulder
+            && !on_stair_now
+            && now_s.is_finite()
+            && now_s < self.reverse_yield_until_s
+            && (best.best_k.is_none()
+                || ((threat_hits_pos || actor_closing_ahead)
+                    && best.best_eval.lateral_bias.abs() < 0.50));
 
-        if (best.best_k.is_none() || frozen_under_threat) && has_preds && !in_choke {
+        if (best.best_k.is_none() || frozen_under_threat || rev_dwell_active) && has_preds && !in_choke {
             let tight_corridor = on_stair_now || tight_lane_here || ref_ahead_esdf < cyl_rad + 0.65;
             let rev_start = *total_k;
             let rev_end = self.append_retreat_seeds(
                 rev_start, on_stair_footing && tight_lane_here,
-                pos, start_cy, start_sy, v_rev_max, vy_max, w_max, narrow_bottleneck,
+                pos, start_cy, start_sy, v_rev_max, eff_v_rev_max,
+                vy_max, w_max, narrow_bottleneck, rev_shoulder_room_m, wall_pad,
             );
-            let saved_best = frozen_under_threat.then_some(*best);
-            if tight_corridor || wide_open_dyn {
+            let try_strict_rev_first = tight_corridor
+                || (wide_open_dyn && (frozen_under_threat || self.pred_cache_len >= 2))
+                || rev_dwell_active;
+            let saved_best = (frozen_under_threat || rev_dwell_active).then_some(*best);
+            if try_strict_rev_first {
                 let mut rev_best = EvalBest { best_eval: best.best_eval, ..EvalBest::new(start_s, d_goal_xy) };
                 ctx.reverse_yield = true;
                 self.eval_range(rev_start..rev_end, ctx, flat_fast, true, false, prune_margin, &mut rev_best);
@@ -937,37 +1074,51 @@ impl Mppi3dController {
                 self.eval_range(0..rev_start, ctx, flat_fast, true, true, prune_margin, best);
                 let fwd_frozen = wide_open_dyn
                     && best.best_k.is_some_and(|fk| self.candidates[fk][0][0].hypot(self.candidates[fk][0][1]) < 0.12);
-                if best.best_k.is_none() || fwd_frozen {
+                let compare_relaxed_rev =
+                    best.best_k.is_none() || fwd_frozen || (try_strict_rev_first && threat_hits_pos);
+                if compare_relaxed_rev {
                     let mut rel_rev = EvalBest { best_eval: best.best_eval, ..EvalBest::new(start_s, d_goal_xy) };
                     ctx.reverse_yield = true;
-                    relaxed_dyn = tight_corridor && !wide_open_dyn;
-                    self.eval_range(rev_start..rev_end, ctx, flat_fast, true, relaxed_dyn, prune_margin, &mut rel_rev);
-                    if rel_rev.best_k.is_none() && (!tight_corridor || wide_open_dyn) {
-                        relaxed_dyn = true;
+                    let mut rev_relaxed = try_strict_rev_first;
+                    self.eval_range(rev_start..rev_end, ctx, flat_fast, true, rev_relaxed, prune_margin, &mut rel_rev);
+                    if rel_rev.best_k.is_none() && !rev_relaxed {
+                        rev_relaxed = true;
                         self.eval_range(rev_start..rev_end, ctx, flat_fast, true, true, prune_margin, &mut rel_rev);
                     }
                     let use_rev = match (best.best_k, rel_rev.best_k) {
                         (None, Some(_)) => true,
                         (Some(_), Some(_)) if fwd_frozen => rel_rev.min_cost < best.min_cost + 50.0,
+                        (Some(_), Some(_)) if threat_hits_pos || actor_closing_ahead => {
+                            if !rev_relaxed {
+                                rel_rev.min_cost < best.min_cost
+                            } else {
+                                rel_rev.min_cost + 35.0 < best.min_cost
+                            }
+                        }
                         _ => false,
                     };
                     if use_rev {
                         self.feasible[..rev_start].fill(false);
                         *best = rel_rev;
                         reverse_yielding = true;
+                        relaxed_dyn = rev_relaxed;
                         *total_k = rev_end;
                     } else {
+                        relaxed_dyn = true;
                         ctx.reverse_yield = false;
                     }
                 }
             }
         }
 
-        let stair_forward_blocked = best.best_k.is_none()
-            || ((best.best_eval.end_s - start_s) < 0.14
-                && (d_goal_xy - best.best_eval.end_goal_dist) < 0.10
-                && !best.best_eval.escaped_margin);
-        if on_stair_now && !has_corridor_preds && !reverse_yielding && stair_forward_blocked {
+        let actively_turning = self.aligning_heading
+            || best.best_k.is_some_and(|bk| self.candidates[bk][0][2].abs() >= 0.20);
+        let stair_forward_blocked = !actively_turning
+            && (best.best_k.is_none()
+                || ((best.best_eval.end_s - start_s) < 0.14
+                    && (d_goal_xy - best.best_eval.end_goal_dist) < 0.10
+                    && !best.best_eval.escaped_margin));
+        if on_stair_footing && !has_corridor_preds && !reverse_yielding && stair_forward_blocked {
             let rev_k = self.build_stair_retreat_seeds(
                 0, pos, start_cy, start_sy, v_rev_max.min(0.30), vy_max.min(0.05), w_max.min(0.45),
             );
@@ -981,7 +1132,7 @@ impl Mppi3dController {
                 return Err("mppi_no_progress");
             }
         }
-        Ok((relaxed_dyn, reverse_yielding, threat_hits_pos))
+        Ok((relaxed_dyn, reverse_yielding, tucked_on_shoulder))
     }
 
     /// Phase 5b: deterministic local A* escape guide + static tight-bay back-out.
@@ -999,6 +1150,7 @@ impl Mppi3dController {
         start_cross: f64,
         start_tan_cos: f64,
         start_tan_sin: f64,
+        start_esdf: f64,
         cyl_rad: f64,
         cyl_off: f64,
         v_max: f64,
@@ -1011,6 +1163,7 @@ impl Mppi3dController {
         on_stair_now: bool,
         in_start_margin: bool,
         nearly_still: bool,
+        was_static_backing_out: bool,
         flat_fast: bool,
         prune_margin: f64,
         flat_plane: Option<EsdfFlatPlane<'_>>,
@@ -1025,10 +1178,38 @@ impl Mppi3dController {
             let (u0, u1) = (self.candidates[bk][0], self.candidates[bk][1]);
             u0[0].hypot(u0[1]).max(u1[0].hypot(u1[1])) < 0.08 && u0[2].abs().max(u1[2].abs()) < 0.16
         });
+        let target_yaw = yaw + start_yaw_err;
+        let opp_mid = yaw - start_yaw_err.signum() * 0.5 * PI;
+        let turn_min_esdf = if was_static_backing_out {
+            cyl_rad + 0.10
+        } else {
+            cyl_rad + 0.06
+        };
+        let can_turn_to_path = || -> bool {
+            turn_clear_esdf(grid, esdf, pos, yaw, target_yaw, cyl_off, turn_min_esdf)
+                || (turn_clear_esdf(grid, esdf, pos, yaw, opp_mid, cyl_off, turn_min_esdf)
+                    && turn_clear_esdf(grid, esdf, pos, opp_mid, target_yaw, cyl_off, turn_min_esdf))
+        };
+        let spin_stalled = best.best_k.is_some_and(|bk| {
+            let u0 = self.candidates[bk][0];
+            u0[0].hypot(u0[1]) < 0.04 && u0[2].abs() < 0.10
+        });
         let tight_bay_turn_blocked = self.aligning_heading
-            && start_yaw_err.abs() > 1.5
-            && !grid.turn_clear(pos, yaw, yaw + 0.5 * PI)
-            && !grid.turn_clear(pos, yaw, yaw - 0.5 * PI);
+            && if was_static_backing_out {
+                (start_yaw_err.abs() > 1.5 || (spin_stalled && start_yaw_err.abs() > 0.75))
+                    && !can_turn_to_path()
+            } else {
+                (spin_stalled && start_yaw_err.abs() > 0.75 && !can_turn_to_path())
+                    || (start_yaw_err.abs() > 1.5
+                        && !grid.turn_clear(pos, yaw, yaw + 0.5 * PI)
+                        && !grid.turn_clear(pos, yaw, yaw - 0.5 * PI))
+            };
+        let non_align_backout_hold = was_static_backing_out
+            && !self.aligning_heading
+            && !in_start_margin
+            && !best.best_eval.escaped_margin
+            && (best.best_eval.end_s - start_s) < 0.20
+            && start_esdf < cyl_rad + 0.14;
         // Keep the selected exit through actuator startup after leaving a stall.
         let starting_escape = nearly_still && self.escape_scratch.resuming
             && self.escape_scratch.is_recently_active(now_s);
@@ -1042,6 +1223,7 @@ impl Mppi3dController {
             && !in_stair_regime
             && !in_start_margin
             && !tight_bay_turn_blocked
+            && !non_align_backout_hold
             && (!self.aligning_heading || best_stalled_spin || self.progress_checker.is_stalled())
             && low_static_progress
         {
@@ -1152,6 +1334,7 @@ impl Mppi3dController {
             && !in_start_margin
             && !best.best_eval.escaped_margin
             && (starting_backout
+                || non_align_backout_hold
                 || ((best.best_eval.end_s - start_s) < 0.15
                     && !closing_on_lane
                     && (tight_bay_turn_blocked || (escape_path_found && best_frozen_static))));
@@ -1164,6 +1347,7 @@ impl Mppi3dController {
             self.eval_range(back_start..back_end, ctx, flat_fast, false, false, prune_margin, best);
             if best.best_k.is_some() {
                 static_backing_out = true;
+                self.align_turn_dir = 0;
                 self.feasible[..back_start].fill(false);
                 *total_k = back_end;
             } else if let Some(seq) = saved_seq {
@@ -1266,6 +1450,7 @@ impl Mppi3dController {
         has_preds: bool,
         relaxed_dyn: bool,
         reverse_yielding: bool,
+        threat_hits_pos: bool,
         ref_blocked_ahead: bool,
         need_dial_anneal: bool,
         mode_idx: &mut [usize; K_MAX_TOTAL],
@@ -1340,6 +1525,10 @@ impl Mppi3dController {
             }
         }
 
+        if reverse_yielding && now_s.is_finite() && now_s >= self.reverse_yield_until_s {
+            self.reverse_yield_until_s = now_s + 0.45;
+        }
+
         let lock_thr = if has_preds { 0.08 } else { 0.18 };
         if !reverse_yielding && star_eval.lateral_bias.abs() > lock_thr {
             let cand_side = if star_eval.lateral_bias > 0.0 { 1 } else { -1 };
@@ -1347,12 +1536,51 @@ impl Mppi3dController {
                 && now_s.is_finite()
                 && now_s < self.detour_hold_until_s
                 && cand_side != self.detour_side;
-            if !reversing_hold || star_eval.lateral_bias.abs() > 0.28 {
+            let committed_side_viable = reversing_hold && {
+                let held_f = self.detour_side as f64;
+                (0..total_k).any(|k| self.feasible[k] && self.lateral_bias[k] * held_f > 0.05)
+            };
+            if !reversing_hold
+                || !committed_side_viable
+                || reverse_yielding
+                || threat_hits_pos
+                || (!has_preds && star_eval.lateral_bias.abs() > 0.48)
+            {
                 self.detour_side = cand_side;
                 if now_s.is_finite() {
                     self.detour_hold_until_s = now_s + if has_preds { 1.00 } else { 0.60 };
                 }
             }
+        }
+        if has_preds
+            && !threat_hits_pos
+            && !reverse_yielding
+            && !self.aligning_heading
+            && u_star[0][0].abs() < 0.12
+            && u_star[0][2].abs() > 0.25
+        {
+            let cand_turn: i8 = if u_star[0][2] > 0.0 { 1 } else { -1 };
+            let flipping = self.dyn_turn_dir != 0
+                && now_s.is_finite()
+                && now_s < self.dyn_turn_hold_until_s
+                && cand_turn != self.dyn_turn_dir;
+            let held_viable = flipping && {
+                let dir_f = self.dyn_turn_dir as f64;
+                (0..total_k).any(|k| {
+                    self.feasible[k]
+                        && self.candidates[k][0][0].abs() < 0.12
+                        && self.candidates[k][0][2] * dir_f >= -0.05
+                })
+            };
+            if !flipping || !held_viable || threat_hits_pos {
+                self.dyn_turn_dir = cand_turn;
+                if now_s.is_finite() {
+                    self.dyn_turn_hold_until_s = now_s + 0.65;
+                }
+            }
+        } else if !has_preds || reverse_yielding || u_star[0][0] >= 0.12 {
+            self.dyn_turn_dir = 0;
+            self.dyn_turn_hold_until_s = -1.0;
         }
         Some((u_star, star_eval))
     }
@@ -1373,6 +1601,8 @@ impl Mppi3dController {
         grid: &ScanGridView<'_>,
         esdf: &LocalEsdf3d,
     ) -> Mppi3dStepOutcome {
+        let was_static_backing_out = self.last_static_backing_out;
+        self.last_static_backing_out = false;
         if !pos[0].is_finite()
             || !pos[1].is_finite()
             || !pos[2].is_finite()
@@ -1406,6 +1636,9 @@ impl Mppi3dController {
                 self.u_seq = [[0.0; 3]; HORIZON_STEPS];
                 self.detour_side = 0;
                 self.detour_hold_until_s = -1.0;
+                self.reverse_yield_until_s = -1.0;
+                self.dyn_turn_dir = 0;
+                self.dyn_turn_hold_until_s = -1.0;
                 self.align_turn_dir = 0;
                 self.cmd_hist_len = 0;
                 self.detour_restart = None;
@@ -1422,7 +1655,13 @@ impl Mppi3dController {
         } else {
             cfg_v_max
         };
-        let vy_max = finite_clamp(cfg.max_lateral_mps, 0.0, 0.50, 0.28).min(0.75 * v_max);
+        let raw_vy_max = finite_clamp(cfg.max_lateral_mps, 0.0, 0.50, 0.28);
+        // Disable lateral velocity below the quadruped deadband clear threshold (1.16 * 0.16).
+        let vy_max = if raw_vy_max >= 0.19 && v_max >= 0.19 {
+            raw_vy_max.min(v_max)
+        } else {
+            0.0
+        };
         let w_max = finite_clamp(cfg.max_yaw_rate_rad_s, 0.20, 2.5, 1.2);
         let v_min = finite_clamp(cfg.min_speed_mps, 0.02, v_max, 0.05);
         let acc_max = finite_clamp(cfg.max_accel_mps2, 0.25, 4.0, 1.2);
@@ -1537,8 +1776,10 @@ impl Mppi3dController {
         let (_, _, start_cross, start_tan_cos, start_tan_sin, start_z_ref, start_slope_sin, _) =
             self.project_local(pos[0], pos[1], 0);
         let z_ref_offset = if start_z_ref.is_finite() { (pos[2] - start_z_ref).clamp(-0.30, 0.30) } else { 0.0 };
-        let start_pitch_sin = if start_slope_sin.abs() > 0.02 {
-            (start_slope_sin * (start_cy * start_tan_cos + start_sy * start_tan_sin)).clamp(-0.78, 0.78)
+        let eff_start_slope =
+            self.wheelbase_slope_sin(start_s, start_s, start_slope_sin, cyl_off);
+        let start_pitch_sin = if eff_start_slope.abs() > 0.02 {
+            (eff_start_slope * (start_cy * start_tan_cos + start_sy * start_tan_sin)).clamp(-0.78, 0.78)
         } else {
             0.0
         };
@@ -1624,9 +1865,23 @@ impl Mppi3dController {
         let has_preds = self.pred_cache_len > 0;
         let ref_here_pt = if self.ref_len > 0 { self.sample_ref_at_s(start_s) } else { pos };
         let ref_here_esdf = if has_preds && self.ref_len > 0 { esdf.distance_m(ref_here_pt) as f64 } else { start_esdf };
+        if !has_live_preds {
+            self.reverse_yield_until_s = -1.0;
+            self.dyn_turn_dir = 0;
+            self.dyn_turn_hold_until_s = -1.0;
+        } else if self.dyn_turn_dir != 0 && now_s.is_finite() && now_s >= self.dyn_turn_hold_until_s {
+            self.dyn_turn_dir = 0;
+        }
         self.update_detour_side_hold(pos, ref_here_pt, start_tan_cos, start_tan_sin, start_cross, now_s, has_preds);
 
         // 5. Build rollout context & run two-phase sampling with lossless branch-and-bound.
+        let threat_hits_pos = has_preds && self.threat_hits_stationary(pos, start_cy, start_sy, cyl_off);
+        if threat_hits_pos {
+            self.dyn_turn_dir = 0;
+            self.dyn_turn_hold_until_s = -1.0;
+        }
+        let fwd_wall_pad = (grid.grid.resolution() + 0.05).max(0.09);
+        let fwd_shoulder_lat = ((ref_here_esdf - cyl_rad) - fwd_wall_pad).clamp(0.42, 0.72);
         let esdf_res_m = esdf.resolution_m() as f64;
         // Exact-rect ESDF shortcut must never shrink the configured twin-cylinder envelope.
         let esdf_exact_rect = cfg.rect_half_extents.is_some_and(|[hl, hw]| {
@@ -1677,9 +1932,9 @@ impl Mppi3dController {
             // Gate goal-yaw cost on 3D goal distance (Nav2 MPPI GoalAngleCritic) so walking
             // beneath an upper-floor goal never activates terminal yaw cost early.
             align_terminal_yaw: align_terminal_yaw && d_goal_3d <= 2.0 * acc_rad,
-            v_max, vy_max, cyl_rad, cyl_off, rect_corner_guard, esdf_exact_rect,
+            v_max, vy_max, acc_rad, cyl_rad, cyl_off, rect_corner_guard, esdf_exact_rect,
             in_start_margin, on_stair_now, in_stair_regime, ref_blocked_ahead, bypass_lat,
-            reverse_yield: false, start_esdf, departure_floor,
+            reverse_yield: false, threat_hits_pos, start_esdf, departure_floor,
             esdf_valid: esdf.valid(),
             esdf_safe_shell: cyl_rad + 0.75 * esdf_res_m + grid.grid.resolution() + 0.02,
             esdf_hard_reject: (cyl_rad - esdf_res_m - 0.02).max(0.05),
@@ -1730,7 +1985,8 @@ impl Mppi3dController {
         if need_phase2 {
             let after_extra = self.append_extra_seeds(
                 total_k, pos, start_cy, start_sy, init_exec_u, start_cross, start_tan_cos, start_tan_sin,
-                v_max, vy_max, w_max, on_stair_now, bypass_lat, start_esdf, ref_here_esdf, cyl_rad, cp_pad, loc_u,
+                v_max, vy_max, w_max, on_stair_footing, bypass_lat, start_esdf, ref_here_esdf,
+                cyl_rad, cp_pad, loc_u, threat_hits_pos, fwd_shoulder_lat,
             );
             self.eval_range(total_k..after_extra, &ctx, flat_fast, has_preds, false, prune_margin, &mut best);
             let mut seed_end = after_extra;
@@ -1751,12 +2007,43 @@ impl Mppi3dController {
                 );
                 if let Some(ridge_clr) = max_ridge_clr {
                     if ridge_clr < 0.085 {
+                        let old_scale = ctx.esdf_soft_scale;
+                        let old_cvar_w = ctx.cvar_w;
                         ctx.esdf_soft_scale = (ridge_clr / 0.085).clamp(0.18, 1.0);
                         if ctx.esdf_soft_scale < 0.70 {
                             ctx.cvar_w = 0.0;
                         }
-                        best.reset();
-                        self.eval_range(0..seed_end, &ctx, flat_fast, false, false, prune_margin, &mut best);
+                        let new_scale = ctx.esdf_soft_scale;
+                        let new_cvar_w = ctx.cvar_w;
+                        // O(K) exact cost rescaling for already-evaluated feasible seeds;
+                        // re-rollout only cost-pruned seeds or seeds past K_MAX_SEEDS.
+                        best = EvalBest::new(start_s, d_goal_xy);
+                        let mut pruned_indices = [0usize; K_MAX_TOTAL];
+                        let mut pruned_len = 0usize;
+                        for k in 0..seed_end {
+                            if k >= K_MAX_SEEDS {
+                                pruned_indices[pruned_len] = k;
+                                pruned_len += 1;
+                            } else if self.feasible[k] {
+                                let mut ev = self.seed_evals[k];
+                                let base = ev.cost
+                                    - old_scale * ev.esdf_soft_cost
+                                    - (old_cvar_w * old_scale) * ev.cvar_cost;
+                                let new_c = base
+                                    + new_scale * ev.esdf_soft_cost
+                                    + (new_cvar_w * new_scale) * ev.cvar_cost;
+                                ev.cost = new_c;
+                                self.seed_evals[k] = ev;
+                                self.costs[k] = new_c;
+                                best.record(k, ev);
+                            } else if self.seed_evals[k].pruned_by_cost {
+                                pruned_indices[pruned_len] = k;
+                                pruned_len += 1;
+                            }
+                        }
+                        for &k in &pruned_indices[..pruned_len] {
+                            self.eval_range(k..(k + 1), &ctx, flat_fast, false, false, prune_margin, &mut best);
+                        }
                     }
                 }
                 if after_cfree > seed_end {
@@ -1800,18 +2087,19 @@ impl Mppi3dController {
         } else {
             (0.85 * cfg_v_max).clamp(0.35_f64.min(cfg_v_max), 0.72_f64.min(cfg_v_max))
         };
-        let (relaxed_dyn, reverse_yielding, threat_hits_pos) = match self.run_dynamic_yield(
+        let (relaxed_dyn, reverse_yielding, tucked_on_shoulder) = match self.run_dynamic_yield(
             &mut ctx, pos, start_cy, start_sy, start_s, d_goal_xy, start_cross,
             start_tan_cos, start_tan_sin, ref_here_pt, ref_here_esdf, start_esdf,
-            cyl_rad, cyl_off, v_rev_max, vy_max, w_max, on_stair_now, on_stair_footing,
-            has_preds, has_corridor_preds, flat_fast, prune_margin, esdf, &mut best, &mut total_k,
+            cyl_rad, v_rev_max, vy_max, w_max, now_s, on_stair_now, on_stair_footing,
+            has_preds, has_corridor_preds, threat_hits_pos, flat_fast, prune_margin,
+            grid, esdf, &mut best, &mut total_k,
         ) {
             Ok(state) => state,
             Err(reason) => return self.fail_blocked(reason),
         };
 
         // 5b. Cold-path deterministic local A* escape guide + static tight-bay back-out.
-        let v_back_max = v_max.min(0.32);
+        let v_back_max = v_max.min(0.68);
         let measured_speed = if measured_vel.vx.is_finite() && measured_vel.vy.is_finite() {
             measured_vel.vx.hypot(measured_vel.vy)
         } else {
@@ -1822,9 +2110,10 @@ impl Mppi3dController {
         let (escape_path_found, escape_active, best_esc_prog, static_backing_out) =
             self.run_static_escape(
                 &mut ctx, pos, yaw, start_s, d_goal_xy, acc_rad, start_yaw_err, start_cross,
-                start_tan_cos, start_tan_sin, cyl_rad, cyl_off, v_max, v_back_max, vy_max, w_max,
-                now_s, has_preds, in_stair_regime, on_stair_now, in_start_margin, nearly_still,
-                flat_fast, prune_margin, flat_plane, flat_occ_plane, grid, esdf, &mut best, &mut total_k,
+                start_tan_cos, start_tan_sin, start_esdf, cyl_rad, cyl_off, v_max, v_back_max,
+                vy_max, w_max, now_s, has_preds, in_stair_regime, on_stair_now, in_start_margin,
+                nearly_still, was_static_backing_out, flat_fast, prune_margin, flat_plane,
+                flat_occ_plane, grid, esdf, &mut best, &mut total_k,
             );
 
         let Some(mut best_idx) = best.best_k else {
@@ -1874,7 +2163,7 @@ impl Mppi3dController {
         let Some((mut u_star, mut star_eval)) = self.fuse_and_verify_control(
             &ctx, cfg, &best, best_idx, total_k, eff_temp, side_guard_thr, eff_esdf_margin,
             v_lo, v_max, vy_max, w_max, now_s, has_preds, relaxed_dyn, reverse_yielding,
-            ref_blocked_ahead, need_dial_anneal, &mut mode_idx, &mut mode_delta,
+            threat_hits_pos, ref_blocked_ahead, need_dial_anneal, &mut mode_idx, &mut mode_delta,
         ) else {
             return self.fail_blocked("mppi_no_feasible_rollout");
         };
@@ -1890,20 +2179,23 @@ impl Mppi3dController {
         let raw_still = max_cmd_v < 0.03 && max_cmd_w < 0.08;
         let deadband_still = !in_stair_regime && nearly_still && max_eff_v < 0.03 && max_eff_w < 0.08;
         let has_active_threat = has_corridor_preds || threat_hits_pos;
-        let mut no_motion = !has_active_threat
-            && !reverse_yielding
+        let dynamic_yielding = has_active_threat || reverse_yielding || tucked_on_shoulder;
+        let mut no_motion = !dynamic_yielding
             && !star_eval.escaped_margin
             && (raw_still || deadband_still);
         let wall_to_wall_blocked =
-            ref_blocked_ahead && bypass_lat == 0.0 && !escape_path_found && !has_active_threat && !reverse_yielding;
-        let progress_status = self.progress_checker.update(
-            pos, yaw, start_yaw_err, measured_speed, now_s, has_active_threat, wall_to_wall_blocked,
+            ref_blocked_ahead && bypass_lat == 0.0 && !escape_path_found && !dynamic_yielding;
+        let timeout_scale = (0.50 / v_max.clamp(0.15, 0.50)).min(2.5)
+            * if on_stair_now { 1.5 } else { 1.0 };
+        let progress_status = self.progress_checker.update_scaled(
+            pos, yaw, start_yaw_err, measured_speed, now_s, dynamic_yielding, wall_to_wall_blocked, timeout_scale,
         );
         let s_gain = star_eval.end_s - start_s;
         let goal_gain = d_goal_xy - star_eval.end_goal_dist;
         // Only the first command executes; later motion cannot clear a stall inside deadband.
         let first_eff = cfg.actuator.effective_twist(u_star[0]);
-        let forward_gain = s_gain >= 0.30 || (!static_backing_out && goal_gain >= 0.25);
+        let forward_gain = s_gain >= 0.30
+            || (!static_backing_out && (goal_gain >= 0.25 || star_eval.end_goal_dist <= acc_rad + 0.02));
         if self.detour_restart.is_some_and(|at| self.progress_checker.moved_from(at, pos)) {
             self.detour_restart = None;
         }
@@ -1979,10 +2271,20 @@ impl Mppi3dController {
                 raw_cmd.wz = min_align_wz.copysign(raw_cmd.wz);
             }
         }
-        let eff_w_acc = if has_preds { (2.2 * w_acc_max).max(4.5) } else { w_acc_max };
-        let eff_acc = if has_preds { (1.6 * acc_max).max(2.0) } else { acc_max };
-        let cmd = self.shape_command(
-            raw_cmd, dt_ctrl, v_lo, v_max, vy_max, w_max, v_min, eff_acc, eff_w_acc, execution_frozen,
+        let eff_w_acc = if has_preds {
+            (1.8 * w_acc_max).clamp(3.6, w_acc_max.max(4.5))
+        } else {
+            w_acc_max
+        };
+        let eff_acc = if has_preds {
+            (1.45 * acc_max).clamp(acc_max, acc_max.max(2.2))
+        } else {
+            acc_max
+        };
+        let urgent_dyn_brake = has_preds && raw_cmd.vx < self.last_cmd.vx - 0.15;
+        let cmd = self.shape_command_impl(
+            raw_cmd, dt_ctrl, v_lo, v_max, vy_max, w_max, v_min, eff_acc, eff_w_acc,
+            execution_frozen, urgent_dyn_brake,
         );
         if !has_active_threat
             && !reverse_yielding
@@ -1995,7 +2297,7 @@ impl Mppi3dController {
             return self.fail_blocked("mppi_no_progress");
         }
 
-        let local_path = self.trace_local_path(&u_star, pos, yaw, start_s);
+        let local_path = self.trace_local_path(&u_star, &ctx);
         let active_dyn_evade = has_preds
             && !execution_frozen
             && (raw_cmd.vx.hypot(raw_cmd.vy) >= 0.05
@@ -2013,6 +2315,7 @@ impl Mppi3dController {
             0.0
         };
         self.last_yaw_error_rad = exec_yaw_err;
+        self.last_static_backing_out = static_backing_out;
         self.consecutive_blocked = 0;
 
         Mppi3dStepOutcome::Command {
@@ -2047,15 +2350,44 @@ impl Mppi3dController {
         }
         self.path_cursor = best_seg;
 
-        let (mut cum_s, mut total_len, mut seg_len) = (0.0, 0.0, 0.0);
-        for i in 0..(n - 1) {
-            let len = (pts[i + 1][0] - pts[i][0]).hypot(pts[i + 1][1] - pts[i][1]);
-            if i == best_seg {
-                cum_s = total_len;
-                seg_len = len;
+        let (cum_s, seg_len, total_len) = if reference_path.len() >= 8 {
+            let first = pts[0];
+            let mid = pts[n / 2];
+            let last = pts[n - 1];
+            let key = (
+                pts.as_ptr() as usize,
+                n,
+                [
+                    first[0].to_bits(), first[1].to_bits(), first[2].to_bits(),
+                    mid[0].to_bits(), mid[1].to_bits(), mid[2].to_bits(),
+                    last[0].to_bits(), last[1].to_bits(), last[2].to_bits(),
+                ],
+            );
+            if self.ref_cum_key != key || self.ref_cum_s.len() != n {
+                self.ref_cum_s.clear();
+                self.ref_cum_s.reserve(n);
+                let mut acc = 0.0;
+                self.ref_cum_s.push(0.0);
+                for i in 0..(n - 1) {
+                    acc += (pts[i + 1][0] - pts[i][0]).hypot(pts[i + 1][1] - pts[i][1]);
+                    self.ref_cum_s.push(acc);
+                }
+                self.ref_cum_key = key;
             }
-            total_len += len;
-        }
+            let c_s = self.ref_cum_s[best_seg];
+            (c_s, self.ref_cum_s[best_seg + 1] - c_s, self.ref_cum_s[n - 1])
+        } else {
+            let (mut c_s, mut t_len, mut s_len) = (0.0, 0.0, 0.0);
+            for i in 0..(n - 1) {
+                let len = (pts[i + 1][0] - pts[i][0]).hypot(pts[i + 1][1] - pts[i][1]);
+                if i == best_seg {
+                    c_s = t_len;
+                    s_len = len;
+                }
+                t_len += len;
+            }
+            (c_s, s_len, t_len)
+        };
         let start_s = cum_s + best_t * seg_len;
         let progress = if total_len > 1e-4 { (start_s / total_len).clamp(0.0, 1.0) } else { 0.0 };
 
@@ -2174,6 +2506,24 @@ impl Mppi3dController {
             }
             self.ref_back_len = bcount;
             self.ref_back_max_d = bd;
+        }
+        // Symmetric central difference at i=0 once trailing history exists.
+        if !is_flat && count >= 2 && self.ref_back_len >= 2 {
+            let d_back = REF_SAMPLE_STEP_M.min(self.ref_back_max_d);
+            let z_back = self.ref_back_z[1];
+            let d_fwd = self.ref_local[0].seg_ds;
+            let z_fwd = self.ref_local[1].pos[2];
+            let span = d_back + d_fwd;
+            if span > 1e-4 && z_back.is_finite() && z_fwd.is_finite() {
+                let dz = z_fwd - z_back;
+                self.ref_local[0].slope_sin = if dz.abs() > 1e-4 {
+                    (dz / span.hypot(dz)).clamp(-0.65, 0.65)
+                } else {
+                    0.0
+                };
+                self.ref_local[0].seg_dslope =
+                    self.ref_local[1].slope_sin - self.ref_local[0].slope_sin;
+            }
         }
         (start_s, progress)
     }
@@ -2570,6 +2920,26 @@ impl Mppi3dController {
         w_acc_max: f64,
         execution_frozen: bool,
     ) -> LtNavTwist {
+        self.shape_command_impl(
+            raw, dt, v_lo, v_max, vy_max, w_max, v_min, acc_max, w_acc_max, execution_frozen, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shape_command_impl(
+        &mut self,
+        raw: LtNavTwist,
+        dt: f64,
+        v_lo: f64,
+        v_max: f64,
+        vy_max: f64,
+        w_max: f64,
+        v_min: f64,
+        acc_max: f64,
+        w_acc_max: f64,
+        execution_frozen: bool,
+        urgent_dyn_brake: bool,
+    ) -> LtNavTwist {
         let mut vx = if execution_frozen { 0.0 } else { raw.vx.clamp(v_lo, v_max) };
         let mut vy = if execution_frozen { 0.0 } else { raw.vy.clamp(-vy_max, vy_max) };
         let mut wz = raw.wz.clamp(-w_max, w_max);
@@ -2582,7 +2952,11 @@ impl Mppi3dController {
         }
 
         let requested = [vx, vy];
-        let brake_max = (2.2 * acc_max).max(2.0);
+        let brake_max = if urgent_dyn_brake {
+            (3.2 * acc_max).max(3.5)
+        } else {
+            (2.2 * acc_max).max(2.0)
+        };
         let prev = self.last_cmd;
         vx = if execution_frozen { 0.0 } else { slew_asym(prev.vx, vx, acc_max * dt, brake_max * dt) };
         vy = if execution_frozen { 0.0 } else { slew_asym(prev.vy, vy, acc_max * dt, brake_max * dt) };
@@ -2622,6 +2996,48 @@ impl Mppi3dController {
             self.cmd_hist[self.cmd_hist.len() - 1] = entry;
         }
         cmd
+    }
+
+    /// Reference pitch sine across the wheelbase `[s_center - cyl_off, s_center + cyl_off]`.
+    fn wheelbase_slope_sin(
+        &self,
+        s_center: f64,
+        start_s: f64,
+        fallback_slope: f64,
+        cyl_off: f64,
+    ) -> f64 {
+        if self.ref_is_flat || cyl_off <= 1e-4 {
+            return fallback_slope;
+        }
+        let s_fwd = (s_center + cyl_off).min(self.ref_total_s);
+        let d_fwd = (s_fwd - s_center).max(0.0);
+        let z_fwd = self.sample_ref_at_s(s_fwd)[2];
+        let s_back = s_center - cyl_off;
+        let (d_back, z_back) = if s_back >= start_s {
+            (cyl_off, self.sample_ref_at_s(s_back)[2])
+        } else {
+            let fwd_from_start = (s_center - start_s).max(0.0);
+            let want_back = (start_s - s_back).min(self.ref_back_max_d);
+            if want_back > 1e-4 {
+                match self.sample_ref_back_z(want_back) {
+                    Some(zb) => (fwd_from_start + want_back, zb),
+                    None => (fwd_from_start, self.sample_ref_at_s(start_s)[2]),
+                }
+            } else {
+                (fwd_from_start, self.sample_ref_at_s(start_s)[2])
+            }
+        };
+        let span = d_fwd + d_back;
+        if span > 1e-4 && z_fwd.is_finite() && z_back.is_finite() {
+            let dz = z_fwd - z_back;
+            if dz.abs() > 1e-4 {
+                (dz / span.hypot(dz)).clamp(-0.65, 0.65)
+            } else {
+                0.0
+            }
+        } else {
+            fallback_slope
+        }
     }
 
     /// Probe `ref_local` ahead in exact 3D occupancy; if blocked, scan outward for a passable lane.
@@ -2693,7 +3109,15 @@ impl Mppi3dController {
                 fp.twin_cylinder_local((px - pos[0]) as f32, (py - pos[1]) as f32, (cyl_off * tc) as f32, (cyl_off * ts) as f32)
             } else {
                 let decay = (1.0 - (s_val - start_s).abs() * (1.0 / 1.2)).clamp(0.0, 1.0);
-                grid.cylinder_occupancy_pitched([px, py, base[2] + z_ref_offset * decay], ts.atan2(tc), tc, ts, 0.0)
+                let eff_slope = self.wheelbase_slope_sin(s_val, start_s, slope_sin, cyl_off);
+                let z_half = if eff_slope.abs() > 0.02 {
+                    cyl_off * eff_slope.clamp(-0.65, 0.65)
+                } else {
+                    0.0
+                };
+                grid.cylinder_occupancy_pitched(
+                    [px, py, base[2] + z_ref_offset * decay], ts.atan2(tc), tc, ts, z_half,
+                )
             }
         };
 
@@ -2719,9 +3143,9 @@ impl Mppi3dController {
         let scan_side = |sign: f64| -> Option<f64> {
             let (mut h_app, mut h_blk, mut h_bck) = (0usize, 0usize, 0usize);
             let (mut gap_lo, mut gap_hi, mut d) = (None, 0.0_f64, 0.0_f64);
-            while d <= 1.80 + 1e-6 {
+            while d <= 2.60 + 1e-6 {
                 let lat = start_cross + sign * d;
-                if lat.abs() > 1.85 || (d > 0.05 && occ_at(s_approach, lat, &mut h_app) != 0) {
+                if lat.abs() > 2.65 || (d > 0.05 && occ_at(s_approach, lat, &mut h_app) != 0) {
                     break;
                 }
                 if occ_at(sb, lat, &mut h_blk) == 0 && occ_at(s_back, lat, &mut h_bck) == 0 {
@@ -2757,6 +3181,37 @@ fn slew_asym(prev: f64, target: f64, accel_step: f64, brake_step: f64) -> f64 {
     let braking = target.abs() < prev.abs() || (prev.abs() > 1e-6 && target * prev < 0.0);
     let max_step = if braking { brake_step } else { accel_step };
     prev + (target - prev).clamp(-max_step, max_step)
+}
+
+fn turn_clear_esdf(
+    grid: &ScanGridView<'_>,
+    esdf: &LocalEsdf3d,
+    pos: [f64; 3],
+    yaw: f64,
+    target_yaw: f64,
+    cyl_off: f64,
+    min_esdf: f64,
+) -> bool {
+    if !grid.turn_clear(pos, yaw, target_yaw) {
+        return false;
+    }
+    if !esdf.valid() || min_esdf <= 0.0 {
+        return true;
+    }
+    let delta = normalize_angle(target_yaw - yaw);
+    let steps = ((delta.abs() / 0.30).ceil() as i32).max(1);
+    for i in 1..=steps {
+        let a = if i == steps {
+            target_yaw
+        } else {
+            yaw + delta * (i as f64) / (steps as f64)
+        };
+        let (sy, cy) = a.sin_cos();
+        if (esdf.twin_cylinder_distance_pitched(pos, cy, sy, cyl_off, 0.0) as f64) < min_esdf {
+            return false;
+        }
+    }
+    true
 }
 
 #[inline]

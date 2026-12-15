@@ -318,111 +318,173 @@ impl Budget {
 
 const ALT_LANDMARKS: usize = 16;
 
-/// Zero-allocation exact 64-bit monotonic radix min-heap for `f64` Dijkstra keys.
-struct RadixMinHeapF64 {
-    buckets: [Vec<(u64, u32)>; 65],
-    non_empty: u128,
-    last: u64,
-    len: usize,
+/// Pick up to 8 geometrically extreme allowed cells in O(N) for Wave-1 parallel Dijkstra.
+fn pick_dense_wave1_seeds(
+    cells: &[SurfaceCell],
+    allowed: &[bool],
+    chosen: &mut [bool],
+) -> Vec<usize> {
+    let mut best_val = [i64::MIN; 10];
+    let mut best_idx = [usize::MAX; 10];
+    for (i, (&cell, &ok)) in cells.iter().zip(allowed.iter()).enumerate() {
+        if !ok {
+            continue;
+        }
+        let x = i64::from(cell.x);
+        let y = i64::from(cell.y);
+        let z = i64::from(cell.z);
+        let projs = [
+            x,
+            -x,
+            y,
+            -y,
+            x + y,
+            -(x + y),
+            x - y,
+            y - x,
+            z * 4 + x,
+            -z * 4 - x,
+        ];
+        for (d, &p) in projs.iter().enumerate() {
+            if p > best_val[d] {
+                best_val[d] = p;
+                best_idx[d] = i;
+            }
+        }
+    }
+    let mut seeds = Vec::with_capacity(8);
+    // Prioritize Z extremes first (multi-floor layouts), then XY octagon.
+    for &d in &[8usize, 9, 0, 1, 2, 3, 4, 5, 6, 7] {
+        let idx = best_idx[d];
+        if idx != usize::MAX && !chosen[idx] {
+            chosen[idx] = true;
+            seeds.push(idx);
+            if seeds.len() == 8 {
+                break;
+            }
+        }
+    }
+    seeds
 }
 
-impl RadixMinHeapF64 {
-    fn new() -> Self {
-        Self {
-            buckets: std::array::from_fn(|_| Vec::new()),
-            non_empty: 0,
-            last: 0,
-            len: 0,
-        }
+/// Pick up to `want` spatially separated allowed cells maximizing graph distance from Wave 1.
+fn pick_dense_wave2_seeds(
+    cells: &[SurfaceCell],
+    allowed: &[bool],
+    min_dist: &[u32],
+    chosen: &mut [bool],
+    want: usize,
+) -> Vec<usize> {
+    if want == 0 || cells.is_empty() {
+        return Vec::new();
     }
-
-    fn clear(&mut self) {
-        let mut mask = self.non_empty;
-        while mask != 0 {
-            let b = mask.trailing_zeros() as usize;
-            self.buckets[b].clear();
-            mask &= mask - 1;
+    let mut max_finite = 0u32;
+    let mut min_x = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    for (i, (&c, &ok)) in cells.iter().zip(allowed.iter()).enumerate() {
+        if !ok {
+            continue;
         }
-        self.non_empty = 0;
-        self.last = 0;
-        self.len = 0;
+        let d = min_dist[i];
+        if d != u32::MAX && d > max_finite {
+            max_finite = d;
+        }
+        min_x = min_x.min(c.x);
+        max_x = max_x.max(c.x);
+        min_y = min_y.min(c.y);
+        max_y = max_y.max(c.y);
     }
+    let span = ((i64::from(max_x) - i64::from(min_x)).max(i64::from(max_y) - i64::from(min_y)))
+        .max(1) as f64;
+    let min_sep = (span * 0.12).max(4.0);
+    let min_sep_sq = min_sep * min_sep;
 
-    #[inline(always)]
-    fn bucket_of(key: u64, last: u64) -> usize {
-        let diff = key ^ last;
-        if diff == 0 {
-            0
+    let thresh = max_finite / 4;
+    let mut cands: Vec<(u32, usize)> = Vec::new();
+    let mut unreach_val = [i64::MIN; 10];
+    let mut unreach_idx = [usize::MAX; 10];
+    for (i, (&d, &ok)) in min_dist.iter().zip(allowed.iter()).enumerate() {
+        if !ok || chosen[i] {
+            continue;
+        }
+        if d != u32::MAX {
+            if d >= thresh {
+                cands.push((d, i));
+            }
         } else {
-            (64 - diff.leading_zeros()) as usize
-        }
-    }
-
-    #[inline(always)]
-    fn push(&mut self, cost: f64, node: u32) {
-        let raw = if cost <= 0.0 { 0u64 } else { cost.to_bits() };
-        let key = raw.max(self.last);
-        let b = Self::bucket_of(key, self.last);
-        self.buckets[b].push((key, node));
-        self.non_empty |= 1u128 << b;
-        self.len += 1;
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn pull_next_bucket(&mut self) -> (u64, u32) {
-        let bi = (self.non_empty >> 1).trailing_zeros() as usize + 1;
-        self.non_empty &= !(1u128 << bi);
-        if self.buckets[bi].len() == 1 {
-            let entry = self.buckets[bi].pop().unwrap();
-            self.last = entry.0;
-            return entry;
-        }
-        let mut new_min = u64::MAX;
-        for &(k, _) in &self.buckets[bi] {
-            if k < new_min {
-                new_min = k;
+            let c = cells[i];
+            let x = i64::from(c.x);
+            let y = i64::from(c.y);
+            let z = i64::from(c.z);
+            let projs = [
+                x,
+                -x,
+                y,
+                -y,
+                x + y,
+                -(x + y),
+                x - y,
+                y - x,
+                z * 4 + x,
+                -z * 4 - x,
+            ];
+            for (dir, &p) in projs.iter().enumerate() {
+                if p > unreach_val[dir] {
+                    unreach_val[dir] = p;
+                    unreach_idx[dir] = i;
+                }
             }
         }
-        self.last = new_min;
-        let mut pulled = std::mem::take(&mut self.buckets[bi]);
-        let mut mask = self.non_empty;
-        for (k, n) in pulled.drain(..) {
-            let nb = Self::bucket_of(k, new_min);
-            self.buckets[nb].push((k, n));
-            mask |= 1u128 << nb;
-        }
-        self.buckets[bi] = pulled;
-        let entry = self.buckets[0].pop().unwrap();
-        if self.buckets[0].is_empty() {
-            mask &= !1u128;
-        }
-        self.non_empty = mask;
-        entry
     }
+    cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
 
-    #[inline(always)]
-    fn pop(&mut self) -> Option<(f64, u32)> {
-        if self.len == 0 {
-            return None;
+    let mut seeds: Vec<usize> = Vec::with_capacity(want);
+    let mut seed_cells: Vec<SurfaceCell> = Vec::with_capacity(want);
+    for &(_, idx) in &cands {
+        if seeds.len() >= want {
+            break;
         }
-        self.len -= 1;
-        let (k, n) = if let Some(entry) = self.buckets[0].pop() {
-            if self.buckets[0].is_empty() {
-                self.non_empty &= !1u128;
-            }
-            entry
-        } else {
-            self.pull_next_bucket()
-        };
-        Some((f64::from_bits(k), n))
+        let c = cells[idx];
+        let far_enough = seed_cells.iter().all(|&sc| {
+            let dx = (c.x - sc.x) as f64;
+            let dy = (c.y - sc.y) as f64;
+            let dz = (c.z - sc.z) as f64;
+            dx * dx + dy * dy + dz * dz >= min_sep_sq
+        });
+        if far_enough {
+            chosen[idx] = true;
+            seeds.push(idx);
+            seed_cells.push(c);
+        }
     }
+    for &dir in &[8usize, 9, 0, 1, 2, 3, 4, 5, 6, 7] {
+        if seeds.len() >= want {
+            break;
+        }
+        let idx = unreach_idx[dir];
+        if idx != usize::MAX && !chosen[idx] {
+            chosen[idx] = true;
+            seeds.push(idx);
+        }
+    }
+    for &(_, idx) in &cands {
+        if seeds.len() >= want {
+            break;
+        }
+        if !chosen[idx] {
+            chosen[idx] = true;
+            seeds.push(idx);
+        }
+    }
+    seeds
 }
 
 /// Precomputed 16-landmark ALT (Goldberg & Harrelson) triangle-inequality table.
-/// Distances are computed via exact `f64` Dijkstra and stored in one 64-byte cache line
-/// (`[f32; 16]`) per cell with a single map-wide additive rounding margin `eps`, ensuring
-/// 100% admissibility with zero multiplicative slope distortion.
+/// Distances are computed via floor-quantized `u32` Dijkstra (parallel 2-wave on
+/// large surfaces) and stored in one 64-byte cache line (`[f32; 16]`) per cell with
+/// a single map-wide additive rounding margin `eps`, ensuring 100% admissibility.
 struct AltLandmarks {
     dist: Vec<[f32; ALT_LANDMARKS]>,
     count: usize,
@@ -433,166 +495,327 @@ struct AltLandmarks {
 }
 
 impl AltLandmarks {
-    fn build_from_runner<A, R>(n: usize, symmetric: bool, is_allowed: A, mut run_dijkstra: R) -> Self
-    where
-        A: Fn(usize) -> bool,
-        R: FnMut(usize, &mut [f64], &mut RadixMinHeapF64),
-    {
+    fn build_dense(surface: &Surface) -> Self {
+        let n = surface.cells.len();
         if n == 0 {
             return Self {
                 dist: Vec::new(),
                 count: 0,
-                symmetric,
+                symmetric: true,
                 all_finite: true,
                 max_dist: 0.0,
                 eps: 1e-5,
             };
         }
-        let Some(first_allowed) = (0..n).find(|&i| is_allowed(i)) else {
+
+        let mut allowed_flags = vec![false; n];
+        let mut first_allowed = usize::MAX;
+        for (i, flag) in allowed_flags.iter_mut().enumerate() {
+            let ok = surface.allowed(i);
+            *flag = ok;
+            if ok && first_allowed == usize::MAX {
+                first_allowed = i;
+            }
+        }
+        if first_allowed == usize::MAX {
             return Self {
                 dist: Vec::new(),
                 count: 0,
-                symmetric,
+                symmetric: true,
                 all_finite: false,
                 max_dist: 0.0,
                 eps: 1e-5,
             };
+        }
+
+        let csr = surface.adjacency();
+        let n_threads = std::thread::available_parallelism()
+            .map(|c| c.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+
+        // Build floor-quantized u32 CSR and verify symmetry with half as many
+        // `has_edge` lookups by checking only `u < v` edges and verifying `up == down`.
+        let (q_csr, symmetric) = if n >= 100_000 && n_threads >= 2 {
+            let chunk = n.div_ceil(n_threads);
+            let allowed_ref = allowed_flags.as_slice();
+            let parts: Vec<(Vec<u32>, Vec<(u32, u32)>, bool, u64, u64)> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(n_threads);
+                    for tid in 0..n_threads {
+                        let start = tid * chunk;
+                        if start >= n {
+                            break;
+                        }
+                        let end = (start + chunk).min(n);
+                        handles.push(scope.spawn(move || {
+                            let mut counts = Vec::with_capacity(end - start);
+                            let mut edges = Vec::with_capacity((end - start).saturating_mul(6));
+                            let mut sym_ok = true;
+                            let mut up_edges = 0u64;
+                            let mut down_edges = 0u64;
+                            for u in start..end {
+                                let before = edges.len();
+                                if allowed_ref[u] {
+                                    for &(v_u32, base) in csr.neighbors(u) {
+                                        let v = v_u32 as usize;
+                                        if !allowed_ref[v] {
+                                            continue;
+                                        }
+                                        if u < v {
+                                            up_edges += 1;
+                                            if sym_ok && !csr.has_edge(v, u as u32) {
+                                                sym_ok = false;
+                                            }
+                                        } else if u > v {
+                                            down_edges += 1;
+                                        }
+                                        edges.push((
+                                            v_u32,
+                                            crate::alt::quantize_weight_floor(
+                                                surface.cost(u, v, base),
+                                            ),
+                                        ));
+                                    }
+                                }
+                                counts.push((edges.len() - before) as u32);
+                            }
+                            (counts, edges, sym_ok, up_edges, down_edges)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("dense ALT CSR worker panicked"))
+                        .collect()
+                });
+            let total_edges: usize = parts.iter().map(|p| p.1.len()).sum();
+            let mut offsets = Vec::with_capacity(n + 1);
+            let mut edges = Vec::with_capacity(total_edges);
+            offsets.push(0u32);
+            let mut sym_ok = true;
+            let mut up_total = 0u64;
+            let mut down_total = 0u64;
+            let mut cursor = 0u32;
+            for (counts, local_edges, ok, up, down) in parts {
+                sym_ok &= ok;
+                up_total += up;
+                down_total += down;
+                for c in counts {
+                    cursor += c;
+                    offsets.push(cursor);
+                }
+                edges.extend_from_slice(&local_edges);
+            }
+            (
+                crate::alt::PackedQuantizedCsr { offsets, edges },
+                sym_ok && up_total == down_total,
+            )
+        } else {
+            let mut offsets = Vec::with_capacity(n + 1);
+            let mut edges = Vec::with_capacity(csr.edge_count());
+            let mut sym_ok = true;
+            let mut up_edges = 0u64;
+            let mut down_edges = 0u64;
+            offsets.push(0u32);
+            for u in 0..n {
+                if allowed_flags[u] {
+                    for &(v_u32, base) in csr.neighbors(u) {
+                        let v = v_u32 as usize;
+                        if !allowed_flags[v] {
+                            continue;
+                        }
+                        if u < v {
+                            up_edges += 1;
+                            if sym_ok && !csr.has_edge(v, u as u32) {
+                                sym_ok = false;
+                            }
+                        } else if u > v {
+                            down_edges += 1;
+                        }
+                        edges.push((
+                            v_u32,
+                            crate::alt::quantize_weight_floor(surface.cost(u, v, base)),
+                        ));
+                    }
+                }
+                offsets.push(edges.len() as u32);
+            }
+            (
+                crate::alt::PackedQuantizedCsr { offsets, edges },
+                sym_ok && up_edges == down_edges,
+            )
         };
 
-        let mut heap = RadixMinHeapF64::new();
-        let mut cur_dist = vec![f64::INFINITY; n];
+        let wave_threads = if n < 100_000 {
+            n_threads.min(4)
+        } else {
+            n_threads
+        };
 
-        // Pick peripheral landmark 0 via one farthest-point warm pass from `first_allowed`.
-        run_dijkstra(first_allowed, &mut cur_dist, &mut heap);
+        if n >= 8_192 && wave_threads >= 2 {
+            let mut chosen = vec![false; n];
+            let wave1 = pick_dense_wave1_seeds(&surface.cells, &allowed_flags, &mut chosen);
+            let (cols1, max1) = crate::alt::run_wave_parallel(&wave1, &q_csr, wave_threads);
+            let mut min_dist = vec![u32::MAX; n];
+            for col in &cols1 {
+                for (md, &d) in min_dist.iter_mut().zip(col.iter()) {
+                    if d < *md {
+                        *md = d;
+                    }
+                }
+            }
+            let want2 = ALT_LANDMARKS.saturating_sub(cols1.len());
+            let wave2 = pick_dense_wave2_seeds(
+                &surface.cells,
+                &allowed_flags,
+                &min_dist,
+                &mut chosen,
+                want2,
+            );
+            let (cols2, max2) = if wave2.is_empty() {
+                (Vec::new(), 0u32)
+            } else {
+                crate::alt::run_wave_parallel(&wave2, &q_csr, wave_threads)
+            };
+
+            let count = (cols1.len() + cols2.len()).min(ALT_LANDMARKS);
+            let mut all_cols: Vec<&[u32]> = Vec::with_capacity(count);
+            for col in cols1.iter().chain(cols2.iter()).take(count) {
+                all_cols.push(col.as_slice());
+            }
+            let mut dist = vec![[f32::INFINITY; ALT_LANDMARKS]; n];
+            let all_finite = if n >= 100_000 {
+                let chunk_n = n.div_ceil(wave_threads);
+                let allowed_ref = allowed_flags.as_slice();
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(wave_threads);
+                    let cols_ref = all_cols.as_slice();
+                    for (tid, out_chunk) in dist.chunks_mut(chunk_n).enumerate() {
+                        let base = tid * chunk_n;
+                        handles.push(scope.spawn(move || {
+                            let mut fin = count == ALT_LANDMARKS;
+                            for (off, row) in out_chunk.iter_mut().enumerate() {
+                                let idx = base + off;
+                                let ok = allowed_ref[idx];
+                                for (k, col) in cols_ref.iter().enumerate() {
+                                    let q = col[idx];
+                                    row[k] = crate::alt::q_to_f32(q);
+                                    if fin && ok && q == u32::MAX {
+                                        fin = false;
+                                    }
+                                }
+                            }
+                            fin
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .all(|h| h.join().expect("dense ALT transpose worker panicked"))
+                })
+            } else {
+                let mut fin = count == ALT_LANDMARKS;
+                for (idx, row) in dist.iter_mut().enumerate() {
+                    let ok = allowed_flags[idx];
+                    for (k, col) in all_cols.iter().enumerate() {
+                        let q = col[idx];
+                        row[k] = crate::alt::q_to_f32(q);
+                        if fin && ok && q == u32::MAX {
+                            fin = false;
+                        }
+                    }
+                }
+                fin
+            };
+            let max_dist = (max1.max(max2) as f32) * crate::alt::INV_Q_SCALE;
+            let eps = (4.0 * f32::EPSILON * max_dist).max(1e-5);
+            return Self {
+                dist,
+                count,
+                symmetric,
+                all_finite,
+                max_dist,
+                eps,
+            };
+        }
+
+        // Small surfaces or single-core hosts: sequential floor-quantized u32 Dijkstra.
+        let mut heap = crate::alt::RadixMinHeapU32::new();
+        let mut cur_dist = vec![u32::MAX; n];
+        crate::alt::run_sparse_dijkstra_q(first_allowed, &q_csr, &mut cur_dist, &mut heap);
         let mut next_lm = first_allowed;
-        let mut best_d = -1.0_f64;
+        let mut best_d = 0u32;
         for (i, &d) in cur_dist.iter().enumerate() {
-            if d.is_finite() && d > best_d {
+            if d != u32::MAX && d >= best_d {
                 best_d = d;
                 next_lm = i;
             }
         }
-
         let mut dist = vec![[f32::INFINITY; ALT_LANDMARKS]; n];
-        let mut min_dist = vec![f64::INFINITY; n];
+        let mut min_dist = vec![u32::MAX; n];
         let mut chosen = vec![false; n];
         let mut count = 0usize;
-        let mut max_dist = 0.0_f64;
-
+        let mut max_q = 0u32;
         for k in 0..ALT_LANDMARKS {
             if chosen[next_lm] {
                 break;
             }
             chosen[next_lm] = true;
-            run_dijkstra(next_lm, &mut cur_dist, &mut heap);
-            for ((row, &d), min_d) in dist.iter_mut().zip(cur_dist.iter()).zip(min_dist.iter_mut()) {
-                row[k] = d as f32;
-                if d.is_finite() && d > max_dist {
-                    max_dist = d;
-                }
-                if d < *min_d {
-                    *min_d = d;
+            let lm_max =
+                crate::alt::run_sparse_dijkstra_q(next_lm, &q_csr, &mut cur_dist, &mut heap);
+            if lm_max > max_q {
+                max_q = lm_max;
+            }
+            for ((row, &q), md) in dist
+                .iter_mut()
+                .zip(cur_dist.iter())
+                .zip(min_dist.iter_mut())
+            {
+                row[k] = crate::alt::q_to_f32(q);
+                if q < *md {
+                    *md = q;
                 }
             }
             count = k + 1;
-
             let mut far_idx = usize::MAX;
-            let mut far_d = 0.0_f64;
-            let mut unreached_idx = usize::MAX;
-            let mut unreached_cnt = 0usize;
+            let mut far_d = 0u32;
+            let mut unreached = usize::MAX;
             for i in 0..n {
-                if chosen[i] || !is_allowed(i) {
+                if chosen[i] || !allowed_flags[i] {
                     continue;
                 }
                 let md = min_dist[i];
-                if md.is_finite() {
+                if md != u32::MAX {
                     if md > far_d {
                         far_d = md;
                         far_idx = i;
                     }
-                } else {
-                    if unreached_idx == usize::MAX {
-                        unreached_idx = i;
-                    }
-                    unreached_cnt += 1;
+                } else if unreached == usize::MAX {
+                    unreached = i;
                 }
             }
-            if far_idx != usize::MAX && (unreached_cnt == 0 || (k & 3) != 3) {
+            if far_idx != usize::MAX && (unreached == usize::MAX || (k & 3) != 3) {
                 next_lm = far_idx;
-            } else if unreached_idx != usize::MAX {
-                next_lm = unreached_idx;
+            } else if unreached != usize::MAX {
+                next_lm = unreached;
             } else {
                 break;
             }
         }
-
         let all_finite = count == ALT_LANDMARKS
             && dist
                 .iter()
                 .enumerate()
-                .all(|(i, row)| !is_allowed(i) || row.iter().all(|v| v.is_finite()));
-        // 4 ULPs at map diameter absorbs both `d(L, u)` and `d(L, g)` f32 rounding strictly.
-        let max_dist_f32 = max_dist as f32;
-        let eps = (4.0 * f32::EPSILON * max_dist_f32).max(1e-5);
-
+                .all(|(i, row)| !allowed_flags[i] || row.iter().all(|v| v.is_finite()));
+        let max_dist = (max_q as f32) * crate::alt::INV_Q_SCALE;
+        let eps = (4.0 * f32::EPSILON * max_dist).max(1e-5);
         Self {
             dist,
             count,
             symmetric,
             all_finite,
-            max_dist: max_dist_f32,
+            max_dist,
             eps,
         }
-    }
-
-    fn build_dense(surface: &Surface) -> Self {
-        let n = surface.cells.len();
-        let csr = surface.adjacency();
-        let mut symmetric = true;
-        // Precompute weighted CSR adjacency once across all 17 landmark Dijkstras.
-        let mut offsets = Vec::with_capacity(n + 1);
-        let mut weighted_edges: Vec<(u32, f64)> = Vec::with_capacity(csr.edge_count());
-        let mut allowed_flags = vec![false; n];
-        offsets.push(0u32);
-        for (u, flag) in allowed_flags.iter_mut().enumerate() {
-            let u_ok = surface.allowed(u);
-            *flag = u_ok;
-            if u_ok {
-                for &(v_u32, base) in csr.neighbors(u) {
-                    let v = v_u32 as usize;
-                    if !surface.allowed(v) {
-                        continue;
-                    }
-                    if symmetric && !csr.has_edge(v, u as u32) {
-                        symmetric = false;
-                    }
-                    weighted_edges.push((v_u32, f64::from(surface.cost(u, v, base))));
-                }
-            }
-            offsets.push(weighted_edges.len() as u32);
-        }
-        Self::build_from_runner(n, symmetric, |i| allowed_flags[i], |src, cur_dist, heap| {
-            cur_dist.fill(f64::INFINITY);
-            heap.clear();
-            cur_dist[src] = 0.0;
-            heap.push(0.0, src as u32);
-            while let Some((d, u_u32)) = heap.pop() {
-                let u = u_u32 as usize;
-                if d > cur_dist[u] {
-                    continue;
-                }
-                let start = offsets[u] as usize;
-                let end = offsets[u + 1] as usize;
-                for &(v_u32, w) in &weighted_edges[start..end] {
-                    let v = v_u32 as usize;
-                    let nd = d + w;
-                    if nd < cur_dist[v] {
-                        cur_dist[v] = nd;
-                        heap.push(nd, v_u32);
-                    }
-                }
-            }
-        })
     }
 
     #[inline(always)]
@@ -2002,6 +2225,16 @@ impl Surface {
     #[inline]
     pub(crate) fn checked_flat_metric_edges(&self) -> bool {
         self.check_flat_metric
+    }
+
+    #[inline]
+    pub(crate) fn cells_slice(&self) -> &[SurfaceCell] {
+        &self.cells
+    }
+
+    #[inline]
+    pub(crate) fn wall_slice(&self) -> &[f32] {
+        &self.wall
     }
 
     #[inline]

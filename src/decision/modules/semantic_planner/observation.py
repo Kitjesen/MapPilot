@@ -55,7 +55,25 @@ def _pkg() -> Any:
     return sys.modules[__package__]
 
 
+_LAZY_SG_UNSET = object()
+
+
 class _ObservationMixin(_GroundingMixin):
+    @property
+    def _latest_sg(self) -> str | None:
+        val = getattr(self, "_latest_sg_value", None)
+        if val is _LAZY_SG_UNSET:
+            sg = getattr(self, "_current_scene_graph", None)
+            if sg is None:
+                self._latest_sg_value = None
+                return None
+            val = sg.to_json() if hasattr(sg, "to_json") else str(sg)
+            self._latest_sg_value = val
+        return val
+
+    @_latest_sg.setter
+    def _latest_sg(self, value: str | None) -> None:
+        self._latest_sg_value = value
     def _on_observation(self, observation: SemanticObservation) -> None:
         """Use one perception snapshot, including immediate source invalidation."""
         if observation.product_session_id != self._product_session_id:
@@ -142,9 +160,9 @@ class _ObservationMixin(_GroundingMixin):
             if self._current_instruction:
                 self.planner_status.publish("WAITING_FOR_FRESH_SCENE_GRAPH")
             return
-        sg_json = sg.to_json() if hasattr(sg, "to_json") else str(sg)
-        self._latest_sg = sg_json
         self._current_scene_graph = sg  # keep object for LERa label extraction
+        # Defer sg.to_json() until an explicit string reader accesses _latest_sg.
+        self._latest_sg_value = _LAZY_SG_UNSET
         observation = self._latest_observation
         if (self._visual_search and observation is not None and observation.scene_graph is sg
                 and self._current_robot_pose is observation.robot_pose):
@@ -159,7 +177,7 @@ class _ObservationMixin(_GroundingMixin):
             and (self._goal_resolver is not None or self._visual_search)
             and not self._has_symbolic_llm_pending()
         ):
-            self._try_resolve(self._current_instruction, sg_json)
+            self._try_resolve(self._current_instruction, "")
 
     def _on_robot_pose(self, pose: PoseStamped) -> None:
         if self._map_sample_is_stale(pose) or not all(math.isfinite(float(v)) for v in (pose.x, pose.y, pose.z)):

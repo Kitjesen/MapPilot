@@ -189,7 +189,6 @@ class TestLingTuClient(unittest.TestCase):
             "x": 10.0,
             "y": 5.0,
             "yaw": None,
-            "z": 0.0,
             "client_id": "sdk",
             "request_id": "goal-123",
         })

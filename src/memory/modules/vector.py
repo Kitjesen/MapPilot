@@ -100,6 +100,14 @@ class VectorMemoryModule(Module, layer=3):
         self._np_cache_sig: tuple[Any, ...] | None = None
         self._np_matrix_cache: np.ndarray | None = None
         self._np_matrix_metas: list[dict[str, Any]] = []
+        self._np_ring_buf: np.ndarray | None = None
+        self._np_ring_metas: list[dict[str, Any]] = []
+        self._np_ring_len: int = 0
+        self._np_ring_cursor: int = 0
+        self._np_ring_dim: int = 0
+        self._np_ring_encoder: tuple[str, int | None] = ("", None)
+        self._np_ring_tail_id: int = 0
+        self._np_ring_src_len: int = 0
 
         self._robot_xy = (0.0, 0.0)
         self._robot_z = 0.0
@@ -340,10 +348,42 @@ class VectorMemoryModule(Module, layer=3):
                 )
                 self._use_chromadb = False
 
+        self._append_np_entry(embedding, meta)
+        # deque(maxlen) auto-evicts oldest entry automatically.
+
+    def _append_np_entry(self, embedding: np.ndarray, meta: dict[str, Any]) -> None:
+        """Append one entry to the numpy fallback store and update the ring matrix in O(1)."""
         self._np_embeddings.append(embedding)
         self._np_metadata.append(meta)
         self._np_cache_rev += 1
-        # deque(maxlen) auto-evicts oldest entry automatically.
+        if (
+            self._np_ring_buf is not None
+            and self._np_ring_encoder == (self._encoder_type, self._embedding_dim)
+            and self._np_ring_len == self._np_ring_src_len
+            and self._hit_matches_active_encoder(meta)
+        ):
+            arr = np.asarray(embedding, dtype=np.float32).ravel()
+            if arr.shape == (self._np_ring_dim,):
+                cap = self._np_ring_buf.shape[0]
+                if self._np_ring_len < cap and len(self._np_embeddings) > self._np_ring_src_len:
+                    self._np_ring_buf[self._np_ring_len] = arr
+                    self._np_ring_metas.append(meta)
+                    self._np_ring_len += 1
+                    self._np_ring_cursor = self._np_ring_len % cap
+                else:
+                    slot = self._np_ring_cursor
+                    self._np_ring_buf[slot] = arr
+                    self._np_ring_metas[slot] = meta
+                    self._np_ring_cursor = (slot + 1) % cap
+                self._np_ring_tail_id = id(embedding)
+                self._np_ring_src_len = len(self._np_embeddings)
+                self._np_matrix_cache = self._np_ring_buf[: self._np_ring_len]
+                self._np_matrix_metas = self._np_ring_metas
+                self._np_cache_sig = None
+                return
+        # Any encoder/dimension mismatch or partial-filter state triggers lazy resync on query.
+        self._np_ring_buf = None
+        self._np_cache_sig = None
 
     @property
     def image_model(self) -> str:
@@ -591,85 +631,140 @@ class VectorMemoryModule(Module, layer=3):
             return self._numpy_query(embedding, n)
 
     def _get_np_matrix_cache(self, q_dim: int) -> tuple[np.ndarray, list[dict[str, Any]]]:
-        """Build or reuse contiguous float32 matrix for active-encoder vectors."""
+        """Build or incrementally maintain a contiguous float32 ring matrix for active-encoder vectors."""
         n_emb = len(self._np_embeddings)
         n_meta = len(self._np_metadata)
-        sig = (
-            self._np_cache_rev,
-            n_emb,
-            n_meta,
-            id(self._np_embeddings[0]) if n_emb else 0,
-            id(self._np_embeddings[-1]) if n_emb else 0,
-            id(self._np_metadata[-1]) if n_meta else 0,
-            self._encoder_type,
-            self._embedding_dim,
-            q_dim,
-        )
-        if sig == self._np_cache_sig and self._np_matrix_cache is not None:
-            return self._np_matrix_cache, self._np_matrix_metas
+        if n_emb == 0 or n_meta == 0:
+            return np.empty((0, q_dim), dtype=np.float32), []
+
+        enc_key = (self._encoder_type, self._embedding_dim)
+        tail_id = id(self._np_embeddings[-1])
+        if (
+            self._np_ring_buf is not None
+            and self._np_ring_dim == q_dim
+            and self._np_ring_encoder == enc_key
+            and n_emb == n_meta
+        ):
+            if tail_id == self._np_ring_tail_id and n_emb == self._np_ring_src_len:
+                return self._np_ring_buf[: self._np_ring_len], self._np_ring_metas
+
+            # Detect small direct appends to _np_embeddings/_np_metadata (1..8 items) in O(k).
+            if self._np_ring_len == self._np_ring_src_len and n_emb >= self._np_ring_src_len:
+                max_scan = min(8, n_emb - 1)
+                found_delta = 0
+                for delta in range(1, max_scan + 1):
+                    if id(self._np_embeddings[-1 - delta]) == self._np_ring_tail_id:
+                        found_delta = delta
+                        break
+                if found_delta > 0:
+                    cap = self._np_ring_buf.shape[0]
+                    ok = True
+                    new_pairs: list[tuple[np.ndarray, dict[str, Any]]] = []
+                    for offset in range(found_delta, 0, -1):
+                        vec = self._np_embeddings[-offset]
+                        meta = self._np_metadata[-offset]
+                        if not self._hit_matches_active_encoder(meta):
+                            ok = False
+                            break
+                        arr = np.asarray(vec, dtype=np.float32).ravel()
+                        if arr.shape != (q_dim,):
+                            ok = False
+                            break
+                        new_pairs.append((arr, meta))
+                    if ok:
+                        for arr, meta in new_pairs:
+                            if self._np_ring_len < cap:
+                                self._np_ring_buf[self._np_ring_len] = arr
+                                self._np_ring_metas.append(meta)
+                                self._np_ring_len += 1
+                                self._np_ring_cursor = self._np_ring_len % cap
+                            else:
+                                slot = self._np_ring_cursor
+                                self._np_ring_buf[slot] = arr
+                                self._np_ring_metas[slot] = meta
+                                self._np_ring_cursor = (slot + 1) % cap
+                        self._np_ring_tail_id = tail_id
+                        self._np_ring_src_len = n_emb
+                        self._np_matrix_cache = self._np_ring_buf[: self._np_ring_len]
+                        self._np_matrix_metas = self._np_ring_metas
+                        return self._np_matrix_cache, self._np_matrix_metas
 
         rows: list[np.ndarray] = []
         metas: list[dict[str, Any]] = []
         target_shape = (q_dim,)
-        for vec, meta in zip(list(self._np_embeddings), list(self._np_metadata)):
+        for vec, meta in zip(self._np_embeddings, self._np_metadata):
             if not self._hit_matches_active_encoder(meta):
                 continue
-            arr = np.asarray(vec, dtype=np.float32).flatten()
+            arr = np.asarray(vec, dtype=np.float32).ravel()
             if arr.shape != target_shape:
                 continue
             rows.append(arr)
             metas.append(meta)
-        mat = np.ascontiguousarray(np.stack(rows), dtype=np.float32) if rows else np.empty((0, q_dim), dtype=np.float32)
-        self._np_matrix_cache = mat
+
+        cap = max(self._max_np_entries, len(rows), 1)
+        buf = np.empty((cap, q_dim), dtype=np.float32)
+        if rows:
+            buf[: len(rows)] = np.stack(rows)
+        self._np_ring_buf = buf
+        self._np_ring_metas = metas
+        self._np_ring_len = len(rows)
+        self._np_ring_cursor = len(rows) % cap
+        self._np_ring_dim = q_dim
+        self._np_ring_encoder = enc_key
+        self._np_ring_tail_id = tail_id
+        self._np_ring_src_len = n_emb
+        self._np_matrix_cache = buf[: self._np_ring_len]
         self._np_matrix_metas = metas
-        self._np_cache_sig = sig
-        return mat, metas
+        return self._np_matrix_cache, metas
 
     def _numpy_query(self, query_vec: np.ndarray, n: int) -> list[dict]:
         if not self._np_embeddings:
             return []
 
-        q_flat = np.asarray(query_vec, dtype=np.float32).flatten()
+        q_flat = np.asarray(query_vec, dtype=np.float32).ravel()
+        mat, metas = self._get_np_matrix_cache(int(q_flat.shape[0]))
+        if mat.shape[0] == 0:
+            return []
         if not is_vision_core_disabled() and _rust_cosine_top_k is not None:
             try:
-                mat, metas = self._get_np_matrix_cache(q_flat.shape[0])
-                if mat.shape[0] == 0:
-                    return []
                 hits = _rust_cosine_top_k(mat, q_flat, int(n), 0.1, False)
                 return [{**metas[idx], "score": float(score)} for idx, score in hits]
             except Exception as exc:
                 logger.warning("VectorMemory: rust query failed (%s), falling back to numpy", exc)
 
-        return self._py_numpy_query(q_flat, n)
+        return self._score_np_matrix(mat, metas, q_flat, n)
 
-    def _py_numpy_query(self, query_vec: np.ndarray, n: int) -> list[dict]:
-        rows = []
-        metas = []
-        query_vec = np.asarray(query_vec, dtype=np.float32).flatten()
-        for vec, meta in zip(list(self._np_embeddings), list(self._np_metadata)):
-            arr = np.asarray(vec, dtype=np.float32).flatten()
-            if arr.shape != query_vec.shape:
-                continue
-            if not self._hit_matches_active_encoder(meta):
-                continue
-            rows.append(arr)
-            metas.append(meta)
-
-        if not rows:
-            return []
-
+    @staticmethod
+    def _score_np_matrix(
+        mat: np.ndarray,
+        metas: list[dict[str, Any]],
+        query_vec: np.ndarray,
+        n: int,
+    ) -> list[dict]:
         try:
-            mat = np.stack(rows)
             sims = mat @ query_vec
         except Exception as exc:
             logger.warning("VectorMemory: numpy query failed: %s", exc)
             return []
-
-        top_idx = np.argsort(sims)[::-1][:n]
+        k = min(int(n), int(sims.shape[0]))
+        if k <= 0:
+            return []
+        if k < sims.shape[0]:
+            part = np.argpartition(-sims, k - 1)[:k]
+            top_idx = part[np.argsort(-sims[part])].tolist()
+        else:
+            top_idx = np.argsort(-sims).tolist()
         return [
             {**metas[i], "score": float(sims[i])}
             for i in top_idx if sims[i] > 0.1
         ]
+
+    def _py_numpy_query(self, query_vec: np.ndarray, n: int) -> list[dict]:
+        q_flat = np.asarray(query_vec, dtype=np.float32).ravel()
+        mat, metas = self._get_np_matrix_cache(int(q_flat.shape[0]))
+        if mat.shape[0] == 0:
+            return []
+        return self._score_np_matrix(mat, metas, q_flat, n)
 
     # ── @skill methods (MCP-exposed) ──────────────────────────────────────────
 

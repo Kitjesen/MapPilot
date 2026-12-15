@@ -9,9 +9,12 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 use lingtu_map_opt_core::cloud_io::{
-    read_point_cloud, read_poses, write_pcd_binary, write_poses, write_transformed_map_pcd,
+    read_point_cloud, read_poses, write_pcd_binary, write_poses, write_transformed_clouds_pcd,
     Keyframe,
 };
 use lingtu_map_opt_core::loop_icp::voxel_downsample;
@@ -93,7 +96,7 @@ struct KeyframeRecord {
     stamp_s: f64,
     patch_name: String,
     raw_odom: LtMapOptPose,
-    body_cloud: Vec<LtMapOptPoint>,
+    body_cloud: Arc<[LtMapOptPoint]>,
 }
 
 /// Owned snapshot of keyframe archive state so background save workers can
@@ -144,7 +147,7 @@ pub struct OnlineLoopSummary {
     pub latest_map_odom: Option<Pose3d>,
 }
 
-pub struct OnlineLoopBackend {
+struct OnlineLoopCore {
     cfg: OnlineMappingConfig,
     backend: OnlineBackend,
     preview: OnlinePreviewGrid,
@@ -160,8 +163,8 @@ pub struct OnlineLoopBackend {
     needs_stamp_rebase: bool,
 }
 
-impl OnlineLoopBackend {
-    pub fn new(cfg: OnlineMappingConfig) -> Result<Self, String> {
+impl OnlineLoopCore {
+    fn new(cfg: OnlineMappingConfig) -> Result<Self, String> {
         let backend = OnlineBackend::new(cfg.online_config).map_err(|e| e.to_owned())?;
         let preview = OnlinePreviewGrid::new(cfg.preview_voxel_m, cfg.preview_max_points)
             .map_err(|e| e.to_owned())?;
@@ -182,11 +185,7 @@ impl OnlineLoopBackend {
         })
     }
 
-    pub fn config(&self) -> &OnlineMappingConfig {
-        &self.cfg
-    }
-
-    pub fn configure(&mut self, cfg: OnlineMappingConfig) -> Result<(), String> {
+    fn configure(&mut self, cfg: OnlineMappingConfig) -> Result<(), String> {
         self.backend
             .configure(cfg.online_config)
             .map_err(|e| e.to_owned())?;
@@ -198,7 +197,7 @@ impl OnlineLoopBackend {
         Ok(())
     }
 
-    pub fn reset(&mut self) {
+    fn reset(&mut self) {
         self.backend.reset();
         let _ = self
             .preview
@@ -231,7 +230,7 @@ impl OnlineLoopBackend {
         raw_stamp_s + self.stamp_offset_s
     }
 
-    pub fn should_accept_keyframe(
+    fn should_accept_keyframe(
         &self,
         stamp_s: f64,
         odom_pose: &Pose3d,
@@ -265,11 +264,7 @@ impl OnlineLoopBackend {
             || (self.cfg.keyframe_max_time_s > 0.0 && dt >= self.cfg.keyframe_max_time_s)
     }
 
-    /// Appends a body-frame scan keyframe to the incremental pose graph and preview grid.
-    /// `odom_pose` must be the raw frontend `odom`-frame body pose; when anchoring after
-    /// relocalization or `restore_mapping`, supply the resolved `map`-frame pose in
-    /// `initial_map_pose` so `latest_map_odom()` stays consistent.
-    pub fn append_keyframe(
+    fn append_keyframe(
         &mut self,
         stamp_s: f64,
         odom_pose: &Pose3d,
@@ -291,10 +286,10 @@ impl OnlineLoopBackend {
             self.rejected_keyframes += 1;
             return Err("empty_keyframe_cloud".to_owned());
         }
-        let body_cloud = if self.cfg.patch_voxel_m > 0.0 {
-            voxel_downsample(&raw_cloud, self.cfg.patch_voxel_m, self.cfg.patch_max_points)
+        let body_cloud: Arc<[LtMapOptPoint]> = if self.cfg.patch_voxel_m > 0.0 {
+            voxel_downsample(&raw_cloud, self.cfg.patch_voxel_m, self.cfg.patch_max_points).into()
         } else {
-            raw_cloud
+            raw_cloud.into()
         };
         let odom_opt = pose_to_opt(odom_pose);
         let initial_map_opt = initial_map_pose.map(pose_to_opt);
@@ -368,21 +363,17 @@ impl OnlineLoopBackend {
         }
     }
 
-    pub fn keyframe_count(&self) -> usize {
-        self.keyframes.len()
-    }
-
-    pub fn latest_map_odom(&self) -> Option<Pose3d> {
+    fn latest_map_odom(&self) -> Option<Pose3d> {
         let last_kf = self.keyframes.last()?;
         let &opt_pose = self.backend.poses().last()?;
         Some(opt_to_pose(compose_pose(opt_pose, inverse_pose(last_kf.raw_odom))))
     }
 
-    pub fn optimized_poses(&self) -> Vec<Pose3d> {
+    fn optimized_poses(&self) -> Vec<Pose3d> {
         self.backend.poses().iter().copied().map(opt_to_pose).collect()
     }
 
-    pub fn preview_cloud(&self, stamp_s: f64, frame_id: &str) -> Cloud {
+    fn preview_cloud(&self, stamp_s: f64, frame_id: &str) -> Cloud {
         let count = self.preview.len();
         let mut buf = vec![LtMapOptPoint::default(); count];
         let copied = self.preview.copy_points_into(&mut buf).unwrap_or(0);
@@ -406,7 +397,7 @@ impl OnlineLoopBackend {
         }
     }
 
-    pub fn summary(&self) -> OnlineLoopSummary {
+    fn summary(&self, busy: bool, extra_dropped: usize) -> OnlineLoopSummary {
         let state = if !self.cfg.enabled {
             "disabled"
         } else if self.keyframes.is_empty() {
@@ -419,17 +410,18 @@ impl OnlineLoopBackend {
             keyframes: self.keyframes.len(),
             registered_keyframes: self.backend.poses().len(),
             rejected_keyframes: self.rejected_keyframes,
-            dropped_frames: self.dropped_frames,
+            dropped_frames: self.dropped_frames + extra_dropped,
             loops: self.backend.loops(),
             optimizations: self.optimizations,
             optimization_failures: self.optimization_failures,
-            busy: false,
+            busy,
             state: state.to_owned(),
             latest_map_odom: self.latest_map_odom(),
         }
     }
 
-    pub fn snapshot_for_save(&self) -> SaveArchiveSnapshot {
+    fn snapshot_for_save(&self) -> SaveArchiveSnapshot {
+        // `KeyframeRecord::body_cloud` is `Arc<[LtMapOptPoint]>`, so cloning is O(keyframes).
         SaveArchiveSnapshot {
             keyframes: self.keyframes.clone(),
             opt_poses: self.backend.poses().to_vec(),
@@ -440,35 +432,11 @@ impl OnlineLoopBackend {
         }
     }
 
-    /// Writes `map.pcd`, `patches/*.pcd`, `poses.txt`, `poses.raw.txt`, `trajectory.txt`,
-    /// `trajectory.raw.txt`, `keyframes.timestamps.txt`, `patch_bundle.manifest`,
-    /// `scan_origin.txt`, `sam_loops.json`, `map_optimization.json`, and `mapping_state.yaml`.
-    pub fn write_archive(
-        &self,
-        map_dir: &Path,
-        fallback_cloud: &[LtMapOptPoint],
-        lidar_origin_in_patch: [f64; 3],
-    ) -> Result<usize, String> {
-        write_archive_parts(
-            map_dir,
-            &self.keyframes,
-            self.backend.poses(),
-            &self.loop_results,
-            self.backend.loops(),
-            self.optimizations,
-            self.backend.error(),
-            fallback_cloud,
-            lidar_origin_in_patch,
-        )
-    }
-
-    /// Restores a previously saved keyframe archive so online mapping can resume.
-    pub fn restore_archive(&mut self, map_dir: &Path) -> Result<usize, String> {
+    fn restore_archive(&mut self, map_dir: &Path) -> Result<usize, String> {
         let poses_path = map_dir.join("poses.txt");
         let patches_dir = map_dir.join("patches");
         let keyframes = read_poses(&poses_path)?;
         let raw_keyframes = read_poses(&map_dir.join("poses.raw.txt")).ok();
-
         let timestamps = load_keyframe_timestamps(&map_dir.join("keyframes.timestamps.txt"));
 
         self.reset();
@@ -497,7 +465,6 @@ impl OnlineLoopBackend {
                 .map(|r| r.pose)
                 .unwrap_or(kf.pose);
 
-            // Replay archived poses without re-running live loop detection against already-closed poses.
             let archived_rec = LtMapOptOnlineLoopResult {
                 current: restored_idx,
                 stamp_s,
@@ -528,7 +495,7 @@ impl OnlineLoopBackend {
                 stamp_s,
                 patch_name: kf.patch_name.clone(),
                 raw_odom,
-                body_cloud: cloud,
+                body_cloud: cloud.into(),
             });
             self.loop_results.push((res, target_frames));
         }
@@ -537,6 +504,518 @@ impl OnlineLoopBackend {
         self.rebuild_preview();
         self.revision += 1;
         Ok(self.keyframes.len())
+    }
+}
+
+enum WorkerCmd {
+    Append {
+        stamp_s: f64,
+        odom_pose: Pose3d,
+        initial_map_pose: Option<Pose3d>,
+        cloud: Arc<Cloud>,
+        relocalized: bool,
+    },
+    Snapshot(mpsc::Sender<SaveArchiveSnapshot>),
+    OptimizedPoses(mpsc::Sender<Vec<Pose3d>>),
+    Flush(mpsc::Sender<()>),
+    Shutdown,
+}
+
+#[derive(Clone, Default)]
+struct PublishedAsyncState {
+    summary: OnlineLoopSummary,
+    preview: Option<Arc<Cloud>>,
+}
+
+struct OnlineLoopWorker {
+    tx: mpsc::SyncSender<WorkerCmd>,
+    handle: Option<JoinHandle<OnlineLoopCore>>,
+    published: Arc<Mutex<PublishedAsyncState>>,
+    in_flight: Arc<AtomicUsize>,
+    dropped_async: Arc<AtomicUsize>,
+    map_frame: String,
+}
+
+const ASYNC_WORKER_QUEUE_CAP: usize = 4;
+
+impl OnlineLoopWorker {
+    fn spawn(core: OnlineLoopCore, map_frame: String) -> Self {
+        let initial_pub = PublishedAsyncState {
+            summary: core.summary(false, 0),
+            preview: if core.keyframes.is_empty() {
+                None
+            } else {
+                let ts = core.keyframes.last().map(|k| k.stamp_s).unwrap_or(0.0);
+                Some(Arc::new(core.preview_cloud(ts, &map_frame)))
+            },
+        };
+        let published = Arc::new(Mutex::new(initial_pub));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let dropped_async = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::sync_channel::<WorkerCmd>(ASYNC_WORKER_QUEUE_CAP);
+
+        let pub_w = Arc::clone(&published);
+        let inflight_w = Arc::clone(&in_flight);
+        let dropped_w = Arc::clone(&dropped_async);
+        let frame_w = map_frame.clone();
+        let handle = thread::Builder::new()
+            .name("lt-online-loop".to_owned())
+            .spawn(move || {
+                let mut core = core;
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        WorkerCmd::Append {
+                            stamp_s,
+                            odom_pose,
+                            initial_map_pose,
+                            cloud,
+                            relocalized,
+                        } => {
+                            let _ = core.append_keyframe(
+                                stamp_s,
+                                &odom_pose,
+                                initial_map_pose.as_ref(),
+                                &cloud.points,
+                                relocalized,
+                            );
+                            let remaining =
+                                inflight_w.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                            let dropped = dropped_w.load(Ordering::Relaxed);
+                            let summary = core.summary(remaining > 0, dropped);
+                            let preview = if core.keyframes.is_empty() {
+                                None
+                            } else {
+                                Some(Arc::new(core.preview_cloud(stamp_s, &frame_w)))
+                            };
+                            if let Ok(mut g) = pub_w.lock() {
+                                g.summary = summary;
+                                g.preview = preview;
+                            }
+                        }
+                        WorkerCmd::Snapshot(reply) => {
+                            let _ = reply.send(core.snapshot_for_save());
+                        }
+                        WorkerCmd::OptimizedPoses(reply) => {
+                            let _ = reply.send(core.optimized_poses());
+                        }
+                        WorkerCmd::Flush(reply) => {
+                            let dropped = dropped_w.load(Ordering::Relaxed);
+                            let summary = core.summary(false, dropped);
+                            let preview = if core.keyframes.is_empty() {
+                                None
+                            } else {
+                                let ts = core.keyframes.last().map(|k| k.stamp_s).unwrap_or(0.0);
+                                Some(Arc::new(core.preview_cloud(ts, &frame_w)))
+                            };
+                            if let Ok(mut g) = pub_w.lock() {
+                                g.summary = summary;
+                                g.preview = preview;
+                            }
+                            let _ = reply.send(());
+                        }
+                        WorkerCmd::Shutdown => break,
+                    }
+                }
+                core
+            })
+            .expect("spawn online loop worker");
+
+        Self {
+            tx,
+            handle: Some(handle),
+            published,
+            in_flight,
+            dropped_async,
+            map_frame,
+        }
+    }
+
+    fn stop(mut self) -> OnlineLoopCore {
+        let _ = self.tx.send(WorkerCmd::Shutdown);
+        self.handle
+            .take()
+            .expect("worker handle missing")
+            .join()
+            .expect("online loop worker panicked")
+    }
+}
+
+pub struct OnlineLoopBackend {
+    cfg: OnlineMappingConfig,
+    sync_core: Option<OnlineLoopCore>,
+    worker: Option<OnlineLoopWorker>,
+    last_submitted_stamp_s: Option<f64>,
+    last_submitted_odom: Option<LtMapOptPose>,
+    local_stamp_offset_s: f64,
+    local_needs_rebase: bool,
+    last_polled_revision: u64,
+}
+
+impl Drop for OnlineLoopBackend {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let core = worker.stop();
+            self.sync_core = Some(core);
+        }
+    }
+}
+
+impl OnlineLoopBackend {
+    pub fn new(cfg: OnlineMappingConfig) -> Result<Self, String> {
+        let core = OnlineLoopCore::new(cfg.clone())?;
+        Ok(Self {
+            cfg,
+            sync_core: Some(core),
+            worker: None,
+            last_submitted_stamp_s: None,
+            last_submitted_odom: None,
+            local_stamp_offset_s: 0.0,
+            local_needs_rebase: false,
+            last_polled_revision: 0,
+        })
+    }
+
+    /// Moves loop-closure ICP/PGO and preview updates onto a dedicated background thread
+    /// fed by a bounded channel so the LiDAR sensor thread never blocks.
+    pub fn enable_async_worker(&mut self, map_frame: String) {
+        if let Some(ref mut w) = self.worker {
+            if w.map_frame == map_frame {
+                return;
+            }
+            let core = self.worker.take().unwrap().stop();
+            self.sync_core = Some(core);
+        }
+        if let Some(core) = self.sync_core.take() {
+            self.sync_tracking_from_core(&core);
+            self.worker = Some(OnlineLoopWorker::spawn(core, map_frame));
+        }
+    }
+
+    pub fn is_async_worker_enabled(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    fn sync_tracking_from_core(&mut self, core: &OnlineLoopCore) {
+        if let Some(last) = core.keyframes.last() {
+            self.last_submitted_stamp_s = Some(last.stamp_s);
+            self.last_submitted_odom = Some(last.raw_odom);
+        } else {
+            self.last_submitted_stamp_s = None;
+            self.last_submitted_odom = None;
+        }
+        self.local_stamp_offset_s = core.stamp_offset_s;
+        self.local_needs_rebase = core.needs_stamp_rebase;
+        self.last_polled_revision = core.revision;
+    }
+
+    fn with_core_mut<R>(&mut self, f: impl FnOnce(&mut OnlineLoopCore) -> R) -> R {
+        if let Some(worker) = self.worker.take() {
+            let frame = worker.map_frame.clone();
+            let mut core = worker.stop();
+            let res = f(&mut core);
+            self.sync_tracking_from_core(&core);
+            self.worker = Some(OnlineLoopWorker::spawn(core, frame));
+            res
+        } else {
+            let core = self.sync_core.as_mut().expect("sync_core present");
+            let res = f(core);
+            let last = core.keyframes.last().map(|k| (k.stamp_s, k.raw_odom));
+            let offset = core.stamp_offset_s;
+            let rebase = core.needs_stamp_rebase;
+            let rev = core.revision;
+            if let Some((ts, odom)) = last {
+                self.last_submitted_stamp_s = Some(ts);
+                self.last_submitted_odom = Some(odom);
+            } else {
+                self.last_submitted_stamp_s = None;
+                self.last_submitted_odom = None;
+            }
+            self.local_stamp_offset_s = offset;
+            self.local_needs_rebase = rebase;
+            self.last_polled_revision = rev;
+            res
+        }
+    }
+
+    pub fn flush_worker(&self) {
+        if let Some(ref worker) = self.worker {
+            let (tx, rx) = mpsc::channel();
+            if worker.tx.send(WorkerCmd::Flush(tx)).is_ok() {
+                let _ = rx.recv();
+            }
+        }
+    }
+
+    pub fn config(&self) -> &OnlineMappingConfig {
+        &self.cfg
+    }
+
+    pub fn configure(&mut self, cfg: OnlineMappingConfig) -> Result<(), String> {
+        let cfg_clone = cfg.clone();
+        self.with_core_mut(|core| core.configure(cfg_clone))?;
+        self.cfg = cfg;
+        Ok(())
+    }
+
+    pub fn reset(&mut self) {
+        self.with_core_mut(|core| core.reset());
+    }
+
+    pub fn should_accept_keyframe(
+        &self,
+        stamp_s: f64,
+        odom_pose: &Pose3d,
+        force: bool,
+    ) -> bool {
+        if let Some(ref core) = self.sync_core {
+            return core.should_accept_keyframe(stamp_s, odom_pose, force);
+        }
+        if !self.cfg.enabled {
+            return false;
+        }
+        let (Some(last_stamp), Some(last_odom)) =
+            (self.last_submitted_stamp_s, self.last_submitted_odom)
+        else {
+            return true;
+        };
+        if !stamp_s.is_finite() {
+            return false;
+        }
+        let eff_stamp = if self.local_needs_rebase {
+            if stamp_s <= last_stamp {
+                last_stamp + 0.1
+            } else {
+                stamp_s
+            }
+        } else {
+            stamp_s + self.local_stamp_offset_s
+        };
+        if eff_stamp <= last_stamp {
+            return false;
+        }
+        if force {
+            return true;
+        }
+        let cur = pose_to_opt(odom_pose);
+        let dist = pose_translation_distance(last_odom, cur);
+        let yaw = pose_yaw_difference(last_odom, cur);
+        let dt = eff_stamp - last_stamp;
+        if self.cfg.keyframe_min_interval_s > 0.0 && dt < self.cfg.keyframe_min_interval_s {
+            return false;
+        }
+        dist >= self.cfg.keyframe_distance_m
+            || yaw >= self.cfg.keyframe_angle_rad
+            || (self.cfg.keyframe_max_time_s > 0.0 && dt >= self.cfg.keyframe_max_time_s)
+    }
+
+    /// Non-blocking submission for real-time LiDAR threads when async worker is active.
+    /// Returns `true` if accepted into the bounded worker queue; drops cleanly if overloaded.
+    pub fn submit_keyframe_async(
+        &mut self,
+        stamp_s: f64,
+        odom_pose: &Pose3d,
+        initial_map_pose: Option<&Pose3d>,
+        cloud: Arc<Cloud>,
+        relocalized: bool,
+        force: bool,
+    ) -> bool {
+        let Some(ref worker) = self.worker else {
+            return self
+                .append_keyframe(
+                    stamp_s,
+                    odom_pose,
+                    initial_map_pose,
+                    &cloud.points,
+                    relocalized,
+                )
+                .is_ok();
+        };
+        let cmd = WorkerCmd::Append {
+            stamp_s,
+            odom_pose: *odom_pose,
+            initial_map_pose: initial_map_pose.copied(),
+            cloud,
+            relocalized,
+        };
+        let sent = if force {
+            worker.tx.send(cmd).is_ok()
+        } else {
+            match worker.tx.try_send(cmd) {
+                Ok(()) => true,
+                Err(mpsc::TrySendError::Full(_)) => {
+                    worker.dropped_async.fetch_add(1, Ordering::Relaxed);
+                    false
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => false,
+            }
+        };
+        if sent {
+            worker.in_flight.fetch_add(1, Ordering::AcqRel);
+            let adj_stamp = if self.local_needs_rebase {
+                let off = match self.last_submitted_stamp_s {
+                    Some(last) if stamp_s <= last => (last - stamp_s) + 0.1,
+                    _ => 0.0,
+                };
+                self.local_stamp_offset_s = off;
+                self.local_needs_rebase = false;
+                stamp_s + off
+            } else {
+                stamp_s + self.local_stamp_offset_s
+            };
+            self.last_submitted_stamp_s = Some(adj_stamp);
+            self.last_submitted_odom = Some(pose_to_opt(odom_pose));
+        }
+        sent
+    }
+
+    /// Non-blocking poll returning newly published `(summary, preview_cloud)` when the worker advances.
+    pub fn poll_async_update(&mut self) -> Option<(OnlineLoopSummary, Option<Arc<Cloud>>)> {
+        let worker = self.worker.as_ref()?;
+        let guard = worker.published.lock().ok()?;
+        if guard.summary.revision <= self.last_polled_revision {
+            return None;
+        }
+        self.last_polled_revision = guard.summary.revision;
+        let mut sum = guard.summary.clone();
+        sum.busy = worker.in_flight.load(Ordering::Acquire) > 0;
+        sum.dropped_frames = sum
+            .dropped_frames
+            .max(worker.dropped_async.load(Ordering::Relaxed));
+        Some((sum, guard.preview.clone()))
+    }
+
+    /// Appends a body-frame scan keyframe to the incremental pose graph and preview grid.
+    /// `odom_pose` must be the raw frontend `odom`-frame body pose; when anchoring after
+    /// relocalization or `restore_mapping`, supply the resolved `map`-frame pose in
+    /// `initial_map_pose` so `latest_map_odom()` stays consistent.
+    pub fn append_keyframe(
+        &mut self,
+        stamp_s: f64,
+        odom_pose: &Pose3d,
+        initial_map_pose: Option<&Pose3d>,
+        body_points: &[PointXyzit],
+        relocalized: bool,
+    ) -> Result<LtMapOptOnlineLoopResult, String> {
+        self.with_core_mut(|core| {
+            core.append_keyframe(stamp_s, odom_pose, initial_map_pose, body_points, relocalized)
+        })
+    }
+
+    pub fn has_submitted_keyframe(&self) -> bool {
+        if let Some(ref core) = self.sync_core {
+            return !core.keyframes.is_empty();
+        }
+        self.last_submitted_stamp_s.is_some()
+    }
+
+    pub fn keyframe_count(&self) -> usize {
+        if let Some(ref core) = self.sync_core {
+            return core.keyframes.len();
+        }
+        if let Some(ref worker) = self.worker {
+            if let Ok(g) = worker.published.lock() {
+                return g.summary.keyframes;
+            }
+        }
+        0
+    }
+
+    pub fn latest_map_odom(&self) -> Option<Pose3d> {
+        if let Some(ref core) = self.sync_core {
+            return core.latest_map_odom();
+        }
+        self.worker
+            .as_ref()
+            .and_then(|w| w.published.lock().ok())
+            .and_then(|g| g.summary.latest_map_odom)
+    }
+
+    pub fn optimized_poses(&self) -> Vec<Pose3d> {
+        if let Some(ref core) = self.sync_core {
+            return core.optimized_poses();
+        }
+        if let Some(ref worker) = self.worker {
+            let (tx, rx) = mpsc::channel();
+            if worker.tx.send(WorkerCmd::OptimizedPoses(tx)).is_ok() {
+                return rx.recv().unwrap_or_default();
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn preview_cloud(&self, stamp_s: f64, frame_id: &str) -> Cloud {
+        if let Some(ref core) = self.sync_core {
+            return core.preview_cloud(stamp_s, frame_id);
+        }
+        if let Some(ref worker) = self.worker {
+            if let Ok(g) = worker.published.lock() {
+                if let Some(ref cloud) = g.preview {
+                    return (**cloud).clone();
+                }
+            }
+        }
+        Cloud {
+            stamp_s,
+            frame_id: frame_id.to_owned(),
+            points: Vec::new(),
+        }
+    }
+
+    pub fn summary(&self) -> OnlineLoopSummary {
+        if let Some(ref core) = self.sync_core {
+            return core.summary(false, 0);
+        }
+        if let Some(ref worker) = self.worker {
+            if let Ok(g) = worker.published.lock() {
+                let mut sum = g.summary.clone();
+                sum.busy = worker.in_flight.load(Ordering::Acquire) > 0;
+                sum.dropped_frames = sum
+                    .dropped_frames
+                    .max(worker.dropped_async.load(Ordering::Relaxed));
+                return sum;
+            }
+        }
+        OnlineLoopSummary::default()
+    }
+
+    pub fn snapshot_for_save(&self) -> SaveArchiveSnapshot {
+        if let Some(ref core) = self.sync_core {
+            return core.snapshot_for_save();
+        }
+        if let Some(ref worker) = self.worker {
+            let (tx, rx) = mpsc::channel();
+            if worker.tx.send(WorkerCmd::Snapshot(tx)).is_ok() {
+                if let Ok(snap) = rx.recv() {
+                    return snap;
+                }
+            }
+        }
+        SaveArchiveSnapshot {
+            keyframes: Vec::new(),
+            opt_poses: Vec::new(),
+            loop_results: Vec::new(),
+            accepted_loops: 0,
+            optimizations: 0,
+            graph_error: 0.0,
+        }
+    }
+
+    /// Writes `map.pcd`, `patches/*.pcd`, `poses.txt`, `poses.raw.txt`, `trajectory.txt`,
+    /// `trajectory.raw.txt`, `keyframes.timestamps.txt`, `patch_bundle.manifest`,
+    /// `scan_origin.txt`, `sam_loops.json`, `map_optimization.json`, and `mapping_state.yaml`.
+    pub fn write_archive(
+        &self,
+        map_dir: &Path,
+        fallback_cloud: &[LtMapOptPoint],
+        lidar_origin_in_patch: [f64; 3],
+    ) -> Result<usize, String> {
+        let snap = self.snapshot_for_save();
+        snap.write_to_dir(map_dir, fallback_cloud, lidar_origin_in_patch)
+    }
+
+    /// Restores a previously saved keyframe archive so online mapping can resume.
+    pub fn restore_archive(&mut self, map_dir: &Path) -> Result<usize, String> {
+        self.with_core_mut(|core| core.restore_archive(map_dir))
     }
 }
 
@@ -565,11 +1044,10 @@ fn write_archive_parts(
 
     let mut opt_keyframes = Vec::with_capacity(keyframes.len());
     let mut raw_keyframes = Vec::with_capacity(keyframes.len());
+    let mut in_mem_clouds: Vec<(&[LtMapOptPoint], LtMapOptPose)> = Vec::with_capacity(keyframes.len());
     let mut total_points = 0usize;
 
     for (idx, kf) in keyframes.iter().enumerate() {
-        let patch_path = patches_dir.join(&kf.patch_name);
-        write_pcd_binary(&patch_path, &kf.body_cloud)?;
         let opt_pose = opt_poses.get(idx).copied().unwrap_or(kf.raw_odom);
         opt_keyframes.push(Keyframe {
             patch_name: kf.patch_name.clone(),
@@ -579,12 +1057,71 @@ fn write_archive_parts(
             patch_name: kf.patch_name.clone(),
             pose: kf.raw_odom,
         });
+        in_mem_clouds.push((&kf.body_cloud, opt_pose));
         total_points += kf.body_cloud.len();
     }
 
+    // Write `patches/*.pcd` (in parallel when >=4 keyframes) while streaming `map.pcd`
+    // directly from in-memory `body_cloud` slices (zero disk re-read).
     let map_pcd_path = map_dir.join("map.pcd");
     if !opt_keyframes.is_empty() {
-        write_transformed_map_pcd(&map_pcd_path, &patches_dir, &opt_keyframes)?;
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        std::thread::scope(|s| {
+            let map_h = s.spawn(|| write_transformed_clouds_pcd(&map_pcd_path, &in_mem_clouds));
+            if keyframes.len() >= 4 {
+                let workers = thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .clamp(1, 6)
+                    .min(keyframes.len());
+                let chunk_len = keyframes.len().div_ceil(workers);
+                let patches_ref = &patches_dir;
+                let err_ref = &first_err;
+                for slice in keyframes.chunks(chunk_len) {
+                    s.spawn(move || {
+                        for kf in slice {
+                            if err_ref.lock().map(|g| g.is_some()).unwrap_or(true) {
+                                return;
+                            }
+                            if let Err(e) =
+                                write_pcd_binary(&patches_ref.join(&kf.patch_name), &kf.body_cloud)
+                            {
+                                if let Ok(mut g) = err_ref.lock() {
+                                    if g.is_none() {
+                                        *g = Some(e);
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    });
+                }
+            } else {
+                for kf in keyframes {
+                    if let Err(e) =
+                        write_pcd_binary(&patches_dir.join(&kf.patch_name), &kf.body_cloud)
+                    {
+                        if let Ok(mut g) = first_err.lock() {
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            if let Err(e) = map_h.join().unwrap_or_else(|_| Err("map.pcd write panicked".to_owned()))
+            {
+                if let Ok(mut g) = first_err.lock() {
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
+                }
+            }
+        });
+        if let Some(err) = first_err.into_inner().ok().flatten() {
+            return Err(err);
+        }
     } else if !fallback_cloud.is_empty() {
         let fallback_patch = "patch_000000.pcd".to_owned();
         write_pcd_binary(&patches_dir.join(&fallback_patch), fallback_cloud)?;
@@ -918,5 +1455,39 @@ mod tests {
         assert!(pose_translation_distance(pose_to_opt(&opt1), pose_to_opt(&expected1)) < 1e-9);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Verify async worker closes loops off-thread and flushes deterministically before save.
+    #[test]
+    fn async_worker_closes_loop_and_flushes() {
+        let mut cfg = OnlineMappingConfig::default();
+        cfg.patch_voxel_m = 0.0;
+        cfg.online_config.voxel_m = 0.15;
+        cfg.online_config.min_time_s = 30.0;
+        cfg.online_config.submap_half_window = 2;
+        let mut ol = OnlineLoopBackend::new(cfg).unwrap();
+        ol.enable_async_worker("map".to_owned());
+
+        for i in 0..22 {
+            let x = (if i <= 10 { i } else { 21 - i }) as f64 * 0.3;
+            let truth = Pose3d::translation(x, 0.0, 0.0);
+            let odom = Pose3d::translation(
+                x + (i as f64) * (0.075 / 21.0),
+                0.0,
+                (i as f64) * (0.045 / 21.0),
+            );
+            let stamp = (i as f64) * 3.0 + 1.0;
+            let cloud = Arc::new(Cloud {
+                stamp_s: stamp,
+                frame_id: "body".to_owned(),
+                points: room_body_cloud(&truth),
+            });
+            let _ = ol.poll_async_update();
+            assert!(ol.submit_keyframe_async(stamp, &odom, None, cloud, false, true));
+        }
+        ol.flush_worker();
+        let snap = ol.snapshot_for_save();
+        assert_eq!(snap.keyframes.len(), 22);
+        assert!(snap.accepted_loops > 0, "expected async worker to accept loop");
     }
 }

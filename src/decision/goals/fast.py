@@ -6,6 +6,8 @@ import logging
 import math
 import re
 import time
+from collections.abc import Mapping
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -34,6 +36,51 @@ WEIGHT_CLIP_SIM: float = _DEFAULTS_FAST_PATH["clip"]
 WEIGHT_DETECTOR_SCORE: float = _DEFAULTS_FAST_PATH["detector"]
 WEIGHT_SPATIAL_HINT: float = _DEFAULTS_FAST_PATH["spatial"]
 _fast_path_weights_loaded: bool = False
+
+_SPATIAL_RELATION_KINDS: frozenset[str] = frozenset({
+    "near",
+    "close",
+    "close by",
+    "beside",
+    "next to",
+})
+_CORE_NOUN_COLORS: frozenset[str] = frozenset({
+    "red", "blue", "green", "yellow", "white", "black", "gray", "grey",
+    "orange", "purple", "pink", "brown", "cyan", "magenta",
+    "红色", "蓝色", "绿色", "黄色", "白色", "黑色", "灰色",
+    "橙色", "紫色", "粉色", "棕色",
+    "红", "蓝", "绿", "黄", "白", "黑", "灰",
+})
+_STOP_WORDS: frozenset[str] = frozenset({
+    "the", "a", "an", "to", "go", "find", "get", "me", "for", "and", "or",
+    "is", "at", "in", "on", "near", "next", "by", "of", "with", "from",
+    "去", "到", "找", "拿", "的", "在", "旁边", "附近", "那个", "请",
+    "帮", "我", "一个", "把", "了", "着", "过",
+})
+_RE_ZH = re.compile(r"[\u4e00-\u9fff]+")
+_RE_EN = re.compile(r"[a-zA-Z]+")
+_RE_EN_ROLES = (
+    re.compile(
+        r"\b(?:find|go\s+to|navigate\s+to|locate|get)\s+([\w\s]+?)\s+"
+        r"(?:near|by|beside|next\s+to|behind|in\s+front\s+of|left\s+of|right\s+of|on|under|above|below)"
+        r"\s+(?:the\s+)?([\w\s]+)"
+    ),
+    re.compile(r"\b([\w]+)\s+(?:near|by|beside|next\s+to)\s+(?:the\s+)?([\w]+)"),
+)
+_RE_MIXED_ROLES = (
+    re.compile(r"([\u4e00-\u9fff]+)\s+(?:near|by|beside|next\s+to)\s+([\u4e00-\u9fff]+)"),
+)
+_RE_ZH_ROLES = (
+    re.compile(r"([\u4e00-\u9fff]+?)(?:旁边|附近|左边|右边|前面|后面|上面|下面|对面|里面)的([\u4e00-\u9fff]+)"),
+    re.compile(r"(?:去|到|找|找到|寻找)([\u4e00-\u9fff]+)"),
+)
+
+
+@lru_cache(maxsize=512)
+def _extract_core_noun_cached(label: str) -> str:
+    words = label.split()
+    core_words = [w for w in words if w.lower() not in _CORE_NOUN_COLORS]
+    return " ".join(core_words) if core_words else label
 
 
 def _load_semantic_scoring_yaml() -> dict:
@@ -102,7 +149,7 @@ class FastPathMixin:
     def fast_resolve(
         self,
         instruction: str,
-        scene_graph_json: str,
+        scene_graph_json: str | Mapping[str, Any] | Any,
         robot_position: dict[str, float] | None = None,
         clip_encoder: Any | None = None,
         *,
@@ -140,7 +187,7 @@ class FastPathMixin:
     def _fast_resolve_impl(
         self,
         instruction: str,
-        scene_graph_json: str,
+        scene_graph_json: str | Mapping[str, Any] | Any,
         robot_position: dict[str, float] | None = None,
         clip_encoder: Any | None = None,
         *,
@@ -155,18 +202,21 @@ class FastPathMixin:
         candidates_count = 0
         best_score = 0.0
 
-        # Pure JSON->dict parse is instruction-independent, so cache it.
-        # The cache only wraps this deterministic step; all instruction-
-        # dependent scoring below still runs every call.
-        scene_cache = getattr(self, "_scene_cache", None)
-        if scene_cache is not None:
-            sg = scene_cache.get_or_parse(
-                scene_graph_json,
-                lambda payload: safe_json_loads(payload, default=None),
-            )
+        # Accept in-memory dicts and SceneGraph objects directly without JSON round-trips.
+        if isinstance(scene_graph_json, Mapping):
+            sg: Any = scene_graph_json
+        elif hasattr(scene_graph_json, "to_dict"):
+            sg = scene_graph_json.to_dict()
         else:
-            sg = safe_json_loads(scene_graph_json, default=None)
-        if sg is None:
+            scene_cache = getattr(self, "_scene_cache", None)
+            if scene_cache is not None:
+                sg = scene_cache.get_or_parse(
+                    scene_graph_json,
+                    lambda payload: safe_json_loads(payload, default=None),
+                )
+            else:
+                sg = safe_json_loads(scene_graph_json, default=None)
+        if not isinstance(sg, Mapping):
             return None, candidates_count, best_score
 
         objects = sg.get("objects", [])
@@ -211,21 +261,43 @@ class FastPathMixin:
                     logger.debug("Batch CLIP similarity failed, falling back per-object: %s", _e)
 
         relation_bound_ids: set[Any] = set()
+        subject_role_pairs = [(r, _extract_core_noun_cached(r)) for r in subject_labels]
+        modifier_role_pairs = [(r, _extract_core_noun_cached(r)) for r in modifier_labels]
 
-        def _matches_role(value: str, roles: list[str]) -> bool:
-            """Match a scene label against a parsed instruction role."""
-            value_core = self._extract_core_noun(value)
+        def _matches_role_pairs(value: str, value_core: str, role_pairs: list[tuple[str, str]]) -> bool:
             return any(
                 value == role
                 or value in role
                 or role in value
-                or value_core == self._extract_core_noun(role)
-                for role in roles
+                or value_core == role_core
+                for role, role_core in role_pairs
             )
+
+        # Pre-index objects and incident relations once: O(O + R) instead of O(O * R * O).
+        obj_by_id: dict[Any, dict] = {}
+        obj_lower_by_id: dict[Any, str] = {}
+        for o in objects:
+            oid = o.get("id")
+            if oid not in obj_by_id:
+                obj_by_id[oid] = o
+                obj_lower_by_id[oid] = o.get("label", "").lower()
+
+        rels_by_obj: dict[Any, list[dict]] = {}
+        for rel in relations:
+            sid = rel.get("subject_id")
+            oid = rel.get("object_id")
+            if sid in obj_by_id:
+                rels_by_obj.setdefault(sid, []).append(rel)
+            if oid != sid and oid in obj_by_id:
+                rels_by_obj.setdefault(oid, []).append(rel)
+
+        debug_enabled = logger.isEnabledFor(logging.DEBUG)
+        room_kg = getattr(self, "_room_object_kg", None)
 
         for obj in objects:
             # A rejected goal may still be a landmark in a relational instruction.
-            if excluded_object_ids and str(obj.get("id")) in excluded_object_ids:
+            obj_id = obj.get("id")
+            if excluded_object_ids and str(obj_id) in excluded_object_ids:
                 continue
             label = obj.get("label", "").lower()
             score = obj.get("score", 0.5)
@@ -256,9 +328,9 @@ class FastPathMixin:
 
             # KG co-occurrence: object shares room with instruction target
             # (ASCENT-style learned co-occurrence via P(obj|room))
-            if label_score == 0.0 and getattr(self, "_room_object_kg", None):
+            if label_score == 0.0 and room_kg:
                 for kw in keywords:
-                    co_objects = self._room_object_kg.get_cooccurring_objects(kw)
+                    co_objects = room_kg.get_cooccurring_objects(kw)
                     for co_label, co_weight in co_objects:
                         if co_label in label or label in co_label:
                             label_score = max(label_score, 0.35 * min(co_weight / 0.5, 1.0))
@@ -273,7 +345,6 @@ class FastPathMixin:
 
             clip_score = 0.0
             has_real_clip = False
-            obj_id = obj.get("id")
             if obj_id in _clip_sims:
                 clip_score = _clip_sims[obj_id]
                 has_real_clip = True
@@ -289,62 +360,55 @@ class FastPathMixin:
                     logger.warning("CLIP similarity computation failed: %s", e)
 
             spatial_score = 0.0
-            for rel in relations:
-                obj_id = obj.get("id")
-                if rel.get("subject_id") == obj_id or rel.get("object_id") == obj_id:
-                    is_subject = rel.get("subject_id") == obj_id
+            incident_rels = rels_by_obj.get(obj_id)
+            if incident_rels:
+                label_core = _extract_core_noun_cached(label)
+                label_in_inst = label_core in inst_lower or label in inst_lower
+                label_pos = (
+                    inst_lower.find(label_core if label_core in inst_lower else label)
+                    if label_in_inst
+                    else -1
+                )
+                label_is_subj_role = _matches_role_pairs(label, label_core, subject_role_pairs)
 
-                    related_id = rel["object_id"] if is_subject else rel["subject_id"]
-                    related_obj = next((o for o in objects if o.get("id") == related_id), None)
-                    if related_obj:
-                        related_label = related_obj.get("label", "").lower()
+                for rel in incident_rels:
+                    is_rel_subj = rel.get("subject_id") == obj_id
+                    related_id = rel["object_id"] if is_rel_subj else rel["subject_id"]
+                    related_label = obj_lower_by_id.get(related_id)
+                    if related_label is None:
+                        continue
 
-                        label_core = self._extract_core_noun(label)
-                        related_core = self._extract_core_noun(related_label)
+                    related_core = _extract_core_noun_cached(related_label)
 
-                        label_in_inst = label_core in inst_lower or label in inst_lower
+                    # Runtime SceneGraph serializes the relation kind as
+                    # ``predicate``; older fixtures use ``relation``.
+                    relation_kind = rel.get("predicate", rel.get("relation", ""))
+                    relation_kind = str(relation_kind).lower().replace("_", " ").strip()
+                    spatial_relation = relation_kind in _SPATIAL_RELATION_KINDS
+
+                    if (
+                        spatial_relation
+                        and label_is_subj_role
+                        and _matches_role_pairs(related_label, related_core, modifier_role_pairs)
+                    ):
+                        spatial_score = max(spatial_score, 1.0)
+                        relation_bound_ids.add(obj_id)
+                        continue
+
+                    if label_in_inst:
                         related_in_inst = related_core in inst_lower or related_label in inst_lower
-
-                        # Runtime SceneGraph serializes the relation kind as
-                        # ``predicate``; older fixtures use ``relation``.
-                        relation_kind = rel.get("predicate", rel.get("relation", ""))
-                        relation_kind = str(relation_kind).lower().replace("_", " ").strip()
-                        spatial_relation = relation_kind in {
-                            "near",
-                            "close",
-                            "close by",
-                            "beside",
-                            "next to",
-                        }
-
-                        # ``near`` is symmetric; iterating either endpoint
-                        # still lets the target role be identified.  When the
-                        # instruction names both roles, bind the target to the
-                        # actual edge instead of giving every unrelated near
-                        # edge the same generic bonus.  This also handles
-                        # translated labels (``箱子`` -> ``box``) which are
-                        # not present verbatim in the instruction text.
-                        relation_target_match = spatial_relation and (
-                            _matches_role(label, subject_labels)
-                            and _matches_role(related_label, modifier_labels)
-                        )
-                        if relation_target_match:
-                            spatial_score = max(spatial_score, 1.0)
-                            relation_bound_ids.add(obj_id)
-                            continue
-
-                        if label_in_inst and related_in_inst:
-                            label_pos = inst_lower.find(label_core if label_core in inst_lower else label)
-                            related_pos = inst_lower.find(related_core if related_core in inst_lower else related_label)
-
+                        if related_in_inst:
+                            related_pos = inst_lower.find(
+                                related_core if related_core in inst_lower else related_label
+                            )
                             if label_pos < related_pos:
                                 spatial_score = 1.0
                                 break
-                            else:
-                                spatial_score = 0.2
+                            spatial_score = 0.2
+                            continue
 
-                        elif relation_kind == "near":
-                            spatial_score = max(spatial_score, 0.3)
+                    if relation_kind == "near":
+                        spatial_score = max(spatial_score, 0.3)
 
             if has_real_clip:
                 fused_score = (
@@ -370,21 +434,22 @@ class FastPathMixin:
                 f" {src_tag}"
             ).strip()
             scored.append((obj, fused_score, reason))
-            logger.debug(
-                "%s",
-                {
-                    "module": "fast_path_fusion",
-                    "candidate_id": obj.get("id"),
-                    "sub_scores": {
-                        "label": round(label_score, 4),
-                        "clip": round(clip_score, 4),
-                        "detector": round(detector_score, 4),
-                        "spatial": round(spatial_score, 4),
+            if debug_enabled:
+                logger.debug(
+                    "%s",
+                    {
+                        "module": "fast_path_fusion",
+                        "candidate_id": obj_id,
+                        "sub_scores": {
+                            "label": round(label_score, 4),
+                            "clip": round(clip_score, 4),
+                            "detector": round(detector_score, 4),
+                            "spatial": round(spatial_score, 4),
+                        },
+                        "weighted_total": round(fused_score, 4),
+                        "ts": time.time(),
                     },
-                    "weighted_total": round(fused_score, 4),
-                    "ts": time.time(),
-                },
-            )
+                )
 
         if relation_bound_ids:
             # Once the graph contains an explicitly related target, unrelated
@@ -393,7 +458,11 @@ class FastPathMixin:
                 item
                 for item in scored
                 if item[0].get("id") in relation_bound_ids
-                or not _matches_role(str(item[0].get("label", "")).lower(), subject_labels)
+                or not _matches_role_pairs(
+                    str(item[0].get("label", "")).lower(),
+                    _extract_core_noun_cached(str(item[0].get("label", "")).lower()),
+                    subject_role_pairs,
+                )
             ]
 
         if not scored:
@@ -599,49 +668,7 @@ class FastPathMixin:
     @staticmethod
     def _extract_core_noun(label: str) -> str:
         """Extract core noun."""
-        colors = {
-            "red",
-            "blue",
-            "green",
-            "yellow",
-            "white",
-            "black",
-            "gray",
-            "grey",
-            "orange",
-            "purple",
-            "pink",
-            "brown",
-            "cyan",
-            "magenta",
-            "红色",
-            "蓝色",
-            "绿色",
-            "黄色",
-            "白色",
-            "黑色",
-            "灰色",
-            "橙色",
-            "紫色",
-            "粉色",
-            "棕色",
-            "红",
-            "蓝",
-            "绿",
-            "黄",
-            "白",
-            "黑",
-            "灰",
-        }
-
-        words = label.split()
-
-        core_words = [w for w in words if w.lower() not in colors]
-
-        if core_words:
-            return " ".join(core_words)
-        else:
-            return label
+        return _extract_core_noun_cached(label)
 
     @staticmethod
     def _get_object_ids_in_top_rooms(
@@ -842,59 +869,13 @@ class FastPathMixin:
     @staticmethod
     def _extract_keywords(instruction: str) -> list[str]:
         """Extract keywords."""
-        import re as _re
-
-        stop_words = {
-            "the",
-            "a",
-            "an",
-            "to",
-            "go",
-            "find",
-            "get",
-            "me",
-            "for",
-            "and",
-            "or",
-            "is",
-            "at",
-            "in",
-            "on",
-            "near",
-            "next",
-            "by",
-            "of",
-            "with",
-            "from",
-            "去",
-            "到",
-            "找",
-            "拿",
-            "的",
-            "在",
-            "旁边",
-            "附近",
-            "那个",
-            "请",
-            "帮",
-            "我",
-            "一个",
-            "把",
-            "了",
-            "着",
-            "过",
-        }
-
-        chinese_parts = _re.findall(r"[\u4e00-\u9fff]+", instruction)
-        english_parts = _re.findall(r"[a-zA-Z]+", instruction.lower())
+        chinese_parts = _RE_ZH.findall(instruction)
+        english_parts = _RE_EN.findall(instruction.lower())
         chinese_text = " ".join(chinese_parts)
 
-        all_keywords: list[str] = []
-
-        for w in english_parts:
-            w_lower = w.lower()
-            if w_lower not in stop_words and len(w_lower) > 1:
-                all_keywords.append(w_lower)
+        all_keywords: list[str] = [
+            w for w in english_parts if w not in _STOP_WORDS and len(w) > 1
+        ]
 
         if chinese_text:
             try:
@@ -909,8 +890,8 @@ class FastPathMixin:
                 )
                 all_keywords.extend(zh_keywords)
             except ImportError:
-                zh_tokens = _re.findall(r"[\u4e00-\u9fff]+", chinese_text)
-                all_keywords.extend(t for t in zh_tokens if t not in stop_words and len(t) > 1)
+                zh_tokens = _RE_ZH.findall(chinese_text)
+                all_keywords.extend(t for t in zh_tokens if t not in _STOP_WORDS and len(t) > 1)
 
         # Preserve text/tokenizer order.  Role parsing uses the first scene
         # label as the relation subject when a relation pattern is not
@@ -958,13 +939,8 @@ class FastPathMixin:
         subjects: list[str] = []
         modifiers: list[str] = []
 
-        en_patterns = [
-            r"\b(?:find|go\s+to|navigate\s+to|locate|get)\s+([\w\s]+?)\s+(?:near|by|beside|next\s+to|behind|in\s+front\s+of|left\s+of|right\s+of|on|under|above|below)\s+(?:the\s+)?([\w\s]+)",
-            r"\b([\w]+)\s+(?:near|by|beside|next\s+to)\s+(?:the\s+)?([\w]+)",
-        ]
-
-        for pat in en_patterns:
-            m = re.search(pat, inst_lower)
+        for pat in _RE_EN_ROLES:
+            m = pat.search(inst_lower)
             if m:
                 subj_str = m.group(1).strip()
                 mod_str = m.group(2).strip()
@@ -975,11 +951,6 @@ class FastPathMixin:
                         modifiers.append(lbl)
                 if subjects:
                     return list(set(subjects)), list(set(modifiers))
-
-        zh_patterns = [
-            r"([\u4e00-\u9fff]+?)(?:旁边|附近|左边|右边|前面|后面|上面|下面|对面|里面)的([\u4e00-\u9fff]+)",
-            r"(?:去|到|找|找到|寻找)([\u4e00-\u9fff]+)",
-        ]
 
         try:
             from .tokenizer import translate_label as _tl
@@ -996,11 +967,8 @@ class FastPathMixin:
                         return True
             return False
 
-        mixed_patterns = [
-            r"([\u4e00-\u9fff]+)\s+(?:near|by|beside|next\s+to)\s+([\u4e00-\u9fff]+)",
-        ]
-        for pat in mixed_patterns:
-            m = re.search(pat, inst_lower)
+        for pat in _RE_MIXED_ROLES:
+            m = pat.search(inst_lower)
             if not m:
                 continue
             subj_str, mod_str = m.group(1), m.group(2)
@@ -1012,8 +980,8 @@ class FastPathMixin:
             if subjects:
                 return list(dict.fromkeys(subjects)), list(dict.fromkeys(modifiers))
 
-        for i, pat in enumerate(zh_patterns):
-            m = re.search(pat, inst_lower)
+        for i, pat in enumerate(_RE_ZH_ROLES):
+            m = pat.search(inst_lower)
             if m:
                 if i == 0:
                     mod_str = m.group(1)

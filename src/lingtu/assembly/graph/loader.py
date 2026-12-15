@@ -2,15 +2,37 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from message.catalog import load_topics
+from message.catalog import CATALOG_DIR, load_topics
 from runtime.yaml_helpers import load_yaml
 
 from .settings import load_settings
+
+_ORIG_LOAD_TOPICS = load_topics
+_TOPICS_CACHE: tuple[tuple[tuple[str, int, int], ...], dict[str, Any]] | None = None
+_GRAPH_DIR_CACHE: dict[
+    Path,
+    tuple[tuple[tuple[str, int, int], ...], dict[str, dict[str, Any]], dict[str, dict[str, Any]]],
+] = {}
+
+
+def _yaml_dir_sig(dirs: tuple[Path, ...]) -> tuple[tuple[str, int, int], ...]:
+    sig: list[tuple[str, int, int]] = []
+    for directory in dirs:
+        if not directory.exists():
+            continue
+        for file_path in sorted(directory.glob("*.yaml")):
+            try:
+                st = file_path.stat()
+            except OSError:
+                continue
+            sig.append((str(file_path), st.st_mtime_ns, st.st_size))
+    return tuple(sig)
 
 SYSTEM_CONFIG_DIR = Path(__file__).resolve().parents[4] / "config" / "system"
 PRODUCT_HOST_CAPABILITIES = frozenset(
@@ -86,23 +108,55 @@ class RuntimeGraph:
 
 def load_runtime_graph(root: str | Path | None = None) -> RuntimeGraph:
     """Load Runtime Graph YAML files from *root* or the repo default."""
+    global _TOPICS_CACHE
 
     graph_root = Path(root) if root is not None else SYSTEM_CONFIG_DIR
-    entries = load_topics()
-    topics = {
-        "schema_version": "lingtu.runtime_graph.topics.v2",
-        "topics": {spec["topic"]: spec for spec in entries},
-        "native_contract_topics": [spec["topic"] for spec in entries if spec.get("native_contract") is True],
-    }
-    products = _load_named_dir(graph_root / "products")
-    for product in products.values():
-        load_settings(product, graph_root / "settings")
-        variants = product.get("variants")
-        if isinstance(variants, Mapping):
-            for variant in variants.values():
-                if isinstance(variant, dict):
-                    load_settings(variant, graph_root / "settings")
-    envs = _load_named_dir(graph_root / "envs")
+    if load_topics is _ORIG_LOAD_TOPICS:
+        topics_sig = _yaml_dir_sig((CATALOG_DIR,))
+        if _TOPICS_CACHE is not None and _TOPICS_CACHE[0] == topics_sig:
+            topics = copy.deepcopy(_TOPICS_CACHE[1])
+        else:
+            entries = load_topics()
+            topics_raw = {
+                "schema_version": "lingtu.runtime_graph.topics.v2",
+                "topics": {spec["topic"]: spec for spec in entries},
+                "native_contract_topics": [
+                    spec["topic"] for spec in entries if spec.get("native_contract") is True
+                ],
+            }
+            _TOPICS_CACHE = (topics_sig, topics_raw)
+            topics = copy.deepcopy(topics_raw)
+    else:
+        entries = load_topics()
+        topics = {
+            "schema_version": "lingtu.runtime_graph.topics.v2",
+            "topics": {spec["topic"]: spec for spec in entries},
+            "native_contract_topics": [
+                spec["topic"] for spec in entries if spec.get("native_contract") is True
+            ],
+        }
+
+    dir_sig = _yaml_dir_sig(
+        (graph_root / "products", graph_root / "settings", graph_root / "envs")
+    )
+    cached_dirs = _GRAPH_DIR_CACHE.get(graph_root)
+    if cached_dirs is not None and cached_dirs[0] == dir_sig:
+        products = copy.deepcopy(cached_dirs[1])
+        envs = copy.deepcopy(cached_dirs[2])
+    else:
+        products_raw = _load_named_dir(graph_root / "products")
+        for product in products_raw.values():
+            load_settings(product, graph_root / "settings")
+            variants = product.get("variants")
+            if isinstance(variants, Mapping):
+                for variant in variants.values():
+                    if isinstance(variant, dict):
+                        load_settings(variant, graph_root / "settings")
+        envs_raw = _load_named_dir(graph_root / "envs")
+        _GRAPH_DIR_CACHE[graph_root] = (dir_sig, products_raw, envs_raw)
+        products = copy.deepcopy(products_raw)
+        envs = copy.deepcopy(envs_raw)
+
     return RuntimeGraph(
         root=graph_root,
         topics=topics,

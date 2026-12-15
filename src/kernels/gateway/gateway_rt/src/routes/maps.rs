@@ -1282,12 +1282,22 @@ pub async fn delete_map(
     if let Err(resp) = map_dir_checked(&state, name) {
         return resp;
     }
-    if state.active_save_map_job_async().await.is_some() {
-        return error_response(
-            StatusCode::CONFLICT,
-            "map_save_in_progress",
-            "Cannot delete map while SaveMap is active",
-        );
+    match state.active_save_map_job_async().await {
+        Ok(Some(_)) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "map_save_in_progress",
+                "Cannot delete map while SaveMap is active",
+            );
+        }
+        Err(err) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "map_save_status_unavailable",
+                format!("Cannot verify SaveMap status before delete: {err}"),
+            );
+        }
+        Ok(None) => {}
     }
     let dir = match map_dir_existing(&state, name) {
         Ok(d) => d,
@@ -1777,7 +1787,7 @@ pub async fn get_map_operations(State(state): State<Arc<GatewayState>>) -> Respo
             }),
         );
     }
-    let active_job = state.active_save_map_job_async().await;
+    let active_job = state.active_save_map_job_async().await.ok().flatten();
     let ops: Vec<Value> = state.map_operations.read().iter().rev().cloned().collect();
     json_response(
         StatusCode::OK,

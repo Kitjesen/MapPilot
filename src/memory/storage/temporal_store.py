@@ -613,33 +613,37 @@ class TemporalStore:
         if not rows:
             return []
 
-        q = np.asarray(query_embedding, dtype=np.float32)
-        emb_dim = len(q)
+        q = np.asarray(query_embedding, dtype=np.float32).ravel()
+        emb_dim = int(q.shape[0])
         q_nrm = float(np.linalg.norm(q))
         if emb_dim == 0 or q_nrm <= 1e-8:
             return []
+        expected_bytes = emb_dim * 4
 
         valid_meta: list[tuple[str, float, float, float, float, float, float]] = []
-        vecs: list[np.ndarray] = []
+        blobs: list[bytes] = []
         for lbl, conf, px, py, rx, ry, ts_val, emb_blob in rows:
-            if not emb_blob:
-                continue
-            vec = np.frombuffer(emb_blob, dtype=np.float32)
-            if vec.shape[0] != emb_dim:
+            if not emb_blob or len(emb_blob) != expected_bytes:
                 continue
             valid_meta.append((lbl, conf, px, py, rx, ry, ts_val))
-            vecs.append(vec)
-        if not vecs:
+            blobs.append(emb_blob if isinstance(emb_blob, (bytes, bytearray)) else bytes(emb_blob))
+        if not valid_meta:
             return []
 
-        mat = np.stack(vecs, axis=0)
+        mat = np.frombuffer(b"".join(blobs), dtype=np.float32).reshape(len(valid_meta), emb_dim)
         if not is_vision_core_disabled() and _rust_cosine_top_k is not None:
             hits = _rust_cosine_top_k(mat, q, k=top_k, min_score=-2.0, normalize=True)
         else:
             norms = np.linalg.norm(mat, axis=1) + 1e-8
             sims = (mat @ (q / (q_nrm + 1e-8))) / norms
-            k = min(top_k, sims.shape[0])
-            order = np.argsort(-sims, kind="mergesort")[:k]
+            k = min(int(top_k), sims.shape[0])
+            if k <= 0:
+                return []
+            if k < sims.shape[0]:
+                part = np.argpartition(-sims, k - 1)[:k]
+                order = part[np.argsort(-sims[part], kind="mergesort")]
+            else:
+                order = np.argsort(-sims, kind="mergesort")
             hits = [(int(idx), float(sims[idx])) for idx in order]
 
         return [

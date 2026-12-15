@@ -57,6 +57,11 @@ fi
 export LINGTU_NATIVE_RELEASE_SOURCE_ROOT="${WORK}"
 export LINGTU_CARGO_OFFLINE="${LINGTU_CARGO_OFFLINE:-1}"
 
+# Source rust_env.sh before cargo_fast.sh so gcc<12 mold guards run before generic -fuse-ld=mold.
+if [[ -f "${WORK}/scripts/build/rust_env.sh" ]]; then
+  # shellcheck source=scripts/build/rust_env.sh
+  source "${WORK}/scripts/build/rust_env.sh"
+fi
 # shellcheck disable=SC1091
 source "${WORK}/scripts/build/cargo_fast.sh"
 lingtu_cargo_fast_env
@@ -114,47 +119,6 @@ needs_cpp_build() {
   return 1
 }
 
-TOTAL_T0="$(date +%s.%N)"
-
-RUST_PKGS=(
-  -p lingtu_pointcloud_codec -p lingtu_vision_core -p lingtu_zenoh_bus
-  -p lingtu_motion_core_rs -p lingtu_inspection_core_rs -p lingtu_nav_rt
-  -p lingtu_map_core_rs -p lingtu_maps_rt -p lingtu_recording_cli
-  -p lingtu_gnss_dds -p lingtu_slam_rt -p lingtu_map_opt_core
-)
-RUST_BINS=(
-  --bin lingtu_dds_probe --bin slamd
-  --bin lt_pgo --bin lt_loop_verify --bin navd --bin mapd
-  --bin prune --bin lingtu_recorder --bin lingtu_gnss_dds
-)
-if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
-  RUST_PKGS+=(-p lingtu_whep)
-  RUST_BINS+=(--bin lingtu_whep)
-fi
-
-run_stage "rust_workspace_unified" \
-  cargo build --release "${LINGTU_CARGO_COMMON_ARGS[@]}" \
-    "${RUST_PKGS[@]}" --lib "${RUST_BINS[@]}"
-
-export LINGTU_PREBUILT_CARGO_TARGET_DIR="${CARGO_TARGET_DIR}"
-export LINGTU_PREBUILT_CARGO_PROFILE="release"
-
-stage_all_rust() {
-  LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_nav_endpoint.sh
-  LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_mapd.sh
-  LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_slam_core.sh
-  LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_map_opt.sh
-  LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_dds_probe.sh
-  LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_gnss_dds.sh
-  LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_native_recording.sh
-  LINGTU_SKIP_CARGO_BUILD=1 bash scripts/build/build_python_kernels.sh
-  if [[ "${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]]; then
-    mkdir -p build/camera_video
-    install -m 0755 "${CARGO_TARGET_DIR}/release/lingtu_whep" build/camera_video/lingtu_whep
-  fi
-}
-run_stage "stage_rust_wrappers" stage_all_rust
-
 DIRTY_CPP_NAMES=()
 DIRTY_CPP_SCRIPTS=()
 queue_cpp_if_dirty() {
@@ -175,12 +139,6 @@ TOTAL_T0="$(date +%s.%N)"
 CARGO_OFFLINE_FLAG=()
 if [[ "${LINGTU_CARGO_OFFLINE:-1}" == "1" ]]; then
   CARGO_OFFLINE_FLAG=(--offline)
-fi
-
-# Auto-enable fast Linux/ARM64 linker (mold -> lld) and sccache when installed.
-if [[ -f "${WORK}/scripts/build/rust_env.sh" ]]; then
-  # shellcheck source=scripts/build/rust_env.sh
-  source "${WORK}/scripts/build/rust_env.sh"
 fi
 
 # Opt-in ARM64 NEON/native SIMD tuning on robot hosts; set LINGTU_RUST_TARGET_CPU=off to disable.
@@ -224,6 +182,9 @@ run_stage "rust_workspace_unified" \
     --bin lingtu_camera_dds --bin lingtu_gateway \
     "${VIDEO_CARGO_ARGS[@]}"
 
+export LINGTU_PREBUILT_CARGO_TARGET_DIR="${CARGO_TARGET_DIR}"
+export LINGTU_PREBUILT_CARGO_PROFILE="release"
+
 stage_all_rust() {
   # Explicitly propagate every wrapper exit code because `run_stage` invokes this
   # function inside `if "$@"`, where Bash disables `set -e`.
@@ -249,7 +210,7 @@ stage_all_rust() {
 
   local w
   for w in "${wrappers[@]}"; do
-    bash "${w}" || return $?
+    LINGTU_SKIP_CARGO_BUILD=1 bash "${w}" || return $?
   done
 }
 run_stage "stage_rust_wrappers" stage_all_rust

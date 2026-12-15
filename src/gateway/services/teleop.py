@@ -754,7 +754,7 @@ def twist_from_velocity(
     vy_mps: float,
     yaw_rps: float,
 ) -> Twist:
-    max_speed = abs(float(getattr(gw, "_teleop_max_speed", 0.5)))
+    max_speed = abs(float(getattr(gw, "_teleop_max_speed", 1.0)))
     max_yaw = abs(float(getattr(gw, "_teleop_max_yaw", 1.0)))
     vx = max(-max_speed, min(max_speed, float(vx_mps)))
     vy = max(-max_speed, min(max_speed, float(vy_mps)))

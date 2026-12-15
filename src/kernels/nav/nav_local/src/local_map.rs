@@ -949,15 +949,20 @@ fn unpack_phys_slice_to_rows(
     dst_rows: &mut [u64],
 ) {
     let y_split = sy - ry;
-    if sx == 200 {
+    if sx == 200 || sx == 220 || sx == 224 {
         let k = rx >> 6;
         let sh = (rx & 63) as u32;
-        let unpack_200 = |p_row: usize, out: &mut [u64]| {
+        let tail_bits = (sx & 63) as u32;
+        let rem_shift = 64 - tail_bits;
+        let t_mask = (1u64 << tail_bits) - 1;
+        let unpack_4w = |p_row: usize, out: &mut [u64]| {
             let wi = p_row >> 6;
             let bo = (p_row & 63) as u32;
             let w = &bits[wi..wi + 4];
             let (w0, w1, w2, w3) = (w[0], w[1], w[2], w[3]);
-            if (w0 | w1 | w2 | w3) == 0 {
+            // sx=220 spans a 5th word when bit offset exceeds 36 (256 - 220).
+            let w4 = if sx == 220 && bo > 36 { bits[wi + 4] } else { 0 };
+            if (w0 | w1 | w2 | w3 | w4) == 0 {
                 out[0] = 0;
                 out[1] = 0;
                 out[2] = 0;
@@ -967,28 +972,28 @@ fn unpack_phys_slice_to_rows(
             let r0 = shrd64(w0, w1, bo);
             let r1 = shrd64(w1, w2, bo);
             let r2 = shrd64(w2, w3, bo);
-            let r3 = (w3 >> bo) & 0xFF;
+            let r3 = shrd64(w3, w4, bo) & t_mask;
             let dup = [
                 r0,
                 r1,
                 r2,
-                r3 | (r0 << 8),
-                (r0 >> 56) | (r1 << 8),
-                (r1 >> 56) | (r2 << 8),
-                (r2 >> 56) | (r3 << 8),
+                r3 | (r0 << tail_bits),
+                (r0 >> rem_shift) | (r1 << tail_bits),
+                (r1 >> rem_shift) | (r2 << tail_bits),
+                (r2 >> rem_shift) | (r3 << tail_bits),
                 0,
             ];
             out[0] = shrd64(dup[k], dup[k + 1], sh);
             out[1] = shrd64(dup[k + 1], dup[k + 2], sh);
             out[2] = shrd64(dup[k + 2], dup[k + 3], sh);
-            out[3] = shrd64(dup[k + 3], dup[k + 4], sh) & 0xFF;
+            out[3] = shrd64(dup[k + 3], dup[k + 4], sh) & t_mask;
         };
         for ly in 0..y_split {
-            unpack_200(p_plane + (ry + ly) * 200, &mut dst_rows[ly * 4..ly * 4 + 4]);
+            unpack_4w(p_plane + (ry + ly) * sx, &mut dst_rows[ly * 4..ly * 4 + 4]);
         }
         for py in 0..ry {
             let ly = y_split + py;
-            unpack_200(p_plane + py * 200, &mut dst_rows[ly * 4..ly * 4 + 4]);
+            unpack_4w(p_plane + py * sx, &mut dst_rows[ly * 4..ly * 4 + 4]);
         }
         return;
     }
@@ -1039,6 +1044,37 @@ fn pack_rows_slice_to_bytes(
             out_slice[o + 8..o + 16].copy_from_slice(&rows[r + 1].to_le_bytes());
             out_slice[o + 16..o + 24].copy_from_slice(&rows[r + 2].to_le_bytes());
             out_slice[o + 24] = rows[r + 3] as u8;
+        }
+        return;
+    }
+    if sx == 220 && (sy & 1) == 0 {
+        // Pair two 220-bit rows into 55 exact bytes (7 zero-branch LE stores).
+        let pairs = sy >> 1;
+        for p in 0..pairs {
+            let ra = p * 8;
+            let rb = ra + 4;
+            let o = p * 55;
+            let (a0, a1, a2, a3) = (rows[ra], rows[ra + 1], rows[ra + 2], rows[ra + 3]);
+            let (b0, b1, b2, b3) = (rows[rb], rows[rb + 1], rows[rb + 2], rows[rb + 3]);
+            out_slice[o..o + 8].copy_from_slice(&a0.to_le_bytes());
+            out_slice[o + 8..o + 16].copy_from_slice(&a1.to_le_bytes());
+            out_slice[o + 16..o + 24].copy_from_slice(&a2.to_le_bytes());
+            out_slice[o + 24..o + 32].copy_from_slice(&(a3 | (b0 << 28)).to_le_bytes());
+            out_slice[o + 32..o + 40].copy_from_slice(&((b0 >> 36) | (b1 << 28)).to_le_bytes());
+            out_slice[o + 40..o + 48].copy_from_slice(&((b1 >> 36) | (b2 << 28)).to_le_bytes());
+            let tail7 = ((b2 >> 36) | (b3 << 28)).to_le_bytes();
+            out_slice[o + 48..o + 55].copy_from_slice(&tail7[..7]);
+        }
+        return;
+    }
+    if sx == 224 {
+        for ly in 0..sy {
+            let r = ly * 4;
+            let o = ly * 28;
+            out_slice[o..o + 8].copy_from_slice(&rows[r].to_le_bytes());
+            out_slice[o + 8..o + 16].copy_from_slice(&rows[r + 1].to_le_bytes());
+            out_slice[o + 16..o + 24].copy_from_slice(&rows[r + 2].to_le_bytes());
+            out_slice[o + 24..o + 28].copy_from_slice(&(rows[r + 3] as u32).to_le_bytes());
         }
         return;
     }
@@ -1151,6 +1187,82 @@ fn shrd64(lo: u64, hi: u64, sh: u32) -> u64 {
     (wide >> sh) as u64
 }
 
+// Zero-branch, zero-unsafe 224-bit (28-byte) circular row packer using 4 register loads.
+#[inline(always)]
+fn pack_row_224_u64(bits: &[u64], p_row: usize, k: usize, sh: u32, out_row: &mut [u8]) {
+    let wi = p_row >> 6;
+    let bo = (p_row & 63) as u32;
+    let w = &bits[wi..wi + 4];
+    let (w0, w1, w2, w3) = (w[0], w[1], w[2], w[3]);
+    if (w0 | w1 | w2 | w3) == 0 {
+        out_row[0..8].copy_from_slice(&[0u8; 8]);
+        out_row[8..16].copy_from_slice(&[0u8; 8]);
+        out_row[16..24].copy_from_slice(&[0u8; 8]);
+        out_row[24..28].copy_from_slice(&[0u8; 4]);
+        return;
+    }
+    let r0 = shrd64(w0, w1, bo);
+    let r1 = shrd64(w1, w2, bo);
+    let r2 = shrd64(w2, w3, bo);
+    let r3 = (w3 >> bo) & 0xFFFF_FFFF;
+    let dup = [
+        r0,
+        r1,
+        r2,
+        r3 | (r0 << 32),
+        (r0 >> 32) | (r1 << 32),
+        (r1 >> 32) | (r2 << 32),
+        (r2 >> 32) | (r3 << 32),
+        0,
+    ];
+    let o0 = shrd64(dup[k], dup[k + 1], sh);
+    let o1 = shrd64(dup[k + 1], dup[k + 2], sh);
+    let o2 = shrd64(dup[k + 2], dup[k + 3], sh);
+    let o3 = shrd64(dup[k + 3], dup[k + 4], sh) as u32;
+    out_row[0..8].copy_from_slice(&o0.to_le_bytes());
+    out_row[8..16].copy_from_slice(&o1.to_le_bytes());
+    out_row[16..24].copy_from_slice(&o2.to_le_bytes());
+    out_row[24..28].copy_from_slice(&o3.to_le_bytes());
+}
+
+// Zero-branch, zero-unsafe 200-bit (25-byte) circular row packer using 4 register loads.
+#[inline(always)]
+fn pack_row_200_u64(bits: &[u64], p_row: usize, k: usize, sh: u32, out_row: &mut [u8]) {
+    let wi = p_row >> 6;
+    let bo = (p_row & 63) as u32;
+    let w = &bits[wi..wi + 4];
+    let (w0, w1, w2, w3) = (w[0], w[1], w[2], w[3]);
+    if (w0 | w1 | w2 | w3) == 0 {
+        out_row[0..8].copy_from_slice(&[0u8; 8]);
+        out_row[8..16].copy_from_slice(&[0u8; 8]);
+        out_row[16..24].copy_from_slice(&[0u8; 8]);
+        out_row[24] = 0;
+        return;
+    }
+    let r0 = shrd64(w0, w1, bo);
+    let r1 = shrd64(w1, w2, bo);
+    let r2 = shrd64(w2, w3, bo);
+    let r3 = (w3 >> bo) & 0xFF;
+    let dup = [
+        r0,
+        r1,
+        r2,
+        r3 | (r0 << 8),
+        (r0 >> 56) | (r1 << 8),
+        (r1 >> 56) | (r2 << 8),
+        (r2 >> 56) | (r3 << 8),
+        0,
+    ];
+    let o0 = shrd64(dup[k], dup[k + 1], sh);
+    let o1 = shrd64(dup[k + 1], dup[k + 2], sh);
+    let o2 = shrd64(dup[k + 2], dup[k + 3], sh);
+    let o3 = shrd64(dup[k + 3], dup[k + 4], sh) as u8;
+    out_row[0..8].copy_from_slice(&o0.to_le_bytes());
+    out_row[8..16].copy_from_slice(&o1.to_le_bytes());
+    out_row[16..24].copy_from_slice(&o2.to_le_bytes());
+    out_row[24] = o3;
+}
+
 // Branchless 64-bit funnel load (compiles to a single x86 `shrd` instruction).
 // Callers guarantee `bits` has at least 1 trailing sentinel word beyond `(bit_pos >> 6)`.
 #[inline(always)]
@@ -1158,6 +1270,106 @@ fn read_u64_shrd(words: &[u64], bit_pos: usize) -> u64 {
     let wi = bit_pos >> 6;
     let bo = (bit_pos & 63) as u32;
     shrd64(words[wi], words[wi + 1], bo)
+}
+
+#[inline(always)]
+fn copy_bytes_from_u64(src: &[u64], src_byte: usize, dst: &mut [u8]) {
+    let len = dst.len();
+    if len == 0 {
+        return;
+    }
+    let mut sb = src_byte;
+    let mut db = 0usize;
+    let rem_align = sb & 7;
+    if rem_align != 0 {
+        let take = (8 - rem_align).min(len);
+        let bytes = src[sb >> 3].to_le_bytes();
+        dst[..take].copy_from_slice(&bytes[rem_align..rem_align + take]);
+        sb += take;
+        db += take;
+    }
+    let mut wi = sb >> 3;
+    while db + 8 <= len {
+        dst[db..db + 8].copy_from_slice(&src[wi].to_le_bytes());
+        wi += 1;
+        db += 8;
+    }
+    if db < len {
+        let bytes = src[wi].to_le_bytes();
+        dst[db..len].copy_from_slice(&bytes[..len - db]);
+    }
+}
+
+// Branchless 64-bit row packer with hoisted wrap split and fixed-width 8-byte stores.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn pack_row_unaligned_u64(
+    bits: &[u64],
+    p_row: usize,
+    sx: usize,
+    rx: usize,
+    first_x: usize,
+    full_before: usize,
+    wrap_n1: usize,
+    wrap_mask1: u64,
+    out_row: &mut [u8],
+) {
+    let row_bytes = out_row.len();
+    if row_bytes >= 8 {
+        let mut off = 0usize;
+        let mut b = 0usize;
+        // Chunks strictly before the row wrap
+        for _ in 0..full_before {
+            let val = read_u64_shrd(bits, p_row + rx + b);
+            out_row[off..off + 8].copy_from_slice(&val.to_le_bytes());
+            off += 8;
+            b += 64;
+        }
+        // Single chunk straddling the row wrap (if any full 8-byte chunk remains at b)
+        if off + 8 <= row_bytes {
+            let val = if wrap_n1 == 0 {
+                read_u64_shrd(bits, p_row)
+            } else {
+                (read_u64_shrd(bits, p_row + rx + b) & wrap_mask1)
+                    | (read_u64_shrd(bits, p_row) << wrap_n1)
+            };
+            out_row[off..off + 8].copy_from_slice(&val.to_le_bytes());
+            off += 8;
+            b += 64;
+        }
+        // Chunks strictly after the row wrap
+        while off + 8 <= row_bytes {
+            let val = read_u64_shrd(bits, p_row + (b - first_x));
+            out_row[off..off + 8].copy_from_slice(&val.to_le_bytes());
+            off += 8;
+            b += 64;
+        }
+        // Overlapping fixed 8-byte tail store (zero dynamic memcpy)
+        if off < row_bytes {
+            let tail_off = row_bytes - 8;
+            let tb = tail_off << 3;
+            let val = if tb + 64 <= first_x {
+                read_u64_shrd(bits, p_row + rx + tb)
+            } else if tb >= first_x {
+                read_u64_shrd(bits, p_row + (tb - first_x))
+            } else {
+                let n1 = first_x - tb;
+                let mask1 = (1u64 << n1) - 1;
+                (read_u64_shrd(bits, p_row + rx + tb) & mask1)
+                    | (read_u64_shrd(bits, p_row) << n1)
+            };
+            out_row[tail_off..row_bytes].copy_from_slice(&val.to_le_bytes());
+        }
+        return;
+    }
+    let val = if sx <= first_x {
+        read_u64_shrd(bits, p_row + rx)
+    } else {
+        let mask1 = (1u64 << first_x) - 1;
+        (read_u64_shrd(bits, p_row + rx) & mask1) | (read_u64_shrd(bits, p_row) << first_x)
+    };
+    let bytes = val.to_le_bytes();
+    out_row[..row_bytes].copy_from_slice(&bytes[..row_bytes]);
 }
 
 #[inline(always)]
@@ -2136,13 +2348,28 @@ impl LocalObstacleMap {
     }
 
     pub fn clear_occupied_box(&mut self, min_xyz: [f64; 3], max_xyz: [f64; 3]) -> usize {
-        self.clear_occupied_box_impl(min_xyz, max_xyz, false)
+        self.clear_occupied_box_impl(min_xyz, max_xyz, false, true)
+    }
+
+    /// Clear occupied voxels inside `[min_xyz, max_xyz]` without flushing inflation yet.
+    /// Callers batching multiple box clears right before `update()` avoid redundant `flush_inflation()`.
+    pub fn clear_occupied_box_deferred(&mut self, min_xyz: [f64; 3], max_xyz: [f64; 3]) -> usize {
+        self.clear_occupied_box_impl(min_xyz, max_xyz, false, false)
     }
 
     /// Clear transient occupied voxels inside `[min_xyz, max_xyz]` while preserving saturated
     /// static wall/structure cells (`log_odds >= L_MAX`) so dynamic wakes near walls do not carve them.
     pub fn clear_transient_occupied_box(&mut self, min_xyz: [f64; 3], max_xyz: [f64; 3]) -> usize {
-        self.clear_occupied_box_impl(min_xyz, max_xyz, true)
+        self.clear_occupied_box_impl(min_xyz, max_xyz, true, true)
+    }
+
+    /// Deferred variant of `clear_transient_occupied_box` for batching right before `update()`.
+    pub fn clear_transient_occupied_box_deferred(
+        &mut self,
+        min_xyz: [f64; 3],
+        max_xyz: [f64; 3],
+    ) -> usize {
+        self.clear_occupied_box_impl(min_xyz, max_xyz, true, false)
     }
 
     fn clear_occupied_box_impl(
@@ -2150,6 +2377,7 @@ impl LocalObstacleMap {
         min_xyz: [f64; 3],
         max_xyz: [f64; 3],
         preserve_saturated: bool,
+        flush: bool,
     ) -> usize {
         if !self.initialized
             || !min_xyz.iter().all(|v| v.is_finite())
@@ -2207,7 +2435,9 @@ impl LocalObstacleMap {
             }
         }
         if cleared > 0 {
-            self.flush_inflation();
+            if flush {
+                self.flush_inflation();
+            }
             self.generation = self.generation.wrapping_add(1);
         }
         cleared
@@ -4002,6 +4232,205 @@ impl LocalObstacleMap {
         self.meta()
     }
 
+    // Overwrites every byte in out[..self.bitmap_bytes] (zeroing unused tail bits when
+    // total_cells % 8 != 0) so callers can pass uninitialized or recycled buffers safely.
+    fn pack_bitset(&self, bits: &[u64], out: &mut [u8]) {
+        let out = &mut out[..self.bitmap_bytes];
+        let sx = self.sx;
+        let sy = self.sy;
+        let sz = self.sz;
+        let rx = self.ring[0];
+        let ry = self.ring[1];
+        let rz = self.ring[2];
+        let plane = self.plane_xy;
+
+        if sx & 7 == 0 {
+            let row_bytes = sx >> 3;
+            let plane_bytes = plane >> 3;
+            if rx == 0 {
+                if ry == 0 {
+                    let first_bytes = (sz - rz) * plane_bytes;
+                    copy_bytes_from_u64(bits, rz * plane_bytes, &mut out[..first_bytes]);
+                    if rz > 0 {
+                        copy_bytes_from_u64(bits, 0, &mut out[first_bytes..]);
+                    }
+                } else {
+                    let first_y_bytes = (sy - ry) * row_bytes;
+                    let second_y_bytes = ry * row_bytes;
+                    for lz in 0..sz {
+                        let p_plane_byte = wrap_add(rz, lz, sz) * plane_bytes;
+                        let l_plane_byte = lz * plane_bytes;
+                        copy_bytes_from_u64(
+                            bits,
+                            p_plane_byte + second_y_bytes,
+                            &mut out[l_plane_byte..l_plane_byte + first_y_bytes],
+                        );
+                        copy_bytes_from_u64(
+                            bits,
+                            p_plane_byte,
+                            &mut out[l_plane_byte + first_y_bytes..l_plane_byte + plane_bytes],
+                        );
+                    }
+                }
+                return;
+            }
+            if rx & 7 == 0 {
+                let rx_bytes = rx >> 3;
+                let first_bytes = row_bytes - rx_bytes;
+                let y_split = sy - ry;
+                for lz in 0..sz {
+                    let p_plane_byte = wrap_add(rz, lz, sz) * plane_bytes;
+                    let l_plane_byte = lz * plane_bytes;
+                    for ly in 0..y_split {
+                        let p_row = p_plane_byte + (ry + ly) * row_bytes;
+                        let l_row = l_plane_byte + ly * row_bytes;
+                        copy_bytes_from_u64(
+                            bits,
+                            p_row + rx_bytes,
+                            &mut out[l_row..l_row + first_bytes],
+                        );
+                        copy_bytes_from_u64(
+                            bits,
+                            p_row,
+                            &mut out[l_row + first_bytes..l_row + row_bytes],
+                        );
+                    }
+                    for py in 0..ry {
+                        let p_row = p_plane_byte + py * row_bytes;
+                        let l_row = l_plane_byte + (y_split + py) * row_bytes;
+                        copy_bytes_from_u64(
+                            bits,
+                            p_row + rx_bytes,
+                            &mut out[l_row..l_row + first_bytes],
+                        );
+                        copy_bytes_from_u64(
+                            bits,
+                            p_row,
+                            &mut out[l_row + first_bytes..l_row + row_bytes],
+                        );
+                    }
+                }
+                return;
+            }
+            let y_split = sy - ry;
+            if sx == 224 {
+                let k = rx >> 6;
+                let sh = (rx & 63) as u32;
+                for lz in 0..sz {
+                    let p_plane = wrap_add(rz, lz, sz) * plane;
+                    let l_plane_byte = lz * plane_bytes;
+                    for ly in 0..y_split {
+                        let p_row = p_plane + (ry + ly) * 224;
+                        let l_row = l_plane_byte + ly * 28;
+                        pack_row_224_u64(bits, p_row, k, sh, &mut out[l_row..l_row + 28]);
+                    }
+                    for py in 0..ry {
+                        let p_row = p_plane + py * 224;
+                        let l_row = l_plane_byte + (y_split + py) * 28;
+                        pack_row_224_u64(bits, p_row, k, sh, &mut out[l_row..l_row + 28]);
+                    }
+                }
+                return;
+            }
+            if sx == 200 {
+                let k = rx >> 6;
+                let sh = (rx & 63) as u32;
+                for lz in 0..sz {
+                    let p_plane = wrap_add(rz, lz, sz) * plane;
+                    let l_plane_byte = lz * plane_bytes;
+                    for ly in 0..y_split {
+                        let p_row = p_plane + (ry + ly) * 200;
+                        let l_row = l_plane_byte + ly * 25;
+                        pack_row_200_u64(bits, p_row, k, sh, &mut out[l_row..l_row + 25]);
+                    }
+                    for py in 0..ry {
+                        let p_row = p_plane + py * 200;
+                        let l_row = l_plane_byte + (y_split + py) * 25;
+                        pack_row_200_u64(bits, p_row, k, sh, &mut out[l_row..l_row + 25]);
+                    }
+                }
+                return;
+            }
+            let first_x = sx - rx;
+            let full_before = first_x >> 6;
+            let wrap_n1 = first_x & 63;
+            let wrap_mask1 = if wrap_n1 == 0 { 0 } else { (1u64 << wrap_n1) - 1 };
+            for lz in 0..sz {
+                let p_plane = wrap_add(rz, lz, sz) * plane;
+                let l_plane_byte = lz * plane_bytes;
+                for ly in 0..y_split {
+                    let p_row = p_plane + (ry + ly) * sx;
+                    let l_row = l_plane_byte + ly * row_bytes;
+                    pack_row_unaligned_u64(
+                        bits,
+                        p_row,
+                        sx,
+                        rx,
+                        first_x,
+                        full_before,
+                        wrap_n1,
+                        wrap_mask1,
+                        &mut out[l_row..l_row + row_bytes],
+                    );
+                }
+                for py in 0..ry {
+                    let p_row = p_plane + py * sx;
+                    let l_row = l_plane_byte + (y_split + py) * row_bytes;
+                    pack_row_unaligned_u64(
+                        bits,
+                        p_row,
+                        sx,
+                        rx,
+                        first_x,
+                        full_before,
+                        wrap_n1,
+                        wrap_mask1,
+                        &mut out[l_row..l_row + row_bytes],
+                    );
+                }
+            }
+            return;
+        }
+
+        // General non-byte-aligned sx (e.g. sx=220 in navd): 64-bit streaming accumulator
+        // overwrites out directly at word width and zeroes unused tail bits.
+        let first_x = sx - rx;
+        let mut acc = 0u64;
+        let mut acc_bits = 0u32;
+        let mut out_byte = 0usize;
+        for lz in 0..sz {
+            let p_plane = wrap_add(rz, lz, sz) * plane;
+            for ly in 0..sy {
+                let p_row = p_plane + wrap_add(ry, ly, sy) * sx;
+                push_bits_to_stream(
+                    bits,
+                    p_row + rx,
+                    first_x,
+                    &mut acc,
+                    &mut acc_bits,
+                    out,
+                    &mut out_byte,
+                );
+                if rx > 0 {
+                    push_bits_to_stream(
+                        bits,
+                        p_row,
+                        rx,
+                        &mut acc,
+                        &mut acc_bits,
+                        out,
+                        &mut out_byte,
+                    );
+                }
+            }
+        }
+        if out_byte < out.len() {
+            let bytes = acc.to_le_bytes();
+            let rem = out.len() - out_byte;
+            out[out_byte..].copy_from_slice(&bytes[..rem]);
+        }
+    }
+
     pub fn pack_inflated(&self, out: &mut [u8]) {
         let out = &mut out[..self.bitmap_bytes];
         if self.pack_cached {
@@ -4036,44 +4465,143 @@ impl LocalObstacleMap {
 
     pub fn pack_known_free(&self, out: &mut [u8]) {
         let out = &mut out[..self.bitmap_bytes];
-        let (sx, sy, sz) = (self.sx, self.sy, self.sz);
-        let (rx, ry, rz) = (self.ring[0], self.ring[1], self.ring[2]);
+        let sx = self.sx;
+        let sy = self.sy;
+        let sz = self.sz;
+        let rx = self.ring[0];
+        let ry = self.ring[1];
+        let rz = self.ring[2];
         let plane = self.plane_xy;
-        let first_x = sx - rx;
-        let mut acc = 0u64;
-        let mut acc_bits = 0u32;
-        let mut out_byte = 0usize;
-        for lz in 0..sz {
-            let p_plane = wrap_add(rz, lz, sz) * plane;
-            for ly in 0..sy {
-                let p_row = p_plane + wrap_add(ry, ly, sy) * sx;
-                push_bits_to_stream(
-                    &self.known_free_bits,
-                    p_row + rx,
-                    first_x,
-                    &mut acc,
-                    &mut acc_bits,
-                    out,
-                    &mut out_byte,
-                );
-                if rx > 0 {
-                    push_bits_to_stream(
-                        &self.known_free_bits,
-                        p_row,
-                        rx,
-                        &mut acc,
-                        &mut acc_bits,
-                        out,
-                        &mut out_byte,
-                    );
+        if (sx & 7) == 0 && sz >= 16 && worker_pool::worker_threads() > 1 {
+            let row_bytes = sx >> 3;
+            let plane_bytes = plane >> 3;
+            let y_split = sy - ry;
+            let bits = &self.known_free_bits;
+            let z_has_kf = &self.z_has_kf;
+            let first_x = sx - rx;
+            let full_before = first_x >> 6;
+            let wrap_n1 = first_x & 63;
+            let wrap_mask1 = if wrap_n1 == 0 { 0 } else { (1u64 << wrap_n1) - 1 };
+            let k200 = rx >> 6;
+            let sh200 = (rx & 63) as u32;
+            let rx_bytes = rx >> 3;
+            let first_bytes = row_bytes - rx_bytes;
+            let first_y_bytes = y_split * row_bytes;
+            let second_y_bytes = ry * row_bytes;
+            worker_pool::parallel_for_chunks_mut(out, plane_bytes, 2, |lz_start, out_sub| {
+                let n_slices = out_sub.len() / plane_bytes;
+                for off in 0..n_slices {
+                    let lz = lz_start + off;
+                    let pz = wrap_add(rz, lz, sz);
+                    let dst = &mut out_sub[off * plane_bytes..(off + 1) * plane_bytes];
+                    if !z_has_kf[pz] {
+                        dst.fill(0);
+                        continue;
+                    }
+                    if rx == 0 {
+                        let p_plane_byte = pz * plane_bytes;
+                        if ry == 0 {
+                            copy_bytes_from_u64(bits, p_plane_byte, dst);
+                        } else {
+                            copy_bytes_from_u64(
+                                bits,
+                                p_plane_byte + second_y_bytes,
+                                &mut dst[..first_y_bytes],
+                            );
+                            copy_bytes_from_u64(bits, p_plane_byte, &mut dst[first_y_bytes..]);
+                        }
+                    } else if (rx & 7) == 0 {
+                        let p_plane_byte = pz * plane_bytes;
+                        for ly in 0..y_split {
+                            let p_row = p_plane_byte + (ry + ly) * row_bytes;
+                            let l_row = ly * row_bytes;
+                            copy_bytes_from_u64(
+                                bits,
+                                p_row + rx_bytes,
+                                &mut dst[l_row..l_row + first_bytes],
+                            );
+                            copy_bytes_from_u64(
+                                bits,
+                                p_row,
+                                &mut dst[l_row + first_bytes..l_row + row_bytes],
+                            );
+                        }
+                        for py in 0..ry {
+                            let p_row = p_plane_byte + py * row_bytes;
+                            let l_row = (y_split + py) * row_bytes;
+                            copy_bytes_from_u64(
+                                bits,
+                                p_row + rx_bytes,
+                                &mut dst[l_row..l_row + first_bytes],
+                            );
+                            copy_bytes_from_u64(
+                                bits,
+                                p_row,
+                                &mut dst[l_row + first_bytes..l_row + row_bytes],
+                            );
+                        }
+                    } else if sx == 224 {
+                        let p_plane = pz * plane;
+                        for ly in 0..y_split {
+                            let p_row = p_plane + (ry + ly) * 224;
+                            let l_row = ly * 28;
+                            pack_row_224_u64(bits, p_row, k200, sh200, &mut dst[l_row..l_row + 28]);
+                        }
+                        for py in 0..ry {
+                            let p_row = p_plane + py * 224;
+                            let l_row = (y_split + py) * 28;
+                            pack_row_224_u64(bits, p_row, k200, sh200, &mut dst[l_row..l_row + 28]);
+                        }
+                    } else if sx == 200 {
+                        let p_plane = pz * plane;
+                        for ly in 0..y_split {
+                            let p_row = p_plane + (ry + ly) * 200;
+                            let l_row = ly * 25;
+                            pack_row_200_u64(bits, p_row, k200, sh200, &mut dst[l_row..l_row + 25]);
+                        }
+                        for py in 0..ry {
+                            let p_row = p_plane + py * 200;
+                            let l_row = (y_split + py) * 25;
+                            pack_row_200_u64(bits, p_row, k200, sh200, &mut dst[l_row..l_row + 25]);
+                        }
+                    } else {
+                        let p_plane = pz * plane;
+                        for ly in 0..y_split {
+                            let p_row = p_plane + (ry + ly) * sx;
+                            let l_row = ly * row_bytes;
+                            pack_row_unaligned_u64(
+                                bits,
+                                p_row,
+                                sx,
+                                rx,
+                                first_x,
+                                full_before,
+                                wrap_n1,
+                                wrap_mask1,
+                                &mut dst[l_row..l_row + row_bytes],
+                            );
+                        }
+                        for py in 0..ry {
+                            let p_row = p_plane + py * sx;
+                            let l_row = (y_split + py) * row_bytes;
+                            pack_row_unaligned_u64(
+                                bits,
+                                p_row,
+                                sx,
+                                rx,
+                                first_x,
+                                full_before,
+                                wrap_n1,
+                                wrap_mask1,
+                                &mut dst[l_row..l_row + row_bytes],
+                            );
+                        }
+                    }
                 }
-            }
+            });
+            return;
         }
-        if out_byte < out.len() {
-            let bytes = acc.to_le_bytes();
-            let rem = out.len() - out_byte;
-            out[out_byte..].copy_from_slice(&bytes[..rem]);
-        }
+        self.pack_bitset(&self.known_free_bits, out);
     }
 
     /// Overlay extra 3D points (e.g. near-field depth supplement) onto freshly packed
@@ -4093,10 +4621,11 @@ impl LocalObstacleMap {
         {
             return 0;
         }
-        // Batched dirty-slice SWAR 2D dilation for byte-aligned grids (`sx % 8 == 0`):
+        // Batched dirty-slice SWAR 2D dilation for 4-bit-aligned rows (`sx % 4 == 0`, `(sx*sy) % 8 == 0`):
         // dilates each unique Z-slice once via 64-bit word shifts and ORs non-zero words into `inflated_out`.
         if points_xyz.len() >= 8
-            && (self.sx & 7) == 0
+            && (self.sx & 3) == 0
+            && (self.plane_xy & 7) == 0
             && self.row_words <= 4
             && self.dilate_slots <= 16
         {
@@ -4124,11 +4653,14 @@ impl LocalObstacleMap {
             pts.sort_unstable_by_key(|p| p.0);
 
             let rw = self.row_words;
+            let sx = self.sx;
             let sy = self.sy;
-            let row_bytes = self.sx >> 3;
             let plane_bytes = self.plane_xy >> 3;
-            let full_w = row_bytes >> 3;
-            let rem_b = row_bytes & 7;
+            let full_w = sx >> 6;
+            let tail_bits = sx & 63;
+            let rem_b_even = (tail_bits + 7) >> 3;
+            let rem_b_odd = (tail_bits + 4 + 7) >> 3;
+            let row_aligned_8 = (sx & 7) == 0;
             let tail_mask = self.row_tail_mask;
             let max_dy = self
                 .span_slots
@@ -4220,21 +4752,49 @@ impl LocalObstacleMap {
                         let slice_off = nz * plane_bytes;
                         for ly in y_lo..=y_hi {
                             let r = ly * rw;
-                            let o = slice_off + ly * row_bytes;
-                            for k in 0..full_w {
-                                let w = dst_plane[r + k];
-                                if w != 0 {
-                                    let dst_b = &mut inflated_out[o + k * 8..o + k * 8 + 8];
-                                    let cur = u64::from_le_bytes(dst_b.try_into().unwrap());
-                                    dst_b.copy_from_slice(&(cur | w).to_le_bytes());
+                            let bit_off = ly * sx;
+                            let o = slice_off + (bit_off >> 3);
+                            if row_aligned_8 || (bit_off & 7) == 0 {
+                                for k in 0..full_w {
+                                    let w = dst_plane[r + k];
+                                    if w != 0 {
+                                        let dst_b = &mut inflated_out[o + k * 8..o + k * 8 + 8];
+                                        let cur = u64::from_le_bytes(dst_b.try_into().unwrap());
+                                        dst_b.copy_from_slice(&(cur | w).to_le_bytes());
+                                    }
                                 }
-                            }
-                            if rem_b > 0 {
-                                let w = dst_plane[r + full_w];
-                                if w != 0 {
-                                    let wb = w.to_le_bytes();
-                                    let dst_tail = &mut inflated_out[o + full_w * 8..o + row_bytes];
-                                    for bi in 0..rem_b {
+                                if rem_b_even > 0 {
+                                    let w = dst_plane[r + full_w];
+                                    if w != 0 {
+                                        let wb = w.to_le_bytes();
+                                        let dst_tail =
+                                            &mut inflated_out[o + full_w * 8..o + full_w * 8 + rem_b_even];
+                                        for bi in 0..rem_b_even {
+                                            dst_tail[bi] |= wb[bi];
+                                        }
+                                    }
+                                }
+                            } else {
+                                // Half-byte aligned row (`bit_off & 7 == 4`, e.g. odd rows of sx=220):
+                                // shift left by 4 bits so low nibble of byte 0 stays untouched.
+                                let mut carry = 0u64;
+                                for k in 0..full_w {
+                                    let w = dst_plane[r + k];
+                                    let shifted = carry | (w << 4);
+                                    carry = w >> 60;
+                                    if shifted != 0 {
+                                        let dst_b = &mut inflated_out[o + k * 8..o + k * 8 + 8];
+                                        let cur = u64::from_le_bytes(dst_b.try_into().unwrap());
+                                        dst_b.copy_from_slice(&(cur | shifted).to_le_bytes());
+                                    }
+                                }
+                                let tail_w = if tail_bits > 0 { dst_plane[r + full_w] } else { 0 };
+                                let shifted_tail = carry | (tail_w << 4);
+                                if shifted_tail != 0 {
+                                    let wb = shifted_tail.to_le_bytes();
+                                    let dst_tail =
+                                        &mut inflated_out[o + full_w * 8..o + full_w * 8 + rem_b_odd];
+                                    for bi in 0..rem_b_odd {
                                         dst_tail[bi] |= wb[bi];
                                     }
                                 }
@@ -8599,5 +9159,215 @@ mod tests {
             0.0, [0.0, 0.0], &[], 0.48, Some(&psup), &mut pinf, &mut pmeas,
         );
         assert!(pit_cnt > 10, "real pit under ceiling must still raise negative barrier, got {pit_cnt}");
+    }
+
+    // Verify 224-wide 4-word ring pack/unpack across non-byte-aligned shifts + batched overlay_points.
+    #[test]
+    fn pack_224_and_overlay_exact() {
+        let cfg = LocalMapConfig {
+            resolution_m: 0.05,
+            size_x: 224,
+            size_y: 224,
+            size_z: 32,
+            max_ray_range_m: 4.0,
+            min_range_m: 0.15,
+            inflation_radius_m: 0.25,
+            inflate_z_min_m: -0.15,
+            inflate_z_max_m: 0.15,
+            roll_slide_m: 0.0,
+        };
+        let mut map = LocalObstacleMap::new(cfg).unwrap();
+        // Roll across multiple unaligned rx/ry offsets (1, 3, 7, 13, 33, 67 cells).
+        let pts_scan: Vec<f32> = vec![
+            1.22, 0.13, 0.42, 0.0,
+            -0.83, 1.44, 0.37, 0.0,
+            2.11, -0.77, 0.52, 0.0,
+        ];
+        for step in 0..8 {
+            let ox = step as f64 * 0.15 + 0.05 * (step % 3) as f64;
+            let oy = step as f64 * 0.10;
+            map.update([ox, oy, 0.40], &pts_scan);
+        }
+        let meta = map.meta();
+        let mut inf = vec![0u8; meta.bitmap_bytes];
+        let mut meas = vec![0u8; meta.bitmap_bytes];
+        let mut kf = vec![0u8; meta.bitmap_bytes];
+        map.pack_inflated(&mut inf);
+        map.pack_measured(&mut meas);
+        map.pack_known_free(&mut kf);
+        let bit_at = |buf: &[u8], lx: usize, ly: usize, lz: usize| -> bool {
+            let lin = (lz * 224 + ly) * 224 + lx;
+            (buf[lin >> 3] & (1u8 << (lin & 7))) != 0
+        };
+        for p in pts_scan.chunks_exact(4) {
+            if let Some((lx, ly, lz)) = map.world_to_logical(p[0] as f64, p[1] as f64, p[2] as f64) {
+                assert_eq!(bit_at(&meas, lx, ly, lz), map.is_measured_at(p[0] as f64, p[1] as f64, p[2] as f64));
+                assert!(bit_at(&inf, lx, ly, lz), "occupied voxel must be inflated in 224-wide pack");
+            }
+        }
+        // Verify batched SWAR overlay_points (>= 8 pts) matches single-point scalar overlay bit-for-bit.
+        let ov_pts: Vec<[f64; 3]> = (0..40)
+            .map(|i| [1.5 + (i % 10) as f64 * 0.07, -0.3 + (i / 10) as f64 * 0.14, 0.25 + (i % 5) as f64 * 0.10])
+            .collect();
+        let mut inf_batch = inf.clone();
+        let mut meas_batch = meas.clone();
+        let added_batch = map.overlay_points(&ov_pts, &mut inf_batch, &mut meas_batch);
+        let mut inf_ref = inf.clone();
+        let mut meas_ref = meas.clone();
+        let mut added_ref = 0usize;
+        for p in &ov_pts {
+            added_ref += map.overlay_points(&[*p], &mut inf_ref, &mut meas_ref);
+        }
+        assert_eq!(added_batch, added_ref);
+        assert_eq!(meas_batch, meas_ref, "batched overlay measured bitmap mismatch");
+        assert_eq!(inf_batch, inf_ref, "batched overlay inflated bitmap mismatch");
+
+        // Compare 220x220x60 vs 224x224x60 across repeated rolling stair updates + negative overlay.
+        let mut stair_pts = Vec::new();
+        let floor_z = |x: f64| -> f64 {
+            if x < 0.80 {
+                0.0
+            } else if x >= 2.20 {
+                6.0 * 0.16
+            } else {
+                (((x - 0.80) / 0.28).floor() as usize + 1) as f64 * 0.16
+            }
+        };
+        let mut prev_z = 0.0_f64;
+        for ix in -12..=72 {
+            let x = ix as f64 * 0.05;
+            let z = floor_z(x);
+            for iy in -24..=24 {
+                let y = iy as f64 * 0.05;
+                stair_pts.extend_from_slice(&[x as f32, y as f32, z as f32, 0.0]);
+                if z > prev_z + 0.01 {
+                    let mut rz = prev_z;
+                    while rz < z {
+                        stair_pts.extend_from_slice(&[x as f32, y as f32, rz as f32, 0.0]);
+                        rz += 0.05;
+                    }
+                }
+            }
+            prev_z = z;
+        }
+        let mk = |sxy: usize| {
+            LocalObstacleMap::new(LocalMapConfig {
+                resolution_m: 0.05,
+                size_x: sxy,
+                size_y: sxy,
+                size_z: 60,
+                max_ray_range_m: 5.0,
+                min_range_m: 0.20,
+                inflation_radius_m: 0.25,
+                inflate_z_min_m: -0.25,
+                inflate_z_max_m: 0.10,
+                roll_slide_m: 0.15,
+            })
+            .unwrap()
+        };
+        let mut m220 = mk(220);
+        let mut m224 = mk(224);
+        for step in (0..=30).step_by(5) {
+            let x = 0.20 + step as f64 * 0.045;
+            let z = 0.5 * (floor_z(x + 0.19) + floor_z(x - 0.19)) + 0.35;
+            m220.update([x, 0.0, z], &stair_pts);
+            m224.update([x, 0.0, z], &stair_pts);
+        }
+        let meta220 = m220.meta();
+        let meta224 = m224.meta();
+        let mut inf220 = vec![0u8; meta220.bitmap_bytes];
+        let mut meas220 = vec![0u8; meta220.bitmap_bytes];
+        let mut inf224 = vec![0u8; meta224.bitmap_bytes];
+        let mut meas224 = vec![0u8; meta224.bitmap_bytes];
+        m220.pack_inflated(&mut inf220);
+        m220.pack_measured(&mut meas220);
+        m224.pack_inflated(&mut inf224);
+        m224.pack_measured(&mut meas224);
+        // Check packed bits of m224 match internal bitsets identically.
+        let mut raw_mismatch = 0usize;
+        for lz in 0..60 {
+            for ly in 0..224 {
+                for lx in 0..224 {
+                    let lin = (lz * 224 + ly) * 224 + lx;
+                    let p = m224.phys_index(lx, ly, lz);
+                    let pm = (meas224[lin >> 3] & (1u8 << (lin & 7))) != 0;
+                    let rm = test_bit(&m224.occupied_bits, p);
+                    if pm != rm {
+                        raw_mismatch += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(raw_mismatch, 0, "m224 pack_measured diverged from occupied_bits");
+        // Check world-coord equivalence between 220 and 224 BEFORE negative overlay.
+        let mut pre_meas_diff = 0usize;
+        let mut pre_inf_diff = 0usize;
+        for iz in -10..=36 {
+            let wz = iz as f64 * 0.05 + 0.025;
+            for iy in -30..=30 {
+                let wy = iy as f64 * 0.05 + 0.025;
+                for ix in -20..=80 {
+                    let wx = ix as f64 * 0.05 + 0.025;
+                    let (l20, l24) = (
+                        m220.world_to_logical(wx, wy, wz).unwrap(),
+                        m224.world_to_logical(wx, wy, wz).unwrap(),
+                    );
+                    let lin20 = (l20.2 * 220 + l20.1) * 220 + l20.0;
+                    let lin24 = (l24.2 * 224 + l24.1) * 224 + l24.0;
+                    let a_m = (meas220[lin20 >> 3] & (1u8 << (lin20 & 7))) != 0;
+                    let b_m = (meas224[lin24 >> 3] & (1u8 << (lin24 & 7))) != 0;
+                    let a_i = (inf220[lin20 >> 3] & (1u8 << (lin20 & 7))) != 0;
+                    let b_i = (inf224[lin24 >> 3] & (1u8 << (lin24 & 7))) != 0;
+                    if a_m != b_m {
+                        pre_meas_diff += 1;
+                    }
+                    if a_i != b_i {
+                        pre_inf_diff += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            (pre_meas_diff, pre_inf_diff),
+            (0, 0),
+            "220 vs 224 diverged BEFORE negative overlay: meas={pre_meas_diff} inf={pre_inf_diff}"
+        );
+        // Verify batched SWAR overlay_points matches scalar overlay on sx=220 (half-byte rows) too.
+        let mut inf220_b = inf220.clone();
+        let mut meas220_b = meas220.clone();
+        let mut inf220_s = inf220.clone();
+        let mut meas220_s = meas220.clone();
+        let add220_b = m220.overlay_points(&ov_pts, &mut inf220_b, &mut meas220_b);
+        let mut add220_s = 0usize;
+        for p in &ov_pts {
+            add220_s += m220.overlay_points(&[*p], &mut inf220_s, &mut meas220_s);
+        }
+        assert_eq!(add220_b, add220_s);
+        assert_eq!(meas220_b, meas220_s, "sx=220 batched overlay measured mismatch");
+        assert_eq!(inf220_b, inf220_s, "sx=220 batched overlay inflated mismatch");
+
+        // Now apply negative overlay on both and compare again.
+        let gz = 0.91 - 0.35;
+        let n20 = m220.overlay_negative_obstacles_live_with_path(gz, [1.64, 0.0], &[], 0.35, &mut inf220, &mut meas220);
+        let n24 = m224.overlay_negative_obstacles_live_with_path(gz, [1.64, 0.0], &[], 0.35, &mut inf224, &mut meas224);
+        assert_eq!(n20, n24, "negative overlay count diverged: 220={n20} 224={n24}");
+
+        // Deferred box clear flushes cleanly on next update() and maintains exact inflation invariants.
+        let mut dmap = LocalObstacleMap::new(raw_cfg(0.10, 40, 40, 24)).unwrap();
+        let wall = [1.05_f32, 0.55, 0.45, 0.0];
+        let ghost = [1.05_f32, 0.25, 0.45, 0.0];
+        for _ in 0..3 {
+            dmap.update([0.0, 0.0, 0.45], &wall);
+        }
+        dmap.update([0.0, 0.0, 0.45], &ghost);
+        assert_eq!(dmap.clear_transient_occupied_box_deferred([0.95, 0.15, 0.35], [1.15, 0.65, 0.55]), 1);
+        dmap.update([0.0, 0.0, 0.45], &[]);
+        verify_exact_inflation_invariant(&dmap);
+        assert!(dmap.is_measured_at(1.05, 0.55, 0.45));
+        assert!(!dmap.is_measured_at(1.05, 0.25, 0.45));
+        assert_eq!(dmap.clear_occupied_box_deferred([0.95, 0.45, 0.35], [1.15, 0.65, 0.55]), 1);
+        dmap.update([0.0, 0.0, 0.45], &[]);
+        verify_exact_inflation_invariant(&dmap);
+        assert!(!dmap.is_measured_at(1.05, 0.55, 0.45));
     }
 }

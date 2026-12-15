@@ -17,9 +17,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::http_util::{
-    error_response, is_safe_id, json_response, parse_query_map, run_blocking_result, unix_now_s,
-    HttpErr, JsonBody, OptionalJsonBody,
+    error_response, header_client_id, is_safe_id, json_response, parse_query_map,
+    run_blocking_result, unix_now_s, HttpErr, JsonBody, OptionalJsonBody,
 };
+use crate::routes::navigation::resolve_goal_z;
 use crate::state::GatewayState;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -31,7 +32,7 @@ pub struct RoutePointInput {
     pub x: f64,
     pub y: f64,
     #[serde(default)]
-    pub z: f64,
+    pub z: Option<f64>,
     #[serde(default)]
     pub yaw: Option<f64>,
     #[serde(default = "default_tolerance", alias = "tolerance")]
@@ -606,6 +607,18 @@ async fn upsert_route_inner(
                 format!("Invalid point id '{pid}'"),
             );
         }
+        if !pt.x.is_finite()
+            || !pt.y.is_finite()
+            || pt.z.is_some_and(|v| !v.is_finite())
+            || pt.yaw.is_some_and(|v| !v.is_finite())
+        {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "inspection_route_invalid",
+                format!("Point '{pid}' coordinates must be finite"),
+            );
+        }
+        let z_m = resolve_goal_z(&state, pt.z);
         points.push(Point {
             id: pid.into_bytes(),
             frame_id: if pt.frame_id.trim().is_empty() {
@@ -615,7 +628,7 @@ async fn upsert_route_inner(
             },
             x_m: pt.x,
             y_m: pt.y,
-            z_m: pt.z,
+            z_m,
             has_yaw: pt.yaw.is_some(),
             yaw_rad: pt.yaw.unwrap_or(0.0),
             position_tolerance_m: pt.position_tolerance_m,
@@ -1053,7 +1066,7 @@ pub async fn post_inspection_task(
     headers: HeaderMap,
     JsonBody(req): JsonBody<InspectionTaskStartInput>,
 ) -> Response {
-    let caller = headers.get("x-client-id").and_then(|v| v.to_str().ok());
+    let caller = header_client_id(&headers);
     if let Err(resp) = state.check_control_lease(caller) {
         return resp;
     }
@@ -1477,7 +1490,7 @@ pub async fn post_inspection_task_resume(
     AxumPath(task_id): AxumPath<String>,
     OptionalJsonBody(req): OptionalJsonBody<InspectionTaskControlInput>,
 ) -> Response {
-    let caller = headers.get("x-client-id").and_then(|v| v.to_str().ok());
+    let caller = header_client_id(&headers);
     if let Err(resp) = state.check_control_lease(caller) {
         return resp;
     }

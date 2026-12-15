@@ -74,7 +74,7 @@ pub async fn get_readiness(State(state): State<Arc<GatewayState>>) -> Response {
 
 pub async fn get_metrics(State(state): State<Arc<GatewayState>>) -> Response {
     let (http_requests, ws_connections) = state.metrics_counts();
-    let cloud_points = state.cloud.lock().map_point_count;
+    let cloud_points = state.cloud_map_points();
     json_response(
         StatusCode::OK,
         json!({

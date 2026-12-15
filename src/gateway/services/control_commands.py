@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 
 from gateway.maps.transport import active_map as read_active_map
 from gateway.navigation.commands import CommandBoundaryError, navigation_commands
+from gateway.navigation.goals import resolve_goal_z
 from gateway.schemas import PlanPreviewRequest
 from gateway.services.safety_status import safety_stop_active, safety_summary
 from runtime.tf.frames import map_frame_id
@@ -140,11 +141,12 @@ class ControlCommandService:
         operation = getattr(commands, "preview_plan", None)
         if not callable(operation):
             return self._unavailable(body)
+        goal_z = resolve_goal_z(self._gw, body.z)
         try:
             result = operation(
                 float(body.x),
                 float(body.y),
-                float(body.z),
+                goal_z,
                 acceptance_radius_m=body.acceptance_radius_m,
             )
         except Exception as exc:
@@ -156,7 +158,7 @@ class ControlCommandService:
         frame_id = str(result.get("frame_id") or body.frame_id)
         goal = _native_point(result.get("goal"), frame_id=frame_id, ts=ts)
         if goal is None:
-            goal = _point_payload(body.x, body.y, body.z, frame_id=frame_id, ts=ts)
+            goal = _point_payload(body.x, body.y, goal_z, frame_id=frame_id, ts=ts)
         path = [
             point
             for raw in (result.get("path") or [])
@@ -350,7 +352,7 @@ class ControlCommandService:
             "goal": _point_payload(
                 body.x,
                 body.y,
-                body.z,
+                resolve_goal_z(self._gw, body.z),
                 ts=ts,
                 frame_id=body.frame_id,
             ),

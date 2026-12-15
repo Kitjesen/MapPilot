@@ -721,8 +721,47 @@ fn scan_mask_rows_slice<T: Copy, F: Fn(T) -> f64>(
 }
 
 #[cfg(feature = "extension-module")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn scan_mask_roi_cells<T: Copy + pyo3::buffer::Element, F: Fn(T) -> f64>(
+    mask: &[ReadOnlyCell<u8>],
+    depth: &[ReadOnlyCell<T>],
+    w: usize,
+    x1: usize,
+    y1: usize,
+    x2: usize,
+    y2: usize,
+    min_depth: f64,
+    max_depth: f64,
+    to_depth: F,
+    us: &mut Vec<f64>,
+    vs: &mut Vec<f64>,
+    depths: &mut Vec<f64>,
+) -> usize {
+    let mut masked_total = 0usize;
+    for r in y1..y2 {
+        let row_off = r * w;
+        let m_row = &mask[row_off + x1..row_off + x2];
+        let d_row = &depth[row_off + x1..row_off + x2];
+        let r_f = r as f64;
+        for (i, m_cell) in m_row.iter().enumerate() {
+            if m_cell.get() != 0 {
+                masked_total += 1;
+                let d = to_depth(d_row[i].get());
+                if d.is_finite() && d > min_depth && d < max_depth {
+                    us.push((x1 + i) as f64);
+                    vs.push(r_f);
+                    depths.push(d);
+                }
+            }
+        }
+    }
+    masked_total
+}
+
+#[cfg(feature = "extension-module")]
 #[pyfunction]
-#[pyo3(signature = (mask, depth_image, intrinsics, tf_camera_to_world, depth_scale = 0.001, min_depth = 0.3, max_depth = 6.0, max_points = None, voxel_size = None, K = None, D = None))]
+#[pyo3(signature = (mask, depth_image, intrinsics, tf_camera_to_world, depth_scale = 0.001, min_depth = 0.3, max_depth = 6.0, max_points = None, voxel_size = None, K = None, D = None, roi = None))]
 #[allow(non_snake_case, clippy::too_many_arguments)]
 pub fn mask_to_pointcloud(
     py: Python<'_>,
@@ -737,6 +776,7 @@ pub fn mask_to_pointcloud(
     voxel_size: Option<f64>,
     K: Option<&Bound<'_, PyAny>>,
     D: Option<&Bound<'_, PyAny>>,
+    roi: Option<(usize, usize, usize, usize)>,
 ) -> PyResult<Py<PyAny>> {
     if mask.is_none() || depth_image.is_none() {
         return Ok(py.None());
@@ -780,95 +820,192 @@ pub fn mask_to_pointcloud(
     let mut scanned = false;
     let mut masked_total = 0usize;
 
-    // Copy mask via single C memcpy so LLVM vectorizes 32-byte zero-skipping on &[u8],
-    // while keeping the 2x larger depth frame zero-copy (read only at active mask pixels).
-    let mask_vec = mask_buf.to_vec(py)?;
-    if depth_shape.len() == 2 {
+    // Zero-copy ROI scan: touches only the bbox window without copying the full mask or depth frame.
+    if let Some((rx1, ry1, rx2, ry2)) = roi {
+        let x1 = rx1.min(w);
+        let y1 = ry1.min(h);
+        let x2 = rx2.min(w);
+        let y2 = ry2.min(h);
+        if x2 <= x1 || y2 <= y1 {
+            return Ok(py.None());
+        }
         #[allow(deprecated)]
-        if let Ok(untyped_d) = PyUntypedBuffer::get(depth_image) {
-            match ElementType::from_format(untyped_d.format()) {
-                ElementType::UnsignedInteger { bytes: 2 } => {
-                    if let Ok(d_buf) = untyped_d.into_typed::<u16>() {
-                        if let Some(d_slice) = d_buf.as_slice(py) {
-                            if d_slice.len() >= total_px {
-                                masked_total = scan_mask_u8_depth_cells(
-                                    &mask_vec,
-                                    d_slice,
-                                    h,
-                                    w,
-                                    min_depth,
-                                    max_depth,
-                                    |raw| (raw as f64) * depth_scale,
-                                    &mut us,
-                                    &mut vs,
-                                    &mut depths,
-                                );
-                                scanned = true;
+        if depth_shape.len() == 2 {
+            if let (Some(m_slice), Ok(untyped_d)) =
+                (mask_buf.as_slice(py), PyUntypedBuffer::get(depth_image))
+            {
+                if m_slice.len() >= total_px {
+                    match ElementType::from_format(untyped_d.format()) {
+                        ElementType::UnsignedInteger { bytes: 2 } => {
+                            if let Ok(d_buf) = untyped_d.into_typed::<u16>() {
+                                if let Some(d_slice) = d_buf.as_slice(py) {
+                                    if d_slice.len() >= total_px {
+                                        masked_total = scan_mask_roi_cells(
+                                            m_slice,
+                                            d_slice,
+                                            w,
+                                            x1,
+                                            y1,
+                                            x2,
+                                            y2,
+                                            min_depth,
+                                            max_depth,
+                                            |raw| (raw as f64) * depth_scale,
+                                            &mut us,
+                                            &mut vs,
+                                            &mut depths,
+                                        );
+                                        scanned = true;
+                                    }
+                                }
                             }
                         }
-                    }
-                }
-                ElementType::Float { bytes: 4 } => {
-                    if let Ok(d_buf) = untyped_d.into_typed::<f32>() {
-                        if let Some(d_slice) = d_buf.as_slice(py) {
-                            if d_slice.len() >= total_px {
-                                masked_total = scan_mask_u8_depth_cells(
-                                    &mask_vec,
-                                    d_slice,
-                                    h,
-                                    w,
-                                    min_depth,
-                                    max_depth,
-                                    |raw| (raw as f64) * depth_scale,
-                                    &mut us,
-                                    &mut vs,
-                                    &mut depths,
-                                );
-                                scanned = true;
+                        ElementType::Float { bytes: 4 } => {
+                            if let Ok(d_buf) = untyped_d.into_typed::<f32>() {
+                                if let Some(d_slice) = d_buf.as_slice(py) {
+                                    if d_slice.len() >= total_px {
+                                        masked_total = scan_mask_roi_cells(
+                                            m_slice,
+                                            d_slice,
+                                            w,
+                                            x1,
+                                            y1,
+                                            x2,
+                                            y2,
+                                            min_depth,
+                                            max_depth,
+                                            |raw| (raw as f64) * depth_scale,
+                                            &mut us,
+                                            &mut vs,
+                                            &mut depths,
+                                        );
+                                        scanned = true;
+                                    }
+                                }
                             }
                         }
-                    }
-                }
-                ElementType::Float { bytes: 8 } => {
-                    if let Ok(d_buf) = untyped_d.into_typed::<f64>() {
-                        if let Some(d_slice) = d_buf.as_slice(py) {
-                            if d_slice.len() >= total_px {
-                                masked_total = scan_mask_u8_depth_cells(
-                                    &mask_vec,
-                                    d_slice,
-                                    h,
-                                    w,
-                                    min_depth,
-                                    max_depth,
-                                    |raw| raw * depth_scale,
-                                    &mut us,
-                                    &mut vs,
-                                    &mut depths,
-                                );
-                                scanned = true;
+                        ElementType::Float { bytes: 8 } => {
+                            if let Ok(d_buf) = untyped_d.into_typed::<f64>() {
+                                if let Some(d_slice) = d_buf.as_slice(py) {
+                                    if d_slice.len() >= total_px {
+                                        masked_total = scan_mask_roi_cells(
+                                            m_slice,
+                                            d_slice,
+                                            w,
+                                            x1,
+                                            y1,
+                                            x2,
+                                            y2,
+                                            min_depth,
+                                            max_depth,
+                                            |raw| raw * depth_scale,
+                                            &mut us,
+                                            &mut vs,
+                                            &mut depths,
+                                        );
+                                        scanned = true;
+                                    }
+                                }
                             }
                         }
+                        _ => {}
                     }
                 }
-                _ => {}
             }
         }
     }
 
     if !scanned {
-        let depth_vals = read_f64_vec(depth_image)?;
-        masked_total = scan_mask_rows_slice(
-            &mask_vec,
-            &depth_vals,
-            h,
-            w,
-            min_depth,
-            max_depth,
-            |raw| raw * depth_scale,
-            &mut us,
-            &mut vs,
-            &mut depths,
-        );
+        // Copy mask via single C memcpy so LLVM vectorizes 32-byte zero-skipping on &[u8],
+        // while keeping the 2x larger depth frame zero-copy (read only at active mask pixels).
+        let mask_vec = mask_buf.to_vec(py)?;
+        if depth_shape.len() == 2 {
+            #[allow(deprecated)]
+            if let Ok(untyped_d) = PyUntypedBuffer::get(depth_image) {
+                match ElementType::from_format(untyped_d.format()) {
+                    ElementType::UnsignedInteger { bytes: 2 } => {
+                        if let Ok(d_buf) = untyped_d.into_typed::<u16>() {
+                            if let Some(d_slice) = d_buf.as_slice(py) {
+                                if d_slice.len() >= total_px {
+                                    masked_total = scan_mask_u8_depth_cells(
+                                        &mask_vec,
+                                        d_slice,
+                                        h,
+                                        w,
+                                        min_depth,
+                                        max_depth,
+                                        |raw| (raw as f64) * depth_scale,
+                                        &mut us,
+                                        &mut vs,
+                                        &mut depths,
+                                    );
+                                    scanned = true;
+                                }
+                            }
+                        }
+                    }
+                    ElementType::Float { bytes: 4 } => {
+                        if let Ok(d_buf) = untyped_d.into_typed::<f32>() {
+                            if let Some(d_slice) = d_buf.as_slice(py) {
+                                if d_slice.len() >= total_px {
+                                    masked_total = scan_mask_u8_depth_cells(
+                                        &mask_vec,
+                                        d_slice,
+                                        h,
+                                        w,
+                                        min_depth,
+                                        max_depth,
+                                        |raw| (raw as f64) * depth_scale,
+                                        &mut us,
+                                        &mut vs,
+                                        &mut depths,
+                                    );
+                                    scanned = true;
+                                }
+                            }
+                        }
+                    }
+                    ElementType::Float { bytes: 8 } => {
+                        if let Ok(d_buf) = untyped_d.into_typed::<f64>() {
+                            if let Some(d_slice) = d_buf.as_slice(py) {
+                                if d_slice.len() >= total_px {
+                                    masked_total = scan_mask_u8_depth_cells(
+                                        &mask_vec,
+                                        d_slice,
+                                        h,
+                                        w,
+                                        min_depth,
+                                        max_depth,
+                                        |raw| raw * depth_scale,
+                                        &mut us,
+                                        &mut vs,
+                                        &mut depths,
+                                    );
+                                    scanned = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !scanned {
+            let depth_vals = read_f64_vec(depth_image)?;
+            masked_total = scan_mask_rows_slice(
+                &mask_vec,
+                &depth_vals,
+                h,
+                w,
+                min_depth,
+                max_depth,
+                |raw| raw * depth_scale,
+                &mut us,
+                &mut vs,
+                &mut depths,
+            );
+        }
     }
 
     if masked_total < POINTCLOUD_MIN_POINTS || depths.len() < POINTCLOUD_MIN_POINTS {

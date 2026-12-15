@@ -31,7 +31,7 @@ pub const LT_FSM_CFG_ERR_MAX_RECOVERIES: i32 = 3;
 
 const MAX_REPLANS_BEFORE_RECOVERY: i32 = 3;
 const MAX_CONSECUTIVE_FAILED_REPLANS: i32 = 3;
-const MAX_PROGRESS_RESET_REPLANS: i32 = 8;
+const MAX_STAGNANT_REPLANS: i32 = 8;
 const DEFAULT_BLOCK_RADIUS_M: f64 = 0.3;
 const MIN_BLOCK_RADIUS_M: f64 = 0.05;
 const START_MARGIN_M: f64 = 0.45;
@@ -194,7 +194,8 @@ pub struct NavFsm {
     replan_in_flight: bool,
     recoveries: i32,
     replans_at_anchor: i32,
-    total_replans: i32,
+    stagnant_replans: i32,
+    best_goal_dist_m: Option<f64>,
     consecutive_failed_replans: i32,
     anchor: Option<[f64; 3]>,
     stuck_poses: Vec<[f64; 2]>,
@@ -232,7 +233,8 @@ impl NavFsm {
             replan_in_flight: false,
             recoveries: 0,
             replans_at_anchor: 0,
-            total_replans: 0,
+            stagnant_replans: 0,
+            best_goal_dist_m: None,
             consecutive_failed_replans: 0,
             anchor: None,
             stuck_poses: Vec::new(),
@@ -359,7 +361,8 @@ impl NavFsm {
         self.replan_in_flight = false;
         self.recoveries = 0;
         self.replans_at_anchor = 0;
-        self.total_replans = 0;
+        self.stagnant_replans = 0;
+        self.best_goal_dist_m = None;
         self.consecutive_failed_replans = 0;
         self.anchor = None;
         self.stuck_poses.clear();
@@ -542,8 +545,35 @@ impl NavFsm {
     }
 
     pub fn observe_progress(&mut self, pos: [f64; 3]) {
+        self.observe_progress_inner(pos, None);
+    }
+
+    /// Tracks 3D progress toward `goal_pos`; every `>= progress_reset_m` improvement
+    /// ratchets `best_goal_dist_m` and clears `stagnant_replans` so long-distance trips
+    /// never hit a lifetime replan cap.
+    pub fn observe_progress_toward(&mut self, pos: [f64; 3], goal_pos: [f64; 3]) {
+        self.observe_progress_inner(pos, Some(goal_pos));
+    }
+
+    fn observe_progress_inner(&mut self, pos: [f64; 3], goal_pos: Option<[f64; 3]>) {
         if self.state != LT_NAV_STATE_CONTROLLING || !pos[0].is_finite() || !pos[1].is_finite() {
             return;
+        }
+        if let Some(goal) = goal_pos.filter(|g| g[0].is_finite() && g[1].is_finite()) {
+            let dz = if pos[2].is_finite() && goal[2].is_finite() {
+                pos[2] - goal[2]
+            } else {
+                0.0
+            };
+            let dist = ((pos[0] - goal[0]).powi(2) + (pos[1] - goal[1]).powi(2) + dz * dz).sqrt();
+            match self.best_goal_dist_m {
+                None => self.best_goal_dist_m = Some(dist),
+                Some(best) if dist <= best - self.config.progress_reset_m => {
+                    self.best_goal_dist_m = Some(dist);
+                    self.stagnant_replans = 0;
+                }
+                Some(_) => {}
+            }
         }
         let Some(anchor) = self.anchor else {
             return;
@@ -555,9 +585,11 @@ impl NavFsm {
             .iter()
             .all(|s| (pos[0] - s[0]).hypot(pos[1] - s[1]) >= self.config.progress_reset_m);
         if cleared_anchor && cleared_stuck {
-            // Stop resetting recovery/replan budgets after repeated goal-wide replans so
-            // unreachable sealed-room goals escalate and fail instead of looping forever.
-            if self.total_replans < MAX_PROGRESS_RESET_REPLANS {
+            // Stop resetting recovery/replan budgets only when replans stop making net
+            // progress toward the goal (e.g. pacing inside a sealed room).
+            let stagnant =
+                self.best_goal_dist_m.is_some() && self.stagnant_replans >= MAX_STAGNANT_REPLANS;
+            if !stagnant {
                 self.recoveries = 0;
                 self.replans_at_anchor = 0;
                 self.consecutive_failed_replans = 0;
@@ -840,7 +872,7 @@ impl NavFsm {
         self.backoff_pending = false;
         self.replan_in_flight = true;
         self.replans_at_anchor += 1;
-        self.total_replans += 1;
+        self.stagnant_replans += 1;
         self.set_state(LT_NAV_STATE_PLANNING, "start_replan");
         self.decision(LT_NAV_ACTION_START_REPLAN)
     }
@@ -1620,23 +1652,54 @@ mod tests {
         }
     }
 
-    // Repeated anchor resets across a sealed goal stop after MAX_PROGRESS_RESET_REPLANS and fail.
+    // Progress toward the goal resets stagnant replan count with no lifetime cap;
+    // pacing in a sealed room with no net goal progress terminates with FAIL.
     #[test]
     fn sealed_goal_caps_resets() {
-        let mut fsm = NavFsm::new(LtNavFsmConfig {
+        let cfg = LtNavFsmConfig {
             backoff_s: 0.2,
             progress_reset_m: 0.5,
             max_recoveries: 1,
             _pad: 0,
-        })
-        .unwrap();
-        let g = goal("sealed", 1, 1);
-        assert_eq!(fsm.observe_goal(&g, 1.0).action, LT_NAV_ACTION_NONE);
+        };
 
+        // 1. Long-distance mission making net progress across 15 replans (> MAX_STAGNANT_REPLANS).
+        let mut long_fsm = NavFsm::new(cfg).unwrap();
+        let g_long = goal("long", 1, 1);
+        let long_goal_xyz = [30.0, 0.0, 0.0];
+        assert_eq!(long_fsm.observe_goal(&g_long, 1.0).action, LT_NAV_ACTION_NONE);
+        let mut t = 2.0;
+        for i in 0..15 {
+            let pos = [i as f64, 0.0, 0.0];
+            let dec = long_fsm.on_trigger(&g_long, LT_TRIGGER_LOCAL_PLANNING_BLOCKED, Some(pos), t, true, "obs");
+            assert_ne!(dec.action, LT_NAV_ACTION_FAIL, "replan {i} with real progress must not fail");
+            if dec.action == LT_NAV_ACTION_START_RECOVERY {
+                let d2 = long_fsm.on_trigger(&g_long, LT_TRIGGER_RECOVERY_DONE, Some(pos), t + 0.5, true, "done");
+                assert_eq!(d2.action, LT_NAV_ACTION_HOLD);
+                t += 0.5;
+            }
+            assert_eq!(long_fsm.tick_planning(&g_long, t + 0.3).action, LT_NAV_ACTION_START_REPLAN);
+            assert_eq!(long_fsm.on_plan_done(&g_long, t + 0.4, true).action, LT_NAV_ACTION_NONE);
+            long_fsm.observe_progress_toward([pos[0] + 0.8, 0.0, 0.0], long_goal_xyz);
+            t += 1.0;
+        }
+
+        // 2. Sealed-room pacing moves > progress_reset_m per loop without closing distance to goal.
+        let mut fsm = NavFsm::new(cfg).unwrap();
+        let g = goal("sealed", 1, 1);
+        let sealed_goal_xyz = [10.0, 0.0, 0.0];
+        assert_eq!(fsm.observe_goal(&g, 1.0).action, LT_NAV_ACTION_NONE);
+        let corners = [
+            [2.0, -2.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [0.0, -2.0, 0.0],
+        ];
         let mut t = 2.0;
         let mut failed = false;
-        for i in 0..20 {
-            let pos = [(i as f64) * 1.0, 0.0, 0.0];
+        for i in 0..25 {
+            let pos = corners[i % corners.len()];
+            let next = corners[(i + 1) % corners.len()];
             let dec = fsm.on_trigger(&g, LT_TRIGGER_LOCAL_PLANNING_BLOCKED, Some(pos), t, true, "wall");
             if dec.action == LT_NAV_ACTION_FAIL {
                 failed = true;
@@ -1649,10 +1712,9 @@ mod tests {
             }
             assert_eq!(fsm.tick_planning(&g, t + 0.3).action, LT_NAV_ACTION_START_REPLAN);
             assert_eq!(fsm.on_plan_done(&g, t + 0.4, true).action, LT_NAV_ACTION_NONE);
-            // Move > progress_reset_m each loop as if walking around a sealed room.
-            fsm.observe_progress([pos[0] + 0.8, 0.0, 0.0]);
+            fsm.observe_progress_toward(next, sealed_goal_xyz);
             t += 1.0;
         }
-        assert!(failed, "sealed goal with repeated progress resets must terminate with FAIL");
+        assert!(failed, "sealed goal with zero net goal progress must terminate with FAIL");
     }
 }

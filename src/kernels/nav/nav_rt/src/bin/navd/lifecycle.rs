@@ -138,8 +138,6 @@ impl NavdRuntime {
     pub(super) fn requires_map_tf(&self) -> bool {
         self.map_frame != "odom"
             && (self.control_mode == enums::NavigationControlMode::AUTONOMY
-                || self.has_valid_static_map()
-                || !self.map_id.is_empty()
                 || !self.map_path.is_empty())
     }
 
@@ -199,6 +197,7 @@ impl NavdRuntime {
         self.pose_buf.clear();
         self.pending_cloud = None;
         self.last_odom_mono_s = -1.0;
+        self.inspection_odom_stamp_s = 0.0;
         if clear_map_odom {
             self.map_odom_tf = None;
             self.last_map_odom_at_s = 0.0;

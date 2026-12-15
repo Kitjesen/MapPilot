@@ -17,7 +17,7 @@ def test_ltlio_save_preserves_correction_and_raw_patch_evidence() -> None:
     assert "self.online_loop.snapshot_for_save()" in backend
     assert "fn execute_staged_save(" in backend
     assert "commit_staged_directory(&stage_dir, map_dir)" in backend
-    assert "write_transformed_map_pcd(&map_pcd_path, &patches_dir, &opt_keyframes)" in loop
+    assert "write_transformed_clouds_pcd(&map_pcd_path, &in_mem_clouds)" in loop
     assert 'map_dir.join("poses.txt")' in loop
     assert 'map_dir.join("poses.raw.txt")' in loop
     assert 'map_dir.join("trajectory.txt")' in loop

@@ -225,6 +225,7 @@ class EpisodicMemory:
         # increasing so rows never collide on the ts primary key even when the
         # platform clock is coarse (Windows ~15ms granularity).
         self._last_record_ts: float = 0.0
+        self._writes_since_prune: int = 0
 
         if persist_path is not None:
             from memory.spatial.episodic_store import SqliteEpisodicStore
@@ -309,13 +310,16 @@ class EpisodicMemory:
             if len(self._records) > self.MAX_RECORDS:
                 self._records = self._records[-self.MAX_RECORDS:]
 
-        # Persist outside the lock — SQLite write is independently thread-safe
+        # Persist outside the lock — SQLite write is independently thread-safe.
+        # Coalesce SQLite pruning to every 16 writes at capacity instead of every insert.
         if self._store is not None:
             self._store.save(record)
             if len(self._records) >= self.MAX_RECORDS:
-                # Flush buffer before pruning so prune has actual rows to delete
-                self._store.flush()
-                self._store.prune_oldest(self.MAX_RECORDS)
+                self._writes_since_prune += 1
+                if self._writes_since_prune >= 16:
+                    self._writes_since_prune = 0
+                    self._store.flush()
+                    self._store.prune_oldest(self.MAX_RECORDS)
 
     # ---------- 检索 ----------
 
@@ -431,6 +435,10 @@ class EpisodicMemory:
     def close(self) -> None:
         """Flush and close the SQLite store (no-op if no persist_path)."""
         if self._store is not None:
+            if self._writes_since_prune > 0:
+                self._store.flush()
+                self._store.prune_oldest(self.MAX_RECORDS)
+                self._writes_since_prune = 0
             self._store.close()
             self._store = None
 

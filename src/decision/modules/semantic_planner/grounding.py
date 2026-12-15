@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 import cv2
 
 from decision.backends import BackendManager
+from decision.goals.fast import FastPathMixin
 from decision.modules.llm import LLMRequest, LLMResponse
 from decision.semantic_navigation.execution import GoalExecution
 from decision.semantic_navigation.intent import (
@@ -284,9 +285,18 @@ class _GroundingMixin:
                         obj["label"] = query.label.replace("_", " ")
             excluded = {key for key, outcome in self._object_candidates.items()
                         if outcome in {"mismatch", "uncertain", "path_blocked"}}
-            result = self._goal_resolver.fast_resolve(
+            resolver = self._goal_resolver
+            scene_input: Any = (
+                grounding_scene
+                if (
+                    isinstance(resolver, FastPathMixin)
+                    and "fast_resolve" not in getattr(resolver, "__dict__", ())
+                )
+                else _json.dumps(grounding_scene)
+            )
+            result = resolver.fast_resolve(
                 resolver_instruction,
-                _json.dumps(grounding_scene),
+                scene_input,
                 robot_position=dict(zip(("x", "y", "z"), map(float, self._robot_pos))),
                 **({"excluded_object_ids": excluded} if excluded else {}),
             )

@@ -527,10 +527,10 @@ impl PlannerState {
         }
         // Take `geometry_index` first to drop its `Arc<ColumnGrid>` clone so `prev_surface`
         // holds unique ownership (`Arc::strong_count == 1`) for zero-copy in-place patching.
-        let mut prev_occ = self
+        let mut prev_geom = self
             .geometry_index
             .take()
-            .map(route_check::Index::into_occupied);
+            .map(route_check::Index::into_parts);
         let mut prev_surface = self.query_surface.take();
 
         let precomputed_aabbs = prev_surface.as_ref().map(|qs| qs.edge_aabbs());
@@ -605,7 +605,7 @@ impl PlannerState {
                 let surface_arc = Arc::clone(qs.columns_arc());
                 let _ = self.query_surface.set(qs);
                 self.wall_patch_base = None;
-                if let Some(mut occ_grid) = prev_occ.take() {
+                if let Some((mut occ_grid, prev_mask)) = prev_geom.take() {
                     let occ_ok = match patch_info.occ_dirty {
                         Some(dirty) => occ_grid.patch_xy_range_from_sorted(
                             &self.occupied,
@@ -617,9 +617,28 @@ impl PlannerState {
                         None => true,
                     };
                     if occ_ok {
-                        let _ = self
-                            .geometry_index
-                            .set(route_check::Index::from_grids(occ_grid, surface_arc));
+                        let next_mask = match (patch_info.occ_dirty, prev_mask) {
+                            (None, mask) => mask,
+                            (Some(dirty), Some(mut mask)) => {
+                                if mask.update_region(
+                                    &occ_grid,
+                                    dirty.min_x,
+                                    dirty.max_x,
+                                    dirty.min_y,
+                                    dirty.max_y,
+                                ) {
+                                    Some(mask)
+                                } else {
+                                    route_check::OccZMask::from_occupied(&occ_grid)
+                                }
+                            }
+                            _ => route_check::OccZMask::from_occupied(&occ_grid),
+                        };
+                        let _ = self.geometry_index.set(route_check::Index::from_parts(
+                            occ_grid,
+                            surface_arc,
+                            next_mask,
+                        ));
                     }
                 }
             } else {

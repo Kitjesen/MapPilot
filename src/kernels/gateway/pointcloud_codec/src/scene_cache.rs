@@ -1248,6 +1248,28 @@ fn voxel_downsample_capped_f32_with_bounds_cancel(
     voxel_downsample_capped_f32_with_bounds(pts, voxel, max_keep, bounds, set, bits, out)
 }
 
+fn spec_extra_workers() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    // Cap gateway speculative downsample helpers so it never crowds real-time
+    // SLAM/navigation daemons on 6-8 core ARM64 boards.
+    let total_threads = std::env::var("LINGTU_GATEWAY_THREADS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 4))
+        .unwrap_or_else(|| {
+            if cores <= 4 {
+                1
+            } else if cores <= 8 {
+                2
+            } else {
+                4
+            }
+        });
+    total_threads.saturating_sub(1)
+}
+
 fn limit_indices_owned_with_pool(
     pts: &mut Vec<[f32; 3]>,
     voxel_size: f64,
@@ -1264,25 +1286,7 @@ fn limit_indices_owned_with_pool(
     let bounds = scan_bounds_f32(pts);
 
     if pts.len() >= 16_384 {
-        let cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
-        // Cap gateway speculative downsample helpers so it never crowds real-time
-        // SLAM/navigation daemons on 6-8 core ARM64 boards.
-        let total_threads = std::env::var("LINGTU_GATEWAY_THREADS")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 4))
-            .unwrap_or_else(|| {
-                if cores <= 4 {
-                    1
-                } else if cores <= 8 {
-                    2
-                } else {
-                    4
-                }
-            });
-        let extra_workers = total_threads.saturating_sub(1);
+        let extra_workers = spec_extra_workers();
         if extra_workers >= 1 {
             let pool = pool_slot.get_or_insert_with(|| SpecDownsamplePool::new(extra_workers));
             let mut v = voxel;
@@ -1343,8 +1347,25 @@ fn limit_indices_with_pool(
     set: &mut FlatKeySet,
     bits: &mut ReusableBitset,
     out_idx: &mut Vec<usize>,
-    _pool_slot: Option<&mut Option<SpecDownsamplePool>>,
+    pool_slot: Option<&mut Option<SpecDownsamplePool>>,
 ) {
+    if pts.len() >= 16_384 {
+        if let Some(slot) = pool_slot {
+            if spec_extra_workers() >= 1 {
+                let mut owned = pts.to_vec();
+                limit_indices_owned_with_pool(
+                    &mut owned,
+                    voxel_size,
+                    max_points,
+                    set,
+                    bits,
+                    out_idx,
+                    slot,
+                );
+                return;
+            }
+        }
+    }
     let scale = ((pts.len() as f64) / (max_points as f64))
         .powf(1.0 / 3.0)
         .max(1.0);
@@ -1636,6 +1657,23 @@ impl LtCloudSceneCache {
         self.points.clear();
         if pts.len() <= self.max_points {
             self.points.extend_from_slice(pts);
+        } else if pts.len() >= 16_384 && spec_extra_workers() >= 1 {
+            // Copy into reusable self.points buffer once so SpecDownsamplePool runs zero-extra-alloc.
+            self.points.extend_from_slice(pts);
+            limit_indices_owned_with_pool(
+                &mut self.points,
+                self.voxel_size,
+                self.max_points,
+                &mut self.key_set,
+                &mut self.scratch_bits,
+                &mut self.scratch_idx,
+                &mut self.spec_pool,
+            );
+            let keep_len = self.scratch_idx.len();
+            for w in 0..keep_len {
+                self.points[w] = self.points[self.scratch_idx[w]];
+            }
+            self.points.truncate(keep_len);
         } else {
             limit_indices_with_pool(
                 pts,
@@ -1644,7 +1682,7 @@ impl LtCloudSceneCache {
                 &mut self.key_set,
                 &mut self.scratch_bits,
                 &mut self.scratch_idx,
-                Some(&mut self.spec_pool),
+                None,
             );
             self.points.reserve(self.scratch_idx.len());
             for &idx in &self.scratch_idx {

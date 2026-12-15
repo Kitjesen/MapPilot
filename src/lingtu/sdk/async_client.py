@@ -110,7 +110,7 @@ class AsyncLingTuClient:
 
     async def go(
         self, x: float, y: float, yaw: float | None = None, *,
-        z: float = 0.0, task_id: str | None = None, request_id: str | None = None,
+        z: float | None = None, task_id: str | None = None, request_id: str | None = None,
         acceptance_radius_m: float | None = None, max_speed_mps: float | None = None,
         client_id: str = "sdk",
     ) -> CommandResult:
@@ -256,7 +256,7 @@ class AsyncLingTuClient:
 
     async def navigate_click(
         self, x: float, y: float, yaw: float | None = None, *,
-        z: float = 0.0, task_id: str | None = None, request_id: str | None = None,
+        z: float | None = None, task_id: str | None = None, request_id: str | None = None,
         acceptance_radius_m: float | None = None, max_speed_mps: float | None = None,
         client_id: str = "sdk",
     ) -> CommandResult:

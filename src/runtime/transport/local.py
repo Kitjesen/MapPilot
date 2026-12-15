@@ -31,13 +31,15 @@ class LocalTransport:
     """Synchronous zero-copy bus for single-process mode and tests."""
 
     def __init__(self) -> None:
-        self._bus: dict[str, list[Callable[[Any], None]]] = {}
+        self._bus: dict[str, tuple[Callable[[Any], None], ...]] = {}
         self._lock = threading.Lock()
 
     def publish(self, topic: str, msg: Any) -> None:
         """Publish a message, synchronously invoking all subscriber callbacks."""
-        with self._lock:
-            callbacks = list(self._bus.get(topic, []))
+        # Copy-on-write immutable tuples allow lock-free, zero-copy reads on publish.
+        callbacks = self._bus.get(topic)
+        if not callbacks:
+            return
         for cb in callbacks:
             try:
                 cb(msg)
@@ -47,14 +49,21 @@ class LocalTransport:
     def subscribe(self, topic: str, cb: Callable[[Any], None]) -> None:
         """Subscribe to a topic."""
         with self._lock:
-            self._bus.setdefault(topic, []).append(cb)
+            existing = self._bus.get(topic, ())
+            self._bus[topic] = (*existing, cb)
 
     def unsubscribe(self, topic: str, cb: Callable[[Any], None]) -> None:
         """Unsubscribe from a topic."""
         with self._lock:
             cbs = self._bus.get(topic)
-            if cbs and cb in cbs:
-                cbs.remove(cb)
+            if not cbs or cb not in cbs:
+                return
+            idx = cbs.index(cb)
+            updated = cbs[:idx] + cbs[idx + 1 :]
+            if updated:
+                self._bus[topic] = updated
+            else:
+                self._bus.pop(topic, None)
 
     def close(self) -> None:
         """Clear all subscriptions."""
@@ -73,8 +82,7 @@ class LocalTransport:
 
     def subscriber_count(self, topic: str) -> int:
         """Return the number of subscribers on a topic."""
-        with self._lock:
-            return len(self._bus.get(topic, []))
+        return len(self._bus.get(topic, ()))
 
     def __repr__(self) -> str:
         return f"LocalTransport(topics={len(self._bus)})"

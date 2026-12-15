@@ -333,7 +333,7 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
     Ok(Some(cfg))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SegmentPhase {
     AwaitingExecuteAck,
     Executing,
@@ -442,6 +442,60 @@ fn terminate_on_estop(
     *last_decision = ExploreDecision::default();
     *seg_barrier = None;
     true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_segment_timeout(
+    seg: &mut PendingSegment,
+    snapshot_id: Option<&ExploreMapIdentity>,
+    visited: &mut Vec<LtExplorePose2D>,
+    counters: &mut Counters,
+    lifecycle: &mut RunLifecycle,
+    outbox: &mut RunEventOutbox,
+    control: &mut ExploreControl,
+    cmd_s: f64,
+    now_s: f64,
+) -> Option<&'static str> {
+    if seg.phase != SegmentPhase::CancelRequested {
+        let is_exec_timeout = seg.phase == SegmentPhase::Executing;
+        let reason = if is_exec_timeout {
+            "exploration_segment_execution_timeout"
+        } else {
+            "exploration_segment_execute_ack_timeout"
+        };
+        if is_exec_timeout {
+            // Execution timeout abandons only this frontier segment so exploration
+            // advances after navd confirms cancel, matching Route::Map goal timeouts.
+            if snapshot_id.is_some_and(|id| same_map_epoch(&seg.map, id)) {
+                visited.push(seg.target);
+                if visited.len() > 4096 {
+                    visited.drain(0..2048);
+                }
+            }
+            counters.goals_timed_out += 1;
+        } else {
+            if lifecycle.active() && !lifecycle.stop_confirmation_pending() {
+                let _ = lifecycle.fail(outbox, now_s, reason, true);
+            }
+            control.complete();
+        }
+        seg.phase = SegmentPhase::CancelRequested;
+        seg.phase_started_s = cmd_s;
+        seg.deadline_reported = false;
+        seg.cancel_acked = false;
+        Some(reason)
+    } else {
+        if !seg.deadline_reported {
+            seg.deadline_reported = true;
+            let stop_reason = "exploration_segment_cancel_motion_stop_unconfirmed";
+            if lifecycle.active() && !lifecycle.stop_confirmation_pending() {
+                let _ = lifecycle.fail(outbox, now_s, stop_reason, true);
+                control.complete();
+            }
+            let _ = lifecycle.record_stop_failure(outbox, now_s, stop_reason);
+        }
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1302,30 +1356,23 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 cmd_timeout_s
             };
             if cmd_s - seg.phase_started_s >= phase_limit {
-                if seg.phase != SegmentPhase::CancelRequested {
-                    let reason = if seg.phase == SegmentPhase::AwaitingExecuteAck {
-                        "exploration_segment_execute_ack_timeout"
-                    } else {
-                        "exploration_segment_execution_timeout"
-                    };
-                    if lifecycle.active() && !lifecycle.stop_confirmation_pending() {
-                        let _ = lifecycle.fail(&mut outbox, now_s, reason, true);
-                    }
-                    control.complete();
-                    seg.phase = SegmentPhase::CancelRequested;
-                    seg.phase_started_s = cmd_s;
-                    seg.deadline_reported = false;
-                    seg.cancel_acked = false;
+                if let Some(reason) = apply_segment_timeout(
+                    seg,
+                    snapshot.as_ref().map(|s| &s.identity),
+                    &mut visited,
+                    &mut counters,
+                    &mut lifecycle,
+                    &mut outbox,
+                    &mut control,
+                    cmd_s,
+                    now_s,
+                ) {
                     send_seg_req(seg, SEGMENT_CMD_CANCEL, reason);
                     counters.segment_requests += 1;
                     last_seg_attempt_s = cmd_s;
                     last_reason = reason.into();
                 } else {
-                    if !seg.deadline_reported {
-                        seg.deadline_reported = true;
-                        last_reason = "exploration_segment_cancel_motion_stop_unconfirmed".into();
-                        let _ = lifecycle.record_stop_failure(&mut outbox, now_s, &last_reason);
-                    }
+                    last_reason = "exploration_segment_cancel_motion_stop_unconfirmed".into();
                     // Retain pending_seg until navd confirms terminal status; retry cancel slowly if unacked.
                     if !seg.cancel_acked
                         && (last_seg_attempt_s < 0.0 || cmd_s - last_seg_attempt_s >= cmd_timeout_s)
@@ -2164,5 +2211,79 @@ mod tests {
         ));
         assert!(!control.running());
         assert!(!lifecycle.active());
+    }
+
+    // Live segment Executing timeout marks target visited and cancels only that segment,
+    // keeping exploration alive; AwaitingExecuteAck timeout still fails the run.
+    #[test]
+    fn live_seg_exec_timeout_continues() {
+        let mut outbox = RunEventOutbox::new("boot-5".into(), 16);
+        let mut lifecycle = RunLifecycle::default();
+        let mut control = ExploreControl::new(16);
+        start_active_run(&mut control, &mut lifecycle, &mut outbox, 500.0);
+
+        let snap_id = ExploreMapIdentity {
+            frame_id: "map".into(),
+            map_id: String::new(),
+            map_content_epoch: 0,
+            session_id: "sess-1".into(),
+            reset_epoch: 1,
+            generation: 5,
+            live: true,
+        };
+        let mut seg = PendingSegment {
+            target: LtExplorePose2D { x: 3.0, y: 1.5, yaw: 0.0 },
+            target_z: 0.35,
+            map: snap_id.clone(),
+            binding: SegmentBinding {
+                request_id: "seg-1".into(),
+                session_id: "sess-1".into(),
+                reset_epoch: 1,
+                minimum_generation: 5,
+            },
+            phase: SegmentPhase::Executing,
+            exec_gen: 5,
+            phase_started_s: 10.0,
+            deadline_reported: false,
+            cancel_acked: false,
+        };
+        let mut visited = Vec::new();
+        let mut counters = Counters::default();
+
+        let reason = apply_segment_timeout(
+            &mut seg,
+            Some(&snap_id),
+            &mut visited,
+            &mut counters,
+            &mut lifecycle,
+            &mut outbox,
+            &mut control,
+            40.0,
+            540.0,
+        );
+        assert_eq!(reason, Some("exploration_segment_execution_timeout"));
+        assert_eq!(seg.phase, SegmentPhase::CancelRequested);
+        assert_eq!(visited.len(), 1);
+        assert_eq!(counters.goals_timed_out, 1);
+        assert!(control.running(), "execution timeout must not kill live exploration run");
+        assert!(lifecycle.active());
+
+        let mut seg_ack = PendingSegment {
+            phase: SegmentPhase::AwaitingExecuteAck,
+            ..seg
+        };
+        let ack_reason = apply_segment_timeout(
+            &mut seg_ack,
+            Some(&snap_id),
+            &mut visited,
+            &mut counters,
+            &mut lifecycle,
+            &mut outbox,
+            &mut control,
+            45.0,
+            545.0,
+        );
+        assert_eq!(ack_reason, Some("exploration_segment_execute_ack_timeout"));
+        assert!(!control.running());
     }
 }

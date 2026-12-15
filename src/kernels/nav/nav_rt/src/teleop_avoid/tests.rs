@@ -2820,3 +2820,188 @@ fn wide_stair_realigns_after_detour() {
     assert!(yaw.abs() <= 0.10, "expected aligned exit heading, yaw={yaw:.3}");
     assert!(!last_active, "expected passthrough exit after landing rejoin, pos={pos:?}");
 }
+
+// Clear stair crest passthrough emits a 3D preview that levels on unobserved landing ground.
+#[test]
+fn stair_crest_preview_levels_on_unobserved_landing() {
+    let mut cfg = NavdConfig::default();
+    cfg.collision_cylinder_radius_m = 0.31;
+    cfg.collision_cylinder_offset_m = 0.17;
+    cfg.collision_clearance_below_m = 0.05;
+    cfg.collision_clearance_above_m = 0.35;
+    cfg.octo_options.support_height_m = 0.437;
+    cfg.lower_body_half_length_m = 0.52;
+    cfg.lower_body_half_width_m = 0.30;
+    cfg.wheelbase_half_length_m = 0.40;
+    cfg.track_half_width_m = 0.22;
+    cfg.max_step_height_m = 0.25;
+    cfg.max_climb_pitch_rad = 0.75;
+    cfg.smoother_x_decel_mps2 = Some(2.5);
+    cfg.smoother_y_decel_mps2 = Some(2.5);
+    cfg.smoother_yaw_decel_rad_s2 = Some(3.0);
+    let geofence = GeofenceStore::new(None);
+
+    let mut pts = Vec::new();
+    for ix in -30..=16 {
+        let x = ix as f32 * 0.05;
+        for iy in -44..=44 {
+            pts.push([x, iy as f32 * 0.05, 0.0]);
+        }
+    }
+    for s in 0..8 {
+        let x0 = 0.80_f32 + (s as f32) * 0.32;
+        let z_top = ((s + 1) as f32) * 0.24;
+        let z_bot = (s as f32) * 0.24;
+        for iy in -44..=44 {
+            let y = iy as f32 * 0.05;
+            for ix in 0..=6 {
+                pts.push([x0 + (ix as f32) * (0.32 / 6.0), y, z_top]);
+            }
+            for iz in 0..=5 {
+                pts.push([x0, y, z_bot + (iz as f32) * 0.04]);
+            }
+        }
+    }
+
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let pos = [2.95, 0.0, 1.68 + 0.437];
+    scene.ingest_cloud(pos, &make_cloud(&pts, 1.0), 1.0, 1.0);
+    let mut planner = TeleopAvoidPlanner::default();
+    let op = LtNavTwist { vx: 0.50, vy: 0.0, wz: 0.0 };
+    let out = planner.assist_pitched(
+        op, pos, 0.0, 0.60, op, true, 1.05, &cfg, &mut scene, &geofence, None,
+    );
+    assert!(!out.active, "clear stair crest should pass through");
+    let preview = out
+        .local_path
+        .expect("clear stair crest passthrough should emit local_path preview");
+    assert!(preview.len() >= 4, "preview too short: {preview:?}");
+    let last = *preview.last().unwrap();
+    assert!(last[0] > 3.5, "preview must extend past crest onto landing: {last:?}");
+    let max_z_allowed = 1.92 + 0.437 + 0.15;
+    for p in &preview {
+        assert!(
+            p[2] <= max_z_allowed,
+            "preview climbed into sky above unobserved landing: p={p:?}, limit={max_z_allowed:.3}"
+        );
+    }
+}
+
+fn go2_stair_cfg() -> NavdConfig {
+    let mut cfg = NavdConfig::default();
+    cfg.obstacle_voxel_size_m = 0.05;
+    cfg.collision_cylinder_radius_m = 0.25;
+    cfg.collision_cylinder_offset_m = 0.19;
+    cfg.collision_clearance_below_m = 0.10;
+    cfg.collision_clearance_above_m = 0.24;
+    cfg.octo_options.support_height_m = 0.35;
+    cfg
+}
+
+fn gate_stair_cmd(
+    scene: &mut ObstacleScene3D,
+    cfg: &NavdConfig,
+    geofence: &GeofenceStore,
+    pos: [f64; 3],
+    yaw: f64,
+    pitch: f64,
+    cmd: LtNavTwist,
+    measured: LtNavTwist,
+    margin_escaping: bool,
+    t: f64,
+    support_h: f64,
+) -> lingtu_nav_core::control::LtNavCmdSafetyDecision {
+    use crate::navd::build_final_eval_input;
+    use lingtu_nav_core::control::evaluate_final_safety_with_grid_pitched;
+    use lingtu_zenoh_bus::generated::enums;
+
+    let eval_in = build_final_eval_input(
+        cfg,
+        enums::NavigationControlMode::TELEOP_AVOID,
+        false,
+        false,
+        false,
+        false,
+        cmd,
+        measured,
+        true,
+        Some((pos, yaw)),
+        None,
+        margin_escaping,
+    );
+    scene.with_predicted_grid_view(pos, yaw, geofence, margin_escaping, t, |view| {
+        evaluate_final_safety_with_grid_pitched(&eval_in, view.as_ref(), pitch, support_h)
+    })
+}
+
+// Reverse-in-margin authorizes escape, dominant strafe/stick shift release anchor_yaw,
+// gentle stick scales lookahead, and effective_support_height_m preserves low-chassis robots.
+#[test]
+fn teleop_reverse_anchor_and_gentle() {
+    let mut cfg = NavdConfig::default();
+    cfg.octo_options.support_height_m = 0.178;
+    cfg.collision_clearance_below_m = 0.14;
+    assert!((cfg.effective_support_height_m() - 0.178).abs() < 1e-9);
+    cfg.octo_options.support_height_m = 0.0;
+    assert!((cfg.effective_support_height_m() - 0.32).abs() < 1e-9);
+
+    let mut cfg_go2 = go2_stair_cfg();
+    cfg_go2.octo_options.support_height_m = 0.35;
+    let support_h = cfg_go2.effective_support_height_m();
+    let mut scene = ObstacleScene3D::new(&cfg_go2);
+    let geofence = GeofenceStore::new(None);
+    let mut planner = TeleopAvoidPlanner::default();
+
+    // Floor + wall touching front cylinder margin at x in [0.40, 0.60] (cyl_off+cyl_rad=0.44).
+    let mut pts = Vec::new();
+    for ix in -24..=16 {
+        for iy in -16..=16 {
+            pts.push([ix as f32 * 0.05, iy as f32 * 0.05, 0.0]);
+        }
+    }
+    for ix in 8..=12 {
+        for iy in -12..=12 {
+            for iz in 1..=16 {
+                pts.push([ix as f32 * 0.05, iy as f32 * 0.05, iz as f32 * 0.05]);
+            }
+        }
+    }
+    let pos = [0.0, 0.0, support_h];
+    scene.ingest_cloud(pos, &make_cloud(&pts, 1.0), 1.0, 1.0);
+
+    // 1. Reverse-in-margin returns margin_escaping=true so final safety allows backing out.
+    let rev = LtNavTwist { vx: -0.30, vy: 0.0, wz: 0.0 };
+    let rev_out = planner.assist_pitched(
+        rev, pos, 0.0, 0.0, LtNavTwist::default(), true, 1.0, &cfg_go2, &mut scene, &geofence, None,
+    );
+    assert!(rev_out.margin_escaping, "reverse inside margin must set margin_escaping");
+    let gated = gate_stair_cmd(
+        &mut scene, &cfg_go2, &geofence, pos, 0.0, 0.0, rev_out.cmd, LtNavTwist::default(),
+        rev_out.margin_escaping, 1.0, support_h,
+    );
+    assert_eq!(gated.stopped, 0, "reverse-in-margin must back out cleanly: {gated:?}");
+    assert!(gated.cmd.vx < -0.10);
+
+    // 2. Dominant strafe bypasses forward corridor lock; gentle forward stick scales lookahead.
+    let mut scene2 = ObstacleScene3D::new(&cfg_go2);
+    let pts2 = pillar_points(1.25, 0.0, 0.15);
+    scene2.ingest_cloud(pos, &make_cloud(&pts2, 1.0), 1.0, 1.0);
+    let mut p2 = TeleopAvoidPlanner::default();
+    let gentle = LtNavTwist { vx: 0.20, vy: 0.0, wz: 0.0 };
+    let g_out = p2.assist_pitched(
+        gentle, pos, 0.0, 0.0, LtNavTwist::default(), true, 1.0, &cfg_go2, &mut scene2, &geofence, None,
+    );
+    assert!(!g_out.active, "gentle 0.20 m/s stick must not detour 0.85 m early");
+
+    // Lock anchor on fast stick, then shift stick > 0.35 rad and verify anchor resets.
+    let fast = LtNavTwist { vx: 0.70, vy: 0.0, wz: 0.0 };
+    let _ = p2.assist_pitched(
+        fast, pos, 0.0, 0.0, LtNavTwist::default(), true, 1.1, &cfg_go2, &mut scene2, &geofence, None,
+    );
+    assert!(p2.is_active());
+    let strafe = LtNavTwist { vx: 0.05, vy: 0.35, wz: 0.0 };
+    let s_out = p2.assist_pitched(
+        strafe, pos, 0.0, 0.0, LtNavTwist::default(), true, 1.2, &cfg_go2, &mut scene2, &geofence, None,
+    );
+    assert!(!s_out.active && !p2.is_active(), "dominant strafe must bypass corridor anchor");
+}

@@ -330,6 +330,8 @@ class _CameraMotion:
 
     def __init__(self) -> None:
         self._previous: np.ndarray | None = None
+        self._window_shape: tuple[int, int] | None = None
+        self._window: np.ndarray | None = None
 
     def estimate(self, frame: np.ndarray, boxes: np.ndarray) -> np.ndarray:
         """Return the 2x3 transform from the previous frame; identity when unknown."""
@@ -343,8 +345,11 @@ class _CameraMotion:
             gray[max(0, y1) : max(0, y2 + 1), max(0, x1) : max(0, x2 + 1)] = fill
         transform = np.eye(2, 3, dtype=np.float32)
         if self._previous is not None and self._previous.shape == gray.shape:
-            window = cv2.createHanningWindow((gray.shape[1], gray.shape[0]), cv2.CV_32F)
-            (dx, dy), response = cv2.phaseCorrelate(self._previous, gray, window)
+            win_shape = (gray.shape[1], gray.shape[0])
+            if self._window_shape != win_shape or self._window is None:
+                self._window = cv2.createHanningWindow(win_shape, cv2.CV_32F)
+                self._window_shape = win_shape
+            (dx, dy), response = cv2.phaseCorrelate(self._previous, gray, self._window)
             if response >= self.MIN_RESPONSE:
                 transform[:, 2] = (dx * self.DOWNSCALE, dy * self.DOWNSCALE)
         self._previous = gray

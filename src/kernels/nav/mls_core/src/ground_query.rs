@@ -2100,29 +2100,130 @@ fn prune_collinear_3d(
             return Err(QueryError::Cancelled);
         }
         let a = route[anchor].point;
-        // Find the longest collinear span first (pure math), then test chord_metrics
-        // once from the farthest valid endpoint backwards.
+        // Find the longest collinear span in O(L) (bit-exact with the O(L^2) segment check):
+        // maintain an orthonormal reference frame `(u0, e1, e2)` anchored at `a`, accept in O(1)
+        // when monotone projection + triangle inequality guarantees <= 4 cm, reject in O(1) via
+        // 6 running extreme witnesses, and fall back to the exact scan only in the thin border band.
+        const COLLINEAR_TOL: f64 = 0.04;
+        const COLLINEAR_TOL2: f64 = COLLINEAR_TOL * COLLINEAR_TOL;
+        let seg_dist2 = |p: LtMlsPoint, abx: f64, aby: f64, abz: f64, ab2: f64| -> f64 {
+            let t = if ab2 > 1e-12 {
+                (((p.x - a.x) * abx + (p.y - a.y) * aby + (p.z - a.z) * abz) / ab2)
+                    .clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let ex = p.x - (a.x + t * abx);
+            let ey = p.y - (a.y + t * aby);
+            let ez = p.z - (a.z + t * abz);
+            ex * ex + ey * ey + ez * ez
+        };
+        let mut frame: Option<([f64; 3], [f64; 3], [f64; 3])> = None;
+        let mut monotone = true;
+        let mut max_s_seen = 0.0_f64;
+        let mut min_s_seen = f64::INFINITY;
+        let mut max_r_u0 = 0.0_f64;
+        let mut min_c1 = f64::INFINITY;
+        let mut max_c1 = f64::NEG_INFINITY;
+        let mut min_c2 = f64::INFINITY;
+        let mut max_c2 = f64::NEG_INFINITY;
+        let mut witnesses = [anchor + 1; 6];
         let mut max_j = anchor + 1;
+
         for j in (anchor + 2)..n {
+            // Register the newly included intermediate vertex `j - 1` into the running summary.
+            let prev_idx = j - 1;
+            let pp = route[prev_idx].point;
+            let dpx = pp.x - a.x;
+            let dpy = pp.y - a.y;
+            let dpz = pp.z - a.z;
+            if frame.is_none() {
+                let len = (dpx * dpx + dpy * dpy + dpz * dpz).sqrt();
+                if len > 1e-6 {
+                    let u0 = [dpx / len, dpy / len, dpz / len];
+                    let ref_v = if u0[0].abs() < 0.9 {
+                        [1.0, 0.0, 0.0]
+                    } else {
+                        [0.0, 1.0, 0.0]
+                    };
+                    let e1r = [
+                        u0[1] * ref_v[2] - u0[2] * ref_v[1],
+                        u0[2] * ref_v[0] - u0[0] * ref_v[2],
+                        u0[0] * ref_v[1] - u0[1] * ref_v[0],
+                    ];
+                    let e1n = (e1r[0] * e1r[0] + e1r[1] * e1r[1] + e1r[2] * e1r[2]).sqrt();
+                    let e1 = [e1r[0] / e1n, e1r[1] / e1n, e1r[2] / e1n];
+                    let e2 = [
+                        u0[1] * e1[2] - u0[2] * e1[1],
+                        u0[2] * e1[0] - u0[0] * e1[2],
+                        u0[0] * e1[1] - u0[1] * e1[0],
+                    ];
+                    frame = Some((u0, e1, e2));
+                }
+            }
+            if let Some((u0, e1, e2)) = frame {
+                let s = dpx * u0[0] + dpy * u0[1] + dpz * u0[2];
+                let c1 = dpx * e1[0] + dpy * e1[1] + dpz * e1[2];
+                let c2 = dpx * e2[0] + dpy * e2[1] + dpz * e2[2];
+                if s < 0.0 || s < max_s_seen {
+                    monotone = false;
+                }
+                if s > max_s_seen {
+                    max_s_seen = s;
+                    witnesses[4] = prev_idx;
+                }
+                if s < min_s_seen {
+                    min_s_seen = s;
+                    witnesses[5] = prev_idx;
+                }
+                let r = c1.hypot(c2);
+                if r > max_r_u0 {
+                    max_r_u0 = r;
+                }
+                if c1 < min_c1 {
+                    min_c1 = c1;
+                    witnesses[0] = prev_idx;
+                }
+                if c1 > max_c1 {
+                    max_c1 = c1;
+                    witnesses[1] = prev_idx;
+                }
+                if c2 < min_c2 {
+                    min_c2 = c2;
+                    witnesses[2] = prev_idx;
+                }
+                if c2 > max_c2 {
+                    max_c2 = c2;
+                    witnesses[3] = prev_idx;
+                }
+            }
+
             let b = route[j].point;
-            // Keep smooth curve turns intact; collapse runs that stay within 4 cm of the chord.
             let abx = b.x - a.x;
             let aby = b.y - a.y;
             let abz = b.z - a.z;
             let ab2 = abx * abx + aby * aby + abz * abz;
-            let near_linear = ((anchor + 1)..j).all(|k| {
-                let p = route[k].point;
-                let t = if ab2 > 1e-12 {
-                    (((p.x - a.x) * abx + (p.y - a.y) * aby + (p.z - a.z) * abz) / ab2)
-                        .clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let ex = p.x - (a.x + t * abx);
-                let ey = p.y - (a.y + t * aby);
-                let ez = p.z - (a.z + t * abz);
-                ex * ex + ey * ey + ez * ez <= 0.04 * 0.04
-            });
+
+            let fast_accept = if let Some((u0, e1, e2)) = frame {
+                let sb = abx * u0[0] + aby * u0[1] + abz * u0[2];
+                let rb = (abx * e1[0] + aby * e1[1] + abz * e1[2])
+                    .hypot(abx * e2[0] + aby * e2[1] + abz * e2[2]);
+                monotone && sb >= max_s_seen && sb > 1e-6 && max_r_u0 + rb <= COLLINEAR_TOL - 1e-9
+            } else {
+                false
+            };
+
+            let near_linear = if fast_accept {
+                true
+            } else if seg_dist2(pp, abx, aby, abz, ab2) > COLLINEAR_TOL2
+                || witnesses
+                    .iter()
+                    .any(|&w| seg_dist2(route[w].point, abx, aby, abz, ab2) > COLLINEAR_TOL2)
+            {
+                false
+            } else {
+                ((anchor + 1)..j).all(|k| seg_dist2(route[k].point, abx, aby, abz, ab2) <= COLLINEAR_TOL2)
+            };
             if !near_linear {
                 break;
             }

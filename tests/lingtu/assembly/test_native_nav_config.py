@@ -114,7 +114,7 @@ def test_nav_product_compiles_native_endpoint_motion_parameters() -> None:
         "dynamic_confirm_frames": 4,
         "dynamic_min_cells": 8,
         "dynamic_min_speed_mps": 0.25,
-        "goal_height_tolerance_m": 0.35,
+        "goal_height_tolerance_m": 0.75,
         "goal_reached_m": 0.15,
         "path_follower_goal_tolerance_m": 0.15,
         "path_follower_lookahead_m": 0.35,
@@ -141,7 +141,7 @@ def test_nav_product_compiles_native_endpoint_motion_parameters() -> None:
     expected_environment = {
         "LINGTU_NAV_CORRIDOR_LOOKAHEAD_M": "3.5",
         "LINGTU_NAV_GOAL_REACHED_M": "0.15",
-        "LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M": "0.35",
+        "LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M": "0.75",
         "LINGTU_NAV_CONTROL_MODE": "autonomy",
         "NAV_GLOBAL_PLANNER": "octoplanner3d",
         "LINGTU_NAV_LOCAL_PLANNER_BACKEND": "scan",
@@ -261,7 +261,7 @@ def test_nav_product_height_arrival_is_independent_of_env_and_local_planner(
         },
     )
 
-    assert compiled.environment["LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M"] == "0.35"
+    assert compiled.environment["LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M"] == "0.75"
     assert "LINGTU_NAV_SCAN_ROUTE_Z_TOLERANCE_M" not in compiled.environment
 
 
@@ -285,7 +285,7 @@ def test_scan_tuning_does_not_change_global_planner_or_arrival_configuration() -
     } == {
         key: value for key, value in changed.environment.items() if key.startswith(prefix)
     }
-    assert changed.environment["LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M"] == "0.35"
+    assert changed.environment["LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M"] == "0.75"
 
 
 def test_unspecified_goal_height_tolerance_follows_resolved_goal_distance() -> None:

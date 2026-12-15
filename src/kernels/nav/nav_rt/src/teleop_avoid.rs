@@ -19,7 +19,7 @@ use crate::navd::ObstacleScene3D;
 
 const MIN_ASSIST_SPEED_MPS: f64 = 0.05;
 const MANUAL_YAW_OVERRIDE_RPS: f64 = 0.15;
-const MANUAL_DIR_CHANGE_RAD: f64 = 0.55;
+const MANUAL_DIR_CHANGE_RAD: f64 = 0.35;
 const REJOIN_PROBE_PERIOD_S: f64 = 0.80;
 const MIN_DETOUR_REPLAN_S: f64 = 0.70;
 const SIDE_MEMORY_S: f64 = 1.5;
@@ -283,7 +283,9 @@ impl TeleopAvoidPlanner {
         geofence: &GeofenceStore,
         mono_s: f64,
     ) -> bool {
-        self.last_detour_plan_s = mono_s;
+        if !only_center {
+            self.last_detour_plan_s = mono_s;
+        }
         let has_side_carrot = !only_center && carrots.iter().any(|&(_, is_c)| !is_c);
         let center_count = carrots.iter().filter(|&&(_, is_c)| is_c).count();
         // Rotate which center candidate gets the first A* slot across consecutive failed
@@ -405,7 +407,27 @@ impl TeleopAvoidPlanner {
             // still has to approve the entire departure, including the rear corners.
             out.margin_escaping = op_cmd.wz.abs() <= 1e-6
                 && scene.with_predicted_grid_view(pos, yaw, geofence, true, mono_s, |view| {
-                    view.is_some_and(|g| !g.turn_clear(pos, yaw, yaw))
+                    view.is_some_and(|g| {
+                        let support_h = cfg.effective_support_height_m();
+                        let ahead_pitch = g.estimate_forward_pitch(pos, yaw, support_h);
+                        let eff_pitch = combine_stair_pitch(base_pitch, ahead_pitch);
+                        let has_layers = g.has_surface_layers() && g.grid.body_profile().is_some();
+                        if has_layers {
+                            match g.query_4wheel_support_pitched([pos[0], pos[1]], yaw, pos[2], eff_pitch) {
+                                SupportQuery::Supported(sp) => {
+                                    g.full_body_occupancy_3d(pos, yaw, sp.pitch, sp.roll) != 0
+                                }
+                                SupportQuery::Unobserved => {
+                                    g.full_body_occupancy_3d(pos, yaw, eff_pitch, 0.0) != 0
+                                }
+                                SupportQuery::Blocked => true,
+                            }
+                        } else if eff_pitch.abs() > 0.08 {
+                            pose_occ_pitched(&g, pos, yaw, eff_pitch) != 0
+                        } else {
+                            !g.turn_clear(pos, yaw, yaw)
+                        }
+                    })
                 });
             return out;
         }
@@ -456,7 +478,7 @@ impl TeleopAvoidPlanner {
         let stick_angle = op_cmd.vy.atan2(op_cmd.vx);
         let move_yaw = normalize_angle(yaw + stick_angle);
         let support_h = cfg.effective_support_height_m();
-        let lookahead_m = (cmd_speed * 1.4).clamp(0.95, 1.55);
+        let lookahead_m = (cmd_speed * 1.65).clamp(0.58, 1.55);
         let (s_cur, lat_err) = match (self.anchor_pos, self.anchor_yaw) {
             (Some(anc_pos), Some(anc_yaw)) => corridor_frame(anc_pos, anc_yaw, pos),
             _ => (0.0, 0.0),
@@ -821,7 +843,9 @@ impl TeleopAvoidPlanner {
                 if mono_s - self.last_avoid_s > SIDE_MEMORY_S {
                     self.preferred_side = 0.0;
                 }
-                return passthrough(op_cmd);
+                return passthrough_preview(
+                    scene, pos, yaw, eff_pitch, op_cmd, lookahead_m, support_h, geofence, mono_s,
+                );
             }
             if !(has_layers && on_stairs) && clear_ok && clear_settled && !on_corridor && rejoin_clear {
                 // Predictive lateral-lead Stanley rejoin: lead lat_err by the yaw-unwind horizon
@@ -891,7 +915,16 @@ impl TeleopAvoidPlanner {
                     ok.then(|| {
                         (
                             cmd,
-                            build_realign_preview(&g, pos, rejoin_yaw, eff_pitch, support_h),
+                            build_motion_preview(
+                                &g,
+                                pos,
+                                yaw,
+                                eff_pitch,
+                                cmd,
+                                Some(rejoin_yaw),
+                                lookahead_m.clamp(1.0, 1.35),
+                                support_h,
+                            ),
                         )
                     })
                 });
@@ -912,7 +945,7 @@ impl TeleopAvoidPlanner {
                         cmd,
                         active: true,
                         replanned: false,
-                        local_path: Some(preview),
+                        local_path: preview,
                         reason: "teleop_3d_realign",
                         margin_escaping: false,
                         using_spline: false,
@@ -959,7 +992,16 @@ impl TeleopAvoidPlanner {
                         .then(|| {
                             (
                                 cmd,
-                                build_realign_preview(&g, pos, anc, eff_pitch, support_h),
+                                build_motion_preview(
+                                    &g,
+                                    pos,
+                                    yaw,
+                                    eff_pitch,
+                                    cmd,
+                                    Some(anc),
+                                    lookahead_m.clamp(1.0, 1.35),
+                                    support_h,
+                                ),
                             )
                         })
                 });
@@ -978,7 +1020,7 @@ impl TeleopAvoidPlanner {
                         cmd,
                         active: true,
                         replanned: false,
-                        local_path: Some(preview),
+                        local_path: preview,
                         reason: "teleop_3d_realign",
                         margin_escaping: false,
                         using_spline: false,
@@ -1000,7 +1042,9 @@ impl TeleopAvoidPlanner {
             if mono_s - self.last_avoid_s > SIDE_MEMORY_S {
                 self.preferred_side = 0.0;
             }
-            return passthrough(op_cmd);
+            return passthrough_preview(
+                scene, pos, yaw, eff_pitch, op_cmd, lookahead_m, support_h, geofence, mono_s,
+            );
         }
 
         self.last_avoid_s = mono_s;
@@ -1015,7 +1059,15 @@ impl TeleopAvoidPlanner {
             0.0
         };
         let path_blocked = self.active_path.len() >= 2
-            && scene.path_segment_blocked_at(pos, yaw, &self.active_path, 0, 1.4, geofence, mono_s);
+            && scene.path_segment_blocked_at(
+                pos,
+                yaw,
+                &self.active_path,
+                nearest_path_index(&self.active_path, pos),
+                1.4,
+                geofence,
+                mono_s,
+            );
         let need_refresh = self.active_path.len() < 2 || target_dist < 0.55 || path_blocked;
         let can_astar = (mono_s - self.last_detour_plan_s) >= MIN_DETOUR_REPLAN_S
             || (self.active_path.len() < 2 && !self.last_detour_failed);
@@ -1143,12 +1195,16 @@ impl TeleopAvoidPlanner {
         }
 
         let mppi_cfg = Mppi3dConfig {
-            max_speed_mps: cmd_speed.min(max_vx.hypot(max_vy)).max(0.15),
+            max_speed_mps: cmd_speed
+                .min(max_vx.hypot(max_vy))
+                .max(safety.min_motion_speed_mps),
             min_speed_mps: safety.min_motion_speed_mps,
             max_lateral_mps: if has_layers {
                 max_vy.min(0.35)
+            } else if max_vy >= 0.20 {
+                max_vy.min(0.24)
             } else {
-                max_vy.min(0.14)
+                0.0
             },
             max_accel_mps2: linear_decel.clamp(1.4, 2.2),
             max_yaw_rate_rad_s: max_wz,
@@ -1171,47 +1227,30 @@ impl TeleopAvoidPlanner {
                 let mut fb = [pos; 5];
                 if self.active_path.len() < 2 {
                     let mut prev_pt = pos;
-                    let mut cur_pitch = detour_pitch;
+                    let mut fb_state = TerrainFollowState::init(&g, pos, anchor, detour_pitch);
                     for (slot, &ds) in fb.iter_mut().zip([0.0_f64, 0.8, 1.6, 2.4, 3.2].iter()) {
-                        let mut pt = corridor_point(anchor_pos, anchor, s_cur + ds, 0.0, prev_pt[2]);
+                        let mut pt = corridor_point(anchor_pos, anchor, s_cur + ds, 0.0, fb_state.z);
                         if ds > 0.0 {
-                            pt[2] = if has_layers {
-                                let d = (pt[0] - prev_pt[0]).hypot(pt[1] - prev_pt[1]);
-                                let n = (d / 0.25).ceil().max(1.0) as usize;
-                                let mut z = prev_pt[2];
-                                for i in 1..=n {
-                                    let t = i as f64 / n as f64;
-                                    let sx = prev_pt[0] + t * (pt[0] - prev_pt[0]);
-                                    let sy = prev_pt[1] + t * (pt[1] - prev_pt[1]);
-                                    if let SupportQuery::Supported(sup) =
-                                        g.query_4wheel_support_pitched([sx, sy], anchor, z, cur_pitch)
-                                    {
-                                        z = sup.base_z;
-                                        cur_pitch = sup.pitch;
-                                    } else {
-                                        z = g.follow_surface_z_pitched(
-                                            sx,
-                                            sy,
-                                            anchor,
-                                            z,
-                                            support_h,
-                                            0.28,
-                                            d / n as f64,
-                                            cur_pitch,
-                                        );
-                                    }
-                                }
-                                z
-                            } else {
-                                surface_z_along_pitched(
+                            let d = (pt[0] - prev_pt[0]).hypot(pt[1] - prev_pt[1]);
+                            let n = (d / 0.25).ceil().max(1.0) as usize;
+                            let step_d = d / n as f64;
+                            for i in 1..=n {
+                                let t = i as f64 / n as f64;
+                                let sx = prev_pt[0] + t * (pt[0] - prev_pt[0]);
+                                let sy = prev_pt[1] + t * (pt[1] - prev_pt[1]);
+                                let _ = step_terrain_follow(
                                     &g,
-                                    prev_pt,
+                                    &mut fb_state,
+                                    sx,
+                                    sy,
                                     anchor,
-                                    [pt[0], pt[1]],
+                                    step_d,
+                                    step_d,
                                     support_h,
-                                    detour_pitch,
-                                )
-                            };
+                                    0.28,
+                                );
+                            }
+                            pt[2] = fb_state.z;
                         }
                         *slot = pt;
                         prev_pt = pt;
@@ -1449,6 +1488,21 @@ impl TeleopAvoidPlanner {
     }
 }
 
+
+fn nearest_path_index(path: &[[f64; 3]], pos: [f64; 3]) -> usize {
+    let mut best_idx = 0usize;
+    let mut best_d2 = f64::INFINITY;
+    for (i, p) in path.iter().enumerate() {
+        let dx = p[0] - pos[0];
+        let dy = p[1] - pos[1];
+        let d2 = dx * dx + dy * dy;
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_idx = i;
+        }
+    }
+    best_idx
+}
 
 mod fallback;
 use fallback::*;

@@ -8,6 +8,13 @@ from pathlib import Path
 
 import numpy as np
 
+from kernels.perception.vision_core.loader import load_vision_fn
+
+_DINO_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+_DINO_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+_DINO_SCALE = (1.0 / 255.0) / _DINO_STD
+_DINO_BIAS = -_DINO_MEAN / _DINO_STD
+
 
 class DinoEncoder:
     """Encode BGR person crops with the official ViT-S/16 weights.
@@ -185,15 +192,25 @@ class DinoEncoder:
             if self._trt_handle is not None:
                 features = np.stack([self._encode_trt(item) for item in pixels])
             elif self._session is not None:
-                features = np.stack(
-                    [
-                        self._session.run(
-                            ["descriptor"],
-                            {self._session.get_inputs()[0].name: item},
-                        )[0][0]
-                        for item in pixels
-                    ]
+                inp = self._session.get_inputs()[0]
+                input_name = inp.name
+                shape = getattr(inp, "shape", None)
+                dynamic_batch = (
+                    len(pixels) > 1
+                    and isinstance(shape, (list, tuple))
+                    and len(shape) >= 1
+                    and (shape[0] is None or isinstance(shape[0], str))
                 )
+                if dynamic_batch:
+                    batch = np.concatenate(pixels, axis=0)
+                    features = self._session.run(["descriptor"], {input_name: batch})[0]
+                else:
+                    features = np.stack(
+                        [
+                            self._session.run(["descriptor"], {input_name: item})[0][0]
+                            for item in pixels
+                        ]
+                    )
             else:
                 import torch
 
@@ -239,13 +256,15 @@ class DinoEncoder:
 
     def _preprocess(self, crop_bgr: np.ndarray) -> np.ndarray:
         """Apply the existing BGR-to-normalized-tensor crop transform."""
+        if crop_bgr.dtype == np.uint8:
+            rust_fn = load_vision_fn("preprocess_dino_crop", None)
+            if rust_fn is not None:
+                return rust_fn(crop_bgr, self.input_size)
+
         from PIL import Image
 
         rgb = Image.fromarray(crop_bgr[:, :, ::-1]).resize(
             (self.input_size, self.input_size), Image.Resampling.BILINEAR
         )
-        pixels = np.asarray(rgb, dtype=np.float32) / 255.0
-        pixels = (pixels - np.array([0.485, 0.456, 0.406], dtype=np.float32)) / np.array(
-            [0.229, 0.224, 0.225], dtype=np.float32
-        )
+        pixels = np.asarray(rgb, dtype=np.float32) * _DINO_SCALE + _DINO_BIAS
         return np.ascontiguousarray(pixels.transpose(2, 0, 1)[None])

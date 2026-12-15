@@ -1,13 +1,16 @@
 //! Pure-Rust Zenoh navigation client replacing the command/state surface of
 //! C++ `src/nav/cpp/client/client.cpp` (3,879 lines) + `client_c.cpp` (1,479 lines).
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lingtu_zenoh_bus::generated::{enums, messages as msg, topics};
-use lingtu_zenoh_bus::BusSession;
+use lingtu_zenoh_bus::{BusSession, CdrDecode, CdrEncode, QosProfile, TypedPublisher};
 
 #[inline]
 pub fn yaw_from_quat(q: &msg::Quaternion) -> f64 {
@@ -124,18 +127,235 @@ pub fn make_request_id(prefix: &str) -> String {
     format!("{prefix}-{}-{}", std::process::id(), now_unix_ns())
 }
 
+/// Persistent Zenoh request/ACK channel that pre-declares pub/sub once and demuxes
+/// concurrent responses by `request_id`, eliminating per-call discovery overhead.
+pub struct PersistentRpc<Req: CdrEncode, Ack> {
+    pub_: TypedPublisher<Req>,
+    sub_matched: Arc<AtomicBool>,
+    pending: Arc<Mutex<HashMap<String, mpsc::Sender<Ack>>>>,
+    stop: Arc<AtomicBool>,
+    reader: Option<JoinHandle<()>>,
+}
+
+struct PendingGuard<'a, Ack> {
+    pending: &'a Mutex<HashMap<String, mpsc::Sender<Ack>>>,
+    id: &'a str,
+}
+
+impl<Ack> Drop for PendingGuard<'_, Ack> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.pending.lock() {
+            map.remove(self.id);
+        }
+    }
+}
+
+impl<Req, Ack> PersistentRpc<Req, Ack>
+where
+    Req: CdrEncode + Send + Sync + 'static,
+    Ack: CdrDecode + Send + 'static,
+{
+    pub fn open(
+        session: &BusSession,
+        req_key: &str,
+        req_qos: QosProfile,
+        ack_key: &str,
+        ack_qos: QosProfile,
+        thread_name: &str,
+        id_of: fn(&Ack) -> &str,
+    ) -> Result<Self, String> {
+        let pub_ = session.declare_typed_publisher::<Req>(req_key, req_qos)?;
+        let sub = session.declare_typed_subscriber::<Ack>(ack_key, ack_qos)?;
+        let sub_matched = Arc::new(AtomicBool::new(sub.matched_publishers() > 0));
+        let pending: Arc<Mutex<HashMap<String, mpsc::Sender<Ack>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let sub_matched_bg = Arc::clone(&sub_matched);
+        let pending_bg = Arc::clone(&pending);
+        let stop_bg = Arc::clone(&stop);
+        let reader = thread::Builder::new()
+            .name(thread_name.to_owned())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    if !sub_matched_bg.load(Ordering::Relaxed) && sub.matched_publishers() > 0 {
+                        sub_matched_bg.store(true, Ordering::Relaxed);
+                    }
+                    match sub.wait_take(Duration::from_millis(25)) {
+                        Ok(Some((ack, _))) => {
+                            let id = id_of(&ack);
+                            let tx = pending_bg
+                                .lock()
+                                .ok()
+                                .and_then(|mut map| map.remove(id));
+                            if let Some(tx) = tx {
+                                let _ = tx.send(ack);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn {thread_name}: {e}"))?;
+
+        Ok(Self {
+            pub_,
+            sub_matched,
+            pending,
+            stop,
+            reader: Some(reader),
+        })
+    }
+
+    pub fn call(
+        &self,
+        req: &Req,
+        request_id: &str,
+        timeout: Duration,
+        retry_interval: Duration,
+        discovery_wait: Duration,
+    ) -> Result<Ack, String> {
+        let deadline = Instant::now() + timeout;
+        if !discovery_wait.is_zero()
+            && (self.pub_.matched_subscribers() == 0 || !self.sub_matched.load(Ordering::Relaxed))
+        {
+            let disc_dl = deadline.min(Instant::now() + discovery_wait);
+            while Instant::now() < disc_dl {
+                if self.pub_.matched_subscribers() > 0 && self.sub_matched.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut map = self
+                .pending
+                .lock()
+                .map_err(|_| "rpc pending lock poisoned".to_owned())?;
+            map.insert(request_id.to_owned(), tx);
+        }
+        let _guard = PendingGuard {
+            pending: &self.pending,
+            id: request_id,
+        };
+
+        while Instant::now() < deadline {
+            self.pub_.publish(req)?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(remaining.min(retry_interval)) {
+                Ok(ack) => return Ok(ack),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("rpc ACK reader stopped".to_owned());
+                }
+            }
+        }
+        Err(format!("rpc timeout (request_id={request_id})"))
+    }
+}
+
+impl<Req: CdrEncode, Ack> Drop for PersistentRpc<Req, Ack> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub struct NavClient {
-    session: BusSession,
+    session: Arc<BusSession>,
     client_id: String,
+    nav_rpc: PersistentRpc<msg::NavigationCommandRequest, msg::NavigationCommandAck>,
+    explore_rpc:
+        Mutex<Option<Arc<PersistentRpc<msg::ExplorationCommandRequest, msg::ExplorationCommandAck>>>>,
+    geofence_rpc:
+        Mutex<Option<Arc<PersistentRpc<msg::GeofenceCommandRequest, msg::GeofenceCommandAck>>>>,
+    map_clear_pub: OnceLock<TypedPublisher<msg::Bool>>,
+    cloud_clear_pub: OnceLock<TypedPublisher<msg::Bool>>,
 }
 
 impl NavClient {
     pub fn open(domain_id: u32, client_id: impl Into<String>) -> Result<Self, String> {
-        let session = BusSession::open(domain_id as i32, None)?;
+        let session = Arc::new(BusSession::open(domain_id as i32, None)?);
+        Self::from_session(session, client_id)
+    }
+
+    pub fn from_session(
+        session: Arc<BusSession>,
+        client_id: impl Into<String>,
+    ) -> Result<Self, String> {
+        let nav_rpc = PersistentRpc::open(
+            &session,
+            topics::NAV_COMMAND_REQUEST.wire_key,
+            topics::NAV_COMMAND_REQUEST.qos,
+            topics::NAV_COMMAND_ACK.wire_key,
+            topics::NAV_COMMAND_ACK.qos,
+            "nav-rpc-ack",
+            |a: &msg::NavigationCommandAck| a.request_id.as_str(),
+        )?;
         Ok(Self {
             session,
             client_id: client_id.into(),
+            nav_rpc,
+            explore_rpc: Mutex::new(None),
+            geofence_rpc: Mutex::new(None),
+            map_clear_pub: OnceLock::new(),
+            cloud_clear_pub: OnceLock::new(),
         })
+    }
+
+    fn explore_rpc(
+        &self,
+    ) -> Result<Arc<PersistentRpc<msg::ExplorationCommandRequest, msg::ExplorationCommandAck>>, String>
+    {
+        let mut slot = self
+            .explore_rpc
+            .lock()
+            .map_err(|_| "explore_rpc lock poisoned".to_owned())?;
+        if let Some(rpc) = slot.as_ref() {
+            return Ok(Arc::clone(rpc));
+        }
+        let rpc = Arc::new(PersistentRpc::open(
+            &self.session,
+            topics::EXPLORATION_COMMAND.wire_key,
+            topics::EXPLORATION_COMMAND.qos,
+            topics::EXPLORATION_ACK.wire_key,
+            topics::EXPLORATION_ACK.qos,
+            "exp-rpc-ack",
+            |a: &msg::ExplorationCommandAck| a.request_id.as_str(),
+        )?);
+        *slot = Some(Arc::clone(&rpc));
+        Ok(rpc)
+    }
+
+    fn geofence_rpc(
+        &self,
+    ) -> Result<Arc<PersistentRpc<msg::GeofenceCommandRequest, msg::GeofenceCommandAck>>, String> {
+        let mut slot = self
+            .geofence_rpc
+            .lock()
+            .map_err(|_| "geofence_rpc lock poisoned".to_owned())?;
+        if let Some(rpc) = slot.as_ref() {
+            return Ok(Arc::clone(rpc));
+        }
+        let rpc = Arc::new(PersistentRpc::open(
+            &self.session,
+            topics::GEOFENCE_COMMAND.wire_key,
+            topics::GEOFENCE_COMMAND.qos,
+            topics::GEOFENCE_RESPONSE.wire_key,
+            topics::GEOFENCE_RESPONSE.qos,
+            "geo-rpc-ack",
+            |a: &msg::GeofenceCommandAck| a.request_id.as_str(),
+        )?);
+        *slot = Some(Arc::clone(&rpc));
+        Ok(rpc)
     }
 
     pub fn send_nav_command(
@@ -150,38 +370,16 @@ impl NavClient {
             req.request_id = make_request_id("nav");
         }
         req.header = now_header("map");
-
-        let pub_ = self.session.declare_typed_publisher::<msg::NavigationCommandRequest>(
-            topics::NAV_COMMAND_REQUEST.wire_key,
-            topics::NAV_COMMAND_REQUEST.qos,
-        )?;
-        let sub = self.session.declare_typed_subscriber::<msg::NavigationCommandAck>(
-            topics::NAV_COMMAND_ACK.wire_key,
-            topics::NAV_COMMAND_ACK.qos,
-        )?;
-
-        let deadline = Instant::now() + timeout;
-        let disc_dl = deadline.min(Instant::now() + Duration::from_millis(350));
-        while Instant::now() < disc_dl {
-            if pub_.matched_subscribers() > 0 && sub.matched_publishers() > 0 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-
-        let mut next_pub = Instant::now();
-        while Instant::now() < deadline {
-            if Instant::now() >= next_pub {
-                pub_.publish(&req)?;
-                next_pub = Instant::now() + Duration::from_millis(120);
-            }
-            if let Some((ack, _)) = sub.wait_take(Duration::from_millis(20))? {
-                if ack.request_id == req.request_id {
-                    return Ok(ack);
-                }
-            }
-        }
-        Err(format!("nav command timeout (request_id={})", req.request_id))
+        let req_id = req.request_id.clone();
+        self.nav_rpc
+            .call(
+                &req,
+                &req_id,
+                timeout,
+                Duration::from_millis(120),
+                Duration::from_millis(350),
+            )
+            .map_err(|_| format!("nav command timeout (request_id={req_id})"))
     }
 
     pub fn send_goal(
@@ -275,45 +473,16 @@ impl NavClient {
             req.request_id = make_request_id("exp");
         }
         req.header = now_header("map");
-
-        let pub_ = self
-            .session
-            .declare_typed_publisher::<msg::ExplorationCommandRequest>(
-                topics::EXPLORATION_COMMAND.wire_key,
-                topics::EXPLORATION_COMMAND.qos,
-            )?;
-        let sub = self
-            .session
-            .declare_typed_subscriber::<msg::ExplorationCommandAck>(
-                topics::EXPLORATION_ACK.wire_key,
-                topics::EXPLORATION_ACK.qos,
-            )?;
-
-        let deadline = Instant::now() + timeout;
-        let disc_dl = deadline.min(Instant::now() + Duration::from_millis(350));
-        while Instant::now() < disc_dl {
-            if pub_.matched_subscribers() > 0 && sub.matched_publishers() > 0 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-
-        let mut next_pub = Instant::now();
-        while Instant::now() < deadline {
-            if Instant::now() >= next_pub {
-                pub_.publish(&req)?;
-                next_pub = Instant::now() + Duration::from_millis(120);
-            }
-            if let Some((ack, _)) = sub.wait_take(Duration::from_millis(20))? {
-                if ack.request_id == req.request_id {
-                    return Ok(ack);
-                }
-            }
-        }
-        Err(format!(
-            "exploration command timeout (request_id={})",
-            req.request_id
-        ))
+        let req_id = req.request_id.clone();
+        let rpc = self.explore_rpc()?;
+        rpc.call(
+            &req,
+            &req_id,
+            timeout,
+            Duration::from_millis(120),
+            Duration::from_millis(350),
+        )
+        .map_err(|_| format!("exploration command timeout (request_id={req_id})"))
     }
 
     pub fn send_geofence_command(
@@ -325,45 +494,16 @@ impl NavClient {
             req.request_id = make_request_id("geo");
         }
         req.header = now_header("map");
-
-        let pub_ = self
-            .session
-            .declare_typed_publisher::<msg::GeofenceCommandRequest>(
-                topics::GEOFENCE_COMMAND.wire_key,
-                topics::GEOFENCE_COMMAND.qos,
-            )?;
-        let sub = self
-            .session
-            .declare_typed_subscriber::<msg::GeofenceCommandAck>(
-                topics::GEOFENCE_RESPONSE.wire_key,
-                topics::GEOFENCE_RESPONSE.qos,
-            )?;
-
-        let deadline = Instant::now() + timeout;
-        let disc_dl = deadline.min(Instant::now() + Duration::from_millis(350));
-        while Instant::now() < disc_dl {
-            if pub_.matched_subscribers() > 0 && sub.matched_publishers() > 0 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-
-        let mut next_pub = Instant::now();
-        while Instant::now() < deadline {
-            if Instant::now() >= next_pub {
-                pub_.publish(&req)?;
-                next_pub = Instant::now() + Duration::from_millis(120);
-            }
-            if let Some((ack, _)) = sub.wait_take(Duration::from_millis(20))? {
-                if ack.request_id == req.request_id {
-                    return Ok(ack);
-                }
-            }
-        }
-        Err(format!(
-            "geofence command timeout (request_id={})",
-            req.request_id
-        ))
+        let req_id = req.request_id.clone();
+        let rpc = self.geofence_rpc()?;
+        rpc.call(
+            &req,
+            &req_id,
+            timeout,
+            Duration::from_millis(120),
+            Duration::from_millis(350),
+        )
+        .map_err(|_| format!("geofence command timeout (request_id={req_id})"))
     }
 
     pub fn publish_clear(&self, target: &str) -> Result<(), String> {
@@ -373,19 +513,31 @@ impl NavClient {
             return Err("clear target must be map, cloud, or all".into());
         }
         if do_map {
-            let p = self.session.declare_typed_publisher::<msg::Bool>(
-                topics::MAP_CLEARING.wire_key,
-                topics::MAP_CLEARING.qos,
-            )?;
-            thread::sleep(Duration::from_millis(40));
+            let p = match self.map_clear_pub.get() {
+                Some(p) => p,
+                None => {
+                    let created = self.session.declare_typed_publisher::<msg::Bool>(
+                        topics::MAP_CLEARING.wire_key,
+                        topics::MAP_CLEARING.qos,
+                    )?;
+                    thread::sleep(Duration::from_millis(40));
+                    self.map_clear_pub.get_or_init(|| created)
+                }
+            };
             p.publish(&msg::Bool { data: true })?;
         }
         if do_cloud {
-            let p = self.session.declare_typed_publisher::<msg::Bool>(
-                topics::CLOUD_CLEARING.wire_key,
-                topics::CLOUD_CLEARING.qos,
-            )?;
-            thread::sleep(Duration::from_millis(40));
+            let p = match self.cloud_clear_pub.get() {
+                Some(p) => p,
+                None => {
+                    let created = self.session.declare_typed_publisher::<msg::Bool>(
+                        topics::CLOUD_CLEARING.wire_key,
+                        topics::CLOUD_CLEARING.qos,
+                    )?;
+                    thread::sleep(Duration::from_millis(40));
+                    self.cloud_clear_pub.get_or_init(|| created)
+                }
+            };
             p.publish(&msg::Bool { data: true })?;
         }
         Ok(())

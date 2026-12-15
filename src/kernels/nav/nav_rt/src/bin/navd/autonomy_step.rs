@@ -231,20 +231,23 @@ impl NavdRuntime {
                         || self.nav_fsm.attempt_active();
                     if replan_busy && !seg_running {
                         (LtNavTwist::default(), false, false)
-                    } else if goal_running {
+                    } else {
                         let scan_s = self.scan_clock_s(mono_s);
                         self.scene.ensure_initialized(pos);
                         let map_gen = self.scene.generation();
                         let gf_rev = self.geofence.revision();
                         let measured_twist = self.measured_twist;
-                        let (goal_xyz, goal_yaw, align_yaw, radius) = {
+                        let (goal_xyz, goal_yaw, align_yaw, radius) = if goal_running {
                             let g = self.active_goal.as_ref().unwrap();
                             (
                                 g.goal_xyz,
-                                g.goal_yaw,
+                                Some(g.goal_yaw),
                                 g.align_terminal_yaw,
                                 g.acceptance_radius_m,
                             )
+                        } else {
+                            let seg_goal = self.tracker.waypoints.last().copied().unwrap_or(pos);
+                            (seg_goal, None, false, self.tracker.acceptance_radius_m)
                         };
                         let mut mppi_cfg = self.cfg.mppi_config(radius, self.autonomy_speed_limit());
                         mppi_cfg.loc_uncertainty_m = self.loc_gate.pose_uncertainty_m(mono_s);
@@ -252,11 +255,14 @@ impl NavdRuntime {
                         let mppi_outcome = {
                             let mppi_local = &mut self.mppi_local;
                             let local_esdf = &mut self.local_esdf;
-                            let ref_path: &[[f64; 3]] = self
-                                .active_goal
-                                .as_ref()
-                                .map(|g| g.reference_path.as_slice())
-                                .unwrap_or(&[]);
+                            let ref_path: &[[f64; 3]] = if goal_running {
+                                self.active_goal
+                                    .as_ref()
+                                    .map(|g| g.reference_path.as_slice())
+                                    .unwrap_or(&[])
+                            } else {
+                                self.tracker.waypoints.as_slice()
+                            };
                             self.scene.with_predicted_grid_view(
                                 pos,
                                 yaw,
@@ -281,7 +287,7 @@ impl NavdRuntime {
                                         measured_twist,
                                         ref_path,
                                         goal_xyz,
-                                        Some(goal_yaw),
+                                        goal_yaw,
                                         align_yaw,
                                         scan_s,
                                         &mppi_cfg,
@@ -307,15 +313,21 @@ impl NavdRuntime {
                                 if prev_detour_side == 0 && self.mppi_local.detour_side() != 0 {
                                     self.counters.local_detours += 1;
                                 }
-                                let fresh_plan = self
-                                    .active_goal
-                                    .as_mut()
-                                    .map(|g| {
-                                        let was = g.spline_dirty;
-                                        g.spline_dirty = false;
-                                        was
-                                    })
-                                    .unwrap_or(false);
+                                if let Some(seg) = self.active_segment.as_mut() {
+                                    seg.blocked_since_s = None;
+                                }
+                                let fresh_plan = if goal_running {
+                                    self.active_goal
+                                        .as_mut()
+                                        .map(|g| {
+                                            let was = g.spline_dirty;
+                                            g.spline_dirty = false;
+                                            was
+                                        })
+                                        .unwrap_or(false)
+                                } else {
+                                    false
+                                };
                                 if fresh_plan {
                                     self.counters.splines_planned += 1;
                                 }
@@ -336,12 +348,29 @@ impl NavdRuntime {
                                 (twist, false, true)
                             }
                             Mppi3dStepOutcome::Reached => {
-                                self.finish_goal_reached(
-                                    wall_s,
-                                    goal_pub,
-                                    global_path_pub,
-                                    local_path_pub,
-                                );
+                                if goal_running {
+                                    self.finish_goal_reached(
+                                        wall_s,
+                                        goal_pub,
+                                        global_path_pub,
+                                        local_path_pub,
+                                    );
+                                } else if let Some(seg) = self.active_segment.take() {
+                                    self.lifecycle_state = enums::NavigationLifecycle::SUCCESS;
+                                    self.execution_state =
+                                        enums::NavigationExecutionState::REACHED;
+                                    self.clear_local_path(Some(local_path_pub));
+                                    let _ = seg_status_pub.publish(&msg::ExplorationSegmentStatus {
+                                        header: now_header("map"),
+                                        request_id: seg.request_id,
+                                        state: SEGMENT_STATE_REACHED,
+                                        session_id: seg.session_id,
+                                        reset_epoch: seg.reset_epoch,
+                                        generation: seg.generation,
+                                        live: seg.live,
+                                        reason: "reached".to_owned(),
+                                    });
+                                }
                                 (LtNavTwist::default(), false, false)
                             }
                             Mppi3dStepOutcome::Blocked(reason) => {
@@ -349,43 +378,29 @@ impl NavdRuntime {
                                 self.execution_state = enums::NavigationExecutionState::BLOCKED;
                                 self.last_local_reason = reason.to_owned();
                                 self.clear_local_path(Some(local_path_pub));
-                                (LtNavTwist::default(), false, true)
-                            }
-                        }
-                    } else {
-                        self.tracker.project_cursor(pos, self.cfg.waypoint_reached_m);
-                        match self.tracker.step(pos, yaw, &self.cfg, self.autonomy_speed_limit()) {
-                            TrackOutcome::Follow { twist, progress } => {
-                                self.progress = progress;
-                                self.execution_state = enums::NavigationExecutionState::FOLLOWING;
-                                (twist, false, true)
-                            }
-                            TrackOutcome::Reached => {
-                                if !self.finish_goal_reached(
-                                    wall_s,
-                                    goal_pub,
-                                    global_path_pub,
-                                    local_path_pub,
-                                ) {
-                                    if let Some(seg) = self.active_segment.take() {
-                                        self.lifecycle_state = enums::NavigationLifecycle::SUCCESS;
-                                        self.execution_state =
-                                            enums::NavigationExecutionState::REACHED;
-                                        let _ = seg_status_pub.publish(
-                                            &msg::ExplorationSegmentStatus {
-                                                header: now_header("map"),
-                                                request_id: seg.request_id,
-                                                state: SEGMENT_STATE_REACHED,
-                                                session_id: seg.session_id,
-                                                reset_epoch: seg.reset_epoch,
-                                                generation: seg.generation,
-                                                live: seg.live,
-                                                reason: "reached".to_owned(),
-                                            },
+                                if !goal_running {
+                                    let timed_out = if let Some(seg) = self.active_segment.as_mut() {
+                                        let since = *seg.blocked_since_s.get_or_insert(mono_s);
+                                        mono_s - since
+                                            >= self.cfg.local_block_replan_timeout_s.max(1.0)
+                                    } else {
+                                        false
+                                    };
+                                    if timed_out {
+                                        self.cancel_active_segment(
+                                            "segment_blocked",
+                                            SEGMENT_STATE_FAILED,
+                                            seg_status_pub,
                                         );
+                                        self.lifecycle_state = enums::NavigationLifecycle::FAILED;
+                                        self.planning_state =
+                                            enums::NavigationPlanningState::FAILED;
+                                        self.execution_state =
+                                            enums::NavigationExecutionState::IDLE;
+                                        self.failure_code = "segment_blocked".to_owned();
                                     }
                                 }
-                                (LtNavTwist::default(), false, false)
+                                (LtNavTwist::default(), false, true)
                             }
                         }
                     }

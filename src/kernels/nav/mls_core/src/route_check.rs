@@ -135,7 +135,25 @@ impl OccZMask {
         }
     }
 
-    fn from_occupied(occupied: &ColumnGrid<i32>) -> Option<Self> {
+    pub(crate) fn from_occupied(occupied: &ColumnGrid<i32>) -> Option<Self> {
+        Self::from_occupied_with_mode(occupied, false, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_occupied_scalar(occupied: &ColumnGrid<i32>) -> Option<Self> {
+        Self::from_occupied_with_mode(occupied, false, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_occupied_force_parallel(occupied: &ColumnGrid<i32>) -> Option<Self> {
+        Self::from_occupied_with_mode(occupied, true, true)
+    }
+
+    fn from_occupied_with_mode(
+        occupied: &ColumnGrid<i32>,
+        force_parallel: bool,
+        allow_parallel: bool,
+    ) -> Option<Self> {
         let ColumnGrid::Dense {
             min_x,
             min_y,
@@ -167,74 +185,187 @@ impl OccZMask {
             return None;
         }
         let n = width * height;
+        // Only parallelize multi-million-cell grids where OS thread spawn is amortized.
+        let workers = if (force_parallel || (allow_parallel && n >= 2_000_000)) && height >= 64 {
+            std::thread::available_parallelism()
+                .map(|c| c.get())
+                .unwrap_or(1)
+                .clamp(1, 4)
+                .min(height / 8)
+                .max(1)
+        } else {
+            1
+        };
+
         let mut raw = vec![0u64; n];
-        for slot in 0..n {
-            let len = lens[slot] as usize;
-            if len == 0 {
-                continue;
+        let build_raw_band = |row_start: usize, dst: &mut [u64]| {
+            let slot_base = row_start * width;
+            for (off, out_m) in dst.iter_mut().enumerate() {
+                let slot = slot_base + off;
+                let len = lens[slot] as usize;
+                if len == 0 {
+                    continue;
+                }
+                let start = starts[slot] as usize;
+                let mut m = 0u64;
+                for &z in &values[start..start + len] {
+                    m |= 1u64 << (z - min_z);
+                }
+                *out_m = m;
             }
-            let start = starts[slot] as usize;
-            let mut m = 0u64;
-            for &z in &values[start..start + len] {
-                m |= 1u64 << (z - min_z);
-            }
-            raw[slot] = m;
+        };
+        if workers <= 1 {
+            build_raw_band(0, &mut raw);
+        } else {
+            let rows_per_worker = height.div_ceil(workers);
+            std::thread::scope(|s| {
+                for (band, chunk) in raw.chunks_mut(rows_per_worker * width).enumerate() {
+                    let row_start = band * rows_per_worker;
+                    s.spawn(move || build_raw_band(row_start, chunk));
+                }
+            });
         }
 
-        let dilate1 = |src: &[u64]| -> Vec<u64> {
-            let mut horiz = vec![0u64; n];
-            for y in 0..height {
-                let row = y * width;
-                for x in 0..width {
-                    let mut m = src[row + x];
-                    if x > 0 {
-                        m |= src[row + x - 1];
+        let dilate1_horiz_band = |src: &[u64], dst: &mut [u64]| {
+            let band_rows = dst.len() / width;
+            for ly in 0..band_rows {
+                let off = ly * width;
+                let src_row = &src[off..off + width];
+                let dst_row = &mut dst[off..off + width];
+                if width >= 3 {
+                    dst_row[0] = src_row[0] | src_row[1];
+                    for x in 1..(width - 1) {
+                        dst_row[x] = src_row[x - 1] | src_row[x] | src_row[x + 1];
                     }
-                    if x + 1 < width {
-                        m |= src[row + x + 1];
-                    }
-                    horiz[row + x] = m;
+                    dst_row[width - 1] = src_row[width - 2] | src_row[width - 1];
+                } else if width == 2 {
+                    let m = src_row[0] | src_row[1];
+                    dst_row[0] = m;
+                    dst_row[1] = m;
+                } else {
+                    dst_row[0] = src_row[0];
                 }
             }
-            let mut out = vec![0u64; n];
-            for y in 0..height {
-                let dst_row = y * width;
-                let y0 = y.saturating_sub(1);
-                let y1 = (y + 1).min(height - 1);
-                for yy in y0..=y1 {
-                    let src_row = yy * width;
+        };
+
+        let dilate1_vert_band = |horiz: &[u64], row_start: usize, dst: &mut [u64]| {
+            let band_rows = dst.len() / width;
+            for ly in 0..band_rows {
+                let y = row_start + ly;
+                let dst_row = &mut dst[ly * width..(ly + 1) * width];
+                if y >= 1 && y + 1 < height {
+                    let r0 = &horiz[(y - 1) * width..y * width];
+                    let r1 = &horiz[y * width..(y + 1) * width];
+                    let r2 = &horiz[(y + 1) * width..(y + 2) * width];
                     for x in 0..width {
-                        out[dst_row + x] |= horiz[src_row + x];
+                        dst_row[x] = r0[x] | r1[x] | r2[x];
+                    }
+                } else {
+                    let y0 = y.saturating_sub(1);
+                    let y1 = (y + 1).min(height - 1);
+                    dst_row.copy_from_slice(&horiz[y0 * width..(y0 + 1) * width]);
+                    for yy in (y0 + 1)..=y1 {
+                        let src_row = &horiz[yy * width..(yy + 1) * width];
+                        for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
+                            *d |= s;
+                        }
                     }
                 }
+            }
+        };
+
+        let mut horiz = vec![0u64; n];
+        let mut dilate1 = |src: &[u64]| -> Vec<u64> {
+            let mut out = vec![0u64; n];
+            if workers <= 1 {
+                dilate1_horiz_band(src, &mut horiz);
+                dilate1_vert_band(&horiz, 0, &mut out);
+            } else {
+                let rows_per_worker = height.div_ceil(workers);
+                let chunk_elems = rows_per_worker * width;
+                std::thread::scope(|s| {
+                    for (src_band, dst_band) in
+                        src.chunks(chunk_elems).zip(horiz.chunks_mut(chunk_elems))
+                    {
+                        s.spawn(move || dilate1_horiz_band(src_band, dst_band));
+                    }
+                });
+                let horiz_ref = horiz.as_slice();
+                std::thread::scope(|s| {
+                    for (band, out_band) in out.chunks_mut(chunk_elems).enumerate() {
+                        let row_start = band * rows_per_worker;
+                        s.spawn(move || dilate1_vert_band(horiz_ref, row_start, out_band));
+                    }
+                });
             }
             out
         };
 
+        // Box dilation is separable and associative: chained radius-1 passes produce
+        // exact dilated1, dilated2, and dilated3 in 3 reads/cell per axis.
         let dilated1 = dilate1(&raw);
         let dilated2 = dilate1(&dilated1);
         let dilated3 = dilate1(&dilated2);
         let min_x = *min_x;
         let min_y = *min_y;
-        let tile_x0 = min_x.div_euclid(8);
-        let tile_y0 = min_y.div_euclid(8);
-        let tile_x1 = (min_x + width as i32 - 1).div_euclid(8);
-        let tile_y1 = (min_y + height as i32 - 1).div_euclid(8);
+        let tile_x0 = min_x >> 3;
+        let tile_y0 = min_y >> 3;
+        let tile_x1 = (min_x + width as i32 - 1) >> 3;
+        let tile_y1 = (min_y + height as i32 - 1) >> 3;
         let tile_w = (tile_x1 - tile_x0 + 1) as usize;
         let tile_h = (tile_y1 - tile_y0 + 1) as usize;
         let mut tile_d2 = vec![0u64; tile_w * tile_h];
         let mut tile_d3 = vec![0u64; tile_w * tile_h];
-        for y in 0..height {
-            let ity = ((min_y + y as i32).div_euclid(8) - tile_y0) as usize;
-            let trow = ity * tile_w;
-            let row = y * width;
-            for x in 0..width {
-                let itx = ((min_x + x as i32).div_euclid(8) - tile_x0) as usize;
-                let tslot = trow + itx;
-                let slot = row + x;
-                tile_d2[tslot] |= dilated2[slot];
-                tile_d3[tslot] |= dilated3[slot];
+        let d2_ref = dilated2.as_slice();
+        let d3_ref = dilated3.as_slice();
+        let reduce_tile_rows = |ity_start: usize, td2_band: &mut [u64], td3_band: &mut [u64]| {
+            let band_tile_rows = td2_band.len() / tile_w;
+            let h_i32 = height as i32;
+            let w_i32 = width as i32;
+            for local_ty in 0..band_tile_rows {
+                let ty = tile_y0 + (ity_start + local_ty) as i32;
+                let wy0 = (ty << 3).max(min_y);
+                let wy1 = ((ty << 3) + 7).min(min_y + h_i32 - 1);
+                let ly0 = (wy0 - min_y) as usize;
+                let ly1 = (wy1 - min_y) as usize;
+                let trow = local_ty * tile_w;
+                for y in ly0..=ly1 {
+                    let row = y * width;
+                    let mut x = 0usize;
+                    while x < width {
+                        let wx = min_x + x as i32;
+                        let tx = wx >> 3;
+                        let itx = (tx - tile_x0) as usize;
+                        let wx_end = ((tx << 3) + 7).min(min_x + w_i32 - 1);
+                        let x_end = (wx_end - min_x) as usize;
+                        let mut m2 = td2_band[trow + itx];
+                        let mut m3 = td3_band[trow + itx];
+                        for xx in x..=x_end {
+                            m2 |= d2_ref[row + xx];
+                            m3 |= d3_ref[row + xx];
+                        }
+                        td2_band[trow + itx] = m2;
+                        td3_band[trow + itx] = m3;
+                        x = x_end + 1;
+                    }
+                }
             }
+        };
+        if workers <= 1 || tile_h < 8 {
+            reduce_tile_rows(0, &mut tile_d2, &mut tile_d3);
+        } else {
+            let tile_rows_per_worker = tile_h.div_ceil(workers);
+            let tchunk = tile_rows_per_worker * tile_w;
+            std::thread::scope(|s| {
+                for (band, (td2_b, td3_b)) in tile_d2
+                    .chunks_mut(tchunk)
+                    .zip(tile_d3.chunks_mut(tchunk))
+                    .enumerate()
+                {
+                    let ity_start = band * tile_rows_per_worker;
+                    s.spawn(move || reduce_tile_rows(ity_start, td2_b, td3_b));
+                }
+            });
         }
         Some(Self {
             min_x,
@@ -254,6 +385,201 @@ impl OccZMask {
             tile_d3,
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dilate1_region(
+        src: &[u64],
+        dst: &mut [u64],
+        width: usize,
+        height: usize,
+        x0: usize,
+        x1: usize,
+        y0: usize,
+        y1: usize,
+        horiz: &mut Vec<u64>,
+    ) {
+        let w_loc = x1 - x0 + 1;
+        let hy0 = y0.saturating_sub(1);
+        let hy1 = (y1 + 1).min(height - 1);
+        let h_loc = hy1 - hy0 + 1;
+        horiz.clear();
+        horiz.resize(w_loc * h_loc, 0);
+        for y in hy0..=hy1 {
+            let src_row = &src[y * width..(y + 1) * width];
+            let hrow = &mut horiz[(y - hy0) * w_loc..(y - hy0 + 1) * w_loc];
+            for x in x0..=x1 {
+                let mut m = src_row[x];
+                if x > 0 {
+                    m |= src_row[x - 1];
+                }
+                if x + 1 < width {
+                    m |= src_row[x + 1];
+                }
+                hrow[x - x0] = m;
+            }
+        }
+        for y in y0..=y1 {
+            let yy0 = y.saturating_sub(1) - hy0;
+            let yy1 = (y + 1).min(height - 1) - hy0;
+            let dst_row = &mut dst[y * width..(y + 1) * width];
+            for lx in 0..w_loc {
+                let mut m = 0u64;
+                for yy in yy0..=yy1 {
+                    m |= horiz[yy * w_loc + lx];
+                }
+                dst_row[x0 + lx] = m;
+            }
+        }
+    }
+
+    /// Incrementally updates `raw`, `dilated1`, `dilated2`, `dilated3`, and affected 8x8 tiles
+    /// inside the dirty XY box expanded by dilation halos (`+-1` / `+-2` / `+-3`). Returns `false`
+    /// if the grid resized or a new Z coordinate escaped `[min_z, min_z + 64)`.
+    pub(crate) fn update_region(
+        &mut self,
+        occupied: &ColumnGrid<i32>,
+        dirty_min_x: i32,
+        dirty_max_x: i32,
+        dirty_min_y: i32,
+        dirty_max_y: i32,
+    ) -> bool {
+        let ColumnGrid::Dense {
+            min_x,
+            min_y,
+            width,
+            height,
+            starts,
+            lens,
+            values,
+        } = occupied
+        else {
+            return false;
+        };
+        if *min_x != self.min_x
+            || *min_y != self.min_y
+            || *width != self.width
+            || *height != self.height
+            || values.is_empty()
+        {
+            return false;
+        }
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let dx0 = (dirty_min_x - self.min_x).max(0);
+        let dx1 = (dirty_max_x - self.min_x).min(w - 1);
+        let dy0 = (dirty_min_y - self.min_y).max(0);
+        let dy1 = (dirty_max_y - self.min_y).min(h - 1);
+        if dx0 > dx1 || dy0 > dy1 {
+            return true;
+        }
+
+        let mut new_max_z = self.max_z;
+        for gy in (dy0 as usize)..=(dy1 as usize) {
+            let row = gy * self.width;
+            for gx in (dx0 as usize)..=(dx1 as usize) {
+                let slot = row + gx;
+                let len = lens[slot] as usize;
+                let mut m = 0u64;
+                if len > 0 {
+                    let start = starts[slot] as usize;
+                    for &z in &values[start..start + len] {
+                        let dz = i64::from(z) - i64::from(self.min_z);
+                        if !(0..64).contains(&dz) {
+                            return false;
+                        }
+                        if z > new_max_z {
+                            new_max_z = z;
+                        }
+                        m |= 1u64 << (dz as u32);
+                    }
+                }
+                self.raw[slot] = m;
+            }
+        }
+        self.max_z = new_max_z;
+
+        let mut horiz = Vec::new();
+        let d1_x0 = (dx0 - 1).max(0) as usize;
+        let d1_x1 = (dx1 + 1).min(w - 1) as usize;
+        let d1_y0 = (dy0 - 1).max(0) as usize;
+        let d1_y1 = (dy1 + 1).min(h - 1) as usize;
+        Self::dilate1_region(
+            &self.raw,
+            &mut self.dilated1,
+            self.width,
+            self.height,
+            d1_x0,
+            d1_x1,
+            d1_y0,
+            d1_y1,
+            &mut horiz,
+        );
+
+        let d2_x0 = (dx0 - 2).max(0) as usize;
+        let d2_x1 = (dx1 + 2).min(w - 1) as usize;
+        let d2_y0 = (dy0 - 2).max(0) as usize;
+        let d2_y1 = (dy1 + 2).min(h - 1) as usize;
+        Self::dilate1_region(
+            &self.dilated1,
+            &mut self.dilated2,
+            self.width,
+            self.height,
+            d2_x0,
+            d2_x1,
+            d2_y0,
+            d2_y1,
+            &mut horiz,
+        );
+
+        let d3_x0 = (dx0 - 3).max(0) as usize;
+        let d3_x1 = (dx1 + 3).min(w - 1) as usize;
+        let d3_y0 = (dy0 - 3).max(0) as usize;
+        let d3_y1 = (dy1 + 3).min(h - 1) as usize;
+        Self::dilate1_region(
+            &self.dilated2,
+            &mut self.dilated3,
+            self.width,
+            self.height,
+            d3_x0,
+            d3_x1,
+            d3_y0,
+            d3_y1,
+            &mut horiz,
+        );
+
+        // Refresh only the 8x8 world tiles overlapping `d3`.
+        let tx_min = (self.min_x + d3_x0 as i32) >> 3;
+        let tx_max = (self.min_x + d3_x1 as i32) >> 3;
+        let ty_min = (self.min_y + d3_y0 as i32) >> 3;
+        let ty_max = (self.min_y + d3_y1 as i32) >> 3;
+        for ty in ty_min..=ty_max {
+            let ity = (ty - self.tile_y0) as usize;
+            let wy0 = (ty << 3).max(self.min_y);
+            let wy1 = ((ty << 3) + 7).min(self.min_y + h - 1);
+            let ly0 = (wy0 - self.min_y) as usize;
+            let ly1 = (wy1 - self.min_y) as usize;
+            for tx in tx_min..=tx_max {
+                let itx = (tx - self.tile_x0) as usize;
+                let wx0 = (tx << 3).max(self.min_x);
+                let wx1 = ((tx << 3) + 7).min(self.min_x + w - 1);
+                let lx0 = (wx0 - self.min_x) as usize;
+                let lx1 = (wx1 - self.min_x) as usize;
+                let mut m2 = 0u64;
+                let mut m3 = 0u64;
+                for y in ly0..=ly1 {
+                    let row = y * self.width;
+                    for x in lx0..=lx1 {
+                        m2 |= self.dilated2[row + x];
+                        m3 |= self.dilated3[row + x];
+                    }
+                }
+                let tslot = ity * self.tile_w + itx;
+                self.tile_d2[tslot] = m2;
+                self.tile_d3[tslot] = m3;
+            }
+        }
+        true
+    }
 }
 
 pub(crate) struct Index {
@@ -268,6 +594,14 @@ impl Index {
         surface: Arc<ColumnGrid<(i32, u32)>>,
     ) -> Self {
         let occ_z_mask = OccZMask::from_occupied(&occupied);
+        Self::from_parts(occupied, surface, occ_z_mask)
+    }
+
+    pub(crate) fn from_parts(
+        occupied: ColumnGrid<i32>,
+        surface: Arc<ColumnGrid<(i32, u32)>>,
+        occ_z_mask: Option<OccZMask>,
+    ) -> Self {
         Self {
             occupied,
             surface,
@@ -275,8 +609,8 @@ impl Index {
         }
     }
 
-    pub(crate) fn into_occupied(self) -> ColumnGrid<i32> {
-        self.occupied
+    pub(crate) fn into_parts(self) -> (ColumnGrid<i32>, Option<OccZMask>) {
+        (self.occupied, self.occ_z_mask)
     }
 
     pub(crate) fn new(state: &PlannerState) -> Self {
@@ -809,5 +1143,130 @@ mod tests {
                 "x={x} should stay in column {expected_col}"
             );
         }
+    }
+
+    // Verify incremental OccZMask::update_region matches cold OccZMask::from_occupied bit-for-bit.
+    #[test]
+    fn occ_z_mask_incremental_matches_cold() {
+        let mut cells = Vec::new();
+        for x in 0..32 {
+            for y in 0..32 {
+                cells.push(SurfaceCell::new(x, y, 0));
+                if (x == 12 || x == 20) && (6..24).contains(&y) {
+                    cells.push(SurfaceCell::new(x, y, 3));
+                    cells.push(SurfaceCell::new(x, y, 6));
+                }
+            }
+        }
+        cells.sort();
+        cells.dedup();
+        let grid0 = ColumnGrid::from_sorted_z(&cells);
+        let mut inc = OccZMask::from_occupied(&grid0).expect("dense occ mask");
+
+        let bounds = crate::RegionBounds::new(10, 16, 10, 16, 0, 10);
+        cells.retain(|c| !bounds.contains(*c) || c.z == 0);
+        for x in 13..=15 {
+            for y in 11..=15 {
+                cells.push(SurfaceCell::new(x, y, 4));
+                cells.push(SurfaceCell::new(x, y, 12));
+            }
+        }
+        cells.sort();
+        cells.dedup();
+        let grid1 = ColumnGrid::from_sorted_z(&cells);
+        assert!(inc.update_region(&grid1, bounds.min_x, bounds.max_x, bounds.min_y, bounds.max_y));
+
+        let cold = OccZMask::from_occupied(&grid1).expect("cold occ mask");
+        assert_eq!(inc.raw, cold.raw);
+        assert_eq!(inc.dilated1, cold.dilated1);
+        assert_eq!(inc.dilated2, cold.dilated2);
+        assert_eq!(inc.dilated3, cold.dilated3);
+        assert_eq!(inc.tile_d2, cold.tile_d2);
+        assert_eq!(inc.tile_d3, cold.tile_d3);
+    }
+
+    // Verify parallel cold OccZMask build matches scalar bit-for-bit across negative unaligned bounds.
+    #[test]
+    fn occ_z_mask_parallel_matches_scalar() {
+        let mut cells = Vec::with_capacity(260 * 260 * 2);
+        for x in -131..129 {
+            for y in -127..133 {
+                cells.push(SurfaceCell::new(x, y, -2));
+                if ((x * 7 + y * 13) & 31) == 0 {
+                    cells.push(SurfaceCell::new(x, y, 5));
+                    cells.push(SurfaceCell::new(x, y, 19));
+                }
+            }
+        }
+        cells.sort_unstable();
+        cells.dedup();
+        let grid = ColumnGrid::from_sorted_z(&cells);
+        let par = OccZMask::from_occupied_force_parallel(&grid).expect("parallel occ mask");
+        let seq = OccZMask::from_occupied_scalar(&grid).expect("scalar occ mask");
+        assert_eq!(par.min_x, seq.min_x);
+        assert_eq!(par.min_y, seq.min_y);
+        assert_eq!(par.min_z, seq.min_z);
+        assert_eq!(par.max_z, seq.max_z);
+        assert_eq!(par.tile_x0, seq.tile_x0);
+        assert_eq!(par.tile_y0, seq.tile_y0);
+        assert_eq!(par.tile_w, seq.tile_w);
+        assert_eq!(par.raw, seq.raw);
+        assert_eq!(par.dilated1, seq.dilated1);
+        assert_eq!(par.dilated2, seq.dilated2);
+        assert_eq!(par.dilated3, seq.dilated3);
+        assert_eq!(par.tile_d2, seq.tile_d2);
+        assert_eq!(par.tile_d3, seq.tile_d3);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_lane2_occ_z_mask() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 512x512 multi-layer grid (~280k occupied cells) matching a ~100m x 100m 20 cm map.
+        let mut cells = Vec::with_capacity(512 * 512 + 32_768);
+        for x in -253..259 {
+            for y in -251..261 {
+                cells.push(SurfaceCell::new(x, y, 0));
+                if x == -253 || x == 258 || y == -251 || y == 260 || ((x & 31) == 0 && (y & 7) != 0)
+                {
+                    cells.push(SurfaceCell::new(x, y, 3));
+                    cells.push(SurfaceCell::new(x, y, 7));
+                }
+            }
+        }
+        cells.sort_unstable();
+        cells.dedup();
+        let grid = ColumnGrid::from_sorted_z(&cells);
+
+        let _ = black_box(OccZMask::from_occupied_scalar(&grid).unwrap().dilated3.len());
+        let t_seq = Instant::now();
+        for _ in 0..5 {
+            let m = OccZMask::from_occupied_scalar(&grid).unwrap();
+            black_box(m.tile_d3[0]);
+        }
+        let cold_seq_ms = t_seq.elapsed().as_secs_f64() * 1e3 / 5.0;
+
+        let t_par = Instant::now();
+        for _ in 0..5 {
+            let m = OccZMask::from_occupied(&grid).unwrap();
+            black_box(m.tile_d3[0]);
+        }
+        let cold_par_ms = t_par.elapsed().as_secs_f64() * 1e3 / 5.0;
+
+        let mut inc = OccZMask::from_occupied(&grid).unwrap();
+        let t_inc = Instant::now();
+        for i in 0..50 {
+            let bx = -100 + (i % 10) * 15;
+            let by = -100 + (i / 10) * 15;
+            let ok = inc.update_region(&grid, bx, bx + 4, by, by + 4);
+            black_box(ok);
+        }
+        let inc_us = t_inc.elapsed().as_secs_f64() * 1e6 / 50.0;
+
+        println!(
+            "[LANE2_BENCH occ_z_mask_512] cold_scalar={cold_seq_ms:.3}ms | cold_parallel={cold_par_ms:.3}ms | update_region_5x5={inc_us:.1}us"
+        );
     }
 }

@@ -799,8 +799,37 @@ pub fn plan_route_with_cost(
         smooth: 1,
     };
 
+    let body_pad = if cfg.body_offset_m.is_finite() && cfg.body_offset_m > 0.0 {
+        cfg.body_offset_m
+    } else {
+        0.0
+    };
     let mut blocked_regions = Vec::with_capacity(no_go_regions.len() + ext_regions.len());
-    blocked_regions.extend_from_slice(no_go_regions);
+    // Expand only no-go zones by `body_offset_m` so global planning matches `verify.rs` and
+    // `ScanGrid::no_go_pose` (`robot_radius + body_offset_m`) without narrowing physical doorways
+    // or axial live blockages (`ext_regions`).
+    for &reg in no_go_regions {
+        if !reg.min.finite()
+            || !reg.max.finite()
+            || reg.min.x > reg.max.x
+            || reg.min.y > reg.max.y
+            || reg.min.z > reg.max.z
+        {
+            return Err(-2);
+        }
+        blocked_regions.push(LtMlsMetricRegion {
+            min: LtMlsPoint {
+                x: reg.min.x - body_pad,
+                y: reg.min.y - body_pad,
+                z: reg.min.z,
+            },
+            max: LtMlsPoint {
+                x: reg.max.x + body_pad,
+                y: reg.max.y + body_pad,
+                z: reg.max.z,
+            },
+        });
+    }
     for reg in ext_regions {
         if !reg.center.x.is_finite()
             || !reg.center.y.is_finite()
@@ -877,14 +906,14 @@ pub fn plan_route_with_cost(
                         && meta.start_raw_outside_bounds == 0
                     {
                         meta.endpoint_failure = LT_MLS_ENDPOINT_FAIL_START_SNAP;
-                        let reach = cfg.robot_radius;
+                        let no_go_reach = cfg.robot_radius + body_pad;
                         if no_go_intersects(
                             cfg,
                             resolution,
                             no_go_regions,
                             start.point,
                             start.point,
-                            reach,
+                            no_go_reach,
                         ) || is_external_preblocked_at(cfg, resolution, ext_regions, start.point)
                         {
                             meta.start_failure = LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY;

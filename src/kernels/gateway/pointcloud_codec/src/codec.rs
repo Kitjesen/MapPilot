@@ -202,10 +202,14 @@ pub fn quantize_positions(
     effective_scale: f64,
     pos_dst: &mut [u8],
 ) -> Result<(), i32> {
+    let inv_scale = 1.0 / effective_scale;
+    if !inv_scale.is_finite() {
+        return Err(-6);
+    }
     for (pt, dst6) in xyz.chunks_exact(3).zip(pos_dst.chunks_exact_mut(6)) {
-        let vx = ((pt[0] as f64) - ox) / effective_scale;
-        let vy = ((pt[1] as f64) - oy) / effective_scale;
-        let vz = ((pt[2] as f64) - oz) / effective_scale;
+        let vx = ((pt[0] as f64) - ox) * inv_scale;
+        let vy = ((pt[1] as f64) - oy) * inv_scale;
+        let vz = ((pt[2] as f64) - oz) * inv_scale;
         let (Some(qx), Some(qy), Some(qz)) = (
             round_i16_ties_even(vx),
             round_i16_ties_even(vy),
