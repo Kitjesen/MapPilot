@@ -20,7 +20,7 @@ export interface CloudStyle {
 export const DEFAULT_CLOUD_STYLE: CloudStyle = {
   palette: 'height', lowColor: '#2477b8', highColor: '#54bdad',
   pointSize: 1.1, opacity: .29,
-  background: 'theme', backgroundColor: '#101820', grid: true,
+  background: 'theme', backgroundColor: '#000000', grid: false,
 }
 
 const STORAGE_KEY = 'lingtu.map.cloudStyle'

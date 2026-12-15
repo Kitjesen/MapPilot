@@ -41,7 +41,8 @@ test('scene background follows light and dark themes without rebuilding the scen
     background = css.match(selector)![1].match(/--bg-layer-1:\s*([^;]+);/)![1].trim()
     document.documentElement.dataset.theme = theme
     apply()
-    assert.equal((scene.background as THREE.Color).getHexString(), background.slice(1))
+    const rendered = (scene.background as THREE.Color).getHexString()
+    assert.equal(rendered, theme === 'dark' ? '000000' : background.slice(1))
     assert.equal(gridDark, theme === 'dark')
     assert.equal(fxDark, theme === 'dark')
     assert.equal(edlDark, theme === 'dark')

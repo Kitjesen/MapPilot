@@ -18,7 +18,6 @@ import { createMappingObservationLayer } from './scene3d/layers/mappingObservati
 import { setCloudFloorExplode, setHeightColorRange } from './scene3d/layers/heightColor.ts'
 import { createEdlPostPass, type EdlPostPass } from './scene3d/layers/edlPass.ts'
 import { createInfiniteGridLayer, type InfiniteGridLayer } from './scene3d/layers/infiniteGrid.ts'
-import { createFloorPlatesLayer, type FloorPlatesLayer } from './scene3d/layers/floorPlatesLayer.ts'
 import { computeFloorExplodeOffset, DEFAULT_EXPLODE_GAP_M } from './scene3d/layers/floorExplode.ts'
 import { createRobotGroundFx, type RobotGroundFx } from './scene3d/layers/robotFxLayer.ts'
 import { createSpatialRulerLayer, type RulerPoint3D } from './scene3d/layers/spatialRuler.ts'
@@ -364,7 +363,6 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
   const infiniteGridRef = useRef<InfiniteGridLayer | null>(null)
   const edlPassRef = useRef<EdlPostPass | null>(null)
   const robotFxRef = useRef<RobotGroundFx | null>(null)
-  const floorPlatesRef = useRef<FloorPlatesLayer | null>(null)
   const cameraFlyRef = useRef(createCameraFlyState())
   const chaseCamRef = useRef(createChaseCamState())
   const flyCameraRef = useRef<((nextPos: THREE.Vector3, nextTarget: THREE.Vector3, durationMs?: number) => void) | null>(null)
@@ -670,6 +668,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
 
     const initialDark = document.documentElement.dataset.theme === 'dark'
     const infiniteGrid = createInfiniteGridLayer(initialDark)
+    infiniteGrid.mesh.visible = false
     scene.add(infiniteGrid.mesh)
     infiniteGridRef.current = infiniteGrid
     gridRef.current = infiniteGrid.mesh
@@ -770,12 +769,6 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       for (const ribbon of [globalPathPoolRef.current, localPathPoolRef.current, previewRibbonRef.current, agentRibbonRef.current]) {
         ribbon?.setFloorExplode(floors, gap)
       }
-      floorPlatesRef.current?.updateState({
-        explodeGap: gap,
-        activeFloorIndex: activeFloorIndexRef.current,
-        robotFloorIndex: robotFloorIndexRef.current,
-        darkTheme: document.documentElement.dataset.theme === 'dark',
-      })
     }
 
     const animate = () => {
@@ -1124,8 +1117,6 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       infiniteGridRef.current = null
       robotFx.dispose()
       robotFxRef.current = null
-      floorPlatesRef.current?.dispose()
-      floorPlatesRef.current = null
       globalPool.dispose()
       localPool.dispose()
       previewPool.dispose()
@@ -1183,37 +1174,6 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       markActivity()
     }
   }, [cameraViewMode])
-
-  // Translucent architectural floorplates for multi-story buildings.
-  useEffect(() => {
-    const scene = sceneRef.current
-    if (!scene) return
-    if (floorPlatesRef.current) {
-      scene.remove(floorPlatesRef.current.root)
-      floorPlatesRef.current.dispose()
-      floorPlatesRef.current = null
-    }
-    if (editingMap || !savedMapVisible || !displayMapFlat || !mapFloors || mapFloors.length < 2) {
-      markActivity()
-      return
-    }
-    const plates = createFloorPlatesLayer(displayMapFlat, mapFloors, darkTheme)
-    if (!plates) return
-    plates.updateState({
-      explodeGap: explodeGapRef.current,
-      activeFloorIndex,
-      robotFloorIndex,
-      darkTheme,
-    })
-    scene.add(plates.root)
-    floorPlatesRef.current = plates
-    markActivity()
-    return () => {
-      scene.remove(plates.root)
-      plates.dispose()
-      if (floorPlatesRef.current === plates) floorPlatesRef.current = null
-    }
-  }, [displayMapFlat, mapFloors, savedMapVisible, editingMap, darkTheme, activeFloorIndex, robotFloorIndex])
 
   // 3D spatial distance & slope ruler overlay.
   useEffect(() => {
@@ -2186,14 +2146,8 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     for (const ribbon of [globalPathPoolRef.current, localPathPoolRef.current, previewRibbonRef.current, agentRibbonRef.current]) {
       ribbon?.setFloorExplode(mapFloors, gap)
     }
-    floorPlatesRef.current?.updateState({
-      explodeGap: gap,
-      activeFloorIndex,
-      robotFloorIndex,
-      darkTheme,
-    })
     markActivity()
-  }, [explodedView, editingMap, mapFloors, activeFloorIndex, robotFloorIndex, darkTheme, displayMapFlat, cloud, scanCloud, layers.cloud, scanVisible])
+  }, [explodedView, editingMap, mapFloors, displayMapFlat, cloud, scanCloud, layers.cloud, scanVisible])
 
   useEffect(() => {
     const scene = sceneRef.current

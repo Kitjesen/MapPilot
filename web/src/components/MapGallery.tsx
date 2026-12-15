@@ -97,7 +97,7 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
   const [search, setSearch] = useState('')
   const [pointSize, setPointSize] = useState(2)
   const [opacity, setOpacity] = useState(.9)
-  const [grid, setGrid] = useState(true)
+  const [grid, setGrid] = useState(false)
   const [gridStep, setGridStep] = useState(1)
   const [height, setHeight] = useState<{ key: string; value: number } | null>(null)
   const [libraryPinned, setLibraryPinned] = useState(() => {

@@ -28,7 +28,8 @@ test('missing or unreadable cloud preferences use the selected display preset', 
       assert.equal(style.pointSize, 1.1)
       assert.equal(style.opacity, .29)
       assert.equal(style.background, 'theme')
-      assert.equal(style.grid, true)
+      assert.equal(style.backgroundColor, '#000000')
+      assert.equal(style.grid, false)
       assert.deepEqual(style, DEFAULT_CLOUD_STYLE)
     }
   })
@@ -38,7 +39,7 @@ test('missing or unreadable cloud preferences use the selected display preset', 
 test('saved cloud choices survive read and save while older partial preferences inherit defaults', () => {
   withStorage(values => {
     const chosen = { ...DEFAULT_CLOUD_STYLE, palette: 'custom' as const, lowColor: '#123456', highColor: '#fedcba',
-      pointSize: 4.2, opacity: .8, background: 'custom' as const, backgroundColor: '#334455', grid: false }
+      pointSize: 4.2, opacity: .8, background: 'custom' as const, backgroundColor: '#334455', grid: true }
     saveCloudStyle(chosen)
     assert.deepEqual(readCloudStyle(), chosen)
     values.set('lingtu.map.cloudStyle', JSON.stringify({ palette: 'blue', pointSize: 3.5, opacity: .6 }))

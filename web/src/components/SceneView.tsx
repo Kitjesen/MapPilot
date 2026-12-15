@@ -255,7 +255,7 @@ function SceneViewComponent(props: SceneViewProps) {
   const [mappingView, setMappingView] = useState<'coverage' | 'points' | 'global'>('global')
   const [mappingProbe, setMappingProbe] = useState<{ x: number; y: number; epoch: string | null } | null>(null)
   const [layers, setLayers] = useState<SceneLayers>({
-    grid: true, cloud: true, structuralMesh: false, splatScene: false, trail: false, path: true, goal: true, robot: true,
+    grid: false, cloud: true, structuralMesh: false, splatScene: false, trail: false, path: true, goal: true, robot: true,
     elevation: false, nativeTraversability: false, localPlanner: false, semanticObjects: false,
   })
   const [sceneAssets, setSceneAssets] = useState<MapSceneAssets | null>(null)

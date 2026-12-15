@@ -1,10 +1,9 @@
-import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   Activity,
   ArrowLeft,
   Bot as BotIcon,
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -84,7 +83,7 @@ function isDebugMode(): boolean {
 const THEMES: { value: Theme; en: string; zh: string }[] = [
   { value: 'system', en: 'System', zh: '跟随系统' },
   { value: 'light', en: 'Light', zh: '浅色' },
-  { value: 'dark', en: 'Dark', zh: '深色' },
+  { value: 'dark', en: 'Black', zh: '黑色' },
 ]
 
 const PERMISSIONS: { value: ConversationPermission; en: string; zh: string }[] = [
@@ -207,53 +206,6 @@ function writeStoredPermission(botId: string, permissionMode: ConversationPermis
     }
     localStorage.setItem(key, JSON.stringify({ ...base, permissionMode }))
   } catch { /* ignore storage errors */ }
-}
-
-function ThemePreview({ theme }: { theme: Theme }) {
-  const id = useId()
-  const walls = 'M22 62 106 22 174 54 90 94Z M54 47 84 61 66 70 M106 22l28 13-31 15 M122 78 97 66l16-8 M141 47l15 7-21 10'
-  const canvas = (dark: boolean) => {
-    const panel = dark ? '#203349' : '#fff'
-    const line = dark ? '#6db9fd' : '#3479b9'
-    const route = dark ? '#72e6c3' : '#007968'
-    return <g>
-      <rect width="200" height="118" fill={dark ? '#0c1726' : '#e9f0f9'} />
-      <rect width="200" height="118" fill={`url(#${id}-grid)`} />
-      <path d={walls} fill={dark ? '#18304a' : '#c9e2f4'} stroke={line} strokeWidth="1.2" />
-      <g fill="none" stroke={line} strokeWidth="1.6" strokeLinecap="round" strokeDasharray="0.4 3.2">
-        <path d={walls} transform="translate(0 -4)" opacity=".65" />
-        <path d={walls} transform="translate(0 -8)" />
-      </g>
-      <path d="M77 77 55 66 96 46 115 55 143 42" fill="none" stroke={route} strokeWidth="2.4" strokeLinejoin="round" />
-      <circle cx="143" cy="42" r="4.5" fill={panel} stroke={route} strokeWidth="2.5" />
-      <g transform="translate(77 77) rotate(-58)">
-        <circle r="8.5" fill={route} />
-        <path d="M0-5 4 4 0 2-4 4Z" fill={dark ? '#123745' : '#fff'} />
-      </g>
-      <g fill={panel} stroke={line} strokeOpacity=".35">
-        <rect x="6" y="6" width="43" height="12" rx="4" />
-        <rect x="72" y="6" width="56" height="12" rx="4" />
-        <rect x="182" y="36" width="12" height="45" rx="4" />
-      </g>
-      <g fill={line}>
-        <circle cx="13" cy="12" r="2.5" />
-        <rect x="19" y="10.5" width="23" height="3" rx="1.5" />
-        <rect x="94" y="9" width="15" height="6" rx="2" />
-        <path d="M185 42h6v3h-6zm0 9h6v3h-6zm0 9h6v3h-6zm0 9h6v3h-6z" />
-      </g>
-      <rect x="6" y="101" width="22" height="10" rx="3" fill="#bd2336" />
-    </g>
-  }
-  return <svg className={styles.themePreview} viewBox="0 0 200 118" aria-hidden="true">
-    <defs>
-      <pattern id={`${id}-grid`} width="32" height="16" patternUnits="userSpaceOnUse">
-        <path d="M0 0 32 16M32 0 0 16" stroke="#7193b4" opacity=".28" strokeWidth=".7" />
-      </pattern>
-      {theme === 'system' && <clipPath id={id}><path d="M116 0H200V118H84Z" /></clipPath>}
-    </defs>
-    {canvas(theme === 'dark')}
-    {theme === 'system' && <g clipPath={`url(#${id})`}>{canvas(true)}</g>}
-  </svg>
 }
 
 function AssistantSettings({ locale, agentOptions, onClose, onAgentOptionsChanged }: {
@@ -809,25 +761,22 @@ export function SettingsMenu({
       <div className={styles.body}>
         <div className={`${styles.content} ${activeDebugTool ? styles.diagnosticContent : ''}`}>
           {section === 'general' && <>
-            <div className={styles.sectionHeading}>
-              <h3>{text(locale, 'Theme', '主题')}</h3>
-              {theme === 'system' && (
-                <span className={styles.currentTheme}>
-                  {resolvedTheme === 'dark' ? text(locale, 'Using dark', '当前为深色') : text(locale, 'Using light', '当前为浅色')}
-                </span>
-              )}
-            </div>
-            <div className={styles.themeOptions} role="group" aria-label={text(locale, 'Theme', '主题')}>{THEMES.map(option => (
-              <button key={option.value} type="button"
-                className={styles.themeOption} aria-pressed={theme === option.value}
-                onClick={() => onThemeChange(option.value)}>
-                <ThemePreview theme={option.value} />
-                <span className={styles.themeLabel}>
-                  {text(locale, option.en, option.zh)}
-                  <span className={styles.selectedMark} aria-hidden="true"><Check size={12} strokeWidth={2.5} /></span>
-                </span>
-              </button>
-            ))}</div>
+            <section className={styles.themeOptions}>
+              <div>
+                <h3><Palette size={17} aria-hidden="true" />{text(locale, 'Theme', '主题')}</h3>
+                {theme === 'system' && (
+                  <p>{resolvedTheme === 'dark' ? text(locale, 'Using black', '当前为黑色') : text(locale, 'Using light', '当前为浅色')}</p>
+                )}
+              </div>
+              <div className={styles.segmented} role="group" aria-label={text(locale, 'Theme', '主题')}>
+                {THEMES.map(option => (
+                  <button key={option.value} type="button" aria-pressed={theme === option.value}
+                    onClick={() => onThemeChange(option.value)}>
+                    {text(locale, option.en, option.zh)}
+                  </button>
+                ))}
+              </div>
+            </section>
             <section className={styles.languageSection}>
               <h3><Languages size={17} aria-hidden="true" />{text(locale, 'Language', '语言')}</h3>
               <div className={styles.segmented} role="group" aria-label={text(locale, 'Language', '语言')}>
@@ -838,7 +787,7 @@ export function SettingsMenu({
             <div className={styles.resetRow}>
               <div>
                 <h3><PanelsTopLeft size={17} aria-hidden="true" />{text(locale, 'Layout', '界面布局')}</h3>
-                <p>{text(locale, 'Reset floating panels to their original size and position, then reload.', '恢复浮窗的默认大小和位置，页面将刷新。')}</p>
+                <p>{text(locale, 'Reset panel sizes and positions, then reload.', '还原浮窗大小和位置并刷新页面。')}</p>
               </div>
               <button type="button" className={styles.actionButton} onClick={resetAllLayouts}>
                 <RefreshCw size={14} />{text(locale, 'Reset', '恢复默认')}

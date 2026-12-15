@@ -56,20 +56,18 @@
   /* The map and its overlays share this palette in both themes. */
   --hud-surface: rgb(252 254 255 / 92%);
   --hud-surface-elevated: rgb(255 255 255 / 97%);
-  --hud-edge: rgb(32 65 99 / 14%);
-  --hud-selected: #075ca9;
-  --hud-selection: #dfedff;
-  --hud-selected-edge: #90bdf4;
+  --hud-selected: #111111;
+  --hud-selection: #e8e8e8;
   --hud-surface-hover: rgba(255, 255, 255, 0.84);
-  --hud-field: rgb(30 70 110 / 6%);
-  --hud-hover: #e9eff5;
+  --hud-field: rgb(0 0 0 / 5%);
+  --hud-hover: #eeeeee;
   --hud-sep: rgba(18, 18, 22, 0.08);
-  --hud-fg: #122238;
-  --hud-muted: #42556b;
-  --hud-dim: #566b80;
+  --hud-fg: #171717;
+  --hud-muted: #494949;
+  --hud-dim: #626262;
   --hud-radius: 14px;
   --hud-blur: 26px;
-  --hud-shadow: 0 0 0 1px var(--hud-edge), 0 5px 18px rgb(22 45 72 / 10%);
+  --hud-shadow: 0 4px 16px rgb(0 0 0 / 9%);
   --hud-accent: #18181b;
   --hud-accent-fill: rgba(24, 24, 27, 0.09);
   --hud-accent-hover: rgba(24, 24, 27, 0.15);
@@ -155,13 +153,13 @@
 }
 html[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #0b0b0d;
-  --bg-layer-1: #121214;
-  --bg-layer-2: #1a1a1d;
-  --bg-layer-3: #242428;
-  --glass: rgba(14, 14, 16, 0.48);
-  --glass-hi: rgba(20, 20, 22, 0.64);
-  --glass-lo: rgba(12, 12, 14, 0.40);
+  --bg: #000000;
+  --bg-layer-1: #000000;
+  --bg-layer-2: #141414;
+  --bg-layer-3: #202020;
+  --glass: rgb(0 0 0 / 84%);
+  --glass-hi: rgb(0 0 0 / 96%);
+  --glass-lo: rgb(0 0 0 / 70%);
   --border: oklch(1 0 0 / 0.08);
   --border-hi: oklch(1 0 0 / 0.14);
   --border-focus: #f2f2f4;
@@ -176,7 +174,7 @@ html[data-theme="dark"] {
   --gradient-brand: #202024;
   --gradient-brand-soft: #17171a;
   --accent: #e8e8ec;
-  --on-accent: #0d0d0f;
+  --on-accent: #000000;
   --accent-dim: #d2d2d8;
   --accent-glow: rgba(255, 255, 255, 0.12);
   --control-bg: oklch(1 0 0 / 0.09);
@@ -194,29 +192,28 @@ html[data-theme="dark"] {
   --shadow-sm: 0 2px 10px rgb(0 0 0 / 22%);
   --shadow-md: 0 16px 40px rgb(0 0 0 / 0.38), 0 3px 10px rgb(0 0 0 / 0.22);
   --shadow-lg: 0 24px 64px rgb(0 0 0 / 0.48), 0 6px 18px rgb(0 0 0 / 0.26);
-  --hud-surface: rgb(16 27 42 / 91%);
-  --hud-surface-elevated: rgb(21 35 53 / 97%);
-  --hud-edge: rgb(169 203 237 / 17%);
-  --hud-selected: #a7d8ff;
-  --hud-selection: #203f60;
-  --hud-selected-edge: #559ee0;
-  --hud-surface-hover: rgba(34, 34, 40, 0.88);
-  --hud-field: rgba(255, 255, 255, 0.06);
-  --hud-hover: #293f56;
+  --hud-surface: rgb(0 0 0 / 88%);
+  --hud-surface-elevated: #000000;
+  --hud-selected: #ffffff;
+  --hud-selection: #262626;
+  --hud-surface-hover: #1e1e1e;
+  --hud-field: #151515;
+  --hud-hover: #202020;
   --hud-sep: rgba(255, 255, 255, 0.08);
-  --hud-fg: #f3f8ff;
-  --hud-muted: #c3d1e1;
-  --hud-dim: #9cafc3;
+  --hud-fg: #ffffff;
+  --hud-muted: #c6c6c6;
+  --hud-dim: #a1a1a1;
   --hud-radius: 14px;
   --hud-blur: 26px;
-  --hud-shadow: 0 0 0 1px var(--hud-edge), 0 7px 20px rgb(2 10 21 / 23%);
+  /* Alert highlights append a second shadow, so this must be a valid list item. */
+  --hud-shadow: 0 0 transparent;
   --hud-accent: #f2f2f4;
   --hud-accent-fill: rgba(255, 255, 255, 0.14);
   --hud-accent-hover: rgba(255, 255, 255, 0.22);
   --hud-ok: #79e2ba;
   --hud-warn: #ffd087;
   --hud-danger: #ff9a9f;
-  --hud-text-shadow: 0 1px 10px rgb(0 0 0 / 0.58);
+  --hud-text-shadow: none;
 }
 html[data-theme="light"] { color-scheme: light; }
 
@@ -718,8 +715,8 @@ body {
 .mode-pill-active,
 .mode-pill-active:hover:not(:disabled),
 .mode-pill-active + .mode-pill-caret {
-  color: var(--hud-selected);
-  background: var(--hud-selection);
+  color: var(--bg-layer-1);
+  background: var(--hud-fg);
   font-weight: 650;
 }
 .mode-pill-group > .mode-pill-active {
@@ -727,7 +724,8 @@ body {
   padding-right: 5px;
 }
 .mode-pill-group > .mode-pill-active + .mode-pill-caret:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--hud-selected-edge) 35%, var(--hud-selection));
+  color: var(--bg-layer-1);
+  background: color-mix(in srgb, var(--hud-fg) 84%, var(--bg-layer-1));
 }
 .mode-pill-avoid-on { background: transparent; color: var(--hud-ok); font-weight: 600; }
 .mode-pill-stop {

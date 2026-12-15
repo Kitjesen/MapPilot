@@ -896,13 +896,7 @@
   outline-offset: -3px;
 }
 
-.toolHairline {
-  width: 1px;
-  height: 18px;
-  background: var(--hud-sep);
-  flex-shrink: 0;
-  margin: 0 2px;
-}
+.toolHairline { width: 4px; flex-shrink: 0; }
 
 .toolRelocWrap {
   position: relative;
@@ -5203,8 +5197,7 @@
   align-items: baseline;
   flex-wrap: wrap;
   gap: 6px 12px;
-  padding-top: 9px;
-  border-top: 1px solid var(--hud-edge);
+  padding-top: 2px;
 }
 .telemetryRow:empty { display: none; }
 
@@ -5610,7 +5603,6 @@
   height: 5px;
   border-radius: 50%;
   background: var(--hud-ok);
-  box-shadow: 0 0 0 1px var(--hud-surface-elevated);
 }
 
 .railFloorSwatch {
@@ -5647,12 +5639,7 @@
   color: var(--hud-selected);
 }
 
-.railDivider {
-  width: 20px;
-  height: 1px;
-  margin: 2px 0;
-  background: var(--hud-sep);
-}
+.railDivider { height: 5px; }
 
 .locPopoverFooterRow {
   display: flex;
@@ -5824,8 +5811,7 @@
 .statusIsland > svg { color: var(--hud-selected); flex: none; }
 .statusIsland:is([data-task='PAUSED'], [data-task='RECOVERING']) > svg { color: var(--hud-warn); }
 .destination {
-  border-left: 1px solid var(--hud-edge);
-  padding-left: 8px;
+  padding-left: 2px;
   font-variant-numeric: tabular-nums;
   color: var(--hud-muted);
 }
@@ -5854,7 +5840,7 @@
   background: var(--hud-selection);
   color: var(--hud-selected);
 }
-.islandBtnPrimary:hover { box-shadow: inset 0 0 0 1px var(--hud-selected-edge); }
+.islandBtnPrimary:hover { background: var(--hud-hover); }
 .islandBtnDanger {
   background: color-mix(in srgb, var(--hud-danger) 12%, transparent);
   color: var(--hud-danger);
@@ -5870,7 +5856,7 @@
   align-items: flex-start;
   justify-content: center;
   padding: min(14vh, 110px) 16px 24px;
-  background: rgba(6, 10, 18, 0.46);
+  background: rgb(0 0 0 / 46%);
   backdrop-filter: blur(6px);
   -webkit-backdrop-filter: blur(6px);
 }
@@ -5885,8 +5871,8 @@
   background: var(--hud-surface-elevated);
   backdrop-filter: blur(var(--hud-blur)) saturate(140%);
   -webkit-backdrop-filter: blur(var(--hud-blur)) saturate(140%);
-  border: 1px solid rgba(148, 163, 184, 0.24);
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  border: 0;
+  box-shadow: var(--shadow-lg);
   color: var(--hud-fg);
 }
 
@@ -5895,7 +5881,6 @@
   align-items: center;
   gap: 10px;
   padding: 12px 14px;
-  border-bottom: 1px solid var(--hud-sep);
   color: var(--hud-muted);
 }
 
@@ -5999,7 +5984,6 @@
   padding: 0 5px;
   border-radius: 5px;
   background: var(--hud-field);
-  border: 1px solid var(--hud-sep);
   color: var(--hud-muted);
   font: 600 11px/1 var(--font-mono);
 }

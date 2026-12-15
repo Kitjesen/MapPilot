@@ -61,10 +61,8 @@
   gap: 8px;
   min-height: 38px;
   padding: 4px 12px;
-  border: 1px solid color-mix(in srgb, var(--tone) 42%, transparent);
   border-radius: 12px;
-  background: color-mix(in srgb, var(--tone) 10%, var(--hud-surface-elevated));
-  box-shadow: 0 3px 12px rgb(0 0 0 / 11%);
+  background: var(--hud-surface);
   color: var(--tone);
   font-size: var(--type-caption);
   font-weight: 600;
@@ -105,9 +103,9 @@
   flex: none;
   min-height: 32px;
   padding: 3px 10px;
-  border: 1px solid var(--hud-edge);
+  border: 0;
   border-radius: 8px;
-  background: var(--hud-surface-elevated);
+  background: var(--hud-field);
   color: var(--hud-fg);
   font-size: 13px;
   font-weight: 600;

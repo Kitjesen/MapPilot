@@ -172,7 +172,13 @@ test('hover, focus and touch select one matching terrain and information without
   tree = render()
   assert.equal(tree.find(e => e.type === 'map-scene')!.props.cloud, cloud)
   assert.equal(tree.find(e => e.type === 'map-scene')!.props.points, undefined)
+  assert.equal(tree.find(e => e.type === 'map-scene')!.props.grid, false)
+  assert.ok(!tree.some(e => e.props['aria-label'] === '参考网格间距'))
+  const grid = tree.find(e => e.type === 'input' && e.props.type === 'checkbox')!
+  ;(grid.props.onChange as (event: object) => void)({ target: { checked: true } })
+  tree = render()
   assert.equal(tree.find(e => e.type === 'map-scene')!.props.grid, true)
+  assert.ok(tree.some(e => e.props['aria-label'] === '参考网格间距'))
   assert.ok(!tree.some(e => e.props.children === '打开完整地图'), 'the current workspace displays the full cloud')
   assert.ok(walk(button).some(e => e.type === 'time'), 'update time is visible on each row')
   props.entries[1].map.has_pcd = false
