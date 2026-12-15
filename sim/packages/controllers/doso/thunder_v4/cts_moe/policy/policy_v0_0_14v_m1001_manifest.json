@@ -1,6 +1,6 @@
 {
   "schema_version": "lingtu.sim_policy_manifest.v1",
-  "asset": "policy_locomotion_v0_0_14k_m1251.onnx",
+  "asset": "policy_locomotion_v0_0_14v_m1001.onnx",
   "format": "onnx",
   "onnx": {
     "inputs": [
@@ -31,8 +31,8 @@
       "runtime_contract"
     ]
   },
-  "source_note": "Thunder locomotion v0.0.14k model_1251.pt (b7e8611, RS04/RS02 48V real motor physics) student ONNX with runtime metadata embedded without graph changes.",
-  "source_sha256": "27de1f5418029808241d988cb7da0f366f435e1544de06fd96440c99b134d662",
+  "source_note": "Thunder locomotion v0.0.14v model_1001.pt (c61698d, RS04/RS02 48V real motor physics) student ONNX with runtime metadata embedded without graph changes.",
+  "source_sha256": "7bb35a53ddf1f6a836a9630dea4356340abc67458faa5cf44d16ebf5be10ea4d",
   "qualification": {
     "passed": false,
     "reason": "Offline MuJoCo benchmark verified; physical hardware qualification pending."

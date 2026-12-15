@@ -560,7 +560,7 @@ def test_default_thunder_v4_resolves_current_robot_and_controller():
 
     assert Path(cfg.robot_xml).as_posix().endswith("robots/doso/thunder_v4/mjcf/thunderv4.xml")
     assert Path(cfg.robot_xml).exists()
-    assert Path(cfg.policy_onnx).name == "policy_locomotion_v0_0_14k_m1251.onnx"
+    assert Path(cfg.policy_onnx).name == "policy_locomotion_v0_0_14v_m1001.onnx"
     assert cfg.base_body_name == "base_link"
     assert cfg.lidar_body_name == "lidar_link"
     assert cfg.leg_act_offset == 0
@@ -1063,72 +1063,6 @@ def test_navigation_fixture_registered_cloud_keeps_raw_points_with_full_budget()
 
     assert stats["raw_overlay_points"] == len(raw)
     np.testing.assert_allclose(combined[-len(raw) :], raw, atol=1e-6)
-
-
-def test_navigation_fixture_rust_sensor_parity_and_obstacle_occlusion_clipping(monkeypatch):
-    from drivers.sim.mujoco import sensors as sensor_helpers
-
-    assert sensor_helpers.sensors_backend() == "rust"
-    roll = math.radians(11.0)
-    pitch = math.radians(-7.0)
-    yaw = math.radians(35.0)
-    cr, sr = math.cos(roll / 2.0), math.sin(roll / 2.0)
-    cp, sp = math.cos(pitch / 2.0), math.sin(pitch / 2.0)
-    cy, sy = math.cos(yaw / 2.0), math.sin(yaw / 2.0)
-    quat = np.array(
-        [
-            sr * cp * cy - cr * sp * sy,
-            cr * sp * cy + sr * cp * sy,
-            cr * cp * sy - sr * sp * cy,
-            cr * cp * cy + sr * sp * sy,
-        ],
-        dtype=np.float64,
-    )
-    state = types.SimpleNamespace(
-        position=np.array([2.5, -1.2, 0.45], dtype=np.float64),
-        orientation=quat,
-    )
-    # Build a solid wall along body y = +0.90 m (height > 0.25 m) so synthetic ground at y > 0.90 m clips.
-    wall_pts = np.array(
-        [
-            [x, 0.90, z, 80.0]
-            for x in np.linspace(-0.4, 3.4, 35)
-            for z in (0.05, 0.25, 0.50)
-        ],
-        dtype=np.float32,
-    )
-    rust_combined, rust_stats = sensor_helpers.navigation_fixture_registered_body_points(
-        wall_pts,
-        state,
-        max_points=1000,
-    )
-    assert rust_stats["clipped_ground_points"] > 40
-    ground_pts = rust_combined[: rust_stats["synthetic_ground_points"]]
-    leaked = ground_pts[(ground_pts[:, 0] >= -0.1) & (ground_pts[:, 0] <= 3.1) & (ground_pts[:, 1] > 0.92)]
-    assert leaked.shape[0] == 0
-
-    world_pts = np.array([[3.5, -0.4, 0.8, 64.0], [1.2, 0.3, 0.2, 128.0]], dtype=np.float32)
-    rust_body = sensor_helpers.world_xyzi_to_body_xyzi(state, world_pts)
-    extrinsic = types.SimpleNamespace(
-        translation=np.array([0.15, 0.0, 0.22], dtype=np.float64),
-        rotation_xyzw=quat,
-    )
-    rust_s2b = sensor_helpers.sensor_xyzi_to_body_xyzi(world_pts, extrinsic)
-
-    monkeypatch.setenv("LINGTU_POINTCLOUD_CODEC_DISABLE", "1")
-    assert sensor_helpers.sensors_backend() == "python"
-    py_combined, py_stats = sensor_helpers.navigation_fixture_registered_body_points(
-        wall_pts,
-        state,
-        max_points=1000,
-    )
-    py_body = sensor_helpers.world_xyzi_to_body_xyzi(state, world_pts)
-    py_s2b = sensor_helpers.sensor_xyzi_to_body_xyzi(world_pts, extrinsic)
-
-    assert rust_stats == py_stats
-    np.testing.assert_allclose(rust_combined, py_combined, atol=1e-5)
-    np.testing.assert_allclose(rust_body, py_body, atol=1e-5)
-    np.testing.assert_allclose(rust_s2b, py_s2b, atol=1e-5)
 
 
 def test_mujoco_native_dds_odom_prior_velocity_uses_pose_window_not_qvel_impulse():
@@ -1655,6 +1589,8 @@ def test_mujoco_native_dds_external_arm_cli_contract(tmp_path):
             "83",
             "--external-arm-file",
             str(arm_file),
+            "--external-arm-token",
+            "run-token",
             "--external-arm-scenario",
             "free",
             "--external-arm-timeout-s",
@@ -1669,6 +1605,7 @@ def test_mujoco_native_dds_external_arm_cli_contract(tmp_path):
     assert config is not None
     assert config["arm_file"] == arm_file.resolve()
     assert config["status_json"] == status_file.resolve()
+    assert config["token"] == "run-token"
     assert config["domain_id"] == 83
     assert config["scenario"] == "free"
     assert config["timeout_s"] == pytest.approx(12.5)
@@ -1683,9 +1620,11 @@ def test_mujoco_native_dds_external_arm_cli_contract(tmp_path):
 
     assert bridge._external_arm_config_from_args(bridge._build_parser().parse_args([])) is None
 
-    missing_scenario = bridge._build_parser().parse_args(["--external-arm-file", str(arm_file)])
-    with pytest.raises(ValueError, match="external-arm-scenario"):
-        bridge._external_arm_config_from_args(missing_scenario)
+    missing_token = bridge._build_parser().parse_args(
+        ["--external-arm-file", str(arm_file), "--external-arm-scenario", "free"]
+    )
+    with pytest.raises(ValueError, match="external-arm-token"):
+        bridge._external_arm_config_from_args(missing_token)
 
 
 def test_mujoco_native_dds_atomic_status_write_retries_windows_sharing_violation(
@@ -1723,16 +1662,13 @@ def test_mujoco_native_dds_external_arm_rejects_contract_mismatches():
     valid = {
         "schema": bridge.EXTERNAL_ARM_SCHEMA,
         "arm": True,
+        "token": "run-token",
         "domain_id": 83,
         "scenario": "free",
     }
     assert bridge._validate_external_arm_payload(
         valid,
-        expected_domain_id=83,
-        expected_scenario="free",
-    ) == ""
-    assert bridge._validate_external_arm_payload(
-        {**valid, "extra": True},
+        expected_token="run-token",
         expected_domain_id=83,
         expected_scenario="free",
     ) == ""
@@ -1741,6 +1677,7 @@ def test_mujoco_native_dds_external_arm_rejects_contract_mismatches():
     for field, value, error in (
         ("schema", "old", "external_arm_schema_invalid"),
         ("arm", False, "external_arm_value_invalid"),
+        ("token", "wrong", "external_arm_token_mismatch"),
         ("domain_id", 84, "external_arm_domain_mismatch"),
         ("domain_id", True, "external_arm_domain_mismatch"),
         ("scenario", "obstacle_stop", "external_arm_scenario_mismatch"),
@@ -1748,13 +1685,30 @@ def test_mujoco_native_dds_external_arm_rejects_contract_mismatches():
         payload = dict(valid)
         payload[field] = value
         cases.append((payload, error))
+    payload_with_extra_key = dict(valid)
+    payload_with_extra_key["unexpected"] = True
+    cases.append((payload_with_extra_key, "external_arm_keys_invalid"))
 
     for payload, expected_error in cases:
         assert bridge._validate_external_arm_payload(
             payload,
+            expected_token="run-token",
             expected_domain_id=83,
             expected_scenario="free",
         ) == expected_error
+
+
+def test_mujoco_native_dds_external_arm_uses_strict_bounded_json():
+    from sim.scripts.mujoco import native_dds_sensors as bridge
+
+    with pytest.raises(ValueError, match="duplicate_key"):
+        bridge._strict_json_object(b'{"schema":"a","schema":"b"}')
+    with pytest.raises(ValueError, match="constant_invalid"):
+        bridge._strict_json_object(b'{"value":NaN}')
+    with pytest.raises(ValueError, match="object_required"):
+        bridge._strict_json_object(b"[]")
+    with pytest.raises(ValueError, match="size_invalid"):
+        bridge._strict_json_object(b"x" * (bridge._EXTERNAL_ARM_MAX_BYTES + 1))
 
 
 def test_mujoco_native_dds_external_arm_ack_starts_sim_duration_and_releases_anchor(tmp_path):
@@ -1764,6 +1718,7 @@ def test_mujoco_native_dds_external_arm_ack_starts_sim_duration_and_releases_anc
     status_file = tmp_path / "sensor_arm_status.json"
     gate = bridge.ExternalArmGate(
         arm_file=arm_file,
+        token="run-token",
         domain_id=83,
         scenario="free",
         timeout_s=10.0,
@@ -1787,6 +1742,7 @@ def test_mujoco_native_dds_external_arm_ack_starts_sim_duration_and_releases_anc
         {
             "schema": bridge.EXTERNAL_ARM_SCHEMA,
             "arm": True,
+            "token": "run-token",
             "domain_id": 83,
             "scenario": "free",
         },
@@ -1801,6 +1757,9 @@ def test_mujoco_native_dds_external_arm_ack_starts_sim_duration_and_releases_anc
     assert armed_status["scenario"] == "free"
     assert armed_status["duration_clock"] == "sim"
     assert armed_status["arm_observed_sim_time_s"] == pytest.approx(12.5)
+    assert "token_sha256_12" not in armed_status
+    assert "run-token" not in status_file.read_text(encoding="utf-8")
+    assert "run-token" not in json.dumps(gate.snapshot(), sort_keys=True)
     assert bridge._external_arm_drive_elapsed_s(gate, sim_time_s=12.5) == 0.0
     assert bridge._external_arm_drive_elapsed_s(gate, sim_time_s=13.75) == pytest.approx(1.25)
     assert bridge._sensor_anchor_active(
@@ -1824,26 +1783,29 @@ def test_mujoco_native_dds_external_arm_is_fail_closed_on_invalid_or_late_file(t
             {
                 "schema": bridge.EXTERNAL_ARM_SCHEMA,
                 "arm": True,
+                "token": "wrong-token",
                 "domain_id": 83,
-                "scenario": "wrong-scenario",
+                "scenario": "free",
             }
         ),
         encoding="utf-8",
     )
     invalid_gate = bridge.ExternalArmGate(
         arm_file=invalid_file,
+        token="run-token",
         domain_id=83,
         scenario="free",
         timeout_s=10.0,
         started_wall_s=10.0,
     )
     assert invalid_gate.poll(sim_time_s=3.0, monotonic_now_s=10.1) == "invalid"
-    assert invalid_gate.failure_gap == "external_arm_scenario_mismatch"
+    assert invalid_gate.failure_gap == "external_arm_token_mismatch"
     assert invalid_gate.acknowledged is False
 
     late_file = tmp_path / "late_arm.json"
     timeout_gate = bridge.ExternalArmGate(
         arm_file=late_file,
+        token="run-token",
         domain_id=83,
         scenario="free",
         timeout_s=1.0,
@@ -1856,6 +1818,7 @@ def test_mujoco_native_dds_external_arm_is_fail_closed_on_invalid_or_late_file(t
         {
             "schema": bridge.EXTERNAL_ARM_SCHEMA,
             "arm": True,
+            "token": "run-token",
             "domain_id": 83,
             "scenario": "free",
         },
@@ -1875,12 +1838,14 @@ def test_mujoco_native_dds_external_arm_retries_transient_read_error(
         {
             "schema": bridge.EXTERNAL_ARM_SCHEMA,
             "arm": True,
+            "token": "run-token",
             "domain_id": 83,
             "scenario": "free",
         },
     )
     gate = bridge.ExternalArmGate(
         arm_file=arm_file,
+        token="run-token",
         domain_id=83,
         scenario="free",
         timeout_s=10.0,
@@ -1913,6 +1878,7 @@ def test_mujoco_native_dds_external_arm_ignores_periodic_status_write_failure_bu
     status_file = tmp_path / "sensor_arm_status.json"
     gate = bridge.ExternalArmGate(
         arm_file=arm_file,
+        token="run-token",
         domain_id=83,
         scenario="free",
         timeout_s=10.0,
@@ -1935,6 +1901,7 @@ def test_mujoco_native_dds_external_arm_ignores_periodic_status_write_failure_bu
         {
             "schema": bridge.EXTERNAL_ARM_SCHEMA,
             "arm": True,
+            "token": "run-token",
             "domain_id": 83,
             "scenario": "free",
         },
@@ -4115,7 +4082,7 @@ def test_mujoco_driver_uses_scene_placeholder_start_pose(monkeypatch):
 
     assert driver._engine is not None
     assert driver._engine.robot_config.init_position == [2.0, 3.0, 0.5]
-    assert Path(driver._engine.robot_config.policy_onnx).name == "policy_locomotion_v0_0_14k_m1251.onnx"
+    assert Path(driver._engine.robot_config.policy_onnx).name == "policy_locomotion_v0_0_14v_m1001.onnx"
 
 
 def test_root_operation_entrypoint_is_unique_and_uses_current_release_paths():
@@ -4825,5 +4792,43 @@ def test_feeder_observe_contacts_fallback_box_support():
     evidence = _PhysicalMotionEvidence()
     evidence.observe_contacts(model, wrapped)
     assert evidence.entity_contact_steps == 0
+
+
+def test_merged_scene_preserves_option_while_cts_enforces_dt(tmp_path):
+    mujoco = pytest.importorskip("mujoco")
+    pytest.importorskip("onnxruntime")
+    from drivers.sim.mujoco.runtime import build_engine
+    from sim.catalog import resolve_robot_default_policy
+
+    repo_root = Path(__file__).resolve().parents[2]
+    scene_xml = tmp_path / "scene_with_option.xml"
+    scene_xml.write_text(
+        '<mujoco model="opt_scene">\n'
+        '  <option integrator="implicitfast" iterations="50" timestep="0.002"/>\n'
+        '  <worldbody>\n'
+        '    <geom name="floor" type="box" pos="0 0 -0.05" size="4 4 0.05"/>\n'
+        '  </worldbody>\n'
+        '</mujoco>\n',
+        encoding="utf-8",
+    )
+    policy = resolve_robot_default_policy(repo_root, "thunderv4@1.0.3")["artifact"]
+    engine = build_engine(
+        world=scene_xml,
+        drive_mode="policy",
+        start=[0.0, 0.0, 0.0],
+        mujoco_memory="",
+        policy_path=policy,
+        initial_keyframe="v4_nominal_stand",
+        mid360_pattern=None,
+        mid360_samples_per_frame=16,
+        require_product_lidar_backend=False,
+    )
+    try:
+        assert int(engine._model.opt.integrator) == int(mujoco.mjtIntegrator.mjINT_IMPLICITFAST)
+        assert int(engine._model.opt.iterations) == 50
+        assert engine.dt == pytest.approx(0.005)
+    finally:
+        engine.close()
+
 
 

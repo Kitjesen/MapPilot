@@ -20,7 +20,7 @@ python D:\inovxio\brain\lingtu\sim\packages\robots\doso\thunder_v4\tools\check_t
 Collision primitives are physically enabled but transparent by default. For a
 geometry-debug XML, add `--show-collisions` to either generator command.
 
-Generated hardware contract (V5-aligned for `v0.0.14k m1251`):
+Generated hardware contract (V5-aligned for `v0.0.14v m1001`):
 
 - total modeled mass: `49.1521 kg`
 - free floating `base_link`

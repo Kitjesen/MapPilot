@@ -1,14 +1,14 @@
-# Thunder V4 Locomotion Policy (`v0.0.14k m1251`, CTS MoE package)
+# Thunder V4 Locomotion Policy (`v0.0.14v m1001`, CTS MoE package)
 
 `thunderv4_cts_moe@1.0.0` is the only current Thunder controller package. The
 robot package's `defaults.controller` selects it; ordinary and stair sessions
-inherit that default. All use `policy/policy_locomotion_v0_0_14k_m1251.onnx` with
-`policy/policy_v0_0_14k_m1251_manifest.json` and the `thunderv4_cts_moe` adapter plugin.
+inherit that default. All use `policy/policy_locomotion_v0_0_14v_m1001.onnx` with
+`policy/policy_v0_0_14v_m1001_manifest.json` and the `thunderv4_cts_moe` adapter plugin.
 The `stairs_up` and `stairs_down` profile names are aliases of that same model
 for navigation requests. A YAML anchor declares the artifact and manifest once;
 these names do not select a different locomotion policy.
 
-The default model (`v0.0.14k m1251`, RS04/RS02 48V motor physics) accepts `obs: N x 530`
+The default model (`v0.0.14v m1001`, RS04/RS02 48V motor physics) accepts `obs: N x 530`
 (ten 53-dim frames stacked frame-major, oldest first) and returns `actions: N x 16`
 (`position_scale=[0.125,0.25,0.25]` on `[hip,thigh,calf]`, `velocity_scale=5.0` on wheels,
 `kp=[90,90,90,0]`, `kd=[6.93,6.93,6.93,1.0]`, RS04 DCMotor envelope `120 Nm` plateau /

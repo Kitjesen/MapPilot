@@ -319,12 +319,12 @@ def test_frame_major_single_obs_v0_0_13v_loads_and_matches_contract():
     np.testing.assert_array_equal(torques, [120.0] * 12 + [17.0] * 4)
 
 
-def test_frame_major_single_obs_v0_0_14k_loads_and_matches_contract():
+def test_frame_major_single_obs_v0_0_14v_loads_and_matches_contract():
     pytest.importorskip("onnxruntime")
     from sim.runtime.control.policy_loader import load_policy
 
     root = Path(__file__).resolve().parents[2]
-    onnx_path = root / "sim/packages/controllers/doso/thunder_v4/cts_moe/policy/policy_locomotion_v0_0_14k_m1251.onnx"
+    onnx_path = root / "sim/packages/controllers/doso/thunder_v4/cts_moe/policy/policy_locomotion_v0_0_14v_m1001.onnx"
     pol = load_policy(str(onnx_path))
     assert isinstance(pol, CtsPolicy)
     assert pol._single_input_name == "obs"

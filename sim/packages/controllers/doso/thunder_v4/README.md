@@ -12,8 +12,8 @@ robot package selects it through `defaults.controller`; current ordinary and
 stair sessions inherit that default. Sessions that explicitly set
 `controller: null` still disable control.
 
-The selected model is `cts_moe/policy/policy_locomotion_v0_0_14k_m1251.onnx`, described by
-`cts_moe/policy/policy_v0_0_14k_m1251_manifest.json`, with adapter plugin
+The selected model is `cts_moe/policy/policy_locomotion_v0_0_14v_m1001.onnx`, described by
+`cts_moe/policy/policy_v0_0_14v_m1001_manifest.json`, with adapter plugin
 `thunderv4_cts_moe`. It accepts `obs[1,530]` (ten 53-dim frames stacked oldest first,
 frame-major), produces 16 actions (`position_scale=[0.125,0.25,0.25]` for `[hip,thigh,calf]`,
 `velocity_scale=5.0` for wheels), and runs inference at 50 Hz with a 200 Hz low-level loop.

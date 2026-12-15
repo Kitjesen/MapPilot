@@ -2,7 +2,7 @@ schema: lingtu.sim.controller-package.v1
 id: thunderv4_cts_moe
 version: 1.0.0
 kind: controller
-description: Thunder locomotion v0.0.14k m1251 student (RS04/RS02 48V physics) for Thunder ordinary terrain
+description: Thunder locomotion v0.0.14v m1001 student (RS04/RS02 48V physics) for Thunder ordinary terrain
   and stairs; offline MuJoCo benchmark verified, hardware qualification pending.
 adapter:
   plugin: thunderv4_cts_moe
@@ -10,8 +10,8 @@ adapter:
 policy:
   runtime: onnxruntime
   <<: &cts_policy
-    artifact: policy/policy_locomotion_v0_0_14k_m1251.onnx
-    manifest: policy/policy_v0_0_14k_m1251_manifest.json
+    artifact: policy/policy_locomotion_v0_0_14v_m1001.onnx
+    manifest: policy/policy_v0_0_14v_m1001_manifest.json
   profiles:
     stairs_up: *cts_policy
     stairs_down: *cts_policy
