@@ -109,6 +109,70 @@ class DinoEncoder:
         """Return a normalized 384-D CLS descriptor for one person crop."""
         return self.encode_batch([crop_bgr])[0]
 
+    def encode_with_patches(
+        self,
+        crop_bgr: np.ndarray,
+        fg_mask: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return normalized CLS vector and foreground-selected `(K, D)` spatial patch tokens."""
+        with self._inference_lock:
+            if crop_bgr.ndim != 3 or crop_bgr.shape[2] != 3 or crop_bgr.size == 0:
+                raise ValueError("DINO requires a nonempty BGR crop")
+            self.load_model()
+            if self._model is None:
+                raise RuntimeError("Spatial patch extraction requires Transformers DINO backend")
+            import torch
+            from PIL import Image
+
+            pixels = self._preprocess(crop_bgr)
+            with torch.inference_mode():
+                output = self._model(pixel_values=torch.from_numpy(pixels).to(self._model.device))
+                sequence = getattr(output, "last_hidden_state", None)
+                if sequence is None or sequence.ndim != 3 or sequence.shape[0] < 1:
+                    raise RuntimeError("DINO model returned no patch sequence")
+                seq_np = sequence[0].float().cpu().numpy()
+
+            grid_side = max(1, int(self.input_size) // 16)
+            n_spatial = grid_side * grid_side
+            if seq_np.shape[0] < 1 + n_spatial:
+                raise RuntimeError(
+                    f"DINO token sequence too short ({seq_np.shape[0]} < {1 + n_spatial})"
+                )
+
+            cls_vec = np.asarray(seq_np[0], dtype=np.float32)
+            cls_norm = float(np.linalg.norm(cls_vec))
+            if not np.isfinite(cls_vec).all() or cls_norm <= 0.0:
+                raise RuntimeError("DINO produced an invalid CLS descriptor")
+            cls_vec = cls_vec / cls_norm
+
+            spatial = np.asarray(seq_np[-n_spatial:], dtype=np.float32)
+            keep_mask: np.ndarray | None = None
+            if fg_mask is not None:
+                mask_arr = np.asarray(fg_mask)
+                if mask_arr.shape[:2] != crop_bgr.shape[:2]:
+                    raise ValueError("fg_mask shape must match crop_bgr height and width")
+                mask_u8 = (mask_arr > 0).astype(np.uint8) * 255
+                down = Image.fromarray(mask_u8).resize((grid_side, grid_side), Image.Resampling.BOX)
+                cov = (np.asarray(down, dtype=np.float32) / 255.0).reshape(-1)
+                selected = cov >= 0.25
+                if int(np.count_nonzero(selected)) >= 4:
+                    keep_mask = selected
+
+            if keep_mask is None:
+                r0 = int(round(0.2 * grid_side))
+                r1 = max(r0 + 1, int(round(0.8 * grid_side)))
+                central = np.zeros((grid_side, grid_side), dtype=bool)
+                central[r0:r1, r0:r1] = True
+                keep_mask = central.reshape(-1)
+
+            kept = spatial[keep_mask] if np.any(keep_mask) else spatial
+            norms = np.linalg.norm(kept, axis=1, keepdims=True)
+            valid = np.isfinite(kept).all(axis=1) & (norms[:, 0] > 1e-8)
+            if not np.any(valid):
+                return cls_vec, np.empty((0, spatial.shape[1]), dtype=np.float32)
+            kept = (kept[valid] / norms[valid]).astype(np.float32, copy=False)
+            return cls_vec, np.ascontiguousarray(kept)
+
     def encode_batch(self, crops_bgr: list[np.ndarray]) -> list[np.ndarray]:
         """Return normalized descriptors while batching the Transformers forward pass."""
         with self._inference_lock:

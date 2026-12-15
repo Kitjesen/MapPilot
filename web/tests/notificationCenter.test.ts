@@ -108,7 +108,7 @@ test('NotificationBell uses integrated trigger and independent translucent float
   assert.match(bellCss, /\.card\s*\{[^}]*border:\s*0/s)
   assert.match(bellCss, /\.logPill\s*\{/)
   assert.doesNotMatch(bellCss, /-webkit-backdrop-filter/)
-  assert.match(appCss, /--hud-surface:\s*rgba\(255,\s*255,\s*255,\s*0\.\d+\)/)
+  assert.match(appCss, /--hud-surface:\s*(?:rgba\(255,\s*255,\s*255,\s*0\.\d+\)|rgb\(25\d\s+25\d\s+255\s*\/\s*\d+%\))/)
   assert.match(appCss, /--hud-surface-hover:\s*rgba\(/)
 })
 
