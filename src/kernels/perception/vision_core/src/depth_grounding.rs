@@ -1039,6 +1039,188 @@ pub fn project_view_candidates(
         .collect())
 }
 
+fn backproject_rect_5x5<D: Fn(usize) -> f64>(
+    depth_at: &D,
+    h: usize,
+    w: usize,
+    rect: [isize; 4],
+    fx: f64,
+    fy: f64,
+    cx: f64,
+    cy: f64,
+    mat: &[f64; 16],
+    scale: f64,
+) -> Option<Vec<[f64; 3]>> {
+    let [x0, y0, x1, y1] = rect;
+    if x0 < 0 || y0 < 0 || x1 < x0 || y1 < y0 || (x1 as usize) >= w || (y1 as usize) >= h {
+        return None;
+    }
+    let mut us = [0usize; 5];
+    let mut vs = [0usize; 5];
+    for k in 0..5 {
+        let frac = (k as f64) * 0.25;
+        us[k] = ((x0 as f64) + frac * ((x1 - x0) as f64)).round_ties_even() as usize;
+        vs[k] = ((y0 as f64) + frac * ((y1 - y0) as f64)).round_ties_even() as usize;
+    }
+    let mut uniq_u: Vec<usize> = us.to_vec();
+    uniq_u.sort_unstable();
+    uniq_u.dedup();
+    let mut uniq_v: Vec<usize> = vs.to_vec();
+    uniq_v.sort_unstable();
+    uniq_v.dedup();
+
+    let inv_fx = 1.0 / fx;
+    let inv_fy = 1.0 / fy;
+    let mut world = Vec::with_capacity(uniq_v.len() * uniq_u.len());
+    for &vv in &uniq_v {
+        let row_off = vv * w;
+        let ry = ((vv as f64) - cy) * inv_fy;
+        for &uu in &uniq_u {
+            let z = depth_at(row_off + uu) * scale;
+            if z.is_finite() && z > 0.0 {
+                let px = ((uu as f64) - cx) * inv_fx * z;
+                let py = ry * z;
+                world.push([
+                    px * mat[0] + py * mat[1] + z * mat[2] + mat[3],
+                    px * mat[4] + py * mat[5] + z * mat[6] + mat[7],
+                    px * mat[8] + py * mat[9] + z * mat[10] + mat[11],
+                ]);
+            }
+        }
+    }
+    Some(world)
+}
+
+#[allow(clippy::type_complexity)]
+pub fn sample_surface_patches_core<D: Fn(usize) -> f64>(
+    depth_at: &D,
+    h: usize,
+    w: usize,
+    scale: f64,
+    intrinsics: [f64; 4],
+    mat: &[f64; 16],
+    bounds: (f64, f64),
+    boxes: &[[i64; 4]],
+) -> Vec<Option<(Vec<[f64; 3]>, Vec<[f64; 3]>, f64)>> {
+    let [fx, fy, cx, cy] = intrinsics;
+    if h == 0 || w == 0 || fx <= 0.0 || fy <= 0.0 {
+        return vec![None; boxes.len()];
+    }
+    let (lo, hi) = bounds;
+    let cam_t = [mat[3], mat[7], mat[11]];
+    let cam_fwd = [mat[2], mat[6], mat[10]];
+    let mut out = Vec::with_capacity(boxes.len());
+
+    for &b in boxes {
+        let [x, y, right, bottom] = [b[0] as isize, b[1] as isize, b[2] as isize, b[3] as isize];
+        let bw = right - x;
+        let bh = bottom - y;
+        let left = ((x as f64) + (bw as f64) / 3.0).round_ties_even() as isize;
+        let right_c = ((x as f64) + (2.0 * bw as f64) / 3.0).round_ties_even() as isize;
+        let top = ((y as f64) + (bh as f64) / 3.0).round_ties_even() as isize;
+        let end = ((y as f64) + (2.0 * bh as f64) / 3.0).round_ties_even() as isize;
+
+        let Some(points) = backproject_rect_5x5(
+            depth_at, h, w, [left, top, right_c, end], fx, fy, cx, cy, mat, scale,
+        ) else {
+            out.push(None);
+            continue;
+        };
+        if points.is_empty() {
+            out.push(None);
+            continue;
+        }
+        let mut zs = Vec::with_capacity(points.len());
+        let mut z_min = f64::INFINITY;
+        let mut z_max = f64::NEG_INFINITY;
+        for pt in &points {
+            let zv = (pt[0] - cam_t[0]) * cam_fwd[0]
+                + (pt[1] - cam_t[1]) * cam_fwd[1]
+                + (pt[2] - cam_t[2]) * cam_fwd[2];
+            z_min = z_min.min(zv);
+            z_max = z_max.max(zv);
+            zs.push(zv);
+        }
+        if z_min < lo || z_max > hi {
+            out.push(None);
+            continue;
+        }
+
+        let mut nearby = Vec::new();
+        if points.len() == 25 {
+            let candidates = [
+                [
+                    left,
+                    ((bottom as f64) + (bh as f64) * 0.15).round_ties_even() as isize,
+                    right_c,
+                    ((bottom as f64) + (bh as f64) * 0.45).round_ties_even() as isize,
+                ],
+                [left - bw, top, right_c - bw, end],
+                [left + bw, top, right_c + bw, end],
+            ];
+            for cand in candidates {
+                if let Some(patch) =
+                    backproject_rect_5x5(depth_at, h, w, cand, fx, fy, cx, cy, mat, scale)
+                {
+                    if patch.len() == 25 {
+                        nearby = patch;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let margin = 0.05 + 0.02 * median_f64(&mut zs);
+        out.push(Some((points, nearby, margin)));
+    }
+    out
+}
+
+#[cfg(feature = "extension-module")]
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+pub fn sample_surface_patches<'py>(
+    py: Python<'py>,
+    depth: &Bound<'py, PyAny>,
+    scale: f64,
+    intrinsics: [f64; 4],
+    map_from_camera: &Bound<'py, PyAny>,
+    bounds: (f64, f64),
+    boxes: Vec<[i64; 4]>,
+) -> PyResult<Vec<Option<(Py<PyAny>, Py<PyAny>, f64)>>> {
+    if boxes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some((h, w)) = depth_2d_dims(depth)? else {
+        return Ok((0..boxes.len()).map(|_| None).collect());
+    };
+    let pose = valid_mat4(&read_f64_vec(map_from_camera)?)
+        .ok_or_else(|| PyValueError::new_err("expected a calibrated camera pose"))?;
+    let raw = dispatch_depth_roi!(py, depth, h, w, (0, h, 0, w), 1.0, getter => {
+        sample_surface_patches_core(&getter, h, w, scale, intrinsics, &pose, bounds, &boxes)
+    });
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        match item {
+            None => out.push(None),
+            Some((pts, nearby, margin)) => {
+                let mut p_flat = Vec::with_capacity(pts.len() * 3);
+                for p in &pts {
+                    p_flat.extend_from_slice(p);
+                }
+                let mut n_flat = Vec::with_capacity(nearby.len() * 3);
+                for p in &nearby {
+                    n_flat.extend_from_slice(p);
+                }
+                let p_arr = make_f64_array2(py, pts.len(), 3, &p_flat)?;
+                let n_arr = make_f64_array2(py, nearby.len(), 3, &n_flat)?;
+                out.push(Some((p_arr, n_arr, margin)));
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1171,5 +1353,32 @@ mod tests {
         )
         .unwrap();
         assert!((n_res.0[0] - 4.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn sample_surface_patches_extracts_target_and_nearby() {
+        let (h, w) = (240usize, 320usize);
+        let depth = vec![2.0_f64; h * w];
+        let mat = [
+            0.0, 0.0, 1.0, 0.0,
+            -1.0, 0.0, 0.0, 0.0,
+            0.0, -1.0, 0.0, 0.87,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let res = sample_surface_patches_core(
+            &|i| depth[i],
+            h,
+            w,
+            1.0,
+            [260.0, 260.0, 160.0, 120.0],
+            &mat,
+            (0.25, 5.0),
+            &[[114, 94, 146, 140], [10, 220, 40, 238]],
+        );
+        let (pts, nearby, margin) = res[0].as_ref().expect("in-bounds cup box must sample");
+        assert_eq!(pts.len(), 25);
+        assert_eq!(nearby.len(), 25);
+        assert!((margin - (0.05 + 0.02 * 2.0)).abs() < 1e-9);
+        assert_eq!(res.len(), 2);
     }
 }

@@ -909,8 +909,7 @@ class _GroundingMixin:
                 box = image_bbox(list(bounds), width, height)
                 objects.append(FrameObject(target, float(lm.get("conf", 0.5) or 0.5), box))
 
-        for item in objects:
-            item.measure(bgr, camera)
+        FrameObject.measure_many(objects, bgr, camera)
         with self._visual_search_lock:
             changed, reviews = self._scene_memory.observe_frame(
                 objects, camera, ts=obs.source_ts, sequence=obs.sequence, source_generation=obs.source_generation,

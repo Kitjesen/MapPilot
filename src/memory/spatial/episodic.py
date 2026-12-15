@@ -59,6 +59,26 @@ class SiteEvent:
                 review["observed_ts"], review["observed_sequence"], key, review.get("box"), observer,
             )
 
+    @classmethod
+    def from_snapshot(cls, snap: Any) -> Iterator[SiteEvent]:
+        """Yield SiteEvents directly from a ViewSnapshot without building metadata dicts."""
+        visit = snap.visit
+        key = (snap.session_id, snap.source_generation, visit[0], visit[1]) if visit else None
+        ts, seq = snap.ts, snap.sequence
+        sid = snap.snapshot_id
+        observer = (snap.x, snap.y, snap.z)
+        for obj in snap.regions:
+            yield cls(
+                sid, ts, seq, obj.site, obj.target.label, obj.colour,
+                tuple(obj.target.position), "seen", ts, seq, key, obj.box, observer,
+            )
+        for review in snap.reviews:
+            yield cls(
+                sid, ts, seq, review["site"], review["label"], review.get("colour", ""),
+                tuple(review["object_position"]), review["state"],
+                review["observed_ts"], review["observed_sequence"], key, review.get("box"), observer,
+            )
+
 
 def in_time_range(clock: tuple[float, int], relative: str, pivot: tuple[float, int] | None) -> bool:
     """Use the capture sequence to order multiple frames in one clock tick."""

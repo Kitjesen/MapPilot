@@ -876,4 +876,75 @@ def test_relations_chinese_alias_and_mcp_parity() -> None:
     assert any(r["predicate"] == "on" and r["status"] == "ended" for r in mcp_res["relations"])
 
 
+# Rust and Python paths match on sample_many, extract_frame_relations, frontier ranking, and as_of relation slicing.
+def test_rust_py_kernels_and_incremental_as_of_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from decision.semantic_navigation.active_viewpoints import MemorySiteHint, score_frontiers_with_memory
+    from decision.semantic_navigation.scene_memory import FrameObject, OnlineSceneMemory
+    from memory.spatial.relations import LocatedEntity, extract_frame_relations
+    from memory.spatial.visibility import DepthView
+
+    depth = np.full((240, 320), 2.0, dtype=np.float32)
+    K = np.array([[260.0, 0.0, 160.0], [0.0, 260.0, 120.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    cam = DepthView(depth, 1.0, K, np.eye(4, dtype=np.float64), (0.25, 5.0))
+    boxes = [(114, 94, 146, 140), (170, 94, 202, 140)]
+
+    ents = [
+        LocatedEntity("s_desk", "desk", (0.0, 0.0, 0.71), (1.0, 0.6, 0.08)),
+        LocatedEntity("s_cup_l", "cup", (-0.14, 0.02, 0.81), (0.12, 0.12, 0.12)),
+        LocatedEntity("s_cup_r", "cup", (0.24, 0.02, 0.81), (0.12, 0.12, 0.12)),
+    ]
+    frontiers = [
+        {"id": "f_blk", "x": 0.0, "y": -1.2, "score": 0.80},
+        {"id": "f_esc", "x": 0.0, "y": 1.2, "score": 0.65},
+    ]
+    hints = [MemorySiteHint("s_cup", "cup", (0.0, 0.0, 0.8), "blocked", 15.0, blocked_observer_poses=((0.0, -1.5),))]
+
+    monkeypatch.delenv("LINGTU_VISION_CORE_DISABLE", raising=False)
+    rs_surfs = cam.sample_many(boxes)
+    rs_rels = extract_frame_relations(ents, "snap_01", 10.0, observer_yaw=math.pi / 2.0)
+    rs_rank = score_frontiers_with_memory(frontiers, hints, "cup", support_positions=((2.0, 0.0),))
+
+    monkeypatch.setenv("LINGTU_VISION_CORE_DISABLE", "1")
+    py_surfs = cam.sample_many(boxes)
+    py_rels = extract_frame_relations(ents, "snap_01", 10.0, observer_yaw=math.pi / 2.0)
+    py_rank = score_frontiers_with_memory(frontiers, hints, "cup", support_positions=((2.0, 0.0),))
+
+    for rs_s, py_s in zip(rs_surfs, py_surfs):
+        assert rs_s is not None and py_s is not None
+        assert np.allclose(rs_s.points, py_s.points, atol=1e-6)
+        assert np.allclose(rs_s.nearby, py_s.nearby, atol=1e-6)
+        assert abs(rs_s.margin_m - py_s.margin_m) < 1e-6
+    assert [r.to_dict() for r in rs_rels] == [r.to_dict() for r in py_rels]
+    assert rs_rank == py_rank
+
+    monkeypatch.delenv("LINGTU_VISION_CORE_DISABLE", raising=False)
+    mem = OnlineSceneMemory()
+    mem.bind_context(("b1", "map-a", 1))
+    desk = _obj("s_desk", "desk", (0.0, 0.0, 0.71), box=(10, 120, 300, 220))
+    cup = _obj("s_cup", "cup", (-0.10, 0.02, 0.81), colour="red", box=(60, 80, 110, 130))
+    cup.lab_hist = np.linspace(0.01, 0.05, 48, dtype=np.float32)
+    cup.patches = np.ones((4, 10), dtype=np.float32) * 0.25
+    restored = FrameObject.from_region(cup.saved_region(with_depth=False))
+    assert restored.lab_hist is None and restored.patches is None
+    restored_full = FrameObject.from_region(cup.saved_region(with_depth=True))
+    assert restored_full.lab_hist is not None and np.allclose(restored_full.lab_hist, cup.lab_hist, atol=1e-3)
+    assert restored_full.patches is not None and np.allclose(restored_full.patches, cup.patches, atol=1e-3)
+
+    mem.record_snapshot(_solid_frame(), 0.0, -1.0, 1.1, math.pi / 2.0, labels=("desk", "cup"),
+                        ts=100.0, sequence=1, objects=(desk.target, cup.target), regions=(desk, cup), changed=True)
+    mem.record_snapshot(_solid_frame(), 0.0, -1.0, 1.1, math.pi / 2.0, labels=("desk", "cup"),
+                        ts=110.0, sequence=2, objects=(desk.target, cup.target), regions=(desk, cup), changed=False)
+    mem.record_snapshot(_solid_frame((90, 90, 90)), 0.0, -1.0, 1.1, math.pi / 2.0, labels=(), ts=120.0, sequence=3,
+                        reviews=({"label": "cup", "object_position": list(cup.target.position),
+                                  "observed_ts": 100.0, "observed_sequence": 1, "state": "clear",
+                                  "samples": {"through": 25}, "site": "s_cup", "colour": "red",
+                                  "box": [60, 80, 110, 130]},),
+                        changed=True)
+    assert len(mem.query_relations(label="cup")) == 1
+    at_105 = mem.query_relations(label="cup", as_of=105.0)[0]
+    assert at_105["status"] == "active" and at_105["support_snapshots"] == ["snap_01"] and at_105["last_ts"] == 100.0
+    at_120 = mem.query_relations(label="cup", as_of=120.0)[0]
+    assert at_120["status"] == "ended" and len(at_120["support_snapshots"]) == 2
+
+
 

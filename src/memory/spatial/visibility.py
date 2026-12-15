@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -12,6 +13,7 @@ from kernels.perception.vision_core.loader import is_vision_core_disabled, load_
 from runtime.msgs.scene import BELIEF_SIGMA_BASE, BELIEF_SIGMA_DEPTH_COEFF
 
 _measure_surfaces = load_vision_fn("measure_surfaces", None)
+_sample_surface_patches = load_vision_fn("sample_surface_patches", None)
 
 
 def _status(counts: dict[str, int]) -> str:
@@ -116,6 +118,29 @@ class DepthView:
     map_from_camera: np.ndarray
     bounds: tuple[float, float]
 
+    def sample_many(self, boxes: Sequence[tuple[int, int, int, int]]) -> list[Surface | None]:
+        """Batch-sample surface patches and nearby reference patches across boxes in one pass."""
+        if not boxes:
+            return []
+        if not is_vision_core_disabled() and _sample_surface_patches is not None:
+            k = self.intrinsics
+            raw = _sample_surface_patches(
+                self.depth,
+                float(self.scale),
+                [float(k[0, 0]), float(k[1, 1]), float(k[0, 2]), float(k[1, 2])],
+                self.map_from_camera,
+                (float(self.bounds[0]), float(self.bounds[1])),
+                [[int(b[0]), int(b[1]), int(b[2]), int(b[3])] for b in boxes],
+            )
+            observer = tuple(float(v) for v in self.map_from_camera[:3, 3])
+            return [
+                None
+                if item is None
+                else Surface(item[0], item[1], float(item[2]), observer=observer)
+                for item in raw
+            ]
+        return [self.sample(box) for box in boxes]
+
     def sample(self, box: tuple[int, int, int, int]) -> Surface | None:
         """Sample a visible surface and one complete reference patch outside its box."""
         x, y, right, bottom = box
@@ -124,6 +149,11 @@ class DepthView:
         lo, hi = self.bounds
 
         top, end = round(y + height / 3), round(y + 2 * height / 3)
+        img_h, img_w = self.depth.shape[:2]
+        if not (0 <= left <= right < img_w and 0 <= top <= end < img_h):
+            raise ValueError("reference patch must lie inside the depth image")
+        if not is_vision_core_disabled() and _sample_surface_patches is not None:
+            return self.sample_many([box])[0]
         points = reference_points(
             self.depth, self.intrinsics, self.map_from_camera, (left, top, right, end), scale=self.scale
         )

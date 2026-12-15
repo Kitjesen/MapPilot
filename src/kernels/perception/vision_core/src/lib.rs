@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod appearance;
 pub mod bpu_postprocess;
 pub mod byte_tracker;
 pub mod depth_grounding;
@@ -75,6 +76,7 @@ fn lingtu_vision_core(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRes
     m.add_function(wrap_pyfunction!(scene_graph::dbscan_regions_3d, m)?)?;
     m.add_function(wrap_pyfunction!(scene_graph::compute_spatial_relations_3d, m)?)?;
     m.add_function(wrap_pyfunction!(scene_graph::compute_spatial_relations_objects, m)?)?;
+    m.add_function(wrap_pyfunction!(scene_graph::extract_frame_relations_3d, m)?)?;
     m.add_class::<scene_graph::PySpatialRelation>()?;
     m.add_function(wrap_pyfunction!(structural_mesh::build_structural_glb, m)?)?;
     m.add_function(wrap_pyfunction!(structural_mesh::build_structural_glb_from_pcd, m)?)?;
@@ -102,6 +104,7 @@ fn lingtu_vision_core(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRes
     m.add_function(wrap_pyfunction!(depth_grounding::project_visual_point_coords, m)?)?;
     m.add_function(wrap_pyfunction!(depth_grounding::project_bbox_target_coords, m)?)?;
     m.add_function(wrap_pyfunction!(depth_grounding::project_view_candidates, m)?)?;
+    m.add_function(wrap_pyfunction!(depth_grounding::sample_surface_patches, m)?)?;
     m.add_function(wrap_pyfunction!(topdown_render::render_topdown_minimap, m)?)?;
     m.add_function(wrap_pyfunction!(topdown_render::render_semantic_topdown_map, m)?)?;
     m.add_function(wrap_pyfunction!(topdown_render::annotate_som_bgr, m)?)?;
@@ -116,6 +119,10 @@ fn lingtu_vision_core(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRes
     m.add_function(wrap_pyfunction!(patch_match::patch_mnn_similarity, m)?)?;
     m.add_function(wrap_pyfunction!(patch_match::patch_mnn_batch, m)?)?;
     m.add_function(wrap_pyfunction!(patch_match::score_nbv_ring, m)?)?;
+    m.add_function(wrap_pyfunction!(patch_match::score_frontiers_memory, m)?)?;
+    m.add_function(wrap_pyfunction!(appearance::extract_crop_appearance, m)?)?;
+    m.add_function(wrap_pyfunction!(appearance::extract_crop_appearances_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(appearance::extract_crop_features, m)?)?;
     Ok(())
 }
 

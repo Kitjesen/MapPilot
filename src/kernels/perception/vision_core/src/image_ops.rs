@@ -16,12 +16,12 @@ use crate::py_array::{
 
 /// Exact 15-bit BT.601 BGR -> grayscale conversion matching OpenCV `COLOR_BGR2GRAY`.
 #[inline]
-fn bgr_to_gray_u8(b: u8, g: u8, r: u8) -> u8 {
+pub(crate) fn bgr_to_gray_u8(b: u8, g: u8, r: u8) -> u8 {
     ((3735_u32 * b as u32 + 19235_u32 * g as u32 + 9798_u32 * r as u32 + 16384_u32) >> 15) as u8
 }
 
 #[inline]
-fn reflect_101(idx: isize, len: usize) -> usize {
+pub(crate) fn reflect_101(idx: isize, len: usize) -> usize {
     if len <= 1 {
         return 0;
     }
