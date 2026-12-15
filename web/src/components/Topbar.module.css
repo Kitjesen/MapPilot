@@ -827,6 +827,26 @@
   }
 }
 
+@media (max-width: 480px) {
+  .dockContent {
+    flex-wrap: nowrap;
+    gap: 2px;
+  }
+
+  .pageButton {
+    justify-content: center;
+    width: 34px;
+    padding-inline: 0;
+    gap: 0;
+    font-size: 0;
+  }
+
+  .connectionTrigger,
+  .controlBadge { padding-inline: 4px; }
+
+  .right { gap: 1px; }
+}
+
 @media (max-width: 360px) {
   .estop {
     position: absolute;

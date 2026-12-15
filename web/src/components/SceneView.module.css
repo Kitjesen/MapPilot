@@ -5784,13 +5784,19 @@
   .hudNotices { width: calc(100% - 98px); }
 }
 
-@media (max-height: 600px) {
+@media (min-width: 521px) and (max-height: 600px) {
+  .spatialRail, .hudLayout:has(.centerTelemetry[data-expanded]) ~ .spatialRail {
+    bottom: 14px;
+  }
+}
+
+/* A second column would cover the robot label on short phones. */
+@media (max-height: 600px), (max-width: 520px) and (max-height: 805px) {
   .spatialRail, .hudLayout:has(.centerTelemetry[data-expanded]) ~ .spatialRail {
     display: flex;
     flex-direction: row;
     align-items: flex-end;
     top: auto;
-    bottom: 14px;
     transform: none;
     max-height: calc(100% - 134px);
     gap: 5px;
