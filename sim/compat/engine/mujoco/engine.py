@@ -289,8 +289,22 @@ class MuJoCoEngine(SimEngine):
                     resolve_scene_asset_paths(scene_root, Path(xml_path))
                     scene_asset = scene_root.find("asset")
                     robot_asset = robot_root.find("asset")
+                    scene_option = scene_root.find("option")
                     scene_size = scene_root.find("size")
                     scene_visual = scene_root.find("visual")
+                    if scene_option is not None:
+                        robot_option = robot_root.find("option")
+                        if robot_option is not None:
+                            opt_index = list(robot_root).index(robot_option)
+                            robot_root.remove(robot_option)
+                            robot_root.insert(opt_index, copy.deepcopy(scene_option))
+                        else:
+                            insert_at = 0
+                            for idx, child in enumerate(list(robot_root)):
+                                if child.tag == "compiler":
+                                    insert_at = idx + 1
+                                    break
+                            robot_root.insert(insert_at, copy.deepcopy(scene_option))
                     if scene_size is not None and robot_root.find("size") is None:
                         insert_at = 0
                         for idx, child in enumerate(list(robot_root)):

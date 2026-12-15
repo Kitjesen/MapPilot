@@ -9,6 +9,13 @@ from typing import Any
 from runtime.yaml_helpers import load_yaml
 
 _SYSTEM_CONFIG_ROOT = Path(__file__).resolve().parents[3] / "config" / "system"
+_MODE_CACHE: dict[Path, tuple[tuple[int, int], ModeSpec]] = {}
+_PROFILE_CACHE: dict[tuple[str, Path], tuple[tuple[tuple[str, int, int], ...], ProfileSpec]] = {}
+
+
+def _file_sig(path: Path) -> tuple[int, int]:
+    st = path.stat()
+    return (st.st_mtime_ns, st.st_size)
 
 
 @dataclass(frozen=True)
@@ -37,8 +44,19 @@ class ModeSpec:
 
 def load_profile(name: str, *, config_root: Path = _SYSTEM_CONFIG_ROOT) -> ProfileSpec:
     clean = str(name or "standard").strip().lower()
-    raw = _load_profile_chain(clean, config_root / "profiles", seen=set())
-    return ProfileSpec(
+    profiles_dir = config_root / "profiles"
+    cache_key = (clean, profiles_dir)
+    cached = _PROFILE_CACHE.get(cache_key)
+    if cached is not None:
+        sig, spec = cached
+        try:
+            if all(_file_sig(Path(p)) == (mtime, size) for p, mtime, size in sig):
+                return spec
+        except OSError:
+            pass
+    paths: list[Path] = []
+    raw = _load_profile_chain(clean, profiles_dir, seen=set(), paths=paths)
+    spec = ProfileSpec(
         name=str(raw["name"]),
         summary=str(raw.get("summary") or ""),
         default_mode=str(raw.get("default_mode") or "teleop_avoid"),
@@ -48,15 +66,26 @@ def load_profile(name: str, *, config_root: Path = _SYSTEM_CONFIG_ROOT) -> Profi
         topics=tuple(raw["topics"]),
         capabilities=tuple(raw["capabilities"]),
     )
+    try:
+        sig = tuple((str(p), *_file_sig(p)) for p in paths)
+        _PROFILE_CACHE[cache_key] = (sig, spec)
+    except OSError:
+        pass
+    return spec
 
 
 def load_mode(name: str, *, config_root: Path = _SYSTEM_CONFIG_ROOT) -> ModeSpec:
     clean = str(name or "").strip().lower()
     path = config_root / "modes" / f"{clean}.yaml"
-    if not path.is_file():
-        raise ValueError(f"unknown runtime mode: {name!r}")
+    try:
+        sig = _file_sig(path)
+    except OSError as exc:
+        raise ValueError(f"unknown runtime mode: {name!r}") from exc
+    cached = _MODE_CACHE.get(path)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
     data = load_yaml(path)
-    return ModeSpec(
+    spec = ModeSpec(
         name=str(data["name"]),
         summary=str(data.get("summary") or ""),
         session_mode=str(data["session_mode"]),
@@ -66,19 +95,31 @@ def load_mode(name: str, *, config_root: Path = _SYSTEM_CONFIG_ROOT) -> ModeSpec
         requires_map=bool(data.get("requires_map", False)),
         map_save_allowed=bool(data.get("map_save_allowed", False)),
     )
+    _MODE_CACHE[path] = (sig, spec)
+    return spec
 
 
-def _load_profile_chain(name: str, profiles_dir: Path, *, seen: set[str]) -> dict[str, Any]:
+def _load_profile_chain(
+    name: str,
+    profiles_dir: Path,
+    *,
+    seen: set[str],
+    paths: list[Path] | None = None,
+) -> dict[str, Any]:
     if name in seen:
         raise ValueError(f"cyclic profile inheritance involving {name!r}")
     seen.add(name)
     path = profiles_dir / f"{name}.yaml"
     if not path.is_file():
         raise ValueError(f"unknown hardware profile: {name!r}")
+    if paths is not None:
+        paths.append(path)
     data = dict(load_yaml(path))
     host = dict(data.get("host") or {})
     if data.get("extends"):
-        base = _load_profile_chain(str(data["extends"]).strip().lower(), profiles_dir, seen=seen)
+        base = _load_profile_chain(
+            str(data["extends"]).strip().lower(), profiles_dir, seen=seen, paths=paths
+        )
         processes = list(dict.fromkeys([*base["processes"], *list(data.get("processes_add") or ())]))
         optional = list(dict.fromkeys([*base["optional_processes"], *list(data.get("optional_processes_add") or ())]))
         topics = list(dict.fromkeys([*base["topics"], *list(data.get("topics_add") or ())]))

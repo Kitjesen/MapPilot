@@ -139,6 +139,17 @@ if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
         unified_profile="debug"
         unified_profile_args=()
     fi
+    if [ "${unified_profile}" = "release" ]; then
+        if [ "$(uname -m)" = "aarch64" ] \
+            && [ "${LINGTU_RUST_TARGET_CPU:-native}" != "off" ] \
+            && [[ "${RUSTFLAGS:-}" != *"target-cpu="* ]]; then
+            export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-cpu=${LINGTU_RUST_TARGET_CPU:-native}"
+        fi
+        if [ -z "${CARGO_PROFILE_RELEASE_LTO:-}" ] && [ "${LINGTU_RELEASE_LTO:-thin}" != "off" ]; then
+            export CARGO_PROFILE_RELEASE_LTO="${LINGTU_RELEASE_LTO:-thin}"
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-${LINGTU_RELEASE_CGU:-4}}"
+        fi
+    fi
     if [ -f "${REPO}/Cargo.toml" ]; then
         # shellcheck disable=SC1091
         ROOT="${REPO}" source "${REPO}/scripts/build/cargo_fast.sh"
@@ -148,6 +159,7 @@ if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
     if command -v cargo >/dev/null 2>&1 && [ -f "${REPO}/Cargo.toml" ]; then
         rust_pkgs=()
         rust_bins=()
+        rust_extra_args=()
         for build_script in "${NATIVE_BUILD_SCRIPTS[@]}"; do
             case "${build_script}" in
                 scripts/build/build_slam_core.sh)
@@ -173,6 +185,10 @@ if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
                 scripts/build/build_driver.sh)
                     rust_pkgs+=(-p lingtu_motion_core_rs -p lingtu_zenoh_bus)
                     rust_bins+=(--bin lingtu_driver)
+                    if [ "${BACKEND}" = "go2" ]; then
+                        export LINGTU_UNITREE_SDK2_PREFIX="${LINGTU_UNITREE_SDK2_PREFIX:-/opt/unitree_robotics}"
+                        rust_extra_args+=(--features lingtu_motion_core_rs/go2)
+                    fi
                     ;;
                 scripts/build/build_livox_sdk2_stream.sh)
                     rust_pkgs+=(-p lingtu_livox_lidar -p lingtu_zenoh_bus)
@@ -209,6 +225,7 @@ if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
                 ${unified_profile_args[@]+"${unified_profile_args[@]}"} \
                 "${LINGTU_CARGO_COMMON_ARGS[@]}" \
                 "${rust_pkgs[@]}" \
+                ${rust_extra_args[@]+"${rust_extra_args[@]}"} \
                 --lib \
                 ${rust_bins[@]+"${rust_bins[@]}"}
             unified_rust_ok=1

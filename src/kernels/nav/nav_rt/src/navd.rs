@@ -1327,7 +1327,11 @@ impl NavdConfig {
         Mppi3dConfig {
             max_speed_mps: max_speed,
             min_speed_mps: self.min_speed_mps.clamp(0.02, max_speed),
-            max_lateral_mps: (0.65 * max_speed).clamp(0.28, 0.42),
+            max_lateral_mps: if max_speed >= 0.20 {
+                (0.65 * max_speed).clamp(0.22, 0.42).min(max_speed)
+            } else {
+                0.0
+            },
             max_accel_mps2: self.max_accel_mps2.clamp(0.25, 4.0),
             max_yaw_rate_rad_s: self.max_yaw_rate_rad_s.clamp(0.20, 2.5),
             max_yaw_accel_rad_s2: self.max_yaw_accel_rad_s2.clamp(0.5, 6.0),
@@ -1677,6 +1681,49 @@ impl<'a> ExecutionGrid<'a> {
         self.grid.occupancy[idx] == 0 && f64::from(self.grid.terrain_cost[idx]) <= self.limit
     }
 
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        self.cell(x, y).is_some()
+    }
+
+    /// Return `pos` if its cell is free, otherwise snap to the nearest free cell center
+    /// within `max_cells` Euclidean distance while preserving `pos[2]`.
+    pub fn snap_free_near(&self, pos: [f64; 3], max_cells: isize) -> Option<[f64; 3]> {
+        let (cx, cy) = self.cell(pos[0], pos[1])?;
+        let w = self.grid.info.width as usize;
+        let h = self.grid.info.height as usize;
+        if self.is_free(cy * w + cx) {
+            return Some(pos);
+        }
+        let max_d2 = max_cells * max_cells;
+        let mut best: Option<(isize, usize, usize)> = None;
+        for dy in -max_cells..=max_cells {
+            for dx in -max_cells..=max_cells {
+                let d2 = dx * dx + dy * dy;
+                if d2 == 0 || d2 > max_d2 {
+                    continue;
+                }
+                let nx = cx as isize + dx;
+                let ny = cy as isize + dy;
+                if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
+                    continue;
+                }
+                let (ux, uy) = (nx as usize, ny as usize);
+                if self.is_free(uy * w + ux) && best.is_none_or(|b| d2 < b.0) {
+                    best = Some((d2, ux, uy));
+                }
+            }
+        }
+        let (_, bx, by) = best?;
+        let res = f64::from(self.grid.info.resolution);
+        let ox = self.grid.info.origin.position.x;
+        let oy = self.grid.info.origin.position.y;
+        Some([
+            ox + (bx as f64 + 0.5) * res,
+            oy + (by as f64 + 0.5) * res,
+            pos[2],
+        ])
+    }
+
     fn cell(&self, x: f64, y: f64) -> Option<(usize, usize)> {
         let info = &self.grid.info;
         let col = ((x - info.origin.position.x) / f64::from(info.resolution)).floor();
@@ -1959,7 +2006,7 @@ impl PathTracker {
         flat
     }
 
-    /// Monotonically advance `cursor` to the closest upcoming polyline segment in XY.
+    /// Monotonically advance `cursor` to the closest upcoming polyline segment in 3D.
     pub fn project_cursor(&mut self, pose_pos: [f64; 3], waypoint_reached_m: f64) -> [f64; 3] {
         if self.waypoints.len() <= 1 {
             return pose_pos;
@@ -1973,19 +2020,21 @@ impl PathTracker {
             let b = self.waypoints[i + 1];
             let abx = b[0] - a[0];
             let aby = b[1] - a[1];
-            let len_sq = abx * abx + aby * aby;
+            let abz = b[2] - a[2];
+            let len_sq = abx * abx + aby * aby + abz * abz;
             let t = if len_sq > 1e-12 {
-                (((pose_pos[0] - a[0]) * abx + (pose_pos[1] - a[1]) * aby) / len_sq)
+                (((pose_pos[0] - a[0]) * abx
+                    + (pose_pos[1] - a[1]) * aby
+                    + (pose_pos[2] - a[2]) * abz)
+                    / len_sq)
                     .clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let cand = [
-                a[0] + t * abx,
-                a[1] + t * aby,
-                a[2] + t * (b[2] - a[2]),
-            ];
-            let d_sq = (cand[0] - pose_pos[0]).powi(2) + (cand[1] - pose_pos[1]).powi(2);
+            let cand = [a[0] + t * abx, a[1] + t * aby, a[2] + t * abz];
+            let dz = cand[2] - pose_pos[2];
+            let d_sq =
+                (cand[0] - pose_pos[0]).powi(2) + (cand[1] - pose_pos[1]).powi(2) + 4.0 * dz * dz;
             if d_sq < best_d_sq - 1e-9 {
                 best_d_sq = d_sq;
                 best_seg = i;
@@ -1996,7 +2045,8 @@ impl PathTracker {
         while self.cursor + 1 < self.waypoints.len() {
             let wp = self.waypoints[self.cursor];
             let d = (wp[0] - pose_pos[0]).hypot(wp[1] - pose_pos[1]);
-            if d <= waypoint_reached_m.max(0.2) {
+            let dz = (wp[2] - pose_pos[2]).abs();
+            if d <= waypoint_reached_m.max(0.2) && dz <= 0.45 {
                 self.cursor += 1;
             } else {
                 break;

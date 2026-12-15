@@ -70,7 +70,7 @@ def test_nav_rt_cargo_builds_inspection_core_into_navd() -> None:
 def test_linux_endpoint_build_script_runs_inspection_core_cargo_tests() -> None:
     script = _read(BUILD_SCRIPT)
 
-    assert "cargo build -p lingtu_nav_client -p lingtu_inspection_core_rs --lib" in script
+    assert "cargo build -p lingtu_nav_rt -p lingtu_nav_client -p lingtu_inspection_core_rs" in script
     assert "cargo test -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_inspection_core_rs" in script
     assert "lingtu_inspection" in script
 

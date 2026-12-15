@@ -41,7 +41,8 @@ export function FollowSelectionCard({ task }: { task: FollowTaskRef }) {
         setError('')
         setView(next)
         setSelected(value => value || (next.candidates?.some(candidate => candidate.target_id === next.suggested_target_id
-          && candidate.kind === 'person') ? next.suggested_target_id! : ''))
+          && (next.review_state === 'unavailable' ? candidate.kind !== 'non_person' : candidate.kind === 'person'))
+          ? next.suggested_target_id! : ''))
         if (!next.found || next.terminal || next.confirmation_required === false) return
       } catch (failure) {
         if (!live) return
@@ -88,7 +89,7 @@ export function FollowSelectionCard({ task }: { task: FollowTaskRef }) {
         原始候选 <span>{candidates.length}</span></button>
       <button type="button" aria-pressed={comparison === 'filtered'} disabled={!selectable}
         onClick={() => { setComparison('filtered'); setInspected('') }}>过滤结果 <span>{selectable ? retained.length : '…'}</span></button>
-      <span className={styles.reviewCount}>{reviewed ? `已排除 ${excluded.length}` : unreviewed ? '未经模型审核' : '正在核验'}</span>
+      <span className={styles.reviewCount}>{reviewed ? `已排除 ${excluded.length}` : unreviewed ? '手动确认' : '正在核验'}</span>
     </div>}
     {view?.image && view.width && view.height ? <div className={styles.frame} style={{ aspectRatio: `${view.width} / ${view.height}` }}>
       <img src={view.image} alt="机器人相机中的候选人员" width={view.width} height={view.height} />
@@ -128,6 +129,6 @@ export function FollowSelectionCard({ task }: { task: FollowTaskRef }) {
       }}><RotateCw size={13} />刷新画面</button>
     </footer>}
     {(error || (pending && selectable && comparison === 'original') || (pending && unreviewed) || (reviewed && !retained.some(item => item.kind === 'person'))) &&
-      <p role="status">{error || (pending && selectable && comparison === 'original' ? '请切回过滤结果确认' : unreviewed ? '未经模型审核' : '暂未确认可跟随的人员')}</p>}
+      <p role="status">{error || (pending && selectable && comparison === 'original' ? '请切回过滤结果确认' : unreviewed ? '请手动确认人员' : '暂未确认可跟随的人员')}</p>}
   </section>
 }

@@ -403,26 +403,26 @@ class SceneGraphBuilder:
             return []
 
         edges: list[dict] = []
-        seen_pairs: set = set()
+        seen_pairs: set[tuple[int, int]] = set()
+        room_centers = np.array([r.center[:2] for r in rooms], dtype=np.float64)
+        room_ids = [r.room_id for r in rooms]
 
-        # Strategy 1: Door-mediated connectivity
+        # Strategy 1: Door-mediated connectivity (vectorized door x room distances)
         door_objects = [
             obj for obj in self.objects.values() if any(kw in obj.label.lower() for kw in self.DOOR_KEYWORDS)
         ]
-
-        for door in door_objects:
-            door_pos = door.position[:2]
-            distances = []
-            for room in rooms:
-                dist = float(np.linalg.norm(door_pos - room.center))
-                distances.append((room.room_id, dist))
-            distances.sort(key=lambda x: x[1])
-
-            if len(distances) >= 2:
-                r1, d1 = distances[0]
-                r2, d2 = distances[1]
-                if r1 != r2 and d2 < REGION_CLUSTER_RADIUS * 2.0:
-                    pair = (min(r1, r2), max(r1, r2))
+        if door_objects:
+            door_pos = np.array([d.position[:2] for d in door_objects], dtype=np.float64)
+            door_dists = np.linalg.norm(door_pos[:, None, :] - room_centers[None, :, :], axis=2)
+            max_door_d2 = REGION_CLUSTER_RADIUS * 2.0
+            for idx, door in enumerate(door_objects):
+                row = door_dists[idx]
+                order = np.argsort(row)[:2]
+                i1, i2 = int(order[0]), int(order[1])
+                r1, d1 = room_ids[i1], float(row[i1])
+                r2, d2 = room_ids[i2], float(row[i2])
+                if r1 != r2 and d2 < max_door_d2:
+                    pair = (r1, r2) if r1 < r2 else (r2, r1)
                     if pair not in seen_pairs:
                         seen_pairs.add(pair)
                         edges.append(
@@ -439,25 +439,34 @@ class SceneGraphBuilder:
                             }
                         )
 
+        # Pairwise room distances shared by Strategy 2 & Strategy 3
+        room_dists = np.linalg.norm(room_centers[:, None, :] - room_centers[None, :, :], axis=2)
+
         # Strategy 2: Proximity connectivity
-        PROXIMITY_THRESHOLD = REGION_CLUSTER_RADIUS * 1.8
-        for i, r1 in enumerate(rooms):
-            for r2 in rooms[i + 1 :]:
-                pair = (min(r1.room_id, r2.room_id), max(r1.room_id, r2.room_id))
+        proximity_threshold = REGION_CLUSTER_RADIUS * 1.8
+        n_rooms = len(rooms)
+        for i in range(n_rooms):
+            r1 = rooms[i]
+            for j in range(i + 1, n_rooms):
+                r2 = rooms[j]
+                pair = (r1.room_id, r2.room_id) if r1.room_id < r2.room_id else (r2.room_id, r1.room_id)
                 if pair in seen_pairs:
                     continue
-                dist = float(np.linalg.norm(r1.center - r2.center))
-                if dist < PROXIMITY_THRESHOLD:
-                    boundary_objs = 0
-                    midpoint = (r1.center + r2.center) / 2.0
-                    for oid in list(r1.object_ids) + list(r2.object_ids):
+                dist = float(room_dists[i, j])
+                if dist < proximity_threshold:
+                    midpoint = 0.5 * (room_centers[i] + room_centers[j])
+                    limit_sq = (dist * 0.6) ** 2
+                    has_boundary = False
+                    for oid in (*r1.object_ids, *r2.object_ids):
                         obj = self.objects.get(oid)
                         if obj is None:
                             continue
-                        d_to_mid = float(np.linalg.norm(obj.position[:2] - midpoint))
-                        if d_to_mid < dist * 0.6:
-                            boundary_objs += 1
-                    if boundary_objs > 0:
+                        dx = float(obj.position[0]) - float(midpoint[0])
+                        dy = float(obj.position[1]) - float(midpoint[1])
+                        if dx * dx + dy * dy < limit_sq:
+                            has_boundary = True
+                            break
+                    if has_boundary:
                         seen_pairs.add(pair)
                         edges.append(
                             {
@@ -469,18 +478,18 @@ class SceneGraphBuilder:
                         )
 
         # Strategy 3: Passage-mediated connectivity
-        for room in rooms:
-            is_passage = any(kw in room.name.lower() for kw in self.PASSAGE_KEYWORDS)
-            if not is_passage:
+        passage_threshold = REGION_CLUSTER_RADIUS * 2.5
+        for i, room in enumerate(rooms):
+            if not any(kw in room.name.lower() for kw in self.PASSAGE_KEYWORDS):
                 continue
-            for other in rooms:
-                if other.room_id == room.room_id:
+            for j, other in enumerate(rooms):
+                if i == j:
                     continue
-                pair = (min(room.room_id, other.room_id), max(room.room_id, other.room_id))
+                pair = (room.room_id, other.room_id) if room.room_id < other.room_id else (other.room_id, room.room_id)
                 if pair in seen_pairs:
                     continue
-                dist = float(np.linalg.norm(room.center - other.center))
-                if dist < REGION_CLUSTER_RADIUS * 2.5:
+                dist = float(room_dists[i, j])
+                if dist < passage_threshold:
                     seen_pairs.add(pair)
                     edges.append(
                         {
@@ -503,25 +512,25 @@ class SceneGraphBuilder:
         door_kw = {"door", "gate", "entrance", "exit", "门", "出口", "入口"}
         door_objects = [obj for obj in self.objects.values() if any(kw in obj.label.lower() for kw in door_kw)]
 
-        room_centers = {r.room_id: r.center for r in rooms}
+        room_centers_arr = np.array([r.center[:2] for r in rooms], dtype=np.float64)
+        room_ids = [r.room_id for r in rooms]
 
-        for door in door_objects:
-            door_pos = door.position[:2]
-            near_rooms = []
-            for room in rooms:
-                dist = float(np.linalg.norm(door_pos - room.center))
-                near_rooms.append((room.room_id, dist))
-            near_rooms.sort(key=lambda x: x[1])
-
-            if len(near_rooms) >= 1:
-                closest_rid, closest_dist = near_rooms[0]
-                has_second = len(near_rooms) >= 2 and near_rooms[1][1] < REGION_CLUSTER_RADIUS * 2.0
+        if door_objects:
+            door_pos_arr = np.array([d.position[:2] for d in door_objects], dtype=np.float64)
+            door_dists = np.linalg.norm(door_pos_arr[:, None, :] - room_centers_arr[None, :, :], axis=2)
+            for idx, door in enumerate(door_objects):
+                row = door_dists[idx]
+                order = np.argsort(row)
+                c0 = int(order[0])
+                closest_rid = room_ids[c0]
+                closest_dist = float(row[c0])
+                has_second = len(order) >= 2 and float(row[int(order[1])]) < REGION_CLUSTER_RADIUS * 2.0
                 if not has_second and closest_dist < REGION_CLUSTER_RADIUS * 1.5:
-                    direction = door_pos - room_centers[closest_rid]
-                    dnorm = float(np.linalg.norm(direction))
+                    direction = door_pos_arr[idx] - room_centers_arr[c0]
+                    dnorm = math.hypot(float(direction[0]), float(direction[1]))
                     if dnorm > 0.5:
                         direction = direction / dnorm
-                        frontier_pos = door_pos + direction * 2.0
+                        frontier_pos = door_pos_arr[idx] + direction * 2.0
                         frontiers.append(
                             {
                                 "position": {
@@ -539,51 +548,46 @@ class SceneGraphBuilder:
                             }
                         )
 
-        for room in rooms:
+        too_close_sq = (REGION_CLUSTER_RADIUS * 0.8) ** 2
+        n_sectors = 4
+        sector_scale = n_sectors / (2.0 * math.pi)
+        sector_angles = [(s_idx + 0.5) * (2.0 * math.pi / n_sectors) - math.pi for s_idx in range(n_sectors)]
+        sector_dirs = [(math.cos(a), math.sin(a)) for a in sector_angles]
+
+        for r_idx, room in enumerate(rooms):
             if len(room.object_ids) < 3:
                 continue
-            obj_positions = []
-            for oid in room.object_ids:
-                obj = self.objects.get(oid)
-                if obj is not None:
-                    obj_positions.append(obj.position[:2])
+            obj_positions = [self.objects[oid].position[:2] for oid in room.object_ids if oid in self.objects]
             if len(obj_positions) < 3:
                 continue
 
-            positions = np.array(obj_positions)
+            positions = np.asarray(obj_positions, dtype=np.float64)
             centroid = positions.mean(axis=0)
+            angles = np.arctan2(positions[:, 1] - centroid[1], positions[:, 0] - centroid[0])
+            sectors = np.floor((angles + math.pi) * sector_scale).astype(np.int64) % n_sectors
+            sector_counts = np.bincount(sectors, minlength=n_sectors)
 
-            n_sectors = 4
-            sector_counts = [0] * n_sectors
-            for p in positions:
-                angle = math.atan2(p[1] - centroid[1], p[0] - centroid[0])
-                sector = int((angle + math.pi) / (2 * math.pi) * n_sectors) % n_sectors
-                sector_counts[sector] += 1
-
-            total = sum(sector_counts)
-            for s_idx, cnt in enumerate(sector_counts):
-                if cnt == 0 and total >= 3:
-                    angle = (s_idx + 0.5) * (2 * math.pi / n_sectors) - math.pi
-                    direction = np.array([math.cos(angle), math.sin(angle)])
-                    frontier_pos = centroid + direction * REGION_CLUSTER_RADIUS
-
-                    too_close = any(
-                        float(np.linalg.norm(frontier_pos - r.center)) < REGION_CLUSTER_RADIUS * 0.8
-                        for r in rooms
-                        if r.room_id != room.room_id
-                    )
-                    if too_close:
-                        continue
+            for s_idx in range(n_sectors):
+                if sector_counts[s_idx] == 0:
+                    dx, dy = sector_dirs[s_idx]
+                    fx = float(centroid[0]) + dx * REGION_CLUSTER_RADIUS
+                    fy = float(centroid[1]) + dy * REGION_CLUSTER_RADIUS
+                    if len(rooms) > 1:
+                        dxy = room_centers_arr - np.array([fx, fy])
+                        sq = dxy[:, 0] * dxy[:, 0] + dxy[:, 1] * dxy[:, 1]
+                        sq[r_idx] = too_close_sq + 1.0
+                        if bool(np.any(sq < too_close_sq)):
+                            continue
 
                     frontiers.append(
                         {
                             "position": {
-                                "x": round(float(frontier_pos[0]), 2),
-                                "y": round(float(frontier_pos[1]), 2),
+                                "x": round(fx, 2),
+                                "y": round(fy, 2),
                             },
                             "direction": {
-                                "dx": round(float(direction[0]), 2),
-                                "dy": round(float(direction[1]), 2),
+                                "dx": round(dx, 2),
+                                "dy": round(dy, 2),
                             },
                             "nearest_room_id": room.room_id,
                             "mediator": "",
@@ -670,14 +674,16 @@ class SceneGraphBuilder:
         if not rooms:
             return views
 
-        room_centers = [r.center for r in rooms]
+        unassigned = [v for v in views if v.room_id < 0]
+        if not unassigned:
+            return views
+        room_centers = np.array([r.center[:2] for r in rooms], dtype=np.float64)
         room_ids = [r.room_id for r in rooms]
-        for v in views:
-            if v.room_id >= 0:
-                continue
-            pos2d = v.position[:2]
-            dists = [float(np.linalg.norm(pos2d - c)) for c in room_centers]
-            best_idx = int(np.argmin(dists))
+        view_pos = np.array([v.position[:2] for v in unassigned], dtype=np.float64)
+        diff = view_pos[:, None, :] - room_centers[None, :, :]
+        sq_dists = diff[:, :, 0] * diff[:, :, 0] + diff[:, :, 1] * diff[:, :, 1]
+        best_indices = np.argmin(sq_dists, axis=1).tolist()
+        for v, best_idx in zip(unassigned, best_indices):
             v.room_id = room_ids[best_idx]
         return views
 
@@ -692,16 +698,40 @@ class SceneGraphBuilder:
         """Build SG-Nav style subgraph summaries for rooms/groups/views."""
         subgraphs: list[dict] = []
 
+        # O(Rooms + Relations) intra-room relation counting instead of O(Rooms * Relations).
+        room_rel_counts: dict[int, int] = {r.room_id: 0 for r in rooms}
+        room_by_oid: dict[int, int] = {}
+        overlapping = False
+        for room in rooms:
+            rid = room.room_id
+            for oid in room.object_ids:
+                prev = room_by_oid.get(oid)
+                if prev is not None and prev != rid:
+                    overlapping = True
+                    break
+                room_by_oid[oid] = rid
+            if overlapping:
+                break
+
+        if not overlapping:
+            for rel in relations_list:
+                r_s = room_by_oid.get(rel.get("subject_id"))
+                if r_s is not None and r_s == room_by_oid.get(rel.get("object_id")):
+                    room_rel_counts[r_s] += 1
+        else:
+            rooms_by_oid: dict[int, set[int]] = {}
+            for room in rooms:
+                for oid in room.object_ids:
+                    rooms_by_oid.setdefault(oid, set()).add(room.room_id)
+            for rel in relations_list:
+                rs = rooms_by_oid.get(rel.get("subject_id"))
+                ro = rooms_by_oid.get(rel.get("object_id"))
+                if rs and ro:
+                    for rid in rs & ro:
+                        room_rel_counts[rid] += 1
+
         for room in rooms:
             labels = [objects_by_id[oid].label for oid in room.object_ids if oid in objects_by_id]
-            object_set = set(room.object_ids)
-            relation_count = 0
-            for rel in relations_list:
-                sid = rel.get("subject_id")
-                oid = rel.get("object_id")
-                if sid in object_set and oid in object_set:
-                    relation_count += 1
-
             subgraphs.append(
                 {
                     "subgraph_id": f"room_{room.room_id}",
@@ -713,7 +743,7 @@ class SceneGraphBuilder:
                     },
                     "object_ids": room.object_ids,
                     "object_labels": labels[:12],
-                    "relation_count": relation_count,
+                    "relation_count": room_rel_counts[room.room_id],
                 }
             )
 
@@ -769,11 +799,12 @@ def _dbscan_regions_3d(
         return [-1] * n
 
     adj: list[list[int]] = [[i] for i in range(n)]
-    for i in range(n):
-        for j in range(i + 1, n):
-            if float(np.linalg.norm(pos_arr[i] - pos_arr[j])) <= eps:
-                adj[i].append(j)
-                adj[j].append(i)
+    diff = pos_arr[:, None, :] - pos_arr[None, :, :]
+    sq_dists = np.einsum("ijk,ijk->ij", diff, diff)
+    ii, jj = np.where(np.triu(sq_dists <= eps * eps, k=1))
+    for i_idx, j_idx in zip(ii.tolist(), jj.tolist()):
+        adj[i_idx].append(j_idx)
+        adj[j_idx].append(i_idx)
 
     is_core = [len(nbrs) >= min_samples for nbrs in adj]
     labels = [-2] * n

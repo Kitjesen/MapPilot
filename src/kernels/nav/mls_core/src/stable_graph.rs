@@ -4,7 +4,10 @@ use std::sync::Arc;
 use crate::{Edge, GraphConfig, Node, RegionBounds, SurfaceCell, SurfaceGraph, SurfaceMap};
 
 use crate::adjacency::AdjacencySpec;
-use crate::edges::{build_graph, build_graph_with_cache_occupied, LocalWallSeed};
+use crate::edges::{
+    build_graph, build_graph_with_cache_occupied, build_graph_with_cache_occupied_metric,
+    LocalWallSeed,
+};
 use crate::fast_grid::{
     fast_map_with_capacity, fast_set_with_capacity, ColumnGrid, FastHashMap, FastHashSet,
 };
@@ -957,6 +960,9 @@ impl IncrementalGraph {
         region: RegionBounds,
         config: GraphConfig,
         occupied_sorted: &[SurfaceCell],
+        occupied_z: &[f32],
+        metric_step_limit_m: f32,
+        resolution: f64,
         clearance_cells: i32,
         wall_source: Option<WallSeedSource<'_>>,
     ) -> (GraphRepairReport, GraphPatchDelta, Option<LocalWallUpdate>) {
@@ -1151,6 +1157,22 @@ impl IncrementalGraph {
             config,
             Some(&mut delta),
         );
+        let has_metric = !occupied_z.is_empty() && metric_step_limit_m > 0.0;
+        let local_surface_z = has_metric.then(|| {
+            crate::state::compute_surface_z_for_slice(
+                &local_cells,
+                occupied_sorted,
+                occupied_z,
+                resolution,
+            )
+        }).flatten();
+        let wall_context_z = if has_metric {
+            wall_context_cells.as_deref().and_then(|ctx| {
+                crate::state::compute_surface_z_for_slice(ctx, occupied_sorted, occupied_z, resolution)
+            })
+        } else {
+            None
+        };
         let empty_overlay = fast_map_with_capacity::<SurfaceCell, f32>(0);
         let (repair, local_wall) = {
             let wall_seed_ref =
@@ -1192,14 +1214,31 @@ impl IncrementalGraph {
                 wall_seed_ref.as_ref(),
                 Some(&mut delta),
                 false,
+                local_surface_z.as_deref(),
+                wall_context_z.as_deref(),
+                metric_step_limit_m,
+                resolution,
             )
         };
         if repair.global_fallback {
             let all_cells = crate::state::sorted_graph_cells(surface);
+            let all_sz = has_metric
+                .then(|| {
+                    crate::state::compute_surface_z_for_slice(
+                        &all_cells,
+                        occupied_sorted,
+                        occupied_z,
+                        resolution,
+                    )
+                })
+                .flatten();
             let full_occ =
                 (!occupied_sorted.is_empty()).then(|| ColumnGrid::from_sorted_z(occupied_sorted));
-            let rebuilt = build_graph_with_cache_occupied(
+            let rebuilt = build_graph_with_cache_occupied_metric(
                 all_cells,
+                all_sz,
+                metric_step_limit_m,
+                resolution,
                 config,
                 &[],
                 full_occ.as_ref().map(|grid| (grid, clearance_cells)),

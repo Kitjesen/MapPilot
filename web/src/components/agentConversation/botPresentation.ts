@@ -19,7 +19,7 @@ export const BOT_ACTIVITIES = {
 } as const
 export type BotActivity = keyof typeof BOT_ACTIVITIES
 
-const SEARCH_TOOLS = new Set(['web_search', 'skills_list', 'search_conversation_history', 'list_mcp_connections', 'list_mcp_resources', 'query_memory', 'list_saved_maps'])
+const SEARCH_TOOLS = new Set(['web_search', 'skills_list', 'search_conversation_history', 'list_mcp_connections', 'list_mcp_resources', 'query_memory', 'plan_search', 'list_saved_maps'])
 const READ_TOOLS = new Set(['web_extract', 'read_mcp_resource', 'read_mcp_prompt', 'get_mcp_prompt', 'read_assistant_memory', 'read_conversation_turn', 'inspect_saved_map', 'view_saved_map', 'read_robot_sensor', 'inspect_lidar', 'inspect_navigation', 'capture_camera', 'view_live_camera'])
 const CODE_TOOLS = new Set(['run_python', 'preview_map_edits'])
 const CONTROL_TOOLS = new Set(['navigate_to', 'navigate_to_object', 'navigate_to_deg', 'find_object', 'detect_object', 'save_map_copy', 'set_navigation_region', 'save_inspection_point'])

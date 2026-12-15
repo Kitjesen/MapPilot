@@ -67,7 +67,7 @@ export function MapView({
   useEffect(() => {
     let active = true
     void api.fetchAppCapabilities().then(result => {
-      if (active) setManagementAvailable(result.features.map_management === true)
+      if (active) setManagementAvailable(result?.features?.map_management === true)
     }, () => { if (active) setManagementAvailable(false) })
     return () => { active = false }
   }, [session?.product_session_id])
@@ -399,7 +399,8 @@ export function MapView({
       </div>}
       <div className={styles.mapWorkspace}>
         <aside id="saved-map-library" className={styles.library} aria-label="地图库">
-          <MapGallery key={previewRefresh} open entries={entries} selectedMap={selectedMap} saves={saves}
+          <MapGallery open entries={entries} selectedMap={selectedMap} saves={saves}
+            refreshToken={previewRefresh}
             loading={loading} error={error} readOnly={observe} onSelect={selectMap}
             onRename={handleRename} onDelete={handleDelete}
             onRefresh={() => { void refreshMapsAndPreview(); void saves.load() }}

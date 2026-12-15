@@ -11,7 +11,7 @@ def test_packaged_aliases_preserve_baselines_and_select_cts_separately():
     assert resolve_policy("4998") == POLICIES / "policy_4998.onnx"
     assert resolve_policy("1119") == POLICIES / "policy_1119.onnx"
     assert resolve_policy("cts_moe") == (
-        ROOT / "sim/packages/controllers/doso/thunder_v4/cts_moe/policy/policy_locomotion_v0_0_13v_m1001.onnx"
+        ROOT / "sim/packages/controllers/doso/thunder_v4/cts_moe/policy/policy_locomotion_v0_0_14v_m1001.onnx"
     )
 
 
@@ -29,7 +29,7 @@ def test_stair_sessions_use_v39_without_switching_models(session):
     controller = resolved.control_plan["controllers"][0]
     assert controller["adapter"]["plugin"] == "thunderv4_cts_moe"
     policy = controller["policy"]
-    assert policy["artifact"].endswith("policy_locomotion_v0_0_13v_m1001.onnx")
+    assert policy["artifact"].endswith("policy_locomotion_v0_0_14v_m1001.onnx")
     for direction in ("stairs_up", "stairs_down"):
         assert policy["profiles"][direction] == {
             "artifact": policy["artifact"], "manifest": policy["manifest"],

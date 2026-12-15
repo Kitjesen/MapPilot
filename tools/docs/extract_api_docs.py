@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import re
 import sys
 from pathlib import Path
 
@@ -210,6 +211,52 @@ def generate_mcp_tools_md(skills: list[dict]) -> str:
 # ── TASK 2: Extract Gateway REST routes ─────────────────────────────────
 
 _HTTP_ROUTE_METHODS = frozenset({"get", "post", "put", "delete", "patch"})
+_RUST_GATEWAY_ROUTES = REPO_ROOT / "src" / "kernels" / "gateway" / "gateway_rt" / "src" / "routes" / "mod.rs"
+_RUST_METHOD_CALL_RE = re.compile(r"\b(get|post|put|delete|patch|any)\s*\(\s*([A-Za-z0-9_:]+)\s*\)")
+
+
+def _routes_from_rust_gateway() -> list[dict]:
+    """Extract Axum HTTP/WS routes registered in `lingtu_gateway`."""
+    if not _RUST_GATEWAY_ROUTES.is_file():
+        return []
+    text = _RUST_GATEWAY_ROUTES.read_text(encoding="utf-8")
+    rel_path = _RUST_GATEWAY_ROUTES.relative_to(REPO_ROOT).as_posix()
+    routes: list[dict] = []
+    pos = 0
+    while True:
+        idx = text.find(".route(", pos)
+        if idx < 0:
+            break
+        depth = 0
+        end = idx + len(".route")
+        while end < len(text):
+            ch = text[end]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end += 1
+                    break
+            end += 1
+        call_src = text[idx:end]
+        pos = end
+        path_match = re.search(r'"([^"]+)"', call_src)
+        if not path_match:
+            continue
+        route_path = path_match.group(1)
+        for method_match in _RUST_METHOD_CALL_RE.finditer(call_src):
+            routes.append(
+                {
+                    "file": rel_path,
+                    "method": method_match.group(1).upper(),
+                    "path": route_path,
+                    "summary": "",
+                    "response_model": "",
+                    "function": method_match.group(2),
+                }
+            )
+    return routes
 
 
 def _route_keyword(call: ast.Call, name: str) -> ast.AST | None:
@@ -274,6 +321,7 @@ def extract_gateway_routes() -> list[dict]:
     ]
 
     routes = [route for py_file in files for route in _routes_from_file(py_file)]
+    routes.extend(_routes_from_rust_gateway())
     routes.sort(key=lambda route: (route["path"], route["method"], route["file"]))
     return routes
 

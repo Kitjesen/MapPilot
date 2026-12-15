@@ -45,6 +45,8 @@ from runtime.msgs.semantic import SceneGraph, SemanticObservation
 from runtime.msgs.sensor import Image
 from runtime.tf.frames import map_frame_id
 
+from .grounding import _GroundingMixin
+
 logger = logging.getLogger("decision.modules.semantic_planner")
 SEMANTIC_PLANNER_MAP_FRAME_ID = map_frame_id()
 
@@ -53,7 +55,25 @@ def _pkg() -> Any:
     return sys.modules[__package__]
 
 
-class _ObservationMixin:
+_LAZY_SG_UNSET = object()
+
+
+class _ObservationMixin(_GroundingMixin):
+    @property
+    def _latest_sg(self) -> str | None:
+        val = getattr(self, "_latest_sg_value", None)
+        if val is _LAZY_SG_UNSET:
+            sg = getattr(self, "_current_scene_graph", None)
+            if sg is None:
+                self._latest_sg_value = None
+                return None
+            val = sg.to_json() if hasattr(sg, "to_json") else str(sg)
+            self._latest_sg_value = val
+        return val
+
+    @_latest_sg.setter
+    def _latest_sg(self, value: str | None) -> None:
+        self._latest_sg_value = value
     def _on_observation(self, observation: SemanticObservation) -> None:
         """Use one perception snapshot, including immediate source invalidation."""
         if observation.product_session_id != self._product_session_id:
@@ -119,6 +139,7 @@ class _ObservationMixin:
         if not self._current_instruction and not verifying and not searching:
             return
         owner = self._instruction_owner
+        self._scene_memory.interrupt_attempt(self._attempt_id, reason)
         self._begin_symbolic_llm_instruction_epoch()
         self._instruction_owner = owner
         self._instruction_failure = reason
@@ -139,9 +160,14 @@ class _ObservationMixin:
             if self._current_instruction:
                 self.planner_status.publish("WAITING_FOR_FRESH_SCENE_GRAPH")
             return
-        sg_json = sg.to_json() if hasattr(sg, "to_json") else str(sg)
-        self._latest_sg = sg_json
         self._current_scene_graph = sg  # keep object for LERa label extraction
+        # Defer sg.to_json() until an explicit string reader accesses _latest_sg.
+        self._latest_sg_value = _LAZY_SG_UNSET
+        observation = self._latest_observation
+        if (self._visual_search and observation is not None and observation.scene_graph is sg
+                and self._current_robot_pose is observation.robot_pose):
+            # A new view can contradict the very landmark the resolver is about to use.
+            self.record_view_snapshot(observation)
         self._try_verify_target()
         if self._visual_search:
             self._maybe_trigger_midroute_visual_check()
@@ -151,38 +177,18 @@ class _ObservationMixin:
             and (self._goal_resolver is not None or self._visual_search)
             and not self._has_symbolic_llm_pending()
         ):
-            self._try_resolve(self._current_instruction, sg_json)
+            self._try_resolve(self._current_instruction, "")
 
     def _on_robot_pose(self, pose: PoseStamped) -> None:
         if self._map_sample_is_stale(pose) or not all(math.isfinite(float(v)) for v in (pose.x, pose.y, pose.z)):
             self._current_robot_pose = None
             return
         self._current_robot_pose = pose
-        self._robot_pos = np.array([pose.x, pose.y, pose.z])
+        self._robot_pos = (pose.x, pose.y, pose.z)
         self._step_execution_critic(
             pose,
             instruction=self._current_instruction or (self._search.instruction if self._search is not None else ""),
         )
-
-    def _map_sample_is_stale(self, sg: SceneGraph | PoseStamped) -> bool:
-        frame_id = str(getattr(sg, "frame_id", "") or "")
-        if frame_id != SEMANTIC_PLANNER_MAP_FRAME_ID:
-            return True
-        return self._timestamp_is_stale(float(getattr(sg, "ts", 0.0) or 0.0))
-
-    def _timestamp_is_stale(self, ts: float) -> bool:
-        if ts <= 0.0 or not math.isfinite(ts):
-            return True
-        age = _pkg().time.time() - ts
-        if age < -self._scene_graph_future_tolerance_s:
-            return True
-        if self._scene_graph_max_age_s <= 0.0:
-            return False
-        return age > self._scene_graph_max_age_s
-
-    @staticmethod
-    def _wrap_angle_delta_rad(a: float, b: float) -> float:
-        return abs(math.atan2(math.sin(a - b), math.cos(a - b)))
 
     def _goal_pose_within_republish_hysteresis(
         self,
@@ -238,7 +244,7 @@ class _ObservationMixin:
 
     def _dispatch_navigation_goal(
         self, pose: PoseStamped, *, instruction: str, purpose: str, target: ObjectTarget | None = None,
-        verification: TargetVerification | None = None,
+        verification: TargetVerification | None = None, snapshot_id: str = "",
     ) -> GoalExecution:
         self._stop_visual_handoff()
         task = GoalExecution(
@@ -250,6 +256,7 @@ class _ObservationMixin:
             pose=pose,
             target=target,
             verification=verification,
+            attempt_id=self._attempt_id,
         )
         if verification is not None:
             verification.task_id = task.task_id
@@ -259,6 +266,11 @@ class _ObservationMixin:
         self._navigation_goals[task.task_id] = task
         self._active_goal = task
         self._last_nav_state = ""
+        self._scene_memory.record_action(
+            task.attempt_id, "dispatched", purpose=purpose, task_id=task.task_id, request_id=task.request_id,
+            pose=[pose.x, pose.y, pose.z, pose.yaw], snapshot_id=snapshot_id,
+            site=target.site if target else "", object_id=target.object_id if target else "",
+        )
         self.nav_command.publish(_json.dumps({
             "action": "goto", "task_id": task.task_id, "request_id": task.request_id,
             "source": "semantic", "frame_id": pose.frame_id,
@@ -316,6 +328,7 @@ class _ObservationMixin:
             if task is self._active_goal:
                 self._current_instruction = ""
                 self._cancel_owned_goals("semantic_replacement_rejected")
+        self._scene_memory.record_action(task.attempt_id, task.state, task_id=task.task_id, reason=task.reason)
         if task is self._active_goal:
             self.planner_status.publish(f"NAVIGATION_{task.state.upper()}")
             if task.verification is not None and task.state in {"rejected", "unconfirmed"}:
@@ -339,6 +352,9 @@ class _ObservationMixin:
         task.terminal = status.terminal
         if status.terminal:
             self._navigation_goals.pop(task.task_id, None)
+            self._scene_memory.record_action(
+                task.attempt_id, task.state, task_id=task.task_id, reason=task.reason, timestamp=float(status.ts),
+            )
         if task is not self._active_goal or not self._symbolic_llm_epoch_is_current(task.instruction_epoch):
             return
         if task.cancel_request_id and not status.terminal:
@@ -353,6 +369,8 @@ class _ObservationMixin:
         if int(status.state) == int(NavigationGoalState.REACHED):
             self._current_instruction = ""
             self._current_goal_pose = None
+            if task.target is not None:
+                self._failed_approach_poses.pop(task.target.object_id, None)
             if task.purpose == "object" and task.target is not None and not task.cancel_request_id:
                 self._start_target_verification(task, float(status.ts))
             else:
@@ -369,6 +387,36 @@ class _ObservationMixin:
             elif task.cancel_request_id:
                 self._current_instruction = ""
                 self._current_goal_pose = None
+            elif (
+                self._visual_search
+                and task.purpose == "object"
+                and task.target is not None
+                and task.target.object_id in self._visual_grounded_targets
+            ):
+                if str(status.reason or "") in {"no_path", "motion_blocked"}:
+                    failed = self._failed_approach_poses.setdefault(task.target.object_id, [])
+                    failed.append((float(task.pose.x), float(task.pose.y)))
+                    if len(failed) <= 2:
+                        self._active_goal = None
+                        self._current_goal_pose = None
+                        self._current_instruction = self._current_instruction or task.instruction
+                        self._observation_retry_after = 0.0
+                        self._queue_observation_goal(self._current_instruction, task.target.object_id)
+                        if self._pending_observation is not None or self._active_goal is not None:
+                            return
+                self._object_candidates[task.target.object_id] = "path_blocked"
+                self._failed_approach_poses.pop(task.target.object_id, None)
+                pos = task.target.position
+                robot = self._current_robot_pose
+                if robot is not None:
+                    az = math.atan2(float(robot.y) - float(pos[1]), float(robot.x) - float(pos[0]))
+                    self._visual_demoted_targets.append((pos, az, _pkg().time.monotonic() + 6.0))
+                else:
+                    self._visual_rejected_positions.append(pos)
+                self._active_goal = None
+                self._current_goal_pose = None
+                self._current_instruction = self._current_instruction or task.instruction
+                self._explore_frontier(self._current_instruction)
             elif task.purpose != "place":
                 self._request_recovery(task)
         else:

@@ -3,6 +3,8 @@
 use std::collections::HashSet;
 
 #[cfg(feature = "extension-module")]
+use pyo3::buffer::{ElementType, PyUntypedBuffer};
+#[cfg(feature = "extension-module")]
 use pyo3::prelude::*;
 #[cfg(feature = "extension-module")]
 use pyo3::types::{PyBytes, PySlice, PyTuple};
@@ -359,6 +361,70 @@ pub fn decode_yoloe_detections(
     let (rows, cols) = (shape[0], shape[1]);
     if cols < 6 || rows == 0 {
         return Ok((Vec::new(), Vec::new(), (0, 0, 0, 0)));
+    }
+
+    let py = det_out.py();
+    if let Ok(untyped) = PyUntypedBuffer::get(det_out) {
+        if ElementType::from_format(untyped.format()) == (ElementType::Float { bytes: 4 }) {
+            if let Ok(buf) = untyped.into_typed::<f32>() {
+                #[allow(deprecated)]
+                if let Some(slice) = buf.as_slice(py) {
+                    if slice.len() >= rows * cols {
+                        let h0_f = h0 as f64;
+                        let w0_f = w0 as f64;
+                        let pad_x_f = pad_x as f64;
+                        let pad_y_f = pad_y as f64;
+                        let min_sz = min_box_size_px as f64;
+                        let has_allowed = !allowed.is_empty();
+                        let mut candidates: Vec<YoloeCandidate> =
+                            Vec::with_capacity(rows.min(64));
+                        for i in 0..rows {
+                            let b = i * cols;
+                            let score = slice[b + 4].get() as f64;
+                            if !(score >= threshold) {
+                                continue;
+                            }
+                            let r0 = slice[b].get() as f64;
+                            let r1 = slice[b + 1].get() as f64;
+                            let r2 = slice[b + 2].get() as f64;
+                            let r3 = slice[b + 3].get() as f64;
+                            let r5 = slice[b + 5].get() as f64;
+                            if !(r0.is_finite()
+                                && r1.is_finite()
+                                && r2.is_finite()
+                                && r3.is_finite()
+                                && score.is_finite()
+                                && r5.is_finite()
+                                && r5.abs() <= 1e9)
+                            {
+                                continue;
+                            }
+                            let cid = r5 as i64;
+                            let x1 = ((r0 - pad_x_f) / scale).min(w0_f).max(0.0);
+                            let y1 = ((r1 - pad_y_f) / scale).min(h0_f).max(0.0);
+                            let x2 = ((r2 - pad_x_f) / scale).min(w0_f).max(0.0);
+                            let y2 = ((r3 - pad_y_f) / scale).min(h0_f).max(0.0);
+                            if (x2 - x1) < min_sz || (y2 - y1) < min_sz {
+                                continue;
+                            }
+                            if has_allowed && !allowed.contains(&cid) {
+                                continue;
+                            }
+                            candidates.push((score, i as i64, cid, x1, y1, x2, y2));
+                        }
+                        return Ok(finalize_yoloe_candidates(
+                            candidates,
+                            scale,
+                            pad_x,
+                            pad_y,
+                            max_detections,
+                            proto_h,
+                            proto_w,
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     let dtype_str: String = det_out.getattr("dtype")?.getattr("str")?.extract()?;

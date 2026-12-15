@@ -35,7 +35,10 @@ async fn metrics_middleware(
 }
 
 async fn fallback_static(State(state): State<Arc<GatewayState>>, req: Request) -> Response {
-    state.static_ui.serve(req.method(), req.uri()).await
+    state
+        .static_ui
+        .serve_with_headers(req.method(), req.uri(), req.headers())
+        .await
 }
 
 pub fn build_router(state: Arc<GatewayState>) -> Router {
@@ -77,7 +80,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             post(safety::post_estop_release),
         )
         .route("/api/v1/estop/reset", post(safety::post_estop_release))
-        .route("/api/v1/stop", post(safety::post_stop))
+        .route("/api/v1/stop", post(safety::post_estop))
         .route("/api/v1/motion/stop", post(safety::post_stop))
         // Teleop WS & body commands
         .route("/api/v1/teleop/ws", get(commands::ws_teleop))

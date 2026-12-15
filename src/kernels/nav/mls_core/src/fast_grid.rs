@@ -473,32 +473,6 @@ pub(crate) struct DenseCols<'a> {
 
 impl<'a> DenseCols<'a> {
     #[inline(always)]
-    pub(crate) fn has_within(&self, x: i32, y: i32, z: i32, step_cells: i32) -> bool {
-        let dx = x.wrapping_sub(self.min_x) as u32 as usize;
-        let dy = y.wrapping_sub(self.min_y) as u32 as usize;
-        if dx >= self.width || dy >= self.height {
-            return false;
-        }
-        let slot = dy * self.width + dx;
-        let len = self.lens[slot] as usize;
-        if len == 0 {
-            return false;
-        }
-        let start = self.starts[slot] as usize;
-        if len == 1 {
-            return (self.values[start].0 - z).abs() <= step_cells;
-        }
-        let slice = &self.values[start..start + len];
-        if len <= 8 {
-            slice.iter().any(|&(tz, _)| (tz - z).abs() <= step_cells)
-        } else {
-            let lo = z - step_cells;
-            let pos = slice.partition_point(|&(tz, _)| tz < lo);
-            pos < len && slice[pos].0 <= z + step_cells
-        }
-    }
-
-    #[inline(always)]
     pub(crate) fn get_levels(&self, x: i32, y: i32) -> Option<&'a [(i32, u32)]> {
         let dx = x.wrapping_sub(self.min_x) as u32 as usize;
         let dy = y.wrapping_sub(self.min_y) as u32 as usize;

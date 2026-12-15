@@ -1487,11 +1487,15 @@ impl MotionLayer {
             track.vy = cluster.vy;
             track.vz = cluster.vz;
             track.last_seen_s = cur_stamp;
-            let ph_idx = (track.pred_hist_head as usize) % CP_TRACK_HIST;
-            track.pred_hist[ph_idx] = (cur_stamp, cluster.x, cluster.y, cluster.vx, cluster.vy);
-            track.pred_hist_head = ((ph_idx + 1) % CP_TRACK_HIST) as u8;
-            if (track.pred_hist_len as usize) < CP_TRACK_HIST {
-                track.pred_hist_len += 1;
+            // Record prediction history only once the track is confirmed so
+            // pre-confirmation velocity warmup does not emit false conformal pads.
+            if track.confirmed {
+                let ph_idx = (track.pred_hist_head as usize) % CP_TRACK_HIST;
+                track.pred_hist[ph_idx] = (cur_stamp, cluster.x, cluster.y, cluster.vx, cluster.vy);
+                track.pred_hist_head = ((ph_idx + 1) % CP_TRACK_HIST) as u8;
+                if (track.pred_hist_len as usize) < CP_TRACK_HIST {
+                    track.pred_hist_len += 1;
+                }
             }
             let mut emitted = *cluster;
             if track.confirmed {

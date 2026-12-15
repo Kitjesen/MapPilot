@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -71,6 +72,9 @@ def test_runtime_contract_is_a_diagnostic_projection() -> None:
 
 
 def test_runtime_routes_do_not_load_product_assembly() -> None:
+    env = dict(os.environ)
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{SRC}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(SRC)
     result = subprocess.run(
         [
             sys.executable,
@@ -83,6 +87,7 @@ def test_runtime_routes_do_not_load_product_assembly() -> None:
             ),
         ],
         cwd=ROOT,
+        env=env,
         text=True,
         capture_output=True,
         check=False,

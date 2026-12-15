@@ -202,6 +202,7 @@ pub fn online_grid_integrate_core<G: CellSliceMut<u8> + ?Sized, D: Fn(usize) -> 
     let inv_res = 1.0 / res;
     let max_i = (dim as isize) - 1;
     let mut obs_cells: Vec<(usize, usize)> = Vec::with_capacity(512);
+    let mut any_valid = false;
 
     for r in (0..h).step_by(stride) {
         let row_off = r * w;
@@ -211,6 +212,7 @@ pub fn online_grid_integrate_core<G: CellSliceMut<u8> + ?Sized, D: Fn(usize) -> 
             if !d.is_finite() || d <= 0.15 {
                 continue;
             }
+            any_valid = true;
             let is_hit = d <= max_range;
             let d_ray = if is_hit { d } else { max_range - 0.15 };
             let xc = ((c as f64) - cx) * inv_fx * d_ray;
@@ -240,6 +242,9 @@ pub fn online_grid_integrate_core<G: CellSliceMut<u8> + ?Sized, D: Fn(usize) -> 
         }
     }
 
+    if !any_valid {
+        return;
+    }
     for (ox, oy) in obs_cells {
         grid.set_val(oy * dim + ox, CELL_OCCUPIED);
     }

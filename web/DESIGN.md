@@ -1,5 +1,32 @@
 # LingTu Web — UI and interaction design
 
+## Scene and settings — 2026-12-15
+
+Keep the centre of the map clear. The upper left identifies the map,
+localization and control owner. The speed panel below it holds mileage and
+pose. Narrow screens keep the speed visible and expand the other readings
+on demand. The mode selector, scene tools and independent emergency stop
+must remain reachable in portrait and landscape.
+
+Place alerts, the current task and view tools in one stack. An operator can
+measure a distance or separate floors without losing the active task or its
+stop action. Show the task state supplied by navigation. A successful
+cancellation request confirms submission only.
+
+Use the floor rail and point cloud together. The selected floor and the
+robot's floor are distinct. Separate floors for viewing only, fit the camera
+to the displayed bounds, and keep the locator aligned with the model.
+Missing pose data must not leave a live position marker.
+
+Use pure black for the black theme, including the WebGL background. Keep
+controls borderless and show selection with a solid fill. Start without a
+reference grid or synthetic floor frames. Let operators enable the grid in
+Layers. Preserve route, measurement, safety and keyboard focus indicators.
+
+Offer System, Light and Black as text buttons in General settings.
+Keep engineering metadata out of General settings. Explain which layout
+preferences will reset before the page reloads.
+
 ## Business workspaces — 2026-11-10 (current)
 
 Primary navigation contains four workspaces: Control, Mapping, Navigation and
@@ -52,9 +79,8 @@ the independent robot Stop remain available. Leaving editing restores the compos
 
 ## Light surfaces and hover intent — 2026-11-09
 
-The scene canvas is white with a light gray grid. Preserve the multicolor point-cloud
-palette. Cards use white surfaces, subtle borders and shadows; selected controls use
-a pale blue-gray fill with dark text. Camera imagery retains its original pixels.
+The light theme uses a light neutral canvas with borderless controls and a
+soft shadow. Preserve multicolor point clouds and original camera imagery.
 
 The launcher and transient menus wait 220 ms before opening on mouse hover and close
 180 ms after the pointer leaves the trigger and content. Crossing into the content
@@ -258,9 +284,8 @@ small color cue and restrained motion; no completion percentage is inferred.
 Point-size and opacity cards emphasize their existing numeric values and thin
 colored native sliders. The labels remain associated with the range inputs.
 The two parameter cards share one row; their native slider hit areas remain44px.
-Background choices use compact44px rows with icon and label side by side. Appearance
-settings reduce section padding and cap theme previews at84px without cropping;
-only the appearance tab drops the fixed minimum panel height.
+Point-cloud background choices use compact 44 px rows with icon and label
+side by side. General settings fit their content without a minimum height.
 
 Settings categories sit beside the dialog title, with the close control fixed at
 the far end. Long localized labels scroll within the category strip on narrow
@@ -287,19 +312,17 @@ Modal focus traversal includes disclosure summaries and excludes closed content.
 
 ## Approved saved-cloud appearance and drag — 2026-11-09
 
-Keep the user's approved saved-cloud preset: multicolor height palette, 1.1 CSS px
-points, 29% opacity, theme background and coordinate grid. Height colors remain
-blue → cyan → green → yellow → red, with the existing per-map percentile display
-range. Stored user choices override defaults; reset uses this approved preset.
-The preset is shared by saved-map and recording cloud views, not by world-unit
-live-cloud rendering. Three-dimensional dragging rotates near-side geometry with
-the pointer horizontally and vertically; preserve 2D panning and click thresholds.
+The saved-cloud preset uses a multicolor height palette, 1.1 CSS px points,
+29% opacity and the theme background. Its coordinate grid starts hidden.
+Height colors follow the existing per-map percentile range from blue to
+cyan, green, yellow and red. Saved choices override defaults. Reset restores
+the preset. Saved maps and recordings share the preset. Live clouds use
+world units. Three-dimensional dragging rotates near-side geometry with the
+pointer horizontally and vertically. Preserve 2D panning and click thresholds.
 
-Theme and point-cloud background choices use a localized, very pale peach/violet
-surface: quiet dashed unselected tiles, a brighter selected tile and a top-right
-round check. Preserve theme previews and native radio/checkbox semantics. The
-glass appearance is drawn within the choice group; the scene behind it stays
-sharp. Do not copy a popover pointer onto a centered settings dialog.
+Keep native radio and checkbox semantics for cloud background and grid
+controls. Keep the scene behind the point-cloud settings sharp and the
+centered settings dialog free of popover pointers.
 
 References: [Bento2](https://www.shadcnblocks.com/block/bento2) and
 [Kyle Thacker's soft-glass picker](https://www.inspora.design/posts/soft-glass-workspace-picker).
@@ -343,9 +366,8 @@ local choices, not recovered source values.
 
 Task confirmations use a compact opaque warm charcoal surface and amber primary
 action, while other shared dialogs retain their theme. Backgrounds stay sharp.
-Appearance theme cards use a borderless selected surface and a small rounded
-check. Point-cloud background radios use a two-column selection grid; coordinate
-grid keeps its native checkbox with a small orange check and row feedback.
+Point-cloud background radios use two columns. The coordinate grid keeps its
+native checkbox with a small orange check and row feedback.
 Selection means a real preference is selected, never that a robot task completed.
 Preserve radio/checkbox keyboard behavior, existing callbacks, 44 px targets and
 reduced-motion support. Do not copy the video's task-removal effect onto settings.

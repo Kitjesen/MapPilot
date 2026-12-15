@@ -4,7 +4,92 @@
 //!
 //! Pure safe Rust (`0 unsafe`, `std` only).
 
+use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI};
+use std::hash::{BuildHasher, Hasher};
+
+/// Fast non-cryptographic integer hasher (FxHash-style) replacing SipHash in internal voxel maps.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FastIntHasher(u64);
+
+impl FastIntHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline(always)]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FastIntHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        // Avalanche high bits into low bucket-index bits so clustered 3D voxel tuples
+        // spread evenly across both SwissTable bucket indices and top-7 h2 tags.
+        let h = self.0 ^ (self.0 >> 27);
+        h.wrapping_mul(0x94d0_49bb_1331_11eb) ^ (h >> 31)
+    }
+
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.mix(u64::from_ne_bytes(c.try_into().unwrap()));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= (b as u64) << (i * 8);
+            }
+            self.mix(tail);
+        }
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(i as u64);
+    }
+
+    #[inline(always)]
+    fn write_i32(&mut self, i: i32) {
+        self.mix(i as u32 as u64);
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline(always)]
+    fn write_i64(&mut self, i: i64) {
+        self.mix(i as u64);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FastIntBuildHasher;
+
+impl BuildHasher for FastIntBuildHasher {
+    type Hasher = FastIntHasher;
+
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastIntHasher(0)
+    }
+}
+
+pub(crate) type FastHashMap<K, V> = HashMap<K, V, FastIntBuildHasher>;
+
+#[inline]
+pub(crate) fn fast_map_with_capacity<K, V>(cap: usize) -> FastHashMap<K, V> {
+    HashMap::with_capacity_and_hasher(cap, FastIntBuildHasher)
+}
 
 pub const TWO_PI: f64 = 2.0 * PI;
 

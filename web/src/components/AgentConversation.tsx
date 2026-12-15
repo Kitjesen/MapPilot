@@ -27,7 +27,7 @@ import styles from './AgentConversation.module.css'
 import { useImuMonitor } from '../hooks/useImuMonitor.ts'
 import { useSensorMonitor } from '../hooks/useSensorMonitor.ts'
 import { sensorCards } from '../services/sensors.ts'
-import { knownConversationModels } from '../services/agentConversation.ts'
+import { knownConversationModels, reviewMemory, type ConversationApproval } from '../services/agentConversation.ts'
 import { botActivityForTool } from './agentConversation/botPresentation.ts'
 
 import { conversationAttachmentUrl, conversationToolNames as toolNames, type ConversationMessage, type ConversationTurn } from '../services/agentConversation.ts'
@@ -275,15 +275,41 @@ function FollowupChips({
   </div>
 }
 
+function FindApproval({ approval }: { approval: ConversationApproval }) {
+  const { target, snapshot_id: viewpoint } = approval.arguments
+  const reference = approval.arguments.reference as { snapshot_id: string; site: string } | undefined
+  const [image, setImage] = useState<string>()
+  const pending = approval.state === 'pending'
+  const { snapshot_id, site } = reference ?? {}
+  useEffect(() => {
+    if (!pending || !snapshot_id || !site) return
+    let active = true
+    reviewMemory({ snapshot_id, site, detail: true, relative: '' }).then(page => {
+      if (active) setImage(typeof page.image_data_url === 'string' ? page.image_data_url : '')
+    }).catch(() => { if (active) setImage('') })
+    return () => { active = false }
+  }, [pending, snapshot_id, site])
+  if (!reference) return <p>查找并现场核对{String(target)}。</p>
+  return <figure className={styles.referencePhoto}>
+    {image && <img src={image} alt="待核对物品的参照照片" />}
+    <figcaption>
+      <strong>现场核对 · {String(target)}</strong>
+      <span>{viewpoint && viewpoint !== reference.snapshot_id ? '换个角度观察，仍按这张参照照片比对。' : '以你选中的局部照片为参照，移动到现场核对。'}</span>
+      {pending && !image && <small role="status">{image === '' ? '当前无法显示参照照片' : '正在读取参照照片…'}</small>}
+    </figcaption>
+  </figure>
+}
+
 function ReplyQuote({ message, quote, locale, disabled, onClear }: {
   message?: ConversationMessage; quote?: string; locale: Locale; disabled?: boolean; onClear?: () => void
 }) {
+  const photo = quote?.match(/^(.+)\n(snapshot_id=snap_\d+，site=.+，ts=[\d.]+)$/)
   return <blockquote className={styles.replyQuote} data-composer={Boolean(onClear)} aria-label={locale === 'zh' ? '引用的回复' : 'Quoted reply'}>
     <CornerUpLeft size={13} className={styles.quoteMark} aria-hidden="true" />
     <details className={styles.quoteContent}>
       <summary title={locale === 'zh' ? '展开或收起引用' : 'Expand or collapse quote'}>
         <div className={styles.quoteSummary}>
-          {quote ? <p className={styles.quoteText}>{quote}</p> : message ? <div className={`${styles.richText} ${styles.quoteText}`} dangerouslySetInnerHTML={{
+          {quote ? <p className={styles.quoteText}>{photo?.[1] ?? quote}</p> : message ? <div className={`${styles.richText} ${styles.quoteText}`} dangerouslySetInnerHTML={{
             __html: renderMarkdown(message.text,
               { pageId: 'quote', resolveDocumentLink: () => undefined })
           }} />
@@ -291,6 +317,7 @@ function ReplyQuote({ message, quote, locale, disabled, onClear }: {
         </div>
         <ChevronDown size={12} aria-hidden="true" />
       </summary>
+      {photo && <small className={styles.approvalArguments}>{photo[2]}</small>}
     </details>
     {onClear && <button type="button" className={styles.iconButton} onClick={onClear} disabled={disabled}
       aria-label={locale === 'zh' ? '取消引用' : 'Remove quote'}><X size={13} /></button>}
@@ -792,6 +819,16 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
     || Boolean(conversation.sessionBusy) || archived
   const regenerateDisabled = controlsDisabled || Boolean(conversation.active || conversation.pending || conversation.snapshot?.active_run
     || approvals.length || conversation.replyTo || conversation.draft.trim() || conversation.attachments.length)
+  function appendDraft(prompt: string) {
+    conversation.setDraft(current => `${current ? `${current}\n` : ''}${prompt}`.slice(0, 8000))
+    draftInput.current?.focus()
+  }
+  function citePhoto(prompt: string, photo?: { messageId: string; quote: string }) {
+    if (!photo) return appendDraft(prompt)
+    conversation.setReplyTo(photo.messageId, photo.quote)
+    conversation.setDraft(current => current.trim() ? current : prompt)
+    draftInput.current?.focus()
+  }
   function quoteReply(messageId: string, quote = '') {
     conversation.setReplyTo(messageId, quote)
     window.getSelection()?.removeAllRanges()
@@ -1245,6 +1282,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
                       ? <ReplyText id={message.id} text={message.text} locale={locale}
                         failureReason={message.kind === 'failed' ? turnsById.get(message.turn_id)?.failure_reason || message.text : undefined} />
                       : message.role === 'tool' ? <ToolActivityGroup messages={group} onSelectModel={conversation.setModel} onOpenConnections={openConnections} now={conversation.snapshot?.server_time} active={turnsById.get(message.turn_id)?.state === 'running'}
+                        onReference={controlsDisabled || conversation.pending ? undefined : citePhoto}
                         awaiting={approvals.filter(approval => approval.turn_id === message.turn_id).map(approval => approval.tool_name)} /> : <>
                         {(turnsById.get(message.turn_id)?.reply_to_message_id || turnsById.get(message.turn_id)?.reply_quote) && <ReplyQuote locale={locale}
                           quote={turnsById.get(message.turn_id)?.reply_quote}
@@ -1272,7 +1310,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
                   forkDisabled={Boolean(conversation.sessionBusy || conversation.sending || conversation.uploading || conversation.approvalBusy || conversation.shareBusy || conversation.pending)}
                   onFollowup={prompt => {
                     quoteReply(message.id, selectionQuote?.messageId === message.id ? selectionQuote.text : '')
-                    if (prompt) conversation.setDraft(`${conversation.draft ? `${conversation.draft}\n` : ''}${prompt}`.slice(0, 8000))
+                    if (prompt) appendDraft(prompt)
                     draftInput.current?.focus()
                   }}
                   turn={lastReplies.get(message.turn_id) === message.id ? turnsById.get(message.turn_id) : undefined} />}
@@ -1306,6 +1344,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
                   <strong>{approvalAction(approval.tool_name)}</strong><span>{approval.state === 'pending' ? text('Awaiting approval', '等待确认')
                     : approval.state === 'approved' ? text('Allowed', '已允许') : approval.state === 'denied' ? text('Denied', '已拒绝') : text('Closed', '已关闭')}</span></div>
                 {approval.tool_name === 'run_python' && <><p>将在本机运行分析脚本。</p><pre className={styles.approvalArguments}>{String(approval.arguments.code ?? '')}</pre></>}
+                {approval.tool_name === 'find_object' && <FindApproval approval={approval} />}
                 {approval.tool_name === 'save_map_copy' && <dl className={styles.approvalFields}>
                   <div><dt>原地图</dt><dd>{String(approval.arguments.map_id ?? '—')}</dd></div>
                   <div><dt>另存为</dt><dd>{String(approval.arguments.name ?? '—')}</dd></div>
@@ -1479,7 +1518,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
             onFiles={() => fileInput.current?.click()}
             onCaptureSnapshot={() => { void handleCaptureSnapshot() }}
             capturingSnapshot={capturingSnapshot}
-            onPrompt={prompt => { conversation.setDraft(`${conversation.draft ? `${conversation.draft}\n` : ''}${prompt}`.slice(0, 8000)); draftInput.current?.focus() }} />
+            onPrompt={appendDraft} />
           <ComposerMenu label={text('Permissions', '权限')} value={conversation.permissionMode ?? 'default'} options={[
             { id: 'read_only', label: text('Read only', '只读') },
             { id: 'default', label: text('Ask before actions', '执行前确认') },

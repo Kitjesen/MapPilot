@@ -1732,12 +1732,12 @@ def test_standalone_pedestrian_fixture_supplies_shared_collision_geometry() -> N
     assert profile["LINGTU_MAPD_INFLATION_Z_DOWN_M"] == "0.35"
     assert environment["LINGTU_NAV_COLLISION_CYLINDER_RADIUS_M"] == "0.4"
     assert environment["LINGTU_NAV_COLLISION_CLEARANCE_ABOVE_M"] == "0.35"
-    assert environment["LINGTU_MAPD_EXTENDED_LAYERS"] == "0"
+    assert environment["LINGTU_MAPD_EAGER_LAYERS"] == "0"
 
 
 def test_standalone_navigation_without_geometry_uses_collision_only_mapd() -> None:
     assert acceptance._component_native_environment({}) == {
-        "LINGTU_MAPD_EXTENDED_LAYERS": "0"
+        "LINGTU_MAPD_EAGER_LAYERS": "0"
     }
 
 
@@ -4058,7 +4058,7 @@ def test_industrial_park_navigation_matches_global_and_local_clearance_contracts
     ).read_text(encoding="utf-8")
     assert "cylinder_radius_m: cfg.collision_cylinder_radius_m" in navd_scene
     assert "cylinder_offset_m: cfg.collision_cylinder_offset_m" in navd_scene
-    assert "evaluate_final_safety_with_grid(" in navd_scene
+    assert "evaluate_final_safety_with_grid_pitched(" in navd_scene
     assert "build_final_eval_input(" in navd_bin
     assert "footprintPadding" not in navd_core
     assert "footprintPadding" not in navd_scene
@@ -6380,16 +6380,26 @@ def test_native_control_waits_for_business_ack_and_local_path_is_telemetry_only(
         ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "bin" / "navd" / "autonomy_step.rs"
     ).read_text(encoding="utf-8")
 
+    from_start = client.index("pub fn from_session(")
+    from_end = client.index("fn explore_rpc(", from_start)
+    from_body = client[from_start:from_end]
+    assert "topics::NAV_COMMAND_REQUEST" in from_body
+    assert "topics::NAV_COMMAND_ACK" in from_body
+    assert "a.request_id.as_str()" in from_body
+
+    call_start = client.index("pub fn call(")
+    call_end = client.index("impl<Req: CdrEncode, Ack> Drop for PersistentRpc", call_start)
+    call_body = client[call_start:call_end]
+    register_index = call_body.index("map.insert(request_id.to_owned(), tx)")
+    publish_index = call_body.index("self.pub_.publish(req)?", register_index)
+    ack_index = call_body.index("rx.recv_timeout(", publish_index)
+    assert register_index < publish_index < ack_index
+
     send_start = client.index("pub fn send_nav_command(")
     send_end = client.index("pub fn send_goal(", send_start)
     send_body = client[send_start:send_end]
-    assert "topics::NAV_COMMAND_REQUEST" in send_body
-    assert "topics::NAV_COMMAND_ACK" in send_body
-    sub_index = send_body.index("declare_typed_subscriber::<msg::NavigationCommandAck>")
-    publish_index = send_body.index("pub_.publish(&req)", sub_index)
-    ack_index = send_body.index("sub.wait_take(", publish_index)
-    assert sub_index < publish_index < ack_index
-    assert "if ack.request_id == req.request_id" in send_body
+    assert "self.nav_rpc" in send_body
+    assert ".call(" in send_body
 
     assert "local_path_pub.publish(&build_path_msg(" in navd_bin
     assert "drainLocalPath" not in navd_bin
@@ -6403,7 +6413,7 @@ def test_native_control_waits_for_business_ack_and_local_path_is_telemetry_only(
     assert mppi_step_index < local_path_pub_index
     autonomy_call_index = navd_bin.index("self.step_autonomy_motion(")
     eval_input_index = navd_bin.index("build_final_eval_input(", autonomy_call_index)
-    eval_safety_index = navd_bin.index("self.scene.evaluate_safety(", eval_input_index)
+    eval_safety_index = navd_bin.index("self.scene.evaluate_safety_pitched(", eval_input_index)
     assert autonomy_call_index < eval_input_index < eval_safety_index
 
 def test_policy_cpu_threads_are_bounded_and_reported(monkeypatch):

@@ -72,6 +72,7 @@ class SearchHistory:
     after_ts: float = 0.0
     interrupting: bool = False
     retry_after: float = 0.0
+    revisit_id: str = ""
 
     def observe(self, view: dict[str, float]) -> None:
         if self.views:

@@ -22,11 +22,13 @@ class ObjectQuery:
     quantity: int = 1
     action: str = "find"
     source: str = "rules"
+    phrase: str = ""
 
 
 _CHINESE_QUANTITY = re.compile(r"^(?P<quantity>[一二两三四五六七八九十百\d]+)(?P<unit>瓶|罐|杯|个|只|件|台|本|张|把)?")
 _FIND_PREFIX = re.compile(
-    r"^(?:请|麻烦|帮我|能不能|可以|帮忙)?(?:帮我)?(?:找一下|找一找|找到|找|搜一下|搜索|定位|发现|看看|查看)?"
+    r"^(?:请|麻烦|能不能|可以|劳驾)?你?再?(?:帮我|帮忙)?再?"
+    r"(?:找找看|找一下|找一找|找到|找找|找|寻找|查找|搜一下|搜一搜|搜索|定位|发现|看看|查看)"
 )
 _EN_FIND_PREFIX = re.compile(r"^(?:please\s+)?(?:find|locate|look\s+for|search\s+for)\s+", re.I)
 
@@ -83,14 +85,12 @@ def parse_object_query(text: str) -> ObjectQuery | None:
     raw = unicodedata.normalize("NFKC", str(text or "")).strip()
     if not raw:
         return None
-    compact = _compact(raw)
-    remainder = _FIND_PREFIX.sub("", compact, count=1)
-    if remainder == compact:
-        remainder = _EN_FIND_PREFIX.sub("", raw.strip(), count=1).strip()
-        if remainder == raw.strip():
-            return None
-    if not remainder:
+    prefix = _FIND_PREFIX.match(raw) or _EN_FIND_PREFIX.match(raw)
+    if not prefix:
         return None
+    remainder = raw[prefix.end():].strip(" \t，。！？、,.!?;；:：")
+    if prefix.re is _FIND_PREFIX:
+        remainder = re.sub(r"(?:好吗|可以吗|吧)$", "", remainder)
     remainder = re.sub(r"^(?:a|an|the)\s+", "", remainder, flags=re.IGNORECASE)
 
     quantity = 1
@@ -102,7 +102,7 @@ def parse_object_query(text: str) -> ObjectQuery | None:
     if not remainder:
         return None
     label, aliases = _canonicalize(remainder)
-    return ObjectQuery(raw_text=raw, label=label, aliases=aliases, quantity=quantity)
+    return ObjectQuery(raw_text=raw, label=label, aliases=aliases, quantity=quantity, phrase=remainder)
 
 
 __all__ = ["ObjectQuery", "parse_object_query"]

@@ -2,6 +2,7 @@ import { isObservationMode } from './services/observationMode.ts'
 import { initialMapEntry } from './services/mapEntry.ts'
 import { lazy, Suspense, useState, useEffect, useCallback, useMemo, useRef, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
+import { ChevronDown } from 'lucide-react'
 import { useSSE } from './hooks/useSSE'
 import { useToast } from './hooks/useToast'
 import { useModeControl } from './hooks/useModeControl'
@@ -36,7 +37,7 @@ import type { SystemAlert } from './services/systemAlerts.ts'
 const SlideReleaseModal = lazy(() => import('./components/SlideReleaseModal').then(m => ({ default: m.SlideReleaseModal })))
 import * as api from './services/api'
 import { currentNavigationTaskStore } from './services/currentNavigationTask'
-import { liveNavigationStatus } from './services/navigationStatus'
+import { liveNavigationStatus, operatorReasonMessage } from './services/navigationStatus'
 import {
   MotionAction,
   MotionGateReason,
@@ -96,6 +97,7 @@ function Dashboard() {
   const [mapEntry] = useState(() => initialMapEntry(window.location.search))
   const [taskPanelTarget, setTaskPanelTarget] = useState<HTMLDivElement | null>(null)
   const [missionPanelTarget, setMissionPanelTarget] = useState<HTMLDivElement | null>(null)
+  const [sceneAlertTarget, setSceneAlertTarget] = useState<HTMLDivElement | null>(null)
   const [globalTaskPanelTarget, setGlobalTaskPanelTarget] = useState<HTMLDivElement | null>(null)
   const [elevationSubscription, setElevationSubscription] = useState(false)
   const {
@@ -130,11 +132,16 @@ function Dashboard() {
     else proceed()
   }, [])
   const handleModeChanged = useCallback((mode: RuntimeMode, restoring: boolean) => {
-    setActiveTab(current => {
-      if (restoring && current !== 'scene') return current
-      return mode === 'map' ? 'mapping' : 'scene'
-    })
-  }, [])
+    const targetTab = mode === 'map' ? 'mapping' : 'scene'
+    const apply = () => {
+      setActiveTab(current => {
+        if (restoring && current !== 'scene') return current
+        return targetTab
+      })
+    }
+    if (restoring || typeof leaveMapEditor !== 'function') apply()
+    else leaveMapEditor(apply)
+  }, [leaveMapEditor])
   const sseState = useSSE(
     sceneWorkspace && elevationSubscription ? '/api/v1/events?include_elevation=1' : '/api/v1/events',
     true,
@@ -354,7 +361,10 @@ function Dashboard() {
         showToast(api.formatCommandAck(res, text(locale, 'Follow unavailable', '无法开启跟人')), 'error')
       }
     } catch (error: unknown) {
-      showToast(api.formatCommandError(error, text(locale, 'Follow unavailable', '无法开启跟人')), 'error')
+      const message = api.isGatewayApiError(error) && error.errorCode && !error.body?.message
+        ? operatorReasonMessage(error.errorCode, locale)
+        : api.formatCommandError(error, text(locale, 'Follow unavailable', '无法开启跟人'))
+      showToast(message, 'error')
     } finally {
       setQuickFollowBusy(false)
     }
@@ -373,7 +383,7 @@ function Dashboard() {
     activeMap: modeControl.activeMap ?? sseState.session?.active_map ?? null,
     exploreRoute: modeControl.exploreRoute ?? sseState.session?.explore_route ?? null,
     savedMapRelocalizeSupported: sseState.session?.saved_map_relocalization_supported ?? sseState.session?.relocalization_supported,
-    hasVisualServo: visualServo !== null,
+    hasVisualServo: visualServo !== null && visualServo.detector_ready !== false,
     followActive: Boolean(activeFollowRef),
   }), [
     activeFollowRef,
@@ -439,10 +449,12 @@ function Dashboard() {
   }, [navMapPickerOpen])
 
   const handleNavigateSavedMap = useCallback((name: string) => {
-    rememberNavMap(name)
     setNavMapPickerOpen(false)
     setActiveTab('scene')
-    void modeControl.switchMode('nav', { mapName: name })
+    if (modeControl.mode === 'nav' && modeControl.activeMap === name) return
+    void modeControl.switchMode('nav', { mapName: name }).then(next => {
+      if (next) rememberNavMap(name)
+    })
   }, [modeControl, rememberNavMap])
 
   const [relocPending, setRelocPending] = useState(false)
@@ -628,10 +640,10 @@ function Dashboard() {
     if (isObservationMode()) return
     const modes: readonly RuntimeMode[] = ['teleop', 'teleop_avoid', 'map', 'nav', 'explore']
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey) return
       const target = event.target as HTMLElement | null
       if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) return
-      if (event.code === 'Space') {
+      if (!event.altKey && event.code === 'Space') {
         if (target && ['BUTTON', 'A', 'SUMMARY'].includes(target.tagName)) return
         // Never intercept Space inside the E-stop release dialog or during active teleop soft-hold.
         if (document.querySelector('dialog[data-slide-release="true"][open]')) return
@@ -640,10 +652,11 @@ function Dashboard() {
         void handleStop()
         return
       }
+      if (!event.altKey) return
       if (document.querySelector('dialog[open]:not([data-non-blocking]), [role="dialog"][aria-modal="true"]')) return
       if (document.querySelector('[aria-label="遥控模式"]')) return
       const digit = Number(event.key)
-      if (sceneWorkspace && digit >= 1 && digit <= 5 && modeControl.allowed) {
+      if (sceneWorkspace && event.altKey && digit >= 1 && digit <= 5 && modeControl.allowed) {
         if (target && ['BUTTON', 'A', 'SUMMARY'].includes(target.tagName)) return
         event.preventDefault()
         triggerRuntimeMode(modes[digit - 1])
@@ -660,18 +673,61 @@ function Dashboard() {
     }
   }, [recordAlert])
 
-  const renderNotificationBell = (variant: 'inline' | 'standalone') => (
+  const handleAgentOptionsChanged = useCallback(() => {
+    setActiveBotId(readCurrentBotId())
+    void agentConversation.reconnect()
+  }, [agentConversation])
+
+  const handleStartMapping = useCallback(() => {
+    void modeControl.switchMode('map')
+  }, [modeControl])
+
+  const handleToggleFollow = useCallback(() => {
+    void handleQuickFollow()
+  }, [handleQuickFollow])
+
+  const handleAlertResetEstop = useCallback(() => {
+    void handleResetEstop()
+  }, [handleResetEstop])
+
+  const handleAlertRelocalize = useCallback(() => {
+    void handleGlobalRelocalize()
+  }, [handleGlobalRelocalize])
+
+  const inlineNotificationBell = useMemo(() => (
     <NotificationBell
       notifications={notifications}
       unreadCount={unreadCount}
       locale={locale}
       nowMs={nowMs}
-      variant={variant}
+      variant="inline"
       onMarkAllRead={markAllRead}
       onMarkRead={markRead}
       onRemove={removeNotification}
       onClearAll={clearNotifications}
     />
+  ), [clearNotifications, locale, markAllRead, markRead, notifications, nowMs, removeNotification, unreadCount])
+
+  const showAgentConversation = agentConversation.open
+    || Boolean(agentConversation.options)
+    || Boolean(agentConversation.active)
+    || Boolean(quickFollowTask)
+    || (agentConversation.snapshot?.messages?.length ?? 0) > 0
+
+  const renderNotificationBell = (variant: 'inline' | 'standalone') => (
+    variant === 'inline' ? inlineNotificationBell : (
+      <NotificationBell
+        notifications={notifications}
+        unreadCount={unreadCount}
+        locale={locale}
+        nowMs={nowMs}
+        variant={variant}
+        onMarkAllRead={markAllRead}
+        onMarkRead={markRead}
+        onRemove={removeNotification}
+        onClearAll={clearNotifications}
+      />
+    )
   )
 
   return (
@@ -696,12 +752,10 @@ function Dashboard() {
           onStop={handleStop}
           showToast={showToast}
           agentOptions={agentConversation.options}
-          onAgentOptionsChanged={() => {
-            setActiveBotId(readCurrentBotId())
-            void agentConversation.reconnect()
-          }}
+          onAgentOptionsChanged={handleAgentOptionsChanged}
         />
         <SystemAlertStrip
+          target={sceneWorkspace ? sceneAlertTarget : null}
           sseState={sseState}
           modeSnapshot={modeControl.snapshot}
           liveNavigation={liveNavigation}
@@ -710,9 +764,9 @@ function Dashboard() {
           observe={isObservationMode()}
           hidden={!sceneWorkspace && !estop}
           canResetEstop={estopResetGate.allowed && !estopResetBusy}
-          onResetEstop={() => void handleResetEstop()}
+          onResetEstop={handleAlertResetEstop}
           canRelocalize={modeCapabilities.canRelocalize && !relocPending}
-          onRelocalize={() => void handleGlobalRelocalize()}
+          onRelocalize={handleAlertRelocalize}
           onAlertsActivated={handleAlertsActivated}
         />
 
@@ -736,8 +790,8 @@ function Dashboard() {
                       disabled={!modeControl.allowed}
                       title={modeControl.reason || (
                         (modeControl.activeMap || lastNavMap)
-                          ? text(locale, `Nav (${modeControl.activeMap || lastNavMap}) (${item.key})`, `导航 · ${shortMapLabel(modeControl.activeMap || lastNavMap)} (${item.key})`)
-                          : text(locale, `Switch to ${item.en} (${item.key})`, `切换到${item.zh} (${item.key})`)
+                          ? text(locale, `Nav (${modeControl.activeMap || lastNavMap}) (Alt+${item.key})`, `导航 · ${shortMapLabel(modeControl.activeMap || lastNavMap)} (Alt+${item.key})`)
+                          : text(locale, `Switch to ${item.en} (Alt+${item.key})`, `切换到${item.zh} (Alt+${item.key})`)
                       )}
                       onClick={() => triggerRuntimeMode(item.id)}
                     >
@@ -755,7 +809,7 @@ function Dashboard() {
                         else openNavMapPicker()
                       }}
                     >
-                      ▾
+                      <ChevronDown size={14} aria-hidden="true" />
                     </button>
                     {navMapPickerOpen && (
                       <div className="mode-map-popover" role="menu" aria-label={text(locale, 'Navigation maps', '选择导航地图')}>
@@ -803,7 +857,7 @@ function Dashboard() {
                     data-pending={modeControl.targetMode === item.id || undefined}
                     aria-pressed={modeControl.mode === item.id}
                     disabled={!modeControl.allowed}
-                    title={modeControl.reason || text(locale, `Switch to ${item.en} (${item.key})`, `切换到${item.zh} (${item.key})`)}
+                    title={modeControl.reason || text(locale, `Switch to ${item.en} (Alt+${item.key})`, `切换到${item.zh} (Alt+${item.key})`)}
                     onClick={() => triggerRuntimeMode(item.id)}
                   >
                     {text(locale, item.en, item.zh)}
@@ -868,18 +922,20 @@ function Dashboard() {
                   onElevationSubscriptionChange={setElevationSubscription}
                   onOpenSavedMap={handleOpenSavedMap}
                   onMapEditorExitGuardChange={handleMapEditorExitGuardChange}
-                  onStartMapping={() => void modeControl.switchMode('map')}
+                  onStartMapping={handleStartMapping}
                   onNavigateMap={handleNavigateSavedMap}
                   productSwitchAllowed={modeControl.allowed}
                   productSwitchReason={modeControl.reason}
+                  modeSnapshot={modeControl.snapshot}
                   agentGoalPreview={effectiveAgentGoal}
                   agentRecipePoints={visibleAgentRecipe?.spatialPoints}
                   focusRequest={sceneFocusRequest}
-                  notificationBell={renderNotificationBell('inline')}
+                  onAlertTarget={setSceneAlertTarget}
+                  notificationBell={inlineNotificationBell}
                   canFollow={modeCapabilities.canFollow}
                   followActive={Boolean(activeFollowRef)}
                   followBusy={quickFollowBusy || (!activeFollowRef && modeControl.busy)}
-                  onToggleFollow={() => void handleQuickFollow()}
+                  onToggleFollow={handleToggleFollow}
                 />
                 {!standby && !isObservationMode() && visibleAgentRecipe && (
                   <AgentRecipeOverlay
@@ -952,16 +1008,18 @@ function Dashboard() {
               motionStartBlockedReason={sseState.connected ? motionStartBlockedReason : ''}
               hasNativeTask={Boolean(nativeTaskIdentity) && !instructionOwnsNativeTask}
             />
-            <AgentConversation
-              locale={locale}
-              controller={agentConversation}
-              onBotChange={handleBotChange}
-              robotPose={robotPose}
-              onFocusScenePoint={handleFocusScenePoint}
-              recipeOverlayActive={Boolean(sceneWorkspace && visibleAgentRecipe)}
-              activeFollowSelection={quickFollowTask}
-              motionBlocked={estop || !motionStartGate.allowed || modeControl.busy}
-            />
+            {showAgentConversation && (
+              <AgentConversation
+                locale={locale}
+                controller={agentConversation}
+                onBotChange={handleBotChange}
+                robotPose={robotPose}
+                onFocusScenePoint={handleFocusScenePoint}
+                recipeOverlayActive={Boolean(sceneWorkspace && visibleAgentRecipe)}
+                activeFollowSelection={quickFollowTask}
+                motionBlocked={estop || !motionStartGate.allowed || modeControl.busy}
+              />
+            )}
           </>,
           currentTaskPanelTarget,
         )}

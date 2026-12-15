@@ -50,6 +50,16 @@ def _cam_matrix(rx: float = 0.0, ry: float = 0.0, rz: float = 0.87) -> np.ndarra
     )
 
 
+@pytest.fixture
+def replay_now(monkeypatch):
+    # The burst was captured before replay. Encoding and SQLite I/O must not age its frames.
+    now = time.time()
+    clock = Mock(wraps=time)
+    clock.time.return_value = now
+    monkeypatch.setattr("decision.modules.semantic_planner.time", clock)
+    return now
+
+
 def _obs_msg(
     ts: float,
     seq: int,
@@ -276,7 +286,9 @@ def test_agent_planner_world_tools_and_compound_targets(monkeypatch):
         world_memory=sem.world_memory,
         instruction_revision=lambda: 1,
         submit_owned_pose=lambda pose, instruction, owner, **kw: posed_goals.append(pose) or completed,
-        submit_owned_instruction=lambda instr, owner, **kw: submitted_instructions.append(instr) or completed,
+        submit_owned_instruction=lambda instr, owner, **kw: submitted_instructions.append(instr) or {
+            **completed, "state": "COMPLETED", "confirmed_target": {"label": instr.removeprefix("find ")},
+        },
         owned_instruction_status=lambda owner: completed,
         cancel_owned_instruction=Mock(return_value=True),
     )
@@ -342,7 +354,9 @@ def test_agent_auto_world_context_dedup_and_modifiers(monkeypatch):
         world_memory=sem.world_memory,
         instruction_revision=lambda: 1,
         submit_owned_pose=lambda pose, instruction, owner, **kw: completed,
-        submit_owned_instruction=lambda instr, owner, **kw: submitted_instructions.append(instr) or completed,
+        submit_owned_instruction=lambda instr, owner, **kw: submitted_instructions.append(instr) or {
+            **completed, "state": "COMPLETED", "confirmed_target": {"label": instr.removeprefix("find ")},
+        },
         owned_instruction_status=lambda owner: completed,
         cancel_owned_instruction=Mock(return_value=True),
     )
@@ -356,7 +370,11 @@ def test_agent_auto_world_context_dedup_and_modifiers(monkeypatch):
         {"tool_calls": [{"id": "q1", "type": "function", "function": {"name": "query_world_map", "arguments": "{}"}}]},
         {"tool_calls": [{"id": "q2", "type": "function", "function": {"name": "query_world_map", "arguments": "{}"}}]},
         {"tool_calls": [{"id": "f1", "type": "function", "function": {"name": "find_object", "arguments": '{"target":"orange storage rack"}'}}]},
-        {"tool_calls": [{"id": "d1", "type": "function", "function": {"name": "done", "arguments": '{"summary":"done","success":true}'}}]},
+        {"tool_calls": [{"id": "d1", "type": "function", "function": {"name": "done", "arguments": '{"summary":"early","success":true}'}}]},
+        {"tool_calls": [{"id": "f2", "type": "function", "function": {"name": "find_object", "arguments": '{"target":"tool cart"}'}}]},
+        {"tool_calls": [{"id": "d2", "type": "function", "function": {"name": "done", "arguments": '{"summary":"still early","success":true}'}}]},
+        {"tool_calls": [{"id": "f3", "type": "function", "function": {"name": "find_object", "arguments": '{"target":"orange storage rack"}'}}]},
+        {"tool_calls": [{"id": "d3", "type": "function", "function": {"name": "done", "arguments": '{"summary":"done","success":true}'}}]},
     ])
 
     class _LoopStub:
@@ -381,7 +399,11 @@ def test_agent_auto_world_context_dedup_and_modifiers(monkeypatch):
         tool_msgs = [m["content"] for m in prompts_seen[2] if m.get("role") == "tool"]
         assert json.loads(tool_msgs[-1])["unchanged"] is True
         # Modifier enrichment restores "warehouse" stripped by LLM argument.
-        assert submitted_instructions == ["find orange warehouse storage rack"]
+        assert submitted_instructions == ["find red rolling tool cart", "find orange warehouse storage rack"]
+        assert run.summary == "done" and run.clause_ledger.all_completed()
+        assert [item["label"] for item in run.completed_targets] == [
+            "red rolling tool cart", "orange warehouse storage rack",
+        ]
     finally:
         agent.stop()
 

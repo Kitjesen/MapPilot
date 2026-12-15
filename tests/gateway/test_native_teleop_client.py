@@ -938,3 +938,13 @@ def test_operator_motion_receipt_identity_mismatch_is_rejected(field, value, mat
             )
     finally:
         publisher.close()
+
+
+# Default teleop linear speed ceiling matches product 1.0 m/s.
+def test_teleop_default_max_speed(monkeypatch):
+    from gateway.gateway_module import GatewayModule
+
+    monkeypatch.delenv("LINGTU_TELEOP_MAX_SPEED_MPS", raising=False)
+    gw = GatewayModule()
+    assert gw._teleop_max_speed == pytest.approx(1.0)
+    assert teleop.twist_from_velocity(SimpleNamespace(), 1.5, 0.0, 0.0).linear.x == pytest.approx(1.0)

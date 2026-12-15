@@ -24,7 +24,11 @@ def is_vision_core_disabled() -> bool:
 
 def _library_names() -> tuple[str, ...]:
     if sys.platform.startswith("win"):
-        return ("lingtu_vision_core.pyd", "lingtu_vision_core.dll")
+        # Host, MuJoCo and FastVision can share a checkout with different CPython ABIs.
+        return (
+            *(_MODULE_NAME + suffix for suffix in importlib.machinery.EXTENSION_SUFFIXES),
+            "lingtu_vision_core.dll",
+        )
     if sys.platform == "darwin":
         return (
             "lingtu_vision_core.so",

@@ -51,10 +51,17 @@ export function projectScenePose(odom: OdometryEvent | null): OdometryEvent | nu
   return odom?.frame_id === 'map' && [odom.x, odom.y, odom.z ?? 0, odom.yaw].every(Number.isFinite) ? odom : null
 }
 
-/** A clicked map point needs a heading from the same valid map-frame pose. */
-export function sceneRelocalizationSeed(x: number, y: number, mapPose: OdometryEvent | null): { x: number; y: number; z: number; yaw: number } | null {
-  if (!mapPose || mapPose.frame_id !== 'map' || typeof mapPose.z !== 'number' || ![x, y, mapPose.z, mapPose.yaw].every(Number.isFinite)) return null
-  return { x, y, z: mapPose.z, yaw: mapPose.yaw }
+/** A clicked map point uses its picked 3D height when provided, falling back to the map pose height. */
+export function sceneRelocalizationSeed(
+  x: number,
+  y: number,
+  mapPose: OdometryEvent | null,
+  pickedZ?: number,
+): { x: number; y: number; z: number; yaw: number } | null {
+  if (!mapPose || mapPose.frame_id !== 'map' || !Number.isFinite(mapPose.yaw)) return null
+  const z = typeof pickedZ === 'number' && Number.isFinite(pickedZ) ? pickedZ : mapPose.z
+  if (typeof z !== 'number' || ![x, y, z].every(Number.isFinite)) return null
+  return { x, y, z, yaw: mapPose.yaw }
 }
 
 /** Automatic matching targets the active runtime mode or session, not a manual selection. */

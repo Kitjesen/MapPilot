@@ -82,6 +82,81 @@ def test_skill_tools_are_read_only_and_reach_conversation_history(agent, monkeyp
     assert not snapshot["approvals"] and agent._active_run is None
 
 
+def test_read_only_visual_recall(agent, monkeypatch):
+    from decision.modules.semantic_planner import SemanticPlannerModule
+    from decision.tasks.sdk_agent import model_tool_output
+    from tests.decision.test_agent_world_harness import _obs_msg
+
+    planner = SemanticPlannerModule(product_session_id="test-session", visual_search=True)
+    planner._on_observation(_obs_msg(time.time(), 1))
+    agent.on_system_modules({"SemanticPlannerModule": planner})
+
+    async def runner(invoke_tool, **kwargs):
+        result = await invoke_tool("query_memory", {"text": "笔记本电脑"}, "recall")
+        parts = model_tool_output(result)
+        assert parts[1]["type"] == "image" and "base64" not in parts[0]["text"]
+        assert json.loads(parts[0]["text"])["views"][0]["label_match"] is False
+        detail = await invoke_tool("query_memory", {"text": "笔记本电脑", "snapshot_id": "snap_01"}, "detail")
+        assert detail["image_data_url"].startswith("data:image/jpeg;base64,")
+        assert not json.loads(model_tool_output(detail, image_input=False))["image_input_available"]
+        return TurnResult("reply", "历史画面已调出。", [])
+
+    monkeypatch.setattr("decision.tasks.sdk_agent.run_turn", runner)
+    cid = agent.create_conversation()["conversation_id"]
+    turn = submit(agent, cid, "recall", "刚才见过笔记本电脑吗？", permission_mode="read_only")
+    assert turn["state"] == "completed"
+    assert not agent.get_conversation(cid)["approvals"] and agent._active_run is None
+
+
+def test_visual_timeline(agent, monkeypatch):
+    from decision.modules.semantic_planner import SemanticPlannerModule
+    from decision.tasks.sdk_agent import model_tool_output
+    from tests.decision.test_scene_changes import desk
+
+    planner = SemanticPlannerModule(product_session_id="test-session", visual_search=True)
+    commands = []
+    planner.nav_command.subscribe(commands.append)
+    t = time.time() - 0.2
+    planner._on_observation(desk(t, 1, 130))
+    planner._on_observation(desk(t + 0.1, 2))
+    agent.on_system_modules({"SemanticPlannerModule": planner})
+    expected = planner.world_memory.recall("杯子", timeline=True, since=t)
+    site = expected["evidence"][0]["site"]
+
+    async def runner(invoke_tool, tools, **kwargs):
+        definition = next(tool["function"] for tool in tools if tool["function"]["name"] == "query_memory")
+        assert {"timeline", "site", "since", "as_of", "relative", "detail", "all_frames"} <= definition["parameters"]["properties"].keys()
+        args = {"text": "杯子", "timeline": True, "site": site, "since": t}
+        response = await invoke_tool("query_memory", args, "trace")
+        assert response == expected
+        text, image = model_tool_output(response)
+        assert "base64" not in text["text"] and image["type"] == "image"
+        assert json.loads(text["text"])["evidence"][0]["change_window"]["by_ts"] == t + 0.1
+        pivot = response["views"][-1]["snapshot_id"]
+        earlier = await invoke_tool("query_memory", {"text": "杯子", "snapshot_id": pivot, "site": site, "relative": "before"}, "before")
+        assert [v["sequence"] for v in earlier["views"]] == [1]
+        assert earlier["evidence"][0]["state"] == "seen"
+        assert "change_window" not in earlier["evidence"][0]
+        args = {"text": "杯子", "snapshot_id": earlier["views"][0]["snapshot_id"], "site": site, "detail": True}
+        crop = await invoke_tool("query_memory", args, "crop")
+        text, image = model_tool_output(crop)
+        assert "base64" not in text["text"] and image["image_url"] == crop["image_data_url"]
+        assert json.loads(text["text"])["detail"]["size"] == [32, 46]
+        return TurnResult("reply", "已调出原位置的两张照片。", [])
+
+    monkeypatch.setattr("decision.tasks.sdk_agent.run_turn", runner)
+    cid = agent.create_conversation()["conversation_id"]
+    turn = submit(agent, cid, "trace", "杯子什么时候不在原位了？", permission_mode="read_only")
+    assert turn["state"] == "completed"
+    saved = agent.get_conversation(cid)
+    first, follow_up, crop = [json.loads(m["text"]) for m in saved["messages"] if m["role"] == "tool"]
+    assert first == expected
+    assert crop["detail"]["site"] == site and crop["image_data_url"].startswith("data:image/jpeg;base64,")
+    assert follow_up["reference"]["relative"] == "before"
+    assert follow_up["reference"]["site"] == site
+    assert not saved["approvals"] and not commands
+
+
 def test_conversation_exposes_owned_person_follow_tool(agent, monkeypatch):
     async def runner(tools, instructions, **kwargs):
         names = {tool["function"]["name"] for tool in tools}
@@ -547,6 +622,26 @@ def test_invalid_external_tool_arguments_do_not_admit_motion(agent, monkeypatch,
     assert turn["kind"] == "clarification" and not admissions and agent._active_run is None
 
 
+@pytest.mark.parametrize("kind", ["reply", "task_complete"])
+def test_partial_search_reply(agent, monkeypatch, kind):
+    async def motion(*, run, **kwargs):
+        run.motion_attempted = run.motion_success = True
+        return "native reached"
+
+    async def runner(invoke_tool, **kwargs):
+        await invoke_tool("navigate_to", {"x": 1, "y": 2, "z": 0}, "one-leg")
+        return TurnResult(kind, "All done", [])
+
+    monkeypatch.setattr(agent, "_tool_navigate_to", motion)
+    monkeypatch.setattr("decision.tasks.sdk_agent.run_turn", runner)
+    cid = agent.create_conversation()["conversation_id"]
+    turn = submit(agent, cid, "partial", "先找到红色工具车，再找到橙色货架。",
+                  motion_guard=lambda admit, call_id: admit(), permission_mode="full_access")
+    assert turn["kind"] == "failed" and agent._active_run.state == "failed"
+    assert "unverified clauses" in agent._active_run.failure_reason
+    assert "All done" not in turn["text"]
+
+
 def test_failed_tool_reply_does_not_leave_a_running_owner(agent, monkeypatch):
     async def runner(text, history, invoke_tool, **kwargs):
         await invoke_tool("navigate_to", {"x": 1, "y": 2}, "no-pose")
@@ -902,7 +997,7 @@ def test_switching_models_replays_output_messages_through_real_sdk_converter(tmp
 
 @pytest.mark.parametrize("permission", ["read_only", "default", "full_access"])
 def test_robot_analysis_uses_existing_permissions_and_no_motion_owner(agent, monkeypatch, permission):
-    from gateway.services.agent.conversation_tools import workbench_tools
+    from gateway.services.conversation_tools import workbench_tools
 
     tools, invoke = workbench_tools(SimpleNamespace())
     async def runner(invoke_tool, **kwargs):

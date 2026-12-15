@@ -1,12 +1,16 @@
 //! Fast pure-Rust top-down BGR rasterization kernels for minimap and semantic top-down views.
 
 #[cfg(feature = "extension-module")]
-use pyo3::buffer::{ElementType, PyUntypedBuffer};
+use pyo3::buffer::{ElementType, PyBuffer, PyUntypedBuffer, ReadOnlyCell};
 #[cfg(feature = "extension-module")]
 use pyo3::exceptions::PyValueError;
 #[cfg(feature = "extension-module")]
 use pyo3::prelude::*;
 
+#[cfg(feature = "extension-module")]
+use crate::image_ops::{
+    bilinear_resize_bgr_axes, build_bilinear_axis, BilinearAxis,
+};
 #[cfg(feature = "extension-module")]
 use crate::py_array::{make_u8_array_shape, read_f64_vec, read_i64_vec, read_u8_vec};
 
@@ -157,6 +161,17 @@ impl<'a> BgrCanvas<'a> {
     }
 
     fn fill_poly(&mut self, pts: &[(isize, isize)], c: [u8; 3], alpha_256: Option<u32>) {
+        let mut nodes: Vec<isize> = Vec::with_capacity(pts.len());
+        self.fill_poly_scratch(pts, c, alpha_256, &mut nodes);
+    }
+
+    fn fill_poly_scratch(
+        &mut self,
+        pts: &[(isize, isize)],
+        c: [u8; 3],
+        alpha_256: Option<u32>,
+        nodes: &mut Vec<isize>,
+    ) {
         if pts.len() < 3 {
             return;
         }
@@ -171,7 +186,6 @@ impl<'a> BgrCanvas<'a> {
             return;
         }
         let n = pts.len();
-        let mut nodes: Vec<isize> = Vec::with_capacity(n);
 
         for y in min_y..=max_y {
             nodes.clear();
@@ -318,9 +332,95 @@ fn glyph_3x5(ch: u8) -> [u8; 5] {
         b'(' => [0b010, 0b100, 0b100, 0b100, 0b010],
         b')' => [0b010, 0b001, 0b001, 0b001, 0b010],
         b'|' => [0b010, 0b010, 0b010, 0b010, 0b010],
+        b':' => [0b000, 0b010, 0b000, 0b010, 0b000],
+        b'/' => [0b001, 0b001, 0b010, 0b100, 0b100],
         b'_' => [0b000, 0b000, 0b000, 0b000, 0b111],
         _ => [0b000, 0b000, 0b000, 0b000, 0b000],
     }
+}
+
+/// Abstract read-only byte occupancy grid supporting zero-copy PyBuffer or owned Vec<u8>.
+pub(crate) enum OccSlice<'a> {
+    Borrowed(&'a [u8]),
+    #[cfg(feature = "extension-module")]
+    Cells(&'a [ReadOnlyCell<u8>]),
+    #[cfg(feature = "extension-module")]
+    Owned(Vec<u8>),
+}
+
+impl OccSlice<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            OccSlice::Borrowed(s) => s.len(),
+            #[cfg(feature = "extension-module")]
+            OccSlice::Cells(c) => c.len(),
+            #[cfg(feature = "extension-module")]
+            OccSlice::Owned(v) => v.len(),
+        }
+    }
+}
+
+#[cfg(feature = "extension-module")]
+pub(crate) enum OccGridBacking {
+    #[allow(deprecated)]
+    U8Buf(PyBuffer<u8>, usize, usize),
+    Owned(Vec<u8>, usize, usize),
+}
+
+#[cfg(feature = "extension-module")]
+impl OccGridBacking {
+    #[allow(deprecated)]
+    pub(crate) fn as_slice<'a>(&'a self, py: Python<'a>) -> OccSlice<'a> {
+        match self {
+            OccGridBacking::U8Buf(b, h, w) => match b.as_slice(py) {
+                Some(s) if s.len() >= h * w => OccSlice::Cells(s),
+                _ => OccSlice::Owned(b.to_vec(py).unwrap_or_default()),
+            },
+            OccGridBacking::Owned(v, _, _) => OccSlice::Borrowed(v.as_slice()),
+        }
+    }
+
+    pub(crate) fn dims(&self) -> (usize, usize) {
+        match self {
+            OccGridBacking::U8Buf(_, h, w) | OccGridBacking::Owned(_, h, w) => (*h, *w),
+        }
+    }
+}
+
+#[cfg(feature = "extension-module")]
+pub(crate) fn read_occ_grid_view(obj: &Bound<'_, PyAny>) -> PyResult<OccGridBacking> {
+    let shape: Vec<usize> = obj.getattr("shape")?.extract()?;
+    if shape.len() != 2 {
+        return Err(PyValueError::new_err("occ_grid must be 2D (height, width)"));
+    }
+    let (oh, ow) = (shape[0], shape[1]);
+    let py = obj.py();
+    if let Ok(untyped) = PyUntypedBuffer::get(obj) {
+        match ElementType::from_format(untyped.format()) {
+            ElementType::UnsignedInteger { bytes: 1 } => {
+                if let Ok(b) = untyped.into_typed::<u8>() {
+                    if b.is_c_contiguous() {
+                        return Ok(OccGridBacking::U8Buf(b, oh, ow));
+                    }
+                    return Ok(OccGridBacking::Owned(b.to_vec(py)?, oh, ow));
+                }
+            }
+            ElementType::SignedInteger { bytes: 1 } => {
+                if let Ok(b) = untyped.into_typed::<i8>() {
+                    let mapped = b
+                        .to_vec(py)?
+                        .into_iter()
+                        .map(|v| if v < 0 { 0 } else if v == 0 { 1 } else { 2 })
+                        .collect();
+                    return Ok(OccGridBacking::Owned(mapped, oh, ow));
+                }
+            }
+            _ => {}
+        }
+    }
+    let raw = read_u8_vec(obj)?;
+    Ok(OccGridBacking::Owned(raw, oh, ow))
 }
 
 /// Render heading-up exploration minimap into `(sz, sz, 3)` BGR bytes.
@@ -367,6 +467,7 @@ pub fn render_minimap_core(
     let n_views = views_xyyrf.len() / 5;
     let v_start = n_views.saturating_sub(48);
     let mut poly = Vec::with_capacity(6);
+    let mut poly_nodes = Vec::with_capacity(6);
     for vi in v_start..n_views {
         let row = &views_xyyrf[vi * 5..vi * 5 + 5];
         let (vx, vy, vyaw) = (row[0], row[1], row[2]);
@@ -381,7 +482,7 @@ pub fn render_minimap_core(
             let ang = vyaw - 0.5 * vfov + vfov * ((k as f64) / 4.0);
             poly.push(to_px(vx + vrng * ang.cos(), vy + vrng * ang.sin()));
         }
-        cv.fill_poly(&poly, [75, 88, 92], Some(72));
+        cv.fill_poly_scratch(&poly, [75, 88, 92], Some(72), &mut poly_nodes);
     }
 
     let cx_i = cx as isize;
@@ -466,47 +567,140 @@ pub fn render_semantic_topdown_core(
     frontier_xy: &[f64],
     rejected_xy: &[f64],
 ) -> (usize, Vec<u8>) {
+    let occ_wrapped = occ_grid.map(|(s, h, w, ox, oy, res)| (OccSlice::Borrowed(s), h, w, ox, oy, res));
+    render_semantic_topdown_slice(
+        rx,
+        ry,
+        ryaw,
+        cx,
+        cy,
+        eff_range,
+        size_px,
+        snap_xyyaw,
+        snap_tags,
+        cluster_xy,
+        cluster_tags,
+        lm_xy,
+        lm_is_doorway,
+        lm_bgr,
+        lm_tags,
+        visited_xy,
+        visited_ids,
+        occ_wrapped,
+        frontier_xy,
+        rejected_xy,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_semantic_topdown_slice(
+    rx: f64,
+    ry: f64,
+    ryaw: f64,
+    cx: f64,
+    cy: f64,
+    eff_range: f64,
+    size_px: usize,
+    snap_xyyaw: &[f64],
+    snap_tags: &[String],
+    cluster_xy: &[f64],
+    cluster_tags: &[String],
+    lm_xy: &[f64],
+    lm_is_doorway: &[u8],
+    lm_bgr: &[u8],
+    lm_tags: &[String],
+    visited_xy: &[f64],
+    visited_ids: &[i64],
+    occ_grid: Option<(OccSlice<'_>, usize, usize, f64, f64, f64)>,
+    frontier_xy: &[f64],
+    rejected_xy: &[f64],
+) -> (usize, Vec<u8>) {
     let sz = size_px.max(256);
     let mut buf = vec![24_u8; sz * sz * 3];
     let half = 0.5 * (sz as f64);
     let scale = ((sz as f64) * 0.44) / eff_range.max(1e-6);
 
-    // Rasterize explored free cells first; stamp sharp walls after translucent FOV/room overlays.
-    let occ_meta = occ_grid.and_then(|(occ, occ_h, occ_w, ox, oy, res)| {
+    // Precompute valid pixel spans, paint free space directly without inner enum matches, and collect walls once.
+    let mut occ_walls: Vec<(usize, usize)> = Vec::new();
+    let has_occ = if let Some((occ, occ_h, occ_w, ox, oy, res)) = occ_grid {
         if occ_h > 0 && occ_w > 0 && res > 0.0 && occ.len() >= occ_h * occ_w {
             let inv_res = 1.0 / res;
             let inv_scale = 1.0 / scale;
-            let col_to_iy: Vec<isize> = (0..sz)
-                .map(|px| {
-                    let wy = cy - ((px as f64) - half) * inv_scale;
-                    ((wy - oy) * inv_res).floor() as isize
-                })
-                .collect();
-            let row_to_ix: Vec<isize> = (0..sz)
-                .map(|py| {
-                    let wx = cx - ((py as f64) - half) * inv_scale;
-                    ((wx - ox) * inv_res).floor() as isize
-                })
-                .collect();
-            for (py, &ix) in row_to_ix.iter().enumerate() {
+            let mut valid_cols: Vec<(usize, usize)> = Vec::with_capacity(sz);
+            for px in 0..sz {
+                let wy = cy - ((px as f64) - half) * inv_scale;
+                let iy = ((wy - oy) * inv_res).floor() as isize;
+                if iy >= 0 && (iy as usize) < occ_h {
+                    valid_cols.push((px, (iy as usize) * occ_w));
+                }
+            }
+            let mut valid_rows: Vec<(usize, usize)> = Vec::with_capacity(sz);
+            for py in 0..sz {
+                let wx = cx - ((py as f64) - half) * inv_scale;
+                let ix = ((wx - ox) * inv_res).floor() as isize;
                 if ix >= 0 && (ix as usize) < occ_w {
-                    let ix_u = ix as usize;
-                    let row_bytes = &mut buf[py * sz * 3..(py + 1) * sz * 3];
-                    for (px, &iy) in col_to_iy.iter().enumerate() {
-                        if iy >= 0 && (iy as usize) < occ_h {
-                            if occ[(iy as usize) * occ_w + ix_u] == 1 {
-                                row_bytes[px * 3..px * 3 + 3].copy_from_slice(&[50, 58, 68]);
+                    valid_rows.push((py, ix as usize));
+                }
+            }
+            match occ {
+                OccSlice::Borrowed(s) => {
+                    for &(py, ix_u) in &valid_rows {
+                        let row_bytes = &mut buf[py * sz * 3..(py + 1) * sz * 3];
+                        for &(px, row_off) in &valid_cols {
+                            let val = s[row_off + ix_u];
+                            if val == 1 {
+                                let off = px * 3;
+                                row_bytes[off] = 50;
+                                row_bytes[off + 1] = 58;
+                                row_bytes[off + 2] = 68;
+                            } else if val >= 2 {
+                                occ_walls.push((py, px));
+                            }
+                        }
+                    }
+                }
+                #[cfg(feature = "extension-module")]
+                OccSlice::Cells(c) => {
+                    for &(py, ix_u) in &valid_rows {
+                        let row_bytes = &mut buf[py * sz * 3..(py + 1) * sz * 3];
+                        for &(px, row_off) in &valid_cols {
+                            let val = c[row_off + ix_u].get();
+                            if val == 1 {
+                                let off = px * 3;
+                                row_bytes[off] = 50;
+                                row_bytes[off + 1] = 58;
+                                row_bytes[off + 2] = 68;
+                            } else if val >= 2 {
+                                occ_walls.push((py, px));
+                            }
+                        }
+                    }
+                }
+                #[cfg(feature = "extension-module")]
+                OccSlice::Owned(v) => {
+                    for &(py, ix_u) in &valid_rows {
+                        let row_bytes = &mut buf[py * sz * 3..(py + 1) * sz * 3];
+                        for &(px, row_off) in &valid_cols {
+                            let val = v[row_off + ix_u];
+                            if val == 1 {
+                                let off = px * 3;
+                                row_bytes[off] = 50;
+                                row_bytes[off + 1] = 58;
+                                row_bytes[off + 2] = 68;
+                            } else if val >= 2 {
+                                occ_walls.push((py, px));
                             }
                         }
                     }
                 }
             }
-            Some((occ, occ_h, occ_w, row_to_ix, col_to_iy))
+            true
         } else {
-            None
+            false
         }
-    });
-    let has_occ = occ_meta.is_some();
+    } else {
+        false
+    };
 
     let mut cv = BgrCanvas {
         buf: &mut buf,
@@ -559,6 +753,7 @@ pub fn render_semantic_topdown_core(
     let n_snaps = snap_xyyaw.len() / 3;
     let fov = 65.0_f64.to_radians();
     let mut poly = Vec::with_capacity(6);
+    let mut poly_nodes = Vec::with_capacity(6);
     for si in 0..n_snaps {
         let (sx, sy, syaw) = (snap_xyyaw[si * 3], snap_xyyaw[si * 3 + 1], snap_xyyaw[si * 3 + 2]);
         poly.clear();
@@ -567,7 +762,7 @@ pub fn render_semantic_topdown_core(
             let ang = syaw - 0.5 * fov + fov * ((k as f64) / 4.0);
             poly.push(world_to_px(sx + 3.2 * ang.cos(), sy + 3.2 * ang.sin()));
         }
-        cv.fill_poly(&poly, [78, 92, 98], Some(64));
+        cv.fill_poly_scratch(&poly, [78, 92, 98], Some(64), &mut poly_nodes);
     }
     if n_snaps >= 2 {
         for si in 0..(n_snaps - 1) {
@@ -605,20 +800,11 @@ pub fn render_semantic_topdown_core(
         }
     }
 
-    if let Some((occ, occ_h, occ_w, row_to_ix, col_to_iy)) = occ_meta {
-        for (py, &ix) in row_to_ix.iter().enumerate() {
-            if ix >= 0 && (ix as usize) < occ_w {
-                let ix_u = ix as usize;
-                let row_bytes = &mut cv.buf[py * sz * 3..(py + 1) * sz * 3];
-                for (px, &iy) in col_to_iy.iter().enumerate() {
-                    if iy >= 0 && (iy as usize) < occ_h {
-                        if occ[(iy as usize) * occ_w + ix_u] >= 2 {
-                            row_bytes[px * 3..px * 3 + 3].copy_from_slice(&[195, 205, 215]);
-                        }
-                    }
-                }
-            }
-        }
+    for &(py, px) in &occ_walls {
+        let off = (py * sz + px) * 3;
+        cv.buf[off] = 195;
+        cv.buf[off + 1] = 205;
+        cv.buf[off + 2] = 215;
     }
 
     let n_front = (frontier_xy.len() / 2).min(24);
@@ -721,38 +907,6 @@ pub fn render_topdown_minimap(
 }
 
 #[cfg(feature = "extension-module")]
-fn read_occ_grid_2d(obj: &Bound<'_, PyAny>) -> PyResult<(Vec<u8>, usize, usize)> {
-    let shape: Vec<usize> = obj.getattr("shape")?.extract()?;
-    if shape.len() != 2 {
-        return Err(PyValueError::new_err("occ_grid must be 2D (height, width)"));
-    }
-    let (oh, ow) = (shape[0], shape[1]);
-    let py = obj.py();
-    if let Ok(untyped) = PyUntypedBuffer::get(obj) {
-        match ElementType::from_format(untyped.format()) {
-            ElementType::UnsignedInteger { bytes: 1 } => {
-                if let Ok(b) = untyped.into_typed::<u8>() {
-                    return Ok((b.to_vec(py)?, oh, ow));
-                }
-            }
-            ElementType::SignedInteger { bytes: 1 } => {
-                if let Ok(b) = untyped.into_typed::<i8>() {
-                    let mapped = b
-                        .to_vec(py)?
-                        .into_iter()
-                        .map(|v| if v < 0 { 0 } else if v == 0 { 1 } else { 2 })
-                        .collect();
-                    return Ok((mapped, oh, ow));
-                }
-            }
-            _ => {}
-        }
-    }
-    let raw = read_u8_vec(obj)?;
-    Ok((raw, oh, ow))
-}
-
-#[cfg(feature = "extension-module")]
 #[pyfunction]
 #[pyo3(signature = (
     rx, ry, ryaw, cx, cy, eff_range, size_px,
@@ -796,12 +950,9 @@ pub fn render_semantic_topdown_map(
     let v_vals = read_f64_vec(visited_xy)?;
     let v_ids = read_i64_vec(visited_ids)?;
     let occ_parsed = match occ_grid {
-        Some(obj) if !obj.is_none() => Some(read_occ_grid_2d(obj)?),
+        Some(obj) if !obj.is_none() => Some(read_occ_grid_view(obj)?),
         _ => None,
     };
-    let occ_slice = occ_parsed
-        .as_ref()
-        .map(|(v, oh, ow)| (v.as_slice(), *oh, *ow, occ_origin_x, occ_origin_y, occ_res_m));
     let f_vals = match frontier_xy {
         Some(obj) if !obj.is_none() => read_f64_vec(obj)?,
         _ => Vec::new(),
@@ -810,29 +961,359 @@ pub fn render_semantic_topdown_map(
         Some(obj) if !obj.is_none() => read_f64_vec(obj)?,
         _ => Vec::new(),
     };
-    let (sz, buf) = render_semantic_topdown_core(
-        rx,
-        ry,
-        ryaw,
-        cx,
-        cy,
-        eff_range,
-        size_px,
-        &s_vals,
-        &snap_tags,
-        &c_vals,
-        &cluster_tags,
-        &l_vals,
-        &l_door,
-        &l_bgr,
-        &lm_tags,
-        &v_vals,
-        &v_ids,
-        occ_slice,
-        &f_vals,
-        &r_vals,
-    );
+    let (sz, buf) = match occ_parsed {
+        Some(ref ov) => {
+            let slice = ov.as_slice(py);
+            let (oh, ow) = ov.dims();
+            render_semantic_topdown_slice(
+                rx,
+                ry,
+                ryaw,
+                cx,
+                cy,
+                eff_range,
+                size_px,
+                &s_vals,
+                &snap_tags,
+                &c_vals,
+                &cluster_tags,
+                &l_vals,
+                &l_door,
+                &l_bgr,
+                &lm_tags,
+                &v_vals,
+                &v_ids,
+                Some((slice, oh, ow, occ_origin_x, occ_origin_y, occ_res_m)),
+                &f_vals,
+                &r_vals,
+            )
+        }
+        None => render_semantic_topdown_slice(
+            rx,
+            ry,
+            ryaw,
+            cx,
+            cy,
+            eff_range,
+            size_px,
+            &s_vals,
+            &snap_tags,
+            &c_vals,
+            &cluster_tags,
+            &l_vals,
+            &l_door,
+            &l_bgr,
+            &lm_tags,
+            &v_vals,
+            &v_ids,
+            None,
+            &f_vals,
+            &r_vals,
+        ),
+    };
     make_u8_array_shape(py, &[sz, sz, 3], &buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn select_frontier_snap_matches(
+    cand_xy: &[f64],
+    snap_xyyaw: &[f64],
+    fov_deg: f64,
+    max_tiles: usize,
+) -> Vec<(usize, usize, f64)> {
+    let n_c = cand_xy.len() / 2;
+    let n_s = snap_xyyaw.len() / 3;
+    if n_c == 0 || n_s == 0 {
+        return Vec::new();
+    }
+    let half_fov_rad = (fov_deg.max(20.0) * 0.48).to_radians();
+    let lim = max_tiles.max(1).min(n_c);
+    let mut matches = Vec::with_capacity(lim);
+
+    for ci in 0..lim {
+        let cx = cand_xy[ci * 2];
+        let cy = cand_xy[ci * 2 + 1];
+        let mut best_si: Option<usize> = None;
+        let mut best_ang = 0.0_f64;
+        let mut best_score = -1.0_f64;
+        for si in 0..n_s {
+            let sx = snap_xyyaw[si * 3];
+            let sy = snap_xyyaw[si * 3 + 1];
+            let syaw = snap_xyyaw[si * 3 + 2];
+            let dx = cx - sx;
+            let dy = cy - sy;
+            let dist = dx.hypot(dy);
+            if !(0.6..=8.5).contains(&dist) {
+                continue;
+            }
+            let diff = dy.atan2(dx) - syaw;
+            let ang_err = diff.sin().atan2(diff.cos());
+            if ang_err.abs() > half_fov_rad {
+                continue;
+            }
+            let cos_e = ang_err.cos();
+            let view_score = (cos_e * cos_e) / (1.0 + 0.25 * (dist - 2.5).abs());
+            if view_score > best_score {
+                best_score = view_score;
+                best_si = Some(si);
+                best_ang = ang_err;
+            }
+        }
+        if let Some(si) = best_si {
+            matches.push((ci, si, best_ang));
+        }
+    }
+    matches
+}
+
+/// Overlay Set-of-Mark candidate badges, normalized pointing ticks, and header onto BGR bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn annotate_som_core(
+    buf: &mut [u8],
+    h: usize,
+    w: usize,
+    in_uv_label_cost: &[(isize, isize, &str, f64)],
+    off_screen: &[(f64, &str, f64)], // (rel_bearing_deg, label, route_cost)
+    header: &str,
+) {
+    if h == 0 || w == 0 || buf.len() < h * w * 3 {
+        return;
+    }
+    let mut cv = BgrCanvas { buf, w, h };
+    let h_i = h as isize;
+    let w_i = w as isize;
+
+    for norm_v in [250_usize, 500, 750] {
+        let px = ((norm_v as f64) * 0.001 * (w as f64)).round_ties_even() as isize;
+        let py = ((norm_v as f64) * 0.001 * (h as f64)).round_ties_even() as isize;
+        cv.draw_line(px, (h_i - 8).max(0), px, h_i - 1, [180, 190, 200], 1);
+        cv.draw_line(0, py, 8.min(w_i - 1), py, [180, 190, 200], 1);
+        cv.draw_text(px - 10, (h_i - 14).max(0), &norm_v.to_string(), [200, 210, 220]);
+    }
+
+    for &(u, v, label, cost) in in_uv_label_cost {
+        cv.draw_circle_filled(u, v, 16, [18, 18, 18]);
+        cv.draw_circle_filled(u, v, 14, [0, 215, 255]);
+        cv.draw_circle_outline(u, v, 16, [255, 255, 255]);
+        cv.draw_text(u - 3, v - 2, label, [12, 12, 12]);
+        let pill = format!("{cost:.1}m");
+        cv.fill_rect(u - 22, v + 17, u + 24, v + 32, [20, 24, 28]);
+        cv.draw_text(u - 19, v + 22, &pill, [240, 240, 240]);
+    }
+
+    let mut row_l = 0_isize;
+    let mut row_r = 0_isize;
+    for &(bearing, label, cost) in off_screen {
+        if bearing >= 0.0 && row_l < 4 {
+            let y = 46 + row_l * 19;
+            cv.fill_rect(6, y - 13, 188, y + 4, [20, 24, 30]);
+            let txt = format!("<- {label} ({cost:.1}m,{bearing:+.0}deg)");
+            cv.draw_text(10, y - 8, &txt, [130, 230, 255]);
+            row_l += 1;
+        } else if bearing < 0.0 && row_r < 4 {
+            let y = 46 + row_r * 19;
+            let rx0 = (w_i - 194).max(8);
+            cv.fill_rect(rx0, y - 13, w_i - 6, y + 4, [20, 24, 30]);
+            let txt = format!("{label} ({cost:.1}m,{bearing:+.0}deg) ->");
+            cv.draw_text(rx0 + 4, y - 8, &txt, [130, 230, 255]);
+            row_r += 1;
+        }
+    }
+
+    cv.fill_rect(0, 0, w_i - 1, 27, [18, 22, 26]);
+    let hdr: String = header.chars().take(72).collect();
+    cv.draw_text(8, 12, &hdr, [240, 244, 248]);
+}
+
+#[cfg(feature = "extension-module")]
+fn read_bgr_slice_and_copy(bgr_obj: &Bound<'_, PyAny>) -> PyResult<(Vec<u8>, usize, usize)> {
+    let shape: Vec<usize> = bgr_obj.getattr("shape")?.extract()?;
+    if shape.len() != 3 || shape[2] != 3 {
+        return Err(PyValueError::new_err("image must have shape (H, W, 3)"));
+    }
+    let (h, w) = (shape[0], shape[1]);
+    let py = bgr_obj.py();
+    if let Ok(untyped) = PyUntypedBuffer::get(bgr_obj) {
+        if untyped.is_c_contiguous() {
+            if let Ok(buf) = untyped.into_typed::<u8>() {
+                return Ok((buf.to_vec(py)?, h, w));
+            }
+        }
+    }
+    let vec = read_u8_vec(bgr_obj)?;
+    Ok((vec, h, w))
+}
+
+#[cfg(feature = "extension-module")]
+#[pyfunction]
+#[pyo3(signature = (bgr, in_uv_label_cost, off_bearing_label_cost, header))]
+pub fn annotate_som_bgr(
+    py: Python<'_>,
+    bgr: &Bound<'_, PyAny>,
+    in_uv_label_cost: Vec<(isize, isize, String, f64)>,
+    off_bearing_label_cost: Vec<(f64, String, f64)>,
+    header: &str,
+) -> PyResult<Py<PyAny>> {
+    let (mut buf, h, w) = read_bgr_slice_and_copy(bgr)?;
+    let in_refs: Vec<(isize, isize, &str, f64)> = in_uv_label_cost
+        .iter()
+        .map(|(u, v, s, c)| (*u, *v, s.as_str(), *c))
+        .collect();
+    let off_refs: Vec<(f64, &str, f64)> = off_bearing_label_cost
+        .iter()
+        .map(|(b, s, c)| (*b, s.as_str(), *c))
+        .collect();
+    annotate_som_core(&mut buf, h, w, &in_refs, &off_refs, header);
+    make_u8_array_shape(py, &[h, w, 3], &buf)
+}
+
+#[cfg(feature = "extension-module")]
+#[pyfunction]
+#[pyo3(signature = (cand_xy, cand_labels, cand_costs, cand_sems, snap_xyyaw, snap_bgrs, snap_notes, fov_deg=79.0, max_tiles=6))]
+#[allow(clippy::too_many_arguments)]
+pub fn render_frontier_collage(
+    py: Python<'_>,
+    cand_xy: &Bound<'_, PyAny>,
+    cand_labels: Vec<String>,
+    cand_costs: Vec<f64>,
+    cand_sems: Vec<f64>,
+    snap_xyyaw: &Bound<'_, PyAny>,
+    snap_bgrs: Vec<Bound<'_, PyAny>>,
+    snap_notes: Vec<String>,
+    fov_deg: f64,
+    max_tiles: usize,
+) -> PyResult<Option<Py<PyAny>>> {
+    let c_xy = read_f64_vec(cand_xy)?;
+    let s_xyyaw = read_f64_vec(snap_xyyaw)?;
+    let matched = select_frontier_snap_matches(&c_xy, &s_xyyaw, fov_deg, max_tiles);
+    if matched.is_empty() {
+        return Ok(None);
+    }
+
+    let tw = 240_usize;
+    let th = 180_usize;
+    let cols = if matched.len() <= 4 { 2 } else { 3 };
+    let rows = (matched.len() + cols - 1) / cols;
+    let out_w = cols * tw;
+    let out_h = rows * th;
+    let mut canvas = vec![0_u8; out_h * out_w * 3];
+    // Fill blank background color BGR=(22, 24, 28) once for unused grid slots.
+    for px in canvas.chunks_exact_mut(3) {
+        px[0] = 22;
+        px[1] = 24;
+        px[2] = 28;
+    }
+
+    let tan_half = (fov_deg.max(20.0) * 0.5).to_radians().tan().max(0.1);
+    let mut rendered_count = 0usize;
+    let mut cached_axes: Option<(usize, usize, BilinearAxis, BilinearAxis)> = None;
+
+    for (tile_idx, &(ci, si, best_ang)) in matched.iter().enumerate() {
+        if si >= snap_bgrs.len() {
+            continue;
+        }
+        let img_obj = &snap_bgrs[si];
+        let shape: Vec<usize> = img_obj.getattr("shape")?.extract()?;
+        if shape.len() != 3 || shape[2] != 3 || shape[0] == 0 || shape[1] == 0 {
+            continue;
+        }
+        let (sh, sw) = (shape[0], shape[1]);
+        let r = tile_idx / cols;
+        let c = tile_idx % cols;
+        let ox = c * tw;
+        let oy = r * th;
+        let dst_row_stride = out_w * 3;
+        let dst_offset = (oy * out_w + ox) * 3;
+
+        let axes_match = matches!(&cached_axes, Some((ch, cw, _, _)) if *ch == sh && *cw == sw);
+        if !axes_match {
+            cached_axes = Some((sh, sw, build_bilinear_axis(sw, tw), build_bilinear_axis(sh, th)));
+        }
+        let (_, _, ref ax_x, ref ax_y) = cached_axes.as_ref().expect("just initialized");
+
+        let mut resized = false;
+        #[allow(deprecated)]
+        if let Ok(untyped) = PyUntypedBuffer::get(img_obj) {
+            if untyped.is_c_contiguous() {
+                if let Ok(buf) = untyped.into_typed::<u8>() {
+                    if let Some(cells) = buf.as_slice(py) {
+                        if cells.len() >= sh * sw * 3 {
+                            bilinear_resize_bgr_axes(
+                                cells,
+                                sh,
+                                sw,
+                                ax_x,
+                                ax_y,
+                                &mut canvas,
+                                th,
+                                tw,
+                                dst_row_stride,
+                                dst_offset,
+                            );
+                            resized = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !resized {
+            let vec = read_u8_vec(img_obj)?;
+            bilinear_resize_bgr_axes(
+                vec.as_slice(),
+                sh,
+                sw,
+                ax_x,
+                ax_y,
+                &mut canvas,
+                th,
+                tw,
+                dst_row_stride,
+                dst_offset,
+            );
+        }
+
+        let mut cv = BgrCanvas {
+            buf: &mut canvas,
+            w: out_w,
+            h: out_h,
+        };
+        let u_rel = (tw as f64) * 0.5 - (tw as f64) * 0.5 * best_ang.tan() / tan_half;
+        let u_px = u_rel.clamp(14.0, (tw - 14) as f64) as isize;
+        let y_mark = ((th as f64) * 0.56).round_ties_even() as isize;
+        let cx_p = (ox as isize) + u_px;
+        let cy_p = (oy as isize) + y_mark;
+        cv.draw_circle_filled(cx_p, cy_p, 13, [20, 20, 20]);
+        cv.draw_circle_filled(cx_p, cy_p, 11, [0, 220, 255]);
+        let lbl: String = cand_labels.get(ci).map(|s| s.chars().take(2).collect()).unwrap_or_default();
+        cv.draw_text(cx_p - 3, cy_p - 2, &lbl, [12, 12, 12]);
+
+        cv.fill_rect(ox as isize, oy as isize, (ox + tw - 1) as isize, (oy + 23) as isize, [18, 22, 26]);
+        let cost = cand_costs.get(ci).copied().unwrap_or(0.0);
+        let sem = cand_sems.get(ci).copied().unwrap_or(0.0);
+        let hdr: String = format!("{lbl} | {cost:.1}m | sem={sem:.2}").chars().take(28).collect();
+        cv.draw_text((ox + 6) as isize, (oy + 10) as isize, &hdr, [235, 240, 246]);
+
+        if let Some(note) = snap_notes.get(si) {
+            let trimmed = note.trim();
+            if !trimmed.is_empty() {
+                cv.fill_rect(
+                    ox as isize,
+                    (oy + th - 18) as isize,
+                    (ox + tw - 1) as isize,
+                    (oy + th - 1) as isize,
+                    [18, 22, 26],
+                );
+                let n_txt: String = trimmed.chars().take(30).collect();
+                cv.draw_text((ox + 6) as isize, (oy + th - 11) as isize, &n_txt, [180, 220, 240]);
+            }
+        }
+        rendered_count += 1;
+    }
+
+    if rendered_count == 0 {
+        return Ok(None);
+    }
+    Ok(Some(make_u8_array_shape(py, &[out_h, out_w, 3], &canvas)?))
 }
 
 #[cfg(test)]

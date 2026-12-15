@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -33,13 +33,13 @@ use crate::mode_controller::{ModeStatus, RuntimeModeController};
 use crate::proxy::UpstreamTarget;
 use crate::routes::agent::GatewayToolExecutor;
 use crate::static_ui::StaticUi;
-use crate::yunzhuo_bridge::{build_control_state, YunzhuoBridgeHandle};
+use crate::yunzhuo_bridge::{build_control_state, build_control_state_with, YunzhuoBridgeHandle};
 use crate::zenoh_bridge::{check_recording_catalog_active, resolve_recording_root};
 
 pub const DEFAULT_PORT: u16 = 5050;
 pub const DEFAULT_TELEOP_DEADMAN_MS: u64 = 500;
 pub const DEFAULT_FRESHNESS_SECS: u64 = 3;
-pub const DEFAULT_TELEOP_MAX_LINEAR_MPS: f64 = 0.5;
+pub const DEFAULT_TELEOP_MAX_LINEAR_MPS: f64 = 1.0;
 pub const DEFAULT_TELEOP_MAX_YAW_RPS: f64 = 1.0;
 
 fn env_positive_f64(keys: &[&str], default: f64, min: f64, max: f64) -> f64 {
@@ -134,11 +134,25 @@ impl Default for GatewayConfig {
             .ok()
             .map(|s| s.trim().to_owned())
             .unwrap_or_default();
-        let slam_status_path = std::env::var("LINGTU_SLAM_STATUS_JSON")
+        let slam_status_path = std::env::var("LINGTU_SLAM_STATUS_FILE")
             .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("LINGTU_SLAM_STATUS_JSON")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .map(|s| PathBuf::from(s.trim()))
+            .or_else(|| {
+                if std::env::var("LINGTU_ENV").as_deref() == Ok("sim") {
+                    std::env::var("LINGTU_SESSION_ROOT")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|root| PathBuf::from(root.trim()).join("slam.status.json"))
+                } else {
+                    None
+                }
+            });
         let domain_id = std::env::var("LINGTU_DDS_DOMAIN_ID")
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -279,6 +293,27 @@ pub struct SseEvent {
     pub seq: u64,
     pub event: String,
     pub data: Value,
+    pub sse_json: Arc<str>,
+    pub ws_json: Arc<str>,
+}
+
+#[derive(Serialize)]
+struct SseEnvelope<'a> {
+    #[serde(rename = "type")]
+    event_type: &'a str,
+    schema_version: u8,
+    event_id: u64,
+    seq: u64,
+    ts: f64,
+    data: &'a Value,
+}
+
+#[derive(Serialize)]
+struct WsEnvelope<'a> {
+    #[serde(rename = "type")]
+    event_type: &'a str,
+    seq: u64,
+    data: &'a Value,
 }
 
 #[derive(Debug, Clone)]
@@ -371,6 +406,23 @@ pub trait RuntimeBackend: Send + Sync {
         self.configure_nav_mode(control_mode, teleop_local_planner, map_id, map_path, reason)
     }
 
+    /// Best-effort async map prewarm in `navd` overlapped with `slamd` map load.
+    fn prewarm_nav_map(
+        &self,
+        map_id: &str,
+        map_path: &str,
+        map_content_epoch: i64,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        let _ = (map_path, map_content_epoch, reason);
+        Ok(CommandOutcome {
+            accepted: true,
+            request_id: String::new(),
+            task_id: map_id.to_owned(),
+            reason: "prewarm_noop".to_owned(),
+        })
+    }
+
     fn set_speed_limit(&self, max_speed_mps: f64, reason: &str) -> Result<CommandOutcome, String>;
 
     fn set_task_speed_limit(
@@ -418,6 +470,40 @@ pub trait RuntimeBackend: Send + Sync {
         map_id: &str,
         reason: &str,
     ) -> Result<CommandOutcome, String>;
+
+    fn send_explore_start(
+        &self,
+        run_id: &str,
+        product_session_id: &str,
+        route: &str,
+        map_id: &str,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        self.send_explore_command(
+            enums::ExplorationCommandKind::START,
+            run_id,
+            product_session_id,
+            route,
+            map_id,
+            reason,
+        )
+    }
+
+    fn send_explore_stop(
+        &self,
+        run_id: &str,
+        product_session_id: &str,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        self.send_explore_command(
+            enums::ExplorationCommandKind::STOP,
+            run_id,
+            product_session_id,
+            "",
+            "",
+            reason,
+        )
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn send_explore_route(
@@ -473,8 +559,14 @@ pub trait RuntimeBackend: Send + Sync {
 
     fn read_camera_jpeg(&self) -> Option<(Vec<u8>, u32, u32)>;
 
-    fn active_save_map_job(&self) -> Option<String> {
-        None
+    /// Reads the latest camera frame only if newer than `last_key`, avoiding redundant copies/encodes.
+    fn read_camera_jpeg_if_newer(&self, _last_key: &mut (u64, u64)) -> Option<(Bytes, u32, u32)> {
+        self.read_camera_jpeg()
+            .map(|(bytes, w, h)| (Bytes::from(bytes), w, h))
+    }
+
+    fn active_save_map_job(&self) -> Result<Option<String>, String> {
+        Ok(None)
     }
 
     fn active_recording_state(&self) -> Option<String> {
@@ -528,18 +620,45 @@ pub trait RuntimeBackend: Send + Sync {
     fn shutdown(&self) {}
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct OdomSnapshot {
     pub x: f64,
     pub y: f64,
     pub z: f64,
     pub yaw: f64,
+    pub orientation: [f64; 4],
     pub vx: f64,
     pub vy: f64,
     pub wz: f64,
     pub frame_id: String,
+    pub child_frame_id: String,
     pub stamp_s: f64,
+    pub session_distance_m: f64,
+    pub session_distance_source: Option<String>,
+    pub last_dist_pos: Option<[f64; 3]>,
     pub updated_at: Option<Instant>,
+}
+
+impl Default for OdomSnapshot {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw: 0.0,
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            vx: 0.0,
+            vy: 0.0,
+            wz: 0.0,
+            frame_id: String::new(),
+            child_frame_id: String::new(),
+            stamp_s: 0.0,
+            session_distance_m: 0.0,
+            session_distance_source: None,
+            last_dist_pos: None,
+            updated_at: None,
+        }
+    }
 }
 
 impl OdomSnapshot {
@@ -628,6 +747,9 @@ pub struct LocalizationSnapshot {
     pub ltlio_velocity: Option<Value>,
     pub ltlio_degeneracy: Option<Value>,
     pub gnss_fusion_health: Option<Value>,
+    pub source_data_age_s: Option<f64>,
+    pub map_odom_distance_m: Option<f64>,
+    pub map_odom_distance_source: Option<String>,
     pub snapshot_updated_at: Option<Instant>,
 }
 
@@ -688,6 +810,9 @@ impl Default for LocalizationSnapshot {
             ltlio_velocity: None,
             ltlio_degeneracy: None,
             gnss_fusion_health: None,
+            source_data_age_s: None,
+            map_odom_distance_m: None,
+            map_odom_distance_source: None,
             snapshot_updated_at: None,
         }
     }
@@ -875,6 +1000,17 @@ impl LocalizationSnapshot {
                 self.gnss_fusion_health = Some(val.clone());
             }
         }
+        if let Some(age) = json_f64(v, "source_data_age_s") {
+            self.source_data_age_s = Some(age);
+        }
+        if let Some(mo) = v.get("map_odometry").filter(|m| m.is_object()) {
+            if let Some(d) = json_f64(mo, "session_distance_m") {
+                self.map_odom_distance_m = Some(d);
+            }
+            if let Some(src) = json_str(mo, "session_distance_source") {
+                self.map_odom_distance_source = Some(src);
+            }
+        }
         self.snapshot_updated_at = Some(Instant::now());
     }
 }
@@ -967,6 +1103,7 @@ impl Default for SafetySnapshot {
 pub struct ExplorationSnapshot {
     pub active: bool,
     pub run_id: String,
+    pub product_session_id: String,
     pub state: String,
     pub route: String,
     pub map_id: String,
@@ -979,6 +1116,7 @@ impl Default for ExplorationSnapshot {
         Self {
             active: false,
             run_id: String::new(),
+            product_session_id: String::new(),
             state: "idle".to_owned(),
             route: "live".to_owned(),
             map_id: String::new(),
@@ -1324,6 +1462,13 @@ pub struct GatewayState {
     pub cloud: Mutex<CloudStreamState>,
     pub event_tx: broadcast::Sender<SseEvent>,
     pub cloud_tx: broadcast::Sender<(u8, Bytes)>,
+    pub camera_tx: broadcast::Sender<Bytes>,
+    camera_pump_active: AtomicBool,
+    cloud_map_points: AtomicUsize,
+    cloud_scan_points: AtomicUsize,
+    cloud_epoch: AtomicU32,
+    cloud_scan_seq: AtomicU32,
+    cloud_updated_ms: AtomicU64,
     event_seq: AtomicU64,
     http_requests: AtomicU64,
     ws_connections: AtomicU64,
@@ -1355,6 +1500,7 @@ impl GatewayState {
         );
         let (event_tx, _) = broadcast::channel(256);
         let (cloud_tx, _) = broadcast::channel(32);
+        let (camera_tx, _) = broadcast::channel(4);
 
         let session_id = uuid::Uuid::new_v4().to_string();
         let product_session_id = std::env::var("LINGTU_PRODUCT_SESSION_ID")
@@ -1408,6 +1554,13 @@ impl GatewayState {
             cloud: Mutex::new(CloudStreamState::default()),
             event_tx,
             cloud_tx,
+            camera_tx,
+            camera_pump_active: AtomicBool::new(false),
+            cloud_map_points: AtomicUsize::new(0),
+            cloud_scan_points: AtomicUsize::new(0),
+            cloud_epoch: AtomicU32::new(1),
+            cloud_scan_seq: AtomicU32::new(0),
+            cloud_updated_ms: AtomicU64::new(0),
             event_seq: AtomicU64::new(1),
             http_requests: AtomicU64::new(0),
             ws_connections: AtomicU64::new(0),
@@ -1471,34 +1624,51 @@ impl GatewayState {
 
     pub fn lease_json(&self) -> Value {
         let now = Instant::now();
-        let mut guard = self.control_lease.write();
-        if let Some(existing) = guard.as_ref() {
-            if existing.expires_at <= now {
-                *guard = None;
+        let expired = {
+            let guard = self.control_lease.read();
+            match guard.as_ref() {
+                Some(lease) if lease.expires_at > now => {
+                    let remaining_s = lease
+                        .expires_at
+                        .saturating_duration_since(now)
+                        .as_secs_f64();
+                    return json!({
+                        "active": true,
+                        "lease_id": lease.lease_id,
+                        "holder": lease.holder,
+                        "remaining_s": remaining_s,
+                        "ttl_ms": lease.ttl_ms,
+                    });
+                }
+                Some(_) => true,
+                None => false,
             }
-        }
-        match guard.as_ref() {
-            Some(lease) => {
+        };
+        if expired {
+            let mut guard = self.control_lease.write();
+            if guard.as_ref().is_some_and(|l| l.expires_at <= now) {
+                *guard = None;
+            } else if let Some(lease) = guard.as_ref() {
                 let remaining_s = lease
                     .expires_at
                     .saturating_duration_since(now)
                     .as_secs_f64();
-                json!({
+                return json!({
                     "active": true,
                     "lease_id": lease.lease_id,
                     "holder": lease.holder,
                     "remaining_s": remaining_s,
                     "ttl_ms": lease.ttl_ms,
-                })
+                });
             }
-            None => json!({
-                "active": false,
-                "lease_id": Value::Null,
-                "holder": Value::Null,
-                "remaining_s": 0.0,
-                "ttl_ms": 0,
-            }),
         }
+        json!({
+            "active": false,
+            "lease_id": Value::Null,
+            "holder": Value::Null,
+            "remaining_s": 0.0,
+            "ttl_ms": 0,
+        })
     }
 
     /// Rejects non-emergency control commands when an active lease is held by another client.
@@ -1507,20 +1677,36 @@ impl GatewayState {
         client_id: Option<&str>,
     ) -> Result<(), axum::response::Response> {
         let now = Instant::now();
-        let mut guard = self.control_lease.write();
-        if let Some(existing) = guard.as_ref() {
-            if existing.expires_at <= now {
-                *guard = None;
+        let caller = client_id.map(str::trim).filter(|s| !s.is_empty());
+        let expired = {
+            let guard = self.control_lease.read();
+            match guard.as_ref() {
+                Some(lease) if lease.expires_at > now => {
+                    if caller != Some(lease.holder.as_str()) {
+                        return Err(crate::http_util::error_response(
+                            http::StatusCode::FORBIDDEN,
+                            "control_lease",
+                            format!("Control lease is held by {}", lease.holder),
+                        ));
+                    }
+                    return Ok(());
+                }
+                Some(_) => true,
+                None => return Ok(()),
             }
-        }
-        if let Some(lease) = guard.as_ref() {
-            let caller = client_id.map(str::trim).filter(|s| !s.is_empty());
-            if caller != Some(lease.holder.as_str()) {
-                return Err(crate::http_util::error_response(
-                    http::StatusCode::FORBIDDEN,
-                    "control_lease",
-                    format!("Control lease is held by {}", lease.holder),
-                ));
+        };
+        if expired {
+            let mut guard = self.control_lease.write();
+            if guard.as_ref().is_some_and(|l| l.expires_at <= now) {
+                *guard = None;
+            } else if let Some(lease) = guard.as_ref() {
+                if caller != Some(lease.holder.as_str()) {
+                    return Err(crate::http_util::error_response(
+                        http::StatusCode::FORBIDDEN,
+                        "control_lease",
+                        format!("Control lease is held by {}", lease.holder),
+                    ));
+                }
             }
         }
         Ok(())
@@ -1607,21 +1793,69 @@ impl GatewayState {
         }
     }
 
-    pub fn active_save_map_job(&self) -> Option<String> {
-        if let Some(job) = self.backend.active_save_map_job() {
-            return Some(job);
+    pub fn active_save_map_job(&self) -> Result<Option<String>, String> {
+        if let Some(job) = self.backend.active_save_map_job()? {
+            return Ok(Some(job));
         }
-        self.local_active_save_map_job()
+        Ok(self.local_active_save_map_job())
     }
 
-    pub async fn active_save_map_job_async(self: &Arc<Self>) -> Option<String> {
+    pub async fn active_save_map_job_async(self: &Arc<Self>) -> Result<Option<String>, String> {
         let backend = Arc::clone(&self.backend);
-        if let Ok(Some(job)) =
-            tokio::task::spawn_blocking(move || backend.active_save_map_job()).await
-        {
-            return Some(job);
+        let backend_job = tokio::task::spawn_blocking(move || backend.active_save_map_job())
+            .await
+            .map_err(|err| format!("save_map status task failed: {err}"))??;
+        if let Some(job) = backend_job {
+            return Ok(Some(job));
         }
-        self.local_active_save_map_job()
+        Ok(self.local_active_save_map_job())
+    }
+
+    /// Resolves `(exploration_run_id, product_session_id)` for an active or paused exploration run.
+    /// Falls back to the live `explore_status.json` snapshot when telemetry has not yet arrived.
+    pub(crate) fn active_explore_identity(&self) -> Option<(String, String)> {
+        let (active, run_id, sess_id) = {
+            let tel = self.telemetry.read();
+            let active =
+                tel.exploration.active || tel.exploration.state.eq_ignore_ascii_case("paused");
+            (
+                active,
+                tel.exploration.run_id.trim().to_owned(),
+                tel.exploration.product_session_id.trim().to_owned(),
+            )
+        };
+        if active && !run_id.is_empty() {
+            let session = if sess_id.is_empty() {
+                self.product_session_id.clone()
+            } else {
+                sess_id
+            };
+            return Some((run_id, session));
+        }
+        if self.backend.is_live_zenoh() {
+            let path = crate::zenoh_bridge::explore_status_file();
+            if let Some(snap) = crate::zenoh_bridge::read_fresh_status_file(&path, "stamp_s", 6.0) {
+                if crate::zenoh_bridge::explore_snapshot_active(&snap) {
+                    let snap_run = snap
+                        .get("exploration_run_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_owned();
+                    if !snap_run.is_empty() {
+                        let snap_sess = snap
+                            .get("product_session_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| self.product_session_id.clone());
+                        return Some((snap_run, snap_sess));
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn local_active_save_map_job(&self) -> Option<String> {
@@ -1684,12 +1918,129 @@ impl GatewayState {
         None
     }
 
+    pub fn cloud_map_points(&self) -> usize {
+        self.cloud_map_points.load(Ordering::Relaxed)
+    }
+
+    pub fn cloud_is_fresh(&self, freshness: Duration) -> bool {
+        let stamped = self.cloud_updated_ms.load(Ordering::Relaxed);
+        if stamped == 0 {
+            return false;
+        }
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        now_ms.saturating_sub(stamped - 1) <= freshness.as_millis() as u64
+    }
+
+    fn mark_cloud_updated(&self) {
+        let stamped = (self.started_at.elapsed().as_millis() as u64).saturating_add(1);
+        self.cloud_updated_ms.store(stamped, Ordering::Relaxed);
+    }
+
+    /// Ensures a single shared camera SHM reader/encoder pump serves all `/ws/camera` viewers.
+    pub fn ensure_camera_pump(self: &Arc<Self>) {
+        if self.is_shutting_down()
+            || self
+                .camera_pump_active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return;
+        }
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            struct PumpReset(Arc<GatewayState>);
+            impl Drop for PumpReset {
+                fn drop(&mut self) {
+                    self.0.camera_pump_active.store(false, Ordering::Release);
+                }
+            }
+            let reset = PumpReset(Arc::clone(&state));
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_key = (0u64, 0u64);
+            while !state.is_shutting_down() && state.camera_tx.receiver_count() > 0 {
+                tick.tick().await;
+                if state.is_shutting_down() || state.camera_tx.receiver_count() == 0 {
+                    break;
+                }
+                let backend = Arc::clone(&state.backend);
+                let mut key = last_key;
+                let res = tokio::task::spawn_blocking(move || {
+                    let frame = backend.read_camera_jpeg_if_newer(&mut key);
+                    (frame, key)
+                })
+                .await;
+                if let Ok((Some((frame, w, h)), next_key)) = res {
+                    last_key = next_key;
+                    if !frame.is_empty() {
+                        {
+                            let mut tel = state.telemetry.write();
+                            tel.camera.latest_jpeg = Some(frame.clone());
+                            tel.camera.width = w;
+                            tel.camera.height = h;
+                            tel.camera.updated_at = Some(Instant::now());
+                        }
+                        let _ = state.camera_tx.send(frame);
+                    }
+                } else if let Ok((None, next_key)) = res {
+                    last_key = next_key;
+                }
+            }
+            drop(reset);
+            if !state.is_shutting_down() && state.camera_tx.receiver_count() > 0 {
+                state.ensure_camera_pump();
+            }
+        });
+    }
+
     pub fn emit_event(&self, event: &str, data: Value) {
+        if self.event_tx.receiver_count() == 0 {
+            return;
+        }
         let seq = self.event_seq.fetch_add(1, Ordering::Relaxed);
+        let event_type = if event == "state" { "snapshot" } else { event };
+        let ts = unix_now_s();
+        let sse_json: Arc<str> = if matches!(event_type, "global_path" | "local_path") {
+            let top_fields = data.as_object().cloned();
+            let mut envelope = json!({
+                "type": event_type,
+                "schema_version": 1,
+                "event_id": seq,
+                "seq": seq,
+                "ts": ts,
+                "data": &data,
+            });
+            if let (Some(dst), Some(src)) = (envelope.as_object_mut(), top_fields) {
+                for (k, v) in src {
+                    dst.entry(k).or_insert(v);
+                }
+            }
+            envelope.to_string().into()
+        } else {
+            serde_json::to_string(&SseEnvelope {
+                event_type,
+                schema_version: 1,
+                event_id: seq,
+                seq,
+                ts,
+                data: &data,
+            })
+            .unwrap_or_default()
+            .into()
+        };
+        let ws_json: Arc<str> = serde_json::to_string(&WsEnvelope {
+            event_type,
+            seq,
+            data: &data,
+        })
+        .unwrap_or_default()
+        .into();
         let _ = self.event_tx.send(SseEvent {
             seq,
             event: event.to_owned(),
             data,
+            sse_json,
+            ws_json,
         });
     }
 
@@ -1760,41 +2111,90 @@ impl GatewayState {
         replace: bool,
         encode: bool,
     ) -> Option<Bytes> {
-        let mut guard = self.cloud.lock();
-        let (encode_points, seq) = if stream_code == 1 {
-            if replace {
-                guard.scene_cache.replace_points(points);
-            } else {
-                guard.scene_cache.merge_points(points, true);
-            }
-            guard.map_sequence = guard.map_sequence.wrapping_add(1);
-            guard.map_point_count = guard.scene_cache.point_count();
-            if guard.map_frame_id != frame_id {
-                guard.map_frame_id.clear();
-                guard.map_frame_id.push_str(frame_id);
-            }
+        let fid_bytes = frame_id.as_bytes();
+        let fid_len = fid_bytes.len().min(255);
+        let stamp_s = unix_now_s();
+
+        if stream_code != 1 {
+            let seq = self
+                .cloud_scan_seq
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
+            self.cloud_scan_points.store(points.len(), Ordering::Relaxed);
+            let epoch = self.cloud_epoch.load(Ordering::Relaxed);
+            self.mark_cloud_updated();
             if !encode {
-                guard.latest_map_frame = None;
-                guard.updated_at = Some(Instant::now());
-                return None;
-            }
-            (guard.scene_cache.points_slice(), guard.map_sequence)
-        } else {
-            guard.scan_sequence = guard.scan_sequence.wrapping_add(1);
-            guard.scan_point_count = points.len();
-            if !encode {
+                let mut guard = self.cloud.lock();
+                guard.scan_sequence = seq;
+                guard.scan_point_count = points.len();
                 guard.latest_scan_frame = None;
                 guard.updated_at = Some(Instant::now());
                 return None;
             }
-            (points, guard.scan_sequence)
-        };
+            let flat_xyz = points.as_flattened();
+            let count = points.len() as u32;
+            let plan = plan_v2_encode(
+                flat_xyz,
+                count,
+                0.002,
+                false,
+                fid_len as u8,
+                stamp_s,
+                stream_code,
+            )
+            .ok()?;
+            let mut buf = vec![0u8; plan.total_len];
+            encode_v2_into(
+                &mut buf,
+                flat_xyz,
+                count,
+                None,
+                &fid_bytes[..fid_len],
+                epoch,
+                seq,
+                stamp_s,
+                stream_code,
+                &plan,
+            )
+            .ok()?;
+            let bytes = Bytes::from(buf);
+            {
+                let mut guard = self.cloud.lock();
+                guard.scan_sequence = seq;
+                guard.scan_point_count = points.len();
+                if stream_code == 2 {
+                    guard.latest_scan_frame = Some(bytes.clone());
+                }
+                guard.updated_at = Some(Instant::now());
+            }
+            let _ = self.cloud_tx.send((stream_code, bytes.clone()));
+            return Some(bytes);
+        }
+
+        let mut guard = self.cloud.lock();
+        if replace {
+            guard.scene_cache.replace_points(points);
+        } else {
+            guard.scene_cache.merge_points(points, true);
+        }
+        guard.map_sequence = guard.map_sequence.wrapping_add(1);
+        guard.map_point_count = guard.scene_cache.point_count();
+        self.cloud_map_points
+            .store(guard.map_point_count, Ordering::Relaxed);
+        self.mark_cloud_updated();
+        if guard.map_frame_id != frame_id {
+            guard.map_frame_id.clear();
+            guard.map_frame_id.push_str(frame_id);
+        }
+        if !encode {
+            guard.latest_map_frame = None;
+            guard.updated_at = Some(Instant::now());
+            return None;
+        }
+        let encode_points = guard.scene_cache.points_slice();
+        let seq = guard.map_sequence;
         let flat_xyz = encode_points.as_flattened();
         let count = encode_points.len() as u32;
-
-        let fid_bytes = frame_id.as_bytes();
-        let fid_len = fid_bytes.len().min(255);
-        let stamp_s = unix_now_s();
         let plan = plan_v2_encode(
             flat_xyz,
             count,
@@ -1821,11 +2221,7 @@ impl GatewayState {
         .ok()?;
 
         let bytes = Bytes::from(buf);
-        if stream_code == 1 {
-            guard.latest_map_frame = Some(bytes.clone());
-        } else if stream_code == 2 {
-            guard.latest_scan_frame = Some(bytes.clone());
-        }
+        guard.latest_map_frame = Some(bytes.clone());
         guard.updated_at = Some(Instant::now());
         drop(guard);
 
@@ -1844,6 +2240,11 @@ impl GatewayState {
         guard.latest_map_frame = None;
         guard.latest_scan_frame = None;
         guard.updated_at = Some(Instant::now());
+        self.cloud_epoch.store(guard.epoch, Ordering::Relaxed);
+        self.cloud_map_points.store(0, Ordering::Relaxed);
+        self.cloud_scan_points.store(0, Ordering::Relaxed);
+        self.cloud_scan_seq.store(1, Ordering::Relaxed);
+        self.mark_cloud_updated();
 
         let fid = b"map";
         let stamp_s = unix_now_s();
@@ -1904,8 +2305,18 @@ impl GatewayState {
 
     pub fn mode_status_json(&self) -> Value {
         let mut payload = self.mode_controller.status_json();
+        let env_name = std::env::var("LINGTU_ENV")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "real".to_owned());
+        let explore_route = self.telemetry.read().exploration.route.clone();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("available".to_owned(), Value::Bool(true));
+            obj.insert("env".to_owned(), json!(env_name));
+            obj.insert("profile".to_owned(), json!(self.config.profile));
+            obj.insert("session_id".to_owned(), json!(self.session_id));
+            obj.insert("explore_route".to_owned(), json!(explore_route));
             obj.insert("control_state".to_owned(), self.control_state_json());
             obj.insert("yunzhuo".to_owned(), self.yunzhuo_snapshot_json());
         }
@@ -1988,7 +2399,7 @@ impl GatewayState {
             } else if operator_takeover_latched {
                 ("BLOCKED", "operator_takeover".to_owned())
             } else if tel.nav.control_mode != enums::NavigationControlMode::AUTONOMY {
-                ("BLOCKED", format!("control_mode_{control_mode}"))
+                ("BLOCKED", "navigation_session_inactive".to_owned())
             } else if safety_fresh && tel.safety.critical_fault {
                 ("BLOCKED", "driver_critical_fault".to_owned())
             } else if safety_fresh && tel.safety.driver_connected && !tel.safety.driver_ready {
@@ -1998,6 +2409,26 @@ impl GatewayState {
             };
 
         let task_state_str = if nav_fresh { nav_state_str } else { "UNKNOWN" };
+        let task_reason = if !tel.nav.failure_code.is_empty() {
+            tel.nav.failure_code.clone()
+        } else if !tel.nav.hold_reason.is_empty() {
+            tel.nav.hold_reason.clone()
+        } else {
+            String::new()
+        };
+        let odom_fresh = tel.odom.is_fresh(freshness);
+        let motion_observation = if !odom_fresh {
+            "UNKNOWN"
+        } else if tel.odom.vx.hypot(tel.odom.vy) > 0.03 || tel.odom.wz.abs() > 0.05 {
+            "MOVING"
+        } else {
+            "QUIET"
+        };
+        let stop_confirmation = if tel.safety.zero_output {
+            "CONFIRMED"
+        } else {
+            "NOT_REQUESTED"
+        };
         let goal_val = tel
             .nav
             .goal
@@ -2029,6 +2460,7 @@ impl GatewayState {
                 "task_id": tel.nav.active_task_id,
                 "request_id": tel.nav.active_request_id,
                 "progress": tel.nav.progress,
+                "reason": task_reason,
                 "failure_code": tel.nav.failure_code,
             },
             "control": {
@@ -2041,6 +2473,8 @@ impl GatewayState {
             "motion": {
                 "permission": motion_permission,
                 "reason": motion_reason,
+                "observation": motion_observation,
+                "stop_confirmation": stop_confirmation,
                 "zero_output": tel.safety.zero_output,
                 "motors_enabled": tel.safety.motors_enabled,
             },
@@ -2061,16 +2495,11 @@ impl GatewayState {
         tel: &LiveTelemetry,
         freshness: Duration,
     ) -> (usize, usize, u32, u64, bool) {
-        let (cloud_scan, cloud_map, epoch, scan_seq, cloud_fresh) = {
-            let guard = self.cloud.lock();
-            (
-                guard.scan_point_count,
-                guard.map_point_count,
-                guard.epoch,
-                guard.scan_sequence,
-                guard.updated_at.is_some_and(|t| t.elapsed() <= freshness),
-            )
-        };
+        let cloud_scan = self.cloud_scan_points.load(Ordering::Relaxed);
+        let cloud_map = self.cloud_map_points.load(Ordering::Relaxed);
+        let epoch = self.cloud_epoch.load(Ordering::Relaxed);
+        let scan_seq = self.cloud_scan_seq.load(Ordering::Relaxed);
+        let cloud_fresh = self.cloud_is_fresh(freshness);
         let snap_fresh = tel
             .localization
             .snapshot_updated_at
@@ -2106,21 +2535,117 @@ impl GatewayState {
         (scan_pts, map_pts, epoch, seq, fresh)
     }
 
-    fn odom_json_locked(tel: &LiveTelemetry, freshness: Duration) -> Value {
-        let frame_id = if tel.odom.frame_id.is_empty() {
-            "map"
+    fn parse_map_odom_tf(v: &Value) -> Option<([f64; 3], [f64; 4])> {
+        if v.is_null() || v.get("valid").and_then(Value::as_bool) == Some(false) {
+            return None;
+        }
+        let pose = v.get("pose").filter(|p| p.is_object());
+        let tx = json_f64(v, "tx").or_else(|| pose.and_then(|p| json_f64(p, "x")))?;
+        let ty = json_f64(v, "ty").or_else(|| pose.and_then(|p| json_f64(p, "y")))?;
+        let tz = json_f64(v, "tz").or_else(|| pose.and_then(|p| json_f64(p, "z")))?;
+        let qx = json_f64(v, "qx")
+            .or_else(|| pose.and_then(|p| json_f64(p, "qx")))
+            .unwrap_or(0.0);
+        let qy = json_f64(v, "qy")
+            .or_else(|| pose.and_then(|p| json_f64(p, "qy")))
+            .unwrap_or(0.0);
+        let qz = json_f64(v, "qz")
+            .or_else(|| pose.and_then(|p| json_f64(p, "qz")))
+            .unwrap_or(0.0);
+        let qw = json_f64(v, "qw")
+            .or_else(|| pose.and_then(|p| json_f64(p, "qw")))
+            .unwrap_or(1.0);
+        let norm = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
+        if !norm.is_finite() || norm < 1e-9 {
+            return None;
+        }
+        Some(([tx, ty, tz], [qx / norm, qy / norm, qz / norm, qw / norm]))
+    }
+
+    fn rotate_vec3(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+        let [qx, qy, qz, qw] = q;
+        let [vx, vy, vz] = v;
+        let tx = 2.0 * (qy * vz - qz * vy);
+        let ty = 2.0 * (qz * vx - qx * vz);
+        let tz = 2.0 * (qx * vy - qy * vx);
+        [
+            vx + qw * tx + (qy * tz - qz * ty),
+            vy + qw * ty + (qz * tx - qx * tz),
+            vz + qw * tz + (qx * ty - qy * tx),
+        ]
+    }
+
+    fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+        let [ax, ay, az, aw] = a;
+        let [bx, by, bz, bw] = b;
+        let out = [
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        ];
+        let n = (out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]).sqrt();
+        if n.is_finite() && n > 1e-9 {
+            [out[0] / n, out[1] / n, out[2] / n, out[3] / n]
         } else {
-            &tel.odom.frame_id
+            [0.0, 0.0, 0.0, 1.0]
+        }
+    }
+
+    /// Resolve odometry into `map` frame using `map_odom_tf` when incoming odometry is in `odom`.
+    fn resolved_odom_pose(tel: &LiveTelemetry) -> (f64, f64, f64, f64, [f64; 4], &str) {
+        let raw_fid = tel.odom.frame_id.trim();
+        let raw_q = tel.odom.orientation;
+        if raw_fid.is_empty() || raw_fid == "map" {
+            return (tel.odom.x, tel.odom.y, tel.odom.z, tel.odom.yaw, raw_q, "map");
+        }
+        if raw_fid == "odom" {
+            if let Some(([tx, ty, tz], q)) = tel
+                .localization
+                .map_odom_tf
+                .as_ref()
+                .and_then(Self::parse_map_odom_tf)
+            {
+                let p = Self::rotate_vec3(q, [tel.odom.x, tel.odom.y, tel.odom.z]);
+                let fwd = Self::rotate_vec3(q, [tel.odom.yaw.cos(), tel.odom.yaw.sin(), 0.0]);
+                let yaw = fwd[1].atan2(fwd[0]);
+                let ori = Self::quat_mul(q, raw_q);
+                return (tx + p[0], ty + p[1], tz + p[2], yaw, ori, "map");
+            }
+        }
+        (tel.odom.x, tel.odom.y, tel.odom.z, tel.odom.yaw, raw_q, raw_fid)
+    }
+
+    fn odom_json_locked(tel: &LiveTelemetry, freshness: Duration) -> Value {
+        let (x, y, z, yaw, orientation, frame_id) = Self::resolved_odom_pose(tel);
+        let child_frame_id = if tel.odom.child_frame_id.is_empty() {
+            "base_link"
+        } else {
+            tel.odom.child_frame_id.as_str()
         };
+        let session_distance_m = tel
+            .localization
+            .map_odom_distance_m
+            .unwrap_or(tel.odom.session_distance_m);
+        let session_distance_source = tel
+            .localization
+            .map_odom_distance_source
+            .as_deref()
+            .or(tel.odom.session_distance_source.as_deref());
         json!({
-            "x": tel.odom.x,
-            "y": tel.odom.y,
-            "z": tel.odom.z,
-            "yaw": tel.odom.yaw,
+            "x": x,
+            "y": y,
+            "z": z,
+            "yaw": yaw,
+            "orientation": orientation,
             "vx": tel.odom.vx,
             "vy": tel.odom.vy,
             "wz": tel.odom.wz,
             "frame_id": frame_id,
+            "child_frame_id": child_frame_id,
+            "session_distance_m": session_distance_m,
+            "session_distance_source": session_distance_source,
+            "ts": tel.odom.stamp_s,
             "stamp_s": tel.odom.stamp_s,
             "fresh": tel.odom.is_fresh(freshness),
             "age_ms": tel.odom.age_ms(),
@@ -2130,10 +2655,7 @@ impl GatewayState {
     pub fn localization_status_json(&self) -> Value {
         let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
         let mode = self.mode_controller.current_status();
-        let cloud_fresh = {
-            let guard = self.cloud.lock();
-            guard.updated_at.is_some_and(|t| t.elapsed() <= freshness)
-        };
+        let cloud_fresh = self.cloud_is_fresh(freshness);
         let tel = self.telemetry.read();
         let odom_json = Self::odom_json_locked(&tel, freshness);
         self.localization_status_json_locked(&tel, &mode, &odom_json, freshness, cloud_fresh)
@@ -2221,9 +2743,38 @@ impl GatewayState {
         let can_relocalize =
             loc.saved_map_relocalization_supported.unwrap_or(false) && has_odometry;
 
+        let reloc_active = loc
+            .relocalization_state
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("RELOCALIZING"))
+            || upper_state == "RELOCALIZING";
+        let normalized_state = if reloc_active {
+            "relocalizing"
+        } else if ready {
+            "ready"
+        } else if is_tracking && pose_fresh {
+            "tracking"
+        } else if matches!(
+            upper_state.as_str(),
+            "LOST" | "DIVERGED" | "FAILED" | "ERROR"
+        ) {
+            "lost"
+        } else if matches!(upper_state.as_str(), "DEGRADED" | "WARN" | "WARNING") {
+            "degraded"
+        } else if !has_odometry {
+            "no_odometry"
+        } else if matches!(
+            upper_state.as_str(),
+            "UNINIT" | "UNINITIALIZED" | "INIT" | "INITIALIZING"
+        ) {
+            "initializing"
+        } else {
+            "unknown"
+        };
+
         let mut payload = json!({
             "schema_version": 1,
-            "state": loc.state,
+            "state": normalized_state,
             "reported_state": loc.state,
             "ready": ready,
             "has_odometry": has_odometry,
@@ -2246,10 +2797,10 @@ impl GatewayState {
             "track_against_map_supported": loc.track_against_map_supported,
             "track_against_map_enabled": loc.track_against_map_enabled,
             "pose": {
-                "x": tel.odom.x,
-                "y": tel.odom.y,
-                "z": tel.odom.z,
-                "yaw": tel.odom.yaw,
+                "x": odom_json["x"],
+                "y": odom_json["y"],
+                "z": odom_json["z"],
+                "yaw": odom_json["yaw"],
             },
             "fresh": loc_fresh,
             "pose_fresh": pose_fresh,
@@ -2306,27 +2857,51 @@ impl GatewayState {
                 dst.insert(k.to_owned(), v);
             }
             dst.insert("diag_age_ms".to_owned(), json!(diag_age_ms));
+            dst.insert(
+                "raw".to_owned(),
+                json!({
+                    "source_data_age_s": loc.source_data_age_s.unwrap_or(0.0),
+                }),
+            );
         }
         payload
     }
 
     pub fn snapshot_json(&self) -> Value {
         let mode_status = self.mode_controller.current_status();
-        let mode = self.mode_status_json();
-        let control_state = self.control_state_json();
-        let yunzhuo = self.yunzhuo_snapshot_json();
+        let has_bridge = self.yunzhuo.is_attached();
+        let yz_snap = self.yunzhuo.snapshot();
+        let yunzhuo = serde_json::to_value(&yz_snap).unwrap_or(Value::Null);
         let lease = self.lease_json();
         let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
-        let (cloud_points, cloud_fresh) = {
-            let guard = self.cloud.lock();
-            (
-                guard.map_point_count,
-                guard.updated_at.is_some_and(|t| t.elapsed() <= freshness),
-            )
-        };
+        let cloud_points = self.cloud_map_points();
+        let cloud_fresh = self.cloud_is_fresh(freshness);
         let tel = self.telemetry.read();
         let now_s = unix_now_s();
 
+        let control_state = build_control_state_with(
+            &mode_status,
+            &tel,
+            has_bridge,
+            &yz_snap,
+            &yunzhuo,
+            self.backend.is_live_zenoh(),
+        );
+        let env_name = std::env::var("LINGTU_ENV")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "real".to_owned());
+        let mut mode = self.mode_controller.status_json_for(&mode_status);
+        if let Some(obj) = mode.as_object_mut() {
+            obj.insert("available".to_owned(), Value::Bool(true));
+            obj.insert("env".to_owned(), json!(env_name));
+            obj.insert("profile".to_owned(), json!(self.config.profile));
+            obj.insert("session_id".to_owned(), json!(self.session_id));
+            obj.insert("explore_route".to_owned(), json!(tel.exploration.route));
+            obj.insert("control_state".to_owned(), control_state.clone());
+            obj.insert("yunzhuo".to_owned(), yunzhuo.clone());
+        }
         let safety = self.safety_json_locked(&tel, &control_state, &yunzhuo);
         let navigation = self.navigation_status_json_locked(&tel, now_s);
         let odom_json = Self::odom_json_locked(&tel, freshness);
@@ -2337,6 +2912,8 @@ impl GatewayState {
             freshness,
             cloud_fresh,
         );
+        let session = self.session_json_locked(&tel, &mode_status, &localization);
+        let follow_status = self.follow.status_json();
         json!({
             "ts": now_s,
             "timestamp": now_s,
@@ -2349,16 +2926,17 @@ impl GatewayState {
             "robot_model": self.config.robot_model,
             "session_id": self.session_id,
             "zenoh_live": self.backend.is_live_zenoh(),
+            "session": session,
             "mode": mode,
             "lease": lease,
             "control_state": control_state,
             "yunzhuo": yunzhuo,
             "robot": odom_json,
             "pose": {
-                "x": tel.odom.x,
-                "y": tel.odom.y,
-                "z": tel.odom.z,
-                "yaw": tel.odom.yaw,
+                "x": odom_json["x"],
+                "y": odom_json["y"],
+                "z": odom_json["z"],
+                "yaw": odom_json["yaw"],
             },
             "localization": localization,
             "navigation": navigation,
@@ -2394,8 +2972,8 @@ impl GatewayState {
                 "deadman_active": tel.teleop.deadman_active,
                 "manual_mode": tel.teleop.manual_mode,
             },
-            "visual_servo": self.follow.status_json(),
-            "follow": self.follow.status_json(),
+            "visual_servo": follow_status.clone(),
+            "follow": follow_status,
         })
     }
 
@@ -2442,20 +3020,80 @@ impl GatewayState {
 
     pub fn session_json(&self) -> Value {
         let mode = self.mode_controller.current_status();
+        let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
+        let cloud_fresh = self.cloud_is_fresh(freshness);
         let tel = self.telemetry.read();
+        let odom_json = Self::odom_json_locked(&tel, freshness);
+        let loc = self.localization_status_json_locked(&tel, &mode, &odom_json, freshness, cloud_fresh);
+        self.session_json_locked(&tel, &mode, &loc)
+    }
+
+    fn session_json_locked(
+        &self,
+        tel: &LiveTelemetry,
+        mode: &ModeStatus,
+        localization: &Value,
+    ) -> Value {
+        let env_name = std::env::var("LINGTU_ENV")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "real".to_owned());
+        let active_map = mode
+            .map_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(tel.localization.map_name.as_deref())
+            .or(tel.map_runtime.active_map_id.as_deref());
+        let loc_ready = localization
+            .get("ready")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let pose_fresh = localization
+            .get("pose_fresh")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let loc_state = localization
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let reloc_sup = tel.localization.relocalization_supported.unwrap_or(false);
+        let saved_reloc_sup = tel
+            .localization
+            .saved_map_relocalization_supported
+            .unwrap_or(reloc_sup);
+        let global_reloc_sup = tel
+            .localization
+            .global_relocalization_supported
+            .unwrap_or(false);
         json!({
             "session_id": self.session_id,
+            "product_session_id": self.product_session_id,
+            "env": env_name,
             "profile": self.config.profile,
             "robot_name": self.config.robot_name,
+            "product": mode.mode,
+            "runtime_mode": mode.mode,
             "mode": mode.mode,
             "session_mode": mode.session_mode,
             "slam_mode": mode.slam_mode,
             "control_mode": mode.control_mode,
-            "map_name": mode.map_name,
+            "teleop_avoid": mode.teleop_local_planner,
+            "explore_route": tel.exploration.route,
+            "map_name": active_map,
+            "active_map": active_map,
+            "saved_active_map": active_map,
+            "map_has_pcd": active_map.is_some(),
             "map_save_allowed": mode.map_save_allowed,
+            "map_save_supported": mode.map_save_allowed || tel.map_runtime.live,
+            "relocalization_supported": reloc_sup,
+            "saved_map_relocalization_supported": saved_reloc_sup,
+            "global_relocalization_supported": global_reloc_sup,
+            "localizer_ready": loc_ready,
+            "pose_fresh": pose_fresh,
             "estop": tel.safety.estop_latched,
             "nav_state": Self::nav_lifecycle_name(tel.nav.lifecycle_state),
-            "localization_state": tel.localization.state,
+            "localization_state": loc_state,
             "exploration_active": tel.exploration.active,
             "recording_active": tel.recording.active,
             "uptime_s": self.uptime_s(),
@@ -2764,4 +3402,126 @@ fn build_follow_runtime(
         FollowRuntime::new(follow_cfg, detector, appearance, vlm, sink),
         remote,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn odom_transforms_into_map_frame_with_valid_tf() {
+        let mut tel = LiveTelemetry::default();
+        tel.odom.x = 1.0;
+        tel.odom.y = 0.0;
+        tel.odom.z = 0.44;
+        tel.odom.yaw = 0.25;
+        tel.odom.frame_id = "odom".to_owned();
+        tel.odom.stamp_s = 1234.5;
+
+        // Without TF, frame stays "odom" so callers do not treat raw odom as map.
+        let raw = GatewayState::odom_json_locked(&tel, Duration::from_secs(5));
+        assert_eq!(raw["frame_id"], "odom");
+        assert_eq!(raw["ts"], 1234.5);
+
+        // With 90 deg CCW map->odom TF at (10, 20, 2), (1, 0, 0.44) -> (10, 21, 2.44).
+        let half = std::f64::consts::FRAC_PI_4;
+        tel.localization.map_odom_tf = Some(json!({
+            "valid": true,
+            "tx": 10.0,
+            "ty": 20.0,
+            "tz": 2.0,
+            "qx": 0.0,
+            "qy": 0.0,
+            "qz": half.sin(),
+            "qw": half.cos(),
+        }));
+        let mapped = GatewayState::odom_json_locked(&tel, Duration::from_secs(5));
+        assert_eq!(mapped["frame_id"], "map");
+        assert!((mapped["x"].as_f64().unwrap() - 10.0).abs() < 1e-6);
+        assert!((mapped["y"].as_f64().unwrap() - 21.0).abs() < 1e-6);
+        assert!((mapped["z"].as_f64().unwrap() - 2.44).abs() < 1e-6);
+        assert!(
+            (mapped["yaw"].as_f64().unwrap() - (std::f64::consts::FRAC_PI_2 + 0.25)).abs() < 1e-6
+        );
+
+        // Invalid TF falls back to raw odom frame.
+        tel.localization.map_odom_tf = Some(json!({"valid": false, "tx": 0.0, "ty": 0.0, "tz": 0.0}));
+        let fallback = GatewayState::odom_json_locked(&tel, Duration::from_secs(5));
+        assert_eq!(fallback["frame_id"], "odom");
+    }
+
+    #[test]
+    fn emit_event_fanout_and_skip() {
+        let mut cfg = GatewayConfig::default();
+        cfg.no_zenoh = true;
+        let state = GatewayState::new(cfg, crate::zenoh_bridge::OfflineMockBackend::new());
+
+        // Zero subscribers -> skip envelope serialization and seq bump.
+        let before = state.event_seq.load(Ordering::Relaxed);
+        state.emit_event("state", json!({"x": 1}));
+        assert_eq!(state.event_seq.load(Ordering::Relaxed), before);
+
+        let mut rx = state.event_tx.subscribe();
+        state.emit_event("state", json!({"x": 42}));
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(ev.seq, before);
+        let sse: Value = serde_json::from_str(&ev.sse_json).unwrap();
+        let ws: Value = serde_json::from_str(&ev.ws_json).unwrap();
+        assert_eq!(sse["type"], "snapshot");
+        assert_eq!(sse["data"]["x"], 42);
+        assert_eq!(ws["type"], "snapshot");
+        assert_eq!(ws["data"]["x"], 42);
+
+        // Path events preserve top-level points/frame_id flattening in SSE envelopes.
+        state.emit_event("global_path", json!({"points": [{"x": 1.0, "y": 2.0, "z": 0.0}], "frame_id": "map"}));
+        let path_ev = rx.try_recv().unwrap();
+        let path_sse: Value = serde_json::from_str(&path_ev.sse_json).unwrap();
+        assert_eq!(path_sse["type"], "global_path");
+        assert_eq!(path_sse["frame_id"], "map");
+        assert_eq!(path_sse["points"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn lease_read_fast_path() {
+        let mut cfg = GatewayConfig::default();
+        cfg.no_zenoh = true;
+        let state = GatewayState::new(cfg, crate::zenoh_bridge::OfflineMockBackend::new());
+        assert_eq!(state.lease_json()["active"], false);
+
+        *state.control_lease.write() = Some(ControlLease {
+            lease_id: "l1".to_owned(),
+            holder: "op-a".to_owned(),
+            expires_at: Instant::now() + Duration::from_secs(30),
+            ttl_ms: 30_000,
+        });
+        assert_eq!(state.lease_json()["active"], true);
+        assert!(state.check_control_lease(Some("op-a")).is_ok());
+        assert!(state.check_control_lease(Some("op-b")).is_err());
+
+        *state.control_lease.write() = Some(ControlLease {
+            lease_id: "l2".to_owned(),
+            holder: "op-a".to_owned(),
+            expires_at: Instant::now() - Duration::from_millis(1),
+            ttl_ms: 100,
+        });
+        assert_eq!(state.lease_json()["active"], false);
+        assert!(state.check_control_lease(Some("op-b")).is_ok());
+    }
+
+    #[test]
+    fn cloud_atomics_track_ingest() {
+        let mut cfg = GatewayConfig::default();
+        cfg.no_zenoh = true;
+        let state = GatewayState::new(cfg, crate::zenoh_bridge::OfflineMockBackend::new());
+        assert_eq!(state.cloud_map_points(), 0);
+        assert!(!state.cloud_is_fresh(Duration::from_secs(3)));
+
+        let pts = [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        assert!(state.ingest_points_pcld_v2(1, "map", &pts, true).is_some());
+        assert!(state.cloud_map_points() > 0);
+        assert!(state.cloud_is_fresh(Duration::from_secs(3)));
+
+        let _ = state.reset_cloud_cache();
+        assert_eq!(state.cloud_map_points(), 0);
+    }
 }

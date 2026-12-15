@@ -55,24 +55,38 @@ ConnectivityException = NoTransformError
 class _EdgeHistory:
     is_static: bool = False
     authority: str = ""
-    samples: list[Transform] = field(default_factory=list)
+    samples: deque[Transform] = field(default_factory=deque)
 
     def add(self, transform: Transform, cache_time_s: float) -> None:
         if self.is_static:
-            self.samples = [transform]
+            self.samples.clear()
+            self.samples.append(transform)
             return
 
-        times = [sample.ts for sample in self.samples]
-        index = bisect_left(times, transform.ts)
-        if index < len(self.samples) and abs(self.samples[index].ts - transform.ts) < 1e-9:
-            self.samples[index] = transform
+        samples = self.samples
+        ts = transform.ts
+        if not samples or ts > samples[-1].ts + 1e-9:
+            samples.append(transform)
+        elif abs(samples[-1].ts - ts) < 1e-9:
+            samples[-1] = transform
         else:
-            self.samples.insert(index, transform)
+            # Out-of-order insertion fallback via binary search on timestamps.
+            lo, hi = 0, len(samples)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if samples[mid].ts < ts:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            if lo < len(samples) and abs(samples[lo].ts - ts) < 1e-9:
+                samples[lo] = transform
+            else:
+                samples.insert(lo, transform)
 
-        if cache_time_s > 0.0 and self.samples:
-            cutoff = self.samples[-1].ts - cache_time_s
-            while len(self.samples) > 1 and self.samples[0].ts < cutoff:
-                self.samples.pop(0)
+        if cache_time_s > 0.0 and samples:
+            cutoff = samples[-1].ts - cache_time_s
+            while len(samples) > 1 and samples[0].ts < cutoff:
+                samples.popleft()
 
     def at(self, ts: float | None) -> Transform:
         if not self.samples:

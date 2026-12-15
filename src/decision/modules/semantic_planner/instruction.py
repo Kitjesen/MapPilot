@@ -28,6 +28,7 @@ from decision.semantic_navigation.observation import (
     observation_candidates,
 )
 from decision.semantic_navigation.query import parse_object_query
+from decision.semantic_navigation.scene_memory import ObjectReference, OnlineSceneMemory, ViewSnapshot
 from decision.semantic_navigation.search import SearchHistory, camera_view
 from decision.semantic_navigation.verification import (
     TargetVerification,
@@ -54,7 +55,11 @@ def _pkg() -> Any:
 
 
 class _InstructionMixin:
+    _scene_memory: OnlineSceneMemory
+    _attempt_id: str
+
     def _replace_instruction(self, owner_id: str = "") -> None:
+        self._scene_memory.interrupt_attempt(self._attempt_id, "semantic_instruction_replaced")
         self._begin_symbolic_llm_instruction_epoch()
         self._instruction_owner = owner_id
         self._cancel_owned_goals("semantic_instruction_replaced")
@@ -72,10 +77,20 @@ class _InstructionMixin:
             self._last_nav_state = ""
             self._last_lera_time = 0.0
 
-    def _on_instruction(self, text: str, *, owner_id: str = "") -> None:
+    def _on_instruction(
+        self, text: str, *, owner_id: str = "", memory_view: ViewSnapshot | None = None,
+        reference: ObjectReference | None = None,
+    ) -> None:
         """New instruction ->decompose ->resolve (or hand off person-following)."""
         with self._instruction_lock:
             self._replace_instruction(owner_id)
+            self._memory_view = memory_view
+            self._target_reference = reference
+            query = parse_object_query(text)
+            if query is not None:
+                self._attempt_id = self._scene_memory.start_attempt(
+                    owner_id, text, query.phrase, memory_view.snapshot_id if memory_view else "", reference=reference,
+                )
             self._process_instruction(text)
 
     def _process_instruction(self, text: str) -> None:
@@ -222,6 +237,7 @@ class _InstructionMixin:
             return request_id
 
     def _begin_symbolic_llm_instruction_epoch(self) -> None:
+        self._attempt_id = ""
         self._instruction_owner = ""
         self._instruction_failure = ""
         self._instruction_cancel_requested = False
@@ -239,6 +255,8 @@ class _InstructionMixin:
         self._object_verifications.clear()
         self._latest_observation = None
         self._search = None
+        self._memory_view = None
+        self._target_reference = None
 
     def _symbolic_llm_epoch_is_current(self, epoch: int) -> bool:
         with self._symbolic_llm_lock:
@@ -520,6 +538,8 @@ class _InstructionMixin:
             if expected_epoch is not None and not self._symbolic_llm_epoch_is_current(expected_epoch):
                 return False
             self._instruction_failure = status
+            self._scene_memory.record_action(self._attempt_id, "failed", reason=status)
+            self._attempt_id = ""
             self._current_instruction = ""
             self.planner_status.publish(status)
             return True

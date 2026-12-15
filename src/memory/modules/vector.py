@@ -1,18 +1,17 @@
 """VectorMemoryModule — CLIP embedding + ChromaDB vector search for fuzzy spatial queries.
 
-Stores scene snapshots as CLIP embeddings associated with robot position.
-Supports queries like "去上次放背包的地方" → vector search → return position.
-
-Pipeline:
-  scene_graph + synchronized map pose + map identity → encode labels → ChromaDB upsert
-  query text → CLIP encode → ChromaDB search → top-k (position, score, labels)
+Index detected label text from each sampled SemanticObservation. Each result
+describes the observer and carries its capture time and sequence so visual
+search can retrieve the corresponding view. The planner owns the images.
+Image recall uses the same encoder's visual tower for retained photos and
+detection crops. The archive caches those vectors under the selected model.
 
 ChromaDB runs in-process (persistent mode, no server needed).
 Falls back to brute-force numpy search if chromadb not installed.
 
-Ports:
-  In: scene_graph, robot_pose, navigation_state; odometry/image for query-only context
-  Out: query_result (dict)  — triggered by query_location skill
+The Host supplies observation and navigation_state. Standalone compositions
+can supply scene_graph and robot_pose. The query_location skill publishes
+query_result with the ranked candidates.
 """
 
 from __future__ import annotations
@@ -21,18 +20,21 @@ import hashlib
 import logging
 import math
 import os
+import threading
 import time
 import uuid
 from typing import Any
 
 from kernels.perception.vision_core.loader import is_vision_core_disabled, load_vision_fn
+from memory.storage.temporal_store import TemporalStore
 from runtime.backend_status import BackendStatus
+from runtime.config import get_config
 from runtime.encoder_protocol import EncoderProtocol
 from runtime.module import Module, skill
 from runtime.msgs.geometry import PoseStamped
 from runtime.msgs.nav import NavigationState, Odometry
 from runtime.msgs.numpy_compat import np
-from runtime.msgs.semantic import SceneGraph
+from runtime.msgs.semantic import SceneGraph, SemanticObservation
 from runtime.registry import get, register
 from runtime.stream import In, Out
 
@@ -48,10 +50,11 @@ _DEFAULT_PERSIST_DIR = os.path.join(os.path.expanduser("~"), ".nova", "vector_me
 class VectorMemoryModule(Module, layer=3):
     """Vector-based spatial memory for fuzzy location queries.
 
-    Stores CLIP embeddings of scene snapshots indexed by robot position.
+    Stores text embeddings of object labels indexed by robot position.
     Queries return the closest matching location from past experience.
     """
 
+    observation: In[SemanticObservation]
     scene_graph: In[SceneGraph]
     odometry:    In[Odometry]
     robot_pose: In[PoseStamped]
@@ -74,7 +77,7 @@ class VectorMemoryModule(Module, layer=3):
         self._collection_name = collection_name
         self._store_interval = store_interval
         self._max_results = max_results
-        self._model_name = kw.get("encoder_model_name", "ViT-B/32")
+        self._model_name = kw.get("encoder_model_name") or get_config().perception.encoder.clip_model_name
         self._device = kw.get("encoder_device", "auto")
 
         self._collection = None      # ChromaDB collection
@@ -82,6 +85,9 @@ class VectorMemoryModule(Module, layer=3):
         self._st_model = None        # sentence-transformers model (fallback to CLIP)
         self._encoder_type = "none"  # "mobileclip" | "clip" | "sentence_transformers" | "lexical_hash" | "none"
         self._embedding_dim: int | None = None
+        self._last_query_embedding: tuple[str, np.ndarray] | None = None
+        self._image_vectors: dict[tuple[str, float], np.ndarray] = {}
+        self._image_lock = threading.Lock()
         self._use_chromadb = False
 
         self._max_np_entries: int = kw.get("max_np_entries", 10000)
@@ -94,6 +100,14 @@ class VectorMemoryModule(Module, layer=3):
         self._np_cache_sig: tuple[Any, ...] | None = None
         self._np_matrix_cache: np.ndarray | None = None
         self._np_matrix_metas: list[dict[str, Any]] = []
+        self._np_ring_buf: np.ndarray | None = None
+        self._np_ring_metas: list[dict[str, Any]] = []
+        self._np_ring_len: int = 0
+        self._np_ring_cursor: int = 0
+        self._np_ring_dim: int = 0
+        self._np_ring_encoder: tuple[str, int | None] = ("", None)
+        self._np_ring_tail_id: int = 0
+        self._np_ring_src_len: int = 0
 
         self._robot_xy = (0.0, 0.0)
         self._robot_z = 0.0
@@ -106,6 +120,7 @@ class VectorMemoryModule(Module, layer=3):
         self._store_count = 0
 
     def setup(self) -> None:
+        self.observation.subscribe(self._on_observation)
         self.scene_graph.subscribe(self._on_scene_graph)
         self.odometry.subscribe(self._on_odom)
         self.robot_pose.subscribe(self._on_robot_pose)
@@ -128,8 +143,8 @@ class VectorMemoryModule(Module, layer=3):
             from runtime.plugin_seed import seed_registered_plugins
 
             seed_registered_plugins(groups=("perception",))
-            provider = get("encoder", backend)
-            candidate = provider.create()
+            provider: Any = get("encoder", backend)
+            candidate = provider.create(model_name=self._model_name, device=self._device)
             candidate.load_model()
             test_result = candidate.encode_text(["test"])
             if test_result is not None and len(test_result) > 0:
@@ -155,6 +170,8 @@ class VectorMemoryModule(Module, layer=3):
             return False
 
     def _init_encoder(self) -> None:
+        self._last_query_embedding = None
+        self._image_vectors.clear()
         # Attempt 1: MobileCLIP text encoder (preferred for robot text queries).
         # Encoder constructors do not load weights; load_model() is required
         # before encode_text() can produce embeddings. Attempt 2 keeps the older
@@ -200,7 +217,7 @@ class VectorMemoryModule(Module, layer=3):
             import chromadb
             os.makedirs(self._persist_dir, exist_ok=True)
             client = chromadb.PersistentClient(path=self._persist_dir)
-            self._collection = client.get_or_create_collection(
+            collection = client.get_or_create_collection(
                 name=self._collection_name,
                 metadata={
                     "hnsw:space": "cosine",
@@ -208,8 +225,9 @@ class VectorMemoryModule(Module, layer=3):
                     "lingtu_embedding_dim": str(self._embedding_dim or ""),
                 },
             )
+            count = collection.count()
+            self._collection = collection
             self._use_chromadb = True
-            count = self._collection.count()
             logger.info("VectorMemoryModule: ChromaDB ready (%d entries)", count)
         except ImportError:
             logger.info("VectorMemoryModule: chromadb not installed, using numpy fallback")
@@ -235,6 +253,7 @@ class VectorMemoryModule(Module, layer=3):
             return
         if previous != context:
             self._observation_pose = None
+            self._image_vectors.clear()
         self._navigation_context = context
         self._navigation_sequence = int(state.sequence)
 
@@ -254,8 +273,22 @@ class VectorMemoryModule(Module, layer=3):
             "x": float(pose.x), "y": float(pose.y), "z": float(pose.z), "ts": scene.ts,
         }
 
+    def _on_observation(self, obs: SemanticObservation) -> None:
+        if obs.status != "positive" or obs.robot_pose is None or obs.scene_graph is None:
+            return
+        self._observation_pose = obs.robot_pose
+        context = self._navigation_context
+        binding = self._observation_binding(obs.scene_graph) if (
+            context and context[1:] == (obs.map_id, obs.content_epoch)
+        ) else {}
+        self._record_labels([obj.label for obj in obs.detections if obj.label],
+                            {"ts": obs.source_ts, "sequence": obs.sequence, **binding})
+
     def _on_scene_graph(self, sg: SceneGraph) -> None:
-        labels = [obj.label for obj in sg.objects if obj.label]
+        if self.observation.latest is None:
+            self._record_labels([obj.label for obj in sg.objects if obj.label], self._observation_binding(sg))
+
+    def _record_labels(self, labels: list[str], binding: dict[str, Any]) -> None:
         if not labels:
             return
 
@@ -264,7 +297,7 @@ class VectorMemoryModule(Module, layer=3):
         if now - self._last_store_time < self._store_interval:
             return
 
-        self._store_snapshot(labels, binding=self._observation_binding(sg))
+        self._store_snapshot(labels, binding=binding)
         self._last_store_time = now
 
     # ── Store ─────────────────────────────────────────────────────────────────
@@ -284,7 +317,7 @@ class VectorMemoryModule(Module, layer=3):
             "encoder_type": self._encoder_type,
             "semantic_encoder_ready": semantic_encoder_ready,
             "degraded": degraded,
-            "navigable": bool(binding) and semantic_encoder_ready and not degraded,
+            "navigable": bool(binding.get("map_id")) and semantic_encoder_ready and not degraded,
             "embedding_dim": embedding_dim,
             **binding,
         }
@@ -315,10 +348,145 @@ class VectorMemoryModule(Module, layer=3):
                 )
                 self._use_chromadb = False
 
+        self._append_np_entry(embedding, meta)
+        # deque(maxlen) auto-evicts oldest entry automatically.
+
+    def _append_np_entry(self, embedding: np.ndarray, meta: dict[str, Any]) -> None:
+        """Append one entry to the numpy fallback store and update the ring matrix in O(1)."""
         self._np_embeddings.append(embedding)
         self._np_metadata.append(meta)
         self._np_cache_rev += 1
-        # deque(maxlen) auto-evicts oldest entry automatically.
+        if (
+            self._np_ring_buf is not None
+            and self._np_ring_encoder == (self._encoder_type, self._embedding_dim)
+            and self._np_ring_len == self._np_ring_src_len
+            and self._hit_matches_active_encoder(meta)
+        ):
+            arr = np.asarray(embedding, dtype=np.float32).ravel()
+            if arr.shape == (self._np_ring_dim,):
+                cap = self._np_ring_buf.shape[0]
+                if self._np_ring_len < cap and len(self._np_embeddings) > self._np_ring_src_len:
+                    self._np_ring_buf[self._np_ring_len] = arr
+                    self._np_ring_metas.append(meta)
+                    self._np_ring_len += 1
+                    self._np_ring_cursor = self._np_ring_len % cap
+                else:
+                    slot = self._np_ring_cursor
+                    self._np_ring_buf[slot] = arr
+                    self._np_ring_metas[slot] = meta
+                    self._np_ring_cursor = (slot + 1) % cap
+                self._np_ring_tail_id = id(embedding)
+                self._np_ring_src_len = len(self._np_embeddings)
+                self._np_matrix_cache = self._np_ring_buf[: self._np_ring_len]
+                self._np_matrix_metas = self._np_ring_metas
+                self._np_cache_sig = None
+                return
+        # Any encoder/dimension mismatch or partial-filter state triggers lazy resync on query.
+        self._np_ring_buf = None
+        self._np_cache_sig = None
+
+    @property
+    def image_model(self) -> str:
+        if self._encoder_type not in ("mobileclip", "clip") or not isinstance(self._encoder, EncoderProtocol):
+            return ""
+        return f"{self._encoder_type}:{self._model_name}:{self._embedding_dim}"
+
+    # Bound each encoder call so a user-requested crop search can yield to current photos.
+    REGION_BATCH = 4
+
+    def _remember_image(self, key: tuple[str, float], feature: np.ndarray) -> np.ndarray | None:
+        vector = np.asarray(feature, dtype=np.float32).ravel()
+        norm = float(np.linalg.norm(vector))
+        if not norm > 0:
+            return None
+        vector = vector / norm
+        self._image_vectors[key] = vector
+        if len(self._image_vectors) > self._max_np_entries:
+            del self._image_vectors[next(iter(self._image_vectors))]
+        return vector
+
+    def image_feature(self, sid: str, ts: float, bgr: np.ndarray) -> np.ndarray | None:
+        """Let background indexing and a simultaneous query share one image inference."""
+        key = sid, ts
+        with self._image_lock:
+            vector = self._image_vectors.get(key)
+            if vector is None and self._encoder is not None:
+                return self._remember_image(key, self._encoder.encode_image(bgr))
+            return vector
+
+    def region_features(
+        self, samples: dict[tuple[int, str], tuple[float, bytes]],
+    ) -> dict[tuple[int, str], np.ndarray]:
+        """Encode only uncached boxes, in small batches, preserving their original references."""
+        import cv2
+
+        encoder = self._encoder
+        if encoder is None:
+            return {}
+        keys = {(n, site): (f"snap_{n:02d}/{site}", ts) for (n, site), (ts, _) in samples.items()}
+        with self._image_lock:
+            ready = {ref: self._image_vectors[key] for ref, key in keys.items() if key in self._image_vectors}
+        missing = [ref for ref in keys if ref not in ready]
+        encode_many = getattr(encoder, "encode_images", None)
+        for offset in range(0, len(missing), self.REGION_BATCH):
+            refs = missing[offset:offset + self.REGION_BATCH]
+            images = [cv2.imdecode(np.frombuffer(samples[r][1], np.uint8), cv2.IMREAD_COLOR) for r in refs]
+            with self._image_lock:
+                if len(images) > 1 and callable(encode_many):
+                    vectors = encode_many(images)
+                else:
+                    vectors = [encoder.encode_image(image) for image in images]
+                for ref, raw in zip(refs, vectors):
+                    vector = self._remember_image(keys[ref], raw)
+                    if vector is not None:
+                        ready[ref] = vector
+        return ready
+
+    def rank_images(
+        self, text: str, frames: dict[str, tuple[float, np.ndarray]], *, similar_to: str = "",
+        store: TemporalStore | None = None, map_id: str = "", epoch: int = 0, as_of: float | None = None,
+    ) -> dict[str, float]:
+        """Rank retained pixels and map-bound archive vectors in the same encoder space."""
+        model = self.image_model
+        if not model:
+            return {}
+
+        vectors: dict[str, np.ndarray] = {}
+        try:
+            if store is not None:
+                pending = {}
+                for number, ts, cached, data in store.image_index(map_id, epoch, model, as_of):
+                    sid = f"snap_{number:02d}"
+                    if cached:
+                        vectors[sid] = data
+                    else:
+                        feature = self.image_feature(sid, ts, data)
+                        if feature is not None:
+                            vectors[sid] = pending[number] = feature
+                if pending:
+                    store.cache_images(model, pending)
+            for sid, (ts, bgr) in frames.items():
+                if sid not in vectors:
+                    feature = self.image_feature(sid, ts, bgr)
+                    if feature is not None:
+                        vectors[sid] = feature
+        except Exception as exc:
+            logger.warning("Image recall unavailable for %s: %s", self._encoder_type, exc)
+            return {}
+        query = vectors.pop(similar_to, None) if similar_to else self._encode_text(text)
+        if query is None or not vectors:
+            return {}
+        scores = self.image_scores(query, np.stack(list(vectors.values())))
+        keys = list(vectors)
+        return {keys[i]: score for i, score in scores}
+
+    @staticmethod
+    def image_scores(query: np.ndarray, matrix: np.ndarray) -> list[tuple[int, float]]:
+        """Compare normalized region or full-frame features in the active encoder space."""
+        if not is_vision_core_disabled() and _rust_cosine_top_k is not None:
+            ranked = _rust_cosine_top_k(matrix, query, len(matrix), -2.0, False)
+            return [(i, float(score)) for i, score in ranked]
+        return list(enumerate((matrix @ query).tolist()))
 
     def _encode_text(self, text: str) -> np.ndarray | None:
         """Encode text to a unit-L2-normalized embedding vector.
@@ -417,9 +585,17 @@ class VectorMemoryModule(Module, layer=3):
 
     def _query(self, text: str, n: int = 0) -> list[dict]:
         n = n or self._max_results
-        embedding = self._encode_text(text)
-        if embedding is None:
-            return []
+        cached = self._last_query_embedding
+        embedding: np.ndarray | None
+        if cached is not None and cached[0] == text:
+            embedding = cached[1]
+        else:
+            embedding = self._encode_text(text)
+            if embedding is None:
+                return []
+            # MobileCLIP and CLIP already cache text encodings in their providers.
+            if self._encoder_type == "sentence_transformers":
+                self._last_query_embedding = (text, embedding)
 
         if self._use_chromadb and self._collection is not None:
             try:
@@ -455,85 +631,140 @@ class VectorMemoryModule(Module, layer=3):
             return self._numpy_query(embedding, n)
 
     def _get_np_matrix_cache(self, q_dim: int) -> tuple[np.ndarray, list[dict[str, Any]]]:
-        """Build or reuse contiguous float32 matrix for active-encoder vectors."""
+        """Build or incrementally maintain a contiguous float32 ring matrix for active-encoder vectors."""
         n_emb = len(self._np_embeddings)
         n_meta = len(self._np_metadata)
-        sig = (
-            self._np_cache_rev,
-            n_emb,
-            n_meta,
-            id(self._np_embeddings[0]) if n_emb else 0,
-            id(self._np_embeddings[-1]) if n_emb else 0,
-            id(self._np_metadata[-1]) if n_meta else 0,
-            self._encoder_type,
-            self._embedding_dim,
-            q_dim,
-        )
-        if sig == self._np_cache_sig and self._np_matrix_cache is not None:
-            return self._np_matrix_cache, self._np_matrix_metas
+        if n_emb == 0 or n_meta == 0:
+            return np.empty((0, q_dim), dtype=np.float32), []
+
+        enc_key = (self._encoder_type, self._embedding_dim)
+        tail_id = id(self._np_embeddings[-1])
+        if (
+            self._np_ring_buf is not None
+            and self._np_ring_dim == q_dim
+            and self._np_ring_encoder == enc_key
+            and n_emb == n_meta
+        ):
+            if tail_id == self._np_ring_tail_id and n_emb == self._np_ring_src_len:
+                return self._np_ring_buf[: self._np_ring_len], self._np_ring_metas
+
+            # Detect small direct appends to _np_embeddings/_np_metadata (1..8 items) in O(k).
+            if self._np_ring_len == self._np_ring_src_len and n_emb >= self._np_ring_src_len:
+                max_scan = min(8, n_emb - 1)
+                found_delta = 0
+                for delta in range(1, max_scan + 1):
+                    if id(self._np_embeddings[-1 - delta]) == self._np_ring_tail_id:
+                        found_delta = delta
+                        break
+                if found_delta > 0:
+                    cap = self._np_ring_buf.shape[0]
+                    ok = True
+                    new_pairs: list[tuple[np.ndarray, dict[str, Any]]] = []
+                    for offset in range(found_delta, 0, -1):
+                        vec = self._np_embeddings[-offset]
+                        meta = self._np_metadata[-offset]
+                        if not self._hit_matches_active_encoder(meta):
+                            ok = False
+                            break
+                        arr = np.asarray(vec, dtype=np.float32).ravel()
+                        if arr.shape != (q_dim,):
+                            ok = False
+                            break
+                        new_pairs.append((arr, meta))
+                    if ok:
+                        for arr, meta in new_pairs:
+                            if self._np_ring_len < cap:
+                                self._np_ring_buf[self._np_ring_len] = arr
+                                self._np_ring_metas.append(meta)
+                                self._np_ring_len += 1
+                                self._np_ring_cursor = self._np_ring_len % cap
+                            else:
+                                slot = self._np_ring_cursor
+                                self._np_ring_buf[slot] = arr
+                                self._np_ring_metas[slot] = meta
+                                self._np_ring_cursor = (slot + 1) % cap
+                        self._np_ring_tail_id = tail_id
+                        self._np_ring_src_len = n_emb
+                        self._np_matrix_cache = self._np_ring_buf[: self._np_ring_len]
+                        self._np_matrix_metas = self._np_ring_metas
+                        return self._np_matrix_cache, self._np_matrix_metas
 
         rows: list[np.ndarray] = []
         metas: list[dict[str, Any]] = []
         target_shape = (q_dim,)
-        for vec, meta in zip(list(self._np_embeddings), list(self._np_metadata)):
+        for vec, meta in zip(self._np_embeddings, self._np_metadata):
             if not self._hit_matches_active_encoder(meta):
                 continue
-            arr = np.asarray(vec, dtype=np.float32).flatten()
+            arr = np.asarray(vec, dtype=np.float32).ravel()
             if arr.shape != target_shape:
                 continue
             rows.append(arr)
             metas.append(meta)
-        mat = np.ascontiguousarray(np.stack(rows), dtype=np.float32) if rows else np.empty((0, q_dim), dtype=np.float32)
-        self._np_matrix_cache = mat
+
+        cap = max(self._max_np_entries, len(rows), 1)
+        buf = np.empty((cap, q_dim), dtype=np.float32)
+        if rows:
+            buf[: len(rows)] = np.stack(rows)
+        self._np_ring_buf = buf
+        self._np_ring_metas = metas
+        self._np_ring_len = len(rows)
+        self._np_ring_cursor = len(rows) % cap
+        self._np_ring_dim = q_dim
+        self._np_ring_encoder = enc_key
+        self._np_ring_tail_id = tail_id
+        self._np_ring_src_len = n_emb
+        self._np_matrix_cache = buf[: self._np_ring_len]
         self._np_matrix_metas = metas
-        self._np_cache_sig = sig
-        return mat, metas
+        return self._np_matrix_cache, metas
 
     def _numpy_query(self, query_vec: np.ndarray, n: int) -> list[dict]:
         if not self._np_embeddings:
             return []
 
-        q_flat = np.asarray(query_vec, dtype=np.float32).flatten()
+        q_flat = np.asarray(query_vec, dtype=np.float32).ravel()
+        mat, metas = self._get_np_matrix_cache(int(q_flat.shape[0]))
+        if mat.shape[0] == 0:
+            return []
         if not is_vision_core_disabled() and _rust_cosine_top_k is not None:
             try:
-                mat, metas = self._get_np_matrix_cache(q_flat.shape[0])
-                if mat.shape[0] == 0:
-                    return []
                 hits = _rust_cosine_top_k(mat, q_flat, int(n), 0.1, False)
                 return [{**metas[idx], "score": float(score)} for idx, score in hits]
             except Exception as exc:
                 logger.warning("VectorMemory: rust query failed (%s), falling back to numpy", exc)
 
-        return self._py_numpy_query(q_flat, n)
+        return self._score_np_matrix(mat, metas, q_flat, n)
 
-    def _py_numpy_query(self, query_vec: np.ndarray, n: int) -> list[dict]:
-        rows = []
-        metas = []
-        query_vec = np.asarray(query_vec, dtype=np.float32).flatten()
-        for vec, meta in zip(list(self._np_embeddings), list(self._np_metadata)):
-            arr = np.asarray(vec, dtype=np.float32).flatten()
-            if arr.shape != query_vec.shape:
-                continue
-            if not self._hit_matches_active_encoder(meta):
-                continue
-            rows.append(arr)
-            metas.append(meta)
-
-        if not rows:
-            return []
-
+    @staticmethod
+    def _score_np_matrix(
+        mat: np.ndarray,
+        metas: list[dict[str, Any]],
+        query_vec: np.ndarray,
+        n: int,
+    ) -> list[dict]:
         try:
-            mat = np.stack(rows)
             sims = mat @ query_vec
         except Exception as exc:
             logger.warning("VectorMemory: numpy query failed: %s", exc)
             return []
-
-        top_idx = np.argsort(sims)[::-1][:n]
+        k = min(int(n), int(sims.shape[0]))
+        if k <= 0:
+            return []
+        if k < sims.shape[0]:
+            part = np.argpartition(-sims, k - 1)[:k]
+            top_idx = part[np.argsort(-sims[part])].tolist()
+        else:
+            top_idx = np.argsort(-sims).tolist()
         return [
             {**metas[i], "score": float(sims[i])}
             for i in top_idx if sims[i] > 0.1
         ]
+
+    def _py_numpy_query(self, query_vec: np.ndarray, n: int) -> list[dict]:
+        q_flat = np.asarray(query_vec, dtype=np.float32).ravel()
+        mat, metas = self._get_np_matrix_cache(int(q_flat.shape[0]))
+        if mat.shape[0] == 0:
+            return []
+        return self._score_np_matrix(mat, metas, q_flat, n)
 
     # ── @skill methods (MCP-exposed) ──────────────────────────────────────────
 

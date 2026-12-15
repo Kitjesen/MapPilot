@@ -3,12 +3,18 @@
 use std::collections::VecDeque;
 
 #[cfg(feature = "extension-module")]
+use pyo3::buffer::{ElementType, PyBuffer, PyUntypedBuffer, ReadOnlyCell};
+#[cfg(feature = "extension-module")]
 use pyo3::prelude::*;
 #[cfg(feature = "extension-module")]
 use pyo3::types::PyBytes;
 
 #[cfg(feature = "extension-module")]
 use crate::py_array::{ensure_array, read_f64_vec, read_i64_vec, read_u8_vec};
+
+#[cfg(any(feature = "extension-module", test))]
+#[expect(clippy::approx_constant, reason = "Match the exact configured default in decision/frontiers/scorer.py")]
+const DEFAULT_GROUNDING_ANGLE: f64 = 0.7854;
 
 /// Build a frontier indicator grid (`1` = free cell adjacent to unknown) from signed int8 cells.
 pub fn build_frontier_state_i8(raw: &[u8], rows: usize, cols: usize) -> Vec<u8> {
@@ -134,9 +140,51 @@ pub fn tsp_greedy_order(
 }
 
 #[cfg(feature = "extension-module")]
-fn build_frontier_state(grid: &Bound<'_, PyAny>, rows: usize, cols: usize) -> PyResult<Vec<u8>> {
-    let dtype_str: String = grid.getattr("dtype")?.getattr("str")?.extract()?;
+fn build_frontier_state_i8_cells(
+    cells: &[ReadOnlyCell<i8>],
+    rows: usize,
+    cols: usize,
+) -> Vec<u8> {
     let total = rows * cols;
+    let mut state = vec![0u8; total];
+    if rows < 3 || cols < 3 || cells.len() < total {
+        return state;
+    }
+    for r in 1..(rows - 1) {
+        let prev = (r - 1) * cols;
+        let curr = r * cols;
+        let next = (r + 1) * cols;
+        for c in 1..(cols - 1) {
+            if cells[curr + c].get() == 0
+                && (cells[prev + c].get() == -1
+                    || cells[next + c].get() == -1
+                    || cells[curr + c - 1].get() == -1
+                    || cells[curr + c + 1].get() == -1)
+            {
+                state[curr + c] = 1;
+            }
+        }
+    }
+    state
+}
+
+#[cfg(feature = "extension-module")]
+fn build_frontier_state(grid: &Bound<'_, PyAny>, rows: usize, cols: usize) -> PyResult<Vec<u8>> {
+    let py = grid.py();
+    let total = rows * cols;
+    if let Ok(untyped) = PyUntypedBuffer::get(grid) {
+        if ElementType::from_format(untyped.format()) == (ElementType::SignedInteger { bytes: 1 }) {
+            if let Ok(buf) = untyped.into_typed::<i8>() {
+                #[allow(deprecated)]
+                if let Some(slice) = buf.as_slice(py) {
+                    if slice.len() >= total {
+                        return Ok(build_frontier_state_i8_cells(slice, rows, cols));
+                    }
+                }
+            }
+        }
+    }
+    let dtype_str: String = grid.getattr("dtype")?.getattr("str")?.extract()?;
 
     if dtype_str == "|i1" {
         let raw_obj = grid.call_method0("tobytes")?;
@@ -207,6 +255,11 @@ pub fn extract_frontier_clusters(
 
 #[cfg(feature = "extension-module")]
 enum GridView<'a> {
+    Int8Cells {
+        rows: usize,
+        cols: usize,
+        cells: &'a [ReadOnlyCell<i8>],
+    },
     Int8 {
         rows: usize,
         cols: usize,
@@ -223,12 +276,26 @@ enum GridView<'a> {
 impl GridView<'_> {
     fn dims(&self) -> (usize, usize) {
         match self {
-            Self::Int8 { rows, cols, .. } | Self::Float64 { rows, cols, .. } => (*rows, *cols),
+            Self::Int8Cells { rows, cols, .. }
+            | Self::Int8 { rows, cols, .. }
+            | Self::Float64 { rows, cols, .. } => (*rows, *cols),
         }
     }
 
     fn count_unknown(&self, r_lo: usize, r_hi: usize, c_lo: usize, c_hi: usize) -> usize {
         match self {
+            Self::Int8Cells { cols, cells, .. } => {
+                let mut count = 0usize;
+                for r in r_lo..r_hi {
+                    let row = &cells[r * cols + c_lo..r * cols + c_hi];
+                    for c in row {
+                        if c.get() == -1 {
+                            count += 1;
+                        }
+                    }
+                }
+                count
+            }
             Self::Int8 { cols, bytes, .. } => {
                 let mut count = 0usize;
                 for r in r_lo..r_hi {
@@ -301,36 +368,62 @@ pub fn tsp_sort_order(
     let rc_stride = rc_shape[1];
     let xy_stride = xy_shape[1];
 
+    let py = grid.py();
+    let grid_buf_holder: Option<PyBuffer<i8>>;
     let grid_bytes_holder: Option<Bound<'_, PyBytes>>;
     let grid_view: Option<GridView<'_>> = if !grid.is_none() && ig_radius_cells >= 0 {
         let g_ndim: usize = grid.getattr("ndim")?.extract()?;
         if g_ndim == 2 {
             let (g_rows, g_cols): (usize, usize) = grid.getattr("shape")?.extract()?;
-            let dtype_str: String = grid.getattr("dtype")?.getattr("str")?.extract()?;
-            if dtype_str == "|i1" {
-                let b_obj = grid.call_method0("tobytes")?;
-                let pb: Bound<'_, PyBytes> = b_obj.extract()?;
-                grid_bytes_holder = Some(pb);
-                let bytes = grid_bytes_holder.as_ref().unwrap().as_bytes();
-                if bytes.len() >= g_rows * g_cols {
-                    Some(GridView::Int8 {
-                        rows: g_rows,
-                        cols: g_cols,
-                        bytes,
-                    })
-                } else {
-                    None
+            let mut zero_copy_buf: Option<PyBuffer<i8>> = None;
+            if let Ok(untyped) = PyUntypedBuffer::get(grid) {
+                if ElementType::from_format(untyped.format())
+                    == (ElementType::SignedInteger { bytes: 1 })
+                {
+                    if let Ok(buf) = untyped.into_typed::<i8>() {
+                        #[allow(deprecated)]
+                        if buf.as_slice(py).is_some_and(|s| s.len() >= g_rows * g_cols) {
+                            zero_copy_buf = Some(buf);
+                        }
+                    }
                 }
+            }
+            if let Some(buf) = zero_copy_buf {
+                grid_buf_holder = Some(buf);
+                #[allow(deprecated)]
+                let cells = grid_buf_holder.as_ref().unwrap().as_slice(py).unwrap();
+                Some(GridView::Int8Cells {
+                    rows: g_rows,
+                    cols: g_cols,
+                    cells,
+                })
             } else {
-                let vals = read_f64_vec(grid)?;
-                if vals.len() >= g_rows * g_cols {
-                    Some(GridView::Float64 {
-                        rows: g_rows,
-                        cols: g_cols,
-                        vals,
-                    })
+                let dtype_str: String = grid.getattr("dtype")?.getattr("str")?.extract()?;
+                if dtype_str == "|i1" {
+                    let b_obj = grid.call_method0("tobytes")?;
+                    let pb: Bound<'_, PyBytes> = b_obj.extract()?;
+                    grid_bytes_holder = Some(pb);
+                    let bytes = grid_bytes_holder.as_ref().unwrap().as_bytes();
+                    if bytes.len() >= g_rows * g_cols {
+                        Some(GridView::Int8 {
+                            rows: g_rows,
+                            cols: g_cols,
+                            bytes,
+                        })
+                    } else {
+                        None
+                    }
                 } else {
-                    None
+                    let vals = read_f64_vec(grid)?;
+                    if vals.len() >= g_rows * g_cols {
+                        Some(GridView::Float64 {
+                            rows: g_rows,
+                            cols: g_cols,
+                            vals,
+                        })
+                    } else {
+                        None
+                    }
                 }
             }
         } else {
@@ -627,7 +720,7 @@ fn read_optional_xy(py: Python<'_>, obj: Option<&Bound<'_, PyAny>>) -> PyResult<
     sticky_ages=None,
     novelty_distance=5.0,
     nearby_object_radius=3.0,
-    grounding_angle_threshold=0.7854,
+    grounding_angle_threshold=DEFAULT_GROUNDING_ANGLE,
     grounding_spatial_bonus=0.1,
     grounding_keyword_bonus=0.4,
     grounding_relation_bonus=0.15,
@@ -793,7 +886,7 @@ mod tests {
             &sticky_ages,
             5.0,
             3.0,
-            0.7854,
+            DEFAULT_GROUNDING_ANGLE,
             0.1,
             0.4,
             0.15,

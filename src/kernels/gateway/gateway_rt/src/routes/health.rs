@@ -74,7 +74,7 @@ pub async fn get_readiness(State(state): State<Arc<GatewayState>>) -> Response {
 
 pub async fn get_metrics(State(state): State<Arc<GatewayState>>) -> Response {
     let (http_requests, ws_connections) = state.metrics_counts();
-    let cloud_points = state.cloud.lock().map_point_count;
+    let cloud_points = state.cloud_map_points();
     json_response(
         StatusCode::OK,
         json!({
@@ -142,6 +142,8 @@ pub async fn get_app_bootstrap(State(state): State<Arc<GatewayState>>) -> Respon
 }
 
 pub async fn get_app_capabilities(State(state): State<Arc<GatewayState>>) -> Response {
+    let whep = state.whep_upstream.is_some();
+    let agent = state.agent_upstream.is_some();
     json_response(
         StatusCode::OK,
         json!({
@@ -151,10 +153,19 @@ pub async fn get_app_capabilities(State(state): State<Arc<GatewayState>>) -> Res
             "navigation": true,
             "mapping": true,
             "exploration": true,
-            "video_whep": state.whep_upstream.is_some(),
-            "semantic_agent": state.agent_upstream.is_some(),
+            "video_whep": whep,
+            "semantic_agent": agent,
             "auth_enabled": state.auth.enabled(),
             "modes": crate::mode_controller::SUPPORTED_MODES,
+            "features": {
+                "map_management": true,
+                "teleop": true,
+                "navigation": true,
+                "mapping": true,
+                "exploration": true,
+                "video_whep": whep,
+                "semantic_agent": agent,
+            },
         }),
     )
 }
@@ -184,6 +195,8 @@ pub async fn get_path(State(state): State<Arc<GatewayState>>) -> Response {
     json_response(
         StatusCode::OK,
         json!({
+            "frame_id": "map",
+            "ts": unix_now_s(),
             "path": path_points,
             "global_path": tel.nav.global_path,
             "local_path": tel.nav.local_path,

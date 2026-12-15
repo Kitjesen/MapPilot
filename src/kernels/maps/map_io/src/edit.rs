@@ -3,7 +3,10 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use crate::common::{fast_set_with_capacity, LtMapBounds, LtMapPointXyz, MapError, MapResult};
+use crate::common::{
+    fast_map_with_capacity, fast_set_with_capacity, FastHashMap, LtMapBounds, LtMapPointXyz,
+    MapError, MapResult,
+};
 
 pub const LT_MAP_EDIT_UNKNOWN: u32 = 0;
 pub const LT_MAP_EDIT_DELETE_INSIDE: u32 = 1;
@@ -618,13 +621,205 @@ fn filter_statistical(
     *selected = kept;
 }
 
+/// Flat CSR 3D spatial hash grid for O(1) fixed-radius neighbor queries.
+struct RadiusHashGrid {
+    radius_sq: f64,
+    query_xyz: Vec<[f64; 3]>,
+    query_keys: Vec<(i64, i64, i64)>,
+    cell_map: FastHashMap<(i64, i64, i64), u32>,
+    offsets: Vec<u32>,
+    pt_xyz: Vec<[f64; 3]>,
+    pt_idx: Vec<usize>,
+}
+
+impl RadiusHashGrid {
+    fn try_build(points: &PointStore<'_>, selected: &[usize], radius: f64) -> Option<Self> {
+        if !radius.is_finite() || radius <= 1e-9 {
+            return None;
+        }
+        let inv_cell = 1.0 / radius;
+        let n = selected.len();
+        let mut query_xyz = Vec::with_capacity(n);
+        let mut query_keys = Vec::with_capacity(n);
+        let mut cell_map: FastHashMap<(i64, i64, i64), u32> = fast_map_with_capacity(n / 4 + 16);
+        let mut counts: Vec<u32> = Vec::with_capacity(n / 4 + 16);
+        let mut pt_cell: Vec<u32> = Vec::with_capacity(n);
+
+        for &src_idx in selected {
+            let p = points.get(src_idx);
+            let q = [p.x as f64, p.y as f64, p.z as f64];
+            let sx = (q[0] * inv_cell).floor();
+            let sy = (q[1] * inv_cell).floor();
+            let sz = (q[2] * inv_cell).floor();
+            if !sx.is_finite()
+                || !sy.is_finite()
+                || !sz.is_finite()
+                || sx.abs() > 1e15
+                || sy.abs() > 1e15
+                || sz.abs() > 1e15
+            {
+                return None;
+            }
+            let key = (sx as i64, sy as i64, sz as i64);
+            let cid = match cell_map.get(&key) {
+                Some(&id) => {
+                    counts[id as usize] += 1;
+                    id
+                }
+                None => {
+                    let id = counts.len() as u32;
+                    cell_map.insert(key, id);
+                    counts.push(1);
+                    id
+                }
+            };
+            query_xyz.push(q);
+            query_keys.push(key);
+            pt_cell.push(cid);
+        }
+
+        let mut offsets = Vec::with_capacity(counts.len() + 1);
+        let mut acc = 0u32;
+        offsets.push(0);
+        for &c in &counts {
+            acc += c;
+            offsets.push(acc);
+        }
+        let mut cursor = offsets[..counts.len()].to_vec();
+        let mut pt_xyz = vec![[0.0; 3]; n];
+        let mut pt_idx = vec![0usize; n];
+        for i in 0..n {
+            let cid = pt_cell[i] as usize;
+            let dst = cursor[cid] as usize;
+            cursor[cid] += 1;
+            pt_xyz[dst] = query_xyz[i];
+            pt_idx[dst] = i;
+        }
+
+        Some(Self {
+            radius_sq: radius * radius,
+            query_xyz,
+            query_keys,
+            cell_map,
+            offsets,
+            pt_xyz,
+            pt_idx,
+        })
+    }
+
+    #[inline]
+    fn has_at_least(&self, query: usize, min_count: usize) -> bool {
+        let q = self.query_xyz[query];
+        let (kx, ky, kz) = self.query_keys[query];
+        let r2 = self.radius_sq;
+        let mut count = 0usize;
+        // Check own voxel first for fast early exit on dense surfaces.
+        if let Some(&cid) = self.cell_map.get(&(kx, ky, kz)) {
+            let s = self.offsets[cid as usize] as usize;
+            let e = self.offsets[cid as usize + 1] as usize;
+            for p in &self.pt_xyz[s..e] {
+                if dist_sq(q, *p) <= r2 {
+                    count += 1;
+                    if count >= min_count {
+                        return true;
+                    }
+                }
+            }
+        }
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        continue;
+                    }
+                    let Some(&cid) = self.cell_map.get(&(kx + dx, ky + dy, kz + dz)) else {
+                        continue;
+                    };
+                    let s = self.offsets[cid as usize] as usize;
+                    let e = self.offsets[cid as usize + 1] as usize;
+                    for p in &self.pt_xyz[s..e] {
+                        if dist_sq(q, *p) <= r2 {
+                            count += 1;
+                            if count >= min_count {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn for_each_within_radius(&self, query: usize, mut f: impl FnMut(usize)) {
+        let q = self.query_xyz[query];
+        let (kx, ky, kz) = self.query_keys[query];
+        let r2 = self.radius_sq;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let Some(&cid) = self.cell_map.get(&(kx + dx, ky + dy, kz + dz)) else {
+                        continue;
+                    };
+                    let s = self.offsets[cid as usize] as usize;
+                    let e = self.offsets[cid as usize + 1] as usize;
+                    for slot in s..e {
+                        if dist_sq(q, self.pt_xyz[slot]) <= r2 {
+                            f(self.pt_idx[slot]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn filter_radius(points: &PointStore<'_>, selected: &mut Vec<usize>, op: &LtMapEditOperation) {
     if selected.is_empty() {
         return;
     }
-    let index = PointIndex::build(points, selected);
     let min_pts = op.min_points as usize;
-    let mut kept = Vec::with_capacity(selected.len());
+    let n = selected.len();
+    if let Some(grid) = RadiusHashGrid::try_build(points, selected, op.radius) {
+        let workers = if n >= 65_536 {
+            std::thread::available_parallelism()
+                .map(|t| t.get())
+                .unwrap_or(1)
+                .clamp(1, 4)
+        } else {
+            1
+        };
+        let mut keep_flags = vec![0u8; n];
+        if workers <= 1 {
+            for (i, flag) in keep_flags.iter_mut().enumerate() {
+                *flag = u8::from(grid.has_at_least(i, min_pts));
+            }
+        } else {
+            let chunk_len = n.div_ceil(workers);
+            std::thread::scope(|s| {
+                let grid_ref = &grid;
+                for (band, chunk) in keep_flags.chunks_mut(chunk_len).enumerate() {
+                    let base = band * chunk_len;
+                    s.spawn(move || {
+                        for (off, flag) in chunk.iter_mut().enumerate() {
+                            *flag = u8::from(grid_ref.has_at_least(base + off, min_pts));
+                        }
+                    });
+                }
+            });
+        }
+        let mut kept = Vec::with_capacity(n);
+        for (i, &src_idx) in selected.iter().enumerate() {
+            if keep_flags[i] != 0 {
+                kept.push(src_idx);
+            }
+        }
+        *selected = kept;
+        return;
+    }
+    let index = PointIndex::build(points, selected);
+    let mut kept = Vec::with_capacity(n);
     for (i, &src_idx) in selected.iter().enumerate() {
         if index.count_within_radius(i, op.radius, min_pts) >= min_pts {
             kept.push(src_idx);
@@ -637,14 +832,101 @@ fn filter_clusters(points: &PointStore<'_>, selected: &mut Vec<usize>, op: &LtMa
     if selected.is_empty() {
         return;
     }
-    let index = PointIndex::build(points, selected);
     let n = selected.len();
+    let min_neighbors = op.neighbors as usize;
+    let min_cluster = op.min_cluster_points as usize;
+    if let Some(grid) = RadiusHashGrid::try_build(points, selected, op.radius) {
+        // Precompute core-point flags in parallel on large clouds with early-exit at `min_neighbors`.
+        let workers = if n >= 65_536 {
+            std::thread::available_parallelism()
+                .map(|t| t.get())
+                .unwrap_or(1)
+                .clamp(1, 4)
+        } else {
+            1
+        };
+        let mut is_core = vec![0u8; n];
+        if workers <= 1 {
+            for (i, flag) in is_core.iter_mut().enumerate() {
+                *flag = u8::from(grid.has_at_least(i, min_neighbors));
+            }
+        } else {
+            let chunk_len = n.div_ceil(workers);
+            std::thread::scope(|s| {
+                let grid_ref = &grid;
+                for (band, chunk) in is_core.chunks_mut(chunk_len).enumerate() {
+                    let base = band * chunk_len;
+                    s.spawn(move || {
+                        for (off, flag) in chunk.iter_mut().enumerate() {
+                            *flag = u8::from(grid_ref.has_at_least(base + off, min_neighbors));
+                        }
+                    });
+                }
+            });
+        }
+
+        let unassigned = usize::MAX;
+        let mut labels = vec![unassigned; n];
+        let mut visited = vec![false; n];
+        let mut sizes: Vec<usize> = Vec::new();
+        let mut pending: Vec<usize> = Vec::new();
+
+        for i in 0..n {
+            if visited[i] {
+                continue;
+            }
+            visited[i] = true;
+            if is_core[i] == 0 {
+                continue;
+            }
+            let label = sizes.len();
+            let mut size = 1usize;
+            labels[i] = label;
+            pending.clear();
+            grid.for_each_within_radius(i, |neighbor| {
+                if labels[neighbor] == unassigned {
+                    labels[neighbor] = label;
+                    size += 1;
+                    pending.push(neighbor);
+                }
+            });
+            let mut next = 0usize;
+            while next < pending.len() {
+                let point = pending[next];
+                next += 1;
+                if visited[point] {
+                    continue;
+                }
+                visited[point] = true;
+                if is_core[point] != 0 {
+                    grid.for_each_within_radius(point, |neighbor| {
+                        if labels[neighbor] == unassigned {
+                            labels[neighbor] = label;
+                            size += 1;
+                            pending.push(neighbor);
+                        }
+                    });
+                }
+            }
+            sizes.push(size);
+        }
+
+        let mut kept = Vec::with_capacity(n);
+        for (i, &src_idx) in selected.iter().enumerate() {
+            let lbl = labels[i];
+            if lbl != unassigned && sizes[lbl] >= min_cluster {
+                kept.push(src_idx);
+            }
+        }
+        *selected = kept;
+        return;
+    }
+
+    let index = PointIndex::build(points, selected);
     let unassigned = usize::MAX;
     let mut labels = vec![unassigned; n];
     let mut visited = vec![false; n];
     let mut sizes: Vec<usize> = Vec::new();
-    let min_neighbors = op.neighbors as usize;
-    let min_cluster = op.min_cluster_points as usize;
     let mut pending: Vec<usize> = Vec::new();
     let mut neighbors: Vec<usize> = Vec::new();
 

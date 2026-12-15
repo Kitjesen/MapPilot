@@ -202,9 +202,8 @@ raw NPZ 归档，不新建 worker。正式 feeder 可选测量链在当前 run �
 
 ## 受限 preview 与 Web 工作台状态
 
-[`GET /api/v1/measurements/{sensor_id}/preview`](../../../src/gateway/routes/measurements.py)
-已实现，投影代码为
-[`measurement_preview.py`](../../../src/gateway/services/measurement_preview.py)。
+`GET /api/v1/measurements/{sensor_id}/preview`（原 Python 路由 `src/gateway/routes/measurements.py` 与 `measurement_preview.py`，已归并至 [`measurements.py`](../../../src/gateway/services/measurements.py) 及 Rust `lingtu_gateway`）
+已实现。
 它返回原 `measurement` 身份／时间／状态与 `display`，并标 `display_only=true`：
 
 - thermal 保留 K 值，semantic 保留 class/instance IDs；按原像素最近邻选取，最多

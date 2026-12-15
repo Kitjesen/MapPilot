@@ -142,21 +142,31 @@ class InstanceTrackerQueries:
             return candidates[:top_k]
 
         relations = self._scene_graph_builder.compute_spatial_relations()
+        pair_scores: dict[tuple[int, int], float] = {}
+        for rel in relations:
+            if rel.relation == spatial_hint:
+                score = 1.0 - min(rel.distance / 5.0, 0.8)
+                k1 = (rel.subject_id, rel.object_id)
+                if score > pair_scores.get(k1, -1.0):
+                    pair_scores[k1] = score
+                k2 = (rel.object_id, rel.subject_id)
+                if score > pair_scores.get(k2, -1.0):
+                    pair_scores[k2] = score
 
+        prox_limit = RELATION_NEAR_THRESHOLD * 2
         scored: list[tuple[TrackedObject, float]] = []
         for cand in candidates:
             spatial_score = 0.0
+            cid = cand.object_id
+            cpos = cand.position
             for anch in anchor_objs:
-                for rel in relations:
-                    if rel.relation == spatial_hint:
-                        if (rel.subject_id == cand.object_id and rel.object_id == anch.object_id) or (
-                            rel.object_id == cand.object_id and rel.subject_id == anch.object_id
-                        ):
-                            spatial_score = max(spatial_score, 1.0 - min(rel.distance / 5.0, 0.8))
+                rel_score = pair_scores.get((cid, anch.object_id))
+                if rel_score is not None and rel_score > spatial_score:
+                    spatial_score = rel_score
 
-                dist = float(np.linalg.norm(cand.position - anch.position))
-                if dist < RELATION_NEAR_THRESHOLD * 2:
-                    proximity_score = 1.0 - dist / (RELATION_NEAR_THRESHOLD * 2)
+                dist = float(np.linalg.norm(cpos - anch.position))
+                if dist < prox_limit:
+                    proximity_score = 1.0 - dist / prox_limit
                     spatial_score = max(spatial_score, proximity_score * 0.5)
 
             final_score = 0.6 * cand.credibility + 0.4 * spatial_score

@@ -36,8 +36,9 @@ use lingtu_zenoh_bus::generated::messages as msg;
 use serde_json::{json, Value};
 
 use crate::store::{
-    atomic_commit_dir, copy_dir_recursive, copy_preserved_annotations, create_staging_dir,
-    verify_staged_map_artifacts, write_text_atomic, MapLock, MapStore,
+    atomic_commit_dir, copy_capture_dir_for_work, copy_preserved_annotations, create_staging_dir,
+    move_or_copy_dir, move_or_copy_file, verify_staged_map_artifacts, write_text_atomic, MapLock,
+    MapStore,
 };
 
 pub const PREVIEW_MAX_POINTS: usize = 150_000;
@@ -171,7 +172,7 @@ where
     }
     if let Some(ref source_dir) = work.clone_from_dir {
         on_phase("OPTIMIZE_SOURCE", 0.12, "cloning archived scan capture");
-        if let Err(e) = copy_dir_recursive(source_dir, &work.capture_dir) {
+        if let Err(e) = copy_capture_dir_for_work(source_dir, &work.capture_dir) {
             let _ = fs::remove_dir_all(&work.capture_dir);
             return Err(format!("failed to clone capture dir: {e}"));
         }
@@ -1415,6 +1416,8 @@ fn copy_saved_aux_artifacts(
     staging_dir: &Path,
     pgo_performed: bool,
 ) -> Result<(), String> {
+    // Both `processed_dir` and `source_work` live inside the disposable `work_guard` directory,
+    // so same-FS rename avoids re-copying multi-hundred-MB backups and patch bundles.
     for name in [
         "poses.txt",
         "poses.raw.txt",
@@ -1426,24 +1429,21 @@ fn copy_saved_aux_artifacts(
     ] {
         let src = processed_dir.join(name);
         if src.is_file() {
-            fs::copy(&src, staging_dir.join(name))
-                .map_err(|e| format!("failed to stage {name}: {e}"))?;
+            move_or_copy_file(&src, &staging_dir.join(name))?;
         }
     }
 
     let before_clean = processed_dir.join("map.before_clean.pcd");
     let preclean_fallback = processed_dir.join("map.pcd.preclean");
     if before_clean.is_file() {
-        fs::copy(&before_clean, staging_dir.join("map.before_clean.pcd"))
-            .map_err(|e| format!("failed to stage map.before_clean.pcd: {e}"))?;
+        move_or_copy_file(&before_clean, &staging_dir.join("map.before_clean.pcd"))?;
     } else if preclean_fallback.is_file() {
-        fs::copy(&preclean_fallback, staging_dir.join("map.before_clean.pcd"))
-            .map_err(|e| format!("failed to stage map.before_clean.pcd: {e}"))?;
+        move_or_copy_file(&preclean_fallback, &staging_dir.join("map.before_clean.pcd"))?;
     }
 
     let patches_src = processed_dir.join("patches");
     if patches_src.is_dir() {
-        copy_dir_recursive(&patches_src, &staging_dir.join("patches"))?;
+        move_or_copy_dir(&patches_src, &staging_dir.join("patches"))?;
     }
 
     for name in [
@@ -1460,17 +1460,16 @@ fn copy_saved_aux_artifacts(
         let primary = processed_dir.join(name);
         let fallback = source_work.join(name);
         if primary.is_file() {
-            fs::copy(&primary, &dst).map_err(|e| format!("failed to stage {name}: {e}"))?;
+            move_or_copy_file(&primary, &dst)?;
         } else if fallback.is_file() {
-            fs::copy(&fallback, &dst).map_err(|e| format!("failed to stage {name}: {e}"))?;
+            move_or_copy_file(&fallback, &dst)?;
         }
     }
 
     if !pgo_performed {
         let traj = processed_dir.join("trajectory.txt");
         if traj.is_file() {
-            fs::copy(&traj, staging_dir.join("trajectory.txt"))
-                .map_err(|e| format!("failed to stage trajectory.txt: {e}"))?;
+            move_or_copy_file(&traj, &staging_dir.join("trajectory.txt"))?;
         }
     } else {
         write_trajectory_from_poses(staging_dir)?;
@@ -1622,7 +1621,7 @@ where
     let source_work = work_guard.path().join("source");
     let optimized_work = work_guard.path().join("optimized");
     if capture_dir.is_dir() {
-        copy_dir_recursive(capture_dir, &source_work)?;
+        copy_capture_dir_for_work(capture_dir, &source_work)?;
     } else {
         fs::create_dir_all(&source_work)
             .map_err(|e| format!("failed to create work source dir: {e}"))?;
@@ -1711,9 +1710,16 @@ where
     let staging_dir = staging.path().to_path_buf();
 
     write_map_pcd_with_preview(&staging_dir, &pts)?;
-    let _ = prewarm_spatial_chunks(&staging_dir.join("map.pcd"), &pts);
-    on_phase("BUILD_ARTIFACTS", 0.82, "generating 2D navigation grids");
-    let occ_ok = build_2d_artifacts(&staging_dir, &pts).is_ok();
+    on_phase("BUILD_ARTIFACTS", 0.82, "generating chunks and 2D navigation grids");
+    let map_pcd_staged = staging_dir.join("map.pcd");
+    let occ_ok = std::thread::scope(|s| {
+        let chunk_h = s.spawn(|| {
+            let _ = prewarm_spatial_chunks(&map_pcd_staged, &pts);
+        });
+        let occ = build_2d_artifacts(&staging_dir, &pts).is_ok();
+        let _ = chunk_h.join();
+        occ
+    });
     copy_saved_aux_artifacts(processed_dir, &source_work, &staging_dir, pgo_outcome.performed)?;
     copy_preserved_annotations(&target_dir, &staging_dir)?;
     if let Some(grid) = terrain_semantics {
@@ -2200,11 +2206,47 @@ pub fn prewarm_spatial_chunks_with_options(
     fs::create_dir_all(&chunks_dir)
         .map_err(|e| format!("failed to create .chunks dir: {e}"))?;
 
-    for tile in &plan.tiles {
-        let tile_path = chunks_dir.join(format!("c_{}_{}.bin", tile.cx, tile.cy));
-        if let Err(e) = write_bytes_atomic(&tile_path, &tile.payload_bytes) {
+    if plan.tiles.len() >= 4 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(plan.tiles.len());
+        let chunk_len = plan.tiles.len().div_ceil(workers);
+        let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        std::thread::scope(|s| {
+            let chunks_ref = &chunks_dir;
+            let err_ref = &first_err;
+            for slice in plan.tiles.chunks(chunk_len) {
+                s.spawn(move || {
+                    for tile in slice {
+                        if err_ref.lock().map(|g| g.is_some()).unwrap_or(true) {
+                            return;
+                        }
+                        let tile_path = chunks_ref.join(format!("c_{}_{}.bin", tile.cx, tile.cy));
+                        if let Err(e) = write_bytes_atomic(&tile_path, &tile.payload_bytes) {
+                            if let Ok(mut g) = err_ref.lock() {
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().ok().flatten() {
             let _ = fs::remove_dir_all(&chunks_dir);
             return Err(e);
+        }
+    } else {
+        for tile in &plan.tiles {
+            let tile_path = chunks_dir.join(format!("c_{}_{}.bin", tile.cx, tile.cy));
+            if let Err(e) = write_bytes_atomic(&tile_path, &tile.payload_bytes) {
+                let _ = fs::remove_dir_all(&chunks_dir);
+                return Err(e);
+            }
         }
     }
     if let Err(e) = write_bytes_atomic(&chunks_dir.join("manifest.bin"), &plan.manifest_bytes) {

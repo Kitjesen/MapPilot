@@ -126,7 +126,16 @@ def test_agent_object_tool_reaches_native_preview_through_semantic_owner(harness
             h.observe(stamp)
             h.await_request()
             h.reply("match")
-        assert json.loads(await asyncio.wait_for(result, 1.0))["success"] is True
+        status = json.loads(await asyncio.wait_for(result, 1.0))
+        assert status["success"] is True
+        assert len(run.completed_targets) == 1
+        target = run.completed_targets[0]
+        assert target == status["confirmed_target"]
+        assert target["object_id"] == "chair-1"
+        assert target["position"] == [2.0, 0.0, 1.0]
+        assert target["robot_position"] == [1.5, 0.0, 0.3]
+        assert target["timestamp"] == 100.7
+        assert json.loads(agent.get_agent_status())["completed_targets"] == [target]
     asyncio.run(navigate())
     agent.stop()
 
@@ -240,7 +249,8 @@ def test_blocked_alternative_is_skipped_within_same_candidate_limit(harness):
 
     def preview(x, y, z):
         checked.append((x, y, z))
-        return {"feasible": False} if x < 3.51 else native_preview(x, y, z)
+        # The chair at x=3 now has observation rings out to 1 m. Block every ring.
+        return {"feasible": False} if x <= 4.0 else native_preview(x, y, z)
 
     h.modules["nav.commands"].preview_plan = preview
     h.reach()

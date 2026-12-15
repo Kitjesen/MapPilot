@@ -123,6 +123,28 @@ export function removeRouteDraftPoint(draft: RouteDraft, index: number): RouteDr
   return { ...draft, points: draft.points.filter((_, pointIndex) => pointIndex !== index) }
 }
 
+export function updateRouteDraftPoint(
+  draft: RouteDraft,
+  index: number,
+  patch: Partial<Pick<RouteDraftPoint, 'x' | 'y' | 'z' | 'yaw'>>,
+): RouteDraft {
+  if (index < 0 || index >= draft.points.length) return draft
+  const current = draft.points[index]
+  const nextX = patch.x ?? current.x
+  const nextY = patch.y ?? current.y
+  const nextZ = patch.z ?? current.z
+  if (![nextX, nextY, nextZ].every(Number.isFinite)) return draft
+  const points = [...draft.points]
+  points[index] = {
+    ...current,
+    x: nextX,
+    y: nextY,
+    z: nextZ,
+    ...(patch.yaw !== undefined ? { yaw: patch.yaw } : {}),
+  }
+  return { ...draft, points }
+}
+
 export function moveRouteDraftPoint(
   draft: RouteDraft,
   index: number,

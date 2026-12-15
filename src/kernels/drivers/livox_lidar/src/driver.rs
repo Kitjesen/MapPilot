@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -23,8 +23,8 @@ use crate::protocol::{
     build_hap_host_cfg_payload, build_imu_enable_payload, build_install_attitude_payload,
     build_mid360_host_cfg_payload, build_pattern_mode_payload, build_pcl_data_type_payload,
     build_work_mode_payload, decode_cmd_frame, encode_cmd_frame, encode_query_keys,
-    handle_from_ipv4, is_mid360_family, parse_ethernet_packet, AsyncControlAck, CmdFrame,
-    DetectionAck, DiagInternalInfoAck, ParsedDataPacket, CMD_ID_GET_INTERNAL_INFO,
+    handle_from_ipv4, is_mid360_family, parse_ethernet_packet_into, AsyncControlAck, CmdFrame,
+    DetectionAck, DiagInternalInfoAck, ParsedDataRef, CMD_ID_GET_INTERNAL_INFO,
     CMD_ID_LIDAR_SEARCH, CMD_ID_WORK_MODE_CONTROL, CMD_TYPE_ACK, CMD_TYPE_CMD, DETECTION_PORT,
     KEY_FW_TYPE, SDK_VERSION, SENDER_HOST, TIME_TYPE_GPS, TIME_TYPE_NO_SYNC, TIME_TYPE_PTP,
     WORK_MODE_NORMAL,
@@ -53,21 +53,22 @@ pub trait StreamSink: Send + Sync {
 }
 
 /// Zenoh DDS sink wrapping `LidarDdsModule`.
+/// Uses `RwLock` so high-rate 200 Hz `emit_imu` and 20k-pt `emit_cloud` serialize concurrently.
 pub struct DdsStreamSink {
-    module: Mutex<LidarDdsModule>,
+    module: RwLock<LidarDdsModule>,
 }
 
 impl DdsStreamSink {
     pub fn new(module: LidarDdsModule) -> Self {
         Self {
-            module: Mutex::new(module),
+            module: RwLock::new(module),
         }
     }
 }
 
 impl StreamSink for DdsStreamSink {
     fn emit_cloud(&self, lidar_id: u8, timestamp_ns: u64, points: &[LidarPoint]) -> bool {
-        let g = self.module.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.module.read().unwrap_or_else(|e| e.into_inner());
         if let Err(err) = g.publish_cloud(lidar_id, timestamp_ns, points) {
             eprintln!("livox_sdk2_stream cloud publish failed: {err}");
             return false;
@@ -76,12 +77,12 @@ impl StreamSink for DdsStreamSink {
     }
 
     fn emit_raw_packet(&self, lidar_id: u8, timestamp_ns: u64, points: &[LidarPoint]) {
-        let g = self.module.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.module.read().unwrap_or_else(|e| e.into_inner());
         let _ = g.publish_raw_packet(lidar_id, timestamp_ns, points);
     }
 
     fn emit_imu(&self, timestamp_ns: u64, imu: &ImuSample) -> bool {
-        let g = self.module.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.module.read().unwrap_or_else(|e| e.into_inner());
         if let Err(err) = g.publish_imu(timestamp_ns, imu) {
             eprintln!("livox_sdk2_stream imu publish failed: {err}");
             return false;
@@ -90,7 +91,7 @@ impl StreamSink for DdsStreamSink {
     }
 
     fn emit_odom_prior(&self, timestamp_ns: u64, prior: &OdomPrior) -> bool {
-        let mut g = self.module.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.module.write().unwrap_or_else(|e| e.into_inner());
         if let Err(err) = g.publish_odom_prior(timestamp_ns, prior) {
             eprintln!("livox_sdk2_stream odom prior publish failed: {err}");
             return false;
@@ -99,7 +100,7 @@ impl StreamSink for DdsStreamSink {
     }
 
     fn emit_registered_cloud(&self, timestamp_ns: u64, points: &[LidarPoint]) -> bool {
-        let mut g = self.module.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.module.write().unwrap_or_else(|e| e.into_inner());
         if let Err(err) = g.publish_registered_cloud(timestamp_ns, points, None) {
             eprintln!("livox_sdk2_stream registered cloud publish failed: {err}");
             return false;
@@ -269,15 +270,26 @@ impl StreamPipeline {
     }
 
     pub fn on_data_packet(&self, handle: u32, dev_type: u8, raw: &[u8]) {
+        let mut scratch = Vec::new();
+        self.on_data_packet_into(handle, dev_type, raw, &mut scratch);
+    }
+
+    pub fn on_data_packet_into(
+        &self,
+        handle: u32,
+        dev_type: u8,
+        raw: &[u8],
+        scratch: &mut Vec<LidarPoint>,
+    ) {
         if !self.accept_handle(handle) {
             return;
         }
-        let Some(parsed) = parse_ethernet_packet(dev_type, raw) else {
+        let Some(parsed) = parse_ethernet_packet_into(dev_type, raw, scratch) else {
             return;
         };
         self.note_rx_packet();
         match parsed {
-            ParsedDataPacket::Points { header, points } => {
+            ParsedDataRef::Points { header, points } => {
                 let Some(stamp_ns) =
                     self.map_timestamp(PacketTimestampStream::Lidar, header.time_type, header.timestamp_ns)
                 else {
@@ -286,14 +298,14 @@ impl StreamPipeline {
                 if points.is_empty() {
                     return;
                 }
-                self.sink.emit_raw_packet(dev_type, stamp_ns, &points);
-                for batch in self.scan_accumulator.submit(dev_type, stamp_ns, &points) {
+                self.sink.emit_raw_packet(dev_type, stamp_ns, points);
+                for batch in self.scan_accumulator.submit(dev_type, stamp_ns, points) {
                     let _ = self
                         .sink
                         .emit_cloud(batch.lidar_id, batch.timestamp_ns, &batch.points);
                 }
             }
-            ParsedDataPacket::Imu { header, sample } => {
+            ParsedDataRef::Imu { header, sample } => {
                 let Some(stamp_ns) =
                     self.map_timestamp(PacketTimestampStream::Imu, header.time_type, header.timestamp_ns)
                 else {
@@ -693,6 +705,7 @@ fn run_data_rx_loop(
     exit_state: Arc<StreamExitState>,
 ) {
     let mut buf = vec![0u8; DATA_RECV_BUF_BYTES];
+    let mut point_scratch = Vec::with_capacity(256);
     while !exit_state.quit_requested() {
         let Ok((n, src)) = sock.recv_from(&mut buf) else {
             continue;
@@ -708,7 +721,7 @@ fn run_data_rx_loop(
         }
         let handle = handle_from_ipv4(src_ip);
         let dev_type = active_dev_type.load(Ordering::Relaxed);
-        pipeline.on_data_packet(handle, dev_type, &buf[..n]);
+        pipeline.on_data_packet_into(handle, dev_type, &buf[..n], &mut point_scratch);
     }
 }
 

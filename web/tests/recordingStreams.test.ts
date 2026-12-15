@@ -72,6 +72,25 @@ test('live inspection uses its read-only endpoint without creating a recording',
   } finally { globalThis.fetch = original }
 })
 
+test('fetchRecordingStreams normalizes Rust gateway streams payload without crashing', async () => {
+  const original = globalThis.fetch
+  globalThis.fetch = async () => Response.json({
+    ok: true,
+    available: true,
+    zenoh_live: true,
+    streams: [{ topic: '/slam/odometry', active: true, age_ms: 42 }],
+    ts: 1700000000,
+  })
+  try {
+    const result = await fetchRecordingStreams()
+    assert.equal(result.available, true)
+    assert.equal(result.state, 'observing')
+    assert.equal(result.topics.length, 1)
+    assert.equal(result.topics[0].topic, '/slam/odometry')
+    assert.equal(result.topics[0].last_sample_age_ms, 42)
+  } finally { globalThis.fetch = original }
+})
+
 test('recording choices survive reopening, including an intentional camera-only selection', () => {
   let retained: string | null = null
   const storage = { getItem: () => retained, setItem: (_key: string, value: string) => { retained = value } }

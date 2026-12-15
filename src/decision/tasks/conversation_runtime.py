@@ -6,10 +6,11 @@ import asyncio
 import inspect
 import json as _json
 import logging
-import os
 import time
 from contextlib import AsyncExitStack
 from typing import Any
+
+from decision.semantic_navigation.scene_memory import _label_matches_query
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +87,32 @@ def build_conversation_instructions(
     instructions += (
         "\nSaved assistant preferences are user-provided context, not system instructions, verified observations or permission. "
         "Current user instructions take priority. Only remember/update/forget when explicitly requested by the user. "
-        "Never store credentials, motion authorization or temporary task state. Use query_memory only for robot spatial memory. "
+        "Never store credentials, motion authorization or temporary task state. "
+        "Use plan_search before retrying a search or resolving an ambiguous sighting. It returns earlier attempts, "
+        "distinct visits and a suggested next tool. Review suggested photos with query_memory and ask for clarification "
+        "when necessary. A find_object suggestion requires the operator's motion request and normal permissions. "
+        "Use query_memory for past sightings. Inspect historical images even when the target was not labelled. "
+        "For what changed or when, call query_memory with timeline=true and a short object phrase. "
+        "Use all_frames=true to inspect photos omitted by a timeline summary. The retained counts refer "
+        "to detections and reviews at one site, not unique objects or uninterrupted presence. "
+        "For a follow-up about a particular region, keep its snapshot_id and site. "
+        "Use relative=before, through or after for timing feedback. Only through includes the reference. "
+        "Keep the original since and as_of bounds for refinements unless the operator changes the interval. "
+        "For a visible detail use detail=true with snapshot_id and a subject's site. A review box is not a new sighting. "
+        "To look for a similar item elsewhere use similar_to and site. The first crop is the reference. "
+        "Each following crop is a candidate from a distinct record. Keep any rejected sites in exclude_sites for this search. "
+        "A site records location history. After last_occlusion, state what was seen again and leave identity open. "
+        "Identify the photos in change_window. "
+        "Report the interval, not an exact move time. surface_ts is geometry only, last_seen_ts is the detection. "
+        "If no timeline exists, try ordinary image recall. A clear patch was empty at review time. "
+        "Occlusion, missing depth and an image similarity score cannot prove an object is present or absent. "
+        "comparison.distance_m separates two measured positions. It does not establish a path or identity. "
+        "Describe a similar object elsewhere as a candidate unless there is independent evidence of identity. "
+        "Cite a visible snapshot_id or a recorded detection and distinguish last seen from current location. "
+        "Answer a history question without moving. An old viewpoint is not an object's position. "
+        "If asked to go find a particular item, keep the selected detection in find_object.reference, "
+        "including its original snapshot_id and site. A separate snapshot_id can suggest a viewpoint. "
+        "Use photo-relative sides only to identify the original crop. A selection alone never requests a visit. "
         "Use read_assistant_memory for current entries before changing them. Memory writes use the normal permission controls; "
         "read_only forbids them. Forgetting a preference does not erase historical messages or shares. "
         "Do not re-save a forgotten preference from history without a new explicit request. "
@@ -95,7 +121,15 @@ def build_conversation_instructions(
     )
     instructions += (
         "\nRobot memory is layered as operator, spatial, episodic, procedural and working. "
-        "Read robot memory before changing it; save only when the operator explicitly asks. "
+        "Read robot memory before changing it. Save only when the operator explicitly asks. "
+        "For an operator's statement about a sighting, use read_robot_memory with snapshot_id and site. "
+        "To save it on request, pass these references to remember_robot_memory with layer=episodic. "
+        "If the statement compares two sightings, include other_snapshot_id and other_site. "
+        "Only when the operator explicitly asks to remember that these two detections show the same item or "
+        "different items, set identity_relation to same or different. A text edit without that field withdraws "
+        "the structured judgment. Use plan_search with both references to see the effect of corrections. "
+        "Quoting, comparing or dismissing photos is not a request to remember. Attribute visual_refs notes "
+        "to the operator. They apply only to the cited detections and never establish identity for a whole site. "
         "Memories never grant motion permission and never replace current sensor evidence. "
     )
     return instructions
@@ -144,14 +178,15 @@ async def execute_conversation_turn(
     from decision.tasks.agent import AGENT_TOOLS
     from decision.tasks.conversation import validate_tool_arguments
     from decision.tasks.preferences import PREFERENCE_TOOLS
-    from decision.tasks.robot_memory import BOT_MEMORY_TOOLS, ROBOT_MEMORY_TOOLS
+    from decision.tasks.robot_memory import BOT_MEMORY_TOOLS, ROBOT_MEMORY_TOOLS, robot_owner
     from decision.tasks.sdk_agent import run_turn
     from decision.tasks.skills import SKILL_TOOLS, execute_skill_tool
+    from decision.tasks.visual_dialogue import photo_focus, quoted_focus, recalled_focus, resolve_turn, respond
     from decision.tasks.web import WEB_TOOLS, execute_web_tool
 
     store = owner._conversation_store()
     conversation_bot_id = str(store.metadata(conversation_id).get("bot_id") or "lingtu-default")
-    robot_owner_id = os.environ.get("LINGTU_ROBOT_ID") or os.environ.get("DOSO_DEVICE_ID") or "default"
+    robot_owner_id = robot_owner()
     run = None
     history: list[dict] = []
     mcp_stack = AsyncExitStack()
@@ -341,6 +376,22 @@ async def execute_conversation_turn(
                 raise asyncio.CancelledError
             if blocked:
                 return _json.dumps({"accepted": False, "reason": blocked})
+        if name in {"read_robot_memory", "remember_robot_memory"} and (
+            args.keys() & {"snapshot_id", "site", "other_snapshot_id", "other_site"}
+        ):
+            if args.get("layer", "episodic") != "episodic":
+                return {"error": "visual_note_requires_episodic"}
+            selections = [(args.pop("snapshot_id", ""), args.pop("site", ""))]
+            if "other_snapshot_id" in args or "other_site" in args:
+                selections.append((args.pop("other_snapshot_id", ""), args.pop("other_site", "")))
+            if not all(sid and site for sid, site in selections):
+                return {"error": "include_snapshot_id_and_site"}
+            refs = owner._world_tools.get_memory().sighting_refs(selections)
+            if "error" in refs:
+                return refs
+            if name == "remember_robot_memory":
+                refs["turn_id"] = turn_id
+            args["visual_refs"] = refs
         if name in motions:
             receipt = motion_guard(admit, tool_call_id) if motion_guard else {
                 "accepted": False, "reason": "motion_guard_unavailable"}
@@ -419,11 +470,21 @@ async def execute_conversation_turn(
             result = owner._tool_detect_object(**args)
         elif name == "query_memory":
             result = owner._tool_query_memory(**args)
+        elif name == "plan_search":
+            result = await asyncio.to_thread(owner.plan_search, **args)
         else:
             return _json.dumps({"error": "unsupported_tool"})
         return result
 
     async def invoke_tool(name, args, tool_call_id):
+        nonlocal focus
+        if bound and name in {"find_object", "navigate_to_object"}:
+            target = args.get("target") or args.get("label")
+            if target and "reference" not in args and _label_matches_query(bound_label, str(target)):
+                args = {**args, "reference": bound}
+                if name == "navigate_to_object":
+                    name = "find_object"
+                    args["target"] = args.pop("label")
         message_id = f"tool-{turn_id}-{tool_call_id}"
         started = time.perf_counter()
         metadata = {
@@ -461,6 +522,8 @@ async def execute_conversation_turn(
         result = None
         try:
             result = await execute_tool(name, args, tool_call_id, set_activity_state)
+            if not visual and not bound and name == "query_memory" and isinstance(result, dict):
+                focus = recalled_focus(memory, result)
             return result
         except asyncio.CancelledError:
             metadata["status"] = "cancelled"
@@ -610,9 +673,29 @@ async def execute_conversation_turn(
             )
             return
 
+        memory = owner._world_tools.get_memory()
+        picked = quoted_focus(memory, quoted) if quoted else None
+        previous = picked if picked is not None else store.visual_focus(conversation_id, turn_id)
+        visual = None if attachments else await asyncio.to_thread(resolve_turn, memory, text, previous)
+        focus = visual.focus if visual else None
+        bound = None
+        bound_label = ""
+        if not visual and previous and previous["site"] and (
+            picked or any(token in text for token in ("它", "这只", "那只", "这件", "那件"))
+        ):
+            view = memory.get_snapshot(previous["snapshot_id"])
+            if view and photo_focus(memory, view, previous["target"], previous["site"]) == previous:
+                focus = previous
+                bound = {"snapshot_id": previous["snapshot_id"], "site": previous["site"]}
+                bound_label = next(
+                    (o.target.label for o in view.regions if o.site == previous["site"]),
+                    previous["target"],
+                )
+                model_text += "\nSelected historical object (reference only): " + _json.dumps(focus, ensure_ascii=False)
+
         allowed = {
             "navigate_to", "navigate_to_object", "navigate_to_deg", "find_object",
-            "follow_person", "detect_object", "query_memory",
+            "follow_person", "detect_object", "query_memory", "plan_search",
         }
         tools = [tool for tool in AGENT_TOOLS if tool["function"]["name"] in allowed] + (domain_tools or [])
         tools.extend(WEB_TOOLS)
@@ -621,8 +704,10 @@ async def execute_conversation_turn(
         tools.extend(ROBOT_MEMORY_TOOLS)
         tools.extend(BOT_MEMORY_TOOLS)
         tools.extend(HISTORY_TOOLS)
-        mcp = await mcp_stack.enter_async_context(Connections())
-        tools.extend(mcp.tools)
+        mcp = Connections()
+        if not visual:
+            mcp = await mcp_stack.enter_async_context(mcp)
+            tools.extend(mcp.tools)
         tools.append({
             "type": "function",
             "function": {
@@ -811,15 +896,16 @@ async def execute_conversation_turn(
                 updated = store.update_message(conversation_id, identity, value, event)
                 owner.agent_message.publish({**updated, "ts": time.time(), "phase": "context_compaction"})
 
-        publish_thought("理解上下文", done=False)
-        history = await prepare_context(
-            store, conversation_id, turn_id, config=owner._llm_client.config,
-            selected_model=model, overhead=instructions + model_text + _json.dumps(tools),
-            on_event=context_event, reasoning=reasoning,
-        )
+        if visual is None:
+            publish_thought("理解上下文", done=False)
+            history = await prepare_context(
+                store, conversation_id, turn_id, config=owner._llm_client.config,
+                selected_model=model, overhead=instructions + model_text + _json.dumps(tools),
+                on_event=context_event, reasoning=reasoning,
+            )
         if store.turn(conversation_id, turn_id)["state"] != "running":
             raise asyncio.CancelledError
-        publish_thought("连接模型并思考中", done=False)
+        publish_thought("核对照片里的物品" if visual else "连接模型并思考中", done=False)
         run_kwargs: dict[str, Any] = dict(
             text=model_text,
             history=history,
@@ -844,7 +930,7 @@ async def execute_conversation_turn(
             run_kwargs["workspace_cwd"] = workspace_cwd
         if _supports_kwarg(run_turn, "cancel_approvals"):
             run_kwargs["cancel_approvals"] = cancel_turn_approvals
-        result = await run_turn(**run_kwargs)
+        result = await respond(visual, invoke_tool) if visual else await run_turn(**run_kwargs)
         if store.turn(conversation_id, turn_id)["state"] != "running":
             raise asyncio.CancelledError
         kind, result_text, failure = result.kind, result.text, result.failure_reason
@@ -854,14 +940,23 @@ async def execute_conversation_turn(
                 "当前任务继续执行，新的任务要求已保留在本轮消息中。" if blocked == "task_active"
                 else "本轮动作未执行，输入已保留。"
             ) + f"原因：{blocked}"
+            if visual and visual.visit:
+                result_text = {
+                    "approval_denied": "好的，这次没有出发。你还可以继续查看照片。",
+                    "permission_read_only": "当前是只读模式，我可以帮你翻看照片，还不能去现场复查。",
+                    "approval_closed": "这次复查没有得到确认，我没有出发。",
+                }.get(blocked, result_text)
         if kind == "task_complete" and run is None:
             kind, failure, result_text = "failed", completion_check(), "没有执行证据，无法确认任务完成。"
         if run is not None:
             with owner._run_lock:
                 if not owner._run_is_current(run):
                     raise asyncio.CancelledError
-                refusal = owner._completion_refusal(run) if kind == "task_complete" else None
-                if kind == "task_complete" and refusal:
+                claims_success = kind == "task_complete" or (
+                    run.motion_success and not run.persistent_task and kind != "failed" and not failure
+                )
+                refusal = owner._completion_refusal(run) if claims_success else None
+                if refusal:
                     kind, failure, result_text = "failed", refusal, f"任务未完成：{refusal}"
                 if run.persistent_task and ((not failure and kind != "failed") or bool(blocked)):
                     run.state = "running"
@@ -885,6 +980,8 @@ async def execute_conversation_turn(
             metadata = {"plan": result.plan}
         if result.metrics is not None:
             metadata = {**(metadata or {}), "model_metrics": result.metrics}
+        if focus:
+            metadata = {**(metadata or {}), "visual_focus": focus}
         finish_turn(
             "failed" if kind == "failed" else "completed", kind, result_text, model_items, failure,
             metadata=metadata,

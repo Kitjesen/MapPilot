@@ -333,12 +333,16 @@ impl MapIcp {
         let refine_count = refine_pts.len();
         let rough_opts = loop_options_for_normals(cfg.rough_map_resolution * 3.5);
         let refine_opts = loop_options_for_normals(cfg.refine_map_resolution * 5.0);
-        let (refine_kd, rough_prepared) = std::thread::scope(|s| {
+        let (refine_kd, rough_prepared, refine_prepared) = std::thread::scope(|s| {
             let kd_h = s.spawn(|| FlatKdTree::build(&refine_xyz, refine_count));
-            let rough = PreparedCloud::build(rough_pts, &rough_opts);
-            (kd_h.join().expect("refine kd build panicked"), rough)
+            let rough_h = s.spawn(|| PreparedCloud::build(rough_pts, &rough_opts));
+            let refine = PreparedCloud::build(refine_pts, &refine_opts);
+            (
+                kd_h.join().expect("refine kd build panicked"),
+                rough_h.join().expect("rough prepared build panicked"),
+                refine,
+            )
         });
-        let refine_prepared = PreparedCloud::build(refine_pts, &refine_opts);
 
         let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let target = Arc::new(TargetIndex {

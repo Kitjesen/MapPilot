@@ -32,7 +32,7 @@ class NavigationClient:
 
     def go(
         self, x: float, y: float, yaw: float | None = None, *,
-        z: float = 0.0, task_id: str | None = None, request_id: str | None = None,
+        z: float | None = None, task_id: str | None = None, request_id: str | None = None,
         acceptance_radius_m: float | None = None, max_speed_mps: float | None = None,
         client_id: str = "sdk",
     ) -> CommandResult:
@@ -43,7 +43,7 @@ class NavigationClient:
 
     def go_to_click(
         self, x: float, y: float, yaw: float | None = None, *,
-        z: float = 0.0, task_id: str | None = None, request_id: str | None = None,
+        z: float | None = None, task_id: str | None = None, request_id: str | None = None,
         acceptance_radius_m: float | None = None, max_speed_mps: float | None = None,
         client_id: str = "sdk",
     ) -> CommandResult:
@@ -53,14 +53,17 @@ class NavigationClient:
             client_id=client_id)
 
     def _goal(
-        self, path: str, x: float, y: float, yaw: float | None, *, z: float,
+        self, path: str, x: float, y: float, yaw: float | None, *, z: float | None,
         task_id: str | None, request_id: str | None, acceptance_radius_m: float | None,
         max_speed_mps: float | None, client_id: str,
     ) -> CommandResult:
         resolved_request_id = str(request_id or "").strip() or _new_request_id()
-        body = {"x": x, "y": y, "z": z, "yaw": yaw,
-                "request_id": resolved_request_id, "client_id": client_id}
+        body: dict[str, Any] = {
+            "x": x, "y": y, "yaw": yaw,
+            "request_id": resolved_request_id, "client_id": client_id,
+        }
         body.update({key: value for key, value in {
+            "z": z,
             "task_id": task_id, "acceptance_radius_m": acceptance_radius_m,
             "max_speed_mps": max_speed_mps,
         }.items() if value is not None})

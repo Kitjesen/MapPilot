@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod appearance;
 pub mod bpu_postprocess;
 pub mod byte_tracker;
 pub mod depth_grounding;
@@ -13,6 +14,7 @@ pub mod geometry;
 pub mod goals;
 pub mod image_ops;
 pub mod online_grid;
+pub mod patch_match;
 pub mod projection;
 pub mod scene_graph;
 pub mod semantic_mem;
@@ -62,6 +64,9 @@ fn lingtu_vision_core(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRes
     m.add_function(wrap_pyfunction!(image_ops::letterbox_nv12, m)?)?;
     m.add_function(wrap_pyfunction!(image_ops::letterbox_bgr_to_nv12, m)?)?;
     m.add_function(wrap_pyfunction!(image_ops::letterbox_bgr_to_nchw_f32, m)?)?;
+    m.add_function(wrap_pyfunction!(image_ops::extract_hue_proposals, m)?)?;
+    m.add_function(wrap_pyfunction!(image_ops::merge_proposals, m)?)?;
+    m.add_function(wrap_pyfunction!(image_ops::count_hues, m)?)?;
     m.add_function(wrap_pyfunction!(frontiers::extract_frontier_clusters, m)?)?;
     m.add_function(wrap_pyfunction!(frontiers::tsp_sort_order, m)?)?;
     m.add_function(wrap_pyfunction!(frontiers::score_frontiers_numeric, m)?)?;
@@ -71,6 +76,7 @@ fn lingtu_vision_core(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRes
     m.add_function(wrap_pyfunction!(scene_graph::dbscan_regions_3d, m)?)?;
     m.add_function(wrap_pyfunction!(scene_graph::compute_spatial_relations_3d, m)?)?;
     m.add_function(wrap_pyfunction!(scene_graph::compute_spatial_relations_objects, m)?)?;
+    m.add_function(wrap_pyfunction!(scene_graph::extract_frame_relations_3d, m)?)?;
     m.add_class::<scene_graph::PySpatialRelation>()?;
     m.add_function(wrap_pyfunction!(structural_mesh::build_structural_glb, m)?)?;
     m.add_function(wrap_pyfunction!(structural_mesh::build_structural_glb_from_pcd, m)?)?;
@@ -92,17 +98,31 @@ fn lingtu_vision_core(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRes
     m.add_function(wrap_pyfunction!(online_grid::online_grid_extract_frontiers, m)?)?;
     m.add_function(wrap_pyfunction!(online_grid::online_grid_plan_path, m)?)?;
     m.add_function(wrap_pyfunction!(online_grid::online_grid_render_map_bgr, m)?)?;
+    m.add_function(wrap_pyfunction!(depth_grounding::depth_patch_p25, m)?)?;
+    m.add_function(wrap_pyfunction!(depth_grounding::measure_surfaces, m)?)?;
     m.add_function(wrap_pyfunction!(depth_grounding::project_patch_world_points, m)?)?;
     m.add_function(wrap_pyfunction!(depth_grounding::project_visual_point_coords, m)?)?;
     m.add_function(wrap_pyfunction!(depth_grounding::project_bbox_target_coords, m)?)?;
+    m.add_function(wrap_pyfunction!(depth_grounding::project_view_candidates, m)?)?;
+    m.add_function(wrap_pyfunction!(depth_grounding::sample_surface_patches, m)?)?;
     m.add_function(wrap_pyfunction!(topdown_render::render_topdown_minimap, m)?)?;
     m.add_function(wrap_pyfunction!(topdown_render::render_semantic_topdown_map, m)?)?;
+    m.add_function(wrap_pyfunction!(topdown_render::annotate_som_bgr, m)?)?;
+    m.add_function(wrap_pyfunction!(topdown_render::render_frontier_collage, m)?)?;
+    m.add_class::<semantic_mem::SceneMemoryCore>()?;
     m.add_function(wrap_pyfunction!(semantic_mem::match_landmark_2d, m)?)?;
     m.add_function(wrap_pyfunction!(semantic_mem::cluster_room_nodes, m)?)?;
     m.add_function(wrap_pyfunction!(semantic_mem::nearest_visited_node, m)?)?;
     m.add_function(wrap_pyfunction!(semantic_mem::visited_node_metrics, m)?)?;
     m.add_function(wrap_pyfunction!(vector_search::cosine_top_k, m)?)?;
     m.add_function(wrap_pyfunction!(vector_search::vector_query_top_k, m)?)?;
+    m.add_function(wrap_pyfunction!(patch_match::patch_mnn_similarity, m)?)?;
+    m.add_function(wrap_pyfunction!(patch_match::patch_mnn_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(patch_match::score_nbv_ring, m)?)?;
+    m.add_function(wrap_pyfunction!(patch_match::score_frontiers_memory, m)?)?;
+    m.add_function(wrap_pyfunction!(appearance::extract_crop_appearance, m)?)?;
+    m.add_function(wrap_pyfunction!(appearance::extract_crop_appearances_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(appearance::extract_crop_features, m)?)?;
     Ok(())
 }
 

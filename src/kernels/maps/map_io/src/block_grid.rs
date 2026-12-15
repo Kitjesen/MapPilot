@@ -103,6 +103,8 @@ pub struct PersistentBlockGrid {
     config: LtMapBlockGridConfig,
     blocks: Vec<Block>,
     block_index: FastHashMap<BlockKey, usize>,
+    // Secondary (bx, by) -> block indices map for O(touched_blocks) column clears.
+    xy_blocks: FastHashMap<(i32, i32), Vec<usize>>,
     scratch_free_keys: Vec<CellKey>,
     scratch_new_blocks: FastHashSet<BlockKey>,
     frame_id: String,
@@ -299,6 +301,7 @@ impl PersistentBlockGrid {
             config,
             blocks: Vec::new(),
             block_index: fast_map_with_capacity(64),
+            xy_blocks: fast_map_with_capacity(64),
             scratch_free_keys: Vec::new(),
             scratch_new_blocks: fast_set_with_capacity(16),
             frame_id: "map".to_string(),
@@ -312,6 +315,7 @@ impl PersistentBlockGrid {
     pub fn reset(&mut self) {
         self.blocks.clear();
         self.block_index.clear();
+        self.xy_blocks.clear();
         self.live_cell_count = 0;
         self.generation += 1;
         self.last_stats = LtMapBlockGridStats::default();
@@ -411,6 +415,10 @@ impl PersistentBlockGrid {
                 live_count: 0,
             });
             self.block_index.insert(block_key, idx);
+            self.xy_blocks
+                .entry((block_key.x, block_key.y))
+                .or_default()
+                .push(idx);
             idx
         };
         let bs64 = block_size as i64;
@@ -721,51 +729,73 @@ impl PersistentBlockGrid {
         {
             return Err(MapError::invalid_arg("ClearColumns arguments are invalid"));
         }
-        let mut columns: FastHashSet<u64> = fast_set_with_capacity(column_count);
+        let bs = self.config.block_size;
+        let bsu = bs as usize;
+        let plane = bsu * bsu;
+        let cell_size = self.config.cell_size_m;
+
+        // Group unique requested (gx, gy) columns by (bx, by) so only matching block stacks are visited.
+        let mut seen_cols: FastHashSet<u64> = fast_set_with_capacity(column_count);
+        let mut by_block_xy: FastHashMap<(i32, i32), Vec<(usize, usize)>> =
+            fast_map_with_capacity(column_count.min(64));
         for i in 0..column_count {
             let x_m = columns_xy[i * 2];
             let y_m = columns_xy[i * 2 + 1];
             if !x_m.is_finite() || !y_m.is_finite() {
                 continue;
             }
-            let key = to_cell_key(x_m, y_m, 0.0, self.config.cell_size_m);
-            columns.insert(((key.x as u32 as u64) << 32) | (key.y as u32 as u64));
+            let key = to_cell_key(x_m, y_m, 0.0, cell_size);
+            let col_key = ((key.x as u32 as u64) << 32) | (key.y as u32 as u64);
+            if !seen_cols.insert(col_key) {
+                continue;
+            }
+            let bx = key.x.div_euclid(bs);
+            let by = key.y.div_euclid(bs);
+            let lx = (key.x - bx * bs) as usize;
+            let ly = (key.y - by * bs) as usize;
+            by_block_xy.entry((bx, by)).or_default().push((lx, ly));
         }
-        if columns.is_empty() {
+        if by_block_xy.is_empty() {
             return Ok(0);
         }
 
-        let bs = self.config.block_size;
-        let bsu = bs as usize;
-        let plane = bsu * bsu;
-        let cell_size = self.config.cell_size_m;
+        let gz_lo = ((min_z_m / cell_size).floor() as i64).saturating_sub(1);
+        let gz_hi = ((max_z_m / cell_size).ceil() as i64).saturating_add(1);
         let mut cleared = 0usize;
 
-        for block in &mut self.blocks {
-            if block.live_count == 0 {
+        for ((bx, by), local_cols) in by_block_xy {
+            let Some(block_indices) = self.xy_blocks.get(&(bx, by)) else {
                 continue;
-            }
-            let base_x = block.key.x * bs;
-            let base_y = block.key.y * bs;
-            let base_z = block.key.z * bs;
-            for offset in 0..block.occupied.len() {
-                if block.occupied[offset] == 0 {
+            };
+            for &b_idx in block_indices {
+                let block = &mut self.blocks[b_idx];
+                if block.live_count == 0 {
                     continue;
                 }
-                let lx = (offset % bsu) as i32;
-                let ly = ((offset / bsu) % bsu) as i32;
-                let lz = (offset / plane) as i32;
-                let gx = base_x + lx;
-                let gy = base_y + ly;
-                let gz = base_z + lz;
-                let center_z = (gz as f32 + 0.5) * cell_size;
-                let col_key = ((gx as u32 as u64) << 32) | (gy as u32 as u64);
-                if center_z >= min_z_m && center_z <= max_z_m && columns.contains(&col_key) {
-                    block.occupied[offset] = 0;
-                    block.cells[offset] = Cell::default();
-                    block.live_count -= 1;
-                    self.live_cell_count -= 1;
-                    cleared += 1;
+                let base_z = block.key.z as i64 * (bs as i64);
+                let top_z = base_z + (bs as i64) - 1;
+                if top_z < gz_lo || base_z > gz_hi {
+                    continue;
+                }
+                let lz_start = (gz_lo.max(base_z) - base_z) as usize;
+                let lz_end = (gz_hi.min(top_z) - base_z) as usize;
+                for lz in lz_start..=lz_end {
+                    let gz = (base_z as i32) + (lz as i32);
+                    let center_z = (gz as f32 + 0.5) * cell_size;
+                    if center_z < min_z_m || center_z > max_z_m {
+                        continue;
+                    }
+                    let z_off = lz * plane;
+                    for &(lx, ly) in &local_cols {
+                        let offset = z_off + ly * bsu + lx;
+                        if block.occupied[offset] != 0 {
+                            block.occupied[offset] = 0;
+                            block.cells[offset] = Cell::default();
+                            block.live_count -= 1;
+                            self.live_cell_count -= 1;
+                            cleared += 1;
+                        }
+                    }
                 }
             }
         }
@@ -829,11 +859,24 @@ impl PersistentBlockGrid {
             if self.blocks[i].live_count == 0 {
                 let removed_key = self.blocks[i].key;
                 self.block_index.remove(&removed_key);
+                if let Some(col_vec) = self.xy_blocks.get_mut(&(removed_key.x, removed_key.y)) {
+                    if let Some(pos) = col_vec.iter().position(|&idx| idx == i) {
+                        col_vec.swap_remove(pos);
+                    }
+                    if col_vec.is_empty() {
+                        self.xy_blocks.remove(&(removed_key.x, removed_key.y));
+                    }
+                }
                 let last_idx = self.blocks.len() - 1;
                 if i != last_idx {
                     self.blocks.swap(i, last_idx);
                     let moved_key = self.blocks[i].key;
                     self.block_index.insert(moved_key, i);
+                    if let Some(col_vec) = self.xy_blocks.get_mut(&(moved_key.x, moved_key.y)) {
+                        if let Some(slot) = col_vec.iter_mut().find(|&&mut idx| idx == last_idx) {
+                            *slot = i;
+                        }
+                    }
                 }
                 self.blocks.pop();
             } else {

@@ -145,10 +145,12 @@ export function createGo2Model(loadMesh: MeshLoader = loadGo2Glb): Go2Model {
   const start = { ...current }
   const target = { ...current }
 
+  const scratchQuat = new THREE.Quaternion()
   const applyAngle = (name: Go2JointName, angle: number) => {
     const joint = measuredJoints.get(name)!
+    if (typeof joint.frame.userData.jointAngle === 'number' && Math.abs(joint.frame.userData.jointAngle - angle) < 1e-5) return
     joint.frame.quaternion.copy(joint.origin)
-      .multiply(new THREE.Quaternion().setFromAxisAngle(joint.axis, angle))
+      .multiply(scratchQuat.setFromAxisAngle(joint.axis, angle))
     joint.frame.userData.jointAngle = angle
   }
 

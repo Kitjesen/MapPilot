@@ -1,18 +1,20 @@
-# Thunder V4 Locomotion Policy (`v0.0.13v m1001`, CTS MoE package)
+# Thunder V4 Locomotion Policy (`v0.0.14v m1001`, CTS MoE package)
 
 `thunderv4_cts_moe@1.0.0` is the only current Thunder controller package. The
 robot package's `defaults.controller` selects it; ordinary and stair sessions
-inherit that default. All use `policy/policy_locomotion_v0_0_13v_m1001.onnx` with
-`policy/policy_v0_0_13v_m1001_manifest.json` and the `thunderv4_cts_moe` adapter plugin.
+inherit that default. All use `policy/policy_locomotion_v0_0_14v_m1001.onnx` with
+`policy/policy_v0_0_14v_m1001_manifest.json` and the `thunderv4_cts_moe` adapter plugin.
 The `stairs_up` and `stairs_down` profile names are aliases of that same model
 for navigation requests. A YAML anchor declares the artifact and manifest once;
 these names do not select a different locomotion policy.
 
-The default model (`v0.0.13v m1001`) accepts `obs: N x 530` (ten 53-dim frames
-stacked frame-major, oldest first) and returns `actions: N x 16` (`position_scale=0.25`
-on legs, `velocity_scale=5.0` on wheels, `kp=[80,80,80,0]`, `kd=[2,2,2,0.5]`, symmetric
-joint torque limits `[120,120,120,25]` Nm). `CtsPolicy` selects the layout from the
-embedded `policy_contract=thunder_cts_moe_v1` metadata and stays compatible with the
+The default model (`v0.0.14v m1001`, RS04/RS02 48V motor physics) accepts `obs: N x 530`
+(ten 53-dim frames stacked frame-major, oldest first) and returns `actions: N x 16`
+(`position_scale=[0.125,0.25,0.25]` on `[hip,thigh,calf]`, `velocity_scale=5.0` on wheels,
+`kp=[90,90,90,0]`, `kd=[6.93,6.93,6.93,1.0]`, RS04 DCMotor envelope `120 Nm` plateau /
+`240 Nm` stall intercept / `20.94 rad/s` no-load speed, wheels `17 Nm`). `CtsPolicy`
+selects the layout from the embedded `policy_contract=thunder_cts_moe_v1` metadata and
+stays compatible with `policy/policy_locomotion_v0_0_13v_m1001.onnx` as well as the
 previous dual-input `policy/policy_cts_moe_v39_61128.onnx` (`history: N x 530` +
 `single_obs: N x 53`, term-major). Do not substitute the older 53-value or 285-value
 policy runner.

@@ -454,6 +454,11 @@ impl ProgressChecker {
         false
     }
 
+    pub(crate) fn moved_from(&self, from: [f64; 3], pos: [f64; 3]) -> bool {
+        (pos[0] - from[0]).hypot(pos[1] - from[1]).hypot(pos[2] - from[2])
+            >= self.cfg.progress_dist_m
+    }
+
     /// Advance the physical progress watchdog for one control tick.
     #[allow(clippy::too_many_arguments)]
     pub fn update(
@@ -465,6 +470,32 @@ impl ProgressChecker {
         now_s: f64,
         corridor_dynamic_blocking: bool,
         wall_to_wall_blocked: bool,
+    ) -> ProgressStatus {
+        self.update_scaled(
+            pos,
+            yaw,
+            yaw_err,
+            physical_speed_mps,
+            now_s,
+            corridor_dynamic_blocking,
+            wall_to_wall_blocked,
+            1.0,
+        )
+    }
+
+    /// Advance the physical progress watchdog using 3D displacement and an optional
+    /// stall-timeout scale (`[1.0, 4.0]`) for slow speed caps and stair climbing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_scaled(
+        &mut self,
+        pos: [f64; 3],
+        yaw: f64,
+        yaw_err: f64,
+        physical_speed_mps: f64,
+        now_s: f64,
+        corridor_dynamic_blocking: bool,
+        wall_to_wall_blocked: bool,
+        timeout_scale: f64,
     ) -> ProgressStatus {
         if !finite3(pos) || !yaw.is_finite() || !now_s.is_finite() {
             return if self.stalled_since_s.is_some() {
@@ -493,7 +524,7 @@ impl ProgressChecker {
         self.last_t = Some(now_s);
 
         let anchor = self.anchor_pos.unwrap();
-        let moved_physically = (pos[0] - anchor[0]).hypot(pos[1] - anchor[1]) >= self.cfg.progress_dist_m;
+        let moved_physically = self.moved_from(anchor, pos);
         let yaw_improved = (self.anchor_yaw_err > self.cfg.yaw_progress_min_err_rad
             && (self.anchor_yaw_err - abs_yaw_err) >= self.cfg.progress_yaw_rad)
             || (abs_yaw_err > 1.8
@@ -515,10 +546,15 @@ impl ProgressChecker {
         }
 
         let elapsed_s = (now_s - self.anchor_t).max(0.0);
+        let scale = if timeout_scale.is_finite() {
+            timeout_scale.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
         let timeout_s = if wall_to_wall_blocked && speed < self.cfg.dead_end_speed_mps {
             self.cfg.dead_end_timeout_s
         } else {
-            self.cfg.stall_timeout_s
+            self.cfg.stall_timeout_s * scale
         };
 
         if elapsed_s >= timeout_s {
@@ -1289,6 +1325,31 @@ mod tests {
         assert_eq!(
             CorridorDynamicFilter::count_blocking_view(pos, yaw, &ref_path, &view, 3.0, 0.85),
             1
+        );
+    }
+
+    // 3D stair Z displacement counts as progress and timeout_scale extends slow/stair patience.
+    #[test]
+    fn progress_checker_3d_and_scaled() {
+        let mut pc = ProgressChecker::default();
+        assert_eq!(pc.update([0.0, 0.0, 0.0], 0.0, 0.0, 0.2, 0.0, false, false), ProgressStatus::Progressing);
+        // Pure vertical climb >= progress_dist_m (0.16 m) re-anchors and prevents stalling past 2.0 s.
+        assert_eq!(pc.update([0.0, 0.0, 0.20], 0.0, 0.0, 0.2, 1.5, false, false), ProgressStatus::Progressing);
+        assert_eq!(pc.update([0.0, 0.0, 0.20], 0.0, 0.0, 0.2, 3.0, false, false), ProgressStatus::Progressing);
+
+        let mut pc_slow = ProgressChecker::default();
+        assert_eq!(
+            pc_slow.update_scaled([0.0, 0.0, 0.0], 0.0, 0.0, 0.1, 0.0, false, false, 2.0),
+            ProgressStatus::Progressing
+        );
+        // Default stall_timeout_s is 2.0 s; 2x scale holds until 4.0 s.
+        assert_eq!(
+            pc_slow.update_scaled([0.0, 0.0, 0.0], 0.0, 0.0, 0.1, 3.0, false, false, 2.0),
+            ProgressStatus::Progressing
+        );
+        assert_eq!(
+            pc_slow.update_scaled([0.0, 0.0, 0.0], 0.0, 0.0, 0.1, 4.2, false, false, 2.0),
+            ProgressStatus::Stalled
         );
     }
 }

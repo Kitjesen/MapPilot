@@ -1,4 +1,5 @@
 import { dashboardFetch } from './observationMode.ts'
+import { invalidateCoalesced } from './api.ts'
 import type { LocalizationInitialPose } from './localizationInitialPose.ts'
 import { text, type Locale } from '../i18n.ts'
 import type { ControlOwnerKind, ControlStateSnapshot, SSEState } from '../types/index.ts'
@@ -249,8 +250,20 @@ async function modeFetch<T>(path: string, body?: object): Promise<T> {
 
 export const fetchModeStatus = () => modeFetch<ModeSnapshot>('')
 
-export const submitModeSwitch = (request: ModeSwitchRequest) =>
-  modeFetch<ModeSnapshot & { ok: boolean }>('/switch', request)
+export const submitModeSwitch = async (request: ModeSwitchRequest) => {
+  invalidateCoalesced('mapList', 'bootstrap')
+  try {
+    return await modeFetch<ModeSnapshot & { ok: boolean }>('/switch', request)
+  } finally {
+    invalidateCoalesced('mapList', 'bootstrap')
+  }
+}
 
-export const submitModeStop = (reason = 'operator_stop') =>
-  modeFetch<ModeSnapshot & { ok: boolean }>('/stop', { reason })
+export const submitModeStop = async (reason = 'operator_stop') => {
+  invalidateCoalesced('mapList', 'bootstrap')
+  try {
+    return await modeFetch<ModeSnapshot & { ok: boolean }>('/stop', { reason })
+  } finally {
+    invalidateCoalesced('mapList', 'bootstrap')
+  }
+}

@@ -13,6 +13,21 @@ use serde_json::json;
 use crate::http_util::{error_response, json_response, OptionalJsonBody};
 use crate::state::GatewayState;
 
+fn spawn_async_explore_stop(
+    state: &Arc<GatewayState>,
+    target: Option<(String, String)>,
+    reason: &str,
+) {
+    let Some((run_id, product_session_id)) = target else {
+        return;
+    };
+    let backend = Arc::clone(&state.backend);
+    let reason_owned = reason.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _ = backend.send_explore_stop(&run_id, &product_session_id, &reason_owned);
+    });
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct EstopRequest {
     #[serde(default)]
@@ -82,31 +97,31 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
     }
     state.yunzhuo.notify_wake();
 
+    let explore_target = state.active_explore_identity();
     let backend = Arc::clone(&state.backend);
     let reason_owned = reason.to_owned();
+    // Send and await navd E-STOP first so neither Follow cancel nor Explore stop can delay braking.
     let backend_res = tokio::task::spawn_blocking(move || {
+        let _ = backend.send_operator_sample(
+            "gateway-estop",
+            1,
+            1,
+            0.0,
+            0.0,
+            0.0,
+            false,
+            false,
+            100,
+        );
         backend.send_nav_simple(enums::NavigationCommandKind::ESTOP, "", &reason_owned)
     })
     .await;
 
-    // Cancel secondary tasks asynchronously after ESTOP has been dispatched to navd
-    // so an unresponsive explore daemon or follow cleanup never delays emergency braking.
-    let exp_backend = Arc::clone(&state.backend);
-    let exp_reason = reason.to_owned();
-    let exp_run_id = state.telemetry.read().exploration.run_id.clone();
-    let exp_sess_id = state.product_session_id.clone();
-    tokio::task::spawn_blocking(move || {
-        let _ = exp_backend.send_explore_command(
-            enums::ExplorationCommandKind::STOP,
-            &exp_run_id,
-            &exp_sess_id,
-            "",
-            "",
-            &exp_reason,
-        );
-    });
+    // Cancel secondary tasks after ESTOP has been dispatched to navd so an unresponsive
+    // explore daemon or follow cleanup never delays emergency braking.
     let _ = state.follow.cancel_for_estop(reason).await;
     state.mode_controller.clear_follow_lease();
+    spawn_async_explore_stop(state, explore_target, reason);
 
     match backend_res {
         Ok(Ok(outcome)) if outcome.accepted => {
@@ -246,27 +261,26 @@ pub async fn post_stop(
     OptionalJsonBody(req): OptionalJsonBody<StopRequest>,
 ) -> Response {
     let reason = req.reason.unwrap_or_else(|| "operator stop".to_owned());
+    let explore_target = state.active_explore_identity();
     let backend = Arc::clone(&state.backend);
     let reason_owned = reason.clone();
+    // Dispatch navd STOP first before cancelling Follow or switching standby mode.
     let res = tokio::task::spawn_blocking(move || {
+        let _ = backend.send_operator_sample(
+            "gateway-stop",
+            1,
+            1,
+            0.0,
+            0.0,
+            0.0,
+            false,
+            false,
+            150,
+        );
         backend.send_nav_simple(enums::NavigationCommandKind::STOP, "", &reason_owned)
     })
     .await;
 
-    let exp_backend = Arc::clone(&state.backend);
-    let exp_reason = reason.clone();
-    let exp_run_id = state.telemetry.read().exploration.run_id.clone();
-    let exp_sess_id = state.product_session_id.clone();
-    tokio::task::spawn_blocking(move || {
-        let _ = exp_backend.send_explore_command(
-            enums::ExplorationCommandKind::STOP,
-            &exp_run_id,
-            &exp_sess_id,
-            "",
-            "",
-            &exp_reason,
-        );
-    });
     if let Some((active_id, active_sess)) = state.follow.active_follow_ref() {
         let _ = state
             .follow
@@ -280,6 +294,7 @@ pub async fn post_stop(
         let _ = state.follow.stop_servo("", &state.session_id).await;
         state.mode_controller.clear_follow_lease();
     }
+    spawn_async_explore_stop(&state, explore_target, &reason);
 
     match res {
         Ok(Ok(outcome)) if outcome.accepted => {

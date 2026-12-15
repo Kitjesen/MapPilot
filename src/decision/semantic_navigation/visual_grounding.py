@@ -105,14 +105,11 @@ def map_affordance_to_candidate(
         return None
     u_norm, v_norm = affordance_point
     w, h = max(1, int(image_size[0])), max(1, int(image_size[1]))
-    in_view = [cand for cand in candidates if cand.pixel_uv is not None]
+    in_view = [(cand, cand.pixel_uv) for cand in candidates if cand.pixel_uv is not None]
     if in_view:
         px_u = u_norm * 0.001 * w
         px_v = v_norm * 0.001 * h
-        return min(
-            in_view,
-            key=lambda cand: math.hypot(cand.pixel_uv[0] - px_u, cand.pixel_uv[1] - px_v),
-        )
+        return min(in_view, key=lambda pair: math.hypot(pair[1][0] - px_u, pair[1][1] - px_v))[0]
     target_bearing_deg = (500.0 - u_norm) * 0.06
     return min(
         candidates,
@@ -130,6 +127,53 @@ def project_native_view_candidates(
 ) -> list[VisualSearchCandidate]:
     """Label top native 3D semantic view candidates and project visible ones onto camera pixels."""
     rx, ry, rz, ryaw = _pose_tuple(robot_pose)
+    cands = list(candidates)[: max(1, int(max_candidates))]
+    if not cands:
+        return []
+    rust_fn = _rk.get_vision_fn("project_view_candidates")
+    if rust_fn is not None:
+        raw_vals = np.asarray(
+            [
+                (
+                    float(raw["x"]),
+                    float(raw["y"]),
+                    float(raw.get("z", rz)),
+                    float(raw.get("yaw", 0.0)),
+                    float(raw.get("route_cost_m", math.hypot(float(raw["x"]) - rx, float(raw["y"]) - ry))),
+                    float(raw.get("score", 0.0)),
+                    float(raw.get("semantic_value", 0.0) or 0.0),
+                )
+                for raw in cands
+            ],
+            dtype=np.float64,
+        )
+        cell_counts = [int(raw.get("visible_cells", 0)) for raw in cands]
+        mat = np.asarray(map_from_camera, dtype=np.float64) if map_from_camera is not None else None
+        intr_tuple = (
+            (
+                float(intrinsics.fx),
+                float(intrinsics.fy),
+                float(intrinsics.cx),
+                float(intrinsics.cy),
+                float(intrinsics.width),
+                float(intrinsics.height),
+            )
+            if intrinsics is not None
+            else None
+        )
+        rows = rust_fn(
+            raw_vals,
+            cell_counts,
+            rx,
+            ry,
+            rz,
+            ryaw,
+            mat,
+            intr_tuple,
+            max(1, int(max_candidates)),
+        )
+        return [VisualSearchCandidate(*row) for row in rows]
+
     cam_from_map: np.ndarray | None = None
     if map_from_camera is not None:
         mat = np.asarray(map_from_camera, dtype=np.float64)
@@ -140,7 +184,7 @@ def project_native_view_candidates(
                 cam_from_map = None
 
     raw_items: list[tuple[float, float, float, float, float, int, float, float, str, tuple[int, int] | None, float]] = []
-    for raw in list(candidates)[: max(1, int(max_candidates))]:
+    for raw in cands:
         cx = float(raw["x"])
         cy = float(raw["y"])
         cz = float(raw.get("z", rz))
@@ -164,9 +208,8 @@ def project_native_view_candidates(
 
         raw_items.append((cx, cy, cz, cyaw, route_cost_m, visible_cells, score, bearing_deg, compass, pixel_uv, sem_val))
 
-    in_view = sorted((item for item in raw_items if item[9] is not None), key=lambda item: item[9][0])
-    off_screen = sorted((item for item in raw_items if item[9] is None), key=lambda item: abs(item[7]))
-    ordered = in_view + off_screen
+    # Visible views run left to right, followed by off-screen views in bearing order.
+    ordered = sorted(raw_items, key=lambda item: (0, item[9][0]) if item[9] is not None else (1, abs(item[7])))
 
     return [
         VisualSearchCandidate(
@@ -196,6 +239,28 @@ def annotate_view_candidates_som(
     status_text: str = "",
 ) -> np.ndarray:
     """Overlay Set-of-Mark viewpoint badges and 0..1000 pointing ticks onto a BGR frame."""
+    ascii_inst = "".join(ch if 32 <= ord(ch) < 127 else "" for ch in instruction).strip()
+    ascii_status = "".join(ch if 32 <= ord(ch) < 127 else "" for ch in status_text).strip() if status_text else ""
+    header = (
+        f"Step {step_idx}"
+        + (f" | {ascii_inst}" if ascii_inst else "")
+        + (f" | {ascii_status}" if ascii_status else "")
+    )[:72]
+    rust_fn = _rk.get_vision_fn("annotate_som_bgr")
+    if rust_fn is not None:
+        in_uv = [
+            (int(c.pixel_uv[0]), int(c.pixel_uv[1]), c.label, float(c.route_cost_m))
+            for c in candidates
+            if c.pixel_uv is not None
+        ]
+        off_screen = [
+            (float(c.rel_bearing_deg), c.label, float(c.route_cost_m))
+            for c in candidates
+            if c.pixel_uv is None
+        ]
+        annotated: np.ndarray = rust_fn(np.ascontiguousarray(bgr, dtype=np.uint8), in_uv, off_screen, header)
+        return annotated
+
     canvas = bgr.copy()
     h, w = canvas.shape[:2]
 
@@ -234,15 +299,8 @@ def annotate_view_candidates_som(
         cv2.rectangle(canvas, (max(8, w - 194), y - 13), (w - 6, y + 4), (20, 24, 30), -1)
         cv2.putText(canvas, txt, (max(10, w - 190), y), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (130, 230, 255), 1)
 
-    ascii_inst = "".join(ch if 32 <= ord(ch) < 127 else "" for ch in instruction).strip()
-    ascii_status = "".join(ch if 32 <= ord(ch) < 127 else "" for ch in status_text).strip() if status_text else ""
-    header = (
-        f"Step {step_idx}"
-        + (f" | {ascii_inst}" if ascii_inst else "")
-        + (f" | {ascii_status}" if ascii_status else "")
-    )
     cv2.rectangle(canvas, (0, 0), (w, 28), (18, 22, 26), -1)
-    cv2.putText(canvas, header[:72], (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (240, 244, 248), 1)
+    cv2.putText(canvas, header, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (240, 244, 248), 1)
     return canvas
 
 
@@ -403,6 +461,41 @@ def render_frontier_snapshots(
     """Build a labeled collage of the best historical frames looking toward frontier candidates."""
     if not candidates or not snapshots:
         return None
+    rust_fn = _rk.get_vision_fn("render_frontier_collage")
+    if rust_fn is not None:
+        cand_slice = list(candidates)[: max(1, int(max_tiles))]
+        valid_snaps = [
+            (
+                bgr,
+                float(_snap_attr(s, "x")),
+                float(_snap_attr(s, "y")),
+                float(_snap_attr(s, "yaw")),
+                str(_snap_attr(s, "note", "") or "").strip(),
+            )
+            for s in snapshots
+            if (bgr := _snap_attr(s, "bgr")) is not None and getattr(bgr, "size", 0) > 0
+        ]
+        if not valid_snaps:
+            return None
+        cand_xy = np.asarray([(float(c.x), float(c.y)) for c in cand_slice], dtype=np.float64)
+        cand_labels = [c.label for c in cand_slice]
+        cand_costs = [float(c.route_cost_m) for c in cand_slice]
+        cand_sems = [float(c.semantic_value) for c in cand_slice]
+        snap_xyyaw = np.asarray([(x, y, yaw) for _, x, y, yaw, _ in valid_snaps], dtype=np.float64)
+        snap_bgrs = [b for b, _, _, _, _ in valid_snaps]
+        snap_notes = [n for _, _, _, _, n in valid_snaps]
+        collage: np.ndarray | None = rust_fn(
+            cand_xy,
+            cand_labels,
+            cand_costs,
+            cand_sems,
+            snap_xyyaw,
+            snap_bgrs,
+            snap_notes,
+            float(fov_deg),
+            max(1, int(max_tiles)),
+        )
+        return collage
     half_fov_rad = math.radians(max(20.0, float(fov_deg)) * 0.48)
     tan_half = max(0.1, math.tan(math.radians(max(20.0, float(fov_deg)) * 0.5)))
     tw, th = 240, 180
@@ -437,7 +530,7 @@ def render_frontier_snapshots(
             continue
 
         snap_bgr = _snap_attr(best_snap, "bgr")
-        tile = cv2.resize(snap_bgr, (tw, th), interpolation=cv2.INTER_AREA)
+        tile = cv2.resize(snap_bgr, (tw, th), interpolation=cv2.INTER_LINEAR)
         u_px = int(np.clip(tw * 0.5 - tw * 0.5 * math.tan(best_ang) / tan_half, 14.0, tw - 14.0))
         y_mark = int(round(th * 0.56))
         cv2.circle(tile, (u_px, y_mark), 13, (20, 20, 20), -1, cv2.LINE_AA)
@@ -480,9 +573,11 @@ def visual_search_messages(
     critic_notes: Sequence[str] = (),
     topdown_bgr: np.ndarray | None = None,
     frontier_collage_bgr: np.ndarray | None = None,
+    som_b64: str | None = None,
+    reference_url: str = "",
 ) -> list[dict[str, Any]]:
     """Build multimodal VLM messages for open-vocabulary semantic navigation and candidate ranking."""
-    som_b64 = encode_image_b64(som_bgr)
+    som_b64 = som_b64 if som_b64 else encode_image_b64(som_bgr)
     if not som_b64:
         raise ValueError("visual search SoM image encoding failed")
     rx, ry, _rz, ryaw = _pose_tuple(robot_pose)
@@ -564,6 +659,15 @@ def visual_search_messages(
                 "type": "image_url",
                 "image_url": {"url": f"data:image/jpeg;base64,{fc_b64}", "detail": "high"},
             })
+    if reference_url:
+        content.extend([
+            {"type": "text", "text": (
+                "Selected object (HISTORICAL crop). Look for this specific item using its visible details. "
+                "Its side in the old photo may have changed. Only point in the next LIVE image. "
+                "Do not choose arbitrarily between indistinguishable objects."
+            )},
+            {"type": "image_url", "image_url": {"url": reference_url, "detail": "high"}},
+        ])
     content.append({"type": "text", "text": summary + "\nCurrent Set-of-Mark camera view (set target_visible=true and object_point ONLY if the target is clearly visible in THIS live view):"})
     content.append(
         {
@@ -655,6 +759,7 @@ def _project_patch_world_points(
     mat: np.ndarray,
     min_depth: float,
     max_depth: float,
+    depth_scale: float = 1.0,
 ) -> np.ndarray:
     if (
         depth_f32 is None
@@ -677,6 +782,7 @@ def _project_patch_world_points(
         mat,
         float(min_depth),
         float(max_depth),
+        depth_scale=float(depth_scale),
     )
 
 
@@ -694,6 +800,7 @@ def project_visual_point_to_target(
     min_z: float | None = None,
     max_z: float | None = None,
     max_depth_iqr_m: float | None = 0.85,
+    depth_scale: float = 1.0,
 ) -> tuple[ObjectTarget, tuple[int, int, int, int]] | None:
     """Back-project normalized [0, 1000] image coords to a map-frame ObjectTarget and image bbox."""
     if (
@@ -722,6 +829,7 @@ def project_visual_point_to_target(
         min_z=None if min_z is None else float(min_z),
         max_z=None if max_z is None else float(max_z),
         max_depth_iqr_m=None if max_depth_iqr_m is None else float(max_depth_iqr_m),
+        depth_scale=float(depth_scale),
     )
     if res is None:
         return None
@@ -746,6 +854,7 @@ def project_bbox_to_target(
     max_depth: float = 20.0,
     min_z: float | None = None,
     max_z: float | None = None,
+    depth_scale: float = 1.0,
 ) -> tuple[ObjectTarget, tuple[int, int, int, int]] | None:
     """Back-project foreground depth cluster inside a 2D bbox into a map-frame ObjectTarget."""
     if (
@@ -776,6 +885,7 @@ def project_bbox_to_target(
         max_depth=float(max_depth),
         min_z=None if min_z is None else float(min_z),
         max_z=None if max_z is None else float(max_z),
+        depth_scale=float(depth_scale),
     )
     if res is None:
         return None
@@ -791,9 +901,10 @@ def project_bbox_to_target(
 def project_target_to_bbox(
     target_xyz: Sequence[float],
     map_from_camera: np.ndarray,
-    intrinsics: CameraIntrinsics,
+    intrinsics: CameraIntrinsics | None,
     *,
     half_extent_m: float = 0.8,
+    detections: Sequence[tuple[int, int, int, int]] = (),
 ) -> tuple[int, int, int, int] | None:
     """Re-project a 3D map-frame hypothesis into current camera pixels for fresh verification."""
     if intrinsics is None or intrinsics.fx <= 0.0 or intrinsics.fy <= 0.0:
@@ -817,6 +928,10 @@ def project_target_to_bbox(
 
     cu = int(round(intrinsics.fx * pt_cam[0] / pt_cam[2] + intrinsics.cx))
     cv = int(round(intrinsics.fy * pt_cam[1] / pt_cam[2] + intrinsics.cy))
+    if detections:
+        # A projected window can cover several nearby instances, or the entire frame.
+        covering = [box for box in detections if box[0] <= cu < box[2] and box[1] <= cv < box[3]]
+        return covering[0] if len(covering) == 1 else None
     hw = max(36, int(round(intrinsics.fx * float(half_extent_m) / pt_cam[2])))
     hh = max(36, int(round(intrinsics.fy * float(half_extent_m) / pt_cam[2])))
     x0 = max(0, cu - hw)

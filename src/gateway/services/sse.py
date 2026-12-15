@@ -9,7 +9,14 @@ import time
 import weakref
 from typing import Any, Callable
 
-from gateway.services.traffic import SSE_LATEST_STATE_TYPES, normalize_sse_event, put_bounded, put_latest
+from gateway.services.traffic import (
+    SSE_LATEST_STATE_TYPES,
+    BroadcastEvent,
+    LatestStateQueue,
+    normalize_sse_event,
+    put_bounded,
+    put_latest,
+)
 
 
 def _elevation_layer(event: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -273,13 +280,32 @@ def push_event(gw: Any, event: dict) -> None:
                 record_delivery(gw, dropped, depth)
 
         try:
+            shared_full: BroadcastEvent | None = None
+            shared_stripped: BroadcastEvent | None = None
             for q, loop, include_elevation_payload, reliable_seq in subscribers:
-                subscriber_payload = _event_for_subscriber(
-                    dict(payload),
-                    include_elevation_payload=include_elevation_payload,
-                )
                 if reliable_seq is not None:
+                    subscriber_payload = _event_for_subscriber(
+                        dict(payload),
+                        include_elevation_payload=include_elevation_payload,
+                    )
                     subscriber_payload["reliable_seq"] = reliable_seq
+                elif include_elevation_payload:
+                    if shared_full is None:
+                        shared_full = BroadcastEvent(payload)
+                    subscriber_payload = shared_full
+                else:
+                    if shared_stripped is None:
+                        filtered = _event_for_subscriber(
+                            payload,
+                            include_elevation_payload=False,
+                        )
+                        if filtered is payload:
+                            if shared_full is None:
+                                shared_full = BroadcastEvent(payload)
+                            shared_stripped = shared_full
+                        else:
+                            shared_stripped = BroadcastEvent(filtered)
+                    subscriber_payload = shared_stripped
                 call_queue_put_latest(q, subscriber_payload, loop, _record)
         finally:
             in_lock = False
@@ -291,7 +317,7 @@ def subscribe_with_event_id(
     event_types: set[str] | None = None,
     include_elevation_payload: bool = False,
 ) -> tuple[asyncio.Queue, int]:
-    q: asyncio.Queue = asyncio.Queue(maxsize=gw._sse_queue_maxsize)
+    q: asyncio.Queue = LatestStateQueue(maxsize=gw._sse_queue_maxsize)
     loop = running_loop_or_none()
     with gw._sse_lock:
         gw._sse_event_seq += 1
@@ -325,7 +351,7 @@ def subscribe(
     event_types: set[str] | None = None,
     include_elevation_payload: bool = False,
 ) -> asyncio.Queue:
-    q: asyncio.Queue = asyncio.Queue(maxsize=gw._sse_queue_maxsize)
+    q: asyncio.Queue = LatestStateQueue(maxsize=gw._sse_queue_maxsize)
     loop = running_loop_or_none()
     with gw._sse_lock:
         gw._sse_queues.append(q)

@@ -45,8 +45,11 @@ class BeliefPropagationMixin:
             oid: obj.existence_prob for oid, obj in self._objects.items()
         }
 
+        # Precompute spatial neighbor graph and decay weights once outside the BP loop.
+        lateral_edges = self._build_lateral_edges()
+
         for iteration in range(BP_MAX_ITERATIONS):
-            self._bp_phase_lateral()
+            self._bp_phase_lateral(lateral_edges)
 
             for obj in self._objects.values():
                 obj._update_credibility()
@@ -67,12 +70,12 @@ class BeliefPropagationMixin:
                 logger.debug("Belief propagation converged at iteration %d (delta=%.6f)", iteration, max_delta)
                 break
 
-    def _bp_phase_lateral(self) -> None:
-        """Boost belief alpha of nearby lower-credibility objects from high-credibility neighbors."""
+    def _build_lateral_edges(self) -> list[tuple[object, object, float]]:
+        """Build spatially nearby object pairs with precomputed lateral decay weights."""
         obj_list = list(self._objects.values())
         n = len(obj_list)
         if n < 2:
-            return
+            return []
 
         positions = np.array([o.position[:2] for o in obj_list], dtype=np.float64)
         denom = max(BP_LATERAL_DECAY * RELATION_NEAR_THRESHOLD, 0.1)
@@ -85,26 +88,33 @@ class BeliefPropagationMixin:
             except ImportError:
                 diffs = positions[:, None, :] - positions[None, :, :]
                 dists = np.linalg.norm(diffs, axis=2)
-                ii, jj = np.where((dists < RELATION_NEAR_THRESHOLD) & (dists > 0))
-                pairs = {(int(min(a, b)), int(max(a, b))) for a, b in zip(ii, jj)}
+                ii, jj = np.where(np.triu((dists < RELATION_NEAR_THRESHOLD) & (dists > 0), k=1))
+                pairs = list(zip(ii.tolist(), jj.tolist()))
         else:
-            pairs = [
-                (i, j)
-                for i in range(n)
-                for j in range(i + 1, n)
-                if float(np.linalg.norm(positions[i] - positions[j])) < RELATION_NEAR_THRESHOLD
-            ]
+            diffs = positions[:, None, :] - positions[None, :, :]
+            sq = diffs[:, :, 0] * diffs[:, :, 0] + diffs[:, :, 1] * diffs[:, :, 1]
+            ii, jj = np.where(np.triu(sq < RELATION_NEAR_THRESHOLD * RELATION_NEAR_THRESHOLD, k=1))
+            pairs = list(zip(ii.tolist(), jj.tolist()))
 
+        edges: list[tuple[object, object, float]] = []
         for i, j in pairs:
-            o1, o2 = obj_list[i], obj_list[j]
-            dist = float(np.linalg.norm(positions[i] - positions[j]))
-            decay = math.exp(-dist / denom)
+            dx = float(positions[i, 0] - positions[j, 0])
+            dy = float(positions[i, 1] - positions[j, 1])
+            dist = math.hypot(dx, dy)
+            edges.append((obj_list[i], obj_list[j], BELIEF_LATERAL_SHARE * math.exp(-dist / denom)))
+        return edges
+
+    def _bp_phase_lateral(self, edges: list[tuple[object, object, float]] | None = None) -> None:
+        """Boost belief alpha of nearby lower-credibility objects from high-credibility neighbors."""
+        if edges is None:
+            edges = self._build_lateral_edges()
+        for o1, o2, weight in edges:
             if o2.credibility > o1.credibility + 0.1:
-                delta = BELIEF_LATERAL_SHARE * decay * (o2.credibility - 0.5)
+                delta = weight * (o2.credibility - 0.5)
                 if delta > 0.0:
                     o1.belief_alpha += delta
             elif o1.credibility > o2.credibility + 0.1:
-                delta = BELIEF_LATERAL_SHARE * decay * (o1.credibility - 0.5)
+                delta = weight * (o1.credibility - 0.5)
                 if delta > 0.0:
                     o2.belief_alpha += delta
 

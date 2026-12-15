@@ -24,6 +24,7 @@ class GoalExecution:
     cancel_request_id: str = ""
     target: ObjectTarget | None = None
     verification: TargetVerification | None = None
+    attempt_id: str = ""
 
     def to_dict(self) -> dict:
         return {

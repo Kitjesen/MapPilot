@@ -59,22 +59,9 @@ pub async fn sse_events(
                 ev = sub.recv() => {
                     match ev {
                         Ok(ev) => {
-                            let event_type = if ev.event == "state" {
-                                "snapshot"
-                            } else {
-                                ev.event.as_str()
-                            };
-                            let envelope = json!({
-                                "type": event_type,
-                                "schema_version": 1,
-                                "event_id": ev.seq,
-                                "seq": ev.seq,
-                                "ts": unix_now_s(),
-                                "data": ev.data,
-                            });
                             let sse = Event::default()
                                 .id(ev.seq.to_string())
-                                .data(envelope.to_string());
+                                .data(ev.sse_json.as_ref());
                             if tx.send(Ok(sse)).await.is_err() {
                                 break;
                             }
@@ -116,17 +103,7 @@ async fn handle_events_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgrade
             ev = sub.recv() => {
                 match ev {
                     Ok(item) => {
-                        let event_type = if item.event == "state" {
-                            "snapshot"
-                        } else {
-                            item.event.as_str()
-                        };
-                        let msg = json!({
-                            "type": event_type,
-                            "seq": item.seq,
-                            "data": item.data,
-                        }).to_string();
-                        if writer.send_text(&msg).await.is_err() {
+                        if writer.send_text(&item.ws_json).await.is_err() {
                             break;
                         }
                     }
@@ -181,34 +158,45 @@ pub async fn ws_camera(State(state): State<Arc<GatewayState>>, req: Request) -> 
 async fn handle_camera_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgraded>>) {
     state.inc_ws_connections();
     let (mut reader, mut writer) = ws.split();
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut sub = state.camera_tx.subscribe();
+    state.ensure_camera_pump();
     let mut last_sent: Option<bytes::Bytes> = None;
+
+    let initial_frame = state.telemetry.read().camera.latest_jpeg.clone();
+    if let Some(cached) = initial_frame {
+        if !cached.is_empty() {
+            if writer.send_binary(&cached).await.is_err() {
+                state.dec_ws_connections();
+                return;
+            }
+            last_sent = Some(cached);
+        }
+    }
 
     loop {
         tokio::select! {
-            _ = tick.tick() => {
-                let backend = Arc::clone(&state.backend);
-                let live = tokio::task::spawn_blocking(move || backend.read_camera_jpeg())
-                    .await
-                    .ok()
-                    .flatten();
-                let next_frame = if let Some((bytes, w, h)) = live {
-                    let b = bytes::Bytes::from(bytes);
-                    let mut tel = state.telemetry.write();
-                    tel.camera.latest_jpeg = Some(b.clone());
-                    tel.camera.width = w;
-                    tel.camera.height = h;
-                    Some(b)
-                } else {
-                    state.telemetry.read().camera.latest_jpeg.clone()
-                };
-                if let Some(frame) = next_frame {
-                    if !frame.is_empty() && last_sent.as_ref() != Some(&frame) {
-                        if writer.send_binary(&frame).await.is_err() {
-                            break;
+            pkt = sub.recv() => {
+                match pkt {
+                    Ok(frame) => {
+                        if !frame.is_empty() && last_sent.as_ref() != Some(&frame) {
+                            if writer.send_binary(&frame).await.is_err() {
+                                break;
+                            }
+                            last_sent = Some(frame);
                         }
-                        last_sent = Some(frame);
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let latest = state.telemetry.read().camera.latest_jpeg.clone();
+                        if let Some(frame) = latest {
+                            if !frame.is_empty() && last_sent.as_ref() != Some(&frame) {
+                                if writer.send_binary(&frame).await.is_err() {
+                                    break;
+                                }
+                                last_sent = Some(frame);
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
             incoming = reader.read_message() => {
@@ -428,8 +416,11 @@ pub async fn get_camera_status(State(state): State<Arc<GatewayState>>) -> Respon
         StatusCode::OK,
         json!({
             "available": available,
+            "status": if available { "streaming" } else { "not_loaded" },
             "width": width,
             "height": height,
+            "color": { "fps": if available { 15.0 } else { 0.0 }, "frames": if available { 1 } else { 0 } },
+            "depth": { "fps": 0.0, "frames": 0 },
             "shm_name": state.config.camera_shm_name,
             "snapshot_url": "/api/v1/camera/snapshot",
         }),

@@ -547,14 +547,14 @@ export function PointCloudViewer({
   const palette = cloudStyleColors(appearance)
   const background = appearance.background === 'theme' ? 'var(--bg)'
     : appearance.background === 'light' ? '#f5f5f5'
-    : appearance.background === 'dark' ? '#101820' : appearance.backgroundColor
+    : appearance.background === 'dark' ? '#000000' : appearance.backgroundColor
   const appearanceCss = {
     '--cloud-background': background,
     '--cloud-gradient': appearance.palette === 'height' ? CLOUD_HEIGHT_GRADIENT : 'linear-gradient(90deg, rgb(var(--cloud-low)), rgb(var(--cloud-high)))',
     ...(palette ? { '--cloud-low': palette.lo.join(', '), '--cloud-high': palette.hi.join(', ') } : {}),
   } as CSSProperties
   const changeStyle = (patch: Partial<CloudStyle>) => setAppearance(current => ({ ...current, ...patch }))
-  const backgroundLabel = { theme: '随主题', light: '浅色', dark: '深色', custom: '自定义' }[appearance.background]
+  const backgroundLabel = { theme: '随主题', light: '浅色', dark: '黑色', custom: '自定义' }[appearance.background]
   const closeSettings = () => {
     setSettingsOpen(false)
     settingsButtonRef.current?.focus()
@@ -667,7 +667,7 @@ export function PointCloudViewer({
             <fieldset className={styles.choices}>
               <legend>背景</legend>
               <div className={styles.backgroundChoices}>
-                {([{ id: 'theme', label: '随主题', icon: Monitor }, { id: 'light', label: '浅色', icon: Sun }, { id: 'dark', label: '深色', icon: Moon }, { id: 'custom', label: '自定义', icon: Palette }] as const).map(option =>
+                {([{ id: 'theme', label: '随主题', icon: Monitor }, { id: 'light', label: '浅色', icon: Sun }, { id: 'dark', label: '黑色', icon: Moon }, { id: 'custom', label: '自定义', icon: Palette }] as const).map(option =>
                   <label key={option.id} className={styles.backgroundOption} data-selected={appearance.background === option.id}>
                     <input type="radio" name={`${settingsId}-background`} value={option.id} checked={appearance.background === option.id}
                       onChange={() => changeStyle({ background: option.id })} />
@@ -698,7 +698,7 @@ export function PointCloudViewer({
                     <div><dt>当前显示</dt><dd>{info.visibleCount.toLocaleString('zh-CN')} / {info.count.toLocaleString('zh-CN')} 点</dd></div>
                     <div><dt>原始点数</dt><dd>{info.originalCount?.toLocaleString('zh-CN') ?? '未知'}</dd></div>
                     {isDebugMode() && <div><dt>地图坐标系</dt><dd>{info.frameId}</dd></div>}
-                    <div><dt>网格间距</dt><dd>{Number(info.gridStep.toPrecision(2))} m</dd></div>
+                    {appearance.grid && <div><dt>网格间距</dt><dd>{Number(info.gridStep.toPrecision(2))} m</dd></div>}
                   </dl>
                   {isDebugMode() && <p>网格位于点云最低高度，仅作坐标参考。</p>}
                   <p>{onPick ? '点击选点 · ' : ''}{viewMode === '2d' ? '拖拽平移' : '拖拽旋转'} · 滚轮缩放</p>

@@ -132,6 +132,7 @@ def compile_profile_run_plan(
     teleop_cfg["planner"] = bool(mode_spec.teleop_local_planner)
     teleop_cfg.setdefault("takeover", True)
     native_nav["teleop"] = teleop_cfg
+    native_nav["smoothing"] = mode_spec.nav_control_mode == "teleop"
     spec["native_nav"] = native_nav
 
     # Persistent stack boots in teleop_avoid (odometry), where mapd.live is False until
@@ -737,7 +738,7 @@ def _process_environment(
         if key not in NATIVE_NAV_ENVIRONMENT.values()
     }
     if "maps" in roles:
-        environment["LINGTU_MAPD_EXTENDED_LAYERS"] = "1" if product == "map" else "0"
+        environment["LINGTU_MAPD_EAGER_LAYERS"] = "1" if product == "map" else "0"
     if "traversability" in roles:
         environment["LINGTU_EXPLORE_ROUTE"] = (
             "live" if lifecycle["slam_mode"] in {"mapping", "odometry"} else "map"

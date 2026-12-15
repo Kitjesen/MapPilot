@@ -1,14 +1,187 @@
 use super::*;
 
+pub(super) fn steering(cmd: LtNavTwist, path: Vec<[f64; 3]>, replanned: bool) -> TeleopAvoidOutcome {
+    TeleopAvoidOutcome {
+        cmd,
+        active: true,
+        replanned,
+        local_path: Some(path),
+        reason: "teleop_3d_steer",
+        margin_escaping: false,
+        using_spline: false,
+    }
+}
+
+const MAX_UNOBS_BRIDGE_M: f64 = 0.38;
+const MAX_UNOBS_DZ_M: f64 = 0.26;
+
 pub(super) fn passthrough(cmd: LtNavTwist) -> TeleopAvoidOutcome {
+    passthrough_with_preview(cmd, None)
+}
+
+pub(super) fn passthrough_with_preview(
+    cmd: LtNavTwist,
+    local_path: Option<Vec<[f64; 3]>>,
+) -> TeleopAvoidOutcome {
     TeleopAvoidOutcome {
         cmd,
         active: false,
         replanned: false,
-        local_path: None,
+        local_path,
         reason: "",
         margin_escaping: false,
         using_spline: false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn passthrough_preview<S: NavScene>(
+    scene: &mut S,
+    pos: [f64; 3],
+    yaw: f64,
+    pose_pitch: f64,
+    op_cmd: LtNavTwist,
+    lookahead_m: f64,
+    support_height_m: f64,
+    geofence: &GeofenceStore,
+    mono_s: f64,
+) -> TeleopAvoidOutcome {
+    let local_path = if linear_speed(op_cmd) >= MIN_ASSIST_SPEED_MPS {
+        scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
+            view.and_then(|g| {
+                build_motion_preview(
+                    &g,
+                    pos,
+                    yaw,
+                    pose_pitch,
+                    op_cmd,
+                    None,
+                    lookahead_m.clamp(1.0, 1.8),
+                    support_height_m,
+                )
+            })
+        })
+    } else {
+        None
+    };
+    passthrough_with_preview(op_cmd, local_path)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TerrainStepStatus {
+    Supported,
+    Unobserved,
+    Blocked,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TerrainFollowState {
+    pub z: f64,
+    pub pitch: f64,
+    pub roll: f64,
+    unobs_dist: f64,
+    unobs_dz: f64,
+}
+
+impl TerrainFollowState {
+    pub fn init(g: &ScanGridView<'_>, pos: [f64; 3], yaw: f64, pose_pitch: f64) -> Self {
+        let mut pitch = if pose_pitch.is_finite() { pose_pitch } else { 0.0 };
+        let mut roll = 0.0;
+        if g.has_surface_layers() && g.grid.body_profile().is_some() {
+            if let SupportQuery::Supported(sp) =
+                g.query_4wheel_support_pitched([pos[0], pos[1]], yaw, pos[2], pitch)
+            {
+                if sp.wheels_observed >= 3 {
+                    pitch = sp.pitch;
+                    roll = sp.roll;
+                }
+            }
+        }
+        Self {
+            z: pos[2],
+            pitch,
+            roll,
+            unobs_dist: 0.0,
+            unobs_dz: 0.0,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn step_terrain_follow(
+    g: &ScanGridView<'_>,
+    state: &mut TerrainFollowState,
+    x: f64,
+    y: f64,
+    yaw: f64,
+    step_xy: f64,
+    step_fwd: f64,
+    support_height_m: f64,
+    max_dz: f64,
+) -> TerrainStepStatus {
+    let has_layers = g.has_surface_layers() && g.grid.body_profile().is_some();
+    let apply_unobs = |st: &mut TerrainFollowState| {
+        let bridge_m = g.grid.body_profile().map_or(MAX_UNOBS_BRIDGE_M, |bp| {
+            bp.wheelbase_half_m.clamp(0.25, MAX_UNOBS_BRIDGE_M)
+        });
+        let step_abs = step_xy.max(0.0);
+        let rem = (bridge_m - st.unobs_dist).max(0.0);
+        if rem > 0.0 {
+            let d_eff = if step_abs > 1e-6 {
+                step_fwd * (rem.min(step_abs) / step_abs)
+            } else {
+                step_fwd
+            };
+            let raw_dz = (d_eff * st.pitch.tan().clamp(-0.85, 0.85)).clamp(-max_dz, max_dz);
+            let next_udz = (st.unobs_dz + raw_dz).clamp(-MAX_UNOBS_DZ_M, MAX_UNOBS_DZ_M);
+            st.z += next_udz - st.unobs_dz;
+            st.unobs_dz = next_udz;
+        }
+        st.unobs_dist += step_abs;
+        if st.unobs_dist >= bridge_m {
+            st.pitch = 0.0;
+            st.roll = 0.0;
+        }
+    };
+
+    if has_layers {
+        match g.query_4wheel_support_pitched([x, y], yaw, state.z, state.pitch) {
+            SupportQuery::Supported(sp) if sp.wheels_observed >= 3 => {
+                state.z = sp.base_z;
+                state.pitch = sp.pitch;
+                state.roll = sp.roll;
+                state.unobs_dist = 0.0;
+                state.unobs_dz = 0.0;
+                TerrainStepStatus::Supported
+            }
+            SupportQuery::Supported(_) | SupportQuery::Unobserved => {
+                apply_unobs(state);
+                TerrainStepStatus::Unobserved
+            }
+            SupportQuery::Blocked => TerrainStepStatus::Blocked,
+        }
+    } else {
+        let (nz, probe) = g.follow_surface_z_probed(
+            x,
+            y,
+            yaw,
+            state.z,
+            support_height_m,
+            max_dz,
+            step_fwd,
+            state.pitch,
+        );
+        if probe > 0 {
+            state.z = nz;
+            state.unobs_dist = 0.0;
+            state.unobs_dz = 0.0;
+            TerrainStepStatus::Supported
+        } else if probe == 0 {
+            apply_unobs(state);
+            TerrainStepStatus::Unobserved
+        } else {
+            TerrainStepStatus::Unobserved
+        }
     }
 }
 
@@ -27,31 +200,31 @@ pub(super) fn surface_z_along_pitched(
         return start[2];
     }
     let steps = ((dist / 0.35).ceil() as usize).clamp(1, 12);
+    let step_xy = dist / (steps as f64);
     let step_fwd = (dx * heading.cos() + dy * heading.sin()) / (steps as f64);
-    let pitched = pose_pitch.is_finite() && pose_pitch.abs() > 0.08;
-    let has_layers = g.has_surface_layers() && g.grid.body_profile().is_some();
-    let mut z = start[2];
+    let max_dz = if g.has_surface_layers() && g.grid.body_profile().is_some() {
+        0.28
+    } else {
+        0.24
+    };
+    let mut state = TerrainFollowState::init(g, start, heading, pose_pitch);
     for i in 1..=steps {
         let t = (i as f64) / (steps as f64);
         let x = start[0] + t * dx;
         let y = start[1] + t * dy;
-        z = if has_layers {
-            if let SupportQuery::Supported(sp) =
-                g.query_4wheel_support_pitched([x, y], heading, z, pose_pitch)
-            {
-                sp.base_z
-            } else if pitched {
-                g.follow_surface_z_pitched(x, y, heading, z, support_height_m, 0.28, step_fwd, pose_pitch)
-            } else {
-                g.follow_surface_z(x, y, z, support_height_m, 0.28)
-            }
-        } else if pitched {
-            g.follow_surface_z_pitched(x, y, heading, z, support_height_m, 0.24, step_fwd, pose_pitch)
-        } else {
-            g.follow_surface_z(x, y, z, support_height_m, 0.24)
-        };
+        let _ = step_terrain_follow(
+            g,
+            &mut state,
+            x,
+            y,
+            heading,
+            step_xy,
+            step_fwd,
+            support_height_m,
+            max_dz,
+        );
     }
-    z
+    state.z
 }
 
 pub(super) fn pose_occ_pitched(g: &ScanGridView<'_>, pos: [f64; 3], yaw: f64, pitch: f64) -> i32 {
@@ -114,45 +287,37 @@ pub(super) fn ray_is_clear(
     let s = heading.sin();
     let mut prev2 = pos;
     let mut prev = pos;
-    let mut z = pos[2];
-    let mut cur_pitch = if pose_pitch.is_finite() { pose_pitch } else { 0.0 };
-    let mut cur_roll = 0.0_f64;
+    let mut state = TerrainFollowState::init(g, pos, heading, pose_pitch);
     for i in 1..=steps {
         let d = (i as f64) * step_m;
         let nx = pos[0] + d * c;
         let ny = pos[1] + d * s;
-        let p = if has_layers {
-            match g.query_4wheel_support_pitched([nx, ny], heading, z, cur_pitch) {
-                SupportQuery::Supported(sp) => {
-                    z = sp.base_z;
-                    cur_pitch = sp.pitch;
-                    cur_roll = sp.roll;
-                }
-                SupportQuery::Unobserved => {
-                    z += step_m * cur_pitch.tan().clamp(-0.85, 0.85);
-                }
-                SupportQuery::Blocked => return false,
-            }
-            let cand = [nx, ny, z];
-            if g.full_body_occupancy_3d(cand, heading, cur_pitch, cur_roll) != 0
-                || g.prediction_intersects(prev, heading, cand, heading)
-            {
-                return false;
-            }
-            cand
+        if step_terrain_follow(
+            g,
+            &mut state,
+            nx,
+            ny,
+            heading,
+            step_m,
+            step_m,
+            support_height_m,
+            max_dz,
+        ) == TerrainStepStatus::Blocked
+        {
+            return false;
+        }
+        let cand = [nx, ny, state.z];
+        let occ = if has_layers {
+            g.full_body_occupancy_3d(cand, heading, state.pitch, state.roll)
         } else {
-            z = g.follow_surface_z_pitched(nx, ny, heading, z, support_height_m, max_dz, step_m, pose_pitch);
-            let cand = [nx, ny, z];
-            let pitch = step_local_pitch(prev2, cand, pose_pitch);
-            if pose_occ_pitched(g, cand, heading, pitch) != 0
-                || g.prediction_intersects(prev, heading, cand, heading)
-            {
-                return false;
-            }
-            cand
+            let pitch = step_local_pitch(prev2, cand, state.pitch);
+            pose_occ_pitched(g, cand, heading, pitch)
         };
+        if occ != 0 || g.prediction_intersects(prev, heading, cand, heading) {
+            return false;
+        }
         prev2 = prev;
-        prev = p;
+        prev = cand;
     }
     true
 }
@@ -166,7 +331,7 @@ pub(super) fn arc_is_clear(
     dist_m: f64,
     support_height_m: f64,
 ) -> bool {
-    arc_is_clear_impl(g, pos, yaw, pose_pitch, cmd, None, dist_m, support_height_m)
+    trace_arc_impl(g, pos, yaw, pose_pitch, cmd, None, dist_m, support_height_m, false).0
 }
 
 pub(super) fn rejoin_arc_is_clear(
@@ -179,7 +344,7 @@ pub(super) fn rejoin_arc_is_clear(
     dist_m: f64,
     support_height_m: f64,
 ) -> bool {
-    arc_is_clear_impl(
+    trace_arc_impl(
         g,
         pos,
         yaw,
@@ -188,11 +353,13 @@ pub(super) fn rejoin_arc_is_clear(
         Some(target_yaw),
         dist_m,
         support_height_m,
+        false,
     )
+    .0
 }
 
 #[allow(clippy::too_many_arguments)]
-fn arc_is_clear_impl(
+fn trace_arc_impl(
     g: &ScanGridView<'_>,
     pos: [f64; 3],
     yaw: f64,
@@ -201,10 +368,11 @@ fn arc_is_clear_impl(
     target_yaw: Option<f64>,
     dist_m: f64,
     support_height_m: f64,
-) -> bool {
+    collect_pts: bool,
+) -> (bool, Vec<[f64; 3]>) {
     let speed = linear_speed(cmd);
     if speed <= 1e-4 {
-        return true;
+        return (true, Vec::new());
     }
     let dt = (LOOKAHEAD_STEP_M / speed).clamp(0.04, 0.25);
     let total_t = (dist_m / speed).clamp(0.2, 3.0);
@@ -214,13 +382,18 @@ fn arc_is_clear_impl(
     let has_layers = g.has_surface_layers() && g.grid.body_profile().is_some();
     let mut x = pos[0];
     let mut y = pos[1];
-    let mut z = pos[2];
     let mut psi = yaw;
-    let mut cur_pitch = if pose_pitch.is_finite() { pose_pitch } else { 0.0 };
-    let mut cur_roll = 0.0_f64;
+    let mut state = TerrainFollowState::init(g, pos, yaw, pose_pitch);
     let mut prev2 = pos;
+    let mut pts = if collect_pts {
+        let mut v = Vec::with_capacity(steps + 1);
+        v.push(pos);
+        v
+    } else {
+        Vec::new()
+    };
     for _ in 0..steps {
-        let prev = [x, y, z];
+        let prev = [x, y, state.z];
         let prev_psi = psi;
         let (s, c) = (psi + 0.5 * cmd.wz * dt).sin_cos();
         x += (c * cmd.vx - s * cmd.vy) * dt;
@@ -240,40 +413,36 @@ fn arc_is_clear_impl(
             None => cmd.wz * dt,
         };
         psi = normalize_angle(psi + dpsi);
-        let next = if has_layers {
-            match g.query_4wheel_support_pitched([x, y], psi, z, cur_pitch) {
-                SupportQuery::Supported(sp) => {
-                    z = sp.base_z;
-                    cur_pitch = sp.pitch;
-                    cur_roll = sp.roll;
-                }
-                SupportQuery::Unobserved => {
-                    z += (cmd.vx * dt) * cur_pitch.tan().clamp(-0.85, 0.85);
-                }
-                SupportQuery::Blocked => return false,
-            }
-            let cand = [x, y, z];
-            if g.full_body_occupancy_3d(cand, psi, cur_pitch, cur_roll) != 0
-                || g.prediction_intersects(prev, prev_psi, cand, psi)
-            {
-                return false;
-            }
-            cand
+        if step_terrain_follow(
+            g,
+            &mut state,
+            x,
+            y,
+            psi,
+            step_xy,
+            cmd.vx * dt,
+            support_height_m,
+            max_dz,
+        ) == TerrainStepStatus::Blocked
+        {
+            return (false, pts);
+        }
+        let next = [x, y, state.z];
+        let occ = if has_layers {
+            g.full_body_occupancy_3d(next, psi, state.pitch, state.roll)
         } else {
-            z = g.follow_surface_z_pitched(x, y, psi, z, support_height_m, max_dz, cmd.vx * dt, pose_pitch);
-            let cand = [x, y, z];
-            let pitch = step_local_pitch(prev2, cand, pose_pitch);
-            if pose_occ_pitched(g, cand, psi, pitch) != 0
-                || g.prediction_intersects(prev, prev_psi, cand, psi)
-            {
-                return false;
-            }
-            cand
+            let pitch = step_local_pitch(prev2, next, state.pitch);
+            pose_occ_pitched(g, next, psi, pitch)
         };
+        if occ != 0 || g.prediction_intersects(prev, prev_psi, next, psi) {
+            return (false, pts);
+        }
         prev2 = prev;
-        let _ = next;
+        if collect_pts {
+            pts.push(next);
+        }
     }
-    true
+    (true, pts)
 }
 
 /// Verifies braking clearance both now and one control step ahead so selected
@@ -605,26 +774,32 @@ pub(super) fn infer_path_side(pos: [f64; 3], anchor: f64, path: &[[f64; 3]]) -> 
     }
 }
 
-pub(super) fn build_realign_preview(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_motion_preview(
     g: &ScanGridView<'_>,
     pos: [f64; 3],
-    target_yaw: f64,
+    yaw: f64,
     pose_pitch: f64,
+    cmd: LtNavTwist,
+    target_yaw: Option<f64>,
+    dist_m: f64,
     support_height_m: f64,
-) -> Vec<[f64; 3]> {
-    let mut pts = Vec::with_capacity(6);
-    pts.push(pos);
-    let c = target_yaw.cos();
-    let s = target_yaw.sin();
-    let mut z = pos[2];
-    for step in 1..=5 {
-        let d = (step as f64) * 0.25;
-        let nx = pos[0] + d * c;
-        let ny = pos[1] + d * s;
-        z = g.follow_surface_z_pitched(nx, ny, target_yaw, z, support_height_m, 0.22, 0.25, pose_pitch);
-        pts.push([nx, ny, z]);
+) -> Option<Vec<[f64; 3]>> {
+    if linear_speed(cmd) <= 1e-4 {
+        return None;
     }
-    pts
+    let (_, pts) = trace_arc_impl(
+        g,
+        pos,
+        yaw,
+        pose_pitch,
+        cmd,
+        target_yaw,
+        dist_m,
+        support_height_m,
+        true,
+    );
+    (pts.len() >= 2).then_some(pts)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -651,7 +826,7 @@ pub(super) fn select_3d_steer_arc(
     previous: Option<LtNavTwist>,
     prev_cmd: Option<LtNavTwist>,
 ) -> Option<(LtNavTwist, Vec<[f64; 3]>, f64)> {
-    let mut candidates: Vec<(LtNavTwist, f64, bool)> = Vec::with_capacity(28);
+    let mut candidates: Vec<(LtNavTwist, f64, bool)> = Vec::with_capacity(29);
     for &wz_frac in &[0.15, -0.15, 0.30, -0.30, 0.55, -0.55, 0.80, -0.80, 1.0, -1.0] {
         let wz = (wz_frac * max_wz).clamp(-max_wz, max_wz);
         let side = wz_frac.signum();
@@ -694,6 +869,12 @@ pub(super) fn select_3d_steer_arc(
         ));
     }
 
+    // When a small correction runs out of room, also score coasting straight
+    // through a narrow approach before committing to the opposite curvature.
+    if !anchor_clear && previous.is_some_and(|cmd| cmd.vx > 0.0 && cmd.vy == 0.0) {
+        let vx = (cmd_speed * 0.85).min(max_vx);
+        candidates.push((LtNavTwist { vx, vy: 0.0, wz: 0.0 }, 0.0, false));
+    }
     // Recheck the last candidate from the current pose before comparing alternatives.
     if let Some(i) = candidates.iter().position(|(cmd, _, _)| Some(*cmd) == previous) {
         candidates[..=i].rotate_right(1);
@@ -702,7 +883,7 @@ pub(super) fn select_3d_steer_arc(
     let (_, cur_lat) = corridor_frame(anchor_pos, anchor_yaw, pos);
     let anc_c = anchor_yaw.cos();
     let anc_s = anchor_yaw.sin();
-    let mut best: Option<(f64, LtNavTwist, Vec<[f64; 3]>, f64)> = None;
+    let mut best: Option<(f64, LtNavTwist, [[f64; 3]; 21], usize, f64)> = None;
     for (cand, side, is_pivot) in candidates {
         if !cmd_braking_safe_pitched(
             g,
@@ -719,37 +900,57 @@ pub(super) fn select_3d_steer_arc(
             continue;
         }
 
-        let (free_dist, end_pos, end_yaw, anchor_fwd, preview) = if is_pivot {
+        let (free_dist, end_pos, end_yaw, anchor_fwd, preview_buf, preview_len) = if is_pivot {
             let probe_yaw = normalize_angle(yaw + 0.78 * side);
             if normalize_angle(probe_yaw - anchor_yaw).abs() > MAX_DETOUR_HEADING_RAD {
                 continue;
             }
             let mut open = 0.0;
-            let mut pts = vec![pos];
+            let mut pts = [[0.0_f64; 3]; 21];
+            pts[0] = pos;
+            let mut pts_len = 1usize;
             let mut prev = pos;
-            let mut z = pos[2];
+            let mut state = TerrainFollowState::init(g, pos, probe_yaw, arc_pitch);
+            let has_layers = g.has_surface_layers() && g.grid.body_profile().is_some();
             let c = probe_yaw.cos();
             let s = probe_yaw.sin();
             for step in 1..=10 {
                 let d = step as f64 * 0.15;
                 let nx = pos[0] + d * c;
                 let ny = pos[1] + d * s;
-                z = g.follow_surface_z_pitched(nx, ny, probe_yaw, z, support_height_m, 0.22, 0.15, arc_pitch);
-                let p = [nx, ny, z];
-                if pose_occ_pitched(g, p, probe_yaw, arc_pitch) != 0
-                    || g.prediction_intersects(prev, probe_yaw, p, probe_yaw)
+                if step_terrain_follow(
+                    g,
+                    &mut state,
+                    nx,
+                    ny,
+                    probe_yaw,
+                    0.15,
+                    0.15,
+                    support_height_m,
+                    0.22,
+                ) == TerrainStepStatus::Blocked
                 {
                     break;
                 }
+                let p = [nx, ny, state.z];
+                let occ = if has_layers {
+                    g.full_body_occupancy_3d(p, probe_yaw, state.pitch, state.roll)
+                } else {
+                    pose_occ_pitched(g, p, probe_yaw, state.pitch)
+                };
+                if occ != 0 || g.prediction_intersects(prev, probe_yaw, p, probe_yaw) {
+                    break;
+                }
                 open = d;
-                pts.push(p);
+                pts[pts_len] = p;
+                pts_len += 1;
                 prev = p;
             }
             if open < MIN_PIVOT_OPEN_M {
                 continue;
             }
             // Pivot scores below forward-moving arcs unless close-range arcs are blocked.
-            (open * 0.55, pos, probe_yaw, 0.0, pts)
+            (open * 0.55, pos, probe_yaw, 0.0, pts, pts_len)
         } else {
             let travel_yaw = normalize_angle(yaw + cand.vy.atan2(cand.vx));
             if normalize_angle(travel_yaw - anchor_yaw).abs() > MAX_DETOUR_HEADING_RAD {
@@ -758,24 +959,44 @@ pub(super) fn select_3d_steer_arc(
             let is_pure_sidestep = cand.vx.abs() < 0.05 && cand.vy.abs() > 0.05;
             let min_dist = if is_pure_sidestep {
                 (cmd_speed * 0.65).clamp(0.35, 0.55)
+            } else if !anchor_clear && side * preferred_side < 0.0 && op_wz == 0.0
+                && g.grid.predictions().is_empty()
+            {
+                // A static side change needs the same opening as a turn. An arc
+                // that barely reaches the preview cutoff can reverse again next tick.
+                MIN_PIVOT_OPEN_M
             } else {
                 MIN_ARC_FREE_M
             };
-            let (dist, end_pos, end_yaw, pts) =
-                rollout_arc(g, pos, yaw, arc_pitch, cand, 1.40, support_height_m);
+            let (dist, end_pos, end_yaw, pts, pts_len, clean_turn_done) =
+                rollout_arc_buf(g, pos, yaw, arc_pitch, cand, 1.40, support_height_m);
             let fwd_prog = (end_pos[0] - pos[0]) * anc_c + (end_pos[1] - pos[1]) * anc_s;
+            // Accept tight-radius arcs that reach the 1.65 rad cap obstacle-free only when
+            // the exit heading still opens into collision-free space along the corridor.
+            let clean_tight_turn = clean_turn_done
+                && !is_pure_sidestep
+                && dist >= 0.30
+                && normalize_angle(end_yaw - anchor_yaw).abs() <= MAX_DETOUR_HEADING_RAD
+                && ray_is_clear(
+                    g,
+                    end_pos,
+                    end_yaw,
+                    arc_pitch,
+                    MIN_ARC_FREE_M,
+                    support_height_m,
+                );
             if fwd_prog < -MAX_DETOUR_BACKTRACK_M
-                || dist < min_dist
+                || (dist < min_dist && !clean_tight_turn)
                 || (is_pure_sidestep
                     && !ray_is_clear(g, end_pos, yaw, arc_pitch, MIN_ARC_FREE_M, support_height_m))
             {
                 continue;
             }
-            (dist, end_pos, end_yaw, fwd_prog, pts)
+            (dist, end_pos, end_yaw, fwd_prog, pts, pts_len)
         };
 
         if Some(cand) == previous {
-            return Some((cand, preview, side));
+            return Some((cand, preview_buf[..preview_len].to_vec(), side));
         }
         let fwd_bonus = if is_pivot {
             0.0
@@ -828,13 +1049,16 @@ pub(super) fn select_3d_steer_arc(
             - zero_fwd_pen;
 
         if best.as_ref().is_none_or(|b| score > b.0) {
-            best = Some((score, cand, preview, side));
+            best = Some((score, cand, preview_buf, preview_len, side));
         }
     }
 
-    best.map(|(_, cmd, preview, side)| (cmd, preview, side))
+    best.map(|(_, cmd, preview_buf, preview_len, side)| {
+        (cmd, preview_buf[..preview_len].to_vec(), side)
+    })
 }
 
+#[cfg(test)]
 pub(super) fn rollout_arc(
     g: &ScanGridView<'_>,
     pos: [f64; 3],
@@ -844,9 +1068,25 @@ pub(super) fn rollout_arc(
     max_dist_m: f64,
     support_height_m: f64,
 ) -> (f64, [f64; 3], f64, Vec<[f64; 3]>) {
+    let (dist, end_pos, psi, pts, pts_len, _) =
+        rollout_arc_buf(g, pos, yaw, pose_pitch, cmd, max_dist_m, support_height_m);
+    (dist, end_pos, psi, pts[..pts_len].to_vec())
+}
+
+fn rollout_arc_buf(
+    g: &ScanGridView<'_>,
+    pos: [f64; 3],
+    yaw: f64,
+    pose_pitch: f64,
+    cmd: LtNavTwist,
+    max_dist_m: f64,
+    support_height_m: f64,
+) -> (f64, [f64; 3], f64, [[f64; 3]; 21], usize, bool) {
+    let mut pts = [[0.0_f64; 3]; 21];
+    pts[0] = pos;
     let speed = linear_speed(cmd);
     if speed <= 1e-4 {
-        return (0.0, pos, yaw, vec![pos]);
+        return (0.0, pos, yaw, pts, 1, false);
     }
     let dt_lin = LOOKAHEAD_STEP_M / speed;
     let dt_ang = if cmd.wz.abs() > 1e-3 {
@@ -859,16 +1099,20 @@ pub(super) fn rollout_arc(
     let max_dz = 0.22_f64.max((step_xy * 0.78 + 0.08).min(0.24));
     let mut x = pos[0];
     let mut y = pos[1];
-    let mut z = pos[2];
+    let mut state = TerrainFollowState::init(g, pos, yaw, pose_pitch);
     let mut psi = yaw;
     let mut dist = 0.0;
     let mut turned = 0.0;
     let mut prev2 = pos;
-    let mut pts = Vec::with_capacity(21);
-    pts.push(pos);
+    let has_layers = g.has_surface_layers() && g.grid.body_profile().is_some();
+    let mut hit_obstacle = false;
+    let mut pts_len = 1usize;
     for _ in 0..20 {
-        let prev = [x, y, z];
+        let prev = [x, y, state.z];
         let prev_psi = psi;
+        let cutoff = if dist < MIN_ARC_FREE_M { MIN_ARC_FREE_M.min(max_dist_m) } else { max_dist_m };
+        let ds = step_xy.min(cutoff - dist);
+        let dt = ds / speed;
         let (s, c) = (psi + 0.5 * cmd.wz * dt).sin_cos();
         let dx = (c * cmd.vx - s * cmd.vy) * dt;
         let dy = (s * cmd.vx + c * cmd.vy) * dt;
@@ -876,24 +1120,45 @@ pub(super) fn rollout_arc(
         y += dy;
         let dpsi = cmd.wz * dt;
         psi = normalize_angle(psi + dpsi);
-        z = g.follow_surface_z_pitched(x, y, psi, z, support_height_m, max_dz, cmd.vx * dt, pose_pitch);
-        let next = [x, y, z];
-        let pitch = step_local_pitch(prev2, next, pose_pitch);
-        if pose_occ_pitched(g, next, psi, pitch) != 0
-            || g.prediction_intersects(prev, prev_psi, next, psi)
+        if step_terrain_follow(
+            g,
+            &mut state,
+            x,
+            y,
+            psi,
+            ds,
+            cmd.vx * dt,
+            support_height_m,
+            max_dz,
+        ) == TerrainStepStatus::Blocked
         {
+            psi = prev_psi;
+            hit_obstacle = true;
+            break;
+        }
+        let next = [x, y, state.z];
+        let occ = if has_layers {
+            g.full_body_occupancy_3d(next, psi, state.pitch, state.roll)
+        } else {
+            let pitch = step_local_pitch(prev2, next, state.pitch);
+            pose_occ_pitched(g, next, psi, pitch)
+        };
+        if occ != 0 || g.prediction_intersects(prev, prev_psi, next, psi) {
+            psi = prev_psi;
+            hit_obstacle = true;
             break;
         }
         prev2 = prev;
-        dist += dx.hypot(dy);
+        dist += ds;
         turned += dpsi.abs();
-        pts.push(next);
+        pts[pts_len] = next;
+        pts_len += 1;
         if dist >= max_dist_m || turned >= 1.65 {
             break;
         }
     }
-    let end_pos = pts.last().copied().unwrap_or(pos);
-    (dist, end_pos, psi, pts)
+    let end_pos = pts[pts_len - 1];
+    (dist, end_pos, psi, pts, pts_len, !hit_obstacle && turned >= 1.65)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1010,7 +1275,8 @@ pub(super) fn select_margin_escape(
             );
             [ex, ey, ez]
         } else {
-            [ex, ey, pos[2]]
+            let ez = surface_z_along_pitched(g, pos, yaw, [ex, ey], support_height_m, 0.0);
+            [ex, ey, ez]
         };
         let path_ok = if has_layers || pitched {
             let t_mid = if pose_occ_pitched(g, pos, yaw, pose_pitch) != 0 {
@@ -1025,10 +1291,16 @@ pub(super) fn select_margin_escape(
             ];
             pose_occ_pitched(g, mid_pos, yaw, pose_pitch) == 0
                 && pose_occ_pitched(g, end_pos, yaw, pose_pitch) == 0
-        } else {
+        } else if g.has_turn_box() || (end_pos[2] - pos[2]).abs() <= 0.04 {
             g.supported_departure(pos, yaw, 0.0, end_pos, support_height_m)
+        } else {
+            g.escape_ground_supported(pos, end_pos, support_height_m)
+                && g.boundary_departure_free_surface(pos, yaw, 0.0, support_height_m, end_pos)
+                && g.surface_cylinder_occupancy_pitched(end_pos, yaw, 0.0, support_height_m) == 0
         };
-        if !path_ok || g.prediction_intersects(pos, yaw, end_pos, yaw) {
+        if !path_ok
+            || g.prediction_intersects_surface(pos, yaw, end_pos, yaw, pose_pitch, support_height_m)
+        {
             continue;
         }
         let cmd = LtNavTwist { vx, vy, wz: 0.0 };

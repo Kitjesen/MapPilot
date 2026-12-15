@@ -248,9 +248,12 @@ def test_nav_product_owns_arrival_height_across_envs_and_local_planners(
 ) -> None:
     plan = compile_run_plan("nav", env, local_planner=local_planner)
 
-    assert plan.native_process_environment["LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M"] == "0.35"
+    assert plan.native_process_environment["LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M"] == "0.75"
     assert "scan_planner.route_z_tolerance_m" not in plan.parameters
     assert "LINGTU_NAV_SCAN_ROUTE_Z_TOLERANCE_M" not in plan.native_process_environment
+    if env == "real":
+        assert plan.native_process_environment["LINGTU_NAV_CLOUD_MAX_AGE_S"] == "0.65"
+        assert "LINGTU_NAV_LOCAL_PLANNER_THREADS" not in plan.native_process_environment
 
 
 @pytest.mark.parametrize("env", ["real", "sim"])
@@ -277,7 +280,7 @@ def test_scan_tuning_does_not_change_global_route_or_arrival_configuration(env: 
     }
     assert changed.native_process_environment[
         "LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M"
-    ] == "0.35"
+    ] == "0.75"
 
 
 def test_scan_defaults_follow_product_motion_limits() -> None:
@@ -1896,7 +1899,7 @@ def test_sim_mujoco_teleop_avoid_compiles_complete_native_safety_chain(
         "config/system/settings/sim_mid360_slam.yaml"
     )
     assert "LINGTU_EXPLORE_ROUTE" not in plan.native_process_environment
-    assert plan.native_process_environment["LINGTU_MAPD_EXTENDED_LAYERS"] == "0"
+    assert plan.native_process_environment["LINGTU_MAPD_EAGER_LAYERS"] == "0"
     mid360_stream = plan.simulation["sensor_plan"]["streams"]["mid360"]
     assert len(mid360_stream) == 1
     assert mid360_stream[0]["navigation_fixture_raw_overlay"] is True
@@ -1955,7 +1958,7 @@ def test_sim_mujoco_explore_live_compiles_exact_native_process_chain(
     assert plan.lifecycle["slam_mode"] == "mapping"
     assert plan.lifecycle["requires_map"] is False
     assert plan.lifecycle["native_control_mode"] == "autonomy"
-    assert plan.native_process_environment["LINGTU_MAPD_EXTENDED_LAYERS"] == "0"
+    assert plan.native_process_environment["LINGTU_MAPD_EAGER_LAYERS"] == "0"
     assert "acceptance" not in plan.as_dict()["launch"]
     assert {process.name for process in plan.processes} == {
         "driver_bridge",
@@ -2114,7 +2117,7 @@ def test_sim_mujoco_saved_map_navigation_products_compile_exact_native_chain(
     assert [process.name for process in plan.processes] == expected_processes
     assert "acceptance" not in plan.as_dict()["launch"]
     assert "LINGTU_EXPLORE_ROUTE" not in plan.native_process_environment
-    assert plan.native_process_environment["LINGTU_MAPD_EXTENDED_LAYERS"] == "0"
+    assert plan.native_process_environment["LINGTU_MAPD_EAGER_LAYERS"] == "0"
     assert plan.has_process("traversability") is False
     assert plan.host_config["enable_camera"] is (
         product in {"inspection", "tracking"}
@@ -2174,7 +2177,7 @@ def test_sim_mujoco_map_compiles_exact_lidar_mapping_chain(
     assert not plan.has_process("camera")
     assert plan.process("slam").name == "slam_runtime"
     assert plan.native_process_environment["LINGTU_SLAM_MODE"] == "mapping"
-    assert plan.native_process_environment["LINGTU_MAPD_EXTENDED_LAYERS"] == "1"
+    assert plan.native_process_environment["LINGTU_MAPD_EAGER_LAYERS"] == "1"
     assert plan.host_config["enable_camera"] is False
     assert plan.host_config["use_driver_camera"] is False
     assert "camera_backend" not in plan.host_config
@@ -2540,7 +2543,7 @@ def test_nav_product_uses_the_field_scan_acceleration_tolerance() -> None:
 def test_parameter_validation_uses_declared_traversability_publish_rate() -> None:
     graph = load_runtime_graph()
     envs = deepcopy(graph.envs)
-    envs["real"]["traversability_publish_hz"] = 5.0
+    envs["real"]["traversability_publish_hz"] = 1.0
     parameter_graph = RuntimeGraph(
         root=graph.root,
         topics=graph.topics,

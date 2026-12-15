@@ -21,11 +21,14 @@ class SceneGraphCache:
         self._ttl = ttl_sec
         self._cached_result: Any | None = None
         self._hash: str | None = None
+        self._last_str: str | None = None
         self._timestamp: float = 0.0
 
     @staticmethod
     def _compute_hash(sg_json: Any) -> str:
         """Compute a stable content hash for a scene graph payload."""
+        if isinstance(sg_json, str):
+            return hashlib.sha1(sg_json.encode("utf-8")).hexdigest()
         try:
             serialized = json.dumps(sg_json, sort_keys=True, default=str)
         except (TypeError, ValueError):
@@ -47,16 +50,29 @@ class SceneGraphCache:
             force_refresh: When True, bypass the cache and re-parse.
         """
         now = time.monotonic()
-        h = self._compute_hash(sg_json)
-        if (
+        fresh = (
             not force_refresh
-            and h == self._hash
             and self._cached_result is not None
             and (now - self._timestamp) < self._ttl
-        ):
+        )
+        if isinstance(sg_json, str):
+            if fresh and self._last_str is not None and (
+                sg_json is self._last_str or sg_json == self._last_str
+            ):
+                return self._cached_result
+            result = parse_fn(sg_json)
+            self._cached_result = result
+            self._last_str = sg_json
+            self._hash = None
+            self._timestamp = now
+            return result
+
+        h = self._compute_hash(sg_json)
+        if fresh and h == self._hash:
             return self._cached_result
         result = parse_fn(sg_json)
         self._cached_result = result
+        self._last_str = None
         self._hash = h
         self._timestamp = now
         return result
@@ -65,4 +81,5 @@ class SceneGraphCache:
         """Clear the cached result."""
         self._cached_result = None
         self._hash = None
+        self._last_str = None
         self._timestamp = 0.0

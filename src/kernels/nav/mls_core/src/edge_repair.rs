@@ -66,6 +66,10 @@ pub(crate) fn repair_edges(
         None,
         None,
         true,
+        None,
+        None,
+        0.0,
+        0.20,
     )
     .0
 }
@@ -82,6 +86,10 @@ pub(crate) fn repair_edges_local(
     wall_seed: Option<&LocalWallSeed<'_>>,
     mut delta: Option<&mut GraphPatchDelta>,
     allow_outside_removed_nodes: bool,
+    local_surface_z: Option<&[f32]>,
+    wall_context_z: Option<&[f32]>,
+    metric_step_limit_m: f32,
+    resolution: f64,
 ) -> (EdgeRepairReport, Vec<f32>) {
     let mut forced_ids = graph.node_ids_in_bounds(graph_window);
     forced_ids.sort_unstable();
@@ -102,6 +110,10 @@ pub(crate) fn repair_edges_local(
         config,
         Some(&adj_spec),
         wall_seed,
+        local_surface_z,
+        wall_context_z,
+        metric_step_limit_m,
+        resolution,
     );
     let mut report = EdgeRepairReport {
         local: !local_cells.is_empty()

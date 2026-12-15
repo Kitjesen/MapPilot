@@ -128,6 +128,7 @@ src/nav/services/plan/**/CMakeFiles/
 !sim/packages/controllers/doso/thunder_v4/cts_moe/policy/policy_cts_moe_80708.onnx
 !sim/packages/controllers/doso/thunder_v4/cts_moe/policy/policy_cts_moe_v39_61128.onnx
 !sim/packages/controllers/doso/thunder_v4/cts_moe/policy/policy_locomotion_v0_0_13v_m1001.onnx
+!sim/packages/controllers/doso/thunder_v4/cts_moe/policy/policy_locomotion_v0_0_14v_m1001.onnx
 !sim/packages/worlds/factory_park_robot_yard_safety/1.0.0/artifacts/heightfield_f32.bin
 *.hbm
 mobileclip2_b.ts

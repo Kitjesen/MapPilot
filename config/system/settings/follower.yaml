@@ -2,7 +2,7 @@
 native_nav:
   corridor_lookahead_m: 3.0
   goal_reached_m: 0.35
-  goal_height_tolerance_m: 0.35
+  goal_height_tolerance_m: 0.75
   waypoint_reached_m: 0.6
   follower:
     goal_tolerance_m: 0.2

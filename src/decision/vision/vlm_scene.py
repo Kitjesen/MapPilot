@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 _MAX_IMAGE_DIM = 512
 
 
-def _encode_image(image: np.ndarray) -> str | None:
+def _encode_image(image: np.ndarray, max_dim: int = _MAX_IMAGE_DIM) -> str | None:
     """Encode image."""
     if image is None or image.size == 0:
         return None
@@ -25,11 +25,11 @@ def _encode_image(image: np.ndarray) -> str | None:
         import cv2  # OpenCV is always available on the robot
 
         h, w = image.shape[:2]
-        scale = min(_MAX_IMAGE_DIM / max(h, w, 1), 1.0)
+        scale = min(max_dim / max(h, w, 1), 1.0)
         if scale < 1.0:
             new_w = max(1, int(w * scale))
             new_h = max(1, int(h * scale))
-            image = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_AREA)
+            image = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
         ok, buf = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 80])
         if not ok:
             return None
@@ -39,7 +39,7 @@ def _encode_image(image: np.ndarray) -> str | None:
         return None
 
 
-def _encode_image_pil(image: np.ndarray) -> str | None:
+def _encode_image_pil(image: np.ndarray, max_dim: int = _MAX_IMAGE_DIM) -> str | None:
     """Fallback encoder using PIL when OpenCV is unavailable."""
     if image is None or image.size == 0:
         return None
@@ -47,13 +47,13 @@ def _encode_image_pil(image: np.ndarray) -> str | None:
         from PIL import Image as PilImage
 
         h, w = image.shape[:2]
-        scale = min(_MAX_IMAGE_DIM / max(h, w, 1), 1.0)
+        scale = min(max_dim / max(h, w, 1), 1.0)
         rgb = image[..., ::-1] if image.ndim == 3 and image.shape[2] == 3 else image
         pil = PilImage.fromarray(rgb)
         if scale < 1.0:
             new_w = max(1, int(w * scale))
             new_h = max(1, int(h * scale))
-            pil = pil.resize((new_w, new_h), PilImage.LANCZOS)
+            pil = pil.resize((new_w, new_h), PilImage.Resampling.LANCZOS)
         buf = io.BytesIO()
         pil.save(buf, format="JPEG", quality=80)
         return base64.b64encode(buf.getvalue()).decode("ascii")
@@ -62,11 +62,11 @@ def _encode_image_pil(image: np.ndarray) -> str | None:
         return None
 
 
-def encode_image_b64(image: np.ndarray) -> str | None:
+def encode_image_b64(image: np.ndarray, *, max_dim: int = _MAX_IMAGE_DIM) -> str | None:
     """Encode a BGR numpy image to JPEG; both encoders preserve its colors."""
-    b64 = _encode_image(image)
+    b64 = _encode_image(image, max_dim)
     if b64 is None:
-        b64 = _encode_image_pil(image)
+        b64 = _encode_image_pil(image, max_dim)
     return b64
 
 
@@ -279,11 +279,12 @@ class VLMSceneAgent:
             return await self._mock_vision_response(prompt)
 
         if hasattr(self._llm, "chat_with_image"):
-            return await self._llm.chat_with_image(
+            reply: str = await self._llm.chat_with_image(
                 text_prompt=prompt,
                 image_base64=image_b64,
                 temperature=0.3,
             )
+            return reply
 
         if cls_name == "ClaudeClient":
             return await self._claude_vision_call(prompt, image_b64)
@@ -319,7 +320,8 @@ class VLMSceneAgent:
                 ],
             }
         ]
-        return await self._llm.chat(messages, temperature=0.3)
+        reply: str = await self._llm.chat(messages, temperature=0.3)
+        return reply
 
     async def _generic_vision_chat(
         self,
@@ -343,7 +345,8 @@ class VLMSceneAgent:
                 }
             )
         messages = [{"role": "user", "content": content}]
-        return await self._llm.chat(messages, temperature=0.3)
+        reply: str = await self._llm.chat(messages, temperature=0.3)
+        return reply
 
     @staticmethod
     async def _mock_vision_response(prompt: str) -> str:

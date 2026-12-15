@@ -61,7 +61,6 @@ function settings(search = '') {
       if (name === 'react') return {
         lazy: () => lazyNames[lazyIndex++],
         Suspense: 'Suspense',
-        useId: () => 'settings',
         useCallback: (fn: unknown) => fn,
         useEffect: (effect: () => void) => effects.push(effect),
         useRef: (current: unknown) => refs[refIndex++] ?? (refs[refIndex - 1] = { current }),
@@ -100,6 +99,7 @@ function settings(search = '') {
   const sseState = { session: null, slamDiag: null }
   const showToast = () => {}
   let closes = 0
+  let theme = 'light'
   return {
     refs,
     effects,
@@ -109,14 +109,15 @@ function settings(search = '') {
     showToast,
     restored: () => restored,
     closes: () => closes,
+    theme: () => theme,
     render(open = true) {
       stateIndex = 0; refIndex = 0; effects.length = 0
       return exports.SettingsMenu!({
         open,
         onClose: () => { closes++ },
-        theme: 'light',
-        resolvedTheme: 'light',
-        onThemeChange() {},
+        theme,
+        resolvedTheme: theme === 'dark' ? 'dark' : 'light',
+        onThemeChange(next: string) { theme = next },
         locale: 'zh',
         onLocaleChange() {},
         sseState,
@@ -149,6 +150,19 @@ function click(view: View | null, name: string) {
   assert.ok(button, `missing button ${name}`)
   button.props.onClick?.()
 }
+
+test('selecting Black activates the dark theme', () => {
+  const ui = settings()
+  const root = ui.render()
+  const group = descendants(root).find(node => node.props['aria-label'] === '主题')
+  const buttons = descendants(group).filter(node => node.type === 'button')
+  assert.deepEqual(buttons.map(label), ['跟随系统', '浅色', '黑色'])
+  assert.deepEqual(buttons.map(node => node.props['aria-pressed']), [false, true, false])
+  click(root, '黑色')
+  assert.equal(ui.theme(), 'dark')
+  const black = descendants(ui.render()).find(node => node.type === 'button' && label(node) === '黑色')
+  assert.equal(black?.props['aria-pressed'], true)
+})
 
 test('settings renders exactly 4 clean tabs and hides engineering tools without ?debug=1', () => {
   const ui = settings('')

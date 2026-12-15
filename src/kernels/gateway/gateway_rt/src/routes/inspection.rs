@@ -17,9 +17,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::http_util::{
-    error_response, is_safe_id, json_response, parse_query_map, run_blocking_result, unix_now_s,
-    HttpErr, JsonBody, OptionalJsonBody,
+    error_response, header_client_id, is_safe_id, json_response, parse_query_map,
+    run_blocking_result, unix_now_s, HttpErr, JsonBody, OptionalJsonBody,
 };
+use crate::routes::navigation::resolve_goal_z;
 use crate::state::GatewayState;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -31,7 +32,7 @@ pub struct RoutePointInput {
     pub x: f64,
     pub y: f64,
     #[serde(default)]
-    pub z: f64,
+    pub z: Option<f64>,
     #[serde(default)]
     pub yaw: Option<f64>,
     #[serde(default = "default_tolerance", alias = "tolerance")]
@@ -606,6 +607,18 @@ async fn upsert_route_inner(
                 format!("Invalid point id '{pid}'"),
             );
         }
+        if !pt.x.is_finite()
+            || !pt.y.is_finite()
+            || pt.z.is_some_and(|v| !v.is_finite())
+            || pt.yaw.is_some_and(|v| !v.is_finite())
+        {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "inspection_route_invalid",
+                format!("Point '{pid}' coordinates must be finite"),
+            );
+        }
+        let z_m = resolve_goal_z(&state, pt.z);
         points.push(Point {
             id: pid.into_bytes(),
             frame_id: if pt.frame_id.trim().is_empty() {
@@ -615,7 +628,7 @@ async fn upsert_route_inner(
             },
             x_m: pt.x,
             y_m: pt.y,
-            z_m: pt.z,
+            z_m,
             has_yaw: pt.yaw.is_some(),
             yaw_rad: pt.yaw.unwrap_or(0.0),
             position_tolerance_m: pt.position_tolerance_m,
@@ -867,6 +880,138 @@ pub async fn delete_inspection_route(
     }
 }
 
+fn inspection_state_upper(state_code: i32, raw_state: &str) -> String {
+    if let Some(rs) = RunState::from_i32(state_code) {
+        return rs.name().to_ascii_uppercase();
+    }
+    let trimmed = raw_state.trim();
+    if trimmed.is_empty() {
+        "UNKNOWN".to_owned()
+    } else {
+        trimmed.to_ascii_uppercase()
+    }
+}
+
+fn project_inspection_task_status(
+    rec: &InspectionTaskRecord,
+    live: &crate::state::InspectionRuntimeSnapshot,
+) -> Value {
+    let live_matches = !live.task_id.is_empty() && live.task_id == rec.task_id;
+    let state_code = if live_matches { live.state } else { rec.state_code };
+    let current_state = inspection_state_upper(state_code, &rec.state);
+    let terminal = matches!(
+        current_state.as_str(),
+        "SUCCEEDED" | "SUCCESS" | "COMPLETED" | "FAILED" | "CANCELLED"
+    );
+    let can_pause = !terminal && current_state != "PAUSED";
+    let can_resume = current_state == "PAUSED";
+    let can_cancel = !terminal;
+    let mut available_actions: Vec<&'static str> = Vec::new();
+    if can_pause {
+        available_actions.push("pause");
+    }
+    if can_resume {
+        available_actions.push("resume");
+    }
+    if can_cancel {
+        available_actions.push("cancel");
+    }
+    let snapshot_pts = rec
+        .route_snapshot
+        .get("points")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0) as u32;
+    let point_count = if live_matches && live.point_count > 0 {
+        live.point_count
+    } else {
+        snapshot_pts
+    };
+    let completed_points = if current_state == "SUCCEEDED" || current_state == "COMPLETED" {
+        point_count
+    } else if live_matches {
+        live.point_index.min(point_count)
+    } else {
+        0
+    };
+    let current_point_number = if point_count > 0 && !terminal {
+        Some((completed_points + 1).min(point_count))
+    } else {
+        None
+    };
+    let current_point_id = current_point_number
+        .and_then(|n| {
+            rec.route_snapshot
+                .get("points")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.get((n - 1) as usize))
+                .and_then(|p| p.get("id"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_owned();
+    let map_content_epoch = rec
+        .route_snapshot
+        .get("map_content_epoch")
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let reason = if live_matches && !live.reason.is_empty() {
+        live.reason.clone()
+    } else {
+        rec.reason.clone()
+    };
+
+    json!({
+        "schema_version": "lingtu.inspection.task.v1",
+        "ok": true,
+        "found": true,
+        "task_id": rec.task_id,
+        "request_id": rec.request_id,
+        "route_id": rec.route_id,
+        "map_id": rec.map_id,
+        "route_revision": rec.route_revision,
+        "state": current_state.to_ascii_lowercase(),
+        "current_state": current_state,
+        "state_code": state_code,
+        "state_source": if live_matches { "native_task_event" } else { "business_ack_only" },
+        "execution_confirmed": live_matches,
+        "terminal": terminal,
+        "terminal_source": if terminal { "native_task_event" } else { "" },
+        "reason": reason,
+        "progress": {
+            "known": live_matches || point_count > 0,
+            "completed_points": completed_points,
+            "point_count": point_count,
+            "current_point_number": current_point_number,
+            "current_point_id": current_point_id,
+            "loop_number": if live_matches { Some(live.loop_index + 1) } else { Some(1) },
+            "retry_count": if live_matches { live.retry_count } else { 0 },
+            "action": if live_matches { live.action.as_str() } else { "" },
+            "evidence_id": if live_matches { live.evidence_id.as_str() } else { "" },
+        },
+        "available_actions": available_actions,
+        "can_pause": can_pause,
+        "can_resume": can_resume,
+        "can_cancel": can_cancel,
+        "identity": {
+            "task_id": rec.task_id,
+            "route_id": rec.route_id,
+            "map_id": rec.map_id,
+            "map_content_epoch": map_content_epoch,
+            "route_revision": rec.route_revision,
+        },
+        "product_session_id": rec.product_session_id,
+        "created_at": rec.created_at,
+        "updated_at": rec.updated_at,
+        "timeline": rec.timeline,
+        "delivery": {
+            "continuity": "live",
+            "history_complete": true,
+            "retention": "durable_gateway_projection",
+        },
+    })
+}
+
 pub async fn get_inspection_tasks(State(state): State<Arc<GatewayState>>, req: Request) -> Response {
     let q = parse_query_map(req.uri());
     let map_filter = q.get("map_id").cloned().filter(|s| !s.is_empty());
@@ -874,23 +1019,22 @@ pub async fn get_inspection_tasks(State(state): State<Arc<GatewayState>>, req: R
     let include_terminal = q
         .get("include_terminal")
         .map(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(true);
+        .unwrap_or(false);
     let limit = q
         .get("limit")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(20)
         .clamp(1, 200);
     let dir = state.config.inspection_dir.clone();
+    let live = state.telemetry.read().inspection.clone();
 
     let res = tokio::task::spawn_blocking(move || {
-        let tasks: Vec<InspectionTaskRecord> = load_all_tasks(&dir)
+        let tasks: Vec<Value> = load_all_tasks(&dir)
             .into_iter()
             .filter(|t| map_filter.as_deref().is_none_or(|m| t.map_id == m))
             .filter(|t| route_filter.as_deref().is_none_or(|r| t.route_id == r))
-            .filter(|t| {
-                include_terminal
-                    || !matches!(t.state.as_str(), "succeeded" | "failed" | "cancelled")
-            })
+            .map(|t| project_inspection_task_status(&t, &live))
+            .filter(|v| include_terminal || v.get("terminal").and_then(Value::as_bool) != Some(true))
             .take(limit)
             .collect();
         tasks
@@ -901,6 +1045,8 @@ pub async fn get_inspection_tasks(State(state): State<Arc<GatewayState>>, req: R
         Ok(tasks) => json_response(
             StatusCode::OK,
             json!({
+                "schema_version": "lingtu.inspection.task.v1",
+                "retention": "durable_gateway_projection",
                 "ok": true,
                 "tasks": tasks,
                 "count": tasks.len(),
@@ -920,7 +1066,7 @@ pub async fn post_inspection_task(
     headers: HeaderMap,
     JsonBody(req): JsonBody<InspectionTaskStartInput>,
 ) -> Response {
-    let caller = headers.get("x-client-id").and_then(|v| v.to_str().ok());
+    let caller = header_client_id(&headers);
     if let Err(resp) = state.check_control_lease(caller) {
         return resp;
     }
@@ -1111,6 +1257,7 @@ pub async fn post_inspection_task(
                 "inspection",
             );
             let payload = json!({
+                "schema_version": "lingtu.inspection.task.v1",
                 "ok": true,
                 "accepted": true,
                 "action": "start",
@@ -1120,8 +1267,11 @@ pub async fn post_inspection_task(
                 "map_id": rec.map_id,
                 "revision": rec.route_revision,
                 "state": rec.state,
+                "lifecycle": "submission_accepted",
+                "terminal": false,
+                "ts": unix_now_s(),
             });
-            state.emit_event("inspection_task", payload.clone());
+            state.emit_event("inspection_task_event", payload.clone());
             json_response(StatusCode::ACCEPTED, payload)
         }
         Ok(Err((st, code, msg))) => error_response(st, code, msg),
@@ -1146,31 +1296,43 @@ pub async fn get_inspection_task(
     }
     let dir = state.config.inspection_dir.clone();
     let tid = task_id.clone();
+    let live = state.telemetry.read().inspection.clone();
     let res = tokio::task::spawn_blocking(move || load_task_record(&dir, &tid)).await;
     match res {
-        Ok(Some(rec)) => json_response(
+        Ok(Some(rec)) => json_response(StatusCode::OK, project_inspection_task_status(&rec, &live)),
+        Ok(None) => json_response(
             StatusCode::OK,
             json!({
+                "schema_version": "lingtu.inspection.task.v1",
                 "ok": true,
-                "found": true,
-                "task_id": rec.task_id,
-                "request_id": rec.request_id,
-                "route_id": rec.route_id,
-                "map_id": rec.map_id,
-                "route_revision": rec.route_revision,
-                "state": rec.state,
-                "state_code": rec.state_code,
-                "product_session_id": rec.product_session_id,
-                "created_at": rec.created_at,
-                "updated_at": rec.updated_at,
-                "reason": rec.reason,
-                "timeline": rec.timeline,
+                "found": false,
+                "task_id": task_id,
+                "current_state": "UNKNOWN",
+                "state_source": "none",
+                "execution_confirmed": false,
+                "terminal": true,
+                "terminal_source": "missing",
+                "reason": "inspection_task_not_found",
+                "progress": {
+                    "known": false,
+                    "completed_points": 0,
+                    "point_count": 0,
+                    "current_point_number": Value::Null,
+                    "current_point_id": "",
+                    "loop_number": Value::Null,
+                    "retry_count": 0,
+                    "action": "",
+                    "evidence_id": "",
+                },
+                "available_actions": [],
+                "can_pause": false,
+                "can_resume": false,
+                "can_cancel": false,
+                "identity": { "task_id": task_id },
+                "timeline": [],
+                "delivery": { "continuity": "missing" },
+                "updated_at": unix_now_s(),
             }),
-        ),
-        Ok(None) => error_response(
-            StatusCode::NOT_FOUND,
-            "inspection_task_not_found",
-            format!("Inspection task '{task_id}' not found"),
         ),
         Err(err) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1267,14 +1429,18 @@ async fn control_inspection_task_inner(
     match res {
         Ok(Ok(rec)) => {
             let payload = json!({
+                "schema_version": "lingtu.inspection.task.v1",
                 "ok": true,
                 "accepted": true,
                 "action": action,
                 "task_id": rec.task_id,
                 "request_id": request_id,
                 "state": rec.state,
+                "lifecycle": "submission_accepted",
+                "terminal": false,
+                "ts": unix_now_s(),
             });
-            state.emit_event("inspection_task", payload.clone());
+            state.emit_event("inspection_task_event", payload.clone());
             json_response(StatusCode::ACCEPTED, payload)
         }
         Ok(Err((st, code, msg))) => error_response(st, code, msg),
@@ -1324,7 +1490,7 @@ pub async fn post_inspection_task_resume(
     AxumPath(task_id): AxumPath<String>,
     OptionalJsonBody(req): OptionalJsonBody<InspectionTaskControlInput>,
 ) -> Response {
-    let caller = headers.get("x-client-id").and_then(|v| v.to_str().ok());
+    let caller = header_client_id(&headers);
     if let Err(resp) = state.check_control_lease(caller) {
         return resp;
     }

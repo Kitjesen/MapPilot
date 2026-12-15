@@ -53,8 +53,10 @@ test('navigation keeps rotation and pan available while left drag selects a goal
   runInNewContext(source.slice(start, end) + 'controlsRef.current = controls', {
     THREE, OrbitControls, controlsRef, camera: new THREE.PerspectiveCamera(), renderer: { domElement: null },
   })
-  assert.equal(controlsRef.current!.mouseButtons.RIGHT, THREE.MOUSE.ROTATE)
+  assert.equal(controlsRef.current!.mouseButtons.LEFT, THREE.MOUSE.ROTATE)
+  assert.equal(controlsRef.current!.mouseButtons.RIGHT, THREE.MOUSE.PAN)
   assert.equal(controlsRef.current!.mouseButtons.MIDDLE, THREE.MOUSE.PAN)
+  assert.equal(controlsRef.current!.screenSpacePanning, false)
   assert.equal(controlsRef.current!.enableZoom, true)
   for (const button of [1, 2]) {
     const { context, event, captured } = interaction()

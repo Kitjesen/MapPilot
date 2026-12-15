@@ -103,7 +103,7 @@ def test_environment_uses_native_contract_names() -> None:
     environment = resolved.environment()
     assert environment["LINGTU_NAV_SEGMENT_MAX_DISTANCE_M"] == "2.5"
     assert environment["LINGTU_NAV_SEGMENT_MAX_WAYPOINTS"] == "20"
-    assert environment["LINGTU_NAV_SEGMENT_MAP_MAX_AGE_S"] == "0.35"
+    assert environment["LINGTU_NAV_SEGMENT_MAP_MAX_AGE_S"] == "1.5"
 
 
 def test_scan_overrides_follow_the_existing_parameter_precedence() -> None:

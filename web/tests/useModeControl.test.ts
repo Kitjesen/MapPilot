@@ -233,7 +233,7 @@ test('useModeControl supports stopToStandby, same-mode map switches, and ignores
       appSource,
       /onResumeMap=\{\(name, pose\) => \{\s*setActiveTab\('mapping'\)\s*void modeControl\.switchMode\('map', \{ mapName: name, initialPose: pose \}\)\s*\}\}/,
     )
-    assert.match(appSource, /if \(sceneWorkspace && digit >= 1 && digit <= 5 && modeControl\.allowed\)/)
+    assert.match(appSource, /if \(sceneWorkspace && event\.altKey && digit >= 1 && digit <= 5 && modeControl\.allowed\)/)
 
     const sceneSource = readFileSync(new URL('../src/components/SceneView.tsx', import.meta.url), 'utf8')
     assert.match(sceneSource, /activeMapRelocalizationTarget\(session, sseState\.mode\)/)

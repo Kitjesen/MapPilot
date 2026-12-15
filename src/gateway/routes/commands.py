@@ -67,6 +67,33 @@ def _register_agent_workbench_routes(app, gw) -> None:
     async def get_conversation_options():
         return await asyncio.to_thread(conversations.call, gw, "get_conversation_options")
 
+    @app.get("/api/v1/agent/search-plan")
+    async def plan_search(
+        target: str = Query(min_length=1), snapshot_id: str = "", site: str = "", run_id: str = "",
+        other_snapshot_id: str = "", other_site: str = "",
+    ):
+        """Consult previous searches and return a recommendation without issuing a command."""
+        result = await asyncio.to_thread(
+            conversations.call, gw, "plan_search", target, snapshot_id=snapshot_id, site=site, run_id=run_id,
+            other_snapshot_id=other_snapshot_id, other_site=other_site,
+        )
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/v1/agent/memory")
+    async def review_memory(
+        snapshot_id: str = Query(min_length=1), site: str = Query(min_length=1),
+        relative: str = "", after: str = "", since: float | None = Query(None, allow_inf_nan=False),
+        as_of: float | None = Query(None, allow_inf_nan=False), detail: bool = False,
+        similar: bool = False, exclude_sites: list[str] | None = Query(None), all_frames: bool = False,
+        relations: bool = False,
+    ):
+        """Re-query a region in a historical camera view, including evidence recorded since the answer."""
+        result = await asyncio.to_thread(
+            conversations.call, gw, "review_memory", snapshot_id, site, relative, after, since, as_of,
+            detail, similar, exclude_sites, all_frames, relations,
+        )
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
     @app.get("/api/v1/agent/providers")
     async def get_agent_providers():
         """Read local ACP provider status and setup instructions."""

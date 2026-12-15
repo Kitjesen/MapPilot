@@ -67,7 +67,9 @@ class CtsPolicy:
         self.wheel_limit = float(self.contract["actuator_limits"]["wheel_speed_rad_s"])
         self.velocity_scale = float(self.contract["velocity_scale"])
         self.run_at_idle = True
-        self.zero_wheels_at_idle = True
+        # Frame-major Brainstem-parity policies use wheel micro-torques for idle pitch balance;
+        # keep idle wheel zeroing only for legacy dual-input policies unless overridden.
+        self.zero_wheels_at_idle = bool(self.contract.get("zero_wheels_at_idle", not self._frame_major))
         self.wheel_torque_limit = float(self.contract["actuator_limits"]["wheel_torque_nm"])
         self._frames = None
         self.previous_target = None

@@ -168,7 +168,9 @@ fn fill_header(stamp_s: f64, frame_id: &str) -> msg::Header {
 
 pub fn create_backend(backend: &str) -> Result<Box<dyn SlamBackend>, String> {
     if backend == "ltlio" {
-        return Ok(Box::new(LtlioBackend::new()));
+        let mut ltlio = LtlioBackend::new();
+        ltlio.enable_async_online_loop();
+        return Ok(Box::new(ltlio));
     }
     Err(format!("unsupported SLAM backend: {backend}"))
 }

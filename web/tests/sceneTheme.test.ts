@@ -21,14 +21,19 @@ test('scene background follows light and dark themes without rebuilding the scen
   assert.ok(callback)
   const css = readFileSync(new URL('../src/App.css', import.meta.url), 'utf8')
   const scene = new THREE.Scene()
-  const grid = { material: { opacity: 0 } }
-  const majorGrid = { material: { opacity: 0 } }
+  let gridDark: boolean | null = null
+  let fxDark: boolean | null = null
+  let edlDark: boolean | null = null
+  const infiniteGrid = { setTheme: (dark: boolean) => { gridDark = dark } }
+  const robotFx = { setTheme: (dark: boolean) => { fxDark = dark } }
+  const edlPass = { setOptions: (opts: { darkTheme?: boolean }) => { edlDark = opts.darkTheme ?? null } }
+  const edlEnabledRef = { current: true }
   const document = { documentElement: { dataset: { theme: 'light' } } }
   let background = ''
   const apply = runInNewContext(ts.transpileModule(`(${callback})`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   }).outputText, {
-    THREE, scene, grid, majorGrid, document, mount: {},
+    THREE, scene, infiniteGrid, robotFx, edlPass, edlEnabledRef, document, mount: {},
     getComputedStyle: () => ({ getPropertyValue: () => background }),
   }) as () => void
   for (const theme of ['light', 'dark', 'light']) {
@@ -36,8 +41,10 @@ test('scene background follows light and dark themes without rebuilding the scen
     background = css.match(selector)![1].match(/--bg-layer-1:\s*([^;]+);/)![1].trim()
     document.documentElement.dataset.theme = theme
     apply()
-    assert.equal((scene.background as THREE.Color).getHexString(), background.slice(1))
-    assert.equal(grid.material.opacity, theme === 'dark' ? .18 : .55)
-    assert.equal(majorGrid.material.opacity, theme === 'dark' ? .28 : .72)
+    const rendered = (scene.background as THREE.Color).getHexString()
+    assert.equal(rendered, theme === 'dark' ? '000000' : background.slice(1))
+    assert.equal(gridDark, theme === 'dark')
+    assert.equal(fxDark, theme === 'dark')
+    assert.equal(edlDark, theme === 'dark')
   }
 })

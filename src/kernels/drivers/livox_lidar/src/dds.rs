@@ -443,15 +443,7 @@ impl LidarDdsModule {
         timestamp_ns: u64,
         points: &[LidarPoint],
     ) -> Result<(), String> {
-        let mut counter = CdrWriter::new_counter();
-        encode_livox_frame_into(
-            &mut counter,
-            timestamp_ns,
-            &self.lidar_frame,
-            lidar_id,
-            points,
-        );
-        let encoded_len = counter.len();
+        let encoded_len = livox_frame_cdr_len(&self.lidar_frame, points.len());
         let publish_fn = || {
             writer
                 .raw()
@@ -489,6 +481,19 @@ impl LidarDdsModule {
         );
         res.map_err(|e| format!("zenoh_publish(livox): {e}"))
     }
+}
+
+/// Exact O(1) XCDR1 encoded byte length for a `LivoxFrame` (including 4-byte CDR header).
+#[inline]
+pub fn livox_frame_cdr_len(frame_id: &str, point_count: usize) -> usize {
+    let after_str = 12 + frame_id.len() + 1;
+    let header_payload = ((after_str + 7) & !7) + 20;
+    let pts_bytes = if point_count == 0 {
+        0
+    } else {
+        point_count * 20 - 1
+    };
+    4 + header_payload + pts_bytes
 }
 
 pub fn encode_livox_frame_into(

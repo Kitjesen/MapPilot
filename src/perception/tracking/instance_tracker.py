@@ -281,6 +281,36 @@ class InstanceTracker(BeliefPropagationMixin):
         cos_angle = np.dot(diff, camera_forward[:3]) / (dist * max(np.linalg.norm(camera_forward[:3]), 1e-7))
         return cos_angle > math.cos(self.FOV_HALF_ANGLE)
 
+    def _assign_frame(self, detections: list[Detection3D]) -> dict[int, TrackedObject]:
+        """Resolve competing proposals before any observation can move a track."""
+        if self.use_hungarian_matching:
+            return self._match_detections_hungarian(detections, list(self._objects.values()))
+
+        assignments: dict[int, TrackedObject] = {}
+        claimed: set[int] = set()
+        pending = list(range(len(detections)))
+        while pending and len(claimed) < len(self._objects):
+            proposals: dict[int, tuple[int, TrackedObject]] = {}
+            retry = []
+            for idx in pending:
+                obj = self._find_match(detections[idx], excluded_object_ids=claimed)
+                if obj is None:
+                    continue
+                earlier = proposals.get(obj.object_id)
+                if earlier is not None:
+                    # A new neighbour may arrive before the detection at the old position.
+                    prev = earlier[0]
+                    a, b = detections[idx].position, detections[prev].position
+                    if (math.dist(a, obj.position), *a) >= (math.dist(b, obj.position), *b):
+                        retry.append(idx)
+                        continue
+                    retry.append(prev)
+                proposals[obj.object_id] = idx, obj
+            claimed.update(proposals)
+            assignments.update(proposals.values())
+            pending = retry
+        return assignments
+
     def update(
         self,
         detections: list[Detection3D],
@@ -316,32 +346,18 @@ class InstanceTracker(BeliefPropagationMixin):
 
         with self._lock:
             matched: list[TrackedObject] = []
-            claimed_object_ids: set[int] = set()
             observed_at = time.time() if source_ts is None else float(source_ts)
 
-            # Stage 1a: optionally resolve all detection->object assignments
-            # globally via the Hungarian algorithm. When the gate is OFF we
-            # keep the legacy per-detection greedy path unchanged.
-            hungarian_assign: dict[int, TrackedObject] | None = None
-            if self.use_hungarian_matching:
-                hungarian_assign = self._match_detections_hungarian(detections, list(self._objects.values()))
-
-            for det_idx, det in enumerate(detections):
-                # 传递真实 fx 给 _update_extent
-                if intrinsics_fx > 0:
+            if intrinsics_fx > 0:
+                for det in detections:
                     det._intrinsics_fx = intrinsics_fx
-                if hungarian_assign is not None:
-                    best_obj = hungarian_assign.get(det_idx)
-                else:
-                    best_obj = self._find_match(
-                        det,
-                        excluded_object_ids=claimed_object_ids,
-                    )
+            assignments = self._assign_frame(detections)
+            for det_idx, det in enumerate(detections):
+                best_obj = assignments.get(det_idx)
                 if best_obj is not None:
                     best_obj.update(det, dynamic=self._is_dynamic(best_obj.label))
                     best_obj.last_observed_time = observed_at
                     matched.append(best_obj)
-                    claimed_object_ids.add(best_obj.object_id)
                 else:
                     # USS-Nav: 新实例含点云
                     init_points = np.empty((0, 3))
@@ -362,7 +378,6 @@ class InstanceTracker(BeliefPropagationMixin):
                         obj.extent = extent
                     self._knowledge.enrich_from_kg(obj)
                     self._objects[self._next_id] = obj
-                    claimed_object_ids.add(obj.object_id)
                     self._next_id += 1
                     matched.append(obj)
 
@@ -370,6 +385,7 @@ class InstanceTracker(BeliefPropagationMixin):
             detected_ids = {m.object_id for m in matched}
             has_fov = camera_pos is not None and camera_forward is not None
             now_wall = time.time()
+            miss_candidates: list[TrackedObject] = []
             for obj in self._objects.values():
                 if obj.object_id in detected_ids:
                     continue
@@ -377,10 +393,27 @@ class InstanceTracker(BeliefPropagationMixin):
                 min_count = 1 if is_dyn else 2
                 miss_delay = 1.0 if is_dyn else 5.0
                 if obj.detection_count >= min_count and (now_wall - obj.last_seen) > miss_delay:
-                    if has_fov:
-                        if self._is_in_fov(obj.position, camera_pos, camera_forward):
+                    miss_candidates.append(obj)
+            if miss_candidates:
+                if has_fov:
+                    cam_p = np.asarray(camera_pos[:3], dtype=np.float64)
+                    cam_f = np.asarray(camera_forward[:3], dtype=np.float64)
+                    f_norm = max(math.sqrt(float(np.dot(cam_f, cam_f))), 1e-7)
+                    fwd_unit = cam_f / f_norm
+                    cos_thr = math.cos(self.FOV_HALF_ANGLE)
+                    obj_pos = np.array([o.position[:3] for o in miss_candidates], dtype=np.float64)
+                    diffs = obj_pos - cam_p
+                    dists = np.linalg.norm(diffs, axis=1)
+                    in_fov = (
+                        (dists >= 0.1)
+                        & (dists <= self.FOV_MAX_RANGE)
+                        & ((diffs @ fwd_unit) > dists * cos_thr)
+                    )
+                    for obj, visible in zip(miss_candidates, in_fov.tolist()):
+                        if visible:
                             obj.record_miss()
-                    else:
+                else:
+                    for obj in miss_candidates:
                         obj.record_miss()
 
             # 清理过期实例
@@ -522,20 +555,26 @@ class InstanceTracker(BeliefPropagationMixin):
             return self._match_label_box(det, self._objects.values(), excluded_object_ids, eff_merge_dist)
 
         # 空间预过滤: 只考虑 CANDIDATE_RADIUS 内的候选 (USS-Nav 用 ikd-tree 2m 半径)
-        candidates = []
-        for obj in self._objects.values():
-            if obj.object_id in excluded_object_ids:
-                continue
-            dist = float(np.linalg.norm(obj.position - det.position))
-            if dist < cand_radius:
-                candidates.append((obj, dist))
-
-        if not candidates:
+        eligible_objs = [
+            obj for obj in self._objects.values() if obj.object_id not in excluded_object_ids
+        ]
+        if not eligible_objs:
             return None
+        det_pos = np.asarray(det.position[:3], dtype=np.float64)
+        obj_pos = np.array([obj.position[:3] for obj in eligible_objs], dtype=np.float64)
+        diffs = obj_pos - det_pos
+        sq_dists = diffs[:, 0] * diffs[:, 0] + diffs[:, 1] * diffs[:, 1] + diffs[:, 2] * diffs[:, 2]
+        cand_mask = sq_dists < (cand_radius * cand_radius)
+        if not np.any(cand_mask):
+            return None
+        cand_indices = np.flatnonzero(cand_mask)
+        cand_dists = np.sqrt(sq_dists[cand_indices]).tolist()
+        candidates = [(eligible_objs[int(idx)], dist) for idx, dist in zip(cand_indices, cand_dists)]
 
         # ── 优先级 1: Semantic Match (语义强 + 几何弱) ──
         best_sem_match: TrackedObject | None = None
-        best_sem_score = -1.0
+        best_sem_score = (-1.0, -1.0)
+        geo_fwd_cache: dict[int, float] = {}
 
         for obj, dist in candidates:
             # 语义相似度 Ωsem (USS-Nav Eq.2: text feature cosine similarity)
@@ -547,14 +586,14 @@ class InstanceTracker(BeliefPropagationMixin):
                 continue
 
             # 几何相似度 Ωgeo (USS-Nav Eq.1: 点云重叠比)
-            omega_geo = 0.0
             if det_has_points and len(obj.points) > 0:
                 omega_geo = self._geometric_similarity(det.points, obj.points)
+                geo_fwd_cache[obj.object_id] = omega_geo
             else:
                 omega_geo = max(0.0, 1.0 - dist / self.merge_distance)
 
-            if omega_geo >= self.GEO_WEAK_THRESHOLD and omega_sem > best_sem_score:
-                best_sem_score = omega_sem
+            if omega_geo >= self.GEO_WEAK_THRESHOLD and (omega_sem, omega_geo) > best_sem_score:
+                best_sem_score = (omega_sem, omega_geo)
                 best_sem_match = obj
 
         if best_sem_match is not None:
@@ -569,10 +608,14 @@ class InstanceTracker(BeliefPropagationMixin):
                 if len(obj.points) == 0:
                     continue
 
-                omega_geo_fwd = self._geometric_similarity(det.points, obj.points)
+                omega_geo_fwd = geo_fwd_cache.get(obj.object_id)
+                if omega_geo_fwd is None:
+                    omega_geo_fwd = self._geometric_similarity(det.points, obj.points)
+                if omega_geo_fwd < self.GEO_STRONG_THRESHOLD:
+                    continue
                 omega_geo_bwd = self._geometric_similarity(obj.points, det.points)
 
-                if omega_geo_fwd >= self.GEO_STRONG_THRESHOLD and omega_geo_bwd >= self.GEO_STRONG_THRESHOLD:
+                if omega_geo_bwd >= self.GEO_STRONG_THRESHOLD:
                     combined = omega_geo_fwd + omega_geo_bwd
                     if combined > best_geo_score:
                         best_geo_score = combined
@@ -742,36 +785,42 @@ class InstanceTracker(BeliefPropagationMixin):
         rewrite any references they hold.
         """
         remap: dict[int, TrackedObject] = {}
-        # Higher credibility first so the survivor is always the stronger one.
-        objs = sorted(
-            self._objects.values(),
-            key=lambda o: o.credibility,
-            reverse=True,
-        )
+        # Group by lower-case label first so cross-label pairs are never compared.
+        by_label: dict[str, list[TrackedObject]] = {}
+        for obj in sorted(self._objects.values(), key=lambda o: o.credibility, reverse=True):
+            by_label.setdefault(obj.label.lower(), []).append(obj)
+
         dropped: set[int] = set()
-        for i in range(len(objs)):
-            keep = objs[i]
-            if keep.object_id in dropped:
+        dedup_dist_sq = self.dedup_distance * self.dedup_distance
+        for group in by_label.values():
+            m = len(group)
+            if m < 2:
                 continue
-            for j in range(i + 1, len(objs)):
-                drop = objs[j]
-                if drop.object_id in dropped:
+            for i in range(m):
+                keep = group[i]
+                if keep.object_id in dropped:
                     continue
-                if keep.label.lower() != drop.label.lower():
-                    continue
-                dist = float(np.linalg.norm(keep.position - drop.position))
-                if dist >= self.dedup_distance:
-                    continue
-                sim = 0.0
-                if keep.features.size > 0 and drop.features.size > 0:
-                    sim = self._cosine_similarity(keep.features, drop.features)
-                if sim <= self.dedup_clip_threshold:
-                    continue
-                if abs(keep.last_seen - drop.last_seen) >= self.dedup_time_window:
-                    continue
-                self._merge_objects(keep, drop)
-                dropped.add(drop.object_id)
-                remap[drop.object_id] = keep
+                for j in range(i + 1, m):
+                    drop = group[j]
+                    if drop.object_id in dropped:
+                        continue
+                    if keep.last_observed_time > 0 and keep.last_observed_time == drop.last_observed_time:
+                        continue
+                    if abs(keep.last_seen - drop.last_seen) >= self.dedup_time_window:
+                        continue
+                    dx = float(keep.position[0] - drop.position[0])
+                    dy = float(keep.position[1] - drop.position[1])
+                    dz = float(keep.position[2] - drop.position[2])
+                    if dx * dx + dy * dy + dz * dz >= dedup_dist_sq:
+                        continue
+                    sim = 0.0
+                    if keep.features.size > 0 and drop.features.size > 0:
+                        sim = self._cosine_similarity(keep.features, drop.features)
+                    if sim <= self.dedup_clip_threshold:
+                        continue
+                    self._merge_objects(keep, drop)
+                    dropped.add(drop.object_id)
+                    remap[drop.object_id] = keep
 
         for oid in dropped:
             self._objects.pop(oid, None)
@@ -836,11 +885,11 @@ class InstanceTracker(BeliefPropagationMixin):
     @staticmethod
     def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
         """余弦相似度。"""
-        norm_a = np.linalg.norm(a)
-        norm_b = np.linalg.norm(b)
-        if norm_a == 0 or norm_b == 0:
+        na_sq = float(np.dot(a, a))
+        nb_sq = float(np.dot(b, b))
+        if na_sq <= 0.0 or nb_sq <= 0.0:
             return 0.0
-        return float(np.dot(a, b) / (norm_a * norm_b))
+        return float(np.dot(a, b) / math.sqrt(na_sq * nb_sq))
 
     def get_scene_graph_dict(self) -> dict:
         """Export the current hierarchical scene graph directly without JSON round-tripping."""

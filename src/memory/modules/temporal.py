@@ -4,7 +4,7 @@ Records what was seen, where, and when. Enables natural language queries
 like "what did you see 5 minutes ago?" or "when did you last see a person?".
 
 Layer: L3 (Memory/Perception)
-Inputs:  scene_graph (SceneGraph), odometry (Odometry)
+Inputs:  synchronized observation, or scene_graph and odometry in standalone compositions
 Outputs: memory_context (str), temporal_summary (dict)
 """
 
@@ -19,15 +19,20 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Any
+from itertools import groupby, islice
+from typing import TYPE_CHECKING, Any
 
 from memory.modules._odometry import OdomTrackingMixin
 from memory.storage.temporal_store import TemporalStore
 from runtime.module import Module, skill
 from runtime.msgs.nav import Odometry
-from runtime.msgs.semantic import SceneGraph
+from runtime.msgs.numpy_compat import np
+from runtime.msgs.semantic import Detection3D, SceneGraph, SemanticObservation
 from runtime.registry import register
 from runtime.stream import In, Out
+
+if TYPE_CHECKING:
+    from memory.modules.vector import VectorMemoryModule
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +49,9 @@ class TemporalRecord:
     position: tuple  # (x, y, z)
     objects: list[dict[str, Any]]  # [{label, confidence, x, y, z}, ...]
     room: str = ""
+    sequence: int = 0
+    map_id: str = ""
+    content_epoch: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -51,6 +59,9 @@ class TemporalRecord:
             "position": list(self.position),
             "objects": self.objects,
             "room": self.room,
+            "sequence": self.sequence,
+            "map_id": self.map_id,
+            "content_epoch": self.content_epoch,
         }
 
     @classmethod
@@ -61,6 +72,9 @@ class TemporalRecord:
             position=(float(pos[0]), float(pos[1]), float(pos[2])),
             objects=d.get("objects", []),
             room=d.get("room", ""),
+            sequence=d.get("sequence", 0),
+            map_id=d.get("map_id", ""),
+            content_epoch=d.get("content_epoch", 0),
         )
 
 
@@ -86,6 +100,7 @@ class TemporalMemoryModule(OdomTrackingMixin, Module, layer=3):
     """
 
     # -- Ports -----------------------------------------------------------------
+    observation: In[SemanticObservation]
     scene_graph: In[SceneGraph]
     odometry: In[Odometry]
 
@@ -118,16 +133,22 @@ class TemporalMemoryModule(OdomTrackingMixin, Module, layer=3):
         self._summary_timer: threading.Timer | None = None
 
         self._jsonl_path: str = ""
-        self._store: TemporalStore | None = None
+        self.store = TemporalStore(os.path.join(save_dir, "temporal_memory.db")) if save_dir else None
 
         # Async SQLite write queue — prevents high-freq perception callbacks
         # from blocking on disk I/O.  Background thread drains the queue.
         self._write_queue: queue.Queue = queue.Queue(maxsize=2000)
         self._write_thread: threading.Thread | None = None
+        self._index_thread: threading.Thread | None = None
+        self._index_ready = threading.Event()
+        self._index_context: tuple[str, int, VectorMemoryModule] | None = None
+        self._region_jobs: dict[tuple[int, str], float] = {}
+        self._region_errors: set[tuple[int, str]] = set()
 
     # -- Lifecycle -------------------------------------------------------------
 
     def setup(self) -> None:
+        self.observation.subscribe(self._on_observation)
         self.odometry.subscribe(self._on_odom)
         self.scene_graph.subscribe(self._on_scene_graph)
 
@@ -135,17 +156,12 @@ class TemporalMemoryModule(OdomTrackingMixin, Module, layer=3):
             os.makedirs(self._save_dir, exist_ok=True)
             self._jsonl_path = os.path.join(self._save_dir, "temporal_memory.jsonl")
             self._load_from_disk()
-            db_path = os.path.join(self._save_dir, "temporal_memory.db")
-            try:
-                self._store = TemporalStore(db_path)
-            except Exception as exc:
-                logger.warning("TemporalMemory: could not open SQLite store: %s", exc)
 
     def start(self) -> None:
         super().start()
         self._stopped = False
         self._schedule_summary()
-        if self._store is not None:
+        if self.store is not None:
             self._write_thread = threading.Thread(
                 target=self._write_worker, daemon=True, name="TemporalStore-writer"
             )
@@ -156,59 +172,185 @@ class TemporalMemoryModule(OdomTrackingMixin, Module, layer=3):
         if self._summary_timer is not None:
             self._summary_timer.cancel()
             self._summary_timer = None
-        # Signal writer thread to drain and exit
-        self._write_queue.put(None)
         if self._write_thread is not None:
-            self._write_thread.join(timeout=3.0)
+            # Closing SQLite while the writer is still draining can lose the final photos and receipts.
+            self._write_queue.put(None)
+            self._write_thread.join()
             self._write_thread = None
-        if self._store is not None:
-            self._store.close()
+        if self._index_thread is not None:
+            self._index_ready.set()
+            self._index_thread.join()
+            self._index_thread = None
+        if self.store is not None:
+            self.store.close()
         super().stop()
+
+    def save_view(
+        self, number: int, map_id: str, epoch: int, meta: dict[str, Any], thumbnail: np.ndarray,
+        crops: dict[str, np.ndarray] | None = None,
+    ) -> None:
+        """Use the existing writer for sparse visual evidence, including negative observations."""
+        if self.store is None:
+            return
+        try:
+            self._write_queue.put_nowait(dict(
+                number=number, map_id=map_id, epoch=epoch, meta=meta,
+                thumbnail=thumbnail, capacity=self._max_records, crops=crops,
+            ))
+        except queue.Full:
+            logger.warning("TemporalStore queue full, dropping camera view %s", number)
+
+    def save_attempt(self, attempt: dict[str, Any]) -> None:
+        try:
+            self._write_queue.put_nowait({"attempt": attempt, "capacity": self._max_records})
+        except queue.Full:
+            logger.warning("TemporalStore queue full, dropping search update %s", attempt["attempt_id"])
 
     def _write_worker(self) -> None:
         """Background thread: drain the write queue into SQLite."""
-        while True:
-            item = self._write_queue.get()
-            if item is None:  # sentinel → exit
-                break
-            if self._store is None:
-                continue
+        if self.store is None:
+            return
+        pending = iter(self._write_queue.get, None)
+        for first in pending:
+            # Take only work already queued. A receipt or entity write ends the photo transaction.
+            batch = [first, *islice(pending, min(15, self._write_queue.qsize()))]
+            for photos, group in groupby(batch, key=lambda row: "thumbnail" in row):
+                rows = list(group)
+                if photos and len(rows) > 1:
+                    try:
+                        self.store.save_views(rows, self._max_records)
+                        self._index_ready.set()
+                        continue
+                    except Exception as exc:
+                        logger.warning("Retrying camera views individually after batch failure: %s", exc)
+                for item in rows:
+                    try:
+                        if "attempt" in item:
+                            self.store.save_attempt(**item)
+                        elif photos:
+                            self.store.save_view(**item)
+                            self._index_ready.set()
+                        else:
+                            self.store.insert(**item)
+                    except Exception as exc:
+                        logger.warning("TemporalStore async write failed: %s", exc)
+
+    def index_history(self, map_id: str, epoch: int, vectors: VectorMemoryModule) -> None:
+        """Index retained photos in the background, including incomplete work after a restart."""
+        with self._lock:
+            self._index_context = map_id, epoch, vectors
+            self._region_jobs.clear()
+            self._region_errors.clear()
+        if self._index_thread is None:
+            self._index_thread = threading.Thread(target=self._index_worker, daemon=True, name="VisualMemory-index")
+            self._index_thread.start()
+        self._index_ready.set()
+
+    def request_regions(self, map_id: str, epoch: int, missing: dict[tuple[int, str], float]) -> str:
+        """Coalesce overlapping searches. Only an explicit region query requests crop inference."""
+        with self._lock:
+            if self._index_context is None or self._index_context[:2] != (map_id, epoch):
+                return ""
+            if self._region_errors.intersection(missing):
+                self._region_errors.difference_update(missing)
+                return "failed"
+            self._region_jobs.update(missing)
+        self._index_ready.set()
+        return "indexing"
+
+    def _index_regions(self, store: TemporalStore, context: tuple[str, int, VectorMemoryModule]) -> None:
+        map_id, epoch, vectors = context
+        while self._region_jobs and not self._stopped:
+            with self._lock:
+                if context != self._index_context:
+                    return
+                jobs = dict(islice(self._region_jobs.items(), vectors.REGION_BATCH))
             try:
-                self._store.insert(**item)
+                samples = {}
+                for (number, site), ts in jobs.items():
+                    jpeg = store.region_jpeg(map_id, epoch, number, site)
+                    if jpeg:
+                        samples[number, site] = ts, jpeg
+                features = vectors.region_features(samples)
+                if features:
+                    store.cache_regions(vectors.image_model, features)
             except Exception as exc:
-                logger.debug("TemporalStore async write failed: %s", exc)
+                logger.warning("Region indexing failed for %s: %s", map_id, exc)
+                features = {}
+            with self._lock:
+                if context != self._index_context:
+                    return
+                for key in jobs:
+                    self._region_jobs.pop(key)
+                self._region_errors.update(jobs.keys() - features.keys())
+
+    def _index_worker(self) -> None:
+        # Model inference must not hold up the camera callback or the SQLite writer.
+        store = self.store
+        if store is None:
+            return
+        while True:
+            self._index_ready.wait()
+            self._index_ready.clear()
+            if self._stopped:
+                return
+            context = self._index_context
+            if context is None:
+                continue
+            map_id, epoch, vectors = context
+            model = vectors.image_model
+            try:
+                self._index_regions(store, context)
+                for number, ts, _, bgr in store.image_index(map_id, epoch, model, missing_only=True):
+                    if self._region_jobs:
+                        self._index_regions(store, context)
+                    if self._stopped or context != self._index_context:
+                        break
+                    feature = vectors.image_feature(f"snap_{number:02d}", ts, bgr)
+                    if feature is not None:
+                        store.cache_images(model, {number: feature})
+            except Exception as exc:
+                logger.warning("Image indexing failed for %s: %s", map_id, exc)
 
     # -- Port callbacks --------------------------------------------------------
 
-    def _on_scene_graph(self, sg: SceneGraph) -> None:
-        now = time.time()
+    def _on_observation(self, obs: SemanticObservation) -> None:
+        pose = obs.robot_pose
+        if pose is None or obs.status not in {"positive", "negative"}:
+            return
+        self._record_frame(obs.source_ts, (pose.x, pose.y, pose.z), obs.detections,
+                           sequence=obs.sequence, map_id=obs.map_id, content_epoch=obs.content_epoch)
 
-        # De-duplicate: skip if too soon since last record
+    def _on_scene_graph(self, sg: SceneGraph) -> None:
+        if self.observation.latest is not None:
+            return
+        odom = self._last_odom
+        pos = (float(odom.x), float(odom.y), float(odom.z)) if odom else (0.0, 0.0, 0.0)
+        self._record_frame(sg.ts, pos, tuple(sg.objects), map_id=sg.map_id, content_epoch=sg.content_epoch)
+
+    def _record_frame(
+        self, now: float, pos: tuple[float, float, float], detections: tuple[Detection3D, ...],
+        *, sequence: int = 0, map_id: str, content_epoch: int,
+    ) -> None:
         if now - self._last_record_ts < self._min_observation_interval:
             return
-
-        odom = self._last_odom
-        if odom is None:
-            pos = (0.0, 0.0, 0.0)
-        else:
-            pos = (float(odom.x), float(odom.y), float(odom.z))
-
+        located = [(obj, obj.position) for obj in detections if obj.label and obj.position is not None]
         objects = [
             {
                 "label": obj.label,
                 "confidence": round(float(obj.confidence), 3),
-                "x": round(float(obj.position.x), 3),
-                "y": round(float(obj.position.y), 3),
-                "z": round(float(obj.position.z), 3),
+                "x": round(float(point.x), 3),
+                "y": round(float(point.y), 3),
+                "z": round(float(point.z), 3),
             }
-            for obj in sg.objects
-            if obj.label
+            for obj, point in located
         ]
 
         record = TemporalRecord(
             timestamp=now,
             position=pos,
             objects=objects,
+            sequence=sequence, map_id=map_id, content_epoch=content_epoch,
         )
 
         with self._lock:
@@ -219,20 +361,18 @@ class TemporalMemoryModule(OdomTrackingMixin, Module, layer=3):
             self._append_to_disk(record)
 
         # Enqueue per-entity SQLite writes (non-blocking; background thread drains)
-        if self._store is not None:
+        if self.store is not None:
             robot_x, robot_y = float(pos[0]), float(pos[1])
-            for sg_obj in sg.objects:
-                if not sg_obj.label:
-                    continue
+            for obj, (detection, _) in zip(objects, located):
                 item: dict[str, Any] = dict(
-                    label=sg_obj.label,
-                    confidence=round(float(sg_obj.confidence), 3),
-                    pos_x=round(float(sg_obj.position.x), 3),
-                    pos_y=round(float(sg_obj.position.y), 3),
+                    label=obj["label"],
+                    confidence=obj["confidence"],
+                    pos_x=obj["x"],
+                    pos_y=obj["y"],
                     robot_x=robot_x,
                     robot_y=robot_y,
                     ts=now,
-                    embedding=getattr(sg_obj, "clip_feature", None),
+                    embedding=detection.clip_feature,
                 )
                 try:
                     self._write_queue.put_nowait(item)
@@ -355,7 +495,8 @@ class TemporalMemoryModule(OdomTrackingMixin, Module, layer=3):
         # Pattern: "last seen <label>" or "when did you last see <label>"
         m = re.search(r"last\s+see(?:n)?\s+(\w+)", question_lower)
         if m:
-            return self.get_entity_history(m.group(1))
+            history: str = self.get_entity_history(m.group(1))
+            return history
 
         # Pattern: "X minutes ago"
         m = re.search(r"(\d+(?:\.\d+)?)\s+minutes?\s+ago", question_lower)
@@ -391,10 +532,14 @@ class TemporalMemoryModule(OdomTrackingMixin, Module, layer=3):
         last = records[-1]
         age_str = _format_age(time.time() - last.timestamp)
         pos = last.position
+        locations = ", ".join(
+            f"({obj['x']:.1f}, {obj['y']:.1f}, {obj['z']:.1f})"
+            for obj in last.objects if obj["label"].lower() == label.lower()
+        )
 
         lines = [
             f"'{label}' sighted {len(records)} time(s).",
-            f"Last seen {age_str} at ({pos[0]:.1f}, {pos[1]:.1f}).",
+            f"Last seen {age_str} at {locations} from ({pos[0]:.1f}, {pos[1]:.1f}, {pos[2]:.1f}).",
         ]
         if len(records) > 1:
             first = records[0]

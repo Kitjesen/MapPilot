@@ -19,7 +19,7 @@ use crate::{
 };
 
 const MAGIC: &[u8; 5] = b"LTMLS";
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 const ENDIAN_MARKER: u32 = 0x0102_0304;
 const MAX_META_STR_LEN: usize = 4096;
 const MAX_PROFILE_LEN: usize = 256;
@@ -115,14 +115,40 @@ fn write_str(w: &mut impl Write, s: &str) -> Result<(), CacheError> {
     Ok(())
 }
 
-fn write_cells(w: &mut impl Write, cells: &[SurfaceCell]) -> std::io::Result<()> {
+const WRITE_CHUNK_BYTES: usize = 64 * 1024;
+
+fn write_cells(w: &mut impl Write, cells: &[SurfaceCell], buf: &mut Vec<u8>) -> std::io::Result<()> {
     write_u64(w, cells.len() as u64)?;
+    buf.clear();
     for cell in cells {
-        let mut buf = [0u8; 12];
-        buf[0..4].copy_from_slice(&cell.x.to_le_bytes());
-        buf[4..8].copy_from_slice(&cell.y.to_le_bytes());
-        buf[8..12].copy_from_slice(&cell.z.to_le_bytes());
-        w.write_all(&buf)?;
+        buf.extend_from_slice(&cell.x.to_le_bytes());
+        buf.extend_from_slice(&cell.y.to_le_bytes());
+        buf.extend_from_slice(&cell.z.to_le_bytes());
+        if buf.len() >= WRITE_CHUNK_BYTES {
+            w.write_all(buf)?;
+            buf.clear();
+        }
+    }
+    if !buf.is_empty() {
+        w.write_all(buf)?;
+        buf.clear();
+    }
+    Ok(())
+}
+
+fn write_f32_slice(w: &mut impl Write, vals: &[f32], buf: &mut Vec<u8>) -> std::io::Result<()> {
+    write_u64(w, vals.len() as u64)?;
+    buf.clear();
+    for &v in vals {
+        buf.extend_from_slice(&v.to_le_bytes());
+        if buf.len() >= WRITE_CHUNK_BYTES {
+            w.write_all(buf)?;
+            buf.clear();
+        }
+    }
+    if !buf.is_empty() {
+        w.write_all(buf)?;
+        buf.clear();
     }
     Ok(())
 }
@@ -206,56 +232,125 @@ fn write_state_payload(
 
     write_u64(w, revision)?;
     write_u8(w, u8::from(state.surface_source))?;
+    write_f32(w, state.metric_step_limit_m)?;
 
-    // Flat arrays.
+    // Flat arrays streamed in 64 KB chunks to avoid per-element write_all overhead.
     let surface = &state.artifact.surface;
     let graph = &state.artifact.graph;
-    write_cells(w, &state.occupied)?;
-    write_cells(w, &surface.observed)?;
-    write_cells(w, &surface.inferred)?;
+    let mut chunk_buf = Vec::with_capacity(WRITE_CHUNK_BYTES + 64);
+    write_cells(w, &state.occupied, &mut chunk_buf)?;
+    write_f32_slice(w, &state.occupied_z, &mut chunk_buf)?;
+    write_cells(w, &surface.observed, &mut chunk_buf)?;
+    write_cells(w, &surface.inferred, &mut chunk_buf)?;
 
     write_u64(w, graph.nodes.len() as u64)?;
+    chunk_buf.clear();
     for node in &graph.nodes {
-        let mut buf = [0u8; 16];
-        buf[0..4].copy_from_slice(&node.id.to_le_bytes());
-        buf[4..8].copy_from_slice(&node.cell.x.to_le_bytes());
-        buf[8..12].copy_from_slice(&node.cell.y.to_le_bytes());
-        buf[12..16].copy_from_slice(&node.cell.z.to_le_bytes());
-        w.write_all(&buf)?;
+        chunk_buf.extend_from_slice(&node.id.to_le_bytes());
+        chunk_buf.extend_from_slice(&node.cell.x.to_le_bytes());
+        chunk_buf.extend_from_slice(&node.cell.y.to_le_bytes());
+        chunk_buf.extend_from_slice(&node.cell.z.to_le_bytes());
+        if chunk_buf.len() >= WRITE_CHUNK_BYTES {
+            w.write_all(&chunk_buf)?;
+            chunk_buf.clear();
+        }
+    }
+    if !chunk_buf.is_empty() {
+        w.write_all(&chunk_buf)?;
+        chunk_buf.clear();
     }
 
     write_u64(w, graph.edges.len() as u64)?;
     let mut total_corridor: u64 = 0;
     for edge in &graph.edges {
         let len = u64::from(edge.corridor_len);
-        let mut buf = [0u8; 28];
-        buf[0..4].copy_from_slice(&edge.a.to_le_bytes());
-        buf[4..8].copy_from_slice(&edge.b.to_le_bytes());
-        buf[8..12].copy_from_slice(&edge.cost.to_le_bytes());
-        buf[12..20].copy_from_slice(&total_corridor.to_le_bytes());
-        buf[20..28].copy_from_slice(&len.to_le_bytes());
-        w.write_all(&buf)?;
+        chunk_buf.extend_from_slice(&edge.a.to_le_bytes());
+        chunk_buf.extend_from_slice(&edge.b.to_le_bytes());
+        chunk_buf.extend_from_slice(&edge.cost.to_le_bytes());
+        chunk_buf.extend_from_slice(&total_corridor.to_le_bytes());
+        chunk_buf.extend_from_slice(&len.to_le_bytes());
+        if chunk_buf.len() >= WRITE_CHUNK_BYTES {
+            w.write_all(&chunk_buf)?;
+            chunk_buf.clear();
+        }
         total_corridor = total_corridor.checked_add(len).ok_or(CacheError::Corrupt)?;
+    }
+    if !chunk_buf.is_empty() {
+        w.write_all(&chunk_buf)?;
+        chunk_buf.clear();
     }
 
     write_u64(w, total_corridor)?;
     for edge in &graph.edges {
         for cell in graph.edge_corridor(edge) {
-            let mut buf = [0u8; 12];
-            buf[0..4].copy_from_slice(&cell.x.to_le_bytes());
-            buf[4..8].copy_from_slice(&cell.y.to_le_bytes());
-            buf[8..12].copy_from_slice(&cell.z.to_le_bytes());
-            w.write_all(&buf)?;
+            chunk_buf.extend_from_slice(&cell.x.to_le_bytes());
+            chunk_buf.extend_from_slice(&cell.y.to_le_bytes());
+            chunk_buf.extend_from_slice(&cell.z.to_le_bytes());
+            if chunk_buf.len() >= WRITE_CHUNK_BYTES {
+                w.write_all(&chunk_buf)?;
+                chunk_buf.clear();
+            }
         }
     }
+    if !chunk_buf.is_empty() {
+        w.write_all(&chunk_buf)?;
+        chunk_buf.clear();
+    }
 
-    let all_cells = merge_sorted_unique(&surface.observed, &surface.inferred);
     let qs = state
         .query_surface
         .get_or_init(|| query::Surface::new(state));
-    write_u64(w, all_cells.len() as u64)?;
-    for cell in &all_cells {
-        write_f32(w, qs.wall_dist(*cell).unwrap_or(0.0))?;
+    let merged_cells;
+    let all_cells: &[SurfaceCell] = if surface.inferred.is_empty() {
+        surface.observed.as_slice()
+    } else if surface.observed.is_empty() {
+        surface.inferred.as_slice()
+    } else {
+        merged_cells = merge_sorted_unique(&surface.observed, &surface.inferred);
+        merged_cells.as_slice()
+    };
+    let direct_order = qs.cells_slice() == all_cells;
+    if direct_order {
+        write_f32_slice(w, qs.wall_slice(), &mut chunk_buf)?;
+        if let Some(sz) = qs.surface_z() {
+            write_f32_slice(w, sz, &mut chunk_buf)?;
+        } else {
+            write_u64(w, 0)?;
+        }
+    } else {
+        write_u64(w, all_cells.len() as u64)?;
+        for cell in all_cells {
+            let val = qs.wall_dist(*cell).unwrap_or(0.0);
+            chunk_buf.extend_from_slice(&val.to_le_bytes());
+            if chunk_buf.len() >= WRITE_CHUNK_BYTES {
+                w.write_all(&chunk_buf)?;
+                chunk_buf.clear();
+            }
+        }
+        if !chunk_buf.is_empty() {
+            w.write_all(&chunk_buf)?;
+            chunk_buf.clear();
+        }
+        if qs.surface_z().is_some() {
+            let res = state.resolution.unwrap_or(0.20);
+            write_u64(w, all_cells.len() as u64)?;
+            for cell in all_cells {
+                let z = qs
+                    .surface_z_for_cell(*cell)
+                    .unwrap_or(((cell.z as f64 + 1.0) * res) as f32);
+                chunk_buf.extend_from_slice(&z.to_le_bytes());
+                if chunk_buf.len() >= WRITE_CHUNK_BYTES {
+                    w.write_all(&chunk_buf)?;
+                    chunk_buf.clear();
+                }
+            }
+            if !chunk_buf.is_empty() {
+                w.write_all(&chunk_buf)?;
+                chunk_buf.clear();
+            }
+        } else {
+            write_u64(w, 0)?;
+        }
     }
 
     Ok(())
@@ -547,19 +642,36 @@ pub(crate) fn load_from_file(
         1 => true,
         _ => return Err(CacheError::Corrupt),
     };
+    let metric_step_limit_m = r.f32()?;
+    if !metric_step_limit_m.is_finite() || metric_step_limit_m < 0.0 {
+        return Err(CacheError::Corrupt);
+    }
 
     let occupied = r.sorted_cells()?;
+    let occupied_z_count = r.count(4)?;
+    let occupied_z_bytes = r.take(occupied_z_count * 4)?;
+    if occupied_z_count != 0 && occupied_z_count != occupied.len() {
+        return Err(CacheError::Corrupt);
+    }
+    let mut occupied_z = Vec::with_capacity(occupied_z_count);
+    for chunk in occupied_z_bytes.chunks_exact(4) {
+        let z = f32::from_le_bytes(chunk.try_into().unwrap());
+        if !z.is_finite() {
+            return Err(CacheError::Corrupt);
+        }
+        occupied_z.push(z);
+    }
     let observed = r.sorted_cells()?;
     let inferred = r.sorted_cells()?;
 
     let node_count = r.count(16)?;
     let node_bytes = r.take(node_count * 16)?;
     let mut nodes = Vec::with_capacity(node_count);
-    let mut node_ids = fast_set_with_capacity(node_count);
+    let mut max_node_id = 0u32;
     for chunk in node_bytes.chunks_exact(16) {
         let id = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
-        if !node_ids.insert(id) {
-            return Err(CacheError::Corrupt);
+        if id > max_node_id {
+            max_node_id = id;
         }
         nodes.push(Node {
             id,
@@ -571,6 +683,33 @@ pub(crate) fn load_from_file(
         });
     }
 
+    // Use a dense `Vec<bool>` when node IDs are compact (avoids 3x hashing per edge).
+    let dense_limit = node_count.saturating_mul(2).max(65_536);
+    let dense_ids = if (max_node_id as usize) < dense_limit {
+        let mut seen = vec![false; (max_node_id as usize) + 1];
+        for node in &nodes {
+            let slot = &mut seen[node.id as usize];
+            if *slot {
+                return Err(CacheError::Corrupt);
+            }
+            *slot = true;
+        }
+        Some(seen)
+    } else {
+        None
+    };
+    let sparse_ids = if dense_ids.is_none() {
+        let mut set = fast_set_with_capacity(node_count);
+        for node in &nodes {
+            if !set.insert(node.id) {
+                return Err(CacheError::Corrupt);
+            }
+        }
+        Some(set)
+    } else {
+        None
+    };
+
     let edge_count = r.count(28)?;
     let edge_bytes = r.take(edge_count * 28)?;
     let mut raw_edges = Vec::with_capacity(edge_count);
@@ -580,8 +719,14 @@ pub(crate) fn load_from_file(
         let cost = f32::from_le_bytes(chunk[8..12].try_into().unwrap());
         let offset = u64::from_le_bytes(chunk[12..20].try_into().unwrap());
         let len = u64::from_le_bytes(chunk[20..28].try_into().unwrap());
-        if a == b || !node_ids.contains(&a) || !node_ids.contains(&b) || !cost.is_finite() || cost <= 0.0
-        {
+        let endpoints_ok = if let Some(ref seen) = dense_ids {
+            seen.get(a as usize).copied().unwrap_or(false)
+                && seen.get(b as usize).copied().unwrap_or(false)
+        } else {
+            let set = sparse_ids.as_ref().unwrap();
+            set.contains(&a) && set.contains(&b)
+        };
+        if a == b || !endpoints_ok || !cost.is_finite() || cost <= 0.0 {
             return Err(CacheError::Corrupt);
         }
         raw_edges.push((a, b, cost, offset, len));
@@ -618,12 +763,26 @@ pub(crate) fn load_from_file(
         wall.push(w);
     }
 
+    let surface_z_count = r.count(4)?;
+    let surface_z_bytes = r.take(surface_z_count * 4)?;
+    let mut surface_z = Vec::with_capacity(surface_z_count);
+    for chunk in surface_z_bytes.chunks_exact(4) {
+        let z = f32::from_le_bytes(chunk.try_into().unwrap());
+        if !z.is_finite() {
+            return Err(CacheError::Corrupt);
+        }
+        surface_z.push(z);
+    }
+
     if r.remaining() != 0 {
         return Err(CacheError::Corrupt);
     }
 
     let all_cells = merge_sorted_unique(&observed, &inferred);
     if wall.len() != all_cells.len() {
+        return Err(CacheError::Corrupt);
+    }
+    if !surface_z.is_empty() && surface_z.len() != all_cells.len() {
         return Err(CacheError::Corrupt);
     }
 
@@ -634,6 +793,9 @@ pub(crate) fn load_from_file(
     };
     let occupied_grid = ColumnGrid::from_sorted_z(&occupied);
     let columns = Arc::new(ColumnGrid::from_sorted_indexed(&all_cells));
+    let check_flat_metric = !surface_z.is_empty()
+        && metric_step_limit_m > 0.0
+        && resolution.is_some_and(|r| r.is_finite() && r > f64::from(metric_step_limit_m) - 1e-6);
     let built_query = query::Surface::from_built(
         edges::BuiltGraphCache {
             cells: all_cells,
@@ -642,6 +804,9 @@ pub(crate) fn load_from_file(
             // exact neighbors on-the-fly from `columns`.
             adjacency: None,
             wall,
+            surface_z: (!surface_z.is_empty()).then_some(surface_z),
+            metric_step_limit_m,
+            check_flat_metric,
         },
         &graph,
         graph_config,
@@ -655,6 +820,8 @@ pub(crate) fn load_from_file(
 
     let state = PlannerState {
         occupied,
+        occupied_z,
+        metric_step_limit_m,
         known_free: Vec::new(),
         surface_config,
         graph_config,

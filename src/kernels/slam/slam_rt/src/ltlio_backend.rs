@@ -351,6 +351,11 @@ fn parse_profile_configs(
     if let Some(v) = yaml_f64(doc, "max_range").or_else(|| yaml_f64(doc, "lidar_max_range")) {
         fe.max_range_m = v.max(fe.blind_m);
     }
+    if let Some(b) = yaml_vec_f64(doc, "body_self_filter_box", 6) {
+        if b.iter().all(|v| v.is_finite()) && b[0] <= b[1] && b[2] <= b[3] && b[4] <= b[5] {
+            fe.body_self_filter_box = Some([b[0], b[1], b[2], b[3], b[4], b[5]]);
+        }
+    }
     if let Some(v) = yaml_i64(doc, "point_filter_num").or_else(|| yaml_i64(doc, "lidar_filter_num"))
     {
         fe.point_filter_num = v.max(1) as i32;
@@ -837,6 +842,7 @@ impl LtlioBackend {
         let r_il = row_major_to_mat3(&fe_cfg.imu_from_lidar_rotation);
         self.r_bl = mat3_mul(&self.r_bi, &r_il);
         self.t_bl = add3(self.t_bi, mat3_vec(&self.r_bi, fe_cfg.imu_from_lidar_translation));
+        self.frontend.set_body_from_lidar(self.r_bl, self.t_bl);
     }
 
     fn anchor_frontend_output(&mut self) {
@@ -999,6 +1005,11 @@ impl LtlioBackend {
 
     pub fn frontend_mut(&mut self) -> &mut LtlioFrontend {
         &mut self.frontend
+    }
+
+    pub fn enable_async_online_loop(&mut self) {
+        self.online_loop
+            .enable_async_worker(self.slam_config.map_frame.clone());
     }
 
     pub fn online_loop(&self) -> &OnlineLoopBackend {
@@ -1230,10 +1241,27 @@ impl LtlioBackend {
     }
 
     fn sync_online_loop_outputs(&mut self, stamp_s: f64) {
+        let sum = self.online_loop.summary();
+        let preview = if sum.keyframes > 0 {
+            Some(Arc::new(
+                self.online_loop
+                    .preview_cloud(stamp_s, &self.slam_config.map_frame),
+            ))
+        } else {
+            None
+        };
+        self.apply_online_loop_summary(stamp_s, sum, preview);
+    }
+
+    fn apply_online_loop_summary(
+        &mut self,
+        stamp_s: f64,
+        sum: crate::online_loop::OnlineLoopSummary,
+        preview: Option<Arc<Cloud>>,
+    ) {
         let prev_loops = self.outputs.global_map_loops;
         let prev_optimizations = self.outputs.global_map_optimizations;
         let prev_map_odom = self.outputs.map_odom_tf.as_ref().map(|t| t.pose);
-        let sum = self.online_loop.summary();
         self.outputs.global_map_revision = sum.revision;
         self.outputs.global_map_keyframes = sum.keyframes;
         self.outputs.global_map_registered_keyframes = sum.registered_keyframes;
@@ -1251,10 +1279,9 @@ impl LtlioBackend {
             sum.state
         };
         if sum.keyframes > 0 {
-            let preview = self
-                .online_loop
-                .preview_cloud(stamp_s, &self.slam_config.map_frame);
-            self.outputs.global_map_cloud = Some(Arc::new(preview));
+            if let Some(cloud) = preview {
+                self.outputs.global_map_cloud = Some(cloud);
+            }
             if let Some(map_odom) = sum.latest_map_odom {
                 if self.mode == SlamMode::Mapping && !self.pending_relocalized_link {
                     let tf_shifted = prev_map_odom.is_some_and(|prev| {
@@ -1450,10 +1477,16 @@ impl LtlioBackend {
             }
         };
 
-        // Pre-warm `.chunks/` on the staged `map.pcd` before atomic commit.
-        let staged_pcd = stage_dir.join("map.pcd");
-        let mut chunk_store = SpatialChunkStore::default();
-        let _ = chunk_store.open_or_build(&staged_pcd, chunk_size_m, min_points_for_chunking);
+        // Skip redundant `.chunks/` pre-warm inside temporary SaveMap `.save_jobs` capture dirs;
+        // `maps_rt::save_coord` runs PGO + DUFO and pre-warms `.chunks/` on the final committed map.
+        let is_temp_capture_dir = map_dir
+            .components()
+            .any(|c| c.as_os_str() == ".save_jobs");
+        if !is_temp_capture_dir {
+            let staged_pcd = stage_dir.join("map.pcd");
+            let mut chunk_store = SpatialChunkStore::default();
+            let _ = chunk_store.open_or_build(&staged_pcd, chunk_size_m, min_points_for_chunking);
+        }
 
         if let Err(err) = commit_staged_directory(&stage_dir, map_dir) {
             let _ = fs::remove_dir_all(&stage_dir);
@@ -1687,6 +1720,11 @@ impl LtlioBackend {
             }
         }
 
+        // Poll any completed background online-loop worker results before submitting new frames.
+        if let Some((sum, preview)) = self.online_loop.poll_async_update() {
+            self.apply_online_loop_summary(scan_out.scan_end_s, sum, preview);
+        }
+
         // Feed online loop-closure backend when actively mapping. Always pass raw
         // odom-frame `scan_body_pose` so loop-closure corrections are not re-injected
         // as odometry jumps; anchor explicitly at `map_body` on relocalized/first links.
@@ -1697,7 +1735,7 @@ impl LtlioBackend {
             && self.mode == SlamMode::Mapping
             && !scan_out.elevator.active
         {
-            let is_first = self.online_loop.keyframe_count() == 0;
+            let is_first = !self.online_loop.has_submitted_keyframe();
             let force = is_first || self.pending_relocalized_link;
             if self
                 .online_loop
@@ -1706,7 +1744,19 @@ impl LtlioBackend {
                 let reloc_link = self.pending_relocalized_link;
                 let map_body = map_body_opt.unwrap_or(scan_body_pose);
                 let initial_map_pose = (reloc_link || is_first).then_some(&map_body);
-                if self
+                if self.online_loop.is_async_worker_enabled() {
+                    if self.online_loop.submit_keyframe_async(
+                        scan_out.scan_end_s,
+                        &scan_body_pose,
+                        initial_map_pose,
+                        Arc::clone(&reg_body_cloud),
+                        reloc_link,
+                        force,
+                    ) {
+                        self.pending_relocalized_link = false;
+                        self.outputs.global_map_busy = true;
+                    }
+                } else if self
                     .online_loop
                     .append_keyframe(
                         scan_out.scan_end_s,
@@ -1745,6 +1795,10 @@ impl SlamBackend for LtlioBackend {
             self.frontend.configure(fe_cfg);
             if let Err(err) = self.online_loop.configure(om_cfg) {
                 return Status::error(format!("online_mapping_config_failed: {err}"));
+            }
+            if self.online_loop.is_async_worker_enabled() {
+                self.online_loop
+                    .enable_async_worker(self.slam_config.map_frame.clone());
             }
             if let Ok(mut reloc) = self.relocalizer.lock() {
                 reloc.set_config(reloc_cfg);
@@ -2999,5 +3053,127 @@ mod tests {
             assert!(backend.feed_imu(&mk_imu(1.0 + i as f64 * 0.01, 0.0)).ok);
         }
         assert!(backend.frontend().is_imu_initialized());
+    }
+
+    // YAML body_self_filter_box strips rear leg points beyond blind_m while keeping exterior hits.
+    #[test]
+    fn body_self_filter_drops_legs() {
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu-ltlio-self-filter-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("thunder.yaml");
+        fs::write(
+            &cfg_path,
+            concat!(
+                "imu_init_num: 5\n",
+                "blind: 0.5\n",
+                "r_il: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]\n",
+                "t_il: [-0.011, -0.02329, 0.04412]\n",
+                "navigation_body_from_imu_rotation: [0.707106781186548, 0.0, 0.707106781186548, 0.0, -1.0, 0.0, 0.707106781186548, 0.0, -0.707106781186548]\n",
+                "navigation_body_from_imu_translation: [0.379456698274331, -0.02329, 0.097177670845584]\n",
+                "body_self_filter_box: [-0.42, 0.42, -0.29, 0.29, -0.42, 0.23]\n",
+            ),
+        )
+        .expect("write yaml");
+
+        let mut backend = LtlioBackend::new();
+        let mut slam_cfg = SlamConfig::default();
+        slam_cfg.config_path = cfg_path.to_string_lossy().into_owned();
+        assert!(backend.configure(&slam_cfg).ok);
+        assert_eq!(
+            backend.frontend().config().body_self_filter_box,
+            Some([-0.42, 0.42, -0.29, 0.29, -0.42, 0.23])
+        );
+
+        let r_lb = transpose3(&backend.r_bl);
+        let t_bl = backend.t_bl;
+        let to_lidar = |bp: [f64; 3], offset_ns: i64| -> PointXyzit {
+            let p = mat3_vec(&r_lb, sub3(bp, t_bl));
+            PointXyzit {
+                x: p[0] as f32,
+                y: p[1] as f32,
+                z: p[2] as f32,
+                intensity: 10.0,
+                offset_time_ns: offset_ns,
+                line: 0,
+                tag: 0,
+            }
+        };
+
+        let mk_imu = |stamp_s: f64| ImuSample {
+            stamp_s,
+            az: 9.81,
+            ..ImuSample::default()
+        };
+        for i in 0..8 {
+            assert!(backend.feed_imu(&mk_imu(1.0 + i as f64 * 0.01)).ok);
+        }
+        assert!(backend.frontend().is_imu_initialized());
+
+        // Rear wheel-leg hits sit 0.7-0.9 m from the nose LiDAR (> blind_m = 0.5 m).
+        let leg_body_pts = [
+            [-0.38, 0.25, -0.35],
+            [-0.38, -0.25, -0.35],
+            [-0.15, 0.24, -0.30],
+        ];
+        let ext_body_pts = [
+            [2.5, 0.0, 0.2],
+            [2.5, 0.4, 0.2],
+            [0.0, 2.5, 0.2],
+            [0.0, -2.5, 0.2],
+            [-2.5, 0.0, 0.2],
+            [1.5, 0.0, -0.39],
+        ];
+        let mut pts = Vec::new();
+        // Index 0 may be skipped when skip_first=true; duplicate first exterior point there.
+        pts.push(to_lidar(ext_body_pts[0], 0));
+        for (i, bp) in leg_body_pts.iter().enumerate() {
+            let p = to_lidar(*bp, ((i + 1) * 1000) as i64);
+            assert!(
+                norm3([p.x as f64, p.y as f64, p.z as f64]) > 0.55,
+                "test leg point must lie beyond blind_m"
+            );
+            pts.push(p);
+        }
+        for (i, bp) in ext_body_pts.iter().enumerate() {
+            pts.push(to_lidar(*bp, ((i + 10) * 1000) as i64));
+        }
+
+        let frame = LidarFrame {
+            stamp_s: 1.05,
+            frame_id: "lidar".to_owned(),
+            points: pts,
+        };
+        assert!(backend.feed_lidar(&frame).ok);
+        assert!(backend.feed_imu(&mk_imu(1.08)).ok);
+
+        let outputs = backend.outputs();
+        let reg = outputs
+            .registered_cloud_body
+            .as_ref()
+            .expect("registered body cloud");
+        assert_eq!(reg.points.len(), ext_body_pts.len());
+        for p in &reg.points {
+            let inside = p.x >= -0.42
+                && p.x <= 0.42
+                && p.y >= -0.29
+                && p.y <= 0.29
+                && p.z >= -0.42
+                && p.z <= 0.23;
+            assert!(!inside, "leg point leaked into registered cloud: {p:?}");
+        }
+
+        // Invalid inverted bounds are ignored at YAML boundary.
+        let bad_path = dir.join("bad.yaml");
+        fs::write(&bad_path, "body_self_filter_box: [0.5, -0.5, -0.2, 0.2, -0.3, 0.2]\n")
+            .expect("write bad yaml");
+        let mut bad_cfg = SlamConfig::default();
+        bad_cfg.config_path = bad_path.to_string_lossy().into_owned();
+        assert!(backend.configure(&bad_cfg).ok);
+        assert!(backend.frontend().config().body_self_filter_box.is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

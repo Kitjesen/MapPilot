@@ -13,7 +13,10 @@ use lingtu_zenoh_bus::generated::enums;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::http_util::{error_response, json_response, parse_query_map, JsonBody, OptionalJsonBody};
+use crate::http_util::{
+    caller_client_id, error_response, header_client_id, json_response, parse_query_map, JsonBody,
+    OptionalJsonBody,
+};
 use crate::state::{ActiveTeleopSession, GatewayState};
 use crate::ws::{upgrade_websocket, WsMessage, WsStream};
 
@@ -71,23 +74,14 @@ pub struct SpeedRequest {
     pub client_id: Option<String>,
 }
 
-fn header_client_id(headers: &HeaderMap) -> Option<&str> {
-    headers.get("x-client-id").and_then(|v| v.to_str().ok())
-}
-
 pub async fn ws_teleop(State(state): State<Arc<GatewayState>>, req: Request) -> Response {
     let query = parse_query_map(req.uri());
     let client_id = query
         .get("client_id")
-        .cloned()
-        .or_else(|| {
-            req.headers()
-                .get("x-client-id")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned)
-        })
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| header_client_id(req.headers()))
+        .map(str::to_owned);
     let takeover = matches!(
         query.get("takeover").map(|s| s.to_ascii_lowercase()).as_deref(),
         Some("1" | "true" | "yes")
@@ -188,17 +182,18 @@ fn authority_rejected_ws_json(request_id: Option<&str>, reason: &str, estop: boo
     let mut obj = serde_json::Map::new();
     obj.insert("type".to_owned(), json!("control_rejected"));
     obj.insert("accepted".to_owned(), json!(false));
-    obj.insert("error".to_owned(), json!("operator_authority_rejected"));
-    obj.insert("reason".to_owned(), json!(reason));
     if let Some(holder) = authority_holder_from_reason(reason) {
+        obj.insert("error".to_owned(), json!("external_control_in_use"));
         obj.insert("authority_holder".to_owned(), json!(holder));
         obj.insert(
             "message".to_owned(),
             json!(format!("Operator control is currently held by {holder}")),
         );
     } else {
+        obj.insert("error".to_owned(), json!("operator_authority_rejected"));
         obj.insert("message".to_owned(), json!(reason));
     }
+    obj.insert("reason".to_owned(), json!(reason));
     if estop {
         obj.insert("estop".to_owned(), json!(true));
     }
@@ -443,7 +438,7 @@ async fn handle_teleop_ws(
                                     active_input_window = None;
                                     let _ = writer.send_text(&rejected_json(
                                         request_id,
-                                        "estop_latched",
+                                        "safety_stop",
                                         "E-stop is latched",
                                         true,
                                     )).await;
@@ -603,7 +598,7 @@ async fn handle_teleop_ws(
                                     );
                                     let _ = writer.send_text(&rejected_json(
                                         request_id,
-                                        "estop_latched",
+                                        "safety_stop",
                                         "E-stop is latched",
                                         true,
                                     )).await;
@@ -765,7 +760,7 @@ pub async fn post_command_motion(
     headers: HeaderMap,
     JsonBody(req): JsonBody<MotionCommandRequest>,
 ) -> Response {
-    let caller = req.client_id.as_deref().or_else(|| header_client_id(&headers));
+    let caller = caller_client_id(req.client_id.as_deref(), &headers);
     if let Some(action) = req.action.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if !action.eq_ignore_ascii_case("stop") {
             if let Err(resp) = state.check_control_lease(caller) {
@@ -896,7 +891,7 @@ pub async fn post_command_posture(
     JsonBody(req): JsonBody<PostureRequest>,
 ) -> Response {
     if !req.posture.trim().eq_ignore_ascii_case("stop") {
-        let caller = req.client_id.as_deref().or_else(|| header_client_id(&headers));
+        let caller = caller_client_id(req.client_id.as_deref(), &headers);
         if let Err(resp) = state.check_control_lease(caller) {
             return resp;
         }
@@ -1035,7 +1030,7 @@ pub async fn post_command_gait(
     headers: HeaderMap,
     JsonBody(req): JsonBody<GaitRequest>,
 ) -> Response {
-    let caller = req.client_id.as_deref().or_else(|| header_client_id(&headers));
+    let caller = caller_client_id(req.client_id.as_deref(), &headers);
     if let Err(resp) = state.check_control_lease(caller) {
         return resp;
     }
@@ -1088,7 +1083,7 @@ pub async fn post_command_speed(
     headers: HeaderMap,
     OptionalJsonBody(req): OptionalJsonBody<SpeedRequest>,
 ) -> Response {
-    let caller = req.client_id.as_deref().or_else(|| header_client_id(&headers));
+    let caller = caller_client_id(req.client_id.as_deref(), &headers);
     if let Err(resp) = state.check_control_lease(caller) {
         return resp;
     }

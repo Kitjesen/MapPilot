@@ -1476,6 +1476,7 @@ class RuntimeModeController:
     def _wait_for_stop(self, request_id: str) -> None:
         path = resolve_nav_status_path(env=self._state.env, environment=self._environment)
         deadline = time.monotonic() + _STOP_CONFIRMATION_TIMEOUT_S
+        poll_s = min(0.005, _STOP_POLL_INTERVAL_S)
         while time.monotonic() < deadline:
             try:
                 snapshot = json.loads(path.read_text(encoding="utf-8"))
@@ -1493,7 +1494,8 @@ class RuntimeModeController:
                     and evidence.get("state") == "CONFIRMED"
                 ):
                     return
-            time.sleep(min(_STOP_POLL_INTERVAL_S, max(0.0, deadline - time.monotonic())))
+            time.sleep(min(poll_s, max(0.0, deadline - time.monotonic())))
+            poll_s = min(_STOP_POLL_INTERVAL_S, poll_s * 2.0)
         raise ModeSwitchError(
             "motion_stop_failed",
             "Timed out waiting for driver zero-speed confirmation of navigation STOP",

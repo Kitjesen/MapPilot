@@ -242,6 +242,10 @@ impl RotateRecovery {
         self.active
     }
 
+    pub fn phase(&self) -> i32 {
+        self.phase
+    }
+
     pub fn needs_hit_bounds(&self) -> bool {
         self.refine_hits
     }
@@ -407,15 +411,18 @@ impl RotateRecovery {
             if self.escape_command(yaw, ang.cos(), ang.sin()).is_none() {
                 continue;
             }
-            let target = [
-                pos[0] + probe_dist * ang.cos(),
-                pos[1] + probe_dist * ang.sin(),
-                pos[2],
-            ];
+            let tx = pos[0] + probe_dist * ang.cos();
+            let ty = pos[1] + probe_dist * ang.sin();
+            let tz = if check_support {
+                g.follow_surface_z(tx, ty, pos[2], support_height_m, 0.30)
+            } else {
+                pos[2]
+            };
+            let target = [tx, ty, tz];
             if g.grid
                 .measured_segment_occupancy(g.bits, pos, yaw, target, yaw)
                 == 0
-                && (!check_support || g.has_ground_support(target, support_height_m))
+                && (!check_support || g.escape_ground_supported(pos, target, support_height_m))
             {
                 return true;
             }
@@ -1452,6 +1459,9 @@ pub const LT_BLOCKAGE_ACTION_CONTINUE: i32 = 0;
 pub const LT_BLOCKAGE_ACTION_REPLAN_LOCATED: i32 = 1;
 pub const LT_BLOCKAGE_ACTION_REPLAN_STUCK: i32 = 2;
 pub const LT_BLOCKAGE_ACTION_TURN_BLOCKED_STOP: i32 = 3;
+/// Timeout expired on a non-align blockage and caller did not supply `plan_grid`;
+/// caller should build `plan_grid` and query `blocked_reference_span`.
+pub const LT_BLOCKAGE_ACTION_NEED_SPAN: i32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1480,7 +1490,8 @@ pub struct LtNavBlockageGateInput {
     pub stair_ordinary: u8,
     pub execution_frozen: u8,
     pub awaiting_trajectory: u8,
-    pub _pad: [u8; 4],
+    pub has_reference_route: u8,
+    pub _pad: [u8; 3],
 }
 
 #[repr(C)]
@@ -1543,7 +1554,35 @@ impl BlockageGate {
         plan_grid: Option<&ScanGridView<'_>>,
         route_xyz: &[f64],
     ) -> LtNavBlockageGateOutput {
-        self.step_inner(input, turn_grid, plan_grid, route_xyz, false)
+        self.step_inner(input, turn_grid, plan_grid, route_xyz, false, None)
+    }
+
+    /// Run pure-yaw turn clearance and opposite-direction flip check without mutating timers.
+    pub fn preview_align_turn(
+        &mut self,
+        input: &LtNavBlockageGateInput,
+        turn_grid: Option<&ScanGridView<'_>>,
+    ) -> (f64, bool) {
+        self.eval_align_turn(input, turn_grid, false)
+    }
+
+    /// Step timer/escalation using a pre-safety `preview_align_turn` result so timers advance once.
+    pub fn step_with_turn_preview(
+        &mut self,
+        input: &LtNavBlockageGateInput,
+        plan_grid: Option<&ScanGridView<'_>>,
+        route_xyz: &[f64],
+        turn_preview: (f64, bool),
+    ) -> LtNavBlockageGateOutput {
+        self.step_inner(input, None, plan_grid, route_xyz, false, Some(turn_preview))
+    }
+
+    /// Escalate an already-confirmed blocked turn directly without synthesizing yaw velocity.
+    pub fn step_turn_blocked(
+        &mut self,
+        input: &LtNavBlockageGateInput,
+    ) -> LtNavBlockageGateOutput {
+        self.step_inner(input, None, None, &[], true, None)
     }
 
     pub fn step_turn_blocked_with_grid(
@@ -1552,17 +1591,15 @@ impl BlockageGate {
         pred_grid: Option<&ScanGridView<'_>>,
         route_xyz: &[f64],
     ) -> LtNavBlockageGateOutput {
-        self.step_inner(input, pred_grid, pred_grid, route_xyz, true)
+        self.step_inner(input, pred_grid, pred_grid, route_xyz, true, None)
     }
 
-    fn step_inner(
+    fn eval_align_turn(
         &mut self,
         input: &LtNavBlockageGateInput,
         turn_grid: Option<&ScanGridView<'_>>,
-        plan_grid: Option<&ScanGridView<'_>>,
-        route_xyz: &[f64],
         force_turn_blocked: bool,
-    ) -> LtNavBlockageGateOutput {
+    ) -> (f64, bool) {
         let mut cmd_wz = if force_turn_blocked || input.cmd_wz.abs() <= 1e-6 {
             0.0
         } else {
@@ -1636,6 +1673,22 @@ impl BlockageGate {
         if align_turn_blocked {
             cmd_wz = 0.0;
         }
+        (cmd_wz, align_turn_blocked)
+    }
+
+    fn step_inner(
+        &mut self,
+        input: &LtNavBlockageGateInput,
+        turn_grid: Option<&ScanGridView<'_>>,
+        plan_grid: Option<&ScanGridView<'_>>,
+        route_xyz: &[f64],
+        force_turn_blocked: bool,
+        turn_preview: Option<(f64, bool)>,
+    ) -> LtNavBlockageGateOutput {
+        let (cmd_wz, align_turn_blocked) = match turn_preview {
+            Some((wz, blocked)) if !force_turn_blocked => (if blocked { 0.0 } else { wz }, blocked),
+            _ => self.eval_align_turn(input, turn_grid, force_turn_blocked),
+        };
 
         let effective_near_field_stop = input.near_field_stop != 0 || align_turn_blocked;
         let body_speed = if input.body_velocity_valid != 0
@@ -1740,7 +1793,9 @@ impl BlockageGate {
                 input.local_block_replan_timeout_s
             };
             if timeout_s > 0.0 && self.blocked_accum_s >= timeout_s {
-                if !align_turn_blocked {
+                // Never stamp temporary blockage cylinders onto stairs; allow sustained
+                // stair blockage to escape via unlocated replan/fail instead of deadlocking.
+                if !align_turn_blocked && input.has_stair_override == 0 {
                     if let Some(pg) = plan_grid {
                         if let Some((center, radius)) = pg.blocked_reference_span(
                             input.robot_pos,
@@ -1757,9 +1812,17 @@ impl BlockageGate {
                             out.blocked_radius_m = radius;
                             return out;
                         }
+                    } else if input.has_reference_route != 0 {
+                        if ts.is_finite() {
+                            self.last_tick_s = ts;
+                        }
+                        out.action = LT_BLOCKAGE_ACTION_NEED_SPAN;
+                        return out;
                     }
                 }
-                if input.has_stair_override == 0
+                let stair_unstick = input.has_stair_override != 0
+                    && self.blocked_accum_s >= (timeout_s * 2.5).max(3.5);
+                if (input.has_stair_override == 0 || stair_unstick)
                     && (input.plan_status == LT_LOCAL_PLAN_STATUS_BLOCKED
                         || input.plan_status == LT_LOCAL_PLAN_STATUS_NEAR_FIELD_STOP
                         || align_turn_blocked)
@@ -1781,6 +1844,49 @@ impl BlockageGate {
         }
         if align_turn_blocked {
             out.action = LT_BLOCKAGE_ACTION_TURN_BLOCKED_STOP;
+        }
+        out
+    }
+
+    pub fn resolve_span(
+        &mut self,
+        input: &LtNavBlockageGateInput,
+        plan_grid: Option<&ScanGridView<'_>>,
+        route_xyz: &[f64],
+    ) -> LtNavBlockageGateOutput {
+        let mut out = LtNavBlockageGateOutput {
+            action: LT_BLOCKAGE_ACTION_CONTINUE,
+            effective_near_field_stop: input.near_field_stop,
+            align_turn_blocked: 0,
+            has_blocked_span: 0,
+            _pad: 0,
+            cmd_wz: input.cmd_wz,
+            blocked_center: [0.0; 3],
+            blocked_radius_m: 0.0,
+        };
+        if input.has_stair_override == 0 {
+            if let Some(pg) = plan_grid {
+                if let Some((center, radius)) =
+                    pg.blocked_reference_span(input.robot_pos, route_xyz, input.voxel_resolution)
+                {
+                    self.clear_blocked_timer();
+                    out.action = LT_BLOCKAGE_ACTION_REPLAN_LOCATED;
+                    out.has_blocked_span = 1;
+                    out.blocked_center = center;
+                    out.blocked_radius_m = radius;
+                    return out;
+                }
+            }
+        }
+        let stair_unstick = input.has_stair_override != 0
+            && input.local_block_replan_timeout_s > 0.0
+            && self.blocked_accum_s >= (input.local_block_replan_timeout_s * 2.5).max(3.5);
+        if (input.has_stair_override == 0 || stair_unstick)
+            && (input.plan_status == LT_LOCAL_PLAN_STATUS_BLOCKED
+                || input.plan_status == LT_LOCAL_PLAN_STATUS_NEAR_FIELD_STOP)
+        {
+            self.clear_blocked_timer();
+            out.action = LT_BLOCKAGE_ACTION_REPLAN_STUCK;
         }
         out
     }
@@ -2871,7 +2977,8 @@ mod tests {
         assert_eq!(gate.step(&make_inp(4.02, true), None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
         assert_eq!(gate.step(&make_inp(4.25, true), None, None, &[]).action, LT_BLOCKAGE_ACTION_REPLAN_STUCK);
 
-        // 3. Stair override suppresses REPLAN_STUCK but allows REPLAN_LOCATED when span exists.
+        // 3. Stair override suppresses REPLAN_LOCATED (never stamps blockage cylinders onto stairs)
+        //    and escalates to REPLAN_STUCK only after sustained blockage (>= 3.5 s).
         let (sx, sy, sz, res) = (80, 40, 20, 0.1);
         let bytes = ((sx * sy * sz) as usize + 7) / 8;
         let mut inf = vec![0u8; bytes];
@@ -2889,13 +2996,19 @@ mod tests {
         stair_inp.voxel_resolution = 0.1;
         assert_eq!(gate.step(&stair_inp, None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
         stair_inp.timestamp_s = 10.7;
-        // Without a located span, stair override suppresses REPLAN_STUCK.
         assert_eq!(gate.step(&stair_inp, None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
-        // With plan_grid + route showing static blockage on stair, REPLAN_LOCATED fires!
+        // Even with a blocked span on stairs, REPLAN_LOCATED must not stamp cylinders onto stairs.
         stair_inp.timestamp_s = 10.75;
-        let located = gate.step(&stair_inp, None, Some(&view), &route);
-        assert_eq!(located.action, LT_BLOCKAGE_ACTION_REPLAN_LOCATED);
-        assert_eq!(located.has_blocked_span, 1);
+        let no_span = gate.step(&stair_inp, None, Some(&view), &route);
+        assert_eq!(no_span.action, LT_BLOCKAGE_ACTION_CONTINUE);
+        assert_eq!(no_span.has_blocked_span, 0);
+        // Sustained blockage (>= 3.5 s) escalates to REPLAN_STUCK so stairs never deadlock forever.
+        stair_inp.timestamp_s = 12.6;
+        assert_eq!(gate.step(&stair_inp, None, Some(&view), &route).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        stair_inp.timestamp_s = 13.7;
+        let unstuck = gate.step(&stair_inp, None, Some(&view), &route);
+        assert_eq!(unstuck.action, LT_BLOCKAGE_ACTION_REPLAN_STUCK);
+        assert_eq!(unstuck.has_blocked_span, 0);
     }
 
     // A bystander pedestrian 3 m off to the side must not pause static blockage escalation,
@@ -3094,6 +3207,111 @@ mod tests {
             LT_BLOCKAGE_ACTION_REPLAN_STUCK,
             "stalled dynamic actor past wait cap must escalate to replan"
         );
+    }
+
+    // RotateRecovery follows sloped floor on a 12 deg ramp while still vetoing an open cliff.
+    #[test]
+    fn recovery_ramp_escape_and_cliff() {
+        let (sx, sy, sz, res) = (100, 100, 40, 0.05);
+        let bytes = ((sx * sy * sz) as usize + 7) / 8;
+        let mut inf = vec![0u8; bytes];
+        let mut meas = vec![0u8; bytes];
+        // 12 deg upward ramp (tan ~ 0.212) along +X for x in [-0.6, 1.5], y in [-1.0, 1.0].
+        for ix in 0..sx {
+            let x = (ix as f64 + 0.5) * res - 2.5;
+            if (-0.6..=1.5).contains(&x) {
+                let floor_z = (0.35 + 0.212 * x).max(0.05);
+                paint_box(
+                    &mut meas,
+                    sx,
+                    sy,
+                    sz,
+                    res,
+                    [x - 0.02, -1.0, floor_z - 0.03],
+                    [x + 0.02, 1.0, floor_z + 0.03],
+                );
+            }
+        }
+        // Side walls at y = +-0.22 and front wall at x = 0.35 block turns & forward; back ramp open.
+        paint_box(&mut inf, sx, sy, sz, res, [-2.0, 0.22, 0.55], [2.0, 0.80, 1.25]);
+        paint_box(&mut inf, sx, sy, sz, res, [-2.0, -0.80, 0.55], [2.0, -0.22, 1.25]);
+        paint_box(&mut inf, sx, sy, sz, res, [0.35, -0.80, 0.55], [0.80, 0.80, 1.25]);
+        let bits = ScanBitmaps { inflated: &inf, measured: &meas };
+        let pos = [0.0, 0.0, 0.70];
+        let g = make_grid(&inf, &meas, sx, sy, sz, res, pos, 0.0);
+        let mut rec = RotateRecovery::new(LtNavRecoveryConfig::default());
+        let st = rec.step_with_context(Some(&g.view(bits)), pos, 0.0, 0.8, 1.0, 0.35, 0.35, false);
+        assert_eq!(st.phase, LT_RECOVERY_PHASE_ESCAPE_TRANSLATE);
+        assert!(st.cmd.vx < -0.10, "expected ramp retreat along sloped floor, got {:?}", st.cmd);
+    }
+
+    // preview_align_turn leaves timers untouched, step_with_turn_preview accumulates real dt,
+    // and resolve_span suppresses REPLAN_LOCATED on stairs while unsticking after >= 3.5 s.
+    #[test]
+    fn blockage_preview_and_stair_unstick() {
+        let (sx, sy, sz, res) = (80, 40, 20, 0.1);
+        let bytes = ((sx * sy * sz) as usize + 7) / 8;
+        let mut inf = vec![0u8; bytes];
+        let meas = vec![0u8; bytes];
+        paint_box(&mut inf, sx, sy, sz, res, [1.2, -0.3, 0.2], [1.6, 0.3, 0.9]);
+        let g = make_grid(&inf, &meas, sx, sy, sz, res, [0.0, 0.0, 0.5], 0.0);
+        let bits = ScanBitmaps { inflated: &inf, measured: &meas };
+        let view = g.view(bits);
+        let route = [0.0, 0.0, 0.5, 2.5, 0.0, 0.5];
+
+        let mut gate = BlockageGate::default();
+        let mut inp = LtNavBlockageGateInput {
+            timestamp_s: 1.0,
+            local_block_replan_timeout_s: 0.6,
+            recovery_check_step: 0.25,
+            heading_error_threshold: 0.5,
+            direction_error: 0.8,
+            heading_error_rad: 0.8,
+            robot_pos: [0.0, 0.0, 0.5],
+            cmd_wz: 0.5,
+            plan_status: LT_LOCAL_PLAN_STATUS_NEAR_FIELD_STOP,
+            plan_ready: 0,
+            local_plan_failed: 1,
+            near_field_stop: 1,
+            stair_ordinary: 1,
+            execution_frozen: 1,
+            ..LtNavBlockageGateInput::default()
+        };
+        let (_, blocked) = gate.preview_align_turn(&inp, Some(&view));
+        assert!(!blocked);
+        // Simulate post-safety pure-yaw stop fed once per tick via step_with_turn_preview.
+        let o0 = gate.step_with_turn_preview(&inp, Some(&view), &route, (0.0, true));
+        assert_eq!(o0.action, LT_BLOCKAGE_ACTION_TURN_BLOCKED_STOP);
+        inp.timestamp_s = 1.65;
+        let o1 = gate.step_with_turn_preview(&inp, Some(&view), &route, (0.0, true));
+        assert_eq!(o1.action, LT_BLOCKAGE_ACTION_REPLAN_STUCK);
+
+        // resolve_span must never emit REPLAN_LOCATED when has_stair_override == 1.
+        gate.reset();
+        let mut stair_inp = LtNavBlockageGateInput {
+            timestamp_s: 10.0,
+            local_block_replan_timeout_s: 0.6,
+            robot_pos: [0.0, 0.0, 0.5],
+            voxel_resolution: 0.1,
+            plan_status: LT_LOCAL_PLAN_STATUS_BLOCKED,
+            plan_ready: 0,
+            local_plan_failed: 1,
+            has_stair_override: 1,
+            stair_ordinary: 0,
+            ..LtNavBlockageGateInput::default()
+        };
+        assert_eq!(
+            gate.resolve_span(&stair_inp, Some(&view), &route).action,
+            LT_BLOCKAGE_ACTION_CONTINUE
+        );
+        // After accumulating >= 3.5 s on stairs, step() escalates to REPLAN_STUCK without span.
+        assert_eq!(gate.step(&stair_inp, None, None, &[]).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        stair_inp.timestamp_s = 12.0;
+        assert_eq!(gate.step(&stair_inp, None, Some(&view), &route).action, LT_BLOCKAGE_ACTION_CONTINUE);
+        stair_inp.timestamp_s = 13.6;
+        let res_stair = gate.step(&stair_inp, None, Some(&view), &route);
+        assert_eq!(res_stair.action, LT_BLOCKAGE_ACTION_REPLAN_STUCK);
+        assert_eq!(res_stair.has_blocked_span, 0);
     }
 }
 

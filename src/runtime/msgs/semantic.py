@@ -244,10 +244,20 @@ class SceneGraph:
 
     def get_object_by_id(self, obj_id: str) -> Detection3D | None:
         """Get object by ID."""
-        for obj in self.objects:
-            if obj.id == obj_id:
-                return obj
-        return None
+        objs = self.objects
+        n = len(objs)
+        if n == 0:
+            return None
+        sig = (n, id(objs[0]), id(objs[-1]))
+        cache = getattr(self, "_obj_index_cache", None)
+        if cache is None or cache[0] != sig:
+            index: dict[str, Detection3D] = {}
+            for obj in objs:
+                if obj.id not in index:
+                    index[obj.id] = obj
+            cache = (sig, index)
+            self._obj_index_cache = cache
+        return cache[1].get(obj_id)
 
     def get_objects_by_label(self, label: str) -> list[Detection3D]:
         """Get objects by label (case-insensitive)."""

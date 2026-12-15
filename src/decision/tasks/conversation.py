@@ -130,7 +130,8 @@ class ConversationStore:
                     source TEXT NOT NULL DEFAULT 'operator', confidence REAL,
                     created_at REAL NOT NULL, updated_at REAL NOT NULL,
                     expires_at REAL, archived INTEGER NOT NULL DEFAULT 0,
-                    domain TEXT NOT NULL DEFAULT 'robot', owner_id TEXT NOT NULL DEFAULT 'default'
+                    domain TEXT NOT NULL DEFAULT 'robot', owner_id TEXT NOT NULL DEFAULT 'default',
+                    visual_refs TEXT
                 );
                 CREATE TABLE IF NOT EXISTS conversation_context (
                     conversation_id TEXT PRIMARY KEY, through_ordinal INTEGER NOT NULL,
@@ -202,6 +203,8 @@ class ConversationStore:
                 self._db.execute("ALTER TABLE robot_memories ADD COLUMN domain TEXT NOT NULL DEFAULT 'robot'")
             if "owner_id" not in memory_columns:
                 self._db.execute("ALTER TABLE robot_memories ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'default'")
+            if "visual_refs" not in memory_columns:
+                self._db.execute("ALTER TABLE robot_memories ADD COLUMN visual_refs TEXT")
             self._db.execute("UPDATE robot_memories SET domain=CASE WHEN layer IN ('operator','procedural','working') THEN 'bot' ELSE 'robot' END")
             self._db.execute("UPDATE turns SET queue_order=ordinal WHERE queue_order=0")
             if "metadata" not in message_columns:
@@ -410,8 +413,17 @@ class ConversationStore:
             raise ConversationError("invalid_robot_memory_owner")
         return owner
 
+    @staticmethod
+    def _memory_row(row: sqlite3.Row) -> dict:
+        entry = dict(row)
+        refs = entry.pop("visual_refs")
+        if refs:
+            entry["visual_refs"] = json.loads(refs)
+        return entry
+
     def read_robot_memory(self, *, layer: str | None = None, domain: str | None = None,
-                          owner_id: str | None = None, query: str = "", limit: int = 50) -> dict:
+                          owner_id: str | None = None, query: str = "", limit: int = 50,
+                          visual_refs: dict | None = None) -> dict:
         if layer is not None:
             layer = self._memory_layer(layer)
         domain = self._memory_domain(domain, layer) if domain is not None or layer is not None else None
@@ -434,22 +446,47 @@ class ConversationStore:
         if query.strip():
             clauses.append("lower(content) LIKE ?")
             params.append(f"%{query.strip().casefold()}%")
+        if visual_refs:
+            clauses.append("""json_extract(visual_refs, '$.map_id') = ?
+                AND json_extract(visual_refs, '$.map_content_epoch') = ?""")
+            params.extend((visual_refs["map_id"], visual_refs["map_content_epoch"]))
+            for view in visual_refs["views"]:
+                clauses.append("""EXISTS (SELECT 1 FROM json_each(visual_refs, '$.views') v
+                    WHERE json_extract(v.value, '$.snapshot_id') = ? AND json_extract(v.value, '$.site') = ?
+                    AND json_extract(v.value, '$.session_id') = ? AND json_extract(v.value, '$.sequence') = ?
+                    AND json_extract(v.value, '$.ts') = ?)""")
+                params.extend((view["snapshot_id"], view["site"], view["session_id"], view["sequence"], view["ts"]))
         with self._lock:
             rows = self._db.execute(
-                f"SELECT id,layer,content,source,confidence,created_at,updated_at,expires_at,domain,owner_id "
+                f"SELECT id,layer,content,source,confidence,created_at,updated_at,expires_at,domain,owner_id,visual_refs "
                 f"FROM robot_memories WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC LIMIT ?",
                 (*params, limit),
             ).fetchall()
-        return {"memories": [dict(row) for row in rows], "layers": ["operator", "spatial", "episodic", "procedural", "working"],
+        return {"memories": [self._memory_row(row) for row in rows], "layers": ["operator", "spatial", "episodic", "procedural", "working"],
                 "domains": ["bot", "robot"], "scope": domain or "all", "owner_id": owner, "now": now}
+
+    @staticmethod
+    def _identity_error(refs: dict | None, relation: str) -> str:
+        if relation not in {"same", "different"}:
+            return "invalid_identity_relation"
+        if not refs or len({(v["snapshot_id"], v["site"]) for v in refs["views"]}) != 2:
+            return "identity_requires_pair"
+        return ""
 
     def remember_robot_memory(self, *, layer: str, content: str, source: str = "operator",
                               domain: str | None = None, owner_id: str | None = None,
-                              confidence=None, ttl_seconds: int | None = None) -> dict:
+                              confidence=None, ttl_seconds: int | None = None, visual_refs: dict | None = None,
+                              identity_relation: str | None = None) -> dict:
         layer = self._memory_layer(layer)
         domain = self._memory_domain(domain, layer)
         owner_id = self._memory_owner(owner_id)
         content = self._memory_content(content)
+        if identity_relation is not None:
+            if error := self._identity_error(visual_refs, identity_relation):
+                return {"error": error}
+            visual_refs = {**(visual_refs or {}), "identity_relation": identity_relation}
+        if visual_refs:
+            source, confidence = "operator", None
         source = str(source or "operator").strip()
         if len(source) > 200:
             raise ConversationError("robot_memory_source_too_long")
@@ -461,12 +498,13 @@ class ConversationStore:
         expires_at = now + ttl_seconds if ttl_seconds is not None else None
         memory_id = "memory-" + uuid.uuid4().hex
         with self._lock, self._db:
-            self._db.execute("INSERT INTO robot_memories VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                             (memory_id, layer, content, source, confidence, now, now, expires_at, 0, domain, owner_id))
+            self._db.execute("INSERT INTO robot_memories VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                             (memory_id, layer, content, source, confidence, now, now, expires_at, 0, domain, owner_id,
+                              json.dumps(visual_refs, ensure_ascii=False) if visual_refs else None))
         return {"saved": True, "created": True, "memory": {
             "id": memory_id, "layer": layer, "content": content, "source": source,
             "confidence": confidence, "created_at": now, "updated_at": now, "expires_at": expires_at,
-            "domain": domain, "owner_id": owner_id}}
+            "domain": domain, "owner_id": owner_id, **({"visual_refs": visual_refs} if visual_refs else {})}}
 
     def read_bot_memory(self, **kwargs) -> dict:
         kwargs.pop("domain", None)
@@ -478,7 +516,8 @@ class ConversationStore:
 
     def update_robot_memory(self, *, memory_id: str, old_content: str, content: str,
                             source: str | None = None, confidence=None, ttl_seconds: int | None = None,
-                            domain: str | None = None, owner_id: str | None = None) -> dict:
+                            domain: str | None = None, owner_id: str | None = None,
+                            identity_relation: str | None = None) -> dict:
         content = self._memory_content(content)
         confidence = self._memory_confidence(confidence)
         if source is not None and len(str(source).strip()) > 200:
@@ -497,11 +536,28 @@ class ConversationStore:
                 return {"error": "robot_memory_owner_mismatch"}
             if row["content"] != old_content:
                 return {"error": "robot_memory_changed", "hint": "Read robot memory again before updating."}
+            refs: dict = json.loads(row["visual_refs"]) if row["visual_refs"] else {}
+            if identity_relation is not None:
+                if error := self._identity_error(refs, identity_relation):
+                    return {"error": error}
+                refs["identity_relation"] = identity_relation
+            elif refs and content != old_content:
+                refs.pop("identity_relation", None)
+            if refs:
+                source, confidence = "operator", None
             expires_at = now + ttl_seconds if ttl_seconds is not None else row["expires_at"]
-            self._db.execute("UPDATE robot_memories SET content=?,source=?,confidence=?,updated_at=?,expires_at=? WHERE id=?",
-                             (content, str(source).strip() if source is not None else row["source"], confidence if confidence is not None else row["confidence"], now, expires_at, memory_id))
-            updated = self._db.execute("SELECT id,layer,content,source,confidence,created_at,updated_at,expires_at,domain,owner_id FROM robot_memories WHERE id=?", (memory_id,)).fetchone()
-        return {"saved": True, "created": False, "memory": dict(updated)}
+            self._db.execute(
+                """UPDATE robot_memories SET content=?,source=?,confidence=?,updated_at=?,expires_at=?,visual_refs=?
+                   WHERE id=?""",
+                (content, str(source).strip() if source is not None else row["source"],
+                 confidence if confidence is not None else row["confidence"], now, expires_at,
+                 json.dumps(refs, ensure_ascii=False) if refs else None, memory_id),
+            )
+            updated = self._db.execute(
+                "SELECT id,layer,content,source,confidence,created_at,updated_at,expires_at,domain,owner_id,visual_refs "
+                "FROM robot_memories WHERE id=?", (memory_id,),
+            ).fetchone()
+        return {"saved": True, "created": False, "memory": self._memory_row(updated)}
 
     def update_bot_memory(self, **kwargs) -> dict:
         kwargs.pop("domain", None)
@@ -697,6 +753,21 @@ class ConversationStore:
                 ON m.conversation_id=t.conversation_id AND m.id=t.reply_to
                 WHERE t.conversation_id=? AND t.turn_id=?""", (conversation_id, turn_id)).fetchone()
             return row["text"] if row is not None else None
+
+    def visual_focus(self, conversation_id: str, turn_id: str) -> dict | None:
+        """Use the quoted turn or the immediately preceding reply, without loading any images."""
+        with self._lock:
+            row = self._db.execute("""
+                SELECT a.metadata FROM turns current
+                LEFT JOIN messages quoted ON quoted.conversation_id=current.conversation_id AND quoted.id=current.reply_to
+                JOIN messages a ON a.conversation_id=current.conversation_id AND a.role='assistant'
+                JOIN turns t ON t.turn_id=a.turn_id AND t.conversation_id=a.conversation_id
+                WHERE current.conversation_id=? AND current.turn_id=? AND t.state='completed'
+                    AND (current.reply_to IS NULL OR quoted.turn_id=t.turn_id)
+                ORDER BY a.seq DESC LIMIT 1""", (conversation_id, turn_id)).fetchone()
+        if row and row["metadata"]:
+            return (json.loads(row["metadata"]) or {}).get("visual_focus")
+        return None
 
     def attachment(self, conversation_id: str, attachment_id: str) -> dict | None:
         with self._lock:

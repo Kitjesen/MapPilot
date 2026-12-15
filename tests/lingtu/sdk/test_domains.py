@@ -78,7 +78,7 @@ def test_domain_calls_and_legacy_calls_keep_http_configuration_and_receipts(monk
         assert request.full_url == "http://robot.local:6060/api/v1/goal"
         assert request.get_header("X-api-key") == "test-key"
         assert request_call.kwargs["timeout"] == 2.5
-        assert json.loads(request.data) == {"x": 1.0, "y": 2.0, "z": 0.0, "yaw": 0.5, "request_id": "goal-1", "client_id": "sdk"}
+        assert json.loads(request.data) == {"x": 1.0, "y": 2.0, "yaw": 0.5, "request_id": "goal-1", "client_id": "sdk"}
 
 
 def test_navigation_cancel_and_emergency_stop_remain_distinct(monkeypatch):
@@ -166,3 +166,21 @@ def test_navigation_controls_keep_task_identity(monkeypatch, action):
     assert json.loads(request.data)["task_id"] == "task/1"
     assert json.loads(request.data)["request_id"] == "control-1"
     assert result.raw["execution_confirmed"] is False
+
+
+# Omitted z must be absent from JSON so gateways resolve live odom.z, while explicit z=0.0 is kept.
+@pytest.mark.parametrize("click", [False, True])
+def test_goal_z_omitted_vs_explicit(monkeypatch, click):
+    sent = []
+
+    def transport(request, **kwargs):
+        sent.append(json.loads(request.data))
+        return io.BytesIO(b'{"accepted":true}')
+
+    monkeypatch.setattr("urllib.request.urlopen", transport)
+    nav = sdk.LingTuClient().navigation
+    op = nav.go_to_click if click else nav.go
+    op(1.0, 2.0, request_id="req-2d")
+    op(1.0, 2.0, z=0.0, request_id="req-0")
+    assert "z" not in sent[0]
+    assert sent[1]["z"] == 0.0

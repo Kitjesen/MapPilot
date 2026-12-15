@@ -20,7 +20,7 @@ native_nav:
   driver_control_max_age_s: 1.0
   odom_max_age_s: 1.0
   tf_max_age_s: 1.0
-  cloud_max_age_s: 0.35
+  cloud_max_age_s: 0.65
   cloud_pose_max_gap_s: 0.10
   input_future_tolerance_s: 0.05
 

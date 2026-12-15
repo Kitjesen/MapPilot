@@ -692,6 +692,168 @@ pub fn compute_spatial_relations_objects(
     Ok(PyList::new(py, items)?.unbind())
 }
 
+#[inline]
+fn round3(val: f64) -> f64 {
+    (val * 1000.0).round_ties_even() / 1000.0
+}
+
+#[inline]
+fn frame_rel_is_on(sp: &[f64], se: &[f64], op: &[f64], oe: &[f64], contact_tol_m: f64) -> bool {
+    let area_s = (se[0] * se[1]).abs().max(1e-6);
+    let area_o = (oe[0] * oe[1]).abs().max(1e-6);
+    if area_s >= area_o {
+        return false;
+    }
+    if (sp[0] - op[0]).abs() > 0.5 * oe[0].abs() + 0.06
+        || (sp[1] - op[1]).abs() > 0.5 * oe[1].abs() + 0.06
+    {
+        return false;
+    }
+    let sz_min = sp[2] - 0.5 * se[2].abs();
+    let oz_max = op[2] + 0.5 * oe[2].abs();
+    sp[2] > op[2] && (sz_min - oz_max).abs() <= contact_tol_m
+}
+
+#[inline]
+fn frame_rel_is_under(sp: &[f64], se: &[f64], op: &[f64], oe: &[f64], contact_tol_m: f64) -> bool {
+    if frame_rel_is_on(op, oe, sp, se, contact_tol_m) {
+        return false;
+    }
+    let (shx, shy) = (0.5 * se[0].abs(), 0.5 * se[1].abs());
+    let (ohx, ohy) = (0.5 * oe[0].abs(), 0.5 * oe[1].abs());
+    let ax0 = sp[0] - shx;
+    let ax1 = sp[0] + shx;
+    let bx0 = op[0] - ohx;
+    let bx1 = op[0] + ohx;
+    let ay0 = sp[1] - shy;
+    let ay1 = sp[1] + shy;
+    let by0 = op[1] - ohy;
+    let by1 = op[1] + ohy;
+    if ax1.min(bx1) <= ax0.max(bx0) || ay1.min(by1) <= ay0.max(by0) {
+        return false;
+    }
+    let sz_max = sp[2] + 0.5 * se[2].abs();
+    let oz_min = op[2] - 0.5 * oe[2].abs();
+    sz_max <= oz_min + contact_tol_m && (oz_min - sz_max) <= 0.60
+}
+
+/// Extract episodic frame relations matching `memory.spatial.relations.extract_frame_relations`.
+/// Predicate codes: `0=on`, `1=under`, `2=next_to`, `3=left_of`, `4=right_of`.
+pub fn extract_frame_relations_3d_core(
+    positions: &[f64],
+    extents: &[f64],
+    sites: &[String],
+    labels: &[String],
+    observer_yaw: Option<f64>,
+    near_m: f64,
+    contact_tol_m: f64,
+) -> Vec<(usize, u8, usize, f64)> {
+    let n = sites.len().min(labels.len());
+    if n < 2 || positions.len() < n * 3 || extents.len() < n * 3 {
+        return Vec::new();
+    }
+    let dir_vecs = observer_yaw.map(|yaw| (-yaw.sin(), yaw.cos()));
+    let mut rels = Vec::with_capacity(n * 2);
+
+    for i in 0..n {
+        let pa = &positions[i * 3..i * 3 + 3];
+        let ea = &extents[i * 3..i * 3 + 3];
+        for j in (i + 1)..n {
+            if sites[i] == sites[j] {
+                continue;
+            }
+            let pb = &positions[j * 3..j * 3 + 3];
+            let eb = &extents[j * 3..j * 3 + 3];
+            let dx = pa[0] - pb[0];
+            let dy = pa[1] - pb[1];
+            let dz = pa[2] - pb[2];
+            let dist = round3((dx * dx + dy * dy + dz * dz).sqrt());
+
+            let on_ab = frame_rel_is_on(pa, ea, pb, eb, contact_tol_m);
+            let on_ba = frame_rel_is_on(pb, eb, pa, ea, contact_tol_m);
+            let under_ab = frame_rel_is_under(pa, ea, pb, eb, contact_tol_m);
+            let under_ba = frame_rel_is_under(pb, eb, pa, ea, contact_tol_m);
+
+            if on_ab {
+                rels.push((i, 0, j, dist));
+            }
+            if on_ba {
+                rels.push((j, 0, i, dist));
+            }
+            if under_ab {
+                rels.push((i, 1, j, dist));
+            }
+            if under_ba {
+                rels.push((j, 1, i, dist));
+            }
+
+            if !(on_ab || on_ba || under_ab || under_ba) {
+                let gx = (dx.abs() - 0.5 * (ea[0].abs() + eb[0].abs())).max(0.0);
+                let gy = (dy.abs() - 0.5 * (ea[1].abs() + eb[1].abs())).max(0.0);
+                let gap = gx.hypot(gy);
+                let az0 = pa[2] - 0.5 * ea[2].abs();
+                let az1 = pa[2] + 0.5 * ea[2].abs();
+                let bz0 = pb[2] - 0.5 * eb[2].abs();
+                let bz1 = pb[2] + 0.5 * eb[2].abs();
+                let z_overlap = az1.min(bz1) - az0.max(bz0);
+                if gap <= near_m && z_overlap >= -0.20 {
+                    let (first, second) =
+                        if (&sites[i], &labels[i]) <= (&sites[j], &labels[j]) {
+                            (i, j)
+                        } else {
+                            (j, i)
+                        };
+                    rels.push((first, 2, second, dist));
+                }
+                if let Some((lux, luy)) = dir_vecs {
+                    if dx.hypot(dy) <= 1.0 {
+                        let lat = dx * lux + dy * luy;
+                        if lat.abs() >= 0.08 {
+                            rels.push((i, if lat > 0.0 { 3 } else { 4 }, j, dist));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rels
+}
+
+#[cfg(feature = "extension-module")]
+#[pyfunction]
+#[pyo3(signature = (positions, extents, sites, labels, observer_yaw=None, near_m=0.55, contact_tol_m=0.08))]
+#[allow(clippy::too_many_arguments)]
+pub fn extract_frame_relations_3d(
+    py: Python<'_>,
+    positions: &Bound<'_, PyAny>,
+    extents: &Bound<'_, PyAny>,
+    sites: Vec<String>,
+    labels: Vec<String>,
+    observer_yaw: Option<f64>,
+    near_m: f64,
+    contact_tol_m: f64,
+) -> PyResult<Vec<(usize, u8, usize, f64)>> {
+    let n = sites.len().min(labels.len());
+    if n < 2 {
+        return Ok(Vec::new());
+    }
+    let pos_arr = ensure_array(py, positions)?;
+    let ext_arr = ensure_array(py, extents)?;
+    let pos = read_f64_vec(&pos_arr)?;
+    let ext = read_f64_vec(&ext_arr)?;
+    Ok(py.detach(|| {
+        extract_frame_relations_3d_core(
+            &pos,
+            &ext,
+            &sites,
+            &labels,
+            observer_yaw,
+            near_m,
+            contact_tol_m,
+        )
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,5 +907,30 @@ mod tests {
         .unwrap();
         assert!(!brute.is_empty());
         assert_eq!(hashed, brute);
+    }
+
+    #[test]
+    fn frame_relations_on_under_next_and_lateral() {
+        let pos = [
+            0.0, 0.0, 0.71, // desk
+            -0.14, 0.02, 0.81, // cup_l
+            0.24, 0.02, 0.81, // cup_r
+            0.0, 0.0, 0.35, // stool under desk
+        ];
+        let ext = [
+            1.0, 0.6, 0.08, // desk
+            0.12, 0.12, 0.12, // cup_l
+            0.12, 0.12, 0.12, // cup_r
+            0.3, 0.3, 0.3, // stool
+        ];
+        let sites = vec!["s_desk".into(), "s_cup_l".into(), "s_cup_r".into(), "s_stool".into()];
+        let labels = vec!["desk".into(), "cup".into(), "cup".into(), "stool".into()];
+        let rels = extract_frame_relations_3d_core(
+            &pos, &ext, &sites, &labels, Some(std::f64::consts::FRAC_PI_2), 0.55, 0.08,
+        );
+        assert!(rels.iter().any(|&(s, p, o, _)| s == 1 && p == 0 && o == 0)); // cup_l on desk
+        assert!(rels.iter().any(|&(s, p, o, _)| s == 3 && p == 1 && o == 0)); // stool under desk
+        assert!(rels.iter().any(|&(s, p, o, _)| s == 1 && p == 2 && o == 2)); // cup_l next_to cup_r
+        assert!(rels.iter().any(|&(s, p, o, _)| s == 1 && (p == 3 || p == 4) && o == 2));
     }
 }

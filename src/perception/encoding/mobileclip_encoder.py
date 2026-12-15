@@ -1,25 +1,12 @@
-"""
-Mobile-CLIP 轻量语义编码器 (USS-Nav 风格: 仅文本编码)
+"""OpenCLIP encoder for cached label embeddings and on-demand visual recall.
 
-USS-Nav pipeline:
-  YOLO-E 输出 label → Mobile-CLIP text encoding → 语义向量 vi ∈ R^512
-  关键: 只编码文本标签, 不编码图像裁剪 → 比原 CLIP 快 100x+
-
-性能对比:
-  原方案 (CLIP ViT-B/32 图像编码):  ~30ms/帧, ~0.4GB VRAM
-  新方案 (Mobile-CLIP 文本编码):    ~0.1ms/帧 (缓存后), ~0.15GB VRAM
-
-原理:
-  USS-Nav §IV-C (Eq.2): 语义相似度 Ωsem = cos(vi, vj)
-  其中 vi, vj 是文本标签的 CLIP 编码。由于物体标签集有限,
-  所有标签的编码可在初始化时一次性完成并缓存。
-
-参考:
-  - MobileCLIP (CVPR 2024): 2.3x faster than ViT-B/16, better accuracy
-  - USS-Nav: Mobile-CLIP BLT model for text encoding
+The registered mobileclip backend defaults to the OpenAI ViT-B/32 weights.
+The camera's label path caches text embeddings. Visual history uses the same
+model's image tower on retained BGR frames or batches of object crops.
 """
 
 import logging
+from typing import Any
 
 import numpy as np
 
@@ -27,17 +14,7 @@ logger = logging.getLogger(__name__)
 
 
 class MobileCLIPEncoder:
-    """
-    轻量文本语义编码器 (USS-Nav style)。
-
-    核心区别 vs 原 CLIPEncoder:
-      - 只做文本编码 (encode_text), 不做图像裁剪编码
-      - 所有标签预编码并永久缓存 → 运行时几乎零开销
-      - 使用更轻量的模型 (MobileCLIP 或 open_clip 小模型)
-
-    同时保留 encode_text / text_text_similarity 接口,
-    确保下游 goal_resolver / instance_tracker 无缝兼容。
-    """
+    """Share one model across text and image queries."""
 
     def __init__(
         self,
@@ -49,8 +26,9 @@ class MobileCLIPEncoder:
         self._device = device  # resolved lazily in load_model()
         self._pretrained = pretrained
 
-        self._model = None
-        self._tokenizer = None
+        self._model: Any = None
+        self._preprocess: Any = None
+        self._tokenizer: Any = None
         self._feature_dim: int = 0
 
         self._text_cache: dict[str, np.ndarray] = {}
@@ -77,36 +55,35 @@ class MobileCLIPEncoder:
             return "cpu"
 
     def load_model(self) -> None:
-        """Load open_clip text encoder (OpenAI ViT-B/32 weights)."""
+        """Load the configured model and its validation transform."""
         self._device = self._resolve_device()
-        self._load_openclip_text_only()
+        self._load_openclip()
 
-    def _load_openclip_text_only(self) -> None:
-        """Load open_clip text encoder — OpenAI ViT-B/32."""
+    def _load_openclip(self) -> None:
+        """Keep the validation transform paired with the loaded image tower."""
         import open_clip
         import torch
 
         clip_model_name = self._model_name.replace("/", "-")
         logger.info(
-            "Loading open_clip text encoder: %s (text-only mode)",
+            "Loading open_clip encoder: %s",
             clip_model_name,
         )
 
-        # Try local cache first (avoids HuggingFace Hub network calls)
         pretrained = self._pretrained
-        import glob
-        import os
-        for pattern in [
-            "~/.cache/huggingface/hub/models--timm--vit_base_patch32_clip_224.openai/snapshots/*/open_clip_model.safetensors",
-            "~/.cache/huggingface/hub/models--timm--vit_base_patch32_clip_224.openai/snapshots/*/open_clip_pytorch_model.bin",
-        ]:
-            hits = glob.glob(os.path.expanduser(pattern))
-            if hits:
-                pretrained = hits[0]
-                logger.info("Using local CLIP weights: %s", pretrained)
-                break
+        if clip_model_name == "ViT-B-32" and pretrained == "openai":
+            import glob
+            import os
 
-        self._model, _, _ = open_clip.create_model_and_transforms(
+            cache = os.path.expanduser("~/.cache/huggingface/hub/models--timm--vit_base_patch32_clip_224.openai")
+            for filename in ("open_clip_model.safetensors", "open_clip_pytorch_model.bin"):
+                hits = glob.glob(f"{cache}/snapshots/*/{filename}")
+                if hits:
+                    pretrained = hits[0]
+                    logger.info("Using local CLIP weights: %s", pretrained)
+                    break
+
+        self._model, _, self._preprocess = open_clip.create_model_and_transforms(
             clip_model_name,
             pretrained=pretrained,
             device=self._device,
@@ -123,6 +100,21 @@ class MobileCLIPEncoder:
             "open_clip text encoder loaded: %s, dim=%d, device=%s",
             clip_model_name, self._feature_dim, self._device,
         )
+
+    def encode_image(self, image: np.ndarray) -> np.ndarray:
+        """Encode one BGR camera view into the same space as encode_text."""
+        return self.encode_images([image]).squeeze(axis=0)
+
+    def encode_images(self, images: list[np.ndarray]) -> np.ndarray:
+        """Encode a batch of retained BGR regions in input order."""
+        import torch
+        from PIL import Image
+
+        batch = torch.stack([self._preprocess(Image.fromarray(im[:, :, ::-1])) for im in images])
+        with torch.inference_mode():
+            features = self._model.encode_image(batch.to(self._device))
+            vectors: np.ndarray = torch.nn.functional.normalize(features, dim=-1).float().cpu().numpy()
+            return vectors
 
     def precompute_labels(self, labels: list[str]) -> None:
         """
@@ -167,7 +159,7 @@ class MobileCLIPEncoder:
         if self._model is None or not texts:
             return np.array([])
 
-        results = [None] * len(texts)
+        results: list[np.ndarray | None] = [None] * len(texts)
         to_encode = []
         to_encode_indices = []
 
@@ -185,7 +177,7 @@ class MobileCLIPEncoder:
             for idx, feat in zip(to_encode_indices, features):
                 results[idx] = feat
                 if use_cache:
-                    self._text_cache[to_encode[to_encode_indices.index(idx)]] = feat
+                    self._text_cache[texts[idx]] = feat
 
         return np.array(results)
 
@@ -254,6 +246,7 @@ class MobileCLIPEncoder:
 
     def shutdown(self) -> None:
         self._model = None
+        self._preprocess = None
         self.clear_cache()
         try:
             import torch

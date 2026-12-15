@@ -1169,13 +1169,36 @@ async fn attach_bridge_task(
 /// and `web/src/services/modeControl.ts`.
 pub fn build_control_state(state: &GatewayState) -> Value {
     let mode_st = state.mode_controller.current_status();
+    let has_bridge = state.yunzhuo.is_attached();
+    let bridge = state.yunzhuo.snapshot();
+    let yunzhuo_json = if has_bridge || bridge.available {
+        serde_json::to_value(&bridge).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let tel = state.telemetry.read();
+    build_control_state_with(
+        &mode_st,
+        &tel,
+        has_bridge,
+        &bridge,
+        &yunzhuo_json,
+        state.backend.is_live_zenoh(),
+    )
+}
+
+/// Shared lock-free projection used by `snapshot_json` to avoid repeated lock/serde passes.
+pub fn build_control_state_with(
+    mode_st: &crate::mode_controller::ModeStatus,
+    tel: &crate::state::LiveTelemetry,
+    has_bridge: bool,
+    bridge: &YunzhuoBridgeSnapshot,
+    yunzhuo_json: &Value,
+    is_live_zenoh: bool,
+) -> Value {
     let mode = mode_st.mode.trim().to_ascii_lowercase();
     let teleop_avoid = mode_st.teleop_local_planner;
     let want_delegated = mode != "teleop" && teleop_avoid;
-
-    let has_bridge = state.yunzhuo.is_attached();
-    let bridge = state.yunzhuo.snapshot();
-    let tel = state.telemetry.read();
 
     let delegated = if bridge.available {
         bridge.delegated
@@ -1208,7 +1231,7 @@ pub fn build_control_state(state: &GatewayState) -> Value {
     .to_ascii_lowercase();
     let motors_enabled = bridge
         .motor_output_enabled
-        .unwrap_or(tel.safety.motors_enabled || !state.backend.is_live_zenoh());
+        .unwrap_or(tel.safety.motors_enabled || !is_live_zenoh);
     let motion_ready = !estop
         && !tel.safety.critical_fault
         && motors_enabled
@@ -1243,16 +1266,16 @@ pub fn build_control_state(state: &GatewayState) -> Value {
         "motion_ready": motion_ready,
         "mode": mode,
         "yunzhuo": if has_bridge || bridge.available {
-            serde_json::to_value(&bridge).unwrap_or(Value::Null)
+            yunzhuo_json.clone()
         } else {
             Value::Null
         },
     });
     if delegation_degraded && !bridge.delegation_reason.is_empty() {
-        result["delegation_reason"] = Value::String(bridge.delegation_reason);
+        result["delegation_reason"] = Value::String(bridge.delegation_reason.clone());
     }
     if delegation_degraded && !bridge.active_profile.is_empty() {
-        result["active_profile"] = Value::String(bridge.active_profile);
+        result["active_profile"] = Value::String(bridge.active_profile.clone());
     }
     result
 }

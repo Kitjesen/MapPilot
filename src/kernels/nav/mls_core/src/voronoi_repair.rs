@@ -19,6 +19,10 @@ pub(crate) fn rebuild_window(
     config: GraphConfig,
     adj_spec: Option<&AdjacencySpec>,
     wall_seed: Option<&LocalWallSeed<'_>>,
+    surface_z: Option<&[f32]>,
+    wall_context_z: Option<&[f32]>,
+    metric_step_limit_m: f32,
+    resolution: f64,
 ) -> (SurfaceGraph, Vec<f32>) {
     build_graph_with_wall_context(
         cells,
@@ -28,5 +32,9 @@ pub(crate) fn rebuild_window(
         occupied_clearance,
         adj_spec,
         wall_seed,
+        surface_z,
+        wall_context_z,
+        metric_step_limit_m,
+        resolution,
     )
 }

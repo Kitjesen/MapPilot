@@ -88,6 +88,23 @@ class ConstructedGoal:
         return payload
 
 
+def resolve_goal_z(gw: Any, z: float | None) -> float:
+    """Resolve omitted 2D goal/preview Z to live robot odom.z instead of 0.0."""
+    if z is not None:
+        return _required_float(z, "z")
+    if gw is None:
+        return 0.0
+    with getattr(gw, "_state_lock", nullcontext()):
+        odom = getattr(gw, "_odom", None)
+    if isinstance(odom, Mapping):
+        raw = odom.get("z")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            if math.isfinite(val):
+                return val
+    return 0.0
+
+
 def construct_goal_from_request(
     body: Any,
     *,
@@ -128,7 +145,7 @@ def construct_goal_from_request(
     else:
         x = _required_float(getattr(body, "x", None), "x")
         y = _required_float(getattr(body, "y", None), "y")
-        z = _required_float(getattr(body, "z", 0.0), "z")
+        z = resolve_goal_z(gw, getattr(body, "z", None))
         yaw = _optional_float(yaw_value, "yaw")
         if source == "map_click" and hasattr(body, "model_fields_set") and "yaw" not in fields_set:
             yaw = None

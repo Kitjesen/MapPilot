@@ -28,6 +28,7 @@ from decision.semantic_navigation.observation import (
     observation_candidates,
 )
 from decision.semantic_navigation.query import parse_object_query
+from decision.semantic_navigation.scene_memory import ObjectReference, OnlineSceneMemory
 from decision.semantic_navigation.search import SearchHistory, camera_view
 from decision.semantic_navigation.verification import (
     TargetVerification,
@@ -54,10 +55,22 @@ def _pkg() -> Any:
 
 
 class _OwnershipMixin:
+    _scene_memory: OnlineSceneMemory
+    _target_reference: ObjectReference | None
+    _attempt_id: str
+    _navigation_context: tuple[str, str, int] | None
+    _visual_search: bool
+    _visual_search_pending: dict[str, Any] | None
+    _visual_search_step_seq: int
+    _visual_search_memory: list[str]
+
     def instruction_revision(self) -> int:
         return self._symbolic_llm_instruction_epoch
 
-    def submit_owned_instruction(self, text: str, owner_id: str, *, expected_revision: int | None = None) -> dict:
+    def submit_owned_instruction(
+        self, text: str, owner_id: str, *, expected_revision: int | None = None, snapshot_id: str = "",
+        reference: dict[str, str] | None = None,
+    ) -> dict:
         """Submit an Agent subgoal without exposing cancellation of other owners."""
         if not owner_id or not self._nav_goal_service_available:
             return {"owned": False, "terminal": True, "success": False, "state": "NAVIGATION_UNAVAILABLE"}
@@ -65,7 +78,22 @@ class _OwnershipMixin:
             if (expected_revision is not None and self._instruction_owner != owner_id
                     and self.instruction_revision() != expected_revision):
                 return {"owned": False, "terminal": True, "success": False, "state": "SUPERSEDED"}
-            self._on_instruction(text, owner_id=owner_id)
+            view = self._scene_memory.get_snapshot(snapshot_id) if snapshot_id else None
+            selected = None
+            if snapshot_id or reference is not None:
+                context = self._navigation_context
+                if ((snapshot_id and view is None) or not self._visual_search or not context or not context[1]
+                        or context[2] <= 0 or parse_object_query(text) is None):
+                    return {"owned": False, "terminal": True, "success": False, "state": "MEMORY_VIEW_UNAVAILABLE"}
+                if reference is not None:
+                    selected = self._scene_memory.object_reference(reference)
+                    if selected is None:
+                        return {"owned": False, "terminal": True, "success": False, "state": "MEMORY_REFERENCE_UNAVAILABLE"}
+                    llm = self._backends.llm_module if self._backends else None
+                    client = getattr(llm, "client", None)
+                    if getattr(client, "supports_vision", False) is not True or getattr(client, "is_fast_vision_local", False):
+                        return {"owned": False, "terminal": True, "success": False, "state": "REFERENCE_VISION_UNAVAILABLE"}
+            self._on_instruction(text, owner_id=owner_id, memory_view=view, reference=selected)
             return self.owned_instruction_status(owner_id)
 
     def submit_owned_pose(self, pose: PoseStamped, instruction: str, owner_id: str,
@@ -93,6 +121,7 @@ class _OwnershipMixin:
                 return True
             follow_ref = self._follow_ref
             visual_handoff = self._visual_handoff
+            attempt_id = self._attempt_id
             self._begin_symbolic_llm_instruction_epoch()
             self._instruction_owner = owner_id
             self._instruction_cancel_requested = True
@@ -112,6 +141,9 @@ class _OwnershipMixin:
                 self._visual_handoff = True
                 self.servo_target.publish("stop")
             status = self.owned_instruction_status(owner_id)
+            self._scene_memory.record_action(
+                attempt_id, "cancelled" if status.get("stop_confirmed") else "cancel_requested", reason=reason,
+            )
             self.planner_status.publish("CANCELLED" if status.get("stop_confirmed") is True else "CANCELLING")
             return True
 
@@ -282,11 +314,30 @@ class _OwnershipMixin:
                 elif verification is not None:
                     result.update(state=verification.status, terminal=verification.terminal,
                                   success=verification.state == "confirmed", confirmations=verification.confirmations)
+                    if verification.evidence:
+                        last_ev = verification.evidence[-1]
+                        if last_ev.get("snapshot_id"):
+                            result["last_observation"] = {
+                                "snapshot_id": last_ev["snapshot_id"],
+                                "site": last_ev.get("site", ""),
+                                "verdict": last_ev["verdict"],
+                            }
+                    if verification.state == "confirmed":
+                        evidence = verification.evidence[-1]
+                        result["confirmed_target"] = {
+                            "object_id": verification.target.object_id,
+                            "label": verification.target.label,
+                            "position": list(evidence["object_position"]),
+                            "robot_position": list(evidence["robot_position"]),
+                            "timestamp": evidence["timestamp"],
+                        }
+                        if self._target_reference:
+                            result["confirmed_target"]["reference"] = self._target_reference.citation
                     if verification.reason:
                         result["reason"] = verification.reason
                 elif task is not None:
                     result.update(state=task.state, task_id=task.task_id, request_id=task.request_id)
-                    if task.state in {"rejected", "unconfirmed"} or task.terminal:
+                    if task.state in {"rejected", "unconfirmed"} or (task.terminal and task.state != "recovering"):
                         result.update(
                             terminal=True,
                             success=task.state == "reached" and task.purpose == "place",
@@ -544,7 +595,7 @@ class _OwnershipMixin:
         reference = step.parameters.get("reference")
         if relation and reference:
             query = f"{query} {relation} {reference}"
-        grounding = self._grounding_scene()
+        grounding = self._grounding_scene(scene)
         object_query = parse_object_query(query) if not relation else None
         if object_query is not None:
             query = f"find {object_query.label.replace('_', ' ')}"

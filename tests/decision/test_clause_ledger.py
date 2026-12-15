@@ -168,7 +168,9 @@ def test_agent_ledger_integration(monkeypatch):
         world_memory=sem.world_memory,
         instruction_revision=lambda: 1,
         submit_owned_pose=lambda pose, instruction, owner, **kw: completed,
-        submit_owned_instruction=lambda instr, owner, **kw: completed,
+        submit_owned_instruction=lambda instr, owner, **kw: {
+            **completed, "state": "COMPLETED", "confirmed_target": {"label": instr.removeprefix("find ")},
+        },
         owned_instruction_status=lambda owner: completed,
         cancel_owned_instruction=Mock(return_value=True),
     )

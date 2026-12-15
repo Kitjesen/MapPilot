@@ -36,12 +36,12 @@ ACTUATOR_ORDER = (
     "RL_foot_joint",
 )
 
-EXPECTED_TOTAL_MASS = 45.8086
+EXPECTED_TOTAL_MASS = 49.1521
 LEG_TORQUE_LIMIT = 120.0
 WHEEL_TORQUE_LIMIT = 17.0
-WHEEL_RADIUS = 0.093
-LEG_VELOCITY_LIMIT = 17.48
-WHEEL_VELOCITY_LIMIT = 44.0
+WHEEL_RADIUS = 0.1
+LEG_VELOCITY_LIMIT = 20.94
+WHEEL_VELOCITY_LIMIT = 42.93
 HARDWARE_VELOCITY_NUMERIC = "hardware_joint_velocity_limit_rad_s"
 REQUIRED_LIDAR_SENSORS = {
     "lidar-orientation",
@@ -111,6 +111,15 @@ def validate_asset_contract(model: mujoco.MjModel) -> dict[str, float | int]:
         wheel_id = _name_id(model, mujoco.mjtObj.mjOBJ_GEOM, wheel_name)
         if not np.isclose(model.geom_size[wheel_id, 0], WHEEL_RADIUS, atol=1e-6):
             raise RuntimeError(f"{wheel_name} has non-V4 radius {model.geom_size[wheel_id, 0]}")
+        if int(model.geom_priority[wheel_id]) != 1 or int(model.geom_condim[wheel_id]) != 4:
+            raise RuntimeError(
+                f"{wheel_name} contact mismatch: priority={model.geom_priority[wheel_id]} condim={model.geom_condim[wheel_id]}"
+            )
+
+    for calf_name in ("FR_calf", "FL_calf", "RR_calf", "RL_calf"):
+        calf_id = _name_id(model, mujoco.mjtObj.mjOBJ_BODY, calf_name)
+        if not np.isclose(model.body_pos[calf_id, 2], -0.04115, atol=1e-4):
+            raise RuntimeError(f"{calf_name} has non-V5 Z offset {model.body_pos[calf_id, 2]}")
 
     sensor_names = {
         mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_SENSOR, sensor_id) for sensor_id in range(model.nsensor)

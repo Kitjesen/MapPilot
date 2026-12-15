@@ -1405,6 +1405,7 @@ export interface VisualServoStatus {
   native_track_id?: string | null
   select: string | null
   follow_available: boolean
+  detector_ready?: boolean
   target_visible: boolean
   state: string
   reason?: string
@@ -1988,6 +1989,7 @@ export interface SessionEvent {
     map_save_source?: string | null
     relocalization_supported?: boolean
     saved_map_relocalization_supported?: boolean
+    global_relocalization_supported?: boolean | null
     restart_recovery_supported?: boolean
     recovery_method?: string | null
     relocalization_state?: string | null
@@ -2026,6 +2028,7 @@ export interface MapLifecycleResponse {
   map_save_source?: string | null
   relocalization_supported?: boolean | null
   saved_map_relocalization_supported?: boolean | null
+  global_relocalization_supported?: boolean | null
   restart_recovery_supported?: boolean | null
   recovery_method?: string | null
   warnings?: unknown[] | null

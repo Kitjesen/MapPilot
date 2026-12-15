@@ -49,6 +49,9 @@ def test_backend_binding():
         "online_grid_update_semantic",
         "online_grid_extract_frontiers",
         "online_grid_plan_path",
+        "depth_patch_p25",
+        "measure_surfaces",
+        "count_hues",
         "project_patch_world_points",
         "project_visual_point_coords",
         "project_bbox_target_coords",
@@ -173,6 +176,56 @@ def test_online_grid_parity(monkeypatch: pytest.MonkeyPatch):
     np.testing.assert_array_equal(rs_map.grid == 2, py_map.grid == 2)
     np.testing.assert_allclose(rs_map.value_sum, py_map.value_sum, atol=1e-4)
     np.testing.assert_allclose(rs_map.weight_sum, py_map.weight_sum, atol=1e-4)
+
+
+def test_color_count_parity(monkeypatch):
+    from scripts.fast_vision_server import _CHROMATIC_COLORS, _verify_box_color
+
+    monkeypatch.delenv("LINGTU_VISION_CORE_DISABLE", raising=False)
+    h, s, v = np.meshgrid(
+        np.arange(180), [54, 55, 69, 70, 74, 75, 255], [34, 35, 39, 40, 44, 45, 54, 55, 59, 60, 255],
+    )
+    hsv = np.stack((h, s, v), axis=-1).astype(np.uint8).reshape(-1, 180, 3)
+    counts = rk.get_vision_fn("count_hues")(hsv, tuple(_CHROMATIC_COLORS.values()))
+    expected = [
+        ((h <= 10) | (h >= 165)) & (s >= 75) & (v >= 45),
+        (h >= 8) & (h <= 22) & (s >= 75) & (v >= 55),
+        (h >= 19) & (h <= 38) & (s >= 70) & (v >= 60),
+        (h >= 39) & (h <= 88) & (s >= 55) & (v >= 40),
+        (h >= 92) & (h <= 135) & (s >= 55) & (v >= 35),
+    ]
+    assert list(counts) == [np.count_nonzero(mask) for mask in expected]
+    bgr = np.random.default_rng(12).integers(0, 256, (170, 193, 3), dtype=np.uint8)
+    bgr[35:100, 60:140] = (15, 25, 220)
+    for color in _CHROMATIC_COLORS:
+        monkeypatch.setenv("LINGTU_VISION_CORE_DISABLE", "1")
+        ref = _verify_box_color(bgr, (20, 25, 154, 165), color)
+        monkeypatch.delenv("LINGTU_VISION_CORE_DISABLE")
+        assert _verify_box_color(bgr, (20, 25, 154, 165), color) == ref
+
+
+@pytest.mark.parametrize("dtype", [np.uint16, np.float32, np.float64])
+def test_verification_depth_parity(monkeypatch, dtype):
+    from decision.modules.semantic_planner import SemanticPlannerModule
+
+    sample = SemanticPlannerModule._patch_depth_p25
+    rng = np.random.default_rng(782)
+    depth = rng.integers(0, 8000, (45, 83), dtype=np.uint16)
+    scale = 0.001 if dtype == np.uint16 else 1.0
+    if dtype != np.uint16:
+        depth = depth.astype(dtype) / 1000
+        depth[:10, :12] = np.nan
+        depth[13:16, 15:19] = np.inf
+    depth[20:30, 30:40] = 0
+    for frame in (depth, depth[:, ::2]):
+        for box in ((-4, -2, 82, 46), (3, 4, 20, 20), (31, 21, 38, 29), (0, 0, 1, 1)):
+            for divisor, count in ((4, 16), (6, 8)):
+                kwargs = dict(margin_div=divisor, min_valid=count, fallback_full=divisor == 6)
+                monkeypatch.setenv("LINGTU_VISION_CORE_DISABLE", "1")
+                ref = sample(frame, scale, box, **kwargs)
+                monkeypatch.delenv("LINGTU_VISION_CORE_DISABLE")
+                actual = sample(frame, scale, box, **kwargs)
+                assert actual == ref
 
 
 def test_depth_grounding_parity(monkeypatch: pytest.MonkeyPatch):
@@ -369,6 +422,10 @@ def test_vector_search_parity(monkeypatch: pytest.MonkeyPatch):
 
 def test_kernel_benchmarks(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     """Benchmark Python vs Rust median latency across all accelerated kernels."""
+    from scripts.fast_vision_server import _verify_box_color
+
+    from decision.modules.semantic_planner import SemanticPlannerModule
+
     rng = np.random.default_rng(7)
     depth_640 = rng.uniform(0.5, 5.5, size=(480, 640)).astype(np.float32)
     depth_640[100:250, 200:350] = 2.0
@@ -424,8 +481,16 @@ def test_kernel_benchmarks(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Captu
     p_idx = np.sort(rng.integers(0, 480, size=32, dtype=np.int64))
     traj = np.cumsum(rng.normal(0.0, 0.25, size=(500, 2)), axis=0)
 
+    color_frame = rgb_640.copy()
+    color_frame[180:294, 265:440] = (20, 30, 220)
+    color_box = (230, 120, 475, 371)
     rows = []
     benchmarks = [
+        ("verify_depth_p25", lambda: SemanticPlannerModule._patch_depth_p25(
+            depth_640, 1.0, (100, 60, 500, 380), margin_div=4, min_valid=16, fallback_full=False,
+        ), 3, 20),
+        ("verify_color_match", lambda: _verify_box_color(color_frame, color_box, "red"), 3, 20),
+        ("verify_color_miss", lambda: _verify_box_color(color_frame, color_box, "orange"), 3, 20),
         ("depth_noise_640x480", _run_depth_noise, 1, 5),
         ("online_integrate", lambda: dmap_rs.integrate_depth(depth_sim, intr, mat0, (0.5, 0.5), 4.5), 2, 10),
         ("online_semantic", lambda: dmap_rs.update_semantic_value((0.8, 0.5, 0.2), intr, mat0, depth_sim, (0.5, 0.5), 5.5), 2, 10),
@@ -459,3 +524,260 @@ def test_kernel_benchmarks(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Captu
     assert by_name["online_astar"] > 5.0
     assert by_name["online_frontiers"] > 4.0
     assert by_name["vector_query_2000"] > 4.0
+
+
+@pytest.mark.parametrize("dtype", [np.uint16, np.float32, np.float64])
+def test_surface_batch_parity(monkeypatch, dtype):
+    from memory.spatial import visibility
+
+    assert visibility._measure_surfaces is not None
+    scale = 0.001 if dtype == np.uint16 else 1.0
+    k = np.array([[100.0, 0, 15.0], [0, 100.0, 15.0], [0, 0, 1.0]])
+    pose = np.eye(4)
+    pose[0, 3] = 0.02
+    full = np.ones((30, 30))
+    full[:, 2:6] = 1.25
+    full[:, 6:9] = 0.75
+    full[:, 9:11] = 0.0
+    raw = np.rint(full / scale).astype(dtype) if dtype == np.uint16 else full.astype(dtype)
+    view = visibility.DepthView(raw, scale, k, pose, (0.1, 2.5))
+    # A 2 cm translation projects the points two pixels to the left.
+    old = np.array([[(u - 15) / 100, 0, 1] for u in range(30)])
+    anchor = old[21:26]
+    patches = [
+        visibility.Surface(pts, ref, 0.02)
+        for pts, ref in ((old, anchor), (old[4:8], anchor), (old[4:8], old[:0]),
+                         (old[8:11], anchor), (old[:2], anchor), (old[11:13], anchor),
+                         (old[17:21], anchor), (old[4:8], old[4:8]))
+    ]
+    monkeypatch.delenv("LINGTU_VISION_CORE_DISABLE", raising=False)
+    native = view.review_many(patches)
+    monkeypatch.setenv("LINGTU_VISION_CORE_DISABLE", "1")
+    assert native == view.review_many(patches)
+    assert native[1][2] == [2, 15, 6, 16]
+    assert native[4][2] is None
+    assert native[5][2] == [9, 15, 11, 16]
+    assert [r[0] for r in native] == [
+        "partial", "clear", "unresolved", "blocked", "outside", "unknown", "surface", "unresolved",
+    ]
+
+
+def test_frame_edits_and_eviction(monkeypatch):
+    from decision.semantic_navigation.observation import ObjectTarget
+    from decision.semantic_navigation.scene_memory import FrameObject, OnlineSceneMemory
+
+    def capture(off):
+        monkeypatch.setenv("LINGTU_VISION_CORE_DISABLE", str(int(off)))
+        mem = OnlineSceneMemory(max_nodes=16)
+        assert (mem._rust_core is None) == off
+        for seq, positions in enumerate([range(16), range(15, -1, -1), range(16, 20)], start=1):
+            batch = [FrameObject(ObjectTarget(str(i), "cup", (0.15 * i, 0.0, 1.0)), 0.85) for i in positions]
+            mem.observe_frame(batch, None, ts=float(seq), sequence=seq)
+        assert len(mem.nodes) == 16
+        assert all(item.hits == 2 for item in mem.nodes)
+        return mem.query_landmarks("cup", limit=32)
+
+    assert capture(False) == capture(True)
+
+
+def test_scene_memory_core_parity(monkeypatch: pytest.MonkeyPatch):
+    """Verify Rust SceneMemoryCore matches pure-Python OnlineSceneMemory behavior."""
+    from decision.semantic_navigation.scene_memory import OnlineSceneMemory
+
+    def _run_sequence(disable_rust: bool):
+        if disable_rust:
+            monkeypatch.setenv("LINGTU_VISION_CORE_DISABLE", "1")
+        else:
+            monkeypatch.delenv("LINGTU_VISION_CORE_DISABLE", raising=False)
+        mem = OnlineSceneMemory(max_nodes=32, max_snapshots=12, max_highres_snapshots=4)
+        for _ in range(3):
+            mem.observe_landmark("sofa", (2.5, 1.0, 0.4), conf=0.85)
+            mem.observe_landmark("television", (3.2, 1.2, 0.9), conf=0.75)
+        mem.observe_landmark("doorway", (4.5, 0.0, 1.0), conf=0.9)
+        mem.observe_landmark("chair", (-1.0, 2.0, 0.4), conf=0.6)
+
+        bgr = np.full((240, 320, 3), 120, dtype=np.uint8)
+        mem.record_pose(0.0, 0.0, 0.35, 0.0)
+        mem.record_snapshot(bgr, 1.5, 0.2, 0.35, 0.1, labels=["sofa"], ts=1.0)
+        mem.record_pose(3.0, 0.5, 0.35, 0.2)
+        mem.mark_branch_rejected(0, "left")
+
+        cands = [{"x": 4.4, "y": 0.1, "label": "A"}, {"x": 2.4, "y": 1.1, "label": "B"}]
+        res = {
+            "zone": mem.infer_zone_room(2.6, 1.0, radius_m=3.0),
+            "clusters": mem.room_clusters(anchor_xy=(0.0, 0.0)),
+            "query": mem.query_landmarks("sofa", limit=4),
+            "prior": mem.frontier_room_prior(4.4, 0.1, "find the sofa"),
+            "batch_priors": mem.frontier_room_priors([(4.4, 0.1), (2.4, 1.1)], "find the sofa"),
+            "summary": mem.summarize_for_prompt((1.5, 0.2), cands),
+            "visited": mem.visited_node_table((3.1, 0.5, 0.35, 0.2), limit=8),
+            "restored_query": OnlineSceneMemory.from_dict(mem.to_dict()).query_landmarks("sofa", limit=4),
+        }
+        return res
+
+    rs = _run_sequence(False)
+    py = _run_sequence(True)
+    assert rs["zone"][0] == py["zone"][0] == "living_room"
+    assert set(rs["zone"][1]) == set(py["zone"][1])
+    assert [c["room"] for c in rs["clusters"]] == [c["room"] for c in py["clusters"]]
+    assert rs["query"][0]["label"] == py["query"][0]["label"] == "sofa"
+    assert rs["query"][0]["room"] == py["query"][0]["room"]
+    assert rs["prior"] == pytest.approx(py["prior"], abs=1e-6)
+    assert rs["batch_priors"] == pytest.approx(py["batch_priors"], abs=1e-6)
+    assert rs["summary"] == py["summary"]
+    assert len(rs["visited"]) == len(py["visited"]) == 2
+    assert rs["visited"][0]["neighbors"] == py["visited"][0]["neighbors"]
+    assert rs["visited"][0]["rejected_branches"] == py["visited"][0]["rejected_branches"] == ["left"]
+    assert rs["visited"][1]["is_current"] == py["visited"][1]["is_current"] is True
+    assert rs["restored_query"][0]["hits"] == py["restored_query"][0]["hits"] == 3
+
+
+def test_grounding_and_render_parity(monkeypatch: pytest.MonkeyPatch):
+    """Verify u16+scale projection, view candidate projection, collage, and hue parity."""
+    from decision.semantic_navigation import _rust_kernels as rk
+    from decision.semantic_navigation.scene_memory import OnlineSceneMemory
+    from decision.semantic_navigation.visual_grounding import (
+        annotate_view_candidates_som,
+        project_bbox_to_target,
+        project_native_view_candidates,
+        project_visual_point_to_target,
+        render_frontier_snapshots,
+    )
+    from decision.semantic_navigation.world_interface import render_semantic_topdown
+
+    intr = ai2thor_intrinsics(640, 480, 79.0)
+    mat = ai2thor_map_from_camera({"x": 0.0, "y": 0.5, "z": 0.0}, 0.0, 0.0)
+    depth_u16 = np.full((480, 640), 4250, dtype=np.uint16)
+    depth_f32 = depth_u16.astype(np.float32) * 0.001
+
+    monkeypatch.delenv("LINGTU_VISION_CORE_DISABLE", raising=False)
+    pt_rs = project_visual_point_to_target(
+        500.0, 500.0, depth_u16, intr, mat, object_id="t1", label="chair", depth_scale=0.001
+    )
+    box_rs = project_bbox_to_target(
+        [280, 200, 360, 280], depth_u16, intr, mat, object_id="t2", label="chair", depth_scale=0.001
+    )
+    monkeypatch.setenv("LINGTU_VISION_CORE_DISABLE", "1")
+    pt_py = project_visual_point_to_target(
+        500.0, 500.0, depth_f32, intr, mat, object_id="t1", label="chair"
+    )
+    box_py = project_bbox_to_target(
+        [280, 200, 360, 280], depth_f32, intr, mat, object_id="t2", label="chair"
+    )
+    assert pt_rs is not None and pt_py is not None
+    assert box_rs is not None and box_py is not None
+    np.testing.assert_allclose(pt_rs[0].position, pt_py[0].position, atol=1e-5)
+    np.testing.assert_allclose(box_rs[0].position, box_py[0].position, atol=1e-5)
+
+    raw_cands = [
+        {"x": 4.0, "y": 0.2, "z": 0.4, "yaw": 0.0, "route_cost_m": 4.0, "visible_cells": 30, "score": 8.0, "semantic_value": 0.7},
+        {"x": 1.0, "y": 3.5, "z": 0.4, "yaw": 1.4, "route_cost_m": 3.6, "visible_cells": 22, "score": 6.0, "semantic_value": 0.3},
+    ]
+    bgr = np.full((480, 640, 3), 80, dtype=np.uint8)
+    bgr[150:260, 220:340] = (230, 80, 20)
+
+    monkeypatch.delenv("LINGTU_VISION_CORE_DISABLE", raising=False)
+    vc_rs = project_native_view_candidates(raw_cands, (0.0, 0.0, 0.4, 0.0), mat, intr)
+    som_rs = annotate_view_candidates_som(bgr, vc_rs, step_idx=2, instruction="find sofa", status_text="search")
+    hue_fn = rk.get_vision_fn("extract_hue_proposals")
+    assert hue_fn is not None
+    hue_boxes = hue_fn(bgr, "blue_cyan")
+    assert len(hue_boxes) >= 1
+    hx0, hy0, hx1, hy1, _ = hue_boxes[0]
+    assert hx0 <= 230 and hy0 <= 160 and hx1 >= 330 and hy1 >= 250
+
+    mem = OnlineSceneMemory()
+    mem.observe_landmark("sofa", (3.0, 0.0, 0.5), 0.9)
+    mem.record_snapshot(bgr, 0.2, 0.0, 0.4, 0.0, labels=["sofa"], ts=1.0)
+    collage_rs = render_frontier_snapshots(vc_rs, mem.snapshots)
+    topdown_rs, meta_rs = render_semantic_topdown(mem, (0.0, 0.0, 0.4, 0.0), size_px=384)
+
+    monkeypatch.setenv("LINGTU_VISION_CORE_DISABLE", "1")
+    vc_py = project_native_view_candidates(raw_cands, (0.0, 0.0, 0.4, 0.0), mat, intr)
+    som_py = annotate_view_candidates_som(bgr, vc_py, step_idx=2, instruction="find sofa", status_text="search")
+    collage_py = render_frontier_snapshots(vc_py, mem.snapshots)
+    topdown_py, meta_py = render_semantic_topdown(mem, (0.0, 0.0, 0.4, 0.0), size_px=384)
+
+    assert [(c.label, c.pixel_uv) for c in vc_rs] == [(c.label, c.pixel_uv) for c in vc_py]
+    assert som_rs.shape == som_py.shape == (480, 640, 3)
+    assert collage_rs is not None and collage_py is not None and collage_rs.shape == collage_py.shape
+    assert topdown_rs.shape == topdown_py.shape == (384, 384, 3)
+    assert meta_rs.center_x == pytest.approx(meta_py.center_x, abs=1e-6)
+    assert meta_rs.range_m == pytest.approx(meta_py.range_m, abs=1e-6)
+
+
+def test_landmark_z_gate_parity(monkeypatch: pytest.MonkeyPatch):
+    """Same-XY landmarks merge only when |dz| <= 0.8m in both Rust and pure-Python memory."""
+    from decision.semantic_navigation.scene_memory import OnlineSceneMemory
+
+    def _run(disable_rust: bool):
+        if disable_rust:
+            monkeypatch.setenv("LINGTU_VISION_CORE_DISABLE", "1")
+        else:
+            monkeypatch.delenv("LINGTU_VISION_CORE_DISABLE", raising=False)
+        mem = OnlineSceneMemory()
+        mem.observe_landmark("chair", (1.0, 1.0, 0.4), conf=0.7)
+        mem.observe_landmark("chair", (1.1, 1.0, 2.8), conf=0.7)
+        sep_count = len(mem.query_landmarks("chair", limit=8))
+        mem.observe_landmark("chair", (1.1, 1.0, 0.7), conf=0.8)
+        after = mem.query_landmarks("chair", limit=8)
+        return sep_count, len(after), sorted(h["hits"] for h in after)
+
+    rs_res = _run(False)
+    py_res = _run(True)
+    assert rs_res == py_res == (2, 2, [1, 2])
+
+
+def test_landmark_eviction_parity(monkeypatch: pytest.MonkeyPatch):
+    from decision.semantic_navigation.scene_memory import OnlineSceneMemory
+
+    def run(disable_rust):
+        monkeypatch.setenv("LINGTU_VISION_CORE_DISABLE", "1" if disable_rust else "0")
+        mem = OnlineSceneMemory(max_nodes=16)
+        assert (mem._rust_core is None) == disable_rust
+        for i in range(16):
+            mem.observe_landmark("cup", (2.0 * i, 0.0, 0.8), conf=0.2 if i == 3 else 0.8)
+        mem.observe_landmark("cup", (2.1, 0.0, 0.8), conf=0.9)
+        mem.observe_landmark("desk", (35.0, 0.0, 0.8), conf=0.9)
+        # Evicting a middle row must preserve the relative order of the survivors.
+        assert [n.x for n in mem.nodes[2:5]] == [4.0, 8.0, 10.0]
+        mem.observe_landmark("cup", (8.2, 0.0, 0.9), conf=0.8)
+        assert mem.nodes[3].x == pytest.approx(8.1)
+        assert mem.nodes[3].hits == 2
+        # An inserted row can itself have the lowest confidence.
+        mem.observe_landmark("bottle", (40.0, 0.0, 0.5), conf=0.1)
+        assert len(mem.nodes) == 16 and mem.nodes[-1].label == "desk"
+        saved = mem.to_dict()
+        restored = OnlineSceneMemory.from_dict(saved)
+        restored.observe_landmark("desk", (35.2, 0.0, 0.8), conf=0.9)
+        assert restored.nodes[-1].hits == 2
+        return saved["nodes"], restored.to_dict()["nodes"], mem.query_landmarks("cup")
+
+    assert run(False) == run(True)
+
+
+def test_slender_bbox_foreground_parity(monkeypatch: pytest.MonkeyPatch):
+    """Slender 14% foreground bbox isolates foreground while 2% stray noise stays ignored."""
+    from decision.semantic_navigation.visual_grounding import project_bbox_to_target
+
+    intr = ai2thor_intrinsics(640, 480, 79.0)
+    mat = ai2thor_map_from_camera({"x": 0.0, "y": 0.5, "z": 0.0}, 0.0, 0.0)
+
+    slender_depth = np.full((480, 640), 5.5, dtype=np.float32)
+    slender_depth[200:214, 270:370] = 2.0
+    noisy_depth = np.full((480, 640), 4.5, dtype=np.float32)
+    noisy_depth[200:202, 270:370] = 1.2
+
+    bbox = [250, 180, 390, 320]
+    monkeypatch.delenv("LINGTU_VISION_CORE_DISABLE", raising=False)
+    rs_s = project_bbox_to_target(bbox, slender_depth, intr, mat, object_id="s1", label="fire extinguisher")[0].position
+    rs_n = project_bbox_to_target(bbox, noisy_depth, intr, mat, object_id="n1", label="wall")[0].position
+
+    monkeypatch.setenv("LINGTU_VISION_CORE_DISABLE", "1")
+    py_s = project_bbox_to_target(bbox, slender_depth, intr, mat, object_id="s1", label="fire extinguisher")[0].position
+    py_n = project_bbox_to_target(bbox, noisy_depth, intr, mat, object_id="n1", label="wall")[0].position
+
+    assert rs_s[0] == pytest.approx(2.0, abs=0.08)
+    assert rs_n[0] == pytest.approx(4.5, abs=0.08)
+    np.testing.assert_allclose(rs_s, py_s, atol=1e-5)
+    np.testing.assert_allclose(rs_n, py_n, atol=1e-5)

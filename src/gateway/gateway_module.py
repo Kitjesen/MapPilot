@@ -302,7 +302,7 @@ class GatewayModule(Module, layer=6):
             max_speed=float(
                 native_environment.get(
                     "LINGTU_TELEOP_MAX_SPEED_MPS",
-                    _env_float("LINGTU_TELEOP_MAX_SPEED_MPS", 0.5),
+                    _env_float("LINGTU_TELEOP_MAX_SPEED_MPS", 1.0),
                 )
             ),
             max_yaw=float(

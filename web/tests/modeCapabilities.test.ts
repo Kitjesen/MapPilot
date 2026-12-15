@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { deriveModeCapabilities } from '../src/services/modeCapabilities.ts'
+import { operatorReasonMessage } from '../src/services/navigationStatus.ts'
 
 test('mode capability matrix cleanly separates manual, mapping, nav, follow, and explore', () => {
   // Pure teleop: auto-open teleop, no nav/route/reloc/follow/save/stop-task.
@@ -148,4 +149,6 @@ test('follow task lives in scene tools rather than duplicating a 6th mode pill',
   assert.doesNotMatch(modeBar, /handleQuickFollow|停止跟人/)
   assert.match(hudSource, /canFollow && onToggleFollow/)
   assert.match(hudSource, /canUseRoutes && !mapEditing/)
+  assert.match(appSource, /visualServo\.detector_ready !== false/)
+  assert.equal(operatorReasonMessage('detector_unavailable', 'zh'), '视觉未就绪')
 })

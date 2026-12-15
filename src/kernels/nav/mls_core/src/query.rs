@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::{Arc, OnceLock};
 
-use crate::adjacency::{self, AdjacencySpec, CsrAdjacency};
+use crate::adjacency::{self, AdjacencySpec, CsrAdjacency, MetricStep};
 use crate::alt::AltLandmarks as SparseAltLandmarks;
 use crate::corridor::{OrderedF32, RadixAStarHeap};
 use crate::fast_grid::{
@@ -67,6 +67,7 @@ struct EdgeInspection {
     corridor_matches: bool,
     metric_ok: bool,
     max_step_cells: i32,
+    max_step_m: f64,
     max_slope_ratio: f64,
 }
 
@@ -75,6 +76,9 @@ fn inspect_edge(
     a_cell: SurfaceCell,
     b_cell: SurfaceCell,
     corridor: &[SurfaceCell],
+    columns: &ColumnGrid<(i32, u32)>,
+    surface_z: Option<&[f32]>,
+    check_flat_metric: bool,
 ) -> EdgeInspection {
     let unit_edge = corridor.len() == 2;
     let corridor_matches =
@@ -96,9 +100,21 @@ fn inspect_edge(
         max_z = max_z.max(c.z);
     }
     let mut max_step_cells = 0i32;
+    let mut max_step_m = 0.0f64;
     let mut max_slope_ratio = 0.0f64;
     for pair in corridor.windows(2) {
         let dz = (pair[1].z - pair[0].z).abs();
+        if let Some(sz) = surface_z {
+            if dz > 0 || check_flat_metric {
+                let step_m = match (columns.find_index(pair[0]), columns.find_index(pair[1])) {
+                    (Some(ia), Some(ib)) => f64::from((sz[ib] - sz[ia]).abs()),
+                    _ => f64::INFINITY,
+                };
+                if step_m > max_step_m {
+                    max_step_m = step_m;
+                }
+            }
+        }
         if dz > 0 {
             max_step_cells = max_step_cells.max(dz);
             let run = ((pair[1].x - pair[0].x) as f64).hypot((pair[1].y - pair[0].y) as f64);
@@ -118,6 +134,7 @@ fn inspect_edge(
         corridor_matches,
         metric_ok,
         max_step_cells,
+        max_step_m,
         max_slope_ratio,
     }
 }
@@ -301,111 +318,173 @@ impl Budget {
 
 const ALT_LANDMARKS: usize = 16;
 
-/// Zero-allocation exact 64-bit monotonic radix min-heap for `f64` Dijkstra keys.
-struct RadixMinHeapF64 {
-    buckets: [Vec<(u64, u32)>; 65],
-    non_empty: u128,
-    last: u64,
-    len: usize,
+/// Pick up to 8 geometrically extreme allowed cells in O(N) for Wave-1 parallel Dijkstra.
+fn pick_dense_wave1_seeds(
+    cells: &[SurfaceCell],
+    allowed: &[bool],
+    chosen: &mut [bool],
+) -> Vec<usize> {
+    let mut best_val = [i64::MIN; 10];
+    let mut best_idx = [usize::MAX; 10];
+    for (i, (&cell, &ok)) in cells.iter().zip(allowed.iter()).enumerate() {
+        if !ok {
+            continue;
+        }
+        let x = i64::from(cell.x);
+        let y = i64::from(cell.y);
+        let z = i64::from(cell.z);
+        let projs = [
+            x,
+            -x,
+            y,
+            -y,
+            x + y,
+            -(x + y),
+            x - y,
+            y - x,
+            z * 4 + x,
+            -z * 4 - x,
+        ];
+        for (d, &p) in projs.iter().enumerate() {
+            if p > best_val[d] {
+                best_val[d] = p;
+                best_idx[d] = i;
+            }
+        }
+    }
+    let mut seeds = Vec::with_capacity(8);
+    // Prioritize Z extremes first (multi-floor layouts), then XY octagon.
+    for &d in &[8usize, 9, 0, 1, 2, 3, 4, 5, 6, 7] {
+        let idx = best_idx[d];
+        if idx != usize::MAX && !chosen[idx] {
+            chosen[idx] = true;
+            seeds.push(idx);
+            if seeds.len() == 8 {
+                break;
+            }
+        }
+    }
+    seeds
 }
 
-impl RadixMinHeapF64 {
-    fn new() -> Self {
-        Self {
-            buckets: std::array::from_fn(|_| Vec::new()),
-            non_empty: 0,
-            last: 0,
-            len: 0,
-        }
+/// Pick up to `want` spatially separated allowed cells maximizing graph distance from Wave 1.
+fn pick_dense_wave2_seeds(
+    cells: &[SurfaceCell],
+    allowed: &[bool],
+    min_dist: &[u32],
+    chosen: &mut [bool],
+    want: usize,
+) -> Vec<usize> {
+    if want == 0 || cells.is_empty() {
+        return Vec::new();
     }
-
-    fn clear(&mut self) {
-        let mut mask = self.non_empty;
-        while mask != 0 {
-            let b = mask.trailing_zeros() as usize;
-            self.buckets[b].clear();
-            mask &= mask - 1;
+    let mut max_finite = 0u32;
+    let mut min_x = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    for (i, (&c, &ok)) in cells.iter().zip(allowed.iter()).enumerate() {
+        if !ok {
+            continue;
         }
-        self.non_empty = 0;
-        self.last = 0;
-        self.len = 0;
+        let d = min_dist[i];
+        if d != u32::MAX && d > max_finite {
+            max_finite = d;
+        }
+        min_x = min_x.min(c.x);
+        max_x = max_x.max(c.x);
+        min_y = min_y.min(c.y);
+        max_y = max_y.max(c.y);
     }
+    let span = ((i64::from(max_x) - i64::from(min_x)).max(i64::from(max_y) - i64::from(min_y)))
+        .max(1) as f64;
+    let min_sep = (span * 0.12).max(4.0);
+    let min_sep_sq = min_sep * min_sep;
 
-    #[inline(always)]
-    fn bucket_of(key: u64, last: u64) -> usize {
-        let diff = key ^ last;
-        if diff == 0 {
-            0
+    let thresh = max_finite / 4;
+    let mut cands: Vec<(u32, usize)> = Vec::new();
+    let mut unreach_val = [i64::MIN; 10];
+    let mut unreach_idx = [usize::MAX; 10];
+    for (i, (&d, &ok)) in min_dist.iter().zip(allowed.iter()).enumerate() {
+        if !ok || chosen[i] {
+            continue;
+        }
+        if d != u32::MAX {
+            if d >= thresh {
+                cands.push((d, i));
+            }
         } else {
-            (64 - diff.leading_zeros()) as usize
-        }
-    }
-
-    #[inline(always)]
-    fn push(&mut self, cost: f64, node: u32) {
-        let raw = if cost <= 0.0 { 0u64 } else { cost.to_bits() };
-        let key = raw.max(self.last);
-        let b = Self::bucket_of(key, self.last);
-        self.buckets[b].push((key, node));
-        self.non_empty |= 1u128 << b;
-        self.len += 1;
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn pull_next_bucket(&mut self) -> (u64, u32) {
-        let bi = (self.non_empty >> 1).trailing_zeros() as usize + 1;
-        self.non_empty &= !(1u128 << bi);
-        if self.buckets[bi].len() == 1 {
-            let entry = self.buckets[bi].pop().unwrap();
-            self.last = entry.0;
-            return entry;
-        }
-        let mut new_min = u64::MAX;
-        for &(k, _) in &self.buckets[bi] {
-            if k < new_min {
-                new_min = k;
+            let c = cells[i];
+            let x = i64::from(c.x);
+            let y = i64::from(c.y);
+            let z = i64::from(c.z);
+            let projs = [
+                x,
+                -x,
+                y,
+                -y,
+                x + y,
+                -(x + y),
+                x - y,
+                y - x,
+                z * 4 + x,
+                -z * 4 - x,
+            ];
+            for (dir, &p) in projs.iter().enumerate() {
+                if p > unreach_val[dir] {
+                    unreach_val[dir] = p;
+                    unreach_idx[dir] = i;
+                }
             }
         }
-        self.last = new_min;
-        let mut pulled = std::mem::take(&mut self.buckets[bi]);
-        let mut mask = self.non_empty;
-        for (k, n) in pulled.drain(..) {
-            let nb = Self::bucket_of(k, new_min);
-            self.buckets[nb].push((k, n));
-            mask |= 1u128 << nb;
-        }
-        self.buckets[bi] = pulled;
-        let entry = self.buckets[0].pop().unwrap();
-        if self.buckets[0].is_empty() {
-            mask &= !1u128;
-        }
-        self.non_empty = mask;
-        entry
     }
+    cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
 
-    #[inline(always)]
-    fn pop(&mut self) -> Option<(f64, u32)> {
-        if self.len == 0 {
-            return None;
+    let mut seeds: Vec<usize> = Vec::with_capacity(want);
+    let mut seed_cells: Vec<SurfaceCell> = Vec::with_capacity(want);
+    for &(_, idx) in &cands {
+        if seeds.len() >= want {
+            break;
         }
-        self.len -= 1;
-        let (k, n) = if let Some(entry) = self.buckets[0].pop() {
-            if self.buckets[0].is_empty() {
-                self.non_empty &= !1u128;
-            }
-            entry
-        } else {
-            self.pull_next_bucket()
-        };
-        Some((f64::from_bits(k), n))
+        let c = cells[idx];
+        let far_enough = seed_cells.iter().all(|&sc| {
+            let dx = (c.x - sc.x) as f64;
+            let dy = (c.y - sc.y) as f64;
+            let dz = (c.z - sc.z) as f64;
+            dx * dx + dy * dy + dz * dz >= min_sep_sq
+        });
+        if far_enough {
+            chosen[idx] = true;
+            seeds.push(idx);
+            seed_cells.push(c);
+        }
     }
+    for &dir in &[8usize, 9, 0, 1, 2, 3, 4, 5, 6, 7] {
+        if seeds.len() >= want {
+            break;
+        }
+        let idx = unreach_idx[dir];
+        if idx != usize::MAX && !chosen[idx] {
+            chosen[idx] = true;
+            seeds.push(idx);
+        }
+    }
+    for &(_, idx) in &cands {
+        if seeds.len() >= want {
+            break;
+        }
+        if !chosen[idx] {
+            chosen[idx] = true;
+            seeds.push(idx);
+        }
+    }
+    seeds
 }
 
 /// Precomputed 16-landmark ALT (Goldberg & Harrelson) triangle-inequality table.
-/// Distances are computed via exact `f64` Dijkstra and stored in one 64-byte cache line
-/// (`[f32; 16]`) per cell with a single map-wide additive rounding margin `eps`, ensuring
-/// 100% admissibility with zero multiplicative slope distortion.
+/// Distances are computed via floor-quantized `u32` Dijkstra (parallel 2-wave on
+/// large surfaces) and stored in one 64-byte cache line (`[f32; 16]`) per cell with
+/// a single map-wide additive rounding margin `eps`, ensuring 100% admissibility.
 struct AltLandmarks {
     dist: Vec<[f32; ALT_LANDMARKS]>,
     count: usize,
@@ -416,166 +495,327 @@ struct AltLandmarks {
 }
 
 impl AltLandmarks {
-    fn build_from_runner<A, R>(n: usize, symmetric: bool, is_allowed: A, mut run_dijkstra: R) -> Self
-    where
-        A: Fn(usize) -> bool,
-        R: FnMut(usize, &mut [f64], &mut RadixMinHeapF64),
-    {
+    fn build_dense(surface: &Surface) -> Self {
+        let n = surface.cells.len();
         if n == 0 {
             return Self {
                 dist: Vec::new(),
                 count: 0,
-                symmetric,
+                symmetric: true,
                 all_finite: true,
                 max_dist: 0.0,
                 eps: 1e-5,
             };
         }
-        let Some(first_allowed) = (0..n).find(|&i| is_allowed(i)) else {
+
+        let mut allowed_flags = vec![false; n];
+        let mut first_allowed = usize::MAX;
+        for (i, flag) in allowed_flags.iter_mut().enumerate() {
+            let ok = surface.allowed(i);
+            *flag = ok;
+            if ok && first_allowed == usize::MAX {
+                first_allowed = i;
+            }
+        }
+        if first_allowed == usize::MAX {
             return Self {
                 dist: Vec::new(),
                 count: 0,
-                symmetric,
+                symmetric: true,
                 all_finite: false,
                 max_dist: 0.0,
                 eps: 1e-5,
             };
+        }
+
+        let csr = surface.adjacency();
+        let n_threads = std::thread::available_parallelism()
+            .map(|c| c.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+
+        // Build floor-quantized u32 CSR and verify symmetry with half as many
+        // `has_edge` lookups by checking only `u < v` edges and verifying `up == down`.
+        let (q_csr, symmetric) = if n >= 100_000 && n_threads >= 2 {
+            let chunk = n.div_ceil(n_threads);
+            let allowed_ref = allowed_flags.as_slice();
+            let parts: Vec<(Vec<u32>, Vec<(u32, u32)>, bool, u64, u64)> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(n_threads);
+                    for tid in 0..n_threads {
+                        let start = tid * chunk;
+                        if start >= n {
+                            break;
+                        }
+                        let end = (start + chunk).min(n);
+                        handles.push(scope.spawn(move || {
+                            let mut counts = Vec::with_capacity(end - start);
+                            let mut edges = Vec::with_capacity((end - start).saturating_mul(6));
+                            let mut sym_ok = true;
+                            let mut up_edges = 0u64;
+                            let mut down_edges = 0u64;
+                            for u in start..end {
+                                let before = edges.len();
+                                if allowed_ref[u] {
+                                    for &(v_u32, base) in csr.neighbors(u) {
+                                        let v = v_u32 as usize;
+                                        if !allowed_ref[v] {
+                                            continue;
+                                        }
+                                        if u < v {
+                                            up_edges += 1;
+                                            if sym_ok && !csr.has_edge(v, u as u32) {
+                                                sym_ok = false;
+                                            }
+                                        } else if u > v {
+                                            down_edges += 1;
+                                        }
+                                        edges.push((
+                                            v_u32,
+                                            crate::alt::quantize_weight_floor(
+                                                surface.cost(u, v, base),
+                                            ),
+                                        ));
+                                    }
+                                }
+                                counts.push((edges.len() - before) as u32);
+                            }
+                            (counts, edges, sym_ok, up_edges, down_edges)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("dense ALT CSR worker panicked"))
+                        .collect()
+                });
+            let total_edges: usize = parts.iter().map(|p| p.1.len()).sum();
+            let mut offsets = Vec::with_capacity(n + 1);
+            let mut edges = Vec::with_capacity(total_edges);
+            offsets.push(0u32);
+            let mut sym_ok = true;
+            let mut up_total = 0u64;
+            let mut down_total = 0u64;
+            let mut cursor = 0u32;
+            for (counts, local_edges, ok, up, down) in parts {
+                sym_ok &= ok;
+                up_total += up;
+                down_total += down;
+                for c in counts {
+                    cursor += c;
+                    offsets.push(cursor);
+                }
+                edges.extend_from_slice(&local_edges);
+            }
+            (
+                crate::alt::PackedQuantizedCsr { offsets, edges },
+                sym_ok && up_total == down_total,
+            )
+        } else {
+            let mut offsets = Vec::with_capacity(n + 1);
+            let mut edges = Vec::with_capacity(csr.edge_count());
+            let mut sym_ok = true;
+            let mut up_edges = 0u64;
+            let mut down_edges = 0u64;
+            offsets.push(0u32);
+            for u in 0..n {
+                if allowed_flags[u] {
+                    for &(v_u32, base) in csr.neighbors(u) {
+                        let v = v_u32 as usize;
+                        if !allowed_flags[v] {
+                            continue;
+                        }
+                        if u < v {
+                            up_edges += 1;
+                            if sym_ok && !csr.has_edge(v, u as u32) {
+                                sym_ok = false;
+                            }
+                        } else if u > v {
+                            down_edges += 1;
+                        }
+                        edges.push((
+                            v_u32,
+                            crate::alt::quantize_weight_floor(surface.cost(u, v, base)),
+                        ));
+                    }
+                }
+                offsets.push(edges.len() as u32);
+            }
+            (
+                crate::alt::PackedQuantizedCsr { offsets, edges },
+                sym_ok && up_edges == down_edges,
+            )
         };
 
-        let mut heap = RadixMinHeapF64::new();
-        let mut cur_dist = vec![f64::INFINITY; n];
+        let wave_threads = if n < 100_000 {
+            n_threads.min(4)
+        } else {
+            n_threads
+        };
 
-        // Pick peripheral landmark 0 via one farthest-point warm pass from `first_allowed`.
-        run_dijkstra(first_allowed, &mut cur_dist, &mut heap);
+        if n >= 8_192 && wave_threads >= 2 {
+            let mut chosen = vec![false; n];
+            let wave1 = pick_dense_wave1_seeds(&surface.cells, &allowed_flags, &mut chosen);
+            let (cols1, max1) = crate::alt::run_wave_parallel(&wave1, &q_csr, wave_threads);
+            let mut min_dist = vec![u32::MAX; n];
+            for col in &cols1 {
+                for (md, &d) in min_dist.iter_mut().zip(col.iter()) {
+                    if d < *md {
+                        *md = d;
+                    }
+                }
+            }
+            let want2 = ALT_LANDMARKS.saturating_sub(cols1.len());
+            let wave2 = pick_dense_wave2_seeds(
+                &surface.cells,
+                &allowed_flags,
+                &min_dist,
+                &mut chosen,
+                want2,
+            );
+            let (cols2, max2) = if wave2.is_empty() {
+                (Vec::new(), 0u32)
+            } else {
+                crate::alt::run_wave_parallel(&wave2, &q_csr, wave_threads)
+            };
+
+            let count = (cols1.len() + cols2.len()).min(ALT_LANDMARKS);
+            let mut all_cols: Vec<&[u32]> = Vec::with_capacity(count);
+            for col in cols1.iter().chain(cols2.iter()).take(count) {
+                all_cols.push(col.as_slice());
+            }
+            let mut dist = vec![[f32::INFINITY; ALT_LANDMARKS]; n];
+            let all_finite = if n >= 100_000 {
+                let chunk_n = n.div_ceil(wave_threads);
+                let allowed_ref = allowed_flags.as_slice();
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(wave_threads);
+                    let cols_ref = all_cols.as_slice();
+                    for (tid, out_chunk) in dist.chunks_mut(chunk_n).enumerate() {
+                        let base = tid * chunk_n;
+                        handles.push(scope.spawn(move || {
+                            let mut fin = count == ALT_LANDMARKS;
+                            for (off, row) in out_chunk.iter_mut().enumerate() {
+                                let idx = base + off;
+                                let ok = allowed_ref[idx];
+                                for (k, col) in cols_ref.iter().enumerate() {
+                                    let q = col[idx];
+                                    row[k] = crate::alt::q_to_f32(q);
+                                    if fin && ok && q == u32::MAX {
+                                        fin = false;
+                                    }
+                                }
+                            }
+                            fin
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .all(|h| h.join().expect("dense ALT transpose worker panicked"))
+                })
+            } else {
+                let mut fin = count == ALT_LANDMARKS;
+                for (idx, row) in dist.iter_mut().enumerate() {
+                    let ok = allowed_flags[idx];
+                    for (k, col) in all_cols.iter().enumerate() {
+                        let q = col[idx];
+                        row[k] = crate::alt::q_to_f32(q);
+                        if fin && ok && q == u32::MAX {
+                            fin = false;
+                        }
+                    }
+                }
+                fin
+            };
+            let max_dist = (max1.max(max2) as f32) * crate::alt::INV_Q_SCALE;
+            let eps = (4.0 * f32::EPSILON * max_dist).max(1e-5);
+            return Self {
+                dist,
+                count,
+                symmetric,
+                all_finite,
+                max_dist,
+                eps,
+            };
+        }
+
+        // Small surfaces or single-core hosts: sequential floor-quantized u32 Dijkstra.
+        let mut heap = crate::alt::RadixMinHeapU32::new();
+        let mut cur_dist = vec![u32::MAX; n];
+        crate::alt::run_sparse_dijkstra_q(first_allowed, &q_csr, &mut cur_dist, &mut heap);
         let mut next_lm = first_allowed;
-        let mut best_d = -1.0_f64;
+        let mut best_d = 0u32;
         for (i, &d) in cur_dist.iter().enumerate() {
-            if d.is_finite() && d > best_d {
+            if d != u32::MAX && d >= best_d {
                 best_d = d;
                 next_lm = i;
             }
         }
-
         let mut dist = vec![[f32::INFINITY; ALT_LANDMARKS]; n];
-        let mut min_dist = vec![f64::INFINITY; n];
+        let mut min_dist = vec![u32::MAX; n];
         let mut chosen = vec![false; n];
         let mut count = 0usize;
-        let mut max_dist = 0.0_f64;
-
+        let mut max_q = 0u32;
         for k in 0..ALT_LANDMARKS {
             if chosen[next_lm] {
                 break;
             }
             chosen[next_lm] = true;
-            run_dijkstra(next_lm, &mut cur_dist, &mut heap);
-            for ((row, &d), min_d) in dist.iter_mut().zip(cur_dist.iter()).zip(min_dist.iter_mut()) {
-                row[k] = d as f32;
-                if d.is_finite() && d > max_dist {
-                    max_dist = d;
-                }
-                if d < *min_d {
-                    *min_d = d;
+            let lm_max =
+                crate::alt::run_sparse_dijkstra_q(next_lm, &q_csr, &mut cur_dist, &mut heap);
+            if lm_max > max_q {
+                max_q = lm_max;
+            }
+            for ((row, &q), md) in dist
+                .iter_mut()
+                .zip(cur_dist.iter())
+                .zip(min_dist.iter_mut())
+            {
+                row[k] = crate::alt::q_to_f32(q);
+                if q < *md {
+                    *md = q;
                 }
             }
             count = k + 1;
-
             let mut far_idx = usize::MAX;
-            let mut far_d = 0.0_f64;
-            let mut unreached_idx = usize::MAX;
-            let mut unreached_cnt = 0usize;
+            let mut far_d = 0u32;
+            let mut unreached = usize::MAX;
             for i in 0..n {
-                if chosen[i] || !is_allowed(i) {
+                if chosen[i] || !allowed_flags[i] {
                     continue;
                 }
                 let md = min_dist[i];
-                if md.is_finite() {
+                if md != u32::MAX {
                     if md > far_d {
                         far_d = md;
                         far_idx = i;
                     }
-                } else {
-                    if unreached_idx == usize::MAX {
-                        unreached_idx = i;
-                    }
-                    unreached_cnt += 1;
+                } else if unreached == usize::MAX {
+                    unreached = i;
                 }
             }
-            if far_idx != usize::MAX && (unreached_cnt == 0 || (k & 3) != 3) {
+            if far_idx != usize::MAX && (unreached == usize::MAX || (k & 3) != 3) {
                 next_lm = far_idx;
-            } else if unreached_idx != usize::MAX {
-                next_lm = unreached_idx;
+            } else if unreached != usize::MAX {
+                next_lm = unreached;
             } else {
                 break;
             }
         }
-
         let all_finite = count == ALT_LANDMARKS
             && dist
                 .iter()
                 .enumerate()
-                .all(|(i, row)| !is_allowed(i) || row.iter().all(|v| v.is_finite()));
-        // 4 ULPs at map diameter absorbs both `d(L, u)` and `d(L, g)` f32 rounding strictly.
-        let max_dist_f32 = max_dist as f32;
-        let eps = (4.0 * f32::EPSILON * max_dist_f32).max(1e-5);
-
+                .all(|(i, row)| !allowed_flags[i] || row.iter().all(|v| v.is_finite()));
+        let max_dist = (max_q as f32) * crate::alt::INV_Q_SCALE;
+        let eps = (4.0 * f32::EPSILON * max_dist).max(1e-5);
         Self {
             dist,
             count,
             symmetric,
             all_finite,
-            max_dist: max_dist_f32,
+            max_dist,
             eps,
         }
-    }
-
-    fn build_dense(surface: &Surface) -> Self {
-        let n = surface.cells.len();
-        let csr = surface.adjacency();
-        let mut symmetric = true;
-        // Precompute weighted CSR adjacency once across all 17 landmark Dijkstras.
-        let mut offsets = Vec::with_capacity(n + 1);
-        let mut weighted_edges: Vec<(u32, f64)> = Vec::with_capacity(csr.edge_count());
-        let mut allowed_flags = vec![false; n];
-        offsets.push(0u32);
-        for (u, flag) in allowed_flags.iter_mut().enumerate() {
-            let u_ok = surface.allowed(u);
-            *flag = u_ok;
-            if u_ok {
-                for &(v_u32, base) in csr.neighbors(u) {
-                    let v = v_u32 as usize;
-                    if !surface.allowed(v) {
-                        continue;
-                    }
-                    if symmetric && !csr.has_edge(v, u as u32) {
-                        symmetric = false;
-                    }
-                    weighted_edges.push((v_u32, f64::from(surface.cost(u, v, base))));
-                }
-            }
-            offsets.push(weighted_edges.len() as u32);
-        }
-        Self::build_from_runner(n, symmetric, |i| allowed_flags[i], |src, cur_dist, heap| {
-            cur_dist.fill(f64::INFINITY);
-            heap.clear();
-            cur_dist[src] = 0.0;
-            heap.push(0.0, src as u32);
-            while let Some((d, u_u32)) = heap.pop() {
-                let u = u_u32 as usize;
-                if d > cur_dist[u] {
-                    continue;
-                }
-                let start = offsets[u] as usize;
-                let end = offsets[u + 1] as usize;
-                for &(v_u32, w) in &weighted_edges[start..end] {
-                    let v = v_u32 as usize;
-                    let nd = d + w;
-                    if nd < cur_dist[v] {
-                        cur_dist[v] = nd;
-                        heap.push(nd, v_u32);
-                    }
-                }
-            }
-        })
     }
 
     #[inline(always)]
@@ -850,6 +1090,9 @@ pub(crate) struct Surface {
     sparse_alt: OnceLock<SparseAltLandmarks>,
     flat_tiles: OnceLock<Option<FlatSurfaceTiles>>,
     wall: Vec<f32>,
+    surface_z: Option<Vec<f32>>,
+    metric_step_limit_m: f32,
+    check_flat_metric: bool,
     has_any_wall: bool,
     config: GraphConfig,
     detour_offsets: Vec<(SurfaceCell, f32)>,
@@ -861,6 +1104,7 @@ pub(crate) struct Surface {
     next_comp_id: u32,
     edge_aabbs: Vec<[i32; 6]>,
     graph_max_step_cells: i32,
+    graph_max_step_m: f64,
     graph_max_slope_ratio: f64,
     trusted_source: bool,
     corridors_match_endpoints: bool,
@@ -881,6 +1125,9 @@ impl Surface {
             columns,
             adjacency: built_adjacency,
             wall,
+            surface_z,
+            metric_step_limit_m,
+            check_flat_metric,
         } = cache;
         let live_cells = cells.len();
         let has_any_wall = wall.iter().any(|&w| w > 0.0 && w.is_finite());
@@ -943,7 +1190,10 @@ impl Surface {
         let mut all_unit_edges = true;
         let mut corridors_match_endpoints = true;
         let mut graph_max_step_cells = 0i32;
+        let mut graph_max_step_m = 0.0f64;
         let mut graph_max_slope_ratio = 0.0f64;
+        let sz_ref = surface_z.as_deref();
+        let cols_ref = columns.as_ref();
 
         let inspect_threads = if graph.edges.len() >= 131_072 {
             std::thread::available_parallelism()
@@ -967,11 +1217,17 @@ impl Surface {
                     graph.nodes[a].cell,
                     graph.nodes[b].cell,
                     graph.edge_corridor(edge),
+                    cols_ref,
+                    sz_ref,
+                    check_flat_metric,
                 );
                 all_unit_edges &= info.unit_edge;
                 corridors_match_endpoints &= info.corridor_matches;
                 metric_costs &= info.metric_ok;
                 graph_max_step_cells = graph_max_step_cells.max(info.max_step_cells);
+                if info.max_step_m > graph_max_step_m {
+                    graph_max_step_m = info.max_step_m;
+                }
                 if info.max_slope_ratio > graph_max_slope_ratio {
                     graph_max_slope_ratio = info.max_slope_ratio;
                 }
@@ -995,6 +1251,7 @@ impl Surface {
                         let mut l_match = true;
                         let mut l_metric = true;
                         let mut l_step = 0i32;
+                        let mut l_step_m = 0.0f64;
                         let mut l_slope = 0.0f64;
                         let lookup = |id: u32| -> Option<u32> {
                             if let Some(lut) = id_lut_ref {
@@ -1021,18 +1278,33 @@ impl Surface {
                                 graph.nodes[a_u32 as usize].cell,
                                 graph.nodes[b_u32 as usize].cell,
                                 graph.edge_corridor(edge),
+                                cols_ref,
+                                sz_ref,
+                                check_flat_metric,
                             );
                             l_unit &= info.unit_edge;
                             l_match &= info.corridor_matches;
                             l_metric &= info.metric_ok;
                             l_step = l_step.max(info.max_step_cells);
+                            if info.max_step_m > l_step_m {
+                                l_step_m = info.max_step_m;
+                            }
                             if info.max_slope_ratio > l_slope {
                                 l_slope = info.max_slope_ratio;
                             }
                             local_aabbs.push(info.aabb);
                             local_res.push((a_u32, b_u32, (base_i + off) as u32));
                         }
-                        (local_aabbs, local_res, l_unit, l_match, l_metric, l_step, l_slope)
+                        (
+                            local_aabbs,
+                            local_res,
+                            l_unit,
+                            l_match,
+                            l_metric,
+                            l_step,
+                            l_step_m,
+                            l_slope,
+                        )
                     }));
                 }
                 handles
@@ -1040,11 +1312,16 @@ impl Surface {
                     .map(|h| h.join().expect("edge inspect worker panicked"))
                     .collect()
             });
-            for (local_aabbs, local_res, l_unit, l_match, l_metric, l_step, l_slope) in parts {
+            for (local_aabbs, local_res, l_unit, l_match, l_metric, l_step, l_step_m, l_slope) in
+                parts
+            {
                 all_unit_edges &= l_unit;
                 corridors_match_endpoints &= l_match;
                 metric_costs &= l_metric;
                 graph_max_step_cells = graph_max_step_cells.max(l_step);
+                if l_step_m > graph_max_step_m {
+                    graph_max_step_m = l_step_m;
+                }
                 if l_slope > graph_max_slope_ratio {
                     graph_max_slope_ratio = l_slope;
                 }
@@ -1087,6 +1364,9 @@ impl Surface {
             sparse_alt: OnceLock::new(),
             flat_tiles: OnceLock::new(),
             wall,
+            surface_z,
+            metric_step_limit_m,
+            check_flat_metric,
             has_any_wall,
             config,
             detour_offsets: Vec::new(),
@@ -1098,6 +1378,7 @@ impl Surface {
             next_comp_id,
             edge_aabbs,
             graph_max_step_cells,
+            graph_max_step_m,
             graph_max_slope_ratio,
             trusted_source,
             corridors_match_endpoints,
@@ -1112,6 +1393,22 @@ impl Surface {
     pub(crate) fn new(state: &PlannerState) -> Self {
         let cells = crate::state::sorted_graph_cells(&state.artifact.surface);
         let columns = Arc::new(ColumnGrid::from_sorted_indexed(&cells));
+        let res = state.resolution.unwrap_or(0.20);
+        let surface_z = crate::state::compute_surface_z(
+            &cells,
+            &state.occupied,
+            &state.occupied_z,
+            &columns,
+            res,
+        );
+        let metric_step = surface_z
+            .as_deref()
+            .filter(|_| state.metric_step_limit_m > 0.0)
+            .map(|sz| (sz, state.metric_step_limit_m));
+        let check_flat_metric = surface_z.is_some()
+            && state.metric_step_limit_m > 0.0
+            && res.is_finite()
+            && res > f64::from(state.metric_step_limit_m) - 1e-6;
         if let Some(base) = &state.wall_patch_base {
             let patched_wall = if base.dirty.is_empty() {
                 let has_overlay = !base.overlay.is_empty();
@@ -1144,6 +1441,8 @@ impl Surface {
                     state.graph_config,
                     &state.occupied,
                     state.surface_config.clearance_cells,
+                    metric_step,
+                    res,
                 )
             };
             if let Some(wall) = patched_wall {
@@ -1153,6 +1452,9 @@ impl Surface {
                         columns,
                         adjacency: None,
                         wall,
+                        surface_z,
+                        metric_step_limit_m: state.metric_step_limit_m,
+                        check_flat_metric,
                     },
                     &state.artifact.graph,
                     state.graph_config,
@@ -1160,8 +1462,15 @@ impl Surface {
                 );
             }
         }
-        let adjacency =
-            adjacency::build_adjacency_with_columns(&cells, &columns, state.graph_config);
+        let adj_metric = surface_z
+            .as_deref()
+            .and_then(|sz| MetricStep::from_flag(sz, state.metric_step_limit_m, check_flat_metric));
+        let adjacency = adjacency::build_adjacency_with_columns_metric(
+            &cells,
+            &columns,
+            state.graph_config,
+            adj_metric,
+        );
         let occupied_grid =
             (!state.occupied.is_empty()).then(|| ColumnGrid::from_sorted_z(&state.occupied));
         let wall = nodes::wall_distances_grid_with_occupied(
@@ -1172,6 +1481,7 @@ impl Surface {
             occupied_grid
                 .as_ref()
                 .map(|grid| (grid, state.surface_config.clearance_cells)),
+            metric_step,
         );
         Self::from_built(
             edges::BuiltGraphCache {
@@ -1179,6 +1489,9 @@ impl Surface {
                 columns,
                 adjacency: Some(adjacency),
                 wall,
+                surface_z,
+                metric_step_limit_m: state.metric_step_limit_m,
+                check_flat_metric,
             },
             &state.artifact.graph,
             state.graph_config,
@@ -1204,10 +1517,14 @@ impl Surface {
     /// subsequent queries avoid rebuilding `ColumnGrid`, wall distances, and edge AABBs.
     /// Returns `false` if the update requires a full rebuild (out-of-bbox growth,
     /// unresolved outer wall halo, global graph fallback, or dead-slot compaction).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_incremental_patch(
         &mut self,
         surface: &SurfaceMap,
         graph: &SurfaceGraph,
+        occupied: &[SurfaceCell],
+        occupied_z: &[f32],
+        resolution: f64,
         surface_dirty: Option<RegionBounds>,
         wall_update: &LocalWallUpdate,
         slot_ops: &SurfaceGraphSlotOps,
@@ -1239,6 +1556,8 @@ impl Surface {
             let mut cursor = 0usize;
             let mut new_col = Vec::<(i32, u32)>::with_capacity(16);
             let mut old_col = Vec::<(i32, u32)>::with_capacity(16);
+            let mut inferred_to_refresh = Vec::<(usize, SurfaceCell)>::new();
+            let mut changed_observed = Vec::<SurfaceCell>::new();
             for x in dirty.min_x..=dirty.max_x {
                 for y in dirty.min_y..=dirty.max_y {
                     while cursor < local_surf.len()
@@ -1263,6 +1582,30 @@ impl Surface {
                     while oi < old_col.len() || ni < new_cells.len() {
                         match (oi < old_col.len(), ni < new_cells.len()) {
                             (true, true) if old_col[oi].0 == new_cells[ni].z => {
+                                let existing_idx = old_col[oi].1 as usize;
+                                if let Some(ref mut sz) = self.surface_z {
+                                    let cell = new_cells[ni];
+                                    let z_m = if occupied_z.len() == occupied.len() {
+                                        occupied
+                                            .binary_search(&cell)
+                                            .ok()
+                                            .map(|j| occupied_z[j])
+                                    } else {
+                                        None
+                                    };
+                                    match z_m {
+                                        Some(z) => {
+                                            if sz[existing_idx].to_bits() != z.to_bits() {
+                                                sz[existing_idx] = z;
+                                                changed_observed.push(cell);
+                                            }
+                                        }
+                                        None => {
+                                            sz[existing_idx] = f32::NAN;
+                                            inferred_to_refresh.push((existing_idx, cell));
+                                        }
+                                    }
+                                }
                                 new_col.push(old_col[oi]);
                                 oi += 1;
                                 ni += 1;
@@ -1271,6 +1614,9 @@ impl Surface {
                                 let dead_idx = old_col[oi].1 as usize;
                                 self.cells[dead_idx] = DEAD_CELL;
                                 self.wall[dead_idx] = f32::NAN;
+                                if let Some(ref mut sz) = self.surface_z {
+                                    sz[dead_idx] = f32::NAN;
+                                }
                                 self.cell_to_node[dead_idx] = u32::MAX;
                                 self.live_cells = self.live_cells.saturating_sub(1);
                                 oi += 1;
@@ -1279,6 +1625,9 @@ impl Surface {
                                 let dead_idx = old_col[oi].1 as usize;
                                 self.cells[dead_idx] = DEAD_CELL;
                                 self.wall[dead_idx] = f32::NAN;
+                                if let Some(ref mut sz) = self.surface_z {
+                                    sz[dead_idx] = f32::NAN;
+                                }
                                 self.cell_to_node[dead_idx] = u32::MAX;
                                 self.live_cells = self.live_cells.saturating_sub(1);
                                 oi += 1;
@@ -1291,6 +1640,26 @@ impl Surface {
                                 let idx = self.cells.len() as u32;
                                 self.cells.push(cell);
                                 self.wall.push(f32::INFINITY);
+                                if let Some(ref mut sz) = self.surface_z {
+                                    let z_m = if occupied_z.len() == occupied.len() {
+                                        occupied
+                                            .binary_search(&cell)
+                                            .ok()
+                                            .map(|j| occupied_z[j])
+                                    } else {
+                                        None
+                                    };
+                                    match z_m {
+                                        Some(z) => {
+                                            sz.push(z);
+                                            changed_observed.push(cell);
+                                        }
+                                        None => {
+                                            sz.push(f32::NAN);
+                                            inferred_to_refresh.push((idx as usize, cell));
+                                        }
+                                    }
+                                }
                                 self.cell_to_node.push(u32::MAX);
                                 self.live_cells += 1;
                                 new_col.push((cell.z, idx));
@@ -1301,6 +1670,78 @@ impl Surface {
                     }
                     if !columns_mut.patch_column(x, y, &new_col) {
                         return false;
+                    }
+                }
+            }
+            if !changed_observed.is_empty() && occupied_z.len() == occupied.len() {
+                if let Some(ref mut sz) = self.surface_z {
+                    for &c in &changed_observed {
+                        for dx in -1..=1 {
+                            for dy in -1..=1 {
+                                if dx == 0 && dy == 0 {
+                                    continue;
+                                }
+                                let nb = SurfaceCell::new(c.x + dx, c.y + dy, c.z);
+                                if let Some(nb_idx) = columns_mut.find_index(nb) {
+                                    if sz[nb_idx].is_finite() && occupied.binary_search(&nb).is_err()
+                                    {
+                                        sz[nb_idx] = f32::NAN;
+                                        inferred_to_refresh.push((nb_idx, nb));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !inferred_to_refresh.is_empty() {
+                if let Some(ref mut sz) = self.surface_z {
+                    for (idx, c) in inferred_to_refresh {
+                        let mut sum = 0.0_f32;
+                        let mut cnt = 0u32;
+                        for (nx, ny) in [
+                            (c.x - 1, c.y),
+                            (c.x + 1, c.y),
+                            (c.x, c.y - 1),
+                            (c.x, c.y + 1),
+                        ] {
+                            if let Some(levels) = columns_mut.get(nx, ny) {
+                                for &(tz, nb_idx) in levels {
+                                    if tz == c.z {
+                                        let v = sz[nb_idx as usize];
+                                        if v.is_finite() {
+                                            sum += v;
+                                            cnt += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if cnt == 0 {
+                            for (nx, ny) in [
+                                (c.x - 1, c.y - 1),
+                                (c.x + 1, c.y - 1),
+                                (c.x - 1, c.y + 1),
+                                (c.x + 1, c.y + 1),
+                            ] {
+                                if let Some(levels) = columns_mut.get(nx, ny) {
+                                    for &(tz, nb_idx) in levels {
+                                        if tz == c.z {
+                                            let v = sz[nb_idx as usize];
+                                            if v.is_finite() {
+                                                sum += v;
+                                                cnt += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        sz[idx] = if cnt > 0 {
+                            sum / cnt as f32
+                        } else {
+                            ((c.z as f64 + 1.0) * resolution) as f32
+                        };
                     }
                 }
             }
@@ -1524,10 +1965,16 @@ impl Surface {
                 graph.nodes[a_u32 as usize].cell,
                 graph.nodes[b_u32 as usize].cell,
                 graph.edge_corridor(edge),
+                columns_mut,
+                self.surface_z.as_deref(),
+                self.check_flat_metric,
             );
             self.corridors_match_endpoints &= info.corridor_matches;
             self.metric_costs &= info.metric_ok;
             self.graph_max_step_cells = self.graph_max_step_cells.max(info.max_step_cells);
+            if info.max_step_m > self.graph_max_step_m {
+                self.graph_max_step_m = info.max_step_m;
+            }
             if info.max_slope_ratio > self.graph_max_slope_ratio {
                 self.graph_max_slope_ratio = info.max_slope_ratio;
             }
@@ -1710,6 +2157,8 @@ impl Surface {
             }
         }
         self.adjacency.take();
+        self.alt.take();
+        self.flat_tiles.take();
         self.full_surface_graph = false;
         self.trusted_graph = self.trusted_source
             && self.corridors_match_endpoints
@@ -1719,8 +2168,14 @@ impl Surface {
 
     #[inline]
     pub(crate) fn adjacency(&self) -> &CsrAdjacency {
-        self.adjacency
-            .get_or_init(|| adjacency::build_adjacency_with_spec(&self.cells, &self.columns, &self.adj_spec))
+        self.adjacency.get_or_init(|| {
+            adjacency::build_adjacency_with_spec_metric(
+                &self.cells,
+                &self.columns,
+                &self.adj_spec,
+                self.metric_step(),
+            )
+        })
     }
 
     #[inline]
@@ -1751,8 +2206,77 @@ impl Surface {
         if let Some(csr) = self.adjacency.get() {
             csr.has_edge(a, b as u32)
         } else {
-            self.adj_spec
-                .are_adjacent(self.cells[a], self.cells[b], &self.columns)
+            self.adj_spec.are_adjacent_metric(
+                a,
+                b,
+                self.cells[a],
+                self.cells[b],
+                &self.columns,
+                self.metric_step(),
+            )
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_metric_z(&self) -> bool {
+        self.surface_z.is_some() && self.metric_step_limit_m > 0.0
+    }
+
+    #[inline]
+    pub(crate) fn checked_flat_metric_edges(&self) -> bool {
+        self.check_flat_metric
+    }
+
+    #[inline]
+    pub(crate) fn cells_slice(&self) -> &[SurfaceCell] {
+        &self.cells
+    }
+
+    #[inline]
+    pub(crate) fn wall_slice(&self) -> &[f32] {
+        &self.wall
+    }
+
+    #[inline]
+    pub(crate) fn surface_z(&self) -> Option<&[f32]> {
+        self.surface_z.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn surface_z_for_cell(&self, cell: SurfaceCell) -> Option<f32> {
+        let idx = self.columns.find_index(cell)?;
+        self.surface_z.as_deref()?.get(idx).copied().filter(|v| v.is_finite())
+    }
+
+    #[inline]
+    pub(crate) fn metric_step(&self) -> Option<MetricStep<'_>> {
+        self.surface_z.as_deref().and_then(|sz| {
+            MetricStep::from_flag(sz, self.metric_step_limit_m, self.check_flat_metric)
+        })
+    }
+
+    #[inline]
+    pub(crate) fn cell_z_m(&self, index: usize, res: f64) -> f64 {
+        self.surface_z
+            .as_deref()
+            .and_then(|sz| sz.get(index).copied())
+            .filter(|v| v.is_finite())
+            .map_or_else(|| (self.cells[index].z as f64 + 1.0) * res, f64::from)
+    }
+
+    #[inline]
+    pub(crate) fn cell_z_m_by_cell(&self, cell: SurfaceCell, res: f64) -> f64 {
+        self.columns
+            .find_index(cell)
+            .map_or_else(|| (cell.z as f64 + 1.0) * res, |idx| self.cell_z_m(idx, res))
+    }
+
+    #[inline]
+    pub(crate) fn graph_max_step_m(&self, res: f64) -> f64 {
+        if self.surface_z.is_some() {
+            self.graph_max_step_m
+        } else {
+            (self.graph_max_step_cells as f64) * res
         }
     }
 
@@ -1784,11 +2308,6 @@ impl Surface {
     #[inline]
     pub(crate) fn trusted_graph(&self) -> bool {
         self.trusted_graph
-    }
-
-    #[inline]
-    pub(crate) fn graph_max_step_cells(&self) -> i32 {
-        self.graph_max_step_cells
     }
 
     #[inline]
@@ -1853,11 +2372,18 @@ impl Surface {
     fn detour_links(&self, index: usize, links: &mut Vec<(u32, f32)>) {
         links.clear();
         let from = self.cells[index];
+        let metric = self.metric_step();
         links.extend(self.detour_offsets.iter().filter_map(|&(offset, cost)| {
             let cell = SurfaceCell::new(from.x + offset.x, from.y + offset.y, from.z + offset.z);
-            self.columns
-                .find_index(cell)
-                .map(|next| (next as u32, cost))
+            let next = self.columns.find_index(cell)?;
+            if let Some(m) = metric {
+                if (offset.z != 0 || m.check_flat)
+                    && (m.surface_z[next] - m.surface_z[index]).abs() > m.limit + 1e-4
+                {
+                    return None;
+                }
+            }
+            Some((next as u32, cost))
         }));
     }
 }
@@ -2734,9 +3260,11 @@ fn surface_search_with_scratch(
         } else if let Some(csr) = csr_adj {
             csr.neighbors(current)
         } else {
-            surface.adj_spec.neighbors_for_cell(
+            surface.adj_spec.neighbors_for_cell_metric(
+                current,
                 surface.cells[current],
                 &surface.columns,
+                surface.metric_step(),
                 scratch_links,
             );
             scratch_links.as_slice()

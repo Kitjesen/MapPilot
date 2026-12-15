@@ -259,6 +259,7 @@ export function operatorReasonMessage(reason: string, locale: Locale, debug = is
     ['collision_at_trajectory_start', '起点碰撞', 'Start collision'],
     ['visual_servo_target_lost', '跟人目标丢失', 'Target lost'],
     ['visual_servo_perception_stale', '视觉数据过期', 'Vision stale'],
+    ['detector_unavailable', '视觉未就绪', 'Vision unavailable'],
     ['follow_blocked_in_teleop_mode', '纯遥控不支持跟人', 'No follow in teleop'],
     ['follow_blocked_in_map_mode', '建图不支持跟人', 'No follow in mapping'],
     ['follow_blocked_in_explore_mode', '探索不支持跟人', 'No follow in explore'],

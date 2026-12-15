@@ -35,7 +35,7 @@ class TestAsyncLingTuClient(unittest.IsolatedAsyncioTestCase):
             1.0,
             2.0,
             0.5,
-            request_id="request-1", z=0.0, task_id=None,
+            request_id="request-1", z=None, task_id=None,
             acceptance_radius_m=None, max_speed_mps=None, client_id="sdk",
         )
 

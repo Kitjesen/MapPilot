@@ -420,20 +420,80 @@ pub struct WsWriter<W> {
     client_mask: bool,
 }
 
+fn encode_unmasked_header(opcode: u8, payload_len: usize, fin: bool) -> ([u8; 10], usize) {
+    let mut hdr = [0u8; 10];
+    hdr[0] = if fin { 0x80 | (opcode & 0x0F) } else { opcode & 0x0F };
+    let len = if payload_len < 126 {
+        hdr[1] = payload_len as u8;
+        2
+    } else if payload_len <= 65535 {
+        hdr[1] = 126;
+        hdr[2..4].copy_from_slice(&(payload_len as u16).to_be_bytes());
+        4
+    } else {
+        hdr[1] = 127;
+        hdr[2..10].copy_from_slice(&(payload_len as u64).to_be_bytes());
+        10
+    };
+    (hdr, len)
+}
+
 impl<W: AsyncWrite + Unpin> WsWriter<W> {
     pub fn new(inner: W, client_mask: bool) -> Self {
         Self { inner, client_mask }
     }
 
     async fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), WsError> {
-        let mask = self.client_mask.then_some([0x37, 0xFA, 0x21, 0x3D]);
-        let bytes = encode_frame(opcode, payload, true, mask);
+        if self.client_mask {
+            let bytes = encode_frame(opcode, payload, true, Some([0x37, 0xFA, 0x21, 0x3D]));
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                self.inner.write_all(&bytes).await?;
+                self.inner.flush().await
+            })
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "websocket write timed out")
+            })??;
+            return Ok(());
+        }
+
+        // Zero-copy vectored write for server-to-client unmasked frames (stack header + &[u8] payload).
+        let (hdr, hdr_len) = encode_unmasked_header(opcode, payload.len(), true);
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            self.inner.write_all(&bytes).await?;
+            let mut hdr_off = 0usize;
+            let mut pay_off = 0usize;
+            while hdr_off < hdr_len || pay_off < payload.len() {
+                let written = if hdr_off < hdr_len && pay_off < payload.len() {
+                    let bufs = [
+                        std::io::IoSlice::new(&hdr[hdr_off..hdr_len]),
+                        std::io::IoSlice::new(&payload[pay_off..]),
+                    ];
+                    self.inner.write_vectored(&bufs).await?
+                } else if hdr_off < hdr_len {
+                    self.inner.write(&hdr[hdr_off..hdr_len]).await?
+                } else {
+                    self.inner.write(&payload[pay_off..]).await?
+                };
+                if written == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "websocket write returned 0 bytes",
+                    ));
+                }
+                let hdr_rem = hdr_len - hdr_off;
+                if written <= hdr_rem {
+                    hdr_off += written;
+                } else {
+                    hdr_off = hdr_len;
+                    pay_off += written - hdr_rem;
+                }
+            }
             self.inner.flush().await
         })
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "websocket write timed out"))??;
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "websocket write timed out")
+        })??;
         Ok(())
     }
 
@@ -546,12 +606,22 @@ mod tests {
             Some(WsMessage::Close(Some((1000, "ok".to_owned()))))
         );
 
-        writer.send_text("ack").await.unwrap();
+        let big = vec![0x42u8; 70_000];
+        let big_expected = big.clone();
+        let send_task = tokio::spawn(async move {
+            writer.send_text("ack").await.unwrap();
+            writer.send_binary(&big).await.unwrap();
+        });
         let mut client_reader = WsReader::new(client, false);
         assert_eq!(
             client_reader.read_message().await.unwrap(),
             Some(WsMessage::Text("ack".to_owned()))
         );
+        assert_eq!(
+            client_reader.read_message().await.unwrap(),
+            Some(WsMessage::Binary(big_expected))
+        );
+        send_task.await.unwrap();
     }
 
     #[tokio::test]

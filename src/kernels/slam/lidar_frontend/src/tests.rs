@@ -2504,3 +2504,82 @@ fn bench_w6_slam_core() {
     );
 }
 
+#[test]
+#[ignore]
+fn bench_lane2_slam_core() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    // 50k-point room map + 3,000-point scan containing 15% isolated far returns (25..40 m).
+    let mut map_pts = Vec::with_capacity(50_000);
+    for ix in -50..50 {
+        for iy in -50..50 {
+            let x = ix as f32 * 0.15;
+            let y = iy as f32 * 0.15;
+            map_pts.push(make_ikd_pt(x, y, 0.0));
+            if ix == -50 || ix == 49 || iy == -50 || iy == 49 {
+                for iz in 1..=10 {
+                    map_pts.push(make_ikd_pt(x, y, iz as f32 * 0.25));
+                }
+            }
+        }
+    }
+    let mut covs = vec![0.0_f64; map_pts.len() * 9];
+    for i in 0..map_pts.len() {
+        covs[i * 9] = 0.0004;
+        covs[i * 9 + 4] = 0.0004;
+        covs[i * 9 + 8] = 0.0004;
+    }
+    let mut ikd = IkdMap::new(LtSlamIkdMapConfig {
+        default_map_resolution: 0.2,
+        local_map_cube_len: 100.0,
+        local_map_detect_range: 50.0,
+        ..Default::default()
+    })
+    .unwrap();
+    ikd.init(0.2);
+    ikd.add(&map_pts, Some(&covs)).unwrap();
+
+    let mut scan_3k = Vec::with_capacity(3_000);
+    for i in 0..3_000 {
+        if i % 7 == 0 {
+            // Isolated distant return outside map envelope.
+            let ang = (i as f32) * 0.017;
+            let r = 28.0 + (i % 12) as f32;
+            scan_3k.push(make_ikd_pt(r * ang.cos(), r * ang.sin(), 1.2));
+        } else {
+            let p = map_pts[(i * 13) % map_pts.len()];
+            scan_3k.push(make_ikd_pt(p.x + 0.01, p.y - 0.01, p.z + 0.005));
+        }
+    }
+    let extrinsic = LtSlamExtrinsic {
+        r_il: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        t_il: [0.0; 3],
+    };
+    let mut state = LtSlamEskfState::default();
+    for i in 0..21 {
+        state.cov[i * 21 + i] = 0.002;
+    }
+    let mparams = LtSlamMatchParams {
+        hybrid_enabled: 1,
+        kd_research_en: 1,
+        ..Default::default()
+    };
+    let mut scache = ScanMatchCache::new();
+    scache.prepare(&scan_3k, &extrinsic).unwrap();
+    let ev0 = scache.evaluate_and_accumulate_pose6(&mut ikd, &state, &mparams).unwrap();
+    black_box(ev0.effective_count);
+
+    let t0 = Instant::now();
+    for _ in 0..5 {
+        let ev = scache.evaluate_and_accumulate_pose6(&mut ikd, &state, &mparams).unwrap();
+        black_box(ev.effective_count);
+    }
+    let hybrid_corr_ms = t0.elapsed().as_secs_f64() * 1e3 / 5.0;
+
+    println!(
+        "[LANE2_BENCH slam_core] hybrid_ikd_corr_3k_outliers={hybrid_corr_ms:.3}ms | effective={}",
+        ev0.effective_count
+    );
+}
+

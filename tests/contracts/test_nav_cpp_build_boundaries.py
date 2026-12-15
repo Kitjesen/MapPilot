@@ -133,8 +133,8 @@ def test_endpoint_cmake_uses_portable_threads_and_compiler_options() -> None:
     ps_builder = _read("scripts/build/build_nav_endpoint_windows.ps1")
 
     assert not (ROOT / "src/nav/cpp").exists()
-    assert "cargo build -p lingtu_nav_rt --bin navd" in sh_builder
-    assert "cargo build -p lingtu_nav_client -p lingtu_inspection_core_rs --lib" in sh_builder
+    assert "cargo build -p lingtu_nav_rt -p lingtu_nav_client -p lingtu_inspection_core_rs" in sh_builder
+    assert "--bin navd --lib" in sh_builder
     assert "cmake -S" not in sh_builder
     assert "cmake --build" not in sh_builder
     assert "cmake_fast.sh" not in sh_builder
@@ -259,8 +259,8 @@ def test_build_and_ci_use_the_canonical_navigation_cpp_root() -> None:
     native_ci = _read(".github/workflows/native-motion-build.yml")
     portable_ci = _read(".github/workflows/nav-core-tests.yml")
 
-    assert "cargo build -p lingtu_nav_rt --bin navd" in endpoint_builder
-    assert "cargo build -p lingtu_nav_client -p lingtu_inspection_core_rs --lib" in endpoint_builder
+    assert "cargo build -p lingtu_nav_rt -p lingtu_nav_client -p lingtu_inspection_core_rs" in endpoint_builder
+    assert "--bin navd --lib" in endpoint_builder
     assert "cargo test -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_inspection_core_rs" in endpoint_builder
     assert "LINGTU_NAV_PURE_RUST" not in endpoint_builder
     assert "LEGACY_NAV_ENDPOINT_DIR" not in endpoint_builder
@@ -276,8 +276,9 @@ def test_build_and_ci_use_the_canonical_navigation_cpp_root() -> None:
     assert "-S src/nav/cpp" not in portable_ci
     assert "cargo build --release -p lingtu_mls_core --bins" in portable_ci
     assert (
-        "cargo test -p lingtu_nav_rt -p lingtu_nav_core "
-        "-p lingtu_inspection_core_rs -p lingtu_explore_core_rs"
+        "cargo test -p lingtu_nav_rt -p lingtu_nav_geom -p lingtu_nav_local "
+        "-p lingtu_nav_ctrl -p lingtu_nav_core -p lingtu_inspection_core_rs "
+        "-p lingtu_explore_core_rs"
     ) in portable_ci
 
 

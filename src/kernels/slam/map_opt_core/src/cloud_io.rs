@@ -464,3 +464,38 @@ pub fn write_transformed_map_pcd(
         .and_then(|_| file.flush())
         .map_err(|_| format!("failed while writing pcd: {}", output_path.display()))
 }
+
+/// Streams in-memory body-frame keyframe clouds transformed into map frame directly into `map.pcd`
+/// without re-reading `patches/*.pcd` back from disk.
+pub fn write_transformed_clouds_pcd(
+    output_path: &Path,
+    clouds: &[(&[LtMapOptPoint], LtMapOptPose)],
+) -> Result<(), String> {
+    let total_points: usize = clouds
+        .iter()
+        .try_fold(0usize, |acc, (pts, _)| acc.checked_add(pts.len()))
+        .ok_or_else(|| "total map point count overflow".to_string())?;
+    let file = File::create(output_path)
+        .map_err(|_| format!("failed to write pcd: {}", output_path.display()))?;
+    let mut out = BufWriter::with_capacity(256 * 1024, file);
+    let header = make_pcd_header(total_points);
+    out.write_all(header.as_bytes())
+        .map_err(|_| format!("failed while writing pcd: {}", output_path.display()))?;
+
+    let mut transformed = Vec::new();
+    for &(points, pose) in clouds {
+        if points.is_empty() {
+            continue;
+        }
+        let tf = RigidTransform::from_pose(pose);
+        transformed.clear();
+        transformed.reserve(points.len());
+        for &p in points {
+            transformed.push(tf.apply_point(p));
+        }
+        write_points_le(&mut out, &transformed)
+            .map_err(|_| format!("failed while writing pcd: {}", output_path.display()))?;
+    }
+    out.flush()
+        .map_err(|_| format!("failed while writing pcd: {}", output_path.display()))
+}

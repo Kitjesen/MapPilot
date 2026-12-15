@@ -505,21 +505,23 @@ class CLIPEncoderProvider:
     label = "CLIPEncoder"
 
     @staticmethod
-    def create(*, model_path: str | None = None, device: str = "auto") -> Any:
+    def create(
+        *, model_name: str | None = None, model_path: str | None = None, device: str = "auto",
+    ) -> Any:
         from perception.encoding.clip_encoder import CLIPEncoder
 
-        return CLIPEncoder(model_path=model_path, device=device)
+        return CLIPEncoder(model_name=model_name, model_path=model_path, device=device)
 
 
-@register("encoder", "mobileclip", description="MobileCLIP text encoder")
+@register("encoder", "mobileclip", description="OpenCLIP label and image encoder")
 class MobileCLIPEncoderProvider:
     label = "MobileCLIPEncoder"
 
     @staticmethod
-    def create() -> Any:
+    def create(*, model_name: str = "ViT-B-32", device: str = "auto") -> Any:
         from perception.encoding.mobileclip_encoder import MobileCLIPEncoder
 
-        return MobileCLIPEncoder()
+        return MobileCLIPEncoder(model_name=model_name, device=device)
 
 
 @register("encoder", "dino", description="DINOv3 person crop appearance encoder")

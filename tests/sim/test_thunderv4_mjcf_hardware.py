@@ -35,7 +35,7 @@ ACTUATOR_ORDER = (
     "RR_foot_joint",
     "RL_foot_joint",
 )
-EXPECTED_VELOCITY_LIMITS = np.asarray([17.48] * 12 + [44.0] * 4)
+EXPECTED_VELOCITY_LIMITS = np.asarray([20.94] * 12 + [42.93] * 4)
 
 
 def _model(filename: str) -> mujoco.MjModel:
@@ -72,7 +72,7 @@ def test_flat_and_stairs_use_the_same_real_v4_hardware_contract() -> None:
     for filename in ("thunderv4.xml", "thunderv4_stairs.xml"):
         model = _model(filename)
 
-        assert np.isclose(model.body_mass.sum(), 45.8086, atol=1e-3)
+        assert np.isclose(model.body_mass.sum(), 49.1521, atol=1e-3)
         assert model.nu == 16
         assert _actuator_names(model) == ACTUATOR_ORDER
 
@@ -90,8 +90,40 @@ def test_flat_and_stairs_use_the_same_real_v4_hardware_contract() -> None:
         for wheel_name in ("FR_wheel", "FL_wheel", "RR_wheel", "RL_wheel"):
             wheel_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, wheel_name)
             assert wheel_id >= 0, f"missing V4 wheel geom {wheel_name} in {filename}"
-            assert np.isclose(model.geom_size[wheel_id, 0], 0.093, atol=1e-6)
+            assert np.isclose(model.geom_size[wheel_id, 0], 0.1, atol=1e-6)
             assert np.allclose(model.geom_friction[wheel_id], (1.0, 0.005, 0.0001))
+            assert int(model.geom_priority[wheel_id]) == 1
+            assert int(model.geom_condim[wheel_id]) == 4
+
+        for calf_name in ("FR_calf", "FL_calf", "RR_calf", "RL_calf"):
+            calf_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, calf_name)
+            assert calf_id >= 0, f"missing body {calf_name} in {filename}"
+            assert np.isclose(model.body_pos[calf_id, 2], -0.04115, atol=1e-4)
+
+        for geom_id in range(model.ngeom):
+            body_id = int(model.geom_bodyid[geom_id])
+            if body_id == 0 or model.geom_contype[geom_id] == 0:
+                continue
+            geom_name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom_id) or ""
+            if geom_name.endswith("_wheel"):
+                continue
+            body_name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, body_id) or ""
+            if body_name.endswith(("_hip", "_thigh", "_calf")):
+                assert int(model.geom_condim[geom_id]) == 1
+
+        for joint_name in ("FR_thigh_joint", "FL_thigh_joint", "RR_thigh_joint", "RL_thigh_joint"):
+            assert np.allclose(model.jnt_range[_joint_id(model, joint_name)], (-3.14, 3.14))
+        assert np.allclose(model.jnt_range[_joint_id(model, "RR_calf_joint")], (-6.28, 0.0))
+        assert np.allclose(model.jnt_range[_joint_id(model, "RL_calf_joint")], (0.0, 6.28))
+
+        for joint_name in ACTUATOR_ORDER[:12]:
+            dof = int(model.jnt_dofadr[_joint_id(model, joint_name)])
+            assert np.isclose(model.dof_armature[dof], 0.032)
+            assert np.isclose(model.dof_damping[dof], 0.05)
+        for joint_name in ACTUATOR_ORDER[12:]:
+            dof = int(model.jnt_dofadr[_joint_id(model, joint_name)])
+            assert np.isclose(model.dof_armature[dof], 0.003)
+            assert np.isclose(model.dof_damping[dof], 0.01)
 
         assert np.allclose(model.geom("ground").friction, (1.0, 0.005, 0.0001))
 
@@ -117,7 +149,7 @@ def test_flat_and_stairs_use_the_same_real_v4_hardware_contract() -> None:
 
 
 def test_generated_wheel_uses_rubber_friction_after_collision_annotation() -> None:
-    body = ET.fromstring('<body name="fr_foot_Link"><geom type="cylinder" size="0.093 0.026"/></body>')
+    body = ET.fromstring('<body name="fr_foot_Link"><geom type="cylinder" size="0.1 0.026"/></body>')
     generator._rename_tree(body, show_collisions=False)
     generator._mark_wheel_collisions(body)
     root = ET.Element("mujoco")
@@ -126,7 +158,11 @@ def test_generated_wheel_uses_rubber_friction_after_collision_annotation() -> No
 
     model = mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
 
+    wheel_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "FR_wheel")
+    assert wheel_id >= 0
     assert np.allclose(model.geom("FR_wheel").friction, (1.0, 0.005, 0.0001))
+    assert int(model.geom_priority[wheel_id]) == 1
+    assert int(model.geom_condim[wheel_id]) == 4
 
 
 def test_navigation_clearance_covers_fixed_torso_geoms_from_base_link() -> None:

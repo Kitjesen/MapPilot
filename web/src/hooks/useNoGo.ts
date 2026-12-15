@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { fetchNoGo, type NoGoMap } from '../services/noGo.ts'
 
 export function useNoGo(name: string | undefined, epoch?: number | null) {
-  const key = `${name}:${epoch ?? ''}`
+  const [nonce, setNonce] = useState(0)
+  const key = `${name}:${epoch ?? ''}:${nonce}`
   const [state, setState] = useState<{ key?: string; map?: NoGoMap; error?: string }>({})
+  const refresh = useCallback(() => setNonce(value => value + 1), [])
   useEffect(() => {
     if (!name) return
     const controller = new AbortController()
@@ -14,5 +16,5 @@ export function useNoGo(name: string | undefined, epoch?: number | null) {
     }, cause => { if (active) setState({ key, error: cause instanceof Error ? cause.message : String(cause) }) })
     return () => { active = false; controller.abort() }
   }, [name, epoch, key])
-  return name && state.key === key ? state : {}
+  return name && state.key === key ? { ...state, refresh } : { refresh }
 }

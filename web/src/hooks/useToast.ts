@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react'
 import type { AppNotification, NotificationKind, Toast, ToastKind } from '../types'
 import { operatorReasonMessage } from '../services/navigationStatus.ts'
+import { dashboardFetch, isObservationMode } from '../services/observationMode.ts'
 import {
   loadNotifications,
   markAllNotificationsRead,
@@ -35,9 +36,9 @@ function inferLogCategory(message: string, source: 'action' | 'alert'): string {
 }
 
 function emitBackendLog(message: string, kind: NotificationKind, source: 'action' | 'alert'): void {
-  if (typeof fetch !== 'function') return
+  if (isObservationMode() || typeof fetch !== 'function') return
   const level = kind === 'success' ? 'ok' : kind
-  void fetch('/api/v1/logs', {
+  void dashboardFetch('/api/v1/logs', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -52,18 +53,20 @@ function emitBackendLog(message: string, kind: NotificationKind, source: 'action
 export function operatorToastMessage(message: string): string {
   const locale = /[\u3400-\u9fff]/.test(message) ? 'zh' : 'en'
   const clean = message
-    .replace(/\b(local_no_path|local_blocked|local_near_field_stop|execution_stalled|empty_path)(?::[^\s，。；;)]*)?/g, code => {
+    .replace(/\b(local_no_path|local_blocked|local_near_field_stop|execution_stalled|empty_path|detector_unavailable)(?::[^\s，。；;)]*)?/g, code => {
       const base = code.split(':', 1)[0]
       return operatorReasonMessage(base, locale)
     })
     .replace(/\b(native_recorder_unavailable|recorder_unavailable)\b/gi, locale === 'zh' ? '录制未就绪' : 'Recording unavailable')
+    .replace(/\b(semantic_sidecar_unavailable|agent_unavailable)\b/gi, locale === 'zh' ? '对话未启用' : 'Chat unavailable')
     .replace(/\b(Failed to fetch|Load failed|NetworkError[^\s，。；;]*)\b/gi, locale === 'zh' ? '服务未响应' : 'Service unreachable')
     .replace(/\bHTTP\s*(502|503|504)\b[^，。；;）)]*/gi, locale === 'zh' ? '服务未响应' : 'Service unavailable')
+    .replace(/\bHTTP\s*[45]\d{2}\b[^，。；;）)]*/gi, locale === 'zh' ? '请求失败' : 'Request failed')
     .replace(/\b(AbortError|TimeoutError|timed out)\b/gi, locale === 'zh' ? '请求超时' : 'Request timed out')
     // Request IDs and planner counters help developers, but do not help an operator recover.
     .replace(/\s*[（(]\s*#?[a-f0-9]{6,}\s*[）)]\s*$/i, '')
     .replace(/\s*[（(]planner=[^）)]*points=[^）)]*[）)]\s*$/i, '')
-    .replace(/[:：]\s*(服务未响应|请求超时)\s*$/g, '，$1')
+    .replace(/[:：]\s*(服务未响应|请求超时|视觉未就绪)\s*$/g, '，$1')
     .replace(/\s{2,}/g, ' ')
     .trim()
   return clean
@@ -84,12 +87,23 @@ export function useToast() {
   const pausedRef = useRef(false)
 
   const commitNotifications = useCallback((updater: (prev: AppNotification[]) => AppNotification[]) => {
-    setNotifications(prev => {
-      const next = updater(prev)
-      saveNotifications(next)
-      return next
-    })
+    setNotifications(updater)
   }, [])
+
+  const notificationsHydratedRef = useRef(false)
+  useEffect(() => {
+    if (!notificationsHydratedRef.current) {
+      notificationsHydratedRef.current = true
+      return
+    }
+    saveNotifications(notifications)
+  }, [notifications])
+
+  useEffect(() => {
+    const next = toasts
+    toastsRef.current = next
+    if (next.length === 0) pausedRef.current = false
+  }, [toasts])
 
   const removeNow = useCallback((id: number) => {
     const entry = timers.current.get(id)
@@ -98,12 +112,7 @@ export function useToast() {
     const exitTimer = exitTimers.current.get(id)
     if (exitTimer) clearTimeout(exitTimer)
     exitTimers.current.delete(id)
-    setToasts(prev => {
-      const next = prev.filter(t => t.id !== id)
-      toastsRef.current = next
-      if (next.length === 0) pausedRef.current = false
-      return next
-    })
+    setToasts(prev => prev.filter(t => t.id !== id))
   }, [])
 
   const dismiss = useCallback((id: number) => {
@@ -111,11 +120,7 @@ export function useToast() {
     if (entry?.timer) clearTimeout(entry.timer)
     timers.current.delete(id)
     if (exitTimers.current.has(id)) return
-    setToasts(prev => {
-      const next = prev.map(t => (t.id === id ? { ...t, exiting: true } : t))
-      toastsRef.current = next
-      return next
-    })
+    setToasts(prev => prev.map(t => (t.id === id ? { ...t, exiting: true } : t)))
     exitTimers.current.set(id, setTimeout(() => removeNow(id), EXIT_ANIMATION_MS))
   }, [removeNow])
 
@@ -179,34 +184,26 @@ export function useToast() {
     // Deduplicate active identical toast by bumping its badge count and refreshing its timer.
     const existing = toastsRef.current.find(t => !t.exiting && t.message === cleanMessage && t.kind === kind)
     if (existing) {
-      setToasts(prev => {
-        const next = prev.map(t => (
-          t.id === existing.id ? { ...t, count: (t.count ?? 1) + 1, durationMs } : t
-        ))
-        toastsRef.current = next
-        return next
-      })
+      setToasts(prev => prev.map(t => (
+        t.id === existing.id ? { ...t, count: (t.count ?? 1) + 1, durationMs } : t
+      )))
       scheduleDismiss(existing.id, durationMs)
       return
     }
 
     const id = ++_id
-    setToasts(prev => {
-      const next = [...prev, { id, message: cleanMessage, kind, count: 1, durationMs }]
-      const trimmed = next.slice(-MAX_VISIBLE_TOASTS)
-      if (next.length > MAX_VISIBLE_TOASTS) {
-        for (const dropped of next.slice(0, next.length - MAX_VISIBLE_TOASTS)) {
-          const entry = timers.current.get(dropped.id)
-          if (entry?.timer) clearTimeout(entry.timer)
-          timers.current.delete(dropped.id)
-          const ex = exitTimers.current.get(dropped.id)
-          if (ex) clearTimeout(ex)
-          exitTimers.current.delete(dropped.id)
-        }
+    const overflow = toastsRef.current.length + 1 - MAX_VISIBLE_TOASTS
+    if (overflow > 0) {
+      for (const dropped of toastsRef.current.slice(0, overflow)) {
+        const entry = timers.current.get(dropped.id)
+        if (entry?.timer) clearTimeout(entry.timer)
+        timers.current.delete(dropped.id)
+        const ex = exitTimers.current.get(dropped.id)
+        if (ex) clearTimeout(ex)
+        exitTimers.current.delete(dropped.id)
       }
-      toastsRef.current = trimmed
-      return trimmed
-    })
+    }
+    setToasts(prev => [...prev, { id, message: cleanMessage, kind, count: 1, durationMs }].slice(-MAX_VISIBLE_TOASTS))
     scheduleDismiss(id, durationMs)
   }, [commitNotifications, scheduleDismiss])
 

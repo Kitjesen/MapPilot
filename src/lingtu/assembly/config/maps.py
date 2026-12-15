@@ -67,7 +67,7 @@ _FIELDS = {
         "dynamic_filter_required": "LINGTU_SAVE_DYNAMIC_FILTER_REQUIRED",
         "dynamic_filter_command": "LINGTU_SAVE_DYNAMIC_FILTER_COMMAND",
         "dynamic_filter_timeout_s": "LINGTU_MAP_SAVE_DYNAMIC_FILTER_TIMEOUT_SEC",
-        "profile": "LINGTU_PROFILE",
+        "profile": "LINGTU_MAP_SAVE_PROFILE",
         "data_source": "LINGTU_DATA_SOURCE",
     },
 }

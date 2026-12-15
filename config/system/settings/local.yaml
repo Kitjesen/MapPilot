@@ -14,7 +14,6 @@ native_nav:
   local_planner_obstacle_height_min_m: 0.20
   local_planner_obstacle_height_max_m: 1.20
   max_obstacle_points: 20000
-  local_planner_threads: 2
   local_map_debug_points: 0
   obstacle_voxel_size_m: 0.05
   scan_motion_voxel_size_m: 0.08  # SCAN dynamic observations use their own motion layer.
@@ -28,6 +27,8 @@ parameters:
   # mapd publishes a complete 3D collision snapshot. Keep one publish window
   # available while the native DDS sample is being serialized.
   local_collision.max_age_s: 1.0
+  # Legacy SCAN B-spline keys retained for RunPlan/acceptance CLI compatibility;
+  # live local control in navd runs 3D ESDF-MPPI (`Mppi3dController`).
   scan_planner:
     control_point_spacing_m: 0.20
     # Normal replanning progress and near-goal suppression; collision triggers are separate.

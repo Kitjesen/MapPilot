@@ -1,4 +1,4 @@
-use crate::adjacency::{self, CsrAdjacency};
+use crate::adjacency::{self, CsrAdjacency, MetricStep};
 use crate::corridor::RadixMinHeap;
 use crate::edges::LocalWallSeed;
 use crate::fast_grid::{fast_map_with_capacity, ColumnGrid, DenseCols, DenseZCols, FastHashMap};
@@ -26,7 +26,9 @@ pub(crate) fn wall_distances_grid_with_occupied(
     columns: &ColumnGrid<(i32, u32)>,
     step_cells: i32,
     occupied_clearance: Option<(&ColumnGrid<i32>, i32)>,
+    metric_step: Option<(&[f32], f32)>,
 ) -> Vec<f32> {
+    let metric_step = metric_step.filter(|(zs, limit)| zs.len() == cells.len() && *limit > 0.0);
     let mut distance = vec![f32::INFINITY; cells.len()];
     let mut queue = RadixMinHeap::new();
     let threads = if cells.len() >= PARALLEL_WALL_CELLS {
@@ -44,14 +46,22 @@ pub(crate) fn wall_distances_grid_with_occupied(
             let has_occ = occupied_clearance.is_some();
             if !has_occ || dense_occ.is_some() {
                 for (index, &cell) in cells.iter().enumerate() {
-                    if real_wall_adjacent_dense(cell, dc, step_cells, dense_occ) {
+                    if real_wall_adjacent_dense(index, cell, dc, step_cells, dense_occ, metric_step)
+                    {
                         distance[index] = 0.0;
                         queue.push(0.0, index as u32);
                     }
                 }
             } else {
                 for (index, &cell) in cells.iter().enumerate() {
-                    if real_wall_adjacent_grid(cell, columns, step_cells, occupied_clearance) {
+                    if real_wall_adjacent_grid(
+                        index,
+                        cell,
+                        columns,
+                        step_cells,
+                        occupied_clearance,
+                        metric_step,
+                    ) {
                         distance[index] = 0.0;
                         queue.push(0.0, index as u32);
                     }
@@ -59,7 +69,14 @@ pub(crate) fn wall_distances_grid_with_occupied(
             }
         } else {
             for (index, &cell) in cells.iter().enumerate() {
-                if real_wall_adjacent_grid(cell, columns, step_cells, occupied_clearance) {
+                if real_wall_adjacent_grid(
+                    index,
+                    cell,
+                    columns,
+                    step_cells,
+                    occupied_clearance,
+                    metric_step,
+                ) {
                     distance[index] = 0.0;
                     queue.push(0.0, index as u32);
                 }
@@ -81,13 +98,27 @@ pub(crate) fn wall_distances_grid_with_occupied(
                     if use_dense {
                         let dc = dense_cols.unwrap();
                         for (offset, &cell) in cells[start..end].iter().enumerate() {
-                            if real_wall_adjacent_dense(cell, dc, step_cells, dense_occ) {
+                            if real_wall_adjacent_dense(
+                                start + offset,
+                                cell,
+                                dc,
+                                step_cells,
+                                dense_occ,
+                                metric_step,
+                            ) {
                                 local.push((start + offset) as u32);
                             }
                         }
                     } else {
                         for (offset, &cell) in cells[start..end].iter().enumerate() {
-                            if real_wall_adjacent_grid(cell, columns, step_cells, occupied_clearance) {
+                            if real_wall_adjacent_grid(
+                                start + offset,
+                                cell,
+                                columns,
+                                step_cells,
+                                occupied_clearance,
+                                metric_step,
+                            ) {
                                 local.push((start + offset) as u32);
                             }
                         }
@@ -131,14 +162,17 @@ pub(crate) fn wall_distances_grid_with_occupied(
 /// for border-safe physical wall tests and `seed` (`prev_wall` + overlay) to skip
 /// redundant physical-wall tests outside `dirty_phys` and seed only the thin outer
 /// shell around `dirty_expanded`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn wall_distances_local_seeded(
     cells: &[SurfaceCell],
     adjacency: &CsrAdjacency,
     ctx_columns: &ColumnGrid<(i32, u32)>,
     step_cells: i32,
     occupied_clearance: Option<(&ColumnGrid<i32>, i32)>,
+    ctx_metric_step: Option<(&[f32], f32)>,
     seed: &LocalWallSeed<'_>,
 ) -> Vec<f32> {
+    let ctx_metric_step = ctx_metric_step.filter(|(_, limit)| *limit > 0.0);
     let mut distance = vec![f32::INFINITY; cells.len()];
     let mut queue = RadixMinHeap::new();
     let has_overlay = !seed.prev_overlay.is_empty();
@@ -153,13 +187,30 @@ pub(crate) fn wall_distances_local_seeded(
     };
 
     for (index, &cell) in cells.iter().enumerate() {
+        let ctx_idx = || ctx_columns.find_index(cell).unwrap_or(index);
         let in_dirty = seed.dirty_expanded.iter().any(|r| r.contains(cell));
         if in_dirty {
             let is_wall = if !seed.has_any_wall || seed.dirty_phys.contains(cell) {
-                real_wall_adjacent_grid(cell, ctx_columns, step_cells, occupied_clearance)
+                real_wall_adjacent_grid(
+                    ctx_idx(),
+                    cell,
+                    ctx_columns,
+                    step_cells,
+                    occupied_clearance,
+                    ctx_metric_step,
+                )
             } else {
                 lookup_prev(cell).map_or_else(
-                    || real_wall_adjacent_grid(cell, ctx_columns, step_cells, occupied_clearance),
+                    || {
+                        real_wall_adjacent_grid(
+                            ctx_idx(),
+                            cell,
+                            ctx_columns,
+                            step_cells,
+                            occupied_clearance,
+                            ctx_metric_step,
+                        )
+                    },
                     |d| d == 0.0,
                 )
             };
@@ -174,7 +225,14 @@ pub(crate) fn wall_distances_local_seeded(
                     queue.push(d, index as u32);
                 }
             }
-        } else if real_wall_adjacent_grid(cell, ctx_columns, step_cells, occupied_clearance) {
+        } else if real_wall_adjacent_grid(
+            ctx_idx(),
+            cell,
+            ctx_columns,
+            step_cells,
+            occupied_clearance,
+            ctx_metric_step,
+        ) {
             distance[index] = 0.0;
             queue.push(0.0, index as u32);
         }
@@ -216,7 +274,10 @@ pub(crate) fn patch_wall_distances(
     config: GraphConfig,
     occupied_sorted: &[SurfaceCell],
     clearance_cells: i32,
+    metric_step: Option<(&[f32], f32)>,
+    resolution: f64,
 ) -> Option<Vec<f32>> {
+    let metric_step = metric_step.filter(|(zs, limit)| zs.len() == cells.len() && *limit > 0.0);
     if cells.is_empty() || dirty_regions.is_empty() || dirty_regions.len() > 8 {
         return None;
     }
@@ -313,14 +374,32 @@ pub(crate) fn patch_wall_distances(
         .map(|grid| (grid, clearance_cells));
 
     let outer_columns = ColumnGrid::from_sorted_indexed(&outer_cells);
-    let outer_adj = adjacency::build_adjacency_with_columns(&outer_cells, &outer_columns, config);
+    let outer_z: Option<Vec<f32>> =
+        metric_step.map(|(zs, _)| outer_indices.iter().map(|&gi| zs[gi]).collect());
+    let outer_metric = outer_z
+        .as_deref()
+        .zip(metric_step.map(|(_, limit)| limit))
+        .and_then(|(sz, lim)| MetricStep::new(sz, lim, resolution));
+    let outer_adj = adjacency::build_adjacency_with_columns_metric(
+        &outer_cells,
+        &outer_columns,
+        config,
+        outer_metric,
+    );
 
     let mut local_dist = vec![f32::INFINITY; outer_cells.len()];
     let mut queue = RadixMinHeap::new();
     for (li, &cell) in outer_cells.iter().enumerate() {
         // Test physical walls against the FULL `columns` grid so cropped outer
         // borders never produce false drop-offs.
-        if real_wall_adjacent_grid(cell, columns, step_cells, occ_arg) {
+        if real_wall_adjacent_grid(
+            outer_indices[li],
+            cell,
+            columns,
+            step_cells,
+            occ_arg,
+            metric_step,
+        ) {
             local_dist[li] = 0.0;
             queue.push(0.0, li as u32);
         } else if !inners.iter().any(|r| r.contains(cell)) {
@@ -357,15 +436,90 @@ pub(crate) fn patch_wall_distances(
     Some(wall)
 }
 
+#[inline(always)]
+fn cell_step_ok(
+    za: i32,
+    idx_a: usize,
+    zb: i32,
+    idx_b: u32,
+    step_cells: i32,
+    metric_step: Option<(&[f32], f32)>,
+) -> bool {
+    if (zb - za).abs() > step_cells {
+        return false;
+    }
+    let Some((zs, limit)) = metric_step else {
+        return true;
+    };
+    (zs[idx_b as usize] - zs[idx_a]).abs() <= limit + 1e-4
+}
+
+#[inline(always)]
+fn levels_step_ok(
+    levels: &[(i32, u32)],
+    za: i32,
+    idx_a: usize,
+    step_cells: i32,
+    metric_step: Option<(&[f32], f32)>,
+) -> bool {
+    levels
+        .iter()
+        .any(|&(tz, nb_idx)| cell_step_ok(za, idx_a, tz, nb_idx, step_cells, metric_step))
+}
+
+/// Returns true if diagonal candidate `(dz, d_idx)` is monotonically bridged through
+/// cardinal corner `corner_levels` as a real 2-step stair transition (`cell -> corner -> diag`).
+/// Sheer box/curb corners, pits, walls, and flat-floor noise cannot satisfy the intermediate
+/// step separation threshold (`>= 0.35 * limit` on both hops).
+#[inline]
+fn corner_bridges_stair(
+    za: i32,
+    idx_a: usize,
+    dz: i32,
+    d_idx: u32,
+    corner_levels: &[(i32, u32)],
+    step_cells: i32,
+    metric_step: Option<(&[f32], f32)>,
+) -> bool {
+    for &(cz, c_idx) in corner_levels {
+        if !cell_step_ok(za, idx_a, cz, c_idx, step_cells, metric_step)
+            || !cell_step_ok(cz, c_idx as usize, dz, d_idx, step_cells, metric_step)
+        {
+            continue;
+        }
+        if let Some((zs, limit)) = metric_step {
+            let z0 = zs[idx_a];
+            let zc = zs[c_idx as usize];
+            let z1 = zs[d_idx as usize];
+            let d0 = zc - z0;
+            let d1 = z1 - zc;
+            let min_hop = 0.35 * limit;
+            if ((d0 >= min_hop && d1 >= min_hop) || (d0 <= -min_hop && d1 <= -min_hop))
+                && (z1 - z0).abs() <= 2.0 * limit + 1e-4
+            {
+                return true;
+            }
+        } else if (za < cz && cz < dz) || (za > cz && cz > dz) {
+            return true;
+        }
+    }
+    false
+}
+
 #[inline]
 fn real_wall_adjacent_dense(
+    cell_idx: usize,
     cell: SurfaceCell,
     columns: DenseCols<'_>,
     step_cells: i32,
     occupied_clearance: Option<(DenseZCols<'_>, i32)>,
+    metric_step: Option<(&[f32], f32)>,
 ) -> bool {
     for (neighbor_x, neighbor_y) in neighbors(cell.x, cell.y) {
-        if columns.has_within(neighbor_x, neighbor_y, cell.z, step_cells) {
+        if columns
+            .get_levels(neighbor_x, neighbor_y)
+            .is_some_and(|lvls| levels_step_ok(lvls, cell.z, cell_idx, step_cells, metric_step))
+        {
             continue;
         }
         if let Some((occupied, clearance_cells)) = occupied_clearance {
@@ -383,7 +537,7 @@ fn real_wall_adjacent_dense(
             ) else {
                 continue;
             };
-            if levels.iter().any(|&(z, _)| (z - cell.z).abs() <= step_cells) {
+            if levels_step_ok(levels, cell.z, cell_idx, step_cells, metric_step) {
                 resumes_same_layer = true;
                 break;
             }
@@ -396,17 +550,47 @@ fn real_wall_adjacent_dense(
         }
     }
     for (dx, dy) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
-        if columns.has_within(cell.x + dx, cell.y + dy, cell.z, step_cells) {
-            continue;
+        if let Some(diag_levels) = columns.get_levels(cell.x + dx, cell.y + dy) {
+            if levels_step_ok(diag_levels, cell.z, cell_idx, step_cells, metric_step) {
+                continue;
+            }
+            let max_bridge_dz = step_cells.saturating_mul(2);
+            let corner_x = columns.get_levels(cell.x + dx, cell.y);
+            let corner_y = columns.get_levels(cell.x, cell.y + dy);
+            let bridged = diag_levels.iter().any(|&(dz, d_idx)| {
+                (dz - cell.z).abs() <= max_bridge_dz
+                    && (corner_x.is_some_and(|cl| {
+                        corner_bridges_stair(
+                            cell.z,
+                            cell_idx,
+                            dz,
+                            d_idx,
+                            cl,
+                            step_cells,
+                            metric_step,
+                        )
+                    }) || corner_y.is_some_and(|cl| {
+                        corner_bridges_stair(
+                            cell.z,
+                            cell_idx,
+                            dz,
+                            d_idx,
+                            cl,
+                            step_cells,
+                            metric_step,
+                        )
+                    }))
+            });
+            if bridged {
+                continue;
+            }
         }
         let mut resumes_same_layer = false;
         for distance in 2..=4 {
-            if columns.has_within(
-                cell.x + dx * distance,
-                cell.y + dy * distance,
-                cell.z,
-                step_cells,
-            ) {
+            if columns
+                .get_levels(cell.x + dx * distance, cell.y + dy * distance)
+                .is_some_and(|lvls| levels_step_ok(lvls, cell.z, cell_idx, step_cells, metric_step))
+            {
                 resumes_same_layer = true;
                 break;
             }
@@ -419,15 +603,17 @@ fn real_wall_adjacent_dense(
 }
 
 fn real_wall_adjacent_grid(
+    cell_idx: usize,
     cell: SurfaceCell,
     columns: &ColumnGrid<(i32, u32)>,
     step_cells: i32,
     occupied_clearance: Option<(&ColumnGrid<i32>, i32)>,
+    metric_step: Option<(&[f32], f32)>,
 ) -> bool {
     for (neighbor_x, neighbor_y) in neighbors(cell.x, cell.y) {
         if columns
             .get(neighbor_x, neighbor_y)
-            .is_some_and(|levels| levels.iter().any(|&(z, _)| (z - cell.z).abs() <= step_cells))
+            .is_some_and(|levels| levels_step_ok(levels, cell.z, cell_idx, step_cells, metric_step))
         {
             continue;
         }
@@ -449,10 +635,7 @@ fn real_wall_adjacent_grid(
             ) else {
                 continue;
             };
-            if levels
-                .iter()
-                .any(|&(z, _)| (z - cell.z).abs() <= step_cells)
-            {
+            if levels_step_ok(levels, cell.z, cell_idx, step_cells, metric_step) {
                 resumes_same_layer = true;
                 break;
             }
@@ -471,21 +654,47 @@ fn real_wall_adjacent_grid(
     for (dx, dy) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
         let nx = cell.x + dx;
         let ny = cell.y + dy;
-        if columns
-            .get(nx, ny)
-            .is_some_and(|levels| levels.iter().any(|&(z, _)| (z - cell.z).abs() <= step_cells))
-        {
-            continue;
+        if let Some(diag_levels) = columns.get(nx, ny) {
+            if levels_step_ok(diag_levels, cell.z, cell_idx, step_cells, metric_step) {
+                continue;
+            }
+            let max_bridge_dz = step_cells.saturating_mul(2);
+            let corner_x = columns.get(cell.x + dx, cell.y);
+            let corner_y = columns.get(cell.x, cell.y + dy);
+            let bridged = diag_levels.iter().any(|&(dz, d_idx)| {
+                (dz - cell.z).abs() <= max_bridge_dz
+                    && (corner_x.is_some_and(|cl| {
+                        corner_bridges_stair(
+                            cell.z,
+                            cell_idx,
+                            dz,
+                            d_idx,
+                            cl,
+                            step_cells,
+                            metric_step,
+                        )
+                    }) || corner_y.is_some_and(|cl| {
+                        corner_bridges_stair(
+                            cell.z,
+                            cell_idx,
+                            dz,
+                            d_idx,
+                            cl,
+                            step_cells,
+                            metric_step,
+                        )
+                    }))
+            });
+            if bridged {
+                continue;
+            }
         }
         let mut resumes_same_layer = false;
         for distance in 2..=4 {
             let Some(levels) = columns.get(cell.x + dx * distance, cell.y + dy * distance) else {
                 continue;
             };
-            if levels
-                .iter()
-                .any(|&(z, _)| (z - cell.z).abs() <= step_cells)
-            {
+            if levels_step_ok(levels, cell.z, cell_idx, step_cells, metric_step) {
                 resumes_same_layer = true;
                 break;
             }
@@ -1072,8 +1281,14 @@ mod tests {
         occupied_cells.dedup();
         let occupied = ColumnGrid::from_sorted_z(&occupied_cells);
 
-        let wall =
-            wall_distances_grid_with_occupied(&cells, &adjacency, &columns, 1, Some((&occupied, 3)));
+        let wall = wall_distances_grid_with_occupied(
+            &cells,
+            &adjacency,
+            &columns,
+            1,
+            Some((&occupied, 3)),
+            None,
+        );
         let next_to_shadow = columns.find_index(SurfaceCell::new(4, 3, 0)).unwrap();
         let next_to_solid = columns.find_index(SurfaceCell::new(1, 3, 0)).unwrap();
         let outer_edge = columns.find_index(SurfaceCell::new(6, 3, 0)).unwrap();

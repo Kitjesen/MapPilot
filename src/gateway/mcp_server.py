@@ -77,6 +77,15 @@ def _ok(req_id: Any, result: Any) -> dict:
 
 
 def _text(req_id: Any, value: Any, *, output_schema: dict | None = None) -> dict:
+    if output_schema is not None and not isinstance(value, dict):
+        if not isinstance(value, str):
+            raise TypeError("declared object output must return an object or JSON object string")
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError("declared object output returned invalid JSON") from exc
+        if not isinstance(value, dict):
+            raise TypeError("declared object output returned non-object JSON")
     images: list[dict[str, str]] = []
     structured = None
     display_value = value
@@ -98,15 +107,6 @@ def _text(req_id: Any, value: Any, *, output_schema: dict | None = None) -> dict
         structured = display_value
     text = json.dumps(display_value, ensure_ascii=False) if isinstance(display_value, (dict, list)) else str(display_value)
     result = {"content": [{"type": "text", "text": text}, *images]}
-    if output_schema is not None and structured is None:
-        if not isinstance(value, str):
-            raise TypeError("declared object output must return an object or JSON object string")
-        try:
-            structured = json.loads(value)
-        except json.JSONDecodeError as exc:
-            raise ValueError("declared object output returned invalid JSON") from exc
-        if not isinstance(structured, dict):
-            raise TypeError("declared object output returned non-object JSON")
     if structured is not None:
         result["structuredContent"] = structured
     return _ok(req_id, result)
@@ -421,10 +421,34 @@ class MCPServerModule(Module, layer=6):
             logger.warning("scene graph JSON parse failed: %s", e)
             return json.dumps({"query": q, "matches": [], "count": 0})
 
-    @skill
-    def query_memory(self, query: str) -> str:
-        """Search episodic, spatial, and vector memory for past observations."""
-        results = []
+    @skill(output_schema={"type": "object"}, read_only=True)
+    def query_memory(
+        self, query: str, snapshot_id: str = "", after: str = "", as_of: float | None = None,
+        similar_to: str = "", timeline: bool = False, since: float | None = None, site: str = "",
+        relative: str = "", detail: bool = False, exclude_sites: list[str] | None = None, all_frames: bool = False,
+        relations: bool = False,
+    ) -> str:
+        """Read photos or use timeline to trace changes, optionally by site or snapshot_id.
+        all_frames returns all retained event photos in the interval, six per page, including those omitted by the summary.
+        since and as_of are inclusive Unix seconds. A photo before since can select sites.
+        relative=before/through/after filters around snapshot_id. Only through includes it.
+        after is a page cursor. similar_to ranks full images, or crops when site is provided.
+        Crop matches are candidates only. exclude_sites removes records from this search.
+        An indexing response reports work in progress. Repeat the same search for complete results.
+        detail with snapshot_id and site opens the captured object crop instead of a timeline.
+        relations=True returns temporal spatial relations (on/left_of/right_of/near) with active/ended status.
+        A surface can narrow a clearance interval without identifying the original object.
+        """
+        results: list[dict[str, Any]] = []
+        memory = getattr(self._all_modules.get("SemanticPlannerModule"), "world_memory", None)
+        history = memory.recall(
+            query, snapshot_id=snapshot_id, after=after, as_of=as_of, similar_to=similar_to,
+            timeline=timeline, since=since, site=site, relative=relative, detail=detail, exclude_sites=exclude_sites or (),
+            all_frames=all_frames, relations=relations,
+        ) if memory is not None else {}
+        if (timeline or all_frames or site or relative or detail or exclude_sites or relations or since is not None
+                or snapshot_id or after or similar_to or as_of is not None):
+            return json.dumps(history or {"error": "snapshot_unavailable", "views": []})
 
         vm = self._vector_memory_mod
         if vm and hasattr(vm, "query_location"):
@@ -440,10 +464,14 @@ class MCPServerModule(Module, layer=6):
                     for hit in r.get("results", [])[:3]:
                         if hit.get("navigable") is not True:
                             continue
+                        observer = [hit["x"], hit["y"], hit.get("z", 0.0)]
                         results.append(
                             {
                                 "source": "vector",
-                                "position": [hit["x"], hit["y"], hit.get("z", 0.0)],
+                                "position": observer,
+                                "observed_from": observer,
+                                "ts": hit.get("ts"),
+                                "sequence": hit.get("sequence"),
                                 "frame_id": hit.get("frame_id"),
                                 "map_id": hit.get("map_id"),
                                 "map_content_epoch": hit.get("map_content_epoch"),
@@ -472,16 +500,31 @@ class MCPServerModule(Module, layer=6):
         if em and hasattr(em, "memory"):
             try:
                 for r in em.memory.query_by_text(query, top_k=3):
+                    observer = r.position.tolist()
                     results.append(
                         {
                             "source": "episodic",
-                            "label": getattr(r, "label", ""),
-                            "position": list(getattr(r, "position", [0, 0, 0])),
-                            "ts": getattr(r, "timestamp", 0),
+                            "label": ", ".join(r.labels),
+                            "labels": r.labels,
+                            "position": observer,
+                            "observed_from": observer,
+                            "ts": r.timestamp,
+                            "sequence": r.sequence,
+                            "map_id": r.map_id,
+                            "map_content_epoch": r.content_epoch,
+                            "query_only": True,
                         }
                     )
             except Exception as e:
                 logger.debug("episodic memory query failed: %s", e)
+
+        if memory is not None:
+            for item in results:
+                view = memory.match_snapshot(item)
+                if view is not None:
+                    item["snapshot_id"] = view.snapshot_id
+                    if item.get("navigable") and not memory.can_revisit(view, query):
+                        item.update(navigable=False, query_only=True, reason="site_changed")
 
         tl = self._tagged_locations_mod
         if tl and hasattr(tl, "store"):
@@ -498,7 +541,7 @@ class MCPServerModule(Module, layer=6):
             except Exception as e:
                 logger.debug("tagged location query failed: %s", e)
 
-        return json.dumps({"query": query, "results": results, "count": len(results)})
+        return json.dumps({**history, "query": query, "results": results, "count": len(results)})
 
     @skill
     def list_tagged_locations(self) -> str:

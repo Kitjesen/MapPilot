@@ -74,10 +74,10 @@ class Out(Generic[T]):
         self._name = name
         self._msg_type = msg_type
         self.owner = owner
-        self._callbacks: list[Callable[[T], None]] = []
+        self._callbacks: tuple[Callable[[T], None], ...] = ()
         self._transport: Transport | None = None
         self._transport_topic: str | None = None
-        self._transport_bindings: list[tuple[Transport, str]] = []
+        self._transport_bindings: tuple[tuple[Transport, str], ...] = ()
         self._msg_count: int = 0
         self._last_ts: float = 0.0
         self._last_mono: float | None = None
@@ -101,17 +101,20 @@ class Out(Generic[T]):
             self._last_ts = wall
             self._last_mono = mono
             # Rate estimation: reset window every 2 seconds
-            if self._rate_window_start is None:
+            rws = self._rate_window_start
+            if rws is None:
                 self._rate_window_start = mono
             else:
-                self._rate_window_count += 1
-                elapsed = mono - self._rate_window_start
+                rwc = self._rate_window_count + 1
+                elapsed = mono - rws
                 if elapsed >= 2.0:
-                    self._rate_hz = self._rate_window_count / elapsed
+                    self._rate_hz = rwc / elapsed
                     self._rate_window_start = mono
                     self._rate_window_count = 0
-            cbs = list(self._callbacks)
-            transport_bindings = list(self._transport_bindings)
+                else:
+                    self._rate_window_count = rwc
+            cbs = self._callbacks
+            transport_bindings = self._transport_bindings
         for cb in cbs:
             try:
                 cb(msg)
@@ -129,22 +132,23 @@ class Out(Generic[T]):
                             self._name, self._publish_errors,
                         )
         # External transports
-        for transport, topic in transport_bindings:
-            try:
-                transport.publish(topic, msg)
-            except Exception:
-                err_mono = time.monotonic()
-                with self._lock:
-                    self._publish_errors += 1
-                    if (
-                        self._last_error_log_mono is None
-                        or err_mono - self._last_error_log_mono >= 5.0
-                    ):
-                        self._last_error_log_mono = err_mono
-                        logger.exception(
-                            "Out[%s] transport publish error (total errors: %d)",
-                            self._name, self._publish_errors,
-                        )
+        if transport_bindings:
+            for transport, topic in transport_bindings:
+                try:
+                    transport.publish(topic, msg)
+                except Exception:
+                    err_mono = time.monotonic()
+                    with self._lock:
+                        self._publish_errors += 1
+                        if (
+                            self._last_error_log_mono is None
+                            or err_mono - self._last_error_log_mono >= 5.0
+                        ):
+                            self._last_error_log_mono = err_mono
+                            logger.exception(
+                                "Out[%s] transport publish error (total errors: %d)",
+                                self._name, self._publish_errors,
+                            )
 
     # -- public API ----------------------------------------------------------------
 
@@ -163,13 +167,14 @@ class Out(Generic[T]):
     def _add_callback(self, cb: Callable[[T], None]) -> None:
         """Register a local callback (for Out→In direct wiring)."""
         with self._lock:
-            self._callbacks.append(cb)
+            self._callbacks = (*self._callbacks, cb)
 
     def _remove_callback(self, cb: Callable[[T], None]) -> None:
         """Remove a local callback."""
         with self._lock:
             if cb in self._callbacks:
-                self._callbacks.remove(cb)
+                idx = self._callbacks.index(cb)
+                self._callbacks = self._callbacks[:idx] + self._callbacks[idx + 1 :]
 
     def _bind_transport(self, transport: Transport, topic: str | None = None) -> None:
         """Bind an external transport layer. topic defaults to the port name."""
@@ -180,15 +185,15 @@ class Out(Generic[T]):
                     self._transport = transport
                     self._transport_topic = topic_name
                     return
-            self._transport_bindings.append((transport, topic_name))
+            self._transport_bindings = (*self._transport_bindings, (transport, topic_name))
             self._transport = transport
             self._transport_topic = topic_name
 
     def _clear_callbacks(self) -> None:
         """Remove all callbacks and transport binding. Called on Module.stop()."""
         with self._lock:
-            self._callbacks.clear()
-            self._transport_bindings.clear()
+            self._callbacks = ()
+            self._transport_bindings = ()
             self._transport = None
             self._transport_topic = None
 
@@ -404,13 +409,14 @@ class In(Generic[T]):
         error_label: str = "callback error",
         track_in_callback: bool = True,
         increment_deliver: bool = True,
+        t0: float | None = None,
     ) -> None:
         if increment_deliver:
             with self._lock:
                 self._deliver_count += 1
         if track_in_callback:
             self._in_callback = True
-        t0 = time.monotonic()
+        start_mono = time.monotonic() if t0 is None else t0
         try:
             callback(payload)
         except Exception:
@@ -418,12 +424,19 @@ class In(Generic[T]):
                 self._callback_errors += 1
             logger.exception("In[%s] %s", self._name, error_label)
         finally:
-            dt_ms = max(0.0, (time.monotonic() - t0) * 1000.0)
+            dt_ms = (time.monotonic() - start_mono) * 1000.0
+            if dt_ms < 0.0:
+                dt_ms = 0.0
             with self._lock:
                 self._total_callback_ms += dt_ms
                 if dt_ms > self._max_callback_ms:
                     self._max_callback_ms = dt_ms
-                self._record_latency(dt_ms)
+                ring = self._latency_ring
+                if len(ring) < 256:
+                    ring.append(dt_ms)
+                else:
+                    ring[self._latency_idx & 255] = dt_ms
+                self._latency_idx += 1
             if track_in_callback:
                 self._in_callback = False
 
@@ -431,35 +444,77 @@ class In(Generic[T]):
         """Deliver a message (called by Out callback or Transport)."""
         wall = time.time()
         mono = time.monotonic()
-        with self._lock:
+        cb = self._callback
+        policy = self._policy
+        lock = self._lock
+        with lock:
             self._msg_count += 1
             self._last_ts = wall
             self._last_mono = mono
             self._latest = msg
 
             # Rate estimation (2-second sliding window)
-            if self._rate_window_start is None:
+            rws = self._rate_window_start
+            if rws is None:
                 self._rate_window_start = mono
             else:
-                self._rate_window_count += 1
-                elapsed = mono - self._rate_window_start
+                rwc = self._rate_window_count + 1
+                elapsed = mono - rws
                 if elapsed >= 2.0:
-                    self._rate_hz = self._rate_window_count / elapsed
+                    self._rate_hz = rwc / elapsed
                     self._rate_window_start = mono
                     self._rate_window_count = 0
+                else:
+                    self._rate_window_count = rwc
 
-        if not self._callback:
+            if cb is None:
+                return
+            if policy == "all":
+                self._deliver_count += 1
+            elif policy == "throttle":
+                if (
+                    self._last_deliver_mono is not None
+                    and mono - self._last_deliver_mono < self._throttle_interval
+                ):
+                    self._drop_count += 1
+                    return
+                self._last_deliver_mono = mono
+                self._deliver_count += 1
+
+        if policy in ("all", "throttle"):
+            self._in_callback = True
+            try:
+                cb(msg)
+            except Exception:
+                with lock:
+                    self._callback_errors += 1
+                logger.exception("In[%s] callback error", self._name)
+            finally:
+                dt_ms = (time.monotonic() - mono) * 1000.0
+                if dt_ms < 0.0:
+                    dt_ms = 0.0
+                with lock:
+                    self._total_callback_ms += dt_ms
+                    if dt_ms > self._max_callback_ms:
+                        self._max_callback_ms = dt_ms
+                    ring = self._latency_ring
+                    if len(ring) < 256:
+                        ring.append(dt_ms)
+                    else:
+                        ring[self._latency_idx & 255] = dt_ms
+                    self._latency_idx += 1
+                self._in_callback = False
             return
 
         # -- Policy: async (fire-and-forget on thread pool) --
-        if self._policy == "async":
-            with self._lock:
+        if policy == "async":
+            with lock:
                 self._deliver_count += 1
-            self._executor.submit(self._callback, msg)
+            self._executor.submit(cb, msg)
             return
 
         # -- Policy: latest (single-callback drainer + newest pending mailbox) --
-        if self._policy == "latest":
+        if policy == "latest":
             queued = False
             replaced = False
             with self._deliver_lock:
@@ -476,7 +531,7 @@ class In(Generic[T]):
 
             if queued:
                 if replaced:
-                    with self._lock:
+                    with lock:
                         self._drop_count += 1
                 return
 
@@ -503,20 +558,9 @@ class In(Generic[T]):
                     self._pending_latest = _NO_PENDING
                 raise
 
-        # -- Policy: throttle (rate limit) --
-        if self._policy == "throttle":
-            with self._lock:
-                if (
-                    self._last_deliver_mono is not None
-                    and mono - self._last_deliver_mono < self._throttle_interval
-                ):
-                    self._drop_count += 1
-                    return
-                self._last_deliver_mono = mono
-
         # -- Policy: sample (every Nth) --
-        if self._policy == "sample":
-            with self._lock:
+        if policy == "sample":
+            with lock:
                 self._sample_counter += 1
                 if self._sample_counter < self._sample_n:
                     self._drop_count += 1
@@ -524,8 +568,8 @@ class In(Generic[T]):
                 self._sample_counter = 0
 
         # -- Policy: buffer (collect batch) --
-        if self._policy == "buffer":
-            with self._lock:
+        if policy == "buffer":
+            with lock:
                 self._buffer.append(msg)
                 if len(self._buffer) < self._buffer_size:
                     return
@@ -533,15 +577,15 @@ class In(Generic[T]):
                 self._buffer.clear()
                 self._deliver_count += 1
             self._invoke_callback(
-                self._callback,
+                cb,
                 batch,
                 error_label="buffer callback error",
                 increment_deliver=False,
             )
             return
 
-        # -- Policy: all / throttle / sample -> deliver single --
-        self._invoke_callback(self._callback, msg)
+        # -- Policy: sample -> deliver single --
+        self._invoke_callback(cb, msg)
 
     # -- properties ----------------------------------------------------------------
 

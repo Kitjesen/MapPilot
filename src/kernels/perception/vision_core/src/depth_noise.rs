@@ -385,11 +385,17 @@ fn prepare_shifted_row(
         }
         for c in 2..(w - 2) {
             mx_dst[c] = imax_bits(
-                imax_bits(imax_bits(row_pos[c - 2], row_pos[c - 1]), imax_bits(row_pos[c], row_pos[c + 1])),
+                imax_bits(
+                    imax_bits(row_pos[c - 2], row_pos[c - 1]),
+                    imax_bits(row_pos[c], row_pos[c + 1]),
+                ),
                 row_pos[c + 2],
             );
             mn_dst[c] = imin_bits(
-                imin_bits(imin_bits(row_neg[c - 2], row_neg[c - 1]), imin_bits(row_neg[c], row_neg[c + 1])),
+                imin_bits(
+                    imin_bits(row_neg[c - 2], row_neg[c - 1]),
+                    imin_bits(row_neg[c], row_neg[c + 1]),
+                ),
                 row_neg[c + 2],
             );
         }
@@ -451,6 +457,8 @@ fn degrade_row_band(
     let mut row_y = vec![0.0_f32; low_w];
     let mut row_patch = vec![0.0_f32; w];
     let mut row_dark = vec![0_u8; w];
+    let mut uniform = vec![0_u32; w];
+    let mut gaussian = vec![0_u32; w];
 
     let prime_lo = r_start.saturating_sub(2);
     let prime_hi = (r_start + 2).min(h);
@@ -509,7 +517,10 @@ fn degrade_row_band(
             let m3 = &ring_hmax[((r + 1) % 5) * w..((r + 1) % 5) * w + w];
             let m4 = &ring_hmax[((r + 2) % 5) * w..((r + 2) % 5) * w + w];
             for c in 0..w {
-                row_max[c] = imax_bits(imax_bits(imax_bits(m0[c], m1[c]), imax_bits(m2[c], m3[c])), m4[c]);
+                row_max[c] = imax_bits(
+                    imax_bits(imax_bits(m0[c], m1[c]), imax_bits(m2[c], m3[c])),
+                    m4[c],
+                );
             }
             let n0 = &ring_hmin[((r - 2) % 5) * w..((r - 2) % 5) * w + w];
             let n1 = &ring_hmin[((r - 1) % 5) * w..((r - 1) % 5) * w + w];
@@ -517,7 +528,10 @@ fn degrade_row_band(
             let n3 = &ring_hmin[((r + 1) % 5) * w..((r + 1) % 5) * w + w];
             let n4 = &ring_hmin[((r + 2) % 5) * w..((r + 2) % 5) * w + w];
             for c in 0..w {
-                row_min[c] = imin_bits(imin_bits(imin_bits(n0[c], n1[c]), imin_bits(n2[c], n3[c])), n4[c]);
+                row_min[c] = imin_bits(
+                    imin_bits(imin_bits(n0[c], n1[c]), imin_bits(n2[c], n3[c])),
+                    n4[c],
+                );
             }
         } else {
             let r0 = r.saturating_sub(2);
@@ -536,14 +550,24 @@ fn degrade_row_band(
             }
         }
 
-        fill_bilinear_row(low_noise, low_h, low_w, xtab, r, h, &mut row_y, &mut row_patch);
+        fill_bilinear_row(
+            low_noise,
+            low_h,
+            low_w,
+            xtab,
+            r,
+            h,
+            &mut row_y,
+            &mut row_patch,
+        );
 
         let row_off = r * w;
         if let Some((rgb, ch)) = rgb_u8 {
             let rgb_row = &rgb[row_off * ch..row_off * ch + w * ch];
             if ch == 3 {
                 for (dst, px) in row_dark.iter_mut().zip(rgb_row.chunks_exact(3)) {
-                    let luma_512 = 153 * (px[0] as u32) + 301 * (px[1] as u32) + 58 * (px[2] as u32);
+                    let luma_512 =
+                        153 * (px[0] as u32) + 301 * (px[1] as u32) + 58 * (px[2] as u32);
                     *dst = (luma_512 < dark_luma_512) as u8;
                 }
             } else {
@@ -562,60 +586,19 @@ fn degrade_row_band(
         let cur_val = &ring_val[(r % 5) * w..(r % 5) * w + w];
         let local_off = (r - r_start) * w;
         let out_row = &mut out_band[local_off..local_off + w];
-        let mut row_valid = [0_u32; 4];
-        let mut row_edge = [0_u32; 4];
-        let mut c = 0usize;
-        while c + 4 <= w {
-            let r_u = FastRng::next4(&mut xs, &mut weyl);
-            let r_g = FastRng::next4(&mut xs, &mut weyl);
-            for lane in 0..4 {
-                let cc = c + lane;
-                let base_v = cur_val[cc];
-                let valid = base_v > 0.0;
-                let lmax_b = row_max[cc];
-                let lmin_b = row_min[cc];
-                let lmax = f32::from_bits(lmax_b as u32);
-                let lmin = f32::from_bits(lmin_b as u32);
-                let is_edge =
-                    valid & (lmax_b > 0) & (lmin_b < 0x7F80_0000) & ((lmax - lmin) > cfg.edge_span_m);
-
-                let ru = r_u[lane];
-                let rg = r_g[lane];
-                let rw = ru.wrapping_mul(0x9E37_79B1) ^ rg;
-                let dark_hole = (row_dark[cc] != 0) & ((ru & 0xFFFF) < dark_thr_u16);
-                let patch_hole = row_patch[cc] < patch_thresh;
-                let e_draw = ru >> 16;
-                let edge_drop = is_edge & (e_draw < edge_drop_u16);
-                let edge_fly = is_edge & !edge_drop & (e_draw < edge_fly_u16);
-
-                let u_fly = ((rw & 0xFFFF) as f32) * INV_U16;
-                let gauss = irwin_hall4_u32(rg);
-                let mut val = f32_select(edge_fly, lmin + u_fly * (lmax - lmin), base_v);
-                let z_safe = fclamp_bits(val, 0.3, 12.0);
-                let sigma = cfg.quad_a * (z_safe * z_safe) + cfg.lin_b * z_safe;
-                val += gauss * sigma;
-
-                let is_out = (rw >> 16) < out_thr_u16;
-                let out_val = 0.35 + ((rw.rotate_right(7)) & 0xFFFF) as f32 * out_span;
-                val = f32_select(is_out, out_val, val);
-
-                let keep = valid
-                    & !patch_hole
-                    & !dark_hole
-                    & !edge_drop
-                    & (val >= 0.30)
-                    & (val <= cfg.max_range);
-                let val_q = quantize_mm(val);
-                let keep_q = keep & (val_q > 0.0);
-                out_row[cc] = f32_mask(keep_q, val_q);
-                row_valid[lane] += keep_q as u32;
-                row_edge[lane] += is_edge as u32;
-            }
-            c += 4;
+        // Preserve the four-lane RNG stream while allowing the pixel loop to vectorize.
+        for (u, g) in uniform
+            .chunks_exact_mut(4)
+            .zip(gaussian.chunks_exact_mut(4))
+        {
+            u.copy_from_slice(&FastRng::next4(&mut xs, &mut weyl));
+            g.copy_from_slice(&FastRng::next4(&mut xs, &mut weyl));
         }
-        valid_count += (row_valid[0] + row_valid[1] + row_valid[2] + row_valid[3]) as usize;
-        edge_count += (row_edge[0] + row_edge[1] + row_edge[2] + row_edge[3]) as usize;
-        while c < w {
+        for c in (w / 4 * 4)..w {
+            uniform[c] = FastRng::next4(&mut xs, &mut weyl)[0];
+            gaussian[c] = FastRng::next4(&mut xs, &mut weyl)[0];
+        }
+        for c in 0..w {
             let base_v = cur_val[c];
             let valid = base_v > 0.0;
             let lmax_b = row_max[c];
@@ -625,8 +608,8 @@ fn degrade_row_band(
             let is_edge =
                 valid & (lmax_b > 0) & (lmin_b < 0x7F80_0000) & ((lmax - lmin) > cfg.edge_span_m);
 
-            let ru = FastRng::next4(&mut xs, &mut weyl)[0];
-            let rg = FastRng::next4(&mut xs, &mut weyl)[0];
+            let ru = uniform[c];
+            let rg = gaussian[c];
             let rw = ru.wrapping_mul(0x9E37_79B1) ^ rg;
             let dark_hole = (row_dark[c] != 0) & ((ru & 0xFFFF) < dark_thr_u16);
             let patch_hole = row_patch[c] < patch_thresh;
@@ -656,7 +639,6 @@ fn degrade_row_band(
             out_row[c] = f32_mask(keep_q, val_q);
             valid_count += keep_q as usize;
             edge_count += is_edge as usize;
-            c += 1;
         }
     }
 
@@ -717,7 +699,8 @@ pub fn degrade_depth_slices(
         low_noise.push(rng.next_u01(i & 3));
     }
     let xtab = build_bilinear_x(low_w, w);
-    let patch_thresh = estimate_bilinear_quantile(&low_noise, low_h, low_w, &xtab, h, w, cfg.patch_drop_prob);
+    let patch_thresh =
+        estimate_bilinear_quantile(&low_noise, low_h, low_w, &xtab, h, w, cfg.patch_drop_prob);
 
     let mut out = vec![0.0_f32; total];
     let n_threads = if total >= 65_536 {
@@ -729,7 +712,10 @@ pub fn degrade_depth_slices(
         1
     };
 
-    let (valid_count, edge_count) = if n_threads <= 1 {
+    let rows_per = h.div_ceil(n_threads);
+    let run_band = |index: usize, chunk: &mut [f32]| {
+        let start = index * rows_per;
+        let band_seed = seed ^ ((index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         degrade_row_band(
             depth,
             h,
@@ -745,51 +731,24 @@ pub fn degrade_depth_slices(
             low_w,
             &xtab,
             patch_thresh,
-            0,
-            h,
-            &mut out,
-            seed ^ 0x9E37_79B9_7F4A_7C15,
+            start,
+            start + chunk.len() / w,
+            chunk,
+            band_seed,
         )
+    };
+
+    let (valid_count, edge_count) = if n_threads == 1 {
+        run_band(0, &mut out)
     } else {
-        let rows_per = h.div_ceil(n_threads);
+        // Keep band boundaries and RNG streams fixed while the caller handles band zero.
+        let (first, rest) = out.split_at_mut(rows_per * w);
         std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(n_threads);
-            let mut r_cursor = 0usize;
-            for (bi, chunk) in out.chunks_mut(rows_per * w).enumerate() {
-                let band_rows = chunk.len() / w;
-                let r_start = r_cursor;
-                let r_end = r_start + band_rows;
-                r_cursor = r_end;
-                let row_src_ref = &row_src;
-                let col_src_ref = &col_src;
-                let low_ref = &low_noise;
-                let xtab_ref = &xtab;
-                let band_seed = seed ^ ((bi as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                handles.push(scope.spawn(move || {
-                    degrade_row_band(
-                        depth,
-                        h,
-                        w,
-                        rgb_u8,
-                        dark_mask,
-                        cfg,
-                        row_src_ref,
-                        col_src_ref,
-                        uniform_shift_x,
-                        low_ref,
-                        low_h,
-                        low_w,
-                        xtab_ref,
-                        patch_thresh,
-                        r_start,
-                        r_end,
-                        chunk,
-                        band_seed,
-                    )
-                }));
+            let mut handles = Vec::with_capacity(n_threads - 1);
+            for (i, chunk) in rest.chunks_mut(rows_per * w).enumerate() {
+                handles.push(scope.spawn(move || run_band(i + 1, chunk)));
             }
-            let mut vc = 0usize;
-            let mut ec = 0usize;
+            let (mut vc, mut ec) = run_band(0, first);
             for handle in handles {
                 let (v, e) = handle.join().unwrap_or((0, 0));
                 vc += v;
@@ -820,7 +779,11 @@ pub fn degrade_depth_core<D: Fn(usize) -> f32, F: Fn(usize) -> f32>(
     }
     let depth_vec: Vec<f32> = (0..total).map(depth_at).collect();
     let dark_mask = match (luma_at, profile_params(profile)?) {
-        (Some(f), Some(cfg)) => Some((0..total).map(|i| (f(i) < cfg.dark_luma) as u8).collect::<Vec<u8>>()),
+        (Some(f), Some(cfg)) => Some(
+            (0..total)
+                .map(|i| (f(i) < cfg.dark_luma) as u8)
+                .collect::<Vec<u8>>(),
+        ),
         _ => None,
     };
     degrade_depth_slices(&depth_vec, h, w, None, dark_mask.as_deref(), profile, seed)
@@ -849,7 +812,8 @@ fn build_dark_mask_from_rgb(
     #[allow(deprecated)]
     if let Ok(untyped) = PyUntypedBuffer::get(rgb_obj) {
         if untyped.dimensions() == 3
-            && ElementType::from_format(untyped.format()) == (ElementType::UnsignedInteger { bytes: 1 })
+            && ElementType::from_format(untyped.format())
+                == (ElementType::UnsignedInteger { bytes: 1 })
         {
             if let Ok(buf) = untyped.into_typed::<u8>() {
                 if let Some(s) = buf.as_slice(py) {
@@ -951,6 +915,18 @@ pub fn apply_depth_degradation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seeded_row_tail() {
+        // With three pixels left, each draws from lane zero. Check the next row's stream as well.
+        let (depth, ..) = degrade_depth_slices(&[2.0; 63], 9, 7, None, None, "d435i", 7).unwrap();
+        let mm = |i: usize| (depth[i] * 1000.0).round() as u16;
+        assert_eq!([mm(4), mm(5), mm(6)], [0, 2009, 1979]);
+        assert_eq!(
+            [mm(9), mm(10), mm(11), mm(12), mm(13)],
+            [1987, 1997, 1949, 1999, 2025]
+        );
+    }
 
     #[test]
     fn depth_degradation_injects_holes_and_is_deterministic() {

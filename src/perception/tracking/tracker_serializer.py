@@ -36,12 +36,65 @@ class InstanceTrackerSerializer:
     the serializer itself remains stateless and re-usable.
     """
 
+    @staticmethod
+    def _state_signature(tracker: InstanceTracker) -> tuple:
+        """Compact fingerprint of tracker state to skip rebuilding unchanged graphs."""
+        objs = tracker._objects
+        views = tracker._views
+        obj_sig = tuple(
+            (
+                oid,
+                o.label,
+                float(o.position[0]),
+                float(o.position[1]),
+                float(o.position[2]),
+                float(o.extent[0]),
+                float(o.extent[1]),
+                float(o.extent[2]),
+                o.detection_count,
+                o.best_score,
+                o.belief_alpha,
+                o.belief_beta,
+                o.miss_streak,
+                o.kg_concept_id,
+                o.safety_level,
+            )
+            for oid, o in objs.items()
+        )
+        view_sig = tuple(
+            (
+                vid,
+                float(v.position[0]),
+                float(v.position[1]),
+                float(v.position[2]),
+                v.room_id,
+                len(v.object_ids),
+            )
+            for vid, v in views.items()
+        )
+        room_names = tuple(sorted(tracker._room_inferencer.room_name_cache.items()))
+        return (
+            obj_sig,
+            view_sig,
+            room_names,
+            tracker._bp_iteration_count,
+            len(tracker._phantom_nodes),
+            len(tracker._room_type_posteriors),
+        )
+
     # ──────────────────────────────────────────────────────────
     #  Full scene-graph JSON  (SG-Nav / ConceptGraphs style)
     # ──────────────────────────────────────────────────────────
 
     def to_dict(self, tracker: InstanceTracker) -> dict:
         """Export the complete hierarchical scene graph as a plain dict."""
+        sig = self._state_signature(tracker)
+        cached = getattr(tracker, "_cached_sg_dict", None)
+        if cached is not None and cached[0] == sig:
+            result = dict(cached[1])
+            result["timestamp"] = time.time()
+            return result
+
         builder = tracker._scene_graph_builder
         room_inferencer = tracker._room_inferencer
         objects = tracker._objects
@@ -210,7 +263,7 @@ class InstanceTrackerSerializer:
             if dangerous_phantoms:
                 summary_parts.append(f"⚠️ {len(dangerous_phantoms)} dangerous phantom objects predicted")
 
-        return {
+        payload = {
             "timestamp": time.time(),
             "frame_id": _INSTANCE_TRACKER_MAP_FRAME_ID,
             "graph_level": "hierarchical",
@@ -233,6 +286,8 @@ class InstanceTrackerSerializer:
             "belief_propagation": bp_diag,
             "summary": " | ".join(summary_parts),
         }
+        tracker._cached_sg_dict = (sig, payload)
+        return dict(payload)
 
     def to_json(self, tracker: InstanceTracker) -> str:
         """Export the complete hierarchical scene graph as a JSON string."""

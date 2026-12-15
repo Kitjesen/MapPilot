@@ -415,10 +415,24 @@ pub fn lzf_decompress(input: &[u8], out_size: usize) -> Option<Vec<u8>> {
         if back > op || op.checked_add(length)? > out_size {
             return None;
         }
-        for _ in 0..length {
-            let byte = out[op - back];
-            out[op] = byte;
-            op += 1;
+        let src = op - back;
+        if back >= length {
+            out.copy_within(src..src + length, op);
+            op += length;
+        } else if back == 1 {
+            let byte = out[src];
+            out[op..op + length].fill(byte);
+            op += length;
+        } else {
+            // Overlapping match: seed initial period then double via vectorized copy_within.
+            let mut copied = back;
+            out.copy_within(src..src + back, op);
+            while copied < length {
+                let step = copied.min(length - copied);
+                out.copy_within(op..op + step, op + copied);
+                copied += step;
+            }
+            op += length;
         }
     }
     (op == out_size).then_some(out)

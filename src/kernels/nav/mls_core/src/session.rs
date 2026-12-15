@@ -587,9 +587,10 @@ pub(crate) fn build_state_from_pcd(
     sanitized_cfg: &LtMlsPlannerConfig,
     resolution: f64,
 ) -> Result<PlannerState, SessionError> {
-    let (sc, gc) = planner::derive_surface_and_graph_config(sanitized_cfg, resolution)
-        .map_err(|code| SessionError(format!("invalid MLS surface/graph config: {code}")))?;
-    PlannerState::from_pcd_path(
+    let (sc, gc, step_limit_m) =
+        planner::derive_pcd_surface_and_graph_config(sanitized_cfg, resolution)
+            .map_err(|code| SessionError(format!("invalid MLS surface/graph config: {code}")))?;
+    PlannerState::from_pcd_path_with_step_limit(
         map_path,
         resolution,
         SurfaceConfig {
@@ -608,6 +609,7 @@ pub(crate) fn build_state_from_pcd(
             max_step_cells: gc.max_step_cells,
             horizontal_hop_cells: gc.horizontal_hop_cells,
         },
+        step_limit_m,
     )
     .map_err(|e| SessionError(e.0))
 }
@@ -706,8 +708,11 @@ fn execute_prepared_plan(
                         req.options.terminal_goal_xy_tolerance_m,
                         nonnegative_or_default(req.options.terminal_goal_tolerance_m, 0.5),
                     );
+                    let terminal_z_tol =
+                        nonnegative_or_default(req.options.terminal_goal_z_tolerance_m, 0.75);
                     result.reached_goal =
-                        result.goal_xy_error_m <= terminal_xy_tol + METRIC_TOLERANCE_EPSILON_M;
+                        result.goal_xy_error_m <= terminal_xy_tol + METRIC_TOLERANCE_EPSILON_M
+                            && result.goal_z_error_m <= terminal_z_tol + METRIC_TOLERANCE_EPSILON_M;
                     result.path = poses;
                     result.ok = true;
                 }
@@ -936,7 +941,7 @@ fn merge_live_cells_to_aabbs(
     let mut runs: Vec<(i32, i32, i32, f64, f64)> = Vec::new();
     for (cy, cx, min_z, max_z) in cells {
         if let Some(last) = runs.last_mut() {
-            if last.2 == cy && cx == last.1 + 1 {
+            if last.2 == cy && cx == last.1 + 1 && last.3 <= max_z + res && min_z <= last.4 + res {
                 last.1 = cx;
                 last.3 = last.3.min(min_z);
                 last.4 = last.4.max(max_z);
@@ -950,7 +955,12 @@ fn merge_live_cells_to_aabbs(
     let mut rects: Vec<(i32, i32, i32, i32, f64, f64)> = Vec::new();
     for (x0, x1, cy, min_z, max_z) in runs {
         if let Some(last) = rects.last_mut() {
-            if last.0 == x0 && last.1 == x1 && cy == last.3 + 1 {
+            if last.0 == x0
+                && last.1 == x1
+                && cy == last.3 + 1
+                && last.4 <= max_z + res
+                && min_z <= last.5 + res
+            {
                 last.3 = cy;
                 last.4 = last.4.min(min_z);
                 last.5 = last.5.max(max_z);
@@ -983,9 +993,15 @@ fn trim_aabb_clear_of_start(
     reg: LtMlsMetricRegion,
     start: LtMlsPoint,
     reach: f64,
+    body_below: f64,
+    body_above: f64,
     res: f64,
     out: &mut Vec<LtMlsMetricRegion>,
 ) {
+    if start.z - body_below > reg.max.z || start.z + body_above < reg.min.z {
+        out.push(reg);
+        return;
+    }
     let pad = reach + 0.02;
     let overlaps = |r: LtMlsMetricRegion| {
         start.x >= r.min.x - pad
@@ -1376,13 +1392,18 @@ impl PlannerSession {
             if min_gz > max_gz {
                 continue;
             }
-            cells.push((gx, gy, floor_gz, min_gz, max_gz));
+            let floor_z_m = if has_live_floor {
+                c.floor_z as f32
+            } else {
+                f32::NAN
+            };
+            cells.push((gx, gy, floor_gz, floor_z_m, min_gz, max_gz));
         }
         let cleared_cells = if cells.is_empty() {
             0
         } else {
             prep.state
-                .clear_observed_columns(&cells)
+                .clear_observed_columns_with_z(&cells)
                 .map(|(cleared, _)| cleared as u64)
                 .unwrap_or(0)
         };
@@ -1567,9 +1588,15 @@ impl PlannerSession {
         }
 
         let merged = merge_live_cells_to_aabbs(&filtered, res);
+        let (body_below, body_above) = planner::body_vertical_extent(&sanitized, res);
+        let z_below = if sanitized.support_height_m > 0.0 {
+            sanitized.support_height_m.max(body_below)
+        } else {
+            body_below
+        };
         let mut trimmed = Vec::with_capacity(merged.len() + 4);
         for reg in merged {
-            trim_aabb_clear_of_start(reg, start, reach, res, &mut trimmed);
+            trim_aabb_clear_of_start(reg, start, reach, z_below, body_above, res, &mut trimmed);
         }
         trimmed.sort_unstable_by(|a, b| {
             aabb_dist_sq_xy(*a, start).total_cmp(&aabb_dist_sq_xy(*b, start))

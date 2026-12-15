@@ -14,6 +14,7 @@ import {
   saveAndStartRouteDraft,
   selectUniqueOpenRouteTask,
   sameRouteDraftIdentity,
+  updateRouteDraftPoint,
 } from '../src/services/routeDraft.ts'
 import type { InspectionRoute, InspectionTaskStatusResponse } from '../src/types/index.ts'
 
@@ -115,6 +116,9 @@ test('route draft supports ordered removal and movement', () => {
   const moved = moveRouteDraftPoint(draft, 2, -1)
   assert.deepEqual(moved.points.map(point => point.x), [1, 3, 2])
   assert.deepEqual(removeRouteDraftPoint(moved, 0).points.map(point => point.x), [3, 2])
+  const edited = updateRouteDraftPoint(moved, 1, { z: 3.99 })
+  assert.equal(edited.points[1].z, 3.99)
+  assert.equal(edited.points[1].x, 3)
 })
 
 test('a new map content epoch starts a new route draft', () => {

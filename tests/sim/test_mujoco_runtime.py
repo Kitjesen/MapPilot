@@ -560,7 +560,7 @@ def test_default_thunder_v4_resolves_current_robot_and_controller():
 
     assert Path(cfg.robot_xml).as_posix().endswith("robots/doso/thunder_v4/mjcf/thunderv4.xml")
     assert Path(cfg.robot_xml).exists()
-    assert Path(cfg.policy_onnx).name == "policy_locomotion_v0_0_13v_m1001.onnx"
+    assert Path(cfg.policy_onnx).name == "policy_locomotion_v0_0_14v_m1001.onnx"
     assert cfg.base_body_name == "base_link"
     assert cfg.lidar_body_name == "lidar_link"
     assert cfg.leg_act_offset == 0
@@ -4082,7 +4082,7 @@ def test_mujoco_driver_uses_scene_placeholder_start_pose(monkeypatch):
 
     assert driver._engine is not None
     assert driver._engine.robot_config.init_position == [2.0, 3.0, 0.5]
-    assert Path(driver._engine.robot_config.policy_onnx).name == "policy_locomotion_v0_0_13v_m1001.onnx"
+    assert Path(driver._engine.robot_config.policy_onnx).name == "policy_locomotion_v0_0_14v_m1001.onnx"
 
 
 def test_root_operation_entrypoint_is_unique_and_uses_current_release_paths():
@@ -4792,5 +4792,43 @@ def test_feeder_observe_contacts_fallback_box_support():
     evidence = _PhysicalMotionEvidence()
     evidence.observe_contacts(model, wrapped)
     assert evidence.entity_contact_steps == 0
+
+
+def test_merged_scene_preserves_option_while_cts_enforces_dt(tmp_path):
+    mujoco = pytest.importorskip("mujoco")
+    pytest.importorskip("onnxruntime")
+    from drivers.sim.mujoco.runtime import build_engine
+    from sim.catalog import resolve_robot_default_policy
+
+    repo_root = Path(__file__).resolve().parents[2]
+    scene_xml = tmp_path / "scene_with_option.xml"
+    scene_xml.write_text(
+        '<mujoco model="opt_scene">\n'
+        '  <option integrator="implicitfast" iterations="50" timestep="0.002"/>\n'
+        '  <worldbody>\n'
+        '    <geom name="floor" type="box" pos="0 0 -0.05" size="4 4 0.05"/>\n'
+        '  </worldbody>\n'
+        '</mujoco>\n',
+        encoding="utf-8",
+    )
+    policy = resolve_robot_default_policy(repo_root, "thunderv4@1.0.3")["artifact"]
+    engine = build_engine(
+        world=scene_xml,
+        drive_mode="policy",
+        start=[0.0, 0.0, 0.0],
+        mujoco_memory="",
+        policy_path=policy,
+        initial_keyframe="v4_nominal_stand",
+        mid360_pattern=None,
+        mid360_samples_per_frame=16,
+        require_product_lidar_backend=False,
+    )
+    try:
+        assert int(engine._model.opt.integrator) == int(mujoco.mjtIntegrator.mjINT_IMPLICITFAST)
+        assert int(engine._model.opt.iterations) == 50
+        assert engine.dt == pytest.approx(0.005)
+    finally:
+        engine.close()
+
 
 

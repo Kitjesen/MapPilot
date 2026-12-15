@@ -88,19 +88,19 @@ def test_root_control_and_catalog_are_native_owned() -> None:
 def test_recording_file_management_is_native_catalog_bound_and_path_scoped() -> None:
     source = _read(RECORDING_CLI_RS / "src" / "bin" / "lingtu_recorder.rs")
     catalog = _read(RECORDING_CORE_RS / "recording_catalog.rs")
-    routes = _read(ROOT / "src" / "gateway" / "routes" / "recordings.py")
-    files = _read(ROOT / "src" / "gateway" / "services" / "recording_files.py")
+    router = _read(ROOT / "src" / "kernels" / "gateway" / "gateway_rt" / "src" / "routes" / "mod.rs")
+    handlers = _read(ROOT / "src" / "kernels" / "gateway" / "gateway_rt" / "src" / "routes" / "recordings.rs")
 
     for command in ('"list" =>', '"manifest" =>', '"remove" =>'):
         assert command in source
     assert "validated_session_path" in source
     assert "pub sessions: Vec<RecordingManifestSnapshot>" in catalog
-    assert '"/api/v1/recordings"' in routes
-    assert '"/api/v1/recordings/{session_id}/files/{artifact_path:path}"' in routes
-    assert '"/api/v1/recordings/{session_id}"' in routes
-    assert "resolve_declared_artifact" in routes
-    assert "relative_to(session_root)" in files
-    assert "S_ISLNK" in files
+    assert '"/api/v1/recordings"' in router
+    assert '"/api/v1/recordings/{id}/files/{*artifact_path}"' in router
+    assert '"/api/v1/recordings/{id}"' in router
+    assert "resolve_declared_session_file" in handlers
+    assert "is_symlink()" in handlers
+    assert "fs::canonicalize(" in handlers
 
 
 def test_sdk_domain_uses_canonical_recording_api() -> None:

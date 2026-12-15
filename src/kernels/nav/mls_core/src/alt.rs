@@ -12,11 +12,11 @@ pub(crate) const ALT_LANDMARKS: usize = 16;
 // weights DOWN guarantees `w_q / SCALE <= w` on every edge, so exact integer triangle
 // inequality gives `|D_q(L, u) - D_q(L, g)| / SCALE <= d(u, g)` with zero float drift.
 const Q_SCALE: f32 = 4096.0;
-const INV_Q_SCALE: f32 = 1.0 / Q_SCALE;
+pub(crate) const INV_Q_SCALE: f32 = 1.0 / Q_SCALE;
 const MAX_U32_SAFE_WEIGHT: f32 = 250_000.0;
 
 /// Zero-allocation exact 32-bit monotonic radix min-heap for `u32` Dijkstra keys.
-struct RadixMinHeapU32 {
+pub(crate) struct RadixMinHeapU32 {
     buckets: [Vec<(u32, u32)>; 33],
     non_empty: u64,
     last: u32,
@@ -24,7 +24,7 @@ struct RadixMinHeapU32 {
 }
 
 impl RadixMinHeapU32 {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             buckets: std::array::from_fn(|_| Vec::new()),
             non_empty: 0,
@@ -129,13 +129,13 @@ pub(crate) struct AltLandmarks {
     patches: u8,
 }
 
-struct PackedQuantizedCsr {
-    offsets: Vec<u32>,
-    edges: Vec<(u32, u32)>,
+pub(crate) struct PackedQuantizedCsr {
+    pub(crate) offsets: Vec<u32>,
+    pub(crate) edges: Vec<(u32, u32)>,
 }
 
 #[inline(always)]
-fn quantize_weight_floor(w: f32) -> u32 {
+pub(crate) fn quantize_weight_floor(w: f32) -> u32 {
     if !w.is_finite() || w <= 0.0 {
         0
     } else if w >= MAX_U32_SAFE_WEIGHT {
@@ -162,7 +162,7 @@ impl PackedQuantizedCsr {
     }
 }
 
-fn run_sparse_dijkstra_q(
+pub(crate) fn run_sparse_dijkstra_q(
     src: usize,
     csr: &PackedQuantizedCsr,
     cur_dist: &mut [u32],
@@ -197,7 +197,7 @@ fn run_sparse_dijkstra_q(
     local_max
 }
 
-fn run_wave_parallel(
+pub(crate) fn run_wave_parallel(
     seeds: &[usize],
     csr: &PackedQuantizedCsr,
     n_threads: usize,
@@ -419,7 +419,7 @@ fn pick_wave2_seeds(
 }
 
 #[inline(always)]
-fn q_to_f32(q: u32) -> f32 {
+pub(crate) fn q_to_f32(q: u32) -> f32 {
     if q == u32::MAX {
         f32::INFINITY
     } else {

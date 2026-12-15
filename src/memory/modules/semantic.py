@@ -254,8 +254,9 @@ class SemanticMapperModule(Module, layer=3):
     ):
         labels: list[str] = []
         confs: list[float] = []
+        get_obj = sg.get_object_by_id
         for oid in object_ids:
-            obj = sg.get_object_by_id(oid)
+            obj = get_obj(oid)
             if obj and obj.label:
                 labels.append(obj.label.lower().strip())
                 confs.append(float(getattr(obj, "confidence", 0.8)))

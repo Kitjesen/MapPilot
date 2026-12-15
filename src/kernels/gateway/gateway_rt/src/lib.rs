@@ -245,6 +245,7 @@ pub fn build_state(config: GatewayConfig) -> Result<Arc<GatewayState>, String> {
         config.recording_root.clone(),
     )?;
     let state = GatewayState::new(config, zenoh.clone());
+    state.mode_controller.recover_live_mode(&state);
     zenoh.start_subscriptions(Arc::clone(&state));
     Ok(state)
 }

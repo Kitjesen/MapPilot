@@ -54,29 +54,15 @@ def select_uniform_history(
         return [items[-1]]
 
     chosen: set[int] = {0, n - 1}
+    # Navigent's uniform grid, with key views replacing the nearest interior slots.
+    slots = [k * (n - 1) // (budget - 1) for k in range(1, budget - 1)]
     for raw_idx in key_indices:
-        if len(chosen) >= budget:
+        if not slots:
             break
-        if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and 0 <= raw_idx < n:
+        if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and 0 < raw_idx < n - 1 and raw_idx not in chosen:
+            slots.remove(min(slots, key=lambda i: abs(i - raw_idx)))
             chosen.add(raw_idx)
-
-    # Fill remaining budget along evenly spaced anchors across [0, n - 1].
-    if len(chosen) < budget:
-        grid = [round(k * (n - 1) / (budget - 1)) for k in range(budget)]
-        for target in grid:
-            if len(chosen) >= budget:
-                break
-            if target not in chosen:
-                chosen.add(target)
-                continue
-            best = min(
-                (i for i in range(n) if i not in chosen),
-                key=lambda i: abs(i - target),
-                default=None,
-            )
-            if best is not None:
-                chosen.add(best)
-
+    chosen.update(slots)
     return [items[idx] for idx in sorted(chosen)]
 
 

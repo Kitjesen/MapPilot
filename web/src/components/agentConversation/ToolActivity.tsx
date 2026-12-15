@@ -10,9 +10,11 @@ import { LiveCameraCard } from './LiveCameraCard'
 import { FollowSelectionCard } from './FollowSelectionCard'
 import { CloudPreview } from './CloudPreview'
 import { SensorResult } from './SensorResult'
+import { SearchPlanCard } from './SearchPlanCard'
+import { MemoryTimeline, SightingNote, type OperatorNote } from './MemoryTimeline'
 import { ComputerProgressCard, type ComputerProgressState } from './ComputerProgressCard'
 import { IconGlyph } from '../icons/IconGlyph.tsx'
-import { conversationToolNames as toolNames, type ConversationActivityState, type ConversationMessage, type ConversationOptions } from '../../services/agentConversation.ts'
+import { compareSightings, conversationToolNames as toolNames, reviewMemory, type ConversationActivityState, type ConversationMessage, type ConversationOptions, type SightingPair } from '../../services/agentConversation.ts'
 import styles from '../AgentConversation.module.css'
 
 function isDebugMode(): boolean {
@@ -70,7 +72,9 @@ function ToolDetails({ text, result }: { text: string; result: Record<string, un
   const output = typeof result.stdout === 'string' ? result.stdout : typeof result.output === 'string' ? result.output : undefined
   const stderr = typeof result.stderr === 'string' ? result.stderr : undefined
   const structured = command != null || output != null || stderr != null
-  const raw = Object.keys(result).length ? JSON.stringify(result, null, 2) : text
+  const raw = Object.keys(result).length
+    ? JSON.stringify(result, (key, value) => key === 'image_data_url' || key === 'image_data_urls' ? '（见上方画面）' : value, 2)
+    : text
   return <div className={styles.toolDetailContent}>
     {command != null && <section><h4>命令</h4><pre>{command || '（空命令）'}</pre></section>}
     {typeof result.cwd === 'string' && <p className={styles.toolDirectory}>目录 <code>{result.cwd}</code></p>}
@@ -80,8 +84,20 @@ function ToolDetails({ text, result }: { text: string; result: Record<string, un
   </div>
 }
 
-export function ToolActivityGroup({ messages, active, awaiting, now, onSelectModel, onOpenConnections }: {
-  messages: ConversationMessage[]; active: boolean; awaiting: string[]; now?: number; onSelectModel?: (model: string) => void; onOpenConnections?: (provider?: string) => void
+type ToolActions = {
+  onSelectModel?: (model: string) => void
+  onOpenConnections?: (provider?: string) => void
+  onReference?: (text: string, photo?: { messageId: string; quote: string }) => void
+}
+
+function sightingNotes(name: string | undefined, result: Record<string, unknown> | null): OperatorNote[] {
+  if (!result || !name?.endsWith('_robot_memory')) return []
+  const entries = Array.isArray(result.memories) ? result.memories : [result.memory]
+  return entries.filter(item => item?.visual_refs)
+}
+
+export function ToolActivityGroup({ messages, active, awaiting, now, onSelectModel, onOpenConnections, onReference }: ToolActions & {
+  messages: ConversationMessage[]; active: boolean; awaiting: string[]; now?: number
 }) {
   messages = messages.filter((message, index) => {
     if (message.kind !== 'tool_start') return true
@@ -107,12 +123,13 @@ export function ToolActivityGroup({ messages, active, awaiting, now, onSelectMod
       else if (started) startedCount += 1
       else completedCount += 1
       keepVisible ||= message.kind === 'web_search' || message.kind === 'web_extract' || result?.confirmation_required === true
+      keepVisible ||= result?.source === 'search_plan' || sightingNotes(message.kind, result).length > 0
       // Errors and map-preview actions remain visible without opening the history.
-      keepVisible ||= message.metadata?.status === 'failed' || Boolean(result?.observation_view || result?.camera_view || result?.map_view || result?.error || result?.preview_request || result?.sensor || result?.sensors || message.kind === 'get_model_connections') || result?.success === false || result?.ok === false || result?.accepted === false || (typeof result?.exit_code === 'number' && result.exit_code !== 0)
+      keepVisible ||= message.metadata?.status === 'failed' || Boolean(result?.observation_view || result?.camera_view || result?.map_view || result?.error || result?.preview_request || result?.sensor || result?.sensors || result?.source === 'visual_history' || message.kind === 'get_model_connections') || result?.success === false || result?.ok === false || result?.accepted === false || (typeof result?.exit_code === 'number' && result.exit_code !== 0)
     } catch { names.add(message.kind ?? '工具') }
   }
   const rows = <ol className={styles.toolSteps} aria-label="执行步骤">{messages.map(message => <li key={message.id} className={styles.toolStep}>
-    <ToolActivity message={message} active={active} onSelectModel={onSelectModel} onOpenConnections={onOpenConnections} now={now} awaiting={awaiting} />
+    <ToolActivity message={message} active={active} onSelectModel={onSelectModel} onOpenConnections={onOpenConnections} onReference={onReference} now={now} awaiting={awaiting} />
   </li>)}</ol>
   if (keepVisible) return rows
   const summaryStatus = failedCount > 0 ? `${failedCount} 个失败` : runningCount > 0 ? `${runningCount} 个进行中`
@@ -129,10 +146,21 @@ export function ToolActivityGroup({ messages, active, awaiting, now, onSelectMod
   </details>
 }
 
-export function ToolActivity({ message, active = true, awaiting = [], now, onSelectModel, onOpenConnections }: { message: ConversationMessage; active?: boolean; awaiting?: string[]; now?: number; onSelectModel?: (model: string) => void; onOpenConnections?: (provider?: string) => void }) {
+export function ToolActivity({ message, active = true, awaiting = [], now, onSelectModel, onOpenConnections, onReference }: ToolActions & {
+  message: ConversationMessage; active?: boolean; awaiting?: string[]; now?: number
+}) {
   const [expanded, setExpanded] = useState(false)
   const [enlarged, setEnlarged] = useState(false)
   const [copyState, setCopyState] = useState('')
+  const [comparison, setComparison] = useState<Record<string, unknown>>()
+  const compare = async (pair: SightingPair) => {
+    setComparison({ loading: true })
+    try {
+      setComparison(await compareSightings(pair))
+    } catch {
+      setComparison({ error: true })
+    }
+  }
   const [liveTick, setLiveTick] = useState<{ key: string; ms: number }>({ key: '', ms: 0 })
   const toggle = useRef<HTMLButtonElement>(null)
   useEffect(() => {
@@ -189,6 +217,12 @@ export function ToolActivity({ message, active = true, awaiting = [], now, onSel
   const codexTerminal = Boolean(codexCommand || codexOutput) || codexItem?.type === 'commandExecution'
   const observationView = name === 'view_robot_card' && ['robot', 'joints', 'imu', 'navigation'].includes(String(result.observation_view)) ? result.observation_view as ObservationView : null
   const cameraView = name === 'view_live_camera' && (result.camera_view as { source?: unknown } | undefined)?.source === 'robot'
+  const cite = onReference && ((text: string, quote?: string) =>
+    onReference(text, quote ? { messageId: message.id, quote } : undefined))
+  const memoryView = name === 'query_memory' && result.source === 'visual_history'
+    && (result.timeline === true || result.candidates === true || Boolean(result.indexing || result.image_data_url))
+  const searchPlan = name === 'plan_search' && result.source === 'search_plan'
+  const notes = sightingNotes(name, result)
   const followSelection = name === 'follow_person' && result.accepted === true && result.confirmation_required === true
     && typeof result.follow_task_id === 'string' && typeof result.product_session_id === 'string'
     ? { follow_task_id: result.follow_task_id, product_session_id: result.product_session_id } : null
@@ -198,7 +232,7 @@ export function ToolActivity({ message, active = true, awaiting = [], now, onSel
   const computerView = result.computer_view && typeof result.computer_view === 'object' && !Array.isArray(result.computer_view)
     ? result.computer_view as Record<string, unknown> : null
   const hasResultCard = Boolean(computerView) || (!started && !failed && (result.sensor != null || result.sensors != null
-    || observationView || cameraView || followSelection || mapView || name === 'list_saved_maps' && Array.isArray(result.maps)
+    || observationView || cameraView || memoryView || searchPlan || notes.length > 0 || followSelection || mapView || name === 'list_saved_maps' && Array.isArray(result.maps)
     || (name === 'web_search' || name === 'web_extract') && Array.isArray(result.sources)
     || usage || codexPlan || codexFileChange || codexTerminal))
 
@@ -243,9 +277,21 @@ export function ToolActivity({ message, active = true, awaiting = [], now, onSel
       error={typeof computerView.error === 'string' ? computerView.error : typeof reason === 'string' ? reason : undefined}
     />}
     {cameraView && <LiveCameraCard />}
+    {searchPlan && <SearchPlanCard result={result} lookup={reviewMemory} onReference={cite}
+      onCompare={comparison?.loading ? undefined : compare} />}
+    {notes.map(note => <SightingNote key={note.id} note={note} onReference={cite} />)}
     {followSelection && <FollowSelectionCard key={followSelection.follow_task_id} task={followSelection} />}
     {mapView && <SavedMapCard key={mapView.name} name={mapView.name} />}
-    {!started && !failed && (result.sensor != null || result.sensors != null) && <SensorResult result={result} />}
+    {!started && !failed && (memoryView || result.sensor != null || result.sensors != null) && (
+      memoryView ? <MemoryTimeline result={result} lookup={reviewMemory} onReference={cite}
+        onCompare={comparison?.loading ? undefined : compare}
+        renderHistory={photo => <SensorResult result={result} memoryImage={photo} />} /> : <SensorResult result={result} />
+    )}
+    {comparison && <div aria-live="polite">
+      {comparison.source === 'search_plan'
+        ? <SearchPlanCard result={comparison} lookup={reviewMemory} onReference={cite} />
+        : <p>{comparison.loading ? '正在核对两次目击…' : '当前无法核对这两次目击。请检查照片和地图版本。'}</p>}
+    </div>}
     {name === 'list_saved_maps' && !started && !failed && Array.isArray(result.maps) && <SavedMapsResult maps={result.maps} />}
     {(name === 'web_search' || name === 'web_extract') && !started && !failed && Array.isArray(result.sources)
       && <WebSources sources={result.sources} extracted={name === 'web_extract'} />}

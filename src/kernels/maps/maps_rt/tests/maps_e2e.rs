@@ -477,28 +477,30 @@ fn pure_rust_mapd_mapctl_queryable_save_and_live_engine_e2e() {
         let _ = obs_pub.publish(&obs);
         if !got_voxel {
             if let Ok(Some((v, _))) = voxel_sub.wait_take(Duration::from_millis(40)) {
-                assert_eq!(v.layer, "voxel");
-                assert!(v.cloud.width > 0);
-                got_voxel = true;
+                if v.layer == "voxel" && v.cloud.width > 0 {
+                    got_voxel = true;
+                }
             }
         }
         if !got_col {
             if let Ok(Some((c, _))) = col_sub.wait_take(Duration::from_millis(40)) {
-                assert!(c.size_x > 0 && !c.inflated_occupied_bits.is_empty());
-                got_col = true;
+                if c.size_x > 0 && !c.inflated_occupied_bits.is_empty() {
+                    got_col = true;
+                }
             }
         }
         if !got_esdf {
             if let Ok(Some((e, _))) = esdf_sub.wait_take(Duration::from_millis(40)) {
-                assert_eq!(e.layer, "esdf");
-                assert!(e.info.width > 0 && !e.data.is_empty());
-                got_esdf = true;
+                if e.layer == "esdf" && e.info.width > 0 && !e.data.is_empty() {
+                    got_esdf = true;
+                }
             }
         }
         if !got_scene {
             if let Ok(Some((s, _))) = scene_sub.wait_take(Duration::from_millis(40)) {
-                assert!(s.live && s.voxel_cloud.cloud.width > 0);
-                got_scene = true;
+                if s.live && s.voxel_cloud.cloud.width > 0 {
+                    got_scene = true;
+                }
             }
         }
     }

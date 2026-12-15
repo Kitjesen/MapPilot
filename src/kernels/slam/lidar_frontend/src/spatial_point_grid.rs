@@ -14,7 +14,7 @@ use crate::ikd_map::FastHashMap;
 const BUCKET_SIZE: f32 = 1.0;
 const INV_BUCKET_SIZE: f32 = 1.0 / BUCKET_SIZE;
 const POINT_DELETE_EPS: f32 = 1.0e-6;
-const MAX_SHELL_RADIUS: i32 = 3;
+const MAX_SHELL_RADIUS: i32 = 4;
 const KEY_BIAS: i64 = 1 << 20;
 const KEY_LIMIT: i64 = 1 << 21;
 const KEY_MASK: u64 = (1u64 << 21) - 1;
@@ -643,6 +643,22 @@ impl SpatialPointGrid {
             }
         };
 
+        // O(1) bounding-envelope reject for out-of-range queries.
+        if max_dist.is_finite() {
+            let ex = (self.min_key[0] as f32 * BUCKET_SIZE - query[0])
+                .max(0.0)
+                .max(query[0] - (self.max_key[0] + 1) as f32 * BUCKET_SIZE) as f64;
+            let ey = (self.min_key[1] as f32 * BUCKET_SIZE - query[1])
+                .max(0.0)
+                .max(query[1] - (self.max_key[1] + 1) as f32 * BUCKET_SIZE) as f64;
+            let ez = (self.min_key[2] as f32 * BUCKET_SIZE - query[2])
+                .max(0.0)
+                .max(query[2] - (self.max_key[2] + 1) as f32 * BUCKET_SIZE) as f64;
+            if ex * ex + ey * ey + ez * ez > max_d2_f64 {
+                return 0;
+            }
+        }
+
         let qk = bucket_key(query[0], query[1], query[2]);
         if let Some(home) = self.get_bucket(qk) {
             consider_bucket(home, &mut found, out_pts, out_d2);
@@ -658,9 +674,9 @@ impl SpatialPointGrid {
         }
 
         let max_r_by_dist = if max_dist.is_finite() {
-            (max_dist * (INV_BUCKET_SIZE as f64))
-                .ceil()
-                .min(MAX_SHELL_RADIUS as f64) as i32
+            ((max_dist * (INV_BUCKET_SIZE as f64)).floor() as i32)
+                .saturating_add(1)
+                .clamp(1, MAX_SHELL_RADIUS)
         } else {
             MAX_SHELL_RADIUS
         };
@@ -949,6 +965,22 @@ impl SpatialPointGrid {
             }
         };
 
+        // O(1) bounding-envelope reject for out-of-range queries.
+        if max_dist.is_finite() {
+            let ex = (self.min_key[0] as f32 * BUCKET_SIZE - qx)
+                .max(0.0)
+                .max(qx - (self.max_key[0] + 1) as f32 * BUCKET_SIZE) as f64;
+            let ey = (self.min_key[1] as f32 * BUCKET_SIZE - qy)
+                .max(0.0)
+                .max(qy - (self.max_key[1] + 1) as f32 * BUCKET_SIZE) as f64;
+            let ez = (self.min_key[2] as f32 * BUCKET_SIZE - qz)
+                .max(0.0)
+                .max(qz - (self.max_key[2] + 1) as f32 * BUCKET_SIZE) as f64;
+            if ex * ex + ey * ey + ez * ez > max_d2_f64 {
+                return 0;
+            }
+        }
+
         let qk = bucket_key(qx, qy, qz);
         if let Some(home) = self.get_bucket(qk) {
             consider_bucket(home, &mut found, &mut top_d2, &mut top_bkt, &mut top_idx);
@@ -1085,9 +1117,9 @@ impl SpatialPointGrid {
 
         if in_envelope && !handled_by_aabb {
             let max_r_by_dist = if max_dist.is_finite() {
-                (max_dist * (INV_BUCKET_SIZE as f64))
-                    .ceil()
-                    .min(MAX_SHELL_RADIUS as f64) as i32
+                ((max_dist * (INV_BUCKET_SIZE as f64)).floor() as i32)
+                    .saturating_add(1)
+                    .clamp(1, MAX_SHELL_RADIUS)
             } else {
                 MAX_SHELL_RADIUS
             };

@@ -82,7 +82,7 @@ GoalTargetType = Literal[
 class GoalRequest(BaseModel):
     x: float
     y: float
-    z: float = 0.0
+    z: float | None = None
     yaw: float | None = None
     frame_id: MapFrameId = GATEWAY_MAP_FRAME_ID
     instruction: str | None = None
@@ -109,7 +109,7 @@ class GoalRequest(BaseModel):
 class ClickNavRequest(BaseModel):
     x: float
     y: float
-    z: float = 0.0
+    z: float | None = None
     yaw: float | None = None
     frame_id: MapFrameId = GATEWAY_MAP_FRAME_ID
     source: GoalSource = "map_click"
@@ -137,16 +137,16 @@ class PlanPreviewRequest(BaseModel):
 
     x: float
     y: float
-    z: float = 0.0
+    z: float | None = None
     frame_id: MapFrameId = GATEWAY_MAP_FRAME_ID
     acceptance_radius_m: float | None = Field(default=None, gt=0, le=20)
 
     @field_validator("x", "y", "z")
     @classmethod
-    def finite(cls, v: float) -> float:
+    def finite(cls, v: float | None) -> float | None:
         import math
 
-        if not math.isfinite(v):
+        if v is not None and not math.isfinite(v):
             raise ValueError("must be finite")
         return v
 

@@ -552,8 +552,25 @@ pub enum ParsedDataPacket {
     },
 }
 
-/// Decodes a Livox SDK2 Ethernet data packet (IMU or CartesianHigh/Low/Spherical points).
-pub fn parse_ethernet_packet(dev_type: u8, buf: &[u8]) -> Option<ParsedDataPacket> {
+/// Zero-allocation borrowed view returned by [`parse_ethernet_packet_into`].
+#[derive(Debug, PartialEq)]
+pub enum ParsedDataRef<'a> {
+    Imu {
+        header: EthernetPacketHeader,
+        sample: ImuSample,
+    },
+    Points {
+        header: EthernetPacketHeader,
+        points: &'a [LidarPoint],
+    },
+}
+
+/// Decodes a Livox SDK2 Ethernet data packet reusing `scratch` (zero heap allocations per UDP packet).
+pub fn parse_ethernet_packet_into<'a>(
+    dev_type: u8,
+    buf: &[u8],
+    scratch: &'a mut Vec<LidarPoint>,
+) -> Option<ParsedDataRef<'a>> {
     let header = EthernetPacketHeader::decode(buf)?;
     let payload = &buf[ETH_HEADER_LEN..];
     match header.data_type {
@@ -562,14 +579,15 @@ pub fn parse_ethernet_packet(dev_type: u8, buf: &[u8]) -> Option<ParsedDataPacke
                 return None;
             }
             let sample = ImuSample::decode_le(payload)?;
-            Some(ParsedDataPacket::Imu { header, sample })
+            Some(ParsedDataRef::Imu { header, sample })
         }
         DATA_TYPE_CARTESIAN_HIGH => {
+            scratch.clear();
             let count = header.dot_num as usize;
             if count == 0 {
-                return Some(ParsedDataPacket::Points {
+                return Some(ParsedDataRef::Points {
                     header,
-                    points: Vec::new(),
+                    points: scratch.as_slice(),
                 });
             }
             let needed = count.checked_mul(CARTESIAN_HIGH_POINT_BYTES)?;
@@ -578,18 +596,20 @@ pub fn parse_ethernet_packet(dev_type: u8, buf: &[u8]) -> Option<ParsedDataPacke
             }
             let line_count = line_count_for_device(dev_type) as usize;
             let interval_ns = (header.time_interval as u32).saturating_mul(100) / (count as u32);
-            let mut points = Vec::with_capacity(count);
-            for i in 0..count {
-                let off = i * CARTESIAN_HIGH_POINT_BYTES;
-                let x = i32::from_le_bytes(payload[off..off + 4].try_into().unwrap());
-                let y = i32::from_le_bytes(payload[off + 4..off + 8].try_into().unwrap());
-                let z = i32::from_le_bytes(payload[off + 8..off + 12].try_into().unwrap());
-                let reflectivity = payload[off + 12];
-                let tag = payload[off + 13];
-                points.push(LidarPoint {
-                    x: x as f32 / 1000.0,
-                    y: y as f32 / 1000.0,
-                    z: z as f32 / 1000.0,
+            scratch.reserve(count);
+            for (i, chunk) in payload[..needed]
+                .chunks_exact(CARTESIAN_HIGH_POINT_BYTES)
+                .enumerate()
+            {
+                let x = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let y = i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                let z = i32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+                let reflectivity = chunk[12];
+                let tag = chunk[13];
+                scratch.push(LidarPoint {
+                    x: x as f32 * 0.001,
+                    y: y as f32 * 0.001,
+                    z: z as f32 * 0.001,
                     intensity: reflectivity as f32,
                     offset_time_ns: (i as u32).saturating_mul(interval_ns),
                     tag,
@@ -597,14 +617,18 @@ pub fn parse_ethernet_packet(dev_type: u8, buf: &[u8]) -> Option<ParsedDataPacke
                     flags: 0,
                 });
             }
-            Some(ParsedDataPacket::Points { header, points })
+            Some(ParsedDataRef::Points {
+                header,
+                points: scratch.as_slice(),
+            })
         }
         DATA_TYPE_CARTESIAN_LOW => {
+            scratch.clear();
             let count = header.dot_num as usize;
             if count == 0 {
-                return Some(ParsedDataPacket::Points {
+                return Some(ParsedDataRef::Points {
                     header,
-                    points: Vec::new(),
+                    points: scratch.as_slice(),
                 });
             }
             let needed = count.checked_mul(CARTESIAN_LOW_POINT_BYTES)?;
@@ -613,18 +637,20 @@ pub fn parse_ethernet_packet(dev_type: u8, buf: &[u8]) -> Option<ParsedDataPacke
             }
             let line_count = line_count_for_device(dev_type) as usize;
             let interval_ns = (header.time_interval as u32).saturating_mul(100) / (count as u32);
-            let mut points = Vec::with_capacity(count);
-            for i in 0..count {
-                let off = i * CARTESIAN_LOW_POINT_BYTES;
-                let x = i16::from_le_bytes(payload[off..off + 2].try_into().unwrap());
-                let y = i16::from_le_bytes(payload[off + 2..off + 4].try_into().unwrap());
-                let z = i16::from_le_bytes(payload[off + 4..off + 6].try_into().unwrap());
-                let reflectivity = payload[off + 6];
-                let tag = payload[off + 7];
-                points.push(LidarPoint {
-                    x: x as f32 / 100.0,
-                    y: y as f32 / 100.0,
-                    z: z as f32 / 100.0,
+            scratch.reserve(count);
+            for (i, chunk) in payload[..needed]
+                .chunks_exact(CARTESIAN_LOW_POINT_BYTES)
+                .enumerate()
+            {
+                let x = i16::from_le_bytes([chunk[0], chunk[1]]);
+                let y = i16::from_le_bytes([chunk[2], chunk[3]]);
+                let z = i16::from_le_bytes([chunk[4], chunk[5]]);
+                let reflectivity = chunk[6];
+                let tag = chunk[7];
+                scratch.push(LidarPoint {
+                    x: x as f32 * 0.01,
+                    y: y as f32 * 0.01,
+                    z: z as f32 * 0.01,
                     intensity: reflectivity as f32,
                     offset_time_ns: (i as u32).saturating_mul(interval_ns),
                     tag,
@@ -632,14 +658,18 @@ pub fn parse_ethernet_packet(dev_type: u8, buf: &[u8]) -> Option<ParsedDataPacke
                     flags: 0,
                 });
             }
-            Some(ParsedDataPacket::Points { header, points })
+            Some(ParsedDataRef::Points {
+                header,
+                points: scratch.as_slice(),
+            })
         }
         DATA_TYPE_SPHERICAL => {
+            scratch.clear();
             let count = header.dot_num as usize;
             if count == 0 {
-                return Some(ParsedDataPacket::Points {
+                return Some(ParsedDataRef::Points {
                     header,
-                    points: Vec::new(),
+                    points: scratch.as_slice(),
                 });
             }
             let needed = count.checked_mul(SPHERICAL_POINT_BYTES)?;
@@ -648,21 +678,24 @@ pub fn parse_ethernet_packet(dev_type: u8, buf: &[u8]) -> Option<ParsedDataPacke
             }
             let line_count = line_count_for_device(dev_type) as usize;
             let interval_ns = (header.time_interval as u32).saturating_mul(100) / (count as u32);
-            let mut points = Vec::with_capacity(count);
-            for i in 0..count {
-                let off = i * SPHERICAL_POINT_BYTES;
-                let depth = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap());
-                let theta_centideg = u16::from_le_bytes(payload[off + 4..off + 6].try_into().unwrap());
-                let phi_centideg = u16::from_le_bytes(payload[off + 6..off + 8].try_into().unwrap());
-                let reflectivity = payload[off + 8];
-                let tag = payload[off + 9];
-                let radius = depth as f32 / 1000.0;
-                let theta = theta_centideg as f32 / 100.0 / 180.0 * PI;
-                let phi = phi_centideg as f32 / 100.0 / 180.0 * PI;
-                points.push(LidarPoint {
-                    x: radius * theta.sin() * phi.cos(),
-                    y: radius * theta.sin() * phi.sin(),
-                    z: radius * theta.cos(),
+            scratch.reserve(count);
+            const CENTIDEG_TO_RAD: f32 = PI / 18_000.0;
+            for (i, chunk) in payload[..needed]
+                .chunks_exact(SPHERICAL_POINT_BYTES)
+                .enumerate()
+            {
+                let depth = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let theta_centideg = u16::from_le_bytes([chunk[4], chunk[5]]);
+                let phi_centideg = u16::from_le_bytes([chunk[6], chunk[7]]);
+                let reflectivity = chunk[8];
+                let tag = chunk[9];
+                let radius = depth as f32 * 0.001;
+                let (sin_theta, cos_theta) = (theta_centideg as f32 * CENTIDEG_TO_RAD).sin_cos();
+                let (sin_phi, cos_phi) = (phi_centideg as f32 * CENTIDEG_TO_RAD).sin_cos();
+                scratch.push(LidarPoint {
+                    x: radius * sin_theta * cos_phi,
+                    y: radius * sin_theta * sin_phi,
+                    z: radius * cos_theta,
                     intensity: reflectivity as f32,
                     offset_time_ns: (i as u32).saturating_mul(interval_ns),
                     tag,
@@ -670,9 +703,21 @@ pub fn parse_ethernet_packet(dev_type: u8, buf: &[u8]) -> Option<ParsedDataPacke
                     flags: 0,
                 });
             }
-            Some(ParsedDataPacket::Points { header, points })
+            Some(ParsedDataRef::Points {
+                header,
+                points: scratch.as_slice(),
+            })
         }
         _ => None,
+    }
+}
+
+/// Decodes a Livox SDK2 Ethernet data packet (IMU or CartesianHigh/Low/Spherical points).
+pub fn parse_ethernet_packet(dev_type: u8, buf: &[u8]) -> Option<ParsedDataPacket> {
+    let mut points = Vec::new();
+    match parse_ethernet_packet_into(dev_type, buf, &mut points)? {
+        ParsedDataRef::Imu { header, sample } => Some(ParsedDataPacket::Imu { header, sample }),
+        ParsedDataRef::Points { header, .. } => Some(ParsedDataPacket::Points { header, points }),
     }
 }
 
@@ -940,5 +985,53 @@ mod tests {
 
         // Truncated packet is rejected safely.
         assert!(parse_ethernet_packet(DEV_TYPE_MID360, &high_pkt[..40]).is_none());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_lane2_livox() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let dot_num = 96usize;
+        let mut payload = Vec::with_capacity(dot_num * CARTESIAN_HIGH_POINT_BYTES);
+        for i in 0..dot_num {
+            payload.extend_from_slice(&((i as i32 * 50 + 1000).to_le_bytes()));
+            payload.extend_from_slice(&((i as i32 * -30).to_le_bytes()));
+            payload.extend_from_slice(&((i as i32 * 10 + 500).to_le_bytes()));
+            payload.push((i & 0xff) as u8);
+            payload.push(0);
+        }
+        let pkt = encode_ethernet_packet(
+            EthernetPacketHeader {
+                version: 0,
+                length: 0,
+                time_interval: 5000,
+                dot_num: dot_num as u16,
+                udp_cnt: 1,
+                frame_cnt: 0,
+                data_type: DATA_TYPE_CARTESIAN_HIGH,
+                time_type: TIME_TYPE_PTP,
+                crc32: 0,
+                timestamp_ns: 1_000_000_000,
+            },
+            &payload,
+        );
+        // 2,000 packets = 192,000 points (~1 s of MID-360 traffic) via zero-alloc scratch reuse.
+        let mut scratch = Vec::with_capacity(dot_num);
+        let t0 = Instant::now();
+        for _ in 0..20 {
+            let mut total_pts = 0usize;
+            for _ in 0..2_000 {
+                if let Some(ParsedDataRef::Points { points, .. }) =
+                    parse_ethernet_packet_into(DEV_TYPE_MID360, &pkt, &mut scratch)
+                {
+                    total_pts += points.len();
+                }
+            }
+            black_box(total_pts);
+        }
+        let batch_ms = t0.elapsed().as_secs_f64() * 1e3 / 20.0;
+        println!("[LANE2_BENCH livox_lidar] parse_2000pkt_192k_pts={batch_ms:.3}ms");
     }
 }

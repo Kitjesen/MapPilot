@@ -78,7 +78,7 @@ export function Topbar(props: TopbarProps) {
   const mapInfoMenu = useRef<HTMLDetailsElement>(null)
   const closeSettings = useCallback(() => { setSettingsOpen(false) }, [setSettingsOpen])
   const observe = isObservationMode()
-  const activeMap = sseState.session?.active_map?.trim() || null
+  const activeMap = (props.modeSnapshot?.active_map ?? sseState.mode?.active_map ?? sseState.session?.active_map)?.trim() || null
   const mapLabel = shortMapLabel(activeMap) ?? text(locale, 'No active map', '未激活地图')
   const localizationState = mapLocalizationState(sseState, props.localNowS)
   const relocProgress = readRelocalizationProgress(sseState, props.localNowS)
