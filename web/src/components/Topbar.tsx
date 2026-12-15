@@ -199,6 +199,17 @@ export function Topbar(props: TopbarProps) {
 
   const dockPosition = clampPosition(position.x, position.y)
   const dockStyle = { left: dockPosition.x, top: dockPosition.y }
+  const settingsButton = (
+    <button type="button" data-settings className={styles.iconButton}
+      aria-label={text(locale, 'Settings', '设置')} title={text(locale, 'Settings', '设置')}
+      aria-haspopup="dialog" aria-expanded={settingsOpen}
+      onClick={() => {
+        setSettingsTarget(prev => ({ section: 'general', logsOpen: false, nonce: prev.nonce + 1 }))
+        setSettingsOpen(true)
+      }}>
+      <Settings size={19} strokeWidth={1.8} aria-hidden="true" />
+    </button>
+  )
 
   useEffect(() => {
     const dock = dockRef.current
@@ -209,7 +220,9 @@ export function Topbar(props: TopbarProps) {
     const enter = (event: PointerEvent) => {
       if (event.pointerType !== 'mouse') return
       clear()
-      opening = setTimeout(() => { if (!dragRef.current) setCollapsed(false) }, 220)
+      opening = setTimeout(() => {
+        if (!dragRef.current && !dock.querySelector('[data-settings]:hover')) setCollapsed(false)
+      }, 220)
     }
     const leave = (event: PointerEvent) => {
       if (event.pointerType !== 'mouse') return
@@ -259,18 +272,20 @@ export function Topbar(props: TopbarProps) {
           }}>
           <LingTuMark className={styles.compactMark} size={24} />
           <span className={styles.compactIdentity}>
-            <span className={styles.compactTitleRow} aria-hidden="true">
+            <span className={styles.compactMapName} aria-hidden="true">{compactTitle}</span>
+            <span className={styles.compactTitleRow}>
               <span className={styles.compactLocDot} data-state={sseState.connected ? (relocalizing ? 'relocalizing' : localizationState) : 'offline'} />
-              <span className={styles.compactMapName}>{compactTitle}</span>
-              {!observe && activeMap && <span className={styles.compactLocMeta}>{localizationLabel}</span>}
-              {controlBadge && (
-                <span className={styles.controlBadge} data-owner={controlBadge.owner}>{controlBadge.label}</span>
-              )}
+              {connectionNotice
+                ? <span id="operator-connection-notice" className={styles.compactConnection} role="status">{connectionNotice}</span>
+                : <span className={styles.compactLocMeta}>{!observe && activeMap ? localizationLabel : connectionLabel}</span>}
             </span>
-            {connectionNotice && <span id="operator-connection-notice" className={styles.compactConnection} role="status">{connectionNotice}</span>}
           </span>
-          <ChevronDown className={styles.compactChevron} size={18} aria-hidden="true" />
+          {controlBadge && (
+            <span className={styles.controlBadge} data-owner={controlBadge.owner}>{controlBadge.label}</span>
+          )}
+          <ChevronDown className={styles.compactChevron} size={15} aria-hidden="true" />
         </button>
+        {collapsed && settingsButton}
         <div className={styles.dockContent}>
           <span className={styles.dragHandle} data-dock-drag title={text(locale, 'Drag controls', '拖动操作坞')} aria-hidden="true">
             <GripVertical size={13} />
@@ -336,14 +351,7 @@ export function Topbar(props: TopbarProps) {
                 {controlBadge.label}
               </span>
             )}
-            <button className={styles.iconButton} aria-label={text(locale, 'Settings', '设置')}
-              aria-expanded={settingsOpen} onClick={() => {
-                if (settingsOpen) closeSettings()
-                else {
-                  setSettingsTarget(prev => ({ section: 'general', logsOpen: false, nonce: prev.nonce + 1 }))
-                  setSettingsOpen(true)
-                }
-              }}><Settings size={18} strokeWidth={1.7} /></button>
+            {!collapsed && settingsButton}
             <button className={styles.iconButton} aria-label={text(locale, 'Collapse controls', '收起操作坞')}
               title={text(locale, 'Collapse controls', '收起操作坞')}
               onClick={() => setCollapsed(true)}><ChevronUp size={18} strokeWidth={1.7} /></button>

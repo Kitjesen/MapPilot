@@ -9,9 +9,10 @@
   min-height: 44px;
   padding: 4px;
   border: 0;
+  --hud-radius: 24px;
   border-radius: var(--hud-radius);
   background: var(--hud-surface);
-  backdrop-filter: blur(26px) saturate(165%);
+  backdrop-filter: blur(var(--hud-blur)) saturate(145%);
   box-shadow: var(--hud-shadow);
   color: var(--hud-fg);
   transition: border-radius var(--duration-ui) var(--ease-out), box-shadow var(--duration-ui) var(--ease-out), background-color var(--duration-ui) var(--ease-out);
@@ -41,8 +42,6 @@
 
   .topbar:not(.collapsed) .sceneActionsSlot:not(:empty) {
     flex: 1 0 100%;
-    border-left: 0;
-    border-top: 1px solid var(--hud-sep);
     margin-left: 0;
     padding: 6px 4px 2px;
   }
@@ -67,8 +66,6 @@
 
   .topbar:not(.collapsed) .sceneActionsSlot:not(:empty) {
     flex: 1 0 100%;
-    border-left: 0;
-    border-top: 1px solid var(--hud-sep);
     margin-left: 0;
     padding: 6px 4px 2px;
   }
@@ -106,7 +103,6 @@
 }
 
 .sceneActionsSlot:not(:empty) {
-  border-left: 1px solid var(--hud-sep);
   margin-left: 2px;
   padding-left: 10px;
 }
@@ -372,7 +368,7 @@
   width: 36px;
   height: 36px;
   border: 0;
-  border-radius: 8px;
+  border-radius: 50%;
   background: transparent;
   color: var(--hud-muted);
   cursor: pointer;
@@ -394,9 +390,9 @@
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  padding: 2px 7px;
+  padding: 4px 9px;
   border-radius: 999px;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   line-height: 1.3;
   white-space: nowrap;
@@ -421,8 +417,8 @@
 }
 
 .controlBadge[data-owner='autonomy'] {
-  background: var(--hud-selection);
-  color: var(--hud-selected);
+  background: var(--control-bg);
+  color: var(--hud-fg);
 }
 
 .collapsed {
@@ -432,22 +428,21 @@
   padding: 4px;
   border: 0;
   border-radius: var(--hud-radius);
-  background: var(--hud-surface);
-  backdrop-filter: blur(26px) saturate(165%);
-  box-shadow: var(--hud-shadow);
+  background: var(--hud-material);
+  gap: 2px;
   overflow: visible;
 }
 
 .collapseButton {
   display: none;
   align-items: center;
-  width: 100%;
+  flex: 1 1 auto;
   height: 40px;
   min-width: 0;
   gap: 10px;
-  padding: 0 12px;
+  padding: 0 4px 0 10px;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--r-full);
   background: transparent;
   color: var(--hud-fg);
   font: inherit;
@@ -455,15 +450,28 @@
   touch-action: none;
 }
 
+.collapsed > .iconButton {
+  width: 40px;
+  height: 40px;
+  background: var(--control-bg);
+  color: var(--hud-fg);
+}
+
+.collapsed > .iconButton:hover { background: var(--control-hover); }
+
 .compactMark {
   flex: 0 0 auto;
-  color: var(--hud-selected);
+  color: var(--hud-action);
 }
 
 .compactIdentity {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  flex: 1;
+  justify-content: center;
+  gap: 1px;
+  line-height: 1.2;
   text-align: left;
 }
 
@@ -479,7 +487,7 @@
 .compactTitleRow {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 5px;
   min-width: 0;
 }
 
@@ -507,10 +515,12 @@
 }
 
 .compactLocMeta {
-  flex: 0 0 auto;
-  padding-left: 3px;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--hud-muted);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
 }
@@ -523,15 +533,15 @@
   white-space: nowrap;
   color: var(--hud-fg);
   font-size: 15px;
-  line-height: 1.35;
-  font-weight: 550;
+  line-height: 1.2;
+  font-weight: 620;
   letter-spacing: -.01em;
   text-align: left;
 }
 
 .compactChevron {
   flex: 0 0 auto;
-  color: var(--hud-muted);
+  color: var(--hud-dim);
 }
 
 .mapContext {
@@ -543,8 +553,8 @@
   overflow-y: auto;
   padding: 18px;
   border: 0;
-  border-radius: var(--hud-radius);
-  background: var(--hud-surface-elevated);
+  border-radius: 22px;
+  background: var(--hud-material);
   backdrop-filter: blur(26px) saturate(165%);
   color: var(--hud-fg);
   box-shadow: var(--hud-shadow);
@@ -675,8 +685,8 @@
   padding: 0 8px;
   white-space: nowrap;
   border: 0;
-  border-radius: var(--hud-radius);
-  background: #bd2336;
+  border-radius: var(--r-full);
+  background: #d32030;
   color: #fff;
   font: 600 15px/1 var(--font-ui);
   box-shadow: var(--hud-shadow);
@@ -692,6 +702,16 @@
 .emergencyStop:focus-visible {
   outline: 2px solid var(--hud-fg);
   outline-offset: 3px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .iconButton, .collapseButton, .emergencyStop {
+    transition: background-color 160ms ease, scale 220ms var(--ease-settle);
+  }
+  .iconButton:active, .emergencyStop:active, .collapseButton:active {
+    scale: .955;
+    transition-duration: 75ms;
+  }
 }
 
 .emergencyStop:hover {
@@ -747,7 +767,10 @@
 }
 
 @media (min-width: 1200px) {
-  .collapsed { max-width: min(420px, calc(50vw - 226px)); }
+  .collapsed {
+    min-width: 288px;
+    max-width: min(420px, calc(50vw - 226px));
+  }
 }
 
 @media (max-width: 700px) {
@@ -843,6 +866,10 @@
 
   .connectionTrigger,
   .controlBadge { padding-inline: 4px; }
+  .controlBadge { font-size: 11.5px; }
+  .collapsed > .iconButton { width: 44px; height: 44px; }
+  .collapsed .collapseButton { height: 44px; gap: 7px; }
+  .collapsed .controlBadge { padding-inline: 7px; }
 
   .right { gap: 1px; }
 }
