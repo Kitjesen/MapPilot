@@ -157,10 +157,10 @@ impl NavdRuntime {
             (
                 g.task_id.clone(),
                 g.request_id.clone(),
-                g.goal_xyz,
+                g.requested_goal_xyz,
                 g.goal_yaw,
                 g.align_terminal_yaw,
-                g.acceptance_radius_m,
+                g.requested_acceptance_radius_m,
             )
         }) else {
             return;
@@ -192,7 +192,7 @@ impl NavdRuntime {
                 identity: self.map_identity(),
                 start: mls_pose(pos, yaw),
                 goal: mls_pose(goal_xyz, goal_yaw),
-                options: self.cfg.octo_options,
+                options: self.octo_options_for_radius(radius),
                 no_go: self.geofence.mls_no_go_regions(),
                 temporary_overlay: overlay,
                 live_obstacles: self.live_obstacle_columns_for_plan(),
@@ -391,7 +391,7 @@ impl NavdRuntime {
                 identity: self.map_identity(),
                 start: mls_pose(start_pos, start_yaw),
                 goal: mls_pose(goal_xyz, goal_yaw),
-                options: self.cfg.octo_options,
+                options: self.octo_options_for_radius(radius),
                 no_go: self.geofence.mls_no_go_regions(),
                 temporary_overlay: TemporaryOverlay::default(),
                 live_obstacles: self.live_obstacle_columns_for_plan(),
@@ -421,9 +421,11 @@ impl NavdRuntime {
                 goal_epoch,
                 plan_job_id,
                 goal_xyz,
+                requested_goal_xyz: goal_xyz,
                 goal_yaw,
                 align_terminal_yaw,
                 acceptance_radius_m: radius,
+                requested_acceptance_radius_m: radius,
                 max_speed_mps: goal_speed_limit,
                 paused: false,
                 planning: true,
@@ -636,9 +638,11 @@ impl NavdRuntime {
                 goal_epoch,
                 plan_job_id,
                 goal_xyz,
+                requested_goal_xyz: goal_xyz,
                 goal_yaw,
                 align_terminal_yaw,
                 acceptance_radius_m: radius,
+                requested_acceptance_radius_m: radius,
                 max_speed_mps: goal_speed_limit,
                 paused: false,
                 planning: false,
@@ -1129,13 +1133,13 @@ impl NavdRuntime {
                                     .map(|p| [p.point.x, p.point.y, p.point.z])
                                     .collect();
                                 if let Some(&last) = pts.last() {
-                                    let snap_xy = (last[0] - pending.goal_xyz[0])
-                                        .hypot(last[1] - pending.goal_xyz[1]);
-                                    if snap_xy > 1e-3 {
-                                        let floor_rad = self.cfg.goal_reached_m.min(0.15);
-                                        pending.acceptance_radius_m =
-                                            (pending.acceptance_radius_m - snap_xy).max(floor_rad);
-                                    }
+                                    let snap_xy = (last[0] - pending.requested_goal_xyz[0])
+                                        .hypot(last[1] - pending.requested_goal_xyz[1]);
+                                    let floor_rad =
+                                        0.05_f64.min(pending.requested_acceptance_radius_m);
+                                    pending.acceptance_radius_m =
+                                        (pending.requested_acceptance_radius_m - snap_xy)
+                                            .max(floor_rad);
                                     pending.goal_xyz = last;
                                 }
                                 if let Some(prev) = self.active_goal.take() {
@@ -1253,13 +1257,11 @@ impl NavdRuntime {
                                 g.semantic_replan_in_flight = false;
                                 g.spline_dirty = true;
                                 if let Some(&last) = pts.last() {
-                                    let snap_xy = (last[0] - g.goal_xyz[0])
-                                        .hypot(last[1] - g.goal_xyz[1]);
-                                    if snap_xy > 1e-3 {
-                                        let floor_rad = self.cfg.goal_reached_m.min(0.15);
-                                        g.acceptance_radius_m =
-                                            (g.acceptance_radius_m - snap_xy).max(floor_rad);
-                                    }
+                                    let snap_xy = (last[0] - g.requested_goal_xyz[0])
+                                        .hypot(last[1] - g.requested_goal_xyz[1]);
+                                    let floor_rad = 0.05_f64.min(g.requested_acceptance_radius_m);
+                                    g.acceptance_radius_m =
+                                        (g.requested_acceptance_radius_m - snap_xy).max(floor_rad);
                                     g.goal_xyz = last;
                                 }
                                 g.set_reference_path(pts.clone());

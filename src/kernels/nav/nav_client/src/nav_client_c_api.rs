@@ -475,7 +475,11 @@ pub unsafe extern "C" fn lingtu_nav_client_start_task(
         req.request_id = opt_cstr(request_id);
         req.goal = msg::Pose {
             position: msg::Point { x, y, z },
-            orientation: quat_from_yaw(if yaw.is_finite() { yaw } else { 0.0 }),
+            orientation: if yaw.is_finite() {
+                quat_from_yaw(yaw)
+            } else {
+                msg::Quaternion::default()
+            },
         };
         req.map_id = opt_cstr(map_id);
         req.map_content_epoch = map_content_epoch;

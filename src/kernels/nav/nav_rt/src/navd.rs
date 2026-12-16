@@ -156,6 +156,7 @@ pub struct NavdConfig {
     pub depth_supplement: DepthConfig,
     pub glass_guard_enabled: bool,
     pub glass_guard_class_id: u32,
+    pub glass_spec_intensity_min: f32,
     pub octo_options: LtMlsPlannerConfig,
     pub terrain_semantics_enabled: bool,
     pub terrain_cost_params: TerrainCostParams,
@@ -249,6 +250,7 @@ impl Default for NavdConfig {
             depth_supplement: DepthConfig::default(),
             glass_guard_enabled: false,
             glass_guard_class_id: 0,
+            glass_spec_intensity_min: crate::specular_glass::DEFAULT_SPEC_INTENSITY_MIN,
             octo_options: default_planner_config(),
             terrain_semantics_enabled: true,
             terrain_cost_params: TerrainCostParams::default(),
@@ -586,6 +588,12 @@ impl NavdConfig {
                 .parse()
                 .map_err(|_| "invalid LINGTU_NAV_GLASS_GUARD_CLASS_ID")?;
         }
+        if let Some(v) = env_f64("LINGTU_NAV_GLASS_SPEC_INTENSITY_MIN")? {
+            if !v.is_finite() || v <= 0.0 {
+                return Err("invalid LINGTU_NAV_GLASS_SPEC_INTENSITY_MIN".to_owned());
+            }
+            cfg.glass_spec_intensity_min = v.clamp(1.0, 65535.0) as f32;
+        }
         if let Some(v) = env_opt("LINGTU_NAV_CAMERA_TO_BODY") {
             cfg.depth_supplement.camera_to_body =
                 parse_csv_pose6(&v, "LINGTU_NAV_CAMERA_TO_BODY")?;
@@ -824,6 +832,13 @@ impl NavdConfig {
                     cfg.glass_guard_class_id = next(&mut i)?
                         .parse()
                         .map_err(|_| "--glass-guard-class-id expects unsigned integer")?;
+                }
+                "--glass-spec-intensity-min" => {
+                    let v = parse_f64(&mut i, a)?;
+                    if !v.is_finite() || v <= 0.0 {
+                        return Err("--glass-spec-intensity-min expects positive number".to_owned());
+                    }
+                    cfg.glass_spec_intensity_min = v.clamp(1.0, 65535.0) as f32;
                 }
                 "--max-speed-mps" | "--path-follower-max-speed-mps" => {
                     cfg.max_speed_mps = parse_f64(&mut i, a)?;
@@ -2174,7 +2189,9 @@ pub fn normalize_angle(mut a: f64) -> f64 {
     a
 }
 
-pub use lingtu_nav_client::client::{now_boottime_ns, read_host_boot_id, yaw_from_quat};
+pub use lingtu_nav_client::client::{
+    now_boottime_ns, optional_yaw_from_quat, read_host_boot_id, yaw_from_quat,
+};
 
 #[inline]
 pub fn twist_to_msg(t: LtNavTwist) -> msg::Twist {

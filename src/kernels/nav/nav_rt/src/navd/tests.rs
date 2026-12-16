@@ -2091,18 +2091,18 @@ fn async_scene_glass_guard_wiring() {
     let masks = extract_glass_masks_from_semantic(&sem, 0);
     assert_eq!(masks.len(), 1);
 
-    assert!(scene.submit_glass_frame(robot_pos, robot_yaw, cam, &sem, 0, 1.05));
+    assert!(scene.submit_glass_frame(robot_pos, robot_yaw, cam, &sem, 0, 1.05, 1.05));
     scene.flush_plan_columns(robot_pos, 0.0, true, false);
     scene.poll_snapshot();
     assert_eq!(scene.glass_guard_plane_count(), 0, "single view must stay tentative");
 
-    assert!(!scene.submit_glass_frame(robot_pos, robot_yaw, cam, &sem, 0, 1.15));
+    assert!(!scene.submit_glass_frame(robot_pos, robot_yaw, cam, &sem, 0, 1.15, 1.15));
     assert_eq!(scene.semantic_input(), Some((1.05, 1)));
     scene.poll_snapshot();
     assert_eq!(scene.glass_guard_plane_count(), 0, "replayed semantic image");
 
     sem.header.stamp.nanosec = 200_000_000;
-    assert!(scene.submit_glass_frame(robot_pos, robot_yaw, cam, &sem, 0, 1.25));
+    assert!(scene.submit_glass_frame(robot_pos, robot_yaw, cam, &sem, 0, 1.25, 1.25));
     let dl2 = Instant::now() + Duration::from_secs(2);
     while Instant::now() < dl2 && scene.glass_guard_plane_count() == 0 {
         scene.poll_snapshot();
@@ -2145,7 +2145,7 @@ fn async_scene_glass_guard_wiring() {
     for n in 1..=2 {
         wide.header.stamp = msg::Time { sec: 30, nanosec: n * 100_000_000 };
         let t = 30.0 + n as f64 * 0.1;
-        scene.submit_glass_frame(robot_pos, robot_yaw, cam.scaled_to(64, 48), &wide, 7, t);
+        scene.submit_glass_frame(robot_pos, robot_yaw, cam.scaled_to(64, 48), &wide, 7, t, t);
         scene.flush_plan_columns(robot_pos, 0.0, true, false);
     }
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -2808,5 +2808,137 @@ fn scene_rejects_persistent_static_keeps_mover() {
         scene.predicted_volume_count(),
         1,
         "real pedestrian moving through free air must still predict"
+    );
+}
+
+// Verify sensor timestamp pairing has no 5 s clock-domain cliff, raw depth inherits
+// CameraInfo.depth_scale even when depth occupancy is off, and SemanticImage never
+// overwrites a pending real glass_observation_v1 job.
+#[test]
+fn glass_sensor_pairing_scale_and_slot_priority() {
+    use crate::depth_supplement::{DepthFrame, DepthIntrinsics};
+    use crate::glass_guard::{CameraModel2d, GlassMask2d};
+    use crate::navd::scene::pair_sensor_fresh;
+
+    // Same-domain skew > max_skew_s must fail at BOTH 4.9 s and 5.1 s (no 5 s cliff).
+    assert!(!pair_sensor_fresh(Some(10.0), Some(14.9), Some(1.0), 1.05, None, 0.25));
+    assert!(!pair_sensor_fresh(Some(10.0), Some(15.1), Some(1.0), 1.05, None, 0.25));
+    // Replayed cache with matching old stamps but stale mono receipt must fail.
+    assert!(!pair_sensor_fresh(Some(10.0), Some(10.0), Some(1.0), 11.0, None, 0.25));
+    // Valid inference delay (0.20 s) with matching source stamps succeeds.
+    assert!(pair_sensor_fresh(Some(12.50), Some(12.50), Some(1.0), 1.20, None, 0.25));
+    // Cross-domain Unix wall clock + boot clock requires both wall freshness and mono proximity.
+    assert!(pair_sensor_fresh(
+        Some(1_750_000_010.0),
+        Some(42.3),
+        Some(1.0),
+        1.10,
+        Some(1_750_000_010.12),
+        0.25
+    ));
+    assert!(!pair_sensor_fresh(
+        Some(1_750_000_004.0),
+        Some(42.3),
+        Some(1.0),
+        1.10,
+        Some(1_750_000_010.12),
+        0.25
+    ));
+    assert!(!pair_sensor_fresh(
+        Some(1_750_000_010.0),
+        Some(42.3),
+        Some(1.0),
+        1.10,
+        None,
+        0.25
+    ));
+
+    // P1-03: CameraInfo.depth_scale = 0.00025 must apply to GlassGuard even with feed_occupancy=false.
+    // Raw value 11200 * 0.00025 = 2.80 m (on-plane solid wall -> REJECTED), whereas stale fallback
+    // 0.001 would turn 11200 into 11.2 m (far background -> false transparent!).
+    let mut cfg = NavdConfig::default();
+    cfg.glass_guard_enabled = true;
+    cfg.depth_supplement.enabled = false;
+    cfg.depth_supplement.depth_scale = 0.001;
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let cam = CameraModel2d::default();
+    let robot_pos = [0.0, 0.0, 0.45];
+    let p0 = [2.8, 0.8];
+    let p1 = [2.8, -0.8];
+    let mut bottom = Vec::new();
+    let (mut u_min, mut u_max, mut v_min, mut v_max) =
+        (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    for i in 0..=20 {
+        let f = i as f64 / 20.0;
+        let x = p0[0] + f * (p1[0] - p0[0]);
+        let y = p0[1] + f * (p1[1] - p0[1]);
+        let (ub, vb, _) = cam.project_world([x, y, 0.0], robot_pos, 0.0).unwrap();
+        let (_, vt, _) = cam.project_world([x, y, 1.1], robot_pos, 0.0).unwrap();
+        bottom.push((ub, vb));
+        u_min = u_min.min(ub);
+        u_max = u_max.max(ub);
+        v_min = v_min.min(vt);
+        v_max = v_max.max(vb);
+    }
+    let obs = crate::glass_guard::GlassInstanceObs {
+        mask: GlassMask2d {
+            u_min: u_min.clamp(0.0, 640.0),
+            u_max: u_max.clamp(0.0, 640.0),
+            v_min: v_min.clamp(0.0, 480.0),
+            v_max: v_max.clamp(0.0, 480.0),
+            confidence: 0.90,
+        },
+        bottom_edge_uv: bottom,
+        mask_w: 0,
+        mask_h: 0,
+        mask_bits: Vec::new(),
+        is_real_prediction: true,
+    };
+    let mut data = Vec::with_capacity(640 * 480 * 2);
+    for _ in 0..(640 * 480) {
+        data.extend_from_slice(&11200u16.to_le_bytes());
+    }
+    let depth_frame = DepthFrame {
+        stamp_s: 12.496,
+        width: 640,
+        height: 480,
+        step: 1280,
+        encoding: "16UC1".to_owned(),
+        data,
+        source: "zenoh",
+        inline_intrinsics: None,
+    };
+    let cam_info = DepthIntrinsics {
+        width: 640,
+        height: 480,
+        fx: 520.0,
+        fy: 520.0,
+        cx: 320.0,
+        cy: 240.0,
+        depth_scale: 0.00025,
+    };
+    assert!(!scene.ingest_depth_frame_ex(&depth_frame, Some(&cam_info), None, false, 1.0));
+    let mut floor_pts = Vec::new();
+    for ix in 1..=8 {
+        for iy in -4..=4 {
+            floor_pts.push([ix as f32 * 0.4, iy as f32 * 0.35, 0.0]);
+        }
+    }
+    let cloud = make_test_cloud(&floor_pts, 12.50);
+    scene.ingest_cloud_transformed(robot_pos, &cloud, None, None, 12.50, 1.02);
+    scene.ingest_glass_instances_latest_scan(
+        robot_pos,
+        0.0,
+        &cam,
+        &[obs],
+        Some(12.50),
+        Some(12.496),
+        None,
+        1.05,
+    );
+    assert_eq!(scene.glass_guard_plane_count(), 0);
+    assert!(
+        scene.glass_caution_zones().is_empty(),
+        "0.00025 depth_scale turns raw 11200 into 2.80 m on-plane opaque wall, rejecting false glass"
     );
 }

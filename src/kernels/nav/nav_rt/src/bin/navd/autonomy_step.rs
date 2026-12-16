@@ -132,7 +132,7 @@ impl NavdRuntime {
                     let max_yaw = self.cfg.max_yaw_rate_rad_s;
                     // Task limits can change mid-recovery. Select an executable leg
                     // before the final safety gate caps the command.
-                    let speed_lim = self.autonomy_speed_limit();
+                    let speed_lim = self.autonomy_speed_limit_at(mono_s);
                     let motion = self.cfg.mppi_config(self.cfg.goal_reached_m, speed_lim);
                     self.recovery.set_drive(&motion.actuator, motion.max_lateral_mps);
                     let limit = self.cfg.base_safety_config(false, speed_lim);
@@ -235,7 +235,7 @@ impl NavdRuntime {
                         let scan_s = self.scan_clock_s(mono_s);
                         self.scene.ensure_initialized(pos);
                         let map_gen = self.scene.generation();
-                        let gf_rev = self.geofence.revision();
+                        let gf_rev = self.geofence.no_go_revision();
                         let measured_twist = self.measured_twist;
                         let (goal_xyz, goal_yaw, align_yaw, radius) = if goal_running {
                             let g = self.active_goal.as_ref().unwrap();
@@ -249,7 +249,7 @@ impl NavdRuntime {
                             let seg_goal = self.tracker.waypoints.last().copied().unwrap_or(pos);
                             (seg_goal, None, false, self.tracker.acceptance_radius_m)
                         };
-                        let mut mppi_cfg = self.cfg.mppi_config(radius, self.autonomy_speed_limit());
+                        let mut mppi_cfg = self.cfg.mppi_config(radius, self.autonomy_speed_limit_at(mono_s));
                         mppi_cfg.loc_uncertainty_m = self.loc_gate.pose_uncertainty_m(mono_s);
                         let prev_detour_side = self.mppi_local.detour_side();
                         let mppi_outcome = {

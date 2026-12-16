@@ -477,6 +477,7 @@ fn run_s1_tight_slalom(dial_enabled: bool, tag: &str) {
     let mut pos = [0.2, 0.0, 0.45];
     let mut yaw = 0.0_f64;
     let mut exec = [0.0_f64; 3];
+    let mut measured = [0.0_f64; 3];
     let z_layers = [0.25_f32, 0.45, 0.65];
 
     let mut inf = Vec::new();
@@ -626,6 +627,7 @@ fn run_s1b_cluttered_slalom(dial_enabled: bool, tag: &str) {
     let mut pos = [0.2, 0.0, 0.45];
     let mut yaw = 0.0_f64;
     let mut exec = [0.0_f64; 3];
+    let mut measured = [0.0_f64; 3];
     let z_layers = [0.25_f32, 0.45, 0.65];
 
     let mut inf = Vec::new();
@@ -753,6 +755,7 @@ fn run_s2_dynamic_pedestrians(erratic: bool, conformal_enabled: bool, label: &st
     let mut pos = [0.2, 0.0, 0.45];
     let mut yaw = 0.0_f64;
     let mut exec = [0.0_f64; 3];
+    let mut measured = [0.0_f64; 3];
     let z_layers = [0.24_f32, 0.34, 0.44, 0.54, 0.64];
     let actor_r = 0.22_f64;
 
@@ -947,6 +950,7 @@ fn run_s2c_sudden_juke(conformal_enabled: bool, label: &str) {
     let mut pos = [0.2, 0.0, 0.45];
     let mut yaw = 0.0_f64;
     let mut exec = [0.0_f64; 3];
+    let mut measured = [0.0_f64; 3];
     let z_layers = [0.24_f32, 0.34, 0.44, 0.54, 0.64];
     let actor_r = 0.22_f64;
 
@@ -1202,6 +1206,7 @@ fn run_s3_blind_corner(
     let mut pos = [0.2, 0.0, 0.45];
     let mut yaw = 0.0_f64;
     let mut exec = [0.0_f64; 3];
+    let mut measured = [0.0_f64; 3];
     let z_layers = [0.25_f32, 0.45, 0.65];
 
     let mut inf = Vec::new();
@@ -1510,6 +1515,7 @@ fn run_s3e_high_speed_blind_corner(backup_enabled: bool, label: &str) {
     let mut pos = [0.2, 0.0, 0.45];
     let mut yaw = 0.0_f64;
     let mut exec = [0.0_f64; 3];
+    let mut measured = [0.0_f64; 3];
     let z_layers = [0.25_f32, 0.45, 0.65];
 
     let mut inf = Vec::new();
@@ -2227,6 +2233,7 @@ fn run_s5d_floor_rail_glass(with_glass: bool, shield_enabled: bool, label: &str)
     let mut pos = [0.2, 0.0, 0.45];
     let mut yaw = 0.0_f64;
     let mut exec = [0.0_f64; 3];
+    let mut measured = [0.0_f64; 3];
     let z_layers = [0.25_f32, 0.45, 0.65, 0.85];
     let mut last_replan_s = -10.0_f64;
     let mut prev_planes = 0u64;
@@ -2426,6 +2433,7 @@ fn run_s6_glass_guard(with_glass: bool, guard_enabled: bool, label: &str) {
     let mut pos = [0.2, 0.0, 0.45];
     let mut yaw = 0.0_f64;
     let mut exec = [0.0_f64; 3];
+    let mut measured = [0.0_f64; 3];
     let z_layers = [0.25_f32, 0.45, 0.65, 0.85];
     let mut last_replan_s = -10.0_f64;
     let mut glass_contact_ticks = 0usize;
@@ -2597,6 +2605,7 @@ fn run_s7a_3d_overhang_lintel(true_3d: bool, label: &str) {
     let mut pos = [0.2, 0.0, 0.45];
     let mut yaw = 0.0_f64;
     let mut exec = [0.0_f64; 3];
+    let mut measured = [0.0_f64; 3];
     let z_walls = [0.25_f32, 0.45, 0.65, 0.90];
     let mut inf = Vec::new();
     let mut meas = Vec::new();
@@ -2706,6 +2715,7 @@ fn run_s7b_dense_crowd(upgraded: bool, label: &str) {
     let mut pos = [0.2, 0.0, 0.45];
     let mut yaw = 0.0_f64;
     let mut exec = [0.0_f64; 3];
+    let mut measured = [0.0_f64; 3];
     let z_layers = [0.24_f32, 0.34, 0.44, 0.54, 0.64];
     let actor_r = 0.21_f64;
 
@@ -2833,6 +2843,7 @@ fn run_s7c_blind_corner_popout_ped(upgraded: bool, label: &str) {
     let mut pos = [0.2, 0.0, 0.45];
     let mut yaw = 0.0_f64;
     let mut exec = [0.0_f64; 3];
+    let mut measured = [0.0_f64; 3];
     let z_layers = [0.24_f32, 0.34, 0.44, 0.54, 0.64];
     let actor_r = 0.22_f64;
 
@@ -2963,6 +2974,7 @@ fn run_s7d_negative_obstacle_pit(neg_enabled: bool, label: &str) {
     let mut pos = [0.2, 0.0, 0.45];
     let mut yaw = 0.0_f64;
     let mut exec = [0.0_f64; 3];
+    let mut measured = [0.0_f64; 3];
     let z_walls = [0.25_f32, 0.45, 0.65];
     let mut inf = Vec::new();
     let mut meas = Vec::new();
@@ -3107,6 +3119,7 @@ fn run_s7e_mixed_gauntlet(upgraded: bool, label: &str) {
     let mut pos = [0.2, 0.0, 0.45];
     let mut yaw = 0.0_f64;
     let mut exec = [0.0_f64; 3];
+    let mut measured = [0.0_f64; 3];
     let z_layers = [0.24_f32, 0.34, 0.44, 0.54, 0.64];
     let actor_r = 0.21_f64;
 
@@ -3421,7 +3434,7 @@ fn run_s7g_slam_degraded(upgraded: bool, label: &str) {
 /// inside `x in [2.0, 6.2]`, longitudinal traction drops to 0.65x, yaw traction drops to 0.72x,
 /// and walking induces a speed-proportional `-0.16 * |vx|` lateral cross-slope slip toward a side
 /// pillar (stops when the robot stops; measured consistently by LIO odometry).
-fn run_s7h_slippery_patch(upgraded: bool, label: &str) {
+fn run_s7h_slippery_patch(upgraded: bool, separate_actuator: bool, label: &str) {
     let boxes = vec![
         Box2d { x0: -0.5, y0: 1.15, x1: 9.6, y1: 1.35 },
         Box2d { x0: -0.5, y0: -1.35, x1: 9.6, y1: -1.15 },
@@ -3461,6 +3474,7 @@ fn run_s7h_slippery_patch(upgraded: bool, label: &str) {
     let mut pos = [0.2, 0.0, 0.45];
     let mut yaw = 0.0_f64;
     let mut exec = [0.0_f64; 3];
+    let mut measured = [0.0_f64; 3];
     let z_layers = [0.25_f32, 0.45, 0.65];
     let mut inf = Vec::new();
     let mut meas = Vec::new();
@@ -3487,7 +3501,7 @@ fn run_s7h_slippery_patch(upgraded: bool, label: &str) {
         let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
         esdf.rebuild(&view, pos, meta.generation, 0);
         let out = mppi.step(
-            pos, yaw, LtNavTwist { vx: exec[0], vy: exec[1], wz: exec[2] },
+            pos, yaw, LtNavTwist { vx: measured[0], vy: measured[1], wz: measured[2] },
             &ref_path, goal, None, false, now_s, &cfg, &view, &esdf,
         );
         let cmd = match out {
@@ -3503,6 +3517,7 @@ fn run_s7h_slippery_patch(upgraded: bool, label: &str) {
         };
         let prev_pos = pos;
         step_quadruped(&mut pos, &mut yaw, &mut exec, eff_cmd, &cfg.actuator, DT);
+        measured = exec;
         if on_wet && exec[0].abs() > 0.05 {
             // Physically consistent walking-induced cross-slope slip toward -Y pillar.
             let slide_y = -0.16 * exec[0].abs();
@@ -3510,8 +3525,12 @@ fn run_s7h_slippery_patch(upgraded: bool, label: &str) {
             let wvx = (pos[0] - prev_pos[0]) / DT;
             let wvy = (pos[1] - prev_pos[1]) / DT;
             let (sy, cy) = yaw.sin_cos();
-            exec[0] = cy * wvx + sy * wvy;
-            exec[1] = -sy * wvx + cy * wvy;
+            measured[0] = cy * wvx + sy * wvy;
+            measured[1] = -sy * wvx + cy * wvy;
+            if !separate_actuator {
+                exec[0] = measured[0];
+                exec[1] = measured[1];
+            }
         }
         min_gx = min_gx.min(mppi.disturbance_gain()[0]);
         if mppi.disturbance_bias_y().abs() > peak_bias.abs() {
@@ -3557,6 +3576,7 @@ fn main() {
         run_s7e_mixed_gauntlet(upgraded, &format!("{label} S7e mixed_clutter_and_juke_gauntlet"));
         run_s7f_3d_sloped_ramp(upgraded, &format!("{label} S7f 3d_sloped_ramp_obstacle"));
         run_s7g_slam_degraded(upgraded, &format!("{label} S7g slam_degraded_corridor"));
-        run_s7h_slippery_patch(upgraded, &format!("{label} S7h slippery_patch_disturbance"));
+        run_s7h_slippery_patch(upgraded, false, &format!("{label} S7h slippery_patch_disturbance"));
+        run_s7h_slippery_patch(upgraded, true, &format!("{label} S7h_phys slippery_patch_clean_odom"));
     }
 }

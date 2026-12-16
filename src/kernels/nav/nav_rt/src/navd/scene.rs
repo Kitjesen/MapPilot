@@ -2,10 +2,15 @@
 
 use super::*;
 use crate::depth_supplement::DepthSupplementFilter;
-use crate::glass_guard::{CameraModel2d, GlassGuardDetector, GlassMask2d};
+use crate::glass_guard::{
+    caution_speed_cap_for_zones, decode_glass_observation_json, decode_semantic_instances,
+    CameraModel2d, DepthGlassContext, GlassCautionZone, GlassGuardDetector, GlassInstanceObs,
+    GlassMask2d,
+};
 use crate::specular_glass::SpecularGlassDetector;
 use lingtu_nav_core::body::NavTerrain;
 use lingtu_nav_core::nav_gates::ActuatorModel;
+use lingtu_nav_core::scan_grid::{build_z_cols_u128, SupportQuery};
 
 // ============================================================================
 // 3D Local Obstacle Scene & Safety Gate
@@ -372,6 +377,13 @@ fn new_glass_frame(last: &mut msg::Time, stamp: &msg::Time) -> bool {
     fresh
 }
 
+struct CachedRawDepth {
+    frame: DepthFrame,
+    stamp_s: f64,
+    mono_s: f64,
+    depth_scale: f64,
+}
+
 pub struct ObstacleScene3D {
     local_map: LocalObstacleMap,
     motion_layer: MotionLayer,
@@ -385,6 +397,9 @@ pub struct ObstacleScene3D {
     initialized: bool,
     pub last_cloud_at_s: f64,
     pub last_cloud_mono_s: Option<f64>,
+    last_cloud_source_s: Option<f64>,
+    latest_raw_depth: Option<CachedRawDepth>,
+    depth_fallback_scale: f64,
     pub cloud_count: u64,
     scratch_xyzh: Vec<f32>,
     scratch_static_xyzh: Vec<f32>,
@@ -518,13 +533,17 @@ impl ObstacleScene3D {
         motion_cfg.ray_clear_max_range_m = cfg.live_obstacle_ray_clear_max_range_m.clamp(1.0, 6.0);
         motion_cfg.max_clearing_rays = 1536;
         let motion_layer = MotionLayer::new(motion_cfg);
+        let depth_fallback_scale = cfg.depth_supplement.depth_scale;
         let depth_filter = DepthSupplementFilter::new(cfg.depth_supplement.clone(), res);
         let mut glass_guard = GlassGuardDetector::default();
         glass_guard.set_enabled(cfg.glass_guard_enabled);
+        glass_guard.set_spec_intensity_min(cfg.glass_spec_intensity_min);
         let half_width = cfg
             .turn_half_extents_m
             .map_or(0.0, |size| size[1])
             .max(cfg.collision_cylinder_radius_m);
+        let mut glass_detector = SpecularGlassDetector::new(half_width, res);
+        glass_detector.set_spec_intensity_min(cfg.glass_spec_intensity_min);
         let support_height_m = cfg.support_height_m();
         let surface_cfg = cfg.local_surface_config();
         let grid = SceneGridCache::new(cfg, local_map.meta().bitmap_bytes);
@@ -537,13 +556,16 @@ impl ObstacleScene3D {
                 actuator: cfg.mppi_config(cfg.goal_reached_m, None).actuator,
                 ..Default::default()
             },
-            glass_detector: SpecularGlassDetector::new(half_width, res),
+            glass_detector,
             glass_guard,
             dynamic_cluster_count: 0,
             grid,
             initialized: false,
             last_cloud_at_s: 0.0,
             last_cloud_mono_s: None,
+            last_cloud_source_s: None,
+            latest_raw_depth: None,
+            depth_fallback_scale,
             cloud_count: 0,
             scratch_xyzh: Vec::new(),
             scratch_static_xyzh: Vec::new(),
@@ -617,6 +639,8 @@ impl ObstacleScene3D {
         self.grid.clear_buffers(self.local_map.meta().bitmap_bytes);
         self.last_cloud_at_s = 0.0;
         self.last_cloud_mono_s = None;
+        self.last_cloud_source_s = None;
+        self.latest_raw_depth = None;
         self.cloud_count = 0;
         self.initialized = false;
         self.prev_dynamic_boxes.clear();
@@ -724,7 +748,9 @@ impl ObstacleScene3D {
             }
             let h = (wz - ground_z).max(0.0);
             self.scratch_xyzh.extend_from_slice(&[wx, wy, wz, h]);
-            if (0.035..=2.55).contains(&h) {
+            // Keep modest negative delta so downhill ramps retain floor-channel points for
+            // fitted-plane GlassGuard checks; SpecularGlassDetector filters its own height band.
+            if (-0.35..=2.55).contains(&(wz - ground_z)) {
                 let inten = oi
                     .map(|off| read_f32_le(&cloud.data, base + off))
                     .filter(|v| v.is_finite())
@@ -755,11 +781,15 @@ impl ObstacleScene3D {
             return;
         };
         let hdr_stamp = (cloud.header.stamp.sec as f64) + (cloud.header.stamp.nanosec as f64) * 1e-9;
-        // Keep aging tracks on ground-only scans and retransmissions.
+        self.last_cloud_source_s = (hdr_stamp.is_finite() && hdr_stamp > 0.0).then_some(hdr_stamp);
+        // Keep aging tracks on ground-only scans and retransmissions without wiping
+        // `scratch_glass_xyzi` needed by GlassGuard coplanar positive-cue checks.
         let fresh_glass = new_glass_frame(&mut self.last_glass_stamp, &cloud.header.stamp);
-        if !fresh_glass {
-            self.scratch_glass_xyzi.clear();
-        }
+        let spec_pts: &[[f32; 4]] = if fresh_glass {
+            &self.scratch_glass_xyzi
+        } else {
+            &[]
+        };
         let glass_robot_pos = map_body
             .map(|t| [t.tx, t.ty, t.tz])
             .unwrap_or([sensor_origin[0], sensor_origin[1], ground_z as f64 + self.support_height_m]);
@@ -767,7 +797,7 @@ impl ObstacleScene3D {
             sensor_origin,
             glass_robot_pos,
             ground_z as f64,
-            &self.scratch_glass_xyzi,
+            spec_pts,
             mono_s,
         );
         if fresh_glass {
@@ -910,6 +940,38 @@ impl ObstacleScene3D {
         map_body: &RigidTransform,
         mono_s: f64,
     ) -> bool {
+        self.ingest_depth_frame_ex(frame, Some(intr), Some(map_body), true, mono_s)
+    }
+
+    pub fn ingest_depth_frame_ex(
+        &mut self,
+        frame: &DepthFrame,
+        intr: Option<&DepthIntrinsics>,
+        map_body: Option<&RigidTransform>,
+        feed_occupancy: bool,
+        mono_s: f64,
+    ) -> bool {
+        let depth_scale = frame
+            .inline_intrinsics
+            .filter(|i| i.depth_scale.is_finite() && i.depth_scale > 0.0)
+            .map(|i| i.depth_scale)
+            .or_else(|| {
+                intr.filter(|i| i.depth_scale.is_finite() && i.depth_scale > 0.0)
+                    .map(|i| i.depth_scale)
+            })
+            .unwrap_or(self.depth_fallback_scale);
+        self.latest_raw_depth = Some(CachedRawDepth {
+            frame: frame.clone(),
+            stamp_s: frame.stamp_s,
+            mono_s,
+            depth_scale,
+        });
+        if !feed_occupancy {
+            return false;
+        }
+        let (Some(intr), Some(map_body)) = (intr, map_body) else {
+            return false;
+        };
         self.ensure_initialized([map_body.tx, map_body.ty, map_body.tz]);
         if self.cloud_count == 0 {
             self.last_ground_z = map_body.tz - self.support_height_m;
@@ -976,6 +1038,10 @@ impl ObstacleScene3D {
         self.glass_guard.active_plane_count()
     }
 
+    pub fn glass_caution_zones(&self) -> &[GlassCautionZone] {
+        self.glass_guard.caution_zones()
+    }
+
     /// Ingest 2D camera glass masks together with the live world-frame LiDAR cloud into the
     /// GlassGuard depth-free 3D plane verifier (`arXiv:2610.02110`).
     #[allow(clippy::too_many_arguments)]
@@ -1011,22 +1077,66 @@ impl ObstacleScene3D {
         masks: &[GlassMask2d],
         mono_s: f64,
     ) -> bool {
-        let fresh_scan: &[f32] = if self
-            .last_cloud_mono_s
-            .is_some_and(|t| (mono_s - t).abs() <= 0.50)
-        {
-            &self.scratch_xyzh
-        } else {
-            &[]
-        };
-        self.glass_guard.ingest_masks_and_scan(
+        let obs: Vec<GlassInstanceObs> = masks.iter().copied().map(GlassInstanceObs::from_mask).collect();
+        self.ingest_glass_instances_latest_scan(
+            robot_pos, robot_yaw, camera, &obs, None, None, None, mono_s,
+        )
+    }
+
+    /// Ingest rich 2D glass observations paired by source capture timestamp with live LiDAR
+    /// (`scratch_xyzh` + true-intensity `scratch_glass_xyzi`) and cached raw `DepthFrame`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_glass_instances_latest_scan(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        camera: &CameraModel2d,
+        instances: &[GlassInstanceObs],
+        obs_stamp_s: Option<f64>,
+        depth_stamp_s: Option<f64>,
+        wall_now_s: Option<f64>,
+        mono_s: f64,
+    ) -> bool {
+        let is_real = instances.iter().any(|i| i.is_real_prediction);
+        let pair_tol = if is_real { 0.25 } else { 0.50 };
+        let scan_fresh = pair_sensor_fresh(
+            obs_stamp_s,
+            self.last_cloud_source_s,
+            self.last_cloud_mono_s,
+            mono_s,
+            wall_now_s,
+            pair_tol,
+        );
+        let fresh_scan: &[f32] = if scan_fresh { &self.scratch_xyzh } else { &[] };
+        let fresh_xyzi: Option<&[[f32; 4]]> =
+            scan_fresh.then_some(self.scratch_glass_xyzi.as_slice());
+        let depth_target_s = depth_stamp_s.or(obs_stamp_s);
+        let depth_ctx = self.latest_raw_depth.as_ref().and_then(|cached| {
+            let d_src_opt = (cached.stamp_s.is_finite() && cached.stamp_s > 0.0)
+                .then_some(cached.stamp_s);
+            pair_sensor_fresh(
+                depth_target_s,
+                d_src_opt,
+                Some(cached.mono_s),
+                mono_s,
+                wall_now_s,
+                0.25,
+            )
+            .then_some(DepthGlassContext {
+                frame: &cached.frame,
+                fallback_scale: cached.depth_scale,
+            })
+        });
+        self.glass_guard.ingest_observations_and_scan(
             robot_pos,
             robot_yaw,
             self.last_ground_z,
             camera,
-            masks,
+            instances,
             fresh_scan,
             4,
+            fresh_xyzi,
+            depth_ctx,
             mono_s,
         )
     }
@@ -1998,6 +2108,8 @@ fn make_grid_view<'a>(
     sup: &'a [u8],
     obs: &'a [u8],
     kf: &'a [u8],
+    sup_cols: &'a [u128],
+    obs_cols: &'a [u128],
 ) -> ScanGridView<'a> {
     let view = grid.view(ScanBitmaps {
         inflated: inf,
@@ -2007,6 +2119,7 @@ fn make_grid_view<'a>(
         view
     } else {
         view.with_surface_layers(sup, obs, kf)
+            .with_surface_layer_cols(sup_cols, obs_cols)
     }
 }
 
@@ -2025,6 +2138,8 @@ pub(crate) struct SceneGridCache {
     pub(crate) support_bits: Arc<Vec<u8>>,
     pub(crate) obstacle_bits: Arc<Vec<u8>>,
     pub(crate) known_free_bits: Arc<Vec<u8>>,
+    pub(crate) support_z_cols: Arc<Vec<u128>>,
+    pub(crate) obstacle_z_cols: Arc<Vec<u128>>,
     pub(crate) conformal_pad_m: f64,
     pub(crate) predictions: Vec<LtScanPrediction>,
     pub(crate) last_motion_stamp_s: f64,
@@ -2056,6 +2171,8 @@ impl SceneGridCache {
             support_bits: Arc::new(Vec::new()),
             obstacle_bits: Arc::new(Vec::new()),
             known_free_bits: Arc::new(Vec::new()),
+            support_z_cols: Arc::new(Vec::new()),
+            obstacle_z_cols: Arc::new(Vec::new()),
             conformal_pad_m: 0.0,
             predictions: Vec::new(),
             last_motion_stamp_s: -1.0,
@@ -2083,6 +2200,8 @@ impl SceneGridCache {
         ] {
             Arc::make_mut(bits).clear();
         }
+        Arc::make_mut(&mut self.support_z_cols).clear();
+        Arc::make_mut(&mut self.obstacle_z_cols).clear();
         self.conformal_pad_m = 0.0;
         self.cached_grid = None;
         self.last_map_gen = u64::MAX;
@@ -2098,6 +2217,8 @@ impl SceneGridCache {
             self.support_bits.as_slice(),
             self.obstacle_bits.as_slice(),
             self.known_free_bits.as_slice(),
+            self.support_z_cols.as_slice(),
+            self.obstacle_z_cols.as_slice(),
         )
     }
 
@@ -2113,7 +2234,7 @@ impl SceneGridCache {
         include_predictions: bool,
         mono_s: f64,
     ) {
-        let gf_rev = geofence.revision();
+        let gf_rev = geofence.no_go_revision();
         let depth_rev = pack_source.as_ref().map_or(self.last_depth_rev, |s| s.depth_rev);
         let pred_age = if include_predictions && !self.predictions.is_empty() {
             (mono_s - self.last_prediction_mono_s).max(0.0)
@@ -2181,6 +2302,10 @@ impl SceneGridCache {
                 obs,
                 kf,
             );
+            let sup_cols = Arc::make_mut(&mut self.support_z_cols);
+            let obs_cols = Arc::make_mut(&mut self.obstacle_z_cols);
+            build_z_cols_u128(sup, meta.size_x, meta.size_y, meta.size_z, sup_cols);
+            build_z_cols_u128(obs, meta.size_x, meta.size_y, meta.size_z, obs_cols);
         }
 
         let scan_cfg = make_scan_grid_cfg(
@@ -2431,6 +2556,8 @@ impl SceneGridCache {
             self.support_bits.as_slice(),
             self.obstacle_bits.as_slice(),
             self.known_free_bits.as_slice(),
+            self.support_z_cols.as_slice(),
+            self.obstacle_z_cols.as_slice(),
         );
         let support_h = self.body_profile.support_height_m;
         let stair_slope = (target[2] - robot_pos[2]).abs() > 0.10 && support_h > 0.05;
@@ -2439,6 +2566,63 @@ impl SceneGridCache {
         } else {
             0.0
         };
+        // Fast fine-step straight-through 3D sweep for narrow doorways: preserves the full
+        // 70 cm body envelope while avoiding coarse A* grid quantization loops when a direct
+        // aligned entry is collision-free.
+        if !stair_slope && dist <= 3.50 {
+            let line_yaw = (target[1] - robot_pos[1]).atan2(target[0] - robot_pos[0]);
+            if normalize_angle(line_yaw - robot_yaw).abs() <= 0.65 {
+                let fine_step = meta.resolution_m.clamp(0.05, 0.08);
+                let n_steps = ((dist / fine_step).ceil() as usize).max(2);
+                let has_layers = view.has_surface_layers() && view.grid.body_profile().is_some();
+                let mut direct_ok = true;
+                let mut cur_z = robot_pos[2];
+                for i in 1..=n_steps {
+                    let frac = i as f64 / n_steps as f64;
+                    let p = [
+                        robot_pos[0] + frac * (target[0] - robot_pos[0]),
+                        robot_pos[1] + frac * (target[1] - robot_pos[1]),
+                        cur_z,
+                    ];
+                    let blocked = if has_layers {
+                        match view.query_4wheel_support_pitched([p[0], p[1]], line_yaw, cur_z, 0.0)
+                        {
+                            SupportQuery::Supported(sp) => {
+                                cur_z = sp.base_z;
+                                view.full_body_occupancy_3d(
+                                    [p[0], p[1], sp.base_z],
+                                    line_yaw,
+                                    sp.pitch,
+                                    sp.roll,
+                                ) != 0
+                            }
+                            SupportQuery::Unobserved | SupportQuery::Blocked => true,
+                        }
+                    } else {
+                        view.cylinder_occupancy(p, line_yaw) != 0
+                    };
+                    if blocked
+                        || (use_predictions && view.prediction_intersects(p, line_yaw, p, line_yaw))
+                    {
+                        direct_ok = false;
+                        break;
+                    }
+                }
+                if direct_ok {
+                    let n_wp = ((dist / 0.30).ceil() as usize).max(2);
+                    let mut out = Vec::with_capacity(n_wp + 1);
+                    for i in 0..=n_wp {
+                        let frac = i as f64 / n_wp as f64;
+                        out.push([
+                            robot_pos[0] + frac * (target[0] - robot_pos[0]),
+                            robot_pos[1] + frac * (target[1] - robot_pos[1]),
+                            robot_pos[2] + frac * (target[2] - robot_pos[2]),
+                        ]);
+                    }
+                    return Some(out);
+                }
+            }
+        }
         let status = if use_predictions || stair_slope {
             self.dyn_astar.search_fn_with_budget(
                 step_size,
@@ -2701,10 +2885,60 @@ struct SyncPlanColumnsRequest {
     reply: SyncSender<(Vec<[f64; 4]>, Vec<ObservedClearColumn>)>,
 }
 
+const UNIX_EPOCH_THRESHOLD_S: f64 = 1.0e9;
+
+pub(super) fn pair_sensor_fresh(
+    obs_stamp_s: Option<f64>,
+    sensor_stamp_s: Option<f64>,
+    sensor_mono_s: Option<f64>,
+    mono_s: f64,
+    wall_now_s: Option<f64>,
+    max_skew_s: f64,
+) -> bool {
+    let Some(tm) = sensor_mono_s.filter(|t| t.is_finite()) else {
+        return false;
+    };
+    let recv_age = (mono_s - tm).abs();
+    // Always bound receipt age so replayed or long-cached sensor buffers never pair.
+    if recv_age > max_skew_s.max(0.50) {
+        return false;
+    }
+    let obs_ts = obs_stamp_s.filter(|t| t.is_finite() && *t > 0.0);
+    let sen_ts = sensor_stamp_s.filter(|t| t.is_finite() && *t > 0.0);
+    match (obs_ts, sen_ts) {
+        (Some(ts), Some(ss)) => {
+            let obs_unix = ts >= UNIX_EPOCH_THRESHOLD_S;
+            let sen_unix = ss >= UNIX_EPOCH_THRESHOLD_S;
+            if obs_unix == sen_unix {
+                (ts - ss).abs() <= max_skew_s
+            } else if let Some(now_w) =
+                wall_now_s.filter(|t| t.is_finite() && *t >= UNIX_EPOCH_THRESHOLD_S)
+            {
+                let wall_ts = if obs_unix { ts } else { ss };
+                (now_w - wall_ts).abs() <= max_skew_s && recv_age <= max_skew_s
+            } else {
+                false
+            }
+        }
+        (None, _) => recv_age <= max_skew_s,
+        (Some(ts), None) => {
+            if ts >= UNIX_EPOCH_THRESHOLD_S {
+                wall_now_s
+                    .filter(|t| t.is_finite() && *t >= UNIX_EPOCH_THRESHOLD_S)
+                    .is_some_and(|now_w| (now_w - ts).abs() <= max_skew_s)
+                    && recv_age <= max_skew_s
+            } else {
+                recv_age <= max_skew_s
+            }
+        }
+    }
+}
+
 struct DepthIngestJob {
     frame: DepthFrame,
-    intr: DepthIntrinsics,
-    map_body: RigidTransform,
+    intr: Option<DepthIntrinsics>,
+    map_body: Option<RigidTransform>,
+    feed_occupancy: bool,
     mono_s: f64,
 }
 
@@ -2716,12 +2950,35 @@ struct ProprioFeedbackJob {
     mono_s: f64,
 }
 
-struct GlassMasksJob {
+struct GlassObsWorkerJob {
     robot_pos: [f64; 3],
     robot_yaw: f64,
-    camera: CameraModel2d,
-    masks: Vec<GlassMask2d>,
+    camera_to_body: [f64; 6],
+    extrinsic_set: bool,
+    fallback_intr: Option<DepthIntrinsics>,
+    map_body: RigidTransform,
+    payload_bytes: Vec<u8>,
+    wall_now_s: f64,
     mono_s: f64,
+}
+
+enum GlassFallbackJob {
+    Masks {
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        camera: CameraModel2d,
+        masks: Vec<GlassMask2d>,
+        mono_s: f64,
+    },
+    Semantic {
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        camera: CameraModel2d,
+        image: msg::SemanticImage,
+        class_id: u32,
+        wall_now_s: f64,
+        mono_s: f64,
+    },
 }
 
 struct SceneWorkerInput {
@@ -2731,7 +2988,8 @@ struct SceneWorkerInput {
     latest_cloud: Option<CloudIngestJob>,
     latest_depth: Option<DepthIngestJob>,
     latest_proprio: Option<ProprioFeedbackJob>,
-    latest_glass_masks: Option<GlassMasksJob>,
+    latest_glass_obs: Option<GlassObsWorkerJob>,
+    latest_glass_fallback: Option<GlassFallbackJob>,
     prune_depth_mono_s: Option<f64>,
     mapped_support_path: Option<Arc<Vec<[f64; 3]>>>,
     want_clear_columns: bool,
@@ -2760,21 +3018,27 @@ struct LiveSceneSnapshot {
     support_bits: Arc<Vec<u8>>,
     obstacle_bits: Arc<Vec<u8>>,
     known_free_bits: Arc<Vec<u8>>,
+    support_z_cols: Arc<Vec<u128>>,
+    obstacle_z_cols: Arc<Vec<u128>>,
     debug_points: Option<Vec<[f32; 4]>>,
 }
 
 struct SceneWorkerOutput {
     latest_snap: Option<LiveSceneSnapshot>,
     latest_depth_stats: Option<(u64, DepthStats)>,
+    latest_glass_state: Option<(u64, Vec<GlassCautionZone>, Option<(f64, usize)>)>,
     pending_clear_cols: Option<(u64, Vec<ObservedClearColumn>)>,
     recycle_bins: Vec<Vec<u8>>,
+    recycle_col_bins: Vec<Vec<u128>>,
 }
 
 /// Asynchronous wrapper around `ObstacleScene3D` that keeps 3D LiDAR ingestion,
 /// `MotionLayer` clustering, and bitmap packing off the 100 Hz control loop.
 pub struct AsyncObstacleScene {
     last_semantic_stamp: msg::Time,
+    last_glass_obs_watermark: Option<(i64, f64)>,
     semantic_input: Option<(f64, usize)>,
+    glass_caution_zones: Vec<GlassCautionZone>,
     lidar_peak_points: Option<usize>,
     request_hit_bounds: bool,
     hit_bounds: Option<Arc<NavTerrain>>,
@@ -2810,6 +3074,7 @@ fn run_scene_worker(
     let mut worker_clear_epoch = 0u64;
     let mut skip_neg = false;
     let mut last_debug_sample_at: Option<std::time::Instant> = None;
+    let mut last_real_obs_mono_s: Option<f64> = None;
     loop {
         let (
             clear_ep,
@@ -2817,7 +3082,8 @@ fn run_scene_worker(
             cloud_job,
             depth_job,
             proprio_job,
-            glass_masks_job,
+            glass_obs_job,
+            glass_fallback_job,
             prune_depth_mono_s,
             mapped_path,
             want_clear,
@@ -2833,7 +3099,8 @@ fn run_scene_worker(
                 && slot.latest_cloud.is_none()
                 && slot.latest_depth.is_none()
                 && slot.latest_proprio.is_none()
-                && slot.latest_glass_masks.is_none()
+                && slot.latest_glass_obs.is_none()
+                && slot.latest_glass_fallback.is_none()
                 && slot.prune_depth_mono_s.is_none()
                 && slot.mapped_support_path.is_none()
                 && !slot.want_clear_columns
@@ -2851,7 +3118,8 @@ fn run_scene_worker(
                 slot.latest_cloud.take(),
                 slot.latest_depth.take(),
                 slot.latest_proprio.take(),
-                slot.latest_glass_masks.take(),
+                slot.latest_glass_obs.take(),
+                slot.latest_glass_fallback.take(),
                 slot.prune_depth_mono_s.take(),
                 slot.mapped_support_path.take(),
                 wc,
@@ -2866,6 +3134,7 @@ fn run_scene_worker(
             worker_clear_epoch = clear_ep;
             skip_neg = false;
             last_debug_sample_at = None;
+            last_real_obs_mono_s = None;
         }
         if let Some(pos) = init_pos {
             worker_scene.ensure_initialized(pos);
@@ -2891,9 +3160,14 @@ fn run_scene_worker(
         let mut depth_touched = false;
         let mut depth_changed = false;
         if let Some(job) = depth_job {
-            depth_touched = true;
-            depth_changed |=
-                worker_scene.ingest_depth_frame(&job.frame, &job.intr, &job.map_body, job.mono_s);
+            depth_touched |= job.feed_occupancy;
+            depth_changed |= worker_scene.ingest_depth_frame_ex(
+                &job.frame,
+                job.intr.as_ref(),
+                job.map_body.as_ref(),
+                job.feed_occupancy,
+                job.mono_s,
+            );
         }
         if let Some(p_mono) = prune_depth_mono_s {
             depth_touched = true;
@@ -2908,15 +3182,85 @@ fn run_scene_worker(
                 job.mono_s,
             )
         });
-        let glass_changed = glass_masks_job.is_some_and(|job| {
-            worker_scene.ingest_glass_masks_latest_scan(
-                job.robot_pos,
-                job.robot_yaw,
-                &job.camera,
-                &job.masks,
-                job.mono_s,
-            )
-        });
+        let glass_job_ran = glass_obs_job.is_some() || glass_fallback_job.is_some();
+        let mut glass_semantic_input: Option<(f64, usize)> = None;
+        let mut glass_changed = false;
+        if let Some(job) = glass_obs_job {
+            if let Some(dec) = decode_glass_observation_json(&job.payload_bytes) {
+                last_real_obs_mono_s = Some(job.mono_s);
+                glass_semantic_input = Some((job.mono_s, dec.instances.len()));
+                // Real perception predictions must never silently fall back to synthetic fx=520.
+                if let Some(intr) = dec.intrinsics.or(job.fallback_intr) {
+                    let cam = CameraModel2d::from_intrinsics_and_extrinsic(
+                        &intr,
+                        job.camera_to_body,
+                        job.extrinsic_set,
+                    )
+                    .scaled_to(dec.image_w, dec.image_h)
+                    .with_map_body(job.map_body);
+                    glass_changed |= worker_scene.ingest_glass_instances_latest_scan(
+                        job.robot_pos,
+                        job.robot_yaw,
+                        &cam,
+                        &dec.instances,
+                        Some(dec.stamp_s),
+                        dec.depth_stamp_s,
+                        Some(job.wall_now_s),
+                        job.mono_s,
+                    );
+                }
+            }
+        }
+        match glass_fallback_job {
+            Some(GlassFallbackJob::Masks {
+                robot_pos,
+                robot_yaw,
+                camera,
+                masks,
+                mono_s,
+            }) => {
+                glass_semantic_input = Some((mono_s, masks.len()));
+                glass_changed |= worker_scene.ingest_glass_masks_latest_scan(
+                    robot_pos,
+                    robot_yaw,
+                    &camera,
+                    &masks,
+                    mono_s,
+                );
+            }
+            Some(GlassFallbackJob::Semantic {
+                robot_pos,
+                robot_yaw,
+                mut camera,
+                image,
+                class_id,
+                wall_now_s,
+                mono_s,
+            }) => {
+                // SemanticImage is a fallback stream: never let it race or override live real
+                // glass_observation_v1 frames arriving within the last 0.50 s.
+                let real_obs_live = last_real_obs_mono_s.is_some_and(|t| mono_s - t <= 0.50);
+                if !real_obs_live {
+                    let instances = decode_semantic_instances(&image, class_id, Some(&mut camera));
+                    glass_semantic_input = Some((mono_s, instances.len()));
+                    let sem_stamp = (image.header.stamp.sec as f64)
+                        + (image.header.stamp.nanosec as f64) * 1e-9;
+                    let stamp_opt =
+                        (sem_stamp.is_finite() && sem_stamp > 0.0).then_some(sem_stamp);
+                    glass_changed |= worker_scene.ingest_glass_instances_latest_scan(
+                        robot_pos,
+                        robot_yaw,
+                        &camera,
+                        &instances,
+                        stamp_opt,
+                        None,
+                        Some(wall_now_s),
+                        mono_s,
+                    );
+                }
+            }
+            None => {}
+        }
 
         let want_snap = (cloud_updated
             || depth_changed
@@ -2930,7 +3274,7 @@ fn run_scene_worker(
                 == worker_clear_epoch;
         let snap = if want_snap && epoch_current {
             let meta = worker_scene.local_map.meta();
-            let (mut inf, mut meas, mut sup, mut obs, mut kf) = {
+            let (mut inf, mut meas, mut sup, mut obs, mut kf, mut sup_cols, mut obs_cols) = {
                 let mut out = output_bg.lock().unwrap_or_else(|e| e.into_inner());
                 let mut take_buf = || {
                     let mut v = out.recycle_bins.pop().unwrap_or_default();
@@ -2942,7 +3286,9 @@ fn run_scene_worker(
                 let sup = out.recycle_bins.pop().unwrap_or_default();
                 let obs = out.recycle_bins.pop().unwrap_or_default();
                 let kf = out.recycle_bins.pop().unwrap_or_default();
-                (inf, meas, sup, obs, kf)
+                let sup_cols = out.recycle_col_bins.pop().unwrap_or_default();
+                let obs_cols = out.recycle_col_bins.pop().unwrap_or_default();
+                (inf, meas, sup, obs, kf, sup_cols, obs_cols)
             };
             let robot_pos = [
                 worker_scene.last_robot_xy[0],
@@ -2970,6 +3316,8 @@ fn run_scene_worker(
                 &mut obs,
                 &mut kf,
             );
+            build_z_cols_u128(&sup, meta.size_x, meta.size_y, meta.size_z, &mut sup_cols);
+            build_z_cols_u128(&obs, meta.size_x, meta.size_y, meta.size_z, &mut obs_cols);
             let debug_points = if debug_points_limit > 0
                 && last_debug_sample_at
                     .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
@@ -3008,6 +3356,8 @@ fn run_scene_worker(
                 support_bits: Arc::new(sup),
                 obstacle_bits: Arc::new(obs),
                 known_free_bits: Arc::new(kf),
+                support_z_cols: Arc::new(sup_cols),
+                obstacle_z_cols: Arc::new(obs_cols),
                 debug_points,
             })
         } else {
@@ -3029,6 +3379,12 @@ fn run_scene_worker(
         }
 
         let depth_stats_out = (depth_touched || cloud_updated).then(|| worker_scene.depth_stats());
+        let glass_state_out = (glass_job_ran || cloud_updated).then(|| {
+            (
+                worker_scene.glass_guard.caution_zones().to_vec(),
+                glass_semantic_input,
+            )
+        });
         let clear_cols = if want_clear && worker_scene.cloud_count > 0 {
             let cols = worker_scene.extract_observed_clear_columns(clear_origin, clear_ground_z);
             (!cols.is_empty()).then_some(cols)
@@ -3036,7 +3392,11 @@ fn run_scene_worker(
             None
         };
 
-        if snap.is_some() || depth_stats_out.is_some() || clear_cols.is_some() {
+        if snap.is_some()
+            || depth_stats_out.is_some()
+            || glass_state_out.is_some()
+            || clear_cols.is_some()
+        {
             let latest_clear_epoch =
                 input_bg.0.lock().unwrap_or_else(|e| e.into_inner()).clear_epoch;
             if latest_clear_epoch == worker_clear_epoch {
@@ -3056,10 +3416,24 @@ fn run_scene_worker(
                                 }
                             }
                         }
+                        for cols in [old.support_z_cols, old.obstacle_z_cols] {
+                            if let Ok(v) = Arc::try_unwrap(cols) {
+                                if out.recycle_col_bins.len() < 6 {
+                                    out.recycle_col_bins.push(v);
+                                }
+                            }
+                        }
                     }
                 }
                 if let Some(ds) = depth_stats_out {
                     out.latest_depth_stats = Some((worker_clear_epoch, ds));
+                }
+                if let Some((zones, sem_in)) = glass_state_out {
+                    let prev_sem = out
+                        .latest_glass_state
+                        .as_ref()
+                        .and_then(|(_, _, prev)| *prev);
+                    out.latest_glass_state = Some((worker_clear_epoch, zones, sem_in.or(prev_sem)));
                 }
                 if let Some(cols) = clear_cols {
                     out.pending_clear_cols = Some((worker_clear_epoch, cols));
@@ -3093,7 +3467,8 @@ impl AsyncObstacleScene {
                 latest_cloud: None,
                 latest_depth: None,
                 latest_proprio: None,
-                latest_glass_masks: None,
+                latest_glass_obs: None,
+                latest_glass_fallback: None,
                 prune_depth_mono_s: None,
                 mapped_support_path: None,
                 want_clear_columns: false,
@@ -3106,8 +3481,10 @@ impl AsyncObstacleScene {
         let output = Arc::new(Mutex::new(SceneWorkerOutput {
             latest_snap: None,
             latest_depth_stats: None,
+            latest_glass_state: None,
             pending_clear_cols: None,
             recycle_bins: Vec::with_capacity(10),
+            recycle_col_bins: Vec::with_capacity(6),
         }));
         let input_bg = Arc::clone(&input);
         let output_bg = Arc::clone(&output);
@@ -3119,7 +3496,9 @@ impl AsyncObstacleScene {
         init_meta_gen.generation = 1;
         Self {
             last_semantic_stamp: msg::Time::default(),
+            last_glass_obs_watermark: None,
             semantic_input: None,
+            glass_caution_zones: Vec::new(),
             lidar_peak_points: None,
             request_hit_bounds: false,
             hit_bounds: None,
@@ -3193,7 +3572,9 @@ impl AsyncObstacleScene {
     pub fn clear(&mut self) {
         self.reset_epoch = self.reset_epoch.wrapping_add(1).max(1);
         self.last_semantic_stamp = msg::Time::default();
+        self.last_glass_obs_watermark = None;
         self.semantic_input = None;
+        self.glass_caution_zones.clear();
         self.lidar_peak_points = None;
         self.request_hit_bounds = false;
         self.hit_bounds = None;
@@ -3224,7 +3605,8 @@ impl AsyncObstacleScene {
             slot.latest_cloud = None;
             slot.latest_depth = None;
             slot.latest_proprio = None;
-            slot.latest_glass_masks = None;
+            slot.latest_glass_obs = None;
+            slot.latest_glass_fallback = None;
             slot.prune_depth_mono_s = None;
             slot.mapped_support_path = None;
             slot.want_clear_columns = false;
@@ -3232,6 +3614,7 @@ impl AsyncObstacleScene {
         let mut out = self.output.lock().unwrap_or_else(|e| e.into_inner());
         out.latest_snap = None;
         out.latest_depth_stats = None;
+        out.latest_glass_state = None;
         out.pending_clear_cols = None;
     }
 
@@ -3292,11 +3675,23 @@ impl AsyncObstacleScene {
         map_body: RigidTransform,
         mono_s: f64,
     ) {
+        self.submit_depth_frame_ex(frame, Some(intr), Some(map_body), true, mono_s);
+    }
+
+    pub fn submit_depth_frame_ex(
+        &mut self,
+        frame: DepthFrame,
+        intr: Option<DepthIntrinsics>,
+        map_body: Option<RigidTransform>,
+        feed_occupancy: bool,
+        mono_s: f64,
+    ) {
         self.notify_input(|slot| {
             slot.latest_depth = Some(DepthIngestJob {
                 frame,
                 intr,
                 map_body,
+                feed_occupancy,
                 mono_s,
             });
         });
@@ -3321,21 +3716,77 @@ impl AsyncObstacleScene {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn submit_glass_frame(
         &mut self,
         robot_pos: [f64; 3],
         robot_yaw: f64,
-        mut camera: CameraModel2d,
+        camera: CameraModel2d,
         image: &msg::SemanticImage,
         class_id: u32,
+        wall_now_s: f64,
         mono_s: f64,
     ) -> bool {
         if !new_glass_frame(&mut self.last_semantic_stamp, &image.header.stamp) {
             return false;
         }
-        let masks = crate::glass_guard::decode_glass_masks(image, class_id, Some(&mut camera));
-        self.semantic_input = Some((mono_s, masks.len()));
-        self.submit_glass_masks(robot_pos, robot_yaw, camera, masks, mono_s);
+        self.semantic_input = Some((mono_s, self.semantic_input.map_or(0, |(_, prev)| prev)));
+        let cloned = image.clone();
+        self.notify_input(|slot| {
+            slot.latest_glass_fallback = Some(GlassFallbackJob::Semantic {
+                robot_pos,
+                robot_yaw,
+                camera,
+                image: cloned,
+                class_id,
+                wall_now_s,
+                mono_s,
+            });
+        });
+        true
+    }
+
+    /// Submit a real perception `glass_observation_v1` JSON payload for off-thread decoding and
+    /// RGB-D+LiDAR verification. Enforces positive strictly-monotonic source timestamps per
+    /// `source_generation`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_glass_observation(
+        &mut self,
+        stamp_s: f64,
+        source_generation: i64,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        camera_to_body: [f64; 6],
+        extrinsic_set: bool,
+        fallback_intr: Option<DepthIntrinsics>,
+        map_body: RigidTransform,
+        payload_bytes: Vec<u8>,
+        wall_now_s: f64,
+        mono_s: f64,
+    ) -> bool {
+        if !stamp_s.is_finite() || stamp_s <= 0.0 {
+            return false;
+        }
+        if let Some((prev_gen, prev_s)) = self.last_glass_obs_watermark {
+            if prev_gen == source_generation && stamp_s <= prev_s + 1e-9 {
+                return false;
+            }
+        }
+        self.last_glass_obs_watermark = Some((source_generation, stamp_s));
+        self.semantic_input = Some((mono_s, self.semantic_input.map_or(0, |(_, prev)| prev)));
+        self.notify_input(|slot| {
+            slot.latest_glass_obs = Some(GlassObsWorkerJob {
+                robot_pos,
+                robot_yaw,
+                camera_to_body,
+                extrinsic_set,
+                fallback_intr,
+                map_body,
+                payload_bytes,
+                wall_now_s,
+                mono_s,
+            });
+        });
         true
     }
 
@@ -3348,7 +3799,7 @@ impl AsyncObstacleScene {
         mono_s: f64,
     ) {
         self.notify_input(|slot| {
-            slot.latest_glass_masks = Some(GlassMasksJob {
+            slot.latest_glass_fallback = Some(GlassFallbackJob::Masks {
                 robot_pos,
                 robot_yaw,
                 camera,
@@ -3423,18 +3874,29 @@ impl AsyncObstacleScene {
     }
 
     pub fn poll_snapshot(&mut self) -> bool {
-        let (snap, depth_stats, clear_cols) = {
+        let (snap, depth_stats, glass_state, clear_cols) = {
             let mut out = self.output.lock().unwrap_or_else(|e| e.into_inner());
             let snap = out
                 .latest_snap
                 .take()
                 .filter(|s| s.reset_epoch == self.reset_epoch);
             let ds = take_for_epoch(&mut out.latest_depth_stats, self.reset_epoch);
+            let gs = out
+                .latest_glass_state
+                .take()
+                .filter(|(ep, _, _)| *ep == self.reset_epoch)
+                .map(|(_, zones, sem_in)| (zones, sem_in));
             let cols = take_for_epoch(&mut out.pending_clear_cols, self.reset_epoch);
-            (snap, ds, cols)
+            (snap, ds, gs, cols)
         };
         if let Some(ds) = depth_stats {
             self.depth_stats = ds;
+        }
+        if let Some((zones, sem_in)) = glass_state {
+            self.glass_caution_zones = zones;
+            if sem_in.is_some() {
+                self.semantic_input = sem_in;
+            }
         }
         if let Some(cols) = clear_cols {
             self.pending_clear_cols = cols;
@@ -3463,6 +3925,10 @@ impl AsyncObstacleScene {
         let old_sup = std::mem::replace(&mut self.grid.support_bits, snap.support_bits);
         let old_obs = std::mem::replace(&mut self.grid.obstacle_bits, snap.obstacle_bits);
         let old_kf = std::mem::replace(&mut self.grid.known_free_bits, snap.known_free_bits);
+        let old_sup_cols =
+            std::mem::replace(&mut self.grid.support_z_cols, snap.support_z_cols);
+        let old_obs_cols =
+            std::mem::replace(&mut self.grid.obstacle_z_cols, snap.obstacle_z_cols);
         let recycled: [Option<Vec<u8>>; 5] = [
             Arc::try_unwrap(old_inf).ok(),
             Arc::try_unwrap(old_meas).ok(),
@@ -3470,11 +3936,20 @@ impl AsyncObstacleScene {
             Arc::try_unwrap(old_obs).ok(),
             Arc::try_unwrap(old_kf).ok(),
         ];
-        if recycled.iter().any(Option::is_some) {
+        let recycled_cols: [Option<Vec<u128>>; 2] = [
+            Arc::try_unwrap(old_sup_cols).ok(),
+            Arc::try_unwrap(old_obs_cols).ok(),
+        ];
+        if recycled.iter().any(Option::is_some) || recycled_cols.iter().any(Option::is_some) {
             let mut out = self.output.lock().unwrap_or_else(|e| e.into_inner());
             for v in recycled.into_iter().flatten() {
                 if out.recycle_bins.len() < 10 {
                     out.recycle_bins.push(v);
+                }
+            }
+            for v in recycled_cols.into_iter().flatten() {
+                if out.recycle_col_bins.len() < 6 {
+                    out.recycle_col_bins.push(v);
                 }
             }
         }
@@ -3571,6 +4046,22 @@ impl AsyncObstacleScene {
         self.glass_guard_planes
     }
 
+    pub fn glass_caution_speed_cap_mps(
+        &self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        mono_s: f64,
+    ) -> Option<f64> {
+        caution_speed_cap_for_zones(&self.glass_caution_zones, robot_pos, robot_yaw, mono_s)
+    }
+
+    pub fn glass_caution_zone_count(&self, mono_s: f64) -> usize {
+        self.glass_caution_zones
+            .iter()
+            .filter(|z| mono_s <= z.expires_s)
+            .count()
+    }
+
     pub fn virtual_barrier_inject_count(&self) -> u64 {
         self.proprio_barrier_injects
     }
@@ -3640,7 +4131,9 @@ impl AsyncObstacleScene {
                 let grid = v.grid.clone().with_hit_bounds(hits);
                 let mut next = grid.view(v.bits).with_conformal_pad(v.conformal_pad_m);
                 if v.has_surface_layers() {
-                    next = next.with_surface_layers(v.support_bits, v.obstacle_bits, v.known_free_bits);
+                    next = next
+                        .with_surface_layers(v.support_bits, v.obstacle_bits, v.known_free_bits)
+                        .with_surface_layer_cols(v.support_z_cols, v.obstacle_z_cols);
                 }
                 f(Some(next))
             } else {

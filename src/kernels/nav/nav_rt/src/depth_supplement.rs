@@ -120,6 +120,43 @@ impl DepthFrame {
             inline_intrinsics: None,
         })
     }
+
+    /// Sample valid metric depth (meters) at pixel `(u, v)`, returning `None` for invalid/zero/OOB.
+    pub fn sample_depth_m(&self, u: usize, v: usize, fallback_scale: f64) -> Option<f64> {
+        if u >= self.width as usize || v >= self.height as usize {
+            return None;
+        }
+        let scale = self
+            .inline_intrinsics
+            .filter(|i| i.depth_scale.is_finite() && i.depth_scale > 0.0)
+            .map(|i| i.depth_scale)
+            .unwrap_or(fallback_scale);
+        let d = match self.encoding.as_str() {
+            "16UC1" | "mono16" => {
+                if !scale.is_finite() || scale <= 0.0 {
+                    return None;
+                }
+                let off = v.checked_mul(self.step)?.checked_add(u.checked_mul(2)?)?;
+                if off + 2 > self.data.len() {
+                    return None;
+                }
+                let raw = read_u16_le(&self.data, off);
+                if raw == 0 {
+                    return None;
+                }
+                raw as f64 * scale
+            }
+            "32FC1" => {
+                let off = v.checked_mul(self.step)?.checked_add(u.checked_mul(4)?)?;
+                if off + 4 > self.data.len() {
+                    return None;
+                }
+                read_f32_le(&self.data, off)
+            }
+            _ => return None,
+        };
+        (d.is_finite() && (0.10..=15.0).contains(&d)).then_some(d)
+    }
 }
 
 #[derive(Clone, Debug, Default)]

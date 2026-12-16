@@ -278,9 +278,9 @@ fn assist_ramp_feedback() {
     scene.ingest_cloud(pos, &make_cloud(&pillar_points(1.0, 2.0, 0.1), 1.0), 1.0, 1.0);
     let stick = LtNavTwist { vx: 0.45, ..Default::default() };
     for (mode, slowed, limited) in [
-        ("teleop_3d_detour", 0, false),
-        ("teleop_3d_detour", 1, true),
-        ("teleop_3d_steer", 1, false),
+        (AssistMode::Detour, 0, false),
+        (AssistMode::Detour, 1, true),
+        (AssistMode::Steer, 1, false),
     ] {
         let mut planner = TeleopAvoidPlanner { last_mode: mode, ..Default::default() };
         planner.mppi.record_applied(stick);
@@ -300,7 +300,7 @@ fn assist_ramp_feedback() {
             )
         });
         let Mppi3dStepOutcome::Command { twist, .. } = step else { panic!("open path blocked") };
-        assert_eq!(twist.vx < 0.30, limited, "{mode} slowed={slowed} vx={}", twist.vx);
+        assert_eq!(twist.vx < 0.30, limited, "{mode:?} slowed={slowed} vx={}", twist.vx);
     }
 }
 
@@ -3004,4 +3004,547 @@ fn teleop_reverse_anchor_and_gentle() {
         strafe, pos, 0.0, 0.0, LtNavTwist::default(), true, 1.2, &cfg_go2, &mut scene2, &geofence, None,
     );
     assert!(!s_out.active && !p2.is_active(), "dominant strafe must bypass corridor anchor");
+}
+
+// Centered 0.8m x 0.9m box in 3.6m corridor with 3D surface layers must detour past x=6.0 cleanly.
+#[test]
+fn corridor_detour_box_surface_layers() {
+    let mut cfg = NavdConfig::default();
+    cfg.collision_cylinder_radius_m = 0.31;
+    cfg.collision_cylinder_offset_m = 0.17;
+    cfg.collision_clearance_below_m = 0.05;
+    cfg.collision_clearance_above_m = 0.35;
+    cfg.octo_options.support_height_m = 0.39;
+    cfg.teleop_max_speed_mps = 1.0;
+    cfg.teleop_max_yaw_rate = 1.0;
+
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+    let mut planner = TeleopAvoidPlanner::default();
+
+    let mut pts = Vec::new();
+    // Flat floor y in [-1.8, 1.8], x in [0.0, 11.0]
+    for ix in 0..=110 {
+        let x = ix as f32 * 0.10;
+        for iy in -18..=18 {
+            pts.push([x, iy as f32 * 0.10, 0.0]);
+        }
+        // Corridor walls at y = +-1.80
+        for iz in 1..=12 {
+            let z = iz as f32 * 0.10;
+            pts.push([x, -1.80, z]);
+            pts.push([x, 1.80, z]);
+        }
+    }
+    // Centered box at x in [4.20, 5.00], y in [-0.45, 0.45], z in [0.0, 1.30]
+    for ix in 42..=50 {
+        for iy in -5..=5 {
+            let y = (iy as f32 * 0.09).clamp(-0.45, 0.45);
+            for iz in 1..=13 {
+                pts.push([ix as f32 * 0.10, y, iz as f32 * 0.10]);
+            }
+        }
+    }
+
+    let mut pos = [1.5_f64, 0.0, 0.465];
+    let mut yaw = 0.0_f64;
+    let mut measured = LtNavTwist::default();
+    let op = LtNavTwist { vx: 0.50, vy: 0.0, wz: 0.0 };
+    scene.ingest_cloud(pos, &make_cloud(&pts, 1.0), 1.0, 1.0);
+
+    for step in 0..240 {
+        let t = 1.0 + step as f64 * 0.05;
+        if step % 2 == 0 {
+            scene.ingest_cloud(pos, &make_cloud(&pts, t), t, t);
+        }
+        let out = planner.assist_pitched(
+            op, pos, yaw, 0.0, measured, true, t, &cfg, &mut scene, &geofence, None,
+        );
+        let c = yaw.cos();
+        let s = yaw.sin();
+        pos[0] += (c * out.cmd.vx - s * out.cmd.vy) * 0.05;
+        pos[1] += (s * out.cmd.vx + c * out.cmd.vy) * 0.05;
+        yaw = normalize_angle(yaw + out.cmd.wz * 0.05);
+        measured = out.cmd;
+        if pos[0] > 7.5 {
+            break;
+        }
+    }
+    assert!(pos[0] > 6.5, "corridor_detour_box must detour past box, stopped at pos={pos:?} yaw={yaw:.2}");
+}
+
+// Dead-end latch must not release merely because body yaw angles past a still-blocking obstacle.
+#[test]
+fn dead_end_latch_holds_when_angled_at_blocked_corridor() {
+    let mut cfg = NavdConfig::default();
+    cfg.collision_cylinder_radius_m = 0.31;
+    cfg.collision_cylinder_offset_m = 0.17;
+    cfg.octo_options.support_height_m = 0.39;
+    let geofence = GeofenceStore::new(None);
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let mut planner = TeleopAvoidPlanner::default();
+    let pos = [0.0, 0.0, 0.437];
+    let op = LtNavTwist { vx: 0.50, vy: 0.0, wz: 0.0 };
+
+    // Floor + blocking slab straight ahead (+X), open space to the right (-0.80 rad).
+    let mut pts = Vec::new();
+    for ix in -10..=25 {
+        for iy in -25..=25 {
+            pts.push([ix as f32 * 0.10, iy as f32 * 0.10, 0.0]);
+        }
+    }
+    for ix in 7..=12 {
+        for iy in -4..=4 {
+            for iz in 2..=10 {
+                pts.push([ix as f32 * 0.10, iy as f32 * 0.10, iz as f32 * 0.10]);
+            }
+        }
+    }
+    scene.ingest_cloud(pos, &make_cloud(&pts, 1.0), 1.0, 1.0);
+    // Establish locked anchor_yaw = 0.0 and dead_end_latched = true.
+    planner.anchor_yaw = Some(0.0);
+    planner.anchor_cmd_angle = Some(0.0);
+    planner.anchor_pos = Some(pos);
+    planner.dead_end_latched = true;
+
+    // Angled away (-0.85 rad): straight_blocked is false, but anchor_yaw=0.0 is still blocked.
+    let angled = -0.85;
+    let out1 = planner.assist_pitched(
+        op, pos, angled, 0.0, LtNavTwist::default(), true, 1.0, &cfg, &mut scene, &geofence, None,
+    );
+    let out2 = planner.assist_pitched(
+        op, pos, angled, 0.0, LtNavTwist::default(), true, 1.6, &cfg, &mut scene, &geofence, None,
+    );
+    assert_eq!(out1.reason, "dead_end_stop");
+    assert_eq!(out2.reason, "dead_end_stop");
+    assert!(planner.dead_end_latched, "latch must stay held while locked corridor remains blocked");
+}
+
+// A latched dead-end whose anchor ray stays blocked must still unlock into a verified detour
+// when the obstacle map changes and opens a wide passable flank (P1-05).
+#[test]
+fn dead_end_latch_releases_when_flank_opens() {
+    let mut cfg = NavdConfig::default();
+    cfg.collision_cylinder_radius_m = 0.31;
+    cfg.collision_cylinder_offset_m = 0.17;
+    cfg.octo_options.support_height_m = 0.39;
+    let geofence = GeofenceStore::new(None);
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let mut planner = TeleopAvoidPlanner::default();
+    let pos = [0.0, 0.0, 0.437];
+    let op = LtNavTwist { vx: 0.50, vy: 0.0, wz: 0.0 };
+
+    // 1. Sealed wall across y in [-2.0, +2.0] at x = 1.0 -> latch dead_end_stop.
+    let mut floor = Vec::new();
+    for ix in -8..=36 {
+        for iy in -24..=24 {
+            floor.push([ix as f32 * 0.10, iy as f32 * 0.10, 0.0]);
+        }
+    }
+    let mut sealed = floor.clone();
+    for iy in -20..=20 {
+        for iz in 2..=12 {
+            sealed.push([1.0, iy as f32 * 0.10, iz as f32 * 0.10]);
+        }
+    }
+    scene.ingest_cloud(pos, &make_cloud(&sealed, 1.0), 1.0, 1.0);
+    planner.anchor_yaw = Some(0.0);
+    planner.anchor_cmd_angle = Some(0.0);
+    planner.anchor_pos = Some(pos);
+    planner.dead_end_latched = true;
+    planner.dead_end_latch_map_gen = scene.map_generation();
+    planner.dead_end_probe_s = 1.0;
+
+    // Static unchanged wall stays silently latched.
+    let hold = planner.assist_pitched(
+        op, pos, 0.0, 0.0, LtNavTwist::default(), true, 1.6, &cfg, &mut scene, &geofence, None,
+    );
+    assert_eq!(hold.reason, "dead_end_stop");
+    assert!(planner.dead_end_latched);
+
+    // 2. Flanking door opens (only a compact center pillar remains at y in [-0.2, 0.2],
+    //    so anchor_yaw=0.0 is STILL blocked, while wide flanks open cleanly).
+    let mut opened = floor;
+    for iy in -2..=2 {
+        for iz in 2..=12 {
+            opened.push([1.15, iy as f32 * 0.10, iz as f32 * 0.10]);
+        }
+    }
+    scene.clear();
+    // Ingest two scans after clear so map_generation advances past the latched generation
+    // (matching live LiDAR updates when a flanking barrier moves away).
+    scene.ingest_cloud(pos, &make_cloud(&opened, 1.8), 1.8, 1.8);
+    scene.ingest_cloud(pos, &make_cloud(&opened, 2.0), 2.0, 2.0);
+    let released = planner.assist_pitched(
+        op, pos, 0.0, 0.0, LtNavTwist::default(), true, 2.0, &cfg, &mut scene, &geofence, None,
+    );
+    assert_eq!(
+        released.reason, "teleop_3d_detour",
+        "newly opened flank must release dead-end latch into verified detour, got {released:?}"
+    );
+    assert!(!planner.dead_end_latched);
+}
+
+// Stress closed-loop detour -> realign -> passthrough continuity and rapid stick reversals:
+// verify zero NaNs, bounded per-tick yaw-rate step (no rejoin snap), and clean obstacle clearance.
+#[test]
+fn teleop_avoid_stress_continuity_and_reversals() {
+    let mut cfg = NavdConfig::default();
+    cfg.collision_cylinder_radius_m = 0.25;
+    cfg.collision_cylinder_offset_m = 0.16;
+    let geofence = GeofenceStore::new(None);
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let mut planner = TeleopAvoidPlanner::default();
+
+    // Narrow corridor (y in [-1.5, +1.5]) with an offset box forcing a smooth detour + rejoin.
+    let mut pts = Vec::new();
+    for ix in -5..=55 {
+        let x = ix as f32 * 0.10;
+        for iz in 2..=8 {
+            let z = iz as f32 * 0.10;
+            pts.push([x, 1.50, z]);
+            pts.push([x, -1.50, z]);
+        }
+    }
+    for ix in 16..=22 {
+        for iy in -3..=3 {
+            for iz in 2..=8 {
+                pts.push([ix as f32 * 0.10, iy as f32 * 0.10, iz as f32 * 0.10]);
+            }
+        }
+    }
+    scene.ingest_cloud([0.0, 0.0, 0.40], &make_cloud(&pts, 1.0), 1.0, 1.0);
+
+    let mut pos = [0.0, 0.0, 0.40];
+    let mut yaw = 0.0_f64;
+    let mut vel = LtNavTwist::default();
+    let op = LtNavTwist { vx: 0.65, vy: 0.0, wz: 0.0 };
+    let dt = 0.04;
+    let mut prev_wz = 0.0_f64;
+    let mut max_dwz = 0.0_f64;
+    let mut saw_detour = false;
+    let mut saw_realign = false;
+    let mut rapid_sign_flips = 0usize;
+    for step in 0..220 {
+        let t = 1.0 + step as f64 * dt;
+        let out = planner.assist_pitched(
+            op, pos, yaw, 0.0, vel, true, t, &cfg, &mut scene, &geofence, None,
+        );
+        assert!(
+            out.cmd.vx.is_finite() && out.cmd.vy.is_finite() && out.cmd.wz.is_finite(),
+            "non-finite command at step {step}: {out:?}"
+        );
+        if out.reason == "teleop_3d_detour" {
+            saw_detour = true;
+        }
+        if out.reason == "teleop_3d_realign" {
+            saw_realign = true;
+        }
+        if step > 0 {
+            let dwz = (out.cmd.wz - prev_wz).abs();
+            max_dwz = max_dwz.max(dwz);
+            if prev_wz.abs() > 0.35 && out.cmd.wz.abs() > 0.35 && prev_wz * out.cmd.wz < 0.0 {
+                rapid_sign_flips += 1;
+            }
+        }
+        prev_wz = out.cmd.wz;
+        let (sy, cy) = yaw.sin_cos();
+        pos[0] += (cy * out.cmd.vx - sy * out.cmd.vy) * dt;
+        pos[1] += (sy * out.cmd.vx + cy * out.cmd.vy) * dt;
+        yaw = normalize_angle(yaw + out.cmd.wz * dt);
+        vel = out.cmd;
+        if pos[0] > 3.6 {
+            break;
+        }
+    }
+    assert!(saw_detour, "expected teleop_3d_detour around box");
+    assert!(pos[0] > 3.0, "expected robot to clear box, ended at x={:.2}", pos[0]);
+    assert_eq!(
+        rapid_sign_flips, 0,
+        "detour->realign must have zero instantaneous large wz sign flips (saw_realign={saw_realign}, max_dwz={max_dwz:.3})"
+    );
+    assert!(
+        max_dwz <= 0.35,
+        "per-tick wz step must remain bounded during handoff, got max_dwz={max_dwz:.3}"
+    );
+
+    // Sudden joystick reversal mid-motion must reset stale anchor without panicking.
+    let rev = planner.assist_pitched(
+        LtNavTwist { vx: -0.45, vy: 0.0, wz: 0.0 },
+        pos, yaw, 0.0, vel, true, 12.0, &cfg, &mut scene, &geofence, None,
+    );
+    assert!(rev.cmd.vx.is_finite() && rev.cmd.vy.is_finite() && rev.cmd.wz.is_finite());
+}
+
+// Stress back-to-back angled baffle -> realign -> opposite-side baffle chicane under steady
+// forward stick: verify zero false dead-end latches, zero rapid wz sign flips, and full traversal.
+#[test]
+fn teleop_angled_chicane_stress() {
+    let mut cfg = NavdConfig::default();
+    cfg.collision_cylinder_radius_m = 0.25;
+    cfg.collision_cylinder_offset_m = 0.16;
+    let geofence = GeofenceStore::new(None);
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let mut planner = TeleopAvoidPlanner::default();
+
+    let mut pts = Vec::new();
+    for ix in -5..=80 {
+        let x = ix as f32 * 0.10;
+        for iz in 2..=8 {
+            let z = iz as f32 * 0.10;
+            pts.push([x, 1.65, z]);
+            pts.push([x, -1.65, z]);
+        }
+    }
+    // Baffle 1: 30 deg angled wall obstructing center/left (pass right).
+    for i in 0..=14 {
+        let frac = i as f32 / 14.0;
+        let bx = 1.80 + 0.85 * frac;
+        let by = -0.30 + 1.05 * frac;
+        for iz in 2..=8 {
+            pts.push([bx, by, iz as f32 * 0.10]);
+        }
+    }
+    // Baffle 2: opposite-side baffle obstructing center/right (pass left).
+    for i in 0..=12 {
+        let frac = i as f32 / 12.0;
+        let bx = 4.30 + 0.60 * frac;
+        let by = -1.10 + 1.35 * frac;
+        for iz in 2..=8 {
+            pts.push([bx, by, iz as f32 * 0.10]);
+        }
+    }
+    scene.ingest_cloud([0.0, 0.0, 0.40], &make_cloud(&pts, 1.0), 1.0, 1.0);
+
+    let mut pos = [0.0, 0.0, 0.40];
+    let mut yaw = 0.0_f64;
+    let mut vel = LtNavTwist::default();
+    let op = LtNavTwist { vx: 0.65, vy: 0.0, wz: 0.0 };
+    let dt = 0.04;
+    let mut prev_wz = 0.0_f64;
+    let mut max_dwz = 0.0_f64;
+    let mut rapid_sign_flips = 0usize;
+    let mut dead_end_hits = 0usize;
+    for step in 0..420 {
+        let t = 1.0 + step as f64 * dt;
+        if step % 15 == 0 {
+            scene.ingest_cloud(pos, &make_cloud(&pts, t), t, t);
+        }
+        let out = planner.assist_pitched(
+            op, pos, yaw, 0.0, vel, true, t, &cfg, &mut scene, &geofence, None,
+        );
+        assert!(out.cmd.vx.is_finite() && out.cmd.vy.is_finite() && out.cmd.wz.is_finite());
+        if out.reason == "dead_end_stop" {
+            dead_end_hits += 1;
+        }
+        if step > 0 {
+            max_dwz = max_dwz.max((out.cmd.wz - prev_wz).abs());
+            if prev_wz.abs() > 0.35 && out.cmd.wz.abs() > 0.35 && prev_wz * out.cmd.wz < 0.0 {
+                rapid_sign_flips += 1;
+            }
+        }
+        prev_wz = out.cmd.wz;
+        let (sy, cy) = yaw.sin_cos();
+        pos[0] += (cy * out.cmd.vx - sy * out.cmd.vy) * dt;
+        pos[1] += (sy * out.cmd.vx + cy * out.cmd.vy) * dt;
+        yaw = normalize_angle(yaw + out.cmd.wz * dt);
+        vel = out.cmd;
+        assert!(pos[1].abs() < 1.65 - 0.18, "wall contact at y={:.3}, x={:.2}", pos[1], pos[0]);
+        if pos[0] > 6.2 {
+            break;
+        }
+    }
+    assert!(pos[0] > 6.0, "angled chicane must traverse past both baffles, ended at x={:.2}", pos[0]);
+    assert_eq!(dead_end_hits, 0, "passable angled chicane must never false-latch dead_end_stop");
+    assert_eq!(rapid_sign_flips, 0, "chicane must have zero rapid wz flips (max_dwz={max_dwz:.3})");
+    assert!(max_dwz <= 0.35, "chicane per-tick dwz must stay bounded, got {max_dwz:.3}");
+}
+
+// Wide 1.7 m desk in 4.2 m corridor (1.25 m clear side gaps) with 3D surface layers must
+// detour cleanly past x = 6.5 instead of false-latching dead_end_stop.
+#[test]
+fn wide_desk_passable_surface_layers() {
+    let mut cfg = NavdConfig::default();
+    cfg.collision_cylinder_radius_m = 0.31;
+    cfg.collision_cylinder_offset_m = 0.17;
+    cfg.collision_clearance_below_m = 0.05;
+    cfg.collision_clearance_above_m = 0.35;
+    cfg.octo_options.support_height_m = 0.39;
+    cfg.teleop_max_speed_mps = 1.0;
+    cfg.teleop_max_yaw_rate = 1.0;
+
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+    let mut planner = TeleopAvoidPlanner::default();
+
+    let mut pts = Vec::new();
+    for ix in 0..=110 {
+        let x = ix as f32 * 0.10;
+        for iy in -21..=21 {
+            pts.push([x, iy as f32 * 0.10, 0.0]);
+        }
+        for iz in 1..=12 {
+            let z = iz as f32 * 0.10;
+            pts.push([x, -2.10, z]);
+            pts.push([x, 2.10, z]);
+        }
+    }
+    for ix in 42..=50 {
+        for iy in -9..=9 {
+            let y = (iy as f32 * 0.10).clamp(-0.85, 0.85);
+            for iz in 1..=13 {
+                pts.push([ix as f32 * 0.10, y, iz as f32 * 0.10]);
+            }
+        }
+    }
+
+    let mut pos = [1.5_f64, 0.0, 0.465];
+    let mut yaw = 0.0_f64;
+    let mut measured = LtNavTwist::default();
+    let op = LtNavTwist { vx: 0.50, vy: 0.0, wz: 0.0 };
+    scene.ingest_cloud(pos, &make_cloud(&pts, 1.0), 1.0, 1.0);
+
+    let mut dead_end_hits = 0usize;
+    for step in 0..320 {
+        let t = 1.0 + step as f64 * 0.05;
+        if step % 2 == 0 {
+            scene.ingest_cloud(pos, &make_cloud(&pts, t), t, t);
+        }
+        let out = planner.assist_pitched(
+            op, pos, yaw, 0.0, measured, true, t, &cfg, &mut scene, &geofence, None,
+        );
+        if out.reason == "dead_end_stop" {
+            dead_end_hits += 1;
+        }
+        let (s, c) = yaw.sin_cos();
+        pos[0] += (c * out.cmd.vx - s * out.cmd.vy) * 0.05;
+        pos[1] += (s * out.cmd.vx + c * out.cmd.vy) * 0.05;
+        yaw = normalize_angle(yaw + out.cmd.wz * 0.05);
+        measured = out.cmd;
+        if pos[0] > 7.5 {
+            break;
+        }
+    }
+    assert!(
+        pos[0] > 6.5,
+        "wide_desk_passable must detour cleanly past desk, stopped at pos={pos:?} yaw={yaw:.2} dead_end={dead_end_hits}"
+    );
+    assert_eq!(dead_end_hits, 0, "passable wide desk must never false-latch dead_end_stop");
+}
+
+// Same 1.7 m desk in 4.2 m corridor with realistic 2D raycast occlusion (no points behind desk
+// until the robot clears the desk corner) matching MuJoCo teleop_wide_desk_passable.
+#[test]
+fn wide_desk_occluded_surface_layers() {
+    let mut cfg = NavdConfig::default();
+    cfg.collision_cylinder_radius_m = 0.31;
+    cfg.collision_cylinder_offset_m = 0.17;
+    cfg.collision_clearance_below_m = 0.05;
+    cfg.collision_clearance_above_m = 0.35;
+    cfg.octo_options.support_height_m = 0.39;
+    cfg.teleop_max_speed_mps = 1.0;
+    cfg.teleop_max_yaw_rate = 1.0;
+    cfg.tick_hz = 100.0;
+    cfg.teleop_cmd_max_age_s = 0.50;
+
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+    let mut planner = TeleopAvoidPlanner::default();
+
+    let mut all_pts = Vec::new();
+    for ix in 0..=110 {
+        let x = ix as f32 * 0.10;
+        for iy in -21..=21 {
+            all_pts.push([x, iy as f32 * 0.10, 0.0]);
+        }
+        for iz in 1..=12 {
+            let z = iz as f32 * 0.10;
+            all_pts.push([x, -2.10, z]);
+            all_pts.push([x, 2.10, z]);
+        }
+    }
+    for ix in 42..=50 {
+        for iy in -9..=9 {
+            let y = (iy as f32 * 0.10).clamp(-0.85, 0.85);
+            for iz in 1..=13 {
+                all_pts.push([ix as f32 * 0.10, y, iz as f32 * 0.10]);
+            }
+        }
+    }
+
+    // Ray-box occlusion test against the desk [4.25, 4.95] x [-0.85, 0.85].
+    let visible_cloud = |origin: [f64; 3], t: f64| {
+        let (ox, oy) = (origin[0], origin[1]);
+        let vis: Vec<[f32; 3]> = all_pts
+            .iter()
+            .copied()
+            .filter(|p| {
+                let (px, py) = (p[0] as f64, p[1] as f64);
+                let (dx, dy) = (px - ox, py - oy);
+                if dx.hypot(dy) > 8.0 {
+                    return false;
+                }
+                // Slab intersection with desk interior [4.28, 4.92] x [-0.82, 0.82].
+                let (mut tmin, mut tmax) = (0.0_f64, 0.98_f64);
+                for &(o, d, lo, hi) in &[(ox, dx, 4.28, 4.92), (oy, dy, -0.82, 0.82)] {
+                    if d.abs() < 1e-9 {
+                        if o < lo || o > hi {
+                            return true;
+                        }
+                    } else {
+                        let t1 = (lo - o) / d;
+                        let t2 = (hi - o) / d;
+                        tmin = tmin.max(t1.min(t2));
+                        tmax = tmax.min(t1.max(t2));
+                        if tmin > tmax {
+                            return true;
+                        }
+                    }
+                }
+                tmin > tmax
+            })
+            .collect();
+        make_cloud(&vis, t)
+    };
+
+    let mut pos = [1.5_f64, 0.0, 0.465];
+    let mut yaw = 0.0_f64;
+    let mut measured = LtNavTwist::default();
+    let op = LtNavTwist { vx: 0.50, vy: 0.0, wz: 0.0 };
+    scene.ingest_cloud(pos, &visible_cloud(pos, 1.0), 1.0, 1.0);
+
+    let mut dead_end_hits = 0usize;
+    let mut align_ticks = 0usize;
+    for step in 0..1600 {
+        let t = 1.0 + step as f64 * 0.01;
+        if step % 10 == 0 {
+            scene.ingest_cloud(pos, &visible_cloud(pos, t), t, t);
+        }
+        let out = planner.assist_pitched(
+            op, pos, yaw, 0.0, measured, true, t, &cfg, &mut scene, &geofence, None,
+        );
+        if planner.mppi.aligning_heading() {
+            align_ticks += 1;
+        }
+        if out.reason == "dead_end_stop" {
+            dead_end_hits += 1;
+        }
+        let (s, c) = yaw.sin_cos();
+        pos[0] += (c * out.cmd.vx - s * out.cmd.vy) * 0.01;
+        pos[1] += (s * out.cmd.vx + c * out.cmd.vy) * 0.01;
+        yaw = normalize_angle(yaw + out.cmd.wz * 0.01);
+        measured = out.cmd;
+        if pos[0] > 7.5 {
+            break;
+        }
+    }
+    assert!(
+        pos[0] > 6.5,
+        "occluded wide_desk_passable must detour cleanly past desk, stopped at pos={pos:?} yaw={yaw:.2} dead_end={dead_end_hits}"
+    );
+    assert_eq!(dead_end_hits, 0, "occluded passable wide desk must never false-latch dead_end_stop");
+    assert_eq!(
+        align_ticks, 0,
+        "lateral bypass around wide desk must not falsely latch heading-alignment mode"
+    );
 }
