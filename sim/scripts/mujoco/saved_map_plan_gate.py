@@ -1589,8 +1589,13 @@ def generate_office_3000m2_points(
         euler = geom["euler"]
         if geom["type"] == "box":
             if name == "ground_main":
+                # Sub-voxel spacing prevents 0.20 m grid-edge floating-point holes in floor support.
                 _sample_box_top(
-                    points, pos=geom["pos"], size=geom["size"], spacing=spacing, offsets=floor_offsets
+                    points,
+                    pos=geom["pos"],
+                    size=geom["size"],
+                    spacing=min(spacing, 0.15),
+                    offsets=floor_offsets,
                 )
             elif name == "srv_raised_floor":
                 _sample_box_top(

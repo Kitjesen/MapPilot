@@ -123,11 +123,12 @@ def _wait_nav_ready(nav_status_path: Path, timeout_s: float = 40.0) -> dict[str,
 
 def _build_scenario_xml(scenario: str, out_xml: Path) -> tuple[Path, list[str]]:
     """Inject unmapped dynamic obstacles/colleagues/barricades without modifying the base map."""
-    if scenario == "grand_tour":
-        shutil.copyfile(BASE_XML, out_xml)
-        return out_xml, []
-
     xml = BASE_XML.read_text(encoding="utf-8")
+    tex_dir_abs = (BASE_XML.parent.parent / "textures").resolve().as_posix()
+    xml = xml.replace('texturedir="../textures"', f'texturedir="{tex_dir_abs}"')
+    if scenario == "grand_tour":
+        out_xml.write_text(xml, encoding="utf-8")
+        return out_xml, []
     extra_geoms: list[str] = []
     extra_args: list[str] = []
 
