@@ -31,6 +31,9 @@ INDUSTRIAL_PARK_SCENE_XML = (
 NAV_3D_COURSE_SCENE_XML = (
     ROOT / "sim" / "packages" / "worlds" / "nav_3d_course" / "physics" / "nav_3d_course.xml"
 )
+OFFICE_3000M2_SCENE_XML = (
+    ROOT / "sim" / "packages" / "worlds" / "office_floor_3000m2" / "physics" / "office_floor_3000m2.xml"
+)
 STAIR_SHOWCASE_SCENE_XML = (
     ROOT / "sim" / "compat" / "engine" / "worlds" / "thunderv4_stair_showcase.xml"
 )
@@ -63,9 +66,11 @@ MULTILEVEL_SCENE_PRESETS = (
     "rough_terrain_traversability",
 )
 SCENE_PRESETS = ("corridor", "building", "industrial_park", *MULTILEVEL_SCENE_PRESETS)
-SCENE_PRESETS = (*SCENE_PRESETS, "nav_3d_course", "stair_showcase")
+SCENE_PRESETS = (*SCENE_PRESETS, "nav_3d_course", "stair_showcase", "office_floor_3000m2")
 NAV_3D_COURSE_DEFAULT_START = [2.0, 5.65, 0.465]
 NAV_3D_COURSE_DEFAULT_GOAL = [27.0, 11.0, 0.655]
+OFFICE_3000M2_DEFAULT_START = [4.0, 4.5, 0.48]
+OFFICE_3000M2_DEFAULT_GOAL = [53.2, 25.2, 0.48]
 STAIR_SHOWCASE_DEFAULT_START = [-1.0, 0.0, 0.465]
 STAIR_SHOWCASE_DEFAULT_GOAL = [5.9, 0.0, 1.155]
 STAIR_SCENE_PROFILES: dict[str, dict[str, Any]] = {
@@ -355,6 +360,9 @@ def generate_scene_xml(
         return
     if scene_preset == "nav_3d_course":
         shutil.copyfile(NAV_3D_COURSE_SCENE_XML, path)
+        return
+    if scene_preset == "office_floor_3000m2":
+        shutil.copyfile(OFFICE_3000M2_SCENE_XML, path)
         return
     if scene_preset == "stair_showcase":
         shutil.copyfile(STAIR_SHOWCASE_SCENE_XML, path)
@@ -1510,6 +1518,113 @@ def generate_stair_showcase_points(
     return points
 
 
+def _office_3000m2_map_geoms() -> list[dict[str, Any]]:
+    root = ET.parse(OFFICE_3000M2_SCENE_XML).getroot()
+    geoms: list[dict[str, Any]] = []
+    for geom in root.findall("./worldbody/geom"):
+        if geom.attrib.get("contype", "1").strip() == "0":
+            continue
+        geom_type = geom.attrib.get("type", "box").strip().lower()
+        if geom_type not in {"box", "cylinder"}:
+            continue
+        pos = _parse_vec(geom.attrib.get("pos"), 3)
+        size = _parse_vec(geom.attrib.get("size"), 2 if geom_type == "cylinder" else 3)
+        if not pos or not size:
+            continue
+        euler = _parse_vec(geom.attrib.get("euler"), 3) or [0.0, 0.0, 0.0]
+        geoms.append({
+            "name": geom.attrib.get("name", ""),
+            "type": geom_type,
+            "pos": pos,
+            "size": size,
+            "euler": euler,
+        })
+    return geoms
+
+
+def _sample_rotated_box_top(
+    points: list[tuple[float, float, float]],
+    *,
+    pos: list[float],
+    size: list[float],
+    euler: list[float],
+    spacing: float,
+    offsets: list[tuple[float, float, float]],
+) -> None:
+    """Sample top face of an Euler-rotated (XYZ) ramp box for accurate 3D OctoMap support."""
+    rx, ry, rz = (float(euler[0]), float(euler[1]), float(euler[2]))
+    cx_r, sx_r = math.cos(rx), math.sin(rx)
+    cy_r, sy_r = math.cos(ry), math.sin(ry)
+    cz_r, sz_r = math.cos(rz), math.sin(rz)
+    # MuJoCo default eulerseq="xyz": R = Rx * Ry * Rz
+    r00 = cy_r * cz_r
+    r01 = -cy_r * sz_r
+    r02 = sy_r
+    r10 = cx_r * sz_r + sx_r * sy_r * cz_r
+    r11 = cx_r * cz_r - sx_r * sy_r * sz_r
+    r12 = -sx_r * cy_r
+    r20 = sx_r * sz_r - cx_r * sy_r * cz_r
+    r21 = sx_r * cz_r + cx_r * sy_r * sz_r
+    r22 = cx_r * cy_r
+    px, py, pz = pos
+    hx, hy, hz = size
+    for lx in _frange(-hx, hx, spacing):
+        for ly in _frange(-hy, hy, spacing):
+            wx = px + r00 * lx + r01 * ly + r02 * hz
+            wy = py + r10 * lx + r11 * ly + r12 * hz
+            wz = pz + r20 * lx + r21 * ly + r22 * hz
+            _append_hits(points, wx, wy, wz, offsets)
+
+
+def generate_office_3000m2_points(
+    *, spacing: float, hits_per_cell: int = 2
+) -> list[tuple[float, float, float]]:
+    points: list[tuple[float, float, float]] = []
+    # Keep 3,000 m2 point cloud dense enough for 0.20 m OctoMap voxels without redundant bloat.
+    eff_hits = min(max(1, int(hits_per_cell)), 2)
+    offsets = _hit_offsets(spacing, eff_hits)
+    floor_offsets = _hit_offsets(spacing, 1)
+    for geom in _office_3000m2_map_geoms():
+        name = geom["name"]
+        euler = geom["euler"]
+        if geom["type"] == "box":
+            if name == "ground_main":
+                _sample_box_top(
+                    points, pos=geom["pos"], size=geom["size"], spacing=spacing, offsets=floor_offsets
+                )
+            elif name == "srv_raised_floor":
+                _sample_box_top(
+                    points, pos=geom["pos"], size=geom["size"], spacing=min(spacing, 0.12), offsets=offsets
+                )
+            elif abs(euler[0]) > 1e-4 or abs(euler[1]) > 1e-4:
+                _sample_rotated_box_top(
+                    points,
+                    pos=geom["pos"],
+                    size=geom["size"],
+                    euler=euler,
+                    spacing=min(spacing, 0.08),
+                    offsets=offsets,
+                )
+            else:
+                _sample_box_surfaces(
+                    points,
+                    pos=geom["pos"],
+                    size=geom["size"],
+                    spacing=spacing,
+                    offsets=offsets,
+                    yaw=float(euler[2]),
+                )
+        else:
+            _sample_cylinder_surfaces(
+                points,
+                pos=geom["pos"],
+                size=geom["size"],
+                spacing=spacing,
+                offsets=offsets,
+            )
+    return points
+
+
 def generate_industrial_park_points(
     *,
     spacing: float,
@@ -2357,6 +2472,11 @@ def effective_start_goal(args: argparse.Namespace) -> tuple[list[float], list[fl
             start = list(NAV_3D_COURSE_DEFAULT_START)
         if _same_triplet(goal, CORRIDOR_DEFAULT_GOAL):
             goal = list(NAV_3D_COURSE_DEFAULT_GOAL)
+    elif scene_preset == "office_floor_3000m2":
+        if _same_triplet(start, CORRIDOR_DEFAULT_START):
+            start = list(OFFICE_3000M2_DEFAULT_START)
+        if _same_triplet(goal, CORRIDOR_DEFAULT_GOAL):
+            goal = list(OFFICE_3000M2_DEFAULT_GOAL)
     elif scene_preset == "stair_showcase":
         if _same_triplet(start, CORRIDOR_DEFAULT_START):
             start = list(STAIR_SHOWCASE_DEFAULT_START)
@@ -2431,6 +2551,11 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
         )
     elif scene_preset == "nav_3d_course":
         points = generate_nav_3d_course_points(
+            spacing=args.spacing,
+            hits_per_cell=args.hits_per_cell,
+        )
+    elif scene_preset == "office_floor_3000m2":
+        points = generate_office_3000m2_points(
             spacing=args.spacing,
             hits_per_cell=args.hits_per_cell,
         )

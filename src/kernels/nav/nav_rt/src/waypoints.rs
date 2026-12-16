@@ -568,13 +568,23 @@ impl WaypointMission {
     }
 
     /// Advance cursor when the robot smoothly glides past an intermediate via-point.
-    pub fn on_via_passed(&mut self, step: &ChunkStep) {
+    pub fn on_via_passed(&mut self, step: &ChunkStep, next_planned: Option<&ChunkStep>) {
         if !self.is_running() {
             return;
         }
         self.completed_waypoints += 1;
         self.retry_count = 0;
         self.reached_in_cycle = true;
+        self.reason = format!("passed:{}", step.id);
+        if let Some(next_step) = next_planned {
+            self.apply_cursor(Cursor {
+                index: next_step.waypoint_index,
+                reverse_leg: next_step.reverse_leg,
+                returning_home: next_step.is_home,
+                loop_index: next_step.loop_index,
+            });
+            return;
+        }
         let step_cur = Cursor {
             index: step.waypoint_index,
             reverse_leg: step.reverse_leg,
@@ -583,12 +593,16 @@ impl WaypointMission {
         };
         if let StepAdvance::Next(next) = self.step_after(step_cur) {
             self.apply_cursor(next);
-            self.reason = format!("passed:{}", step.id);
         }
     }
 
-    /// Record intermediate waypoints skipped inline by the chain planner.
-    pub fn record_inline_skips(&mut self, skipped_steps: &[ChunkStep]) {
+    /// Record intermediate waypoints skipped inline by the chain planner while keeping
+    /// the mission cursor pinned to the first planned milestone (not past unreached ones).
+    pub fn record_inline_skips(
+        &mut self,
+        skipped_steps: &[ChunkStep],
+        first_planned: Option<&ChunkStep>,
+    ) {
         if skipped_steps.is_empty() {
             return;
         }
@@ -596,7 +610,14 @@ impl WaypointMission {
             self.skipped_waypoints += 1;
             self.reason = format!("skipped:{}", s.id);
         }
-        if let Some(last) = skipped_steps.last() {
+        if let Some(first) = first_planned {
+            self.apply_cursor(Cursor {
+                index: first.waypoint_index,
+                reverse_leg: first.reverse_leg,
+                returning_home: first.is_home,
+                loop_index: first.loop_index,
+            });
+        } else if let Some(last) = skipped_steps.last() {
             let last_cur = Cursor {
                 index: last.waypoint_index,
                 reverse_leg: last.reverse_leg,
@@ -1012,9 +1033,9 @@ mod tests {
 
         // Gliding through p1, p2 advances cursor without stopping.
         m.state = enums::WaypointMissionState::EXECUTING;
-        m.on_via_passed(&c1[0]);
+        m.on_via_passed(&c1[0], Some(&c1[1]));
         assert_eq!(m.current_index, 1);
-        m.on_via_passed(&c1[1]);
+        m.on_via_passed(&c1[1], Some(&c1[2]));
         assert_eq!(m.current_index, 2);
 
         // Reaching p3 starts 3s dwell.
@@ -1153,6 +1174,34 @@ mod tests {
             MissionAction::DispatchChunk { continue_motion: false }
         );
         assert_eq!(m.current_index, 2);
+    }
+
+    // Inline skip of a middle waypoint [p0, p1_blocked, p2] must keep cursor at p0,
+    // then advance directly from p0 to p2 without regressing onto skipped p1.
+    #[test]
+    fn inline_skip_middle_preserves_cursor_order() {
+        let mut req = mk_req(
+            enums::WaypointLoopMode::ONCE,
+            1,
+            vec![
+                mk_wp("p0", 2.0, 0.0, 0.4, true, 0.0),
+                mk_wp("p1", 4.0, 0.0, 0.4, true, 0.0),
+                mk_wp("p2", 6.0, 0.0, 0.4, false, 0.0),
+            ],
+        );
+        req.failure_policy = enums::WaypointFailurePolicy::SKIP;
+        let mut m = WaypointMission::start_from_request(&req, ([0.0, 0.0, 0.4], 0.0), 0.35).unwrap();
+        let chunk = m.build_next_chunk();
+        assert_eq!(chunk.len(), 3);
+        m.state = enums::WaypointMissionState::EXECUTING;
+
+        m.record_inline_skips(&[chunk[1].clone()], Some(&chunk[0]));
+        assert_eq!(m.skipped_waypoints, 1);
+        assert_eq!(m.current_index, 0, "cursor must stay on unreached p0");
+
+        m.on_via_passed(&chunk[0], Some(&chunk[2]));
+        assert_eq!(m.completed_waypoints, 1);
+        assert_eq!(m.current_index, 2, "cursor must jump past skipped p1 to p2");
     }
 
     #[test]

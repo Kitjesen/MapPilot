@@ -1,0 +1,237 @@
+{
+  "id": "office_floor_3000m2",
+  "area_m2": 3000.0,
+  "bounds_xy_m": [
+    0.0,
+    0.0,
+    60.0,
+    50.0
+  ],
+  "geom_count": 605,
+  "solid_obstacle_count": 198,
+  "default_start": [
+    4.0,
+    4.5,
+    0.48
+  ],
+  "pois": {
+    "lobby_home": {
+      "label": "大堂充电位",
+      "zone": "Grand Reception",
+      "xyz": [
+        4.0,
+        4.5,
+        0.0
+      ]
+    },
+    "reception_plaza": {
+      "label": "前台广场",
+      "zone": "Grand Reception",
+      "xyz": [
+        12.2,
+        8.8,
+        0.0
+      ]
+    },
+    "horizon_boardroom": {
+      "label": "天际会议室",
+      "zone": "Horizon Boardroom",
+      "xyz": [
+        25.5,
+        10.4,
+        0.0
+      ]
+    },
+    "nova_meeting": {
+      "label": "新星会议室",
+      "zone": "Nova Meeting Room",
+      "xyz": [
+        36.0,
+        11.8,
+        0.0
+      ]
+    },
+    "showroom_dock": {
+      "label": "展厅快充区",
+      "zone": "Robotics Showroom",
+      "xyz": [
+        53.2,
+        8.2,
+        0.0
+      ]
+    },
+    "cafe_pantry": {
+      "label": "咖啡茶水间",
+      "zone": "Cafe Pantry",
+      "xyz": [
+        9.4,
+        24.8,
+        0.0
+      ]
+    },
+    "eng_bullpen": {
+      "label": "研发办公区",
+      "zone": "Engineering Bullpen",
+      "xyz": [
+        30.0,
+        25.0,
+        0.0
+      ]
+    },
+    "design_studio": {
+      "label": "硬件设计坊",
+      "zone": "Design Studio",
+      "xyz": [
+        53.2,
+        25.2,
+        0.0
+      ]
+    },
+    "exec_library": {
+      "label": "静思阅览室",
+      "zone": "Executive Wing",
+      "xyz": [
+        12.3,
+        41.6,
+        0.0
+      ]
+    },
+    "server_approach": {
+      "label": "机房坡道口",
+      "zone": "North Boulevard",
+      "xyz": [
+        26.0,
+        34.8,
+        0.0
+      ]
+    },
+    "server_aisle": {
+      "label": "机房巡检道",
+      "zone": "Server Room (+0.12m)",
+      "xyz": [
+        26.0,
+        44.2,
+        0.12
+      ]
+    },
+    "noc_ops": {
+      "label": "运维指挥室",
+      "zone": "IT NOC",
+      "xyz": [
+        36.6,
+        41.8,
+        0.0
+      ]
+    },
+    "mailroom_hub": {
+      "label": "文印收发室",
+      "zone": "HR & Mailroom",
+      "xyz": [
+        50.8,
+        42.6,
+        0.0
+      ]
+    }
+  },
+  "recommended_tours": {
+    "grand_office_tour_return_home": {
+      "loop_mode": "return_home",
+      "waypoints": [
+        {
+          "id": "reception",
+          "poi": "reception_plaza",
+          "pass_through": true
+        },
+        {
+          "id": "cafe",
+          "poi": "cafe_pantry",
+          "pass_through": true
+        },
+        {
+          "id": "bullpen",
+          "poi": "eng_bullpen",
+          "pass_through": true
+        },
+        {
+          "id": "server_entry",
+          "poi": "server_approach",
+          "pass_through": true
+        },
+        {
+          "id": "server_aisle",
+          "poi": "server_aisle",
+          "pass_through": false,
+          "dwell_s": 2.0
+        },
+        {
+          "id": "mailroom",
+          "poi": "mailroom_hub",
+          "pass_through": true
+        },
+        {
+          "id": "studio",
+          "poi": "design_studio",
+          "pass_through": true
+        },
+        {
+          "id": "showroom",
+          "poi": "showroom_dock",
+          "pass_through": true
+        },
+        {
+          "id": "boardroom",
+          "poi": "horizon_boardroom",
+          "pass_through": true
+        }
+      ]
+    },
+    "rush_hour_ping_pong": {
+      "loop_mode": "ping_pong",
+      "loop_count": 1,
+      "waypoints": [
+        {
+          "id": "reception",
+          "poi": "reception_plaza",
+          "pass_through": true
+        },
+        {
+          "id": "bullpen",
+          "poi": "eng_bullpen",
+          "pass_through": true
+        },
+        {
+          "id": "studio",
+          "poi": "design_studio",
+          "pass_through": true
+        }
+      ]
+    },
+    "blocked_room_skip_tour": {
+      "loop_mode": "once",
+      "failure_policy": "skip",
+      "optimize_order": true,
+      "waypoints": [
+        {
+          "id": "boardroom",
+          "poi": "horizon_boardroom",
+          "pass_through": true
+        },
+        {
+          "id": "nova_blocked",
+          "poi": "nova_meeting",
+          "pass_through": false
+        },
+        {
+          "id": "cafe",
+          "poi": "cafe_pantry",
+          "pass_through": true
+        },
+        {
+          "id": "exec_lib",
+          "poi": "exec_library",
+          "pass_through": false
+        }
+      ]
+    }
+  }
+}

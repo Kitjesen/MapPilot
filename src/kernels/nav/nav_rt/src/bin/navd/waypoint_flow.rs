@@ -441,34 +441,80 @@ impl NavdRuntime {
     }
 
     /// Advance through intermediate pass-through waypoints smoothly without braking.
+    /// Searches strictly within a bounded monotonic window so self-intersecting routes
+    /// (`RETURN_HOME`, `PING_PONG`, `LOOP`) never skip ahead onto a later leg.
     pub(super) fn advance_via_milestones(&mut self, pos: [f64; 3]) {
         let Some(g) = self.active_goal.as_mut() else {
             return;
         };
-        if !g.from_waypoints || g.via_milestones.len() <= 1 || g.reference_path.is_empty() {
+        if !g.from_waypoints || g.via_milestones.len() <= 1 || g.reference_path.len() < 2 {
             return;
         }
-        let nearest_idx = nearest_path_segment(&g.reference_path, pos).0;
-        let h_tol = self.cfg.goal_height_tolerance_m;
         let n_via = g.via_milestones.len() - 1;
-        let mut passed_steps: Vec<ChunkStep> = Vec::new();
+        let first_unreached = match g.via_milestones[..n_via].iter().position(|m| !m.reached) {
+            Some(idx) => idx,
+            None => return,
+        };
+        let path_len = g.reference_path.len();
+        let via_idx = g.via_milestones[first_unreached].path_index.min(path_len - 1);
+        let search_lo = g.via_cursor_idx.min(path_len - 2);
+        // Extend search past `via_idx` only along non-reversing continuation segments;
+        // on 180-deg hairpins (PING_PONG), never let the return leg trigger `passed_along` early.
+        let mut search_hi = via_idx.max(search_lo + 1).min(path_len - 1);
+        let prev_i = via_idx.saturating_sub(3).max(search_lo);
+        let (in_dx, in_dy) = (
+            g.reference_path[via_idx][0] - g.reference_path[prev_i][0],
+            g.reference_path[via_idx][1] - g.reference_path[prev_i][1],
+        );
+        let in_len = in_dx.hypot(in_dy);
+        if in_len > 1e-4 {
+            let (in_ux, in_uy) = (in_dx / in_len, in_dy / in_len);
+            let limit = (via_idx + 12).min(path_len - 1);
+            while search_hi < limit {
+                let a = g.reference_path[search_hi];
+                let b = g.reference_path[search_hi + 1];
+                let sdx = b[0] - a[0];
+                let sdy = b[1] - a[1];
+                let seg = sdx.hypot(sdy);
+                if seg > 1e-4 && (sdx * in_ux + sdy * in_uy) / seg < -0.15 {
+                    break;
+                }
+                search_hi += 1;
+            }
+        }
+        let sub_slice = &g.reference_path[search_lo..=search_hi];
+        let local_nearest = if sub_slice.len() >= 2 {
+            search_lo + nearest_path_segment(sub_slice, pos).0
+        } else {
+            search_lo
+        };
+        if local_nearest > g.via_cursor_idx {
+            g.via_cursor_idx = local_nearest;
+        }
+
+        let h_tol = self.cfg.goal_height_tolerance_m;
+        let mut passed_steps: Vec<(ChunkStep, Option<ChunkStep>)> = Vec::new();
         let mut next_speed: Option<Option<f64>> = None;
 
-        for i in 0..n_via {
+        for i in first_unreached..n_via {
             if g.via_milestones[i].reached {
                 continue;
             }
-            let m = &g.via_milestones[i];
-            let d_xy = (pos[0] - m.snapped_xyz[0]).hypot(pos[1] - m.snapped_xyz[1]);
-            let d_z = (pos[2] - m.snapped_xyz[2]).abs();
-            let rad = m.step.acceptance_radius_m.max(0.45);
+            let (snapped_xyz, path_index, rad) = {
+                let m = &g.via_milestones[i];
+                (m.snapped_xyz, m.path_index, m.step.acceptance_radius_m.max(0.45))
+            };
+            let d_xy = (pos[0] - snapped_xyz[0]).hypot(pos[1] - snapped_xyz[1]);
+            let d_z = (pos[2] - snapped_xyz[2]).abs();
             let direct_hit = d_xy <= rad && d_z <= h_tol;
-            let passed_along = nearest_idx > m.path_index
-                && d_xy <= (rad * 2.2).max(1.0)
+            let passed_along = g.via_cursor_idx > path_index
+                && d_xy <= (rad * 1.8).max(0.80)
                 && d_z <= h_tol;
             if direct_hit || passed_along {
                 g.via_milestones[i].reached = true;
-                passed_steps.push(g.via_milestones[i].step.clone());
+                g.via_cursor_idx = g.via_cursor_idx.max(path_index);
+                let next_step = g.via_milestones.get(i + 1).map(|nm| nm.step.clone());
+                passed_steps.push((g.via_milestones[i].step.clone(), next_step));
                 next_speed = Some(g.via_milestones[i + 1].step.max_speed_mps);
             } else {
                 break;
@@ -478,10 +524,35 @@ impl NavdRuntime {
             g.max_speed_mps = spd;
         }
         if !passed_steps.is_empty() {
+            // Rebase MPPI path_cursor for the newly opened slice while keeping actuator continuity.
+            self.mppi_local.on_new_path();
             if let Some(mission) = self.waypoint_mission.as_mut() {
-                for step in &passed_steps {
-                    mission.on_via_passed(step);
+                for (step, next_planned) in &passed_steps {
+                    mission.on_via_passed(step, next_planned.as_ref());
                 }
+            }
+            self.waypoint_status_dirty = true;
+        }
+    }
+
+    /// Guard against MPPI reporting terminal `Reached` while intermediate via-waypoints remain.
+    pub(super) fn force_advance_next_via(&mut self) {
+        let Some(g) = self.active_goal.as_mut() else {
+            return;
+        };
+        if g.via_milestones.len() <= 1 {
+            return;
+        }
+        let n_via = g.via_milestones.len() - 1;
+        if let Some(idx) = g.via_milestones[..n_via].iter().position(|m| !m.reached) {
+            g.via_milestones[idx].reached = true;
+            g.via_cursor_idx = g.via_cursor_idx.max(g.via_milestones[idx].path_index);
+            let step = g.via_milestones[idx].step.clone();
+            let next_step = g.via_milestones.get(idx + 1).map(|m| m.step.clone());
+            g.max_speed_mps = g.via_milestones[idx + 1].step.max_speed_mps;
+            self.mppi_local.on_new_path();
+            if let Some(mission) = self.waypoint_mission.as_mut() {
+                mission.on_via_passed(&step, next_step.as_ref());
             }
             self.waypoint_status_dirty = true;
         }
@@ -641,6 +712,7 @@ impl NavdRuntime {
                 from_waypoints: true,
                 chunk_steps: chunk,
                 via_milestones: Vec::new(),
+                via_cursor_idx: 0,
                 execution_map: None,
                 reference_path: Vec::new(),
                 reference_path_flat: Vec::new(),
@@ -673,7 +745,7 @@ impl NavdRuntime {
             self.plan_mapless_chain(start_pos, start_yaw, &chunk, failure_policy)?;
         if !skipped.is_empty() {
             if let Some(m) = self.waypoint_mission.as_mut() {
-                m.record_inline_skips(&skipped);
+                m.record_inline_skips(&skipped, milestones.first().map(|m| &m.step));
             }
             self.waypoint_status_dirty = true;
         }
@@ -730,6 +802,7 @@ impl NavdRuntime {
             from_waypoints: true,
             chunk_steps: milestones.iter().map(|m| m.step.clone()).collect(),
             via_milestones: milestones,
+            via_cursor_idx: 0,
             execution_map: None,
             reference_path: Vec::new(),
             reference_path_flat: Vec::new(),
@@ -876,7 +949,10 @@ impl NavdRuntime {
                     self.counters.plans_succeeded += 1;
                     if !outcome.skipped.is_empty() {
                         if let Some(m) = self.waypoint_mission.as_mut() {
-                            m.record_inline_skips(&outcome.skipped);
+                            m.record_inline_skips(
+                                &outcome.skipped,
+                                outcome.milestones.first().map(|cm| &cm.step),
+                            );
                         }
                         self.waypoint_status_dirty = true;
                     }
@@ -973,6 +1049,35 @@ impl NavdRuntime {
                         enums::NavigationGoalState::FAILED,
                         &reason,
                     );
+                    if let Some(action) = self
+                        .waypoint_mission
+                        .as_mut()
+                        .map(|m| m.on_leg_failed(&reason, mono_s))
+                    {
+                        self.waypoint_status_dirty = true;
+                        match action {
+                            MissionAction::DispatchChunk { .. } => {
+                                self.waypoint_pending_dispatch = Some(false);
+                            }
+                            MissionAction::Finished | MissionAction::Failed(_) => {
+                                if let Some(prev) = self.active_goal.take() {
+                                    prev.cancel_flag.store(true, Ordering::SeqCst);
+                                    self.emit_goal_status(
+                                        goal_pub,
+                                        &prev.task_id,
+                                        &prev.request_id,
+                                        prev.goal_epoch,
+                                        enums::NavigationGoalState::CANCELLED,
+                                        "waypoint_mission_terminated",
+                                    );
+                                }
+                                self.reset_goal_executors();
+                                self.clear_global_path(Some(path_pub));
+                                self.clear_local_path(Some(local_path_pub));
+                            }
+                            MissionAction::None => {}
+                        }
+                    }
                 }
             }
             return;
@@ -995,7 +1100,10 @@ impl NavdRuntime {
                 self.counters.plans_succeeded += 1;
                 if !outcome.skipped.is_empty() {
                     if let Some(m) = self.waypoint_mission.as_mut() {
-                        m.record_inline_skips(&outcome.skipped);
+                        m.record_inline_skips(
+                            &outcome.skipped,
+                            outcome.milestones.first().map(|cm| &cm.step),
+                        );
                     }
                     self.waypoint_status_dirty = true;
                 }

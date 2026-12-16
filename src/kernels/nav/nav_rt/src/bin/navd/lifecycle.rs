@@ -325,6 +325,7 @@ impl NavdRuntime {
                     seg_status_pub,
                 );
                 self.cancel_active_inspection("posture_stop_required", now_s);
+                self.cancel_active_waypoint_mission("posture_stop_required");
                 self.operator.clear("posture_stop_required");
                 self.last_teleop_cmd = LtNavTwist::default();
                 self.last_final_cmd = LtNavTwist::default();
@@ -504,13 +505,15 @@ impl NavdRuntime {
             || self.pending_goal.is_some()
             || self.active_segment.is_some()
             || self.operator.has_authority
-            || self.inspection_goal_dispatched;
+            || self.inspection_goal_dispatched
+            || self.waypoint_mission.as_ref().is_some_and(|m| m.is_active());
         if !had_active {
             return false;
         }
         self.cancel_active_goal(reason, goal_pub);
         self.cancel_active_segment(reason, SEGMENT_STATE_CANCELLED, seg_status_pub);
         self.cancel_active_inspection(reason, now_s);
+        self.cancel_active_waypoint_mission(reason);
         self.operator.clear(reason);
         self.last_teleop_cmd = LtNavTwist::default();
         self.last_final_cmd = LtNavTwist::default();
@@ -605,9 +608,10 @@ impl NavdRuntime {
                     .or_else(|| g.chunk_steps.last().cloned());
                 if let Some(m) = self.waypoint_mission.as_mut() {
                     if g.via_milestones.len() > 1 {
-                        for vm in &g.via_milestones[..g.via_milestones.len() - 1] {
-                            if !vm.reached {
-                                m.on_via_passed(&vm.step);
+                        for idx in 0..(g.via_milestones.len() - 1) {
+                            if !g.via_milestones[idx].reached {
+                                let next_step = g.via_milestones.get(idx + 1).map(|m| &m.step);
+                                m.on_via_passed(&g.via_milestones[idx].step, next_step);
                             }
                         }
                     }
@@ -743,6 +747,7 @@ impl NavdRuntime {
                     &dec.reason
                 };
                 self.cancel_active_goal(reason, goal_pub);
+                self.cancel_active_waypoint_mission(reason);
             }
             LT_NAV_ACTION_FAIL => {
                 self.counters.plans_failed += 1;

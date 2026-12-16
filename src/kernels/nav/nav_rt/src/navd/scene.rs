@@ -1551,6 +1551,32 @@ fn read_f32_le(data: &[u8], off: usize) -> f32 {
 
 use crate::waypoints::{optimize_waypoint_order, ChunkStep};
 
+fn densify_leg_points(raw: &[[f64; 3]], max_step_m: f64) -> Vec<[f64; 3]> {
+    if raw.len() < 2 || max_step_m <= 0.05 {
+        return raw.to_vec();
+    }
+    let mut out = Vec::with_capacity(raw.len() * 2);
+    out.push(raw[0]);
+    for w in raw.windows(2) {
+        let a = w[0];
+        let b = w[1];
+        let dist = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+        if dist > max_step_m {
+            let steps = (dist / max_step_m).ceil() as usize;
+            for k in 1..steps {
+                let t = k as f64 / steps as f64;
+                out.push([
+                    a[0] + t * (b[0] - a[0]),
+                    a[1] + t * (b[1] - a[1]),
+                    a[2] + t * (b[2] - a[2]),
+                ]);
+            }
+        }
+        out.push(b);
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct ChainMilestone {
     pub step: ChunkStep,
@@ -1938,11 +1964,12 @@ impl GlobalPlanWorker {
                             };
                             match leg_res {
                                 Ok(pr) if pr.ok && pr.reached_goal && !pr.path.is_empty() => {
-                                    let leg_pts: Vec<[f64; 3]> = pr
+                                    let raw_pts: Vec<[f64; 3]> = pr
                                         .path
                                         .iter()
                                         .map(|p| [p.point.x, p.point.y, p.point.z])
                                         .collect();
+                                    let leg_pts = densify_leg_points(&raw_pts, 0.50);
                                     let skip_first = stitched.last().is_some_and(|prev| {
                                         let first = leg_pts[0];
                                         (prev[0] - first[0]).hypot(prev[1] - first[1]) < 0.03
@@ -2105,11 +2132,12 @@ impl GlobalPlanWorker {
                                     }
                                     let ok = pr.ok && pr.reached_goal && !pr.path.is_empty();
                                     if ok {
-                                        let leg_pts: Vec<[f64; 3]> = pr
+                                        let raw_pts: Vec<[f64; 3]> = pr
                                             .path
                                             .iter()
                                             .map(|p| [p.point.x, p.point.y, p.point.z])
                                             .collect();
+                                        let leg_pts = densify_leg_points(&raw_pts, 0.50);
                                         let leg_dist: f64 = leg_pts
                                             .windows(2)
                                             .map(|w| {

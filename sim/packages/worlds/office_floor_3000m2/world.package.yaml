@@ -1,0 +1,17 @@
+schema: lingtu.sim.world-package.v1
+id: office_floor_3000m2
+version: 1.0.0
+kind: world
+description: Realistic 60 x 50 m (3,000 m2) full-floor Grade-A corporate office with 9 zones, glass conference rooms, open engineering bullpen, cafe lounge, raised-floor server room ramp (+0.12 m), showroom, and executive wing for multi-point navigation validation.
+physics:
+  mjcf: physics/office_floor_3000m2.xml
+  global_policy:
+    timestep_s: 0.005
+    integrator: euler
+    solver: newton
+    iterations: 100
+    gravity_mps2: [0.0, 0.0, -9.81]
+visual:
+  binding: WorldVisual:OfficeFloor3000m2
+  level: /Game/RobotSim/Maps/OfficeFloor3000m2
+entities: []

@@ -151,6 +151,7 @@ struct ActiveGoal {
     from_waypoints: bool,
     chunk_steps: Vec<lingtu_nav_rt::waypoints::ChunkStep>,
     via_milestones: Vec<ViaMilestone>,
+    via_cursor_idx: usize,
     execution_map: Option<(String, u64)>,
     reference_path: Vec<[f64; 3]>,
     reference_path_flat: Vec<f64>,
@@ -171,6 +172,111 @@ impl ActiveGoal {
     fn set_reference_path(&mut self, pts: Vec<[f64; 3]>) {
         self.reference_path_flat = flatten_path_xyz(&pts);
         self.reference_path = pts;
+        self.via_cursor_idx = 0;
+    }
+
+    fn has_unreached_via(&self) -> bool {
+        self.from_waypoints
+            && self.via_milestones.len() > 1
+            && self.via_milestones[..self.via_milestones.len() - 1]
+                .iter()
+                .any(|m| !m.reached)
+    }
+
+    fn next_unreached_via(&self) -> Option<&ViaMilestone> {
+        if !self.from_waypoints || self.via_milestones.len() <= 1 {
+            return None;
+        }
+        self.via_milestones[..self.via_milestones.len() - 1]
+            .iter()
+            .find(|m| !m.reached)
+    }
+
+    fn active_target_xyz(&self) -> [f64; 3] {
+        self.next_unreached_via()
+            .map(|m| m.snapped_xyz)
+            .unwrap_or(self.goal_xyz)
+    }
+
+    /// Return a monotonic forward path slice and effective MPPI goal for the active leg.
+    /// Prevents self-intersecting / closed-loop chunks (`RETURN_HOME`, `PING_PONG`, `LOOP`)
+    /// from triggering premature terminal arrival or jumping onto a later overlapping leg.
+    fn active_mppi_window(&self, pos: [f64; 3]) -> (&[[f64; 3]], [f64; 3], bool) {
+        let n = self.reference_path.len();
+        if !self.from_waypoints || self.via_milestones.len() <= 1 || n < 2 {
+            return (self.reference_path.as_slice(), self.goal_xyz, false);
+        }
+        let first_unreached = self
+            .via_milestones
+            .iter()
+            .position(|m| !m.reached)
+            .unwrap_or(self.via_milestones.len() - 1);
+        let slice_start = if first_unreached > 0 {
+            self.via_milestones[first_unreached - 1]
+                .path_index
+                .min(n - 2)
+        } else {
+            0
+        };
+        if !self.has_unreached_via() {
+            return (&self.reference_path[slice_start..], self.goal_xyz, false);
+        }
+
+        let via = &self.via_milestones[first_unreached];
+        let via_idx = via.path_index.min(n - 1).max(slice_start + 1);
+        let prev_i = via_idx.saturating_sub(3).max(slice_start);
+        let (in_dx, in_dy) = (
+            self.reference_path[via_idx][0] - self.reference_path[prev_i][0],
+            self.reference_path[via_idx][1] - self.reference_path[prev_i][1],
+        );
+        let in_len = in_dx.hypot(in_dy);
+        let (in_ux, in_uy) = if in_len > 1e-4 {
+            (in_dx / in_len, in_dy / in_len)
+        } else {
+            let (dx, dy) = (via.snapped_xyz[0] - pos[0], via.snapped_xyz[1] - pos[1]);
+            let d = dx.hypot(dy).max(1e-4);
+            (dx / d, dy / d)
+        };
+
+        // Extend up to 8 m past the next via-point for smooth curve lookahead,
+        // stopping before sharp 180-deg foldbacks (PING_PONG) or tight loops back onto `pos`.
+        let mut end_idx = via_idx;
+        let mut ahead_s = 0.0_f64;
+        while end_idx + 1 < n && ahead_s < 8.0 {
+            let a = self.reference_path[end_idx];
+            let b = self.reference_path[end_idx + 1];
+            let sdx = b[0] - a[0];
+            let sdy = b[1] - a[1];
+            let seg = sdx.hypot(sdy);
+            if seg > 1e-4 {
+                let dot = (sdx * in_ux + sdy * in_uy) / seg;
+                if ahead_s < 1.5 && dot < -0.35 {
+                    break;
+                }
+            }
+            let d_pos = (b[0] - pos[0]).hypot(b[1] - pos[1]);
+            if ahead_s > 0.6 && d_pos < 1.8 {
+                break;
+            }
+            ahead_s += seg;
+            end_idx += 1;
+        }
+
+        let slice = &self.reference_path[slice_start..=end_idx];
+        let mut eff_goal = self.reference_path[end_idx];
+        if (eff_goal[0] - pos[0]).hypot(eff_goal[1] - pos[1]) < 3.0 {
+            let k0 = end_idx.saturating_sub(2).max(slice_start);
+            let tdx = self.reference_path[end_idx][0] - self.reference_path[k0][0];
+            let tdy = self.reference_path[end_idx][1] - self.reference_path[k0][1];
+            let tlen = tdx.hypot(tdy);
+            let (ux, uy) = if tlen > 1e-4 {
+                (tdx / tlen, tdy / tlen)
+            } else {
+                (in_ux, in_uy)
+            };
+            eff_goal = [eff_goal[0] + 3.5 * ux, eff_goal[1] + 3.5 * uy, eff_goal[2]];
+        }
+        (slice, eff_goal, true)
     }
 }
 
@@ -240,11 +346,11 @@ fn forward_ref_target(
 }
 
 fn recovery_goal_hint(goal: &ActiveGoal, pos: [f64; 3]) -> [f64; 3] {
-    if goal.reference_path.is_empty() {
-        return goal.goal_xyz;
+    let (path, target, _) = goal.active_mppi_window(pos);
+    if path.is_empty() {
+        return target;
     }
-    let nearest = goal
-        .reference_path
+    let nearest = path
         .iter()
         .enumerate()
         .min_by(|(_, a), (_, b)| {
@@ -253,11 +359,11 @@ fn recovery_goal_hint(goal: &ActiveGoal, pos: [f64; 3]) -> [f64; 3] {
             da.total_cmp(&db)
         })
         .map_or(0, |(idx, _)| idx);
-    goal.reference_path[nearest..]
+    path[nearest..]
         .iter()
         .copied()
         .find(|p| ((p[0] - pos[0]).powi(2) + (p[1] - pos[1]).powi(2) + (p[2] - pos[2]).powi(2)).sqrt() >= 1.2)
-        .unwrap_or_else(|| *goal.reference_path.last().unwrap_or(&goal.goal_xyz))
+        .unwrap_or_else(|| *path.last().unwrap_or(&target))
 }
 
 /// Detect whether the robot's local body window (`+-0.85 m` along `ref_flat`) lies on a
@@ -2214,10 +2320,12 @@ impl NavdRuntime {
                 !g.paused && !g.planning && !g.replan_in_flight && !g.reference_path_flat.is_empty()
             })
             .map(|g| {
-                ((g.goal_xyz[0] - pos[0]).powi(2)
-                    + (g.goal_xyz[1] - pos[1]).powi(2)
-                    + (g.goal_xyz[2] - pos[2]).powi(2))
-                .sqrt()
+                let target = g.active_target_xyz();
+                let d = ((target[0] - pos[0]).powi(2)
+                    + (target[1] - pos[1]).powi(2)
+                    + (target[2] - pos[2]).powi(2))
+                .sqrt();
+                if g.has_unreached_via() { d.max(3.0) } else { d }
             });
         if proactive_goal_dist.is_none() {
             self.proactive_replan.clear_pending();
@@ -2309,7 +2417,8 @@ impl NavdRuntime {
         // stop without synthesizing yaw or stamping a fake blocked_region onto a clear aisle.
         let ref_turn_err = if scan_blocked && stationary_cmd {
             self.active_goal.as_ref().and_then(|g| {
-                let target = forward_ref_target(&g.reference_path, pos, g.goal_xyz, 0.15);
+                let (slice, eff_target, _) = g.active_mppi_window(pos);
+                let target = forward_ref_target(slice, pos, eff_target, 0.15);
                 let dx = target[0] - pos[0];
                 let dy = target[1] - pos[1];
                 if dx.hypot(dy) <= 0.05 {
@@ -2937,7 +3046,9 @@ impl NavdRuntime {
                     }
                 } else {
                     if decision.stopped == 0 {
-                        if let Some(goal_xyz) = self.active_goal.as_ref().map(|g| g.goal_xyz) {
+                        if let Some(goal_xyz) =
+                            self.active_goal.as_ref().map(|g| g.active_target_xyz())
+                        {
                             self.nav_fsm.observe_progress_toward(pos, goal_xyz);
                         }
                     }
@@ -5227,6 +5338,7 @@ mod tests {
             from_waypoints: false,
             chunk_steps: Vec::new(),
             via_milestones: Vec::new(),
+            via_cursor_idx: 0,
             execution_map: None,
             reference_path: Vec::new(),
             reference_path_flat: Vec::new(),
@@ -5672,6 +5784,7 @@ mod tests {
             from_waypoints: false,
             chunk_steps: Vec::new(),
             via_milestones: Vec::new(),
+            via_cursor_idx: 0,
             execution_map: None,
             reference_path: Vec::new(),
             reference_path_flat: Vec::new(),
@@ -6052,6 +6165,7 @@ mod tests {
             from_waypoints: false,
             chunk_steps: Vec::new(),
             via_milestones: Vec::new(),
+            via_cursor_idx: 0,
             execution_map: None,
             reference_path: Vec::new(),
             reference_path_flat: Vec::new(),
@@ -7488,5 +7602,300 @@ mod tests {
         );
         assert_eq!(rt.waypoint_mission.as_ref().unwrap().state, enums::WaypointMissionState::CANCELLED);
         assert!(rt.active_goal.is_none());
+    }
+
+    // Closed-loop regression for RETURN_HOME and PING_PONG when all waypoints are pass_through:
+    // terminal goal_xyz coincides with start pose, so MPPI must follow intermediate legs first
+    // instead of firing terminal arrival on tick 1 or shortcutting back on overlapping legs.
+    #[test]
+    fn multipoint_return_home_and_ping_pong_all_via_no_early_finish() {
+        let mut cfg = NavdConfig::default();
+        cfg.control_mode = enums::NavigationControlMode::AUTONOMY;
+        cfg.goal_reached_m = 0.35;
+        cfg.require_localization_health = Some(false);
+        let mut rt = NavdRuntime::new(cfg);
+        let base_mono = rt.start_instant.elapsed().as_secs_f64();
+        seed_autonomy_floor(&mut rt, base_mono);
+
+        let pubs = TestNavPubs::new(254);
+        let req = msg::WaypointMissionRequest {
+            header: now_header("map"),
+            task_id: "wp-loop-guard-1".to_owned(),
+            request_id: "req-loop-guard-1".to_owned(),
+            kind: enums::WaypointCommandKind::START,
+            loop_mode: enums::WaypointLoopMode::RETURN_HOME,
+            loop_count: 1,
+            failure_policy: enums::WaypointFailurePolicy::STOP,
+            waypoints: vec![
+                make_wp_item("p0", 2.5, 0.0, 0.35, true, 0.0),
+                make_wp_item("p1", 2.5, 2.0, 0.35, true, 0.0),
+            ],
+            ..Default::default()
+        };
+        rt.handle_waypoint_request(
+            &req,
+            10.0,
+            base_mono,
+            &pubs.wp_ack,
+            &pubs.wp_status,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.seg_status,
+        );
+        let g = rt.active_goal.as_ref().expect("single closed-loop chunk");
+        assert_eq!(g.via_milestones.len(), 3, "[p0, p1, home] stitched together");
+        assert!(g.has_unreached_via());
+
+        let dt = 0.05;
+        let mut pos = [0.0_f64, 0.0, 0.35];
+        let mut yaw = 0.0_f64;
+        let mut max_x = 0.0_f64;
+        let mut max_y = 0.0_f64;
+        let mut min_via_speed = f64::INFINITY;
+        let mut prev_completed = 0_u32;
+
+        for step in 1..=650 {
+            let sim_t = 10.0 + step as f64 * dt;
+            let mono_s = base_mono + step as f64 * dt;
+            rt.pose = Some((pos, yaw));
+            rt.last_odom_mono_s = mono_s;
+            rt.last_map_odom_at_s = mono_s;
+            if step % 10 == 0 {
+                rt.stop_evidence.on_driver_state(
+                    &msg::DriverControlState {
+                        connected: true,
+                        ready: true,
+                        motors_enabled: true,
+                        ..Default::default()
+                    },
+                    mono_s,
+                );
+                let mut local_floor = Vec::with_capacity(625);
+                for ix in -12..=12 {
+                    for iy in -12..=12 {
+                        local_floor.push([
+                            pos[0] as f32 + ix as f32 * 0.15,
+                            pos[1] as f32 + iy as f32 * 0.15,
+                            0.0,
+                        ]);
+                    }
+                }
+                push_test_cloud(&mut rt.scene, pos, &local_floor, mono_s);
+            }
+            let res = rt.step_autonomy_motion(
+                sim_t,
+                mono_s,
+                false,
+                &pubs.goal,
+                &pubs.global_path,
+                &pubs.local_path,
+                &pubs.seg_status,
+            );
+            rt.tick_waypoint_mission(
+                mono_s,
+                &pubs.goal,
+                &pubs.global_path,
+                &pubs.seg_status,
+                &pubs.wp_status,
+            );
+            let cmd = res.raw_cmd;
+            let (sy, cy) = yaw.sin_cos();
+            pos[0] += (cmd.vx * cy - cmd.vy * sy) * dt;
+            pos[1] += (cmd.vx * sy + cmd.vy * cy) * dt;
+            yaw = normalize_angle(yaw + cmd.wz * dt);
+            rt.measured_twist = cmd;
+            max_x = max_x.max(pos[0]);
+            max_y = max_y.max(pos[1]);
+
+            if let Some(m) = rt.waypoint_mission.as_ref() {
+                if m.completed_waypoints > prev_completed && m.completed_waypoints <= 2 {
+                    min_via_speed = min_via_speed.min(cmd.vx.hypot(cmd.vy));
+                }
+                prev_completed = m.completed_waypoints;
+                if m.state == enums::WaypointMissionState::SUCCEEDED {
+                    break;
+                }
+            }
+        }
+
+        let m = rt.waypoint_mission.as_ref().unwrap();
+        assert_eq!(m.state, enums::WaypointMissionState::SUCCEEDED, "reason={}", m.reason);
+        assert!(max_x >= 2.1, "must visit p0 (max_x={max_x:.2})");
+        assert!(max_y >= 1.6, "must visit p1 (max_y={max_y:.2})");
+        assert!(
+            pos[0].hypot(pos[1]) <= 0.45,
+            "must return home after visiting p0 & p1, ended at {pos:?}"
+        );
+        assert_eq!(m.completed_waypoints, 3, "p0 + p1 + home");
+        assert!(
+            min_via_speed >= 0.35,
+            "must glide through p0/p1 without braking (min_via_speed={min_via_speed:.2})"
+        );
+
+        // Second check: 180-deg PING_PONG out-and-back over the exact same corridor.
+        let pp_mono = base_mono + 40.0;
+        pos = [0.0, 0.0, 0.35];
+        yaw = 0.0;
+        seed_autonomy_floor(&mut rt, pp_mono);
+        let pp_req = msg::WaypointMissionRequest {
+            header: now_header("map"),
+            task_id: "wp-pp-1".to_owned(),
+            request_id: "req-pp-1".to_owned(),
+            kind: enums::WaypointCommandKind::START,
+            loop_mode: enums::WaypointLoopMode::PING_PONG,
+            loop_count: 1,
+            failure_policy: enums::WaypointFailurePolicy::STOP,
+            waypoints: vec![
+                make_wp_item("a", 1.5, 0.0, 0.35, true, 0.0),
+                make_wp_item("b", 3.2, 0.0, 0.35, true, 0.0),
+            ],
+            ..Default::default()
+        };
+        rt.handle_waypoint_request(
+            &pp_req,
+            50.0,
+            pp_mono,
+            &pubs.wp_ack,
+            &pubs.wp_status,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.seg_status,
+        );
+        assert_eq!(rt.waypoint_mission.as_ref().unwrap().task_id, "wp-pp-1");
+        assert!(rt.active_goal.is_some(), "PING_PONG chunk must be dispatched");
+        let mut pp_max_x = 0.0_f64;
+        for step in 1..=650 {
+            let sim_t = 50.0 + step as f64 * dt;
+            let mono_s = pp_mono + step as f64 * dt;
+            rt.pose = Some((pos, yaw));
+            rt.last_odom_mono_s = mono_s;
+            rt.last_map_odom_at_s = mono_s;
+            if step % 10 == 0 {
+                rt.stop_evidence.on_driver_state(
+                    &msg::DriverControlState {
+                        connected: true,
+                        ready: true,
+                        motors_enabled: true,
+                        ..Default::default()
+                    },
+                    mono_s,
+                );
+                let mut local_floor = Vec::with_capacity(625);
+                for ix in -12..=12 {
+                    for iy in -12..=12 {
+                        local_floor.push([
+                            pos[0] as f32 + ix as f32 * 0.15,
+                            pos[1] as f32 + iy as f32 * 0.15,
+                            0.0,
+                        ]);
+                    }
+                }
+                push_test_cloud(&mut rt.scene, pos, &local_floor, mono_s);
+            }
+            let res = rt.step_autonomy_motion(
+                sim_t,
+                mono_s,
+                false,
+                &pubs.goal,
+                &pubs.global_path,
+                &pubs.local_path,
+                &pubs.seg_status,
+            );
+            rt.tick_waypoint_mission(
+                mono_s,
+                &pubs.goal,
+                &pubs.global_path,
+                &pubs.seg_status,
+                &pubs.wp_status,
+            );
+            let cmd = res.raw_cmd;
+            let (sy, cy) = yaw.sin_cos();
+            pos[0] += (cmd.vx * cy - cmd.vy * sy) * dt;
+            pos[1] += (cmd.vx * sy + cmd.vy * cy) * dt;
+            yaw = normalize_angle(yaw + cmd.wz * dt);
+            rt.measured_twist = cmd;
+            pp_max_x = pp_max_x.max(pos[0]);
+            if rt.waypoint_mission.as_ref().is_some_and(|m| m.state == enums::WaypointMissionState::SUCCEEDED) {
+                break;
+            }
+        }
+        let pm = rt.waypoint_mission.as_ref().unwrap();
+        assert_eq!(pm.state, enums::WaypointMissionState::SUCCEEDED, "pp reason={}", pm.reason);
+        assert!(pp_max_x >= 2.8, "PING_PONG must reach far end b=3.2 (max_x={pp_max_x:.2})");
+        assert!(
+            (pos[0] - 1.5).hypot(pos[1]) <= 0.45,
+            "PING_PONG must return to a=(1.5,0), ended at {pos:?}"
+        );
+    }
+
+    // Driver faults (including while dwelling/paused) and single-point goal preemption
+    // must cancel the active waypoint mission instead of stranding it in EXECUTING.
+    #[test]
+    fn multipoint_fault_and_preempt_cancel() {
+        let mut cfg = NavdConfig::default();
+        cfg.control_mode = enums::NavigationControlMode::AUTONOMY;
+        cfg.require_localization_health = Some(false);
+        let mut rt = NavdRuntime::new(cfg);
+        let pubs = TestNavPubs::new(255);
+        let base_mono = rt.start_instant.elapsed().as_secs_f64();
+        seed_autonomy_floor(&mut rt, base_mono);
+
+        let mk_start = |tid: &str, rid: &str| msg::WaypointMissionRequest {
+            header: now_header("map"),
+            task_id: tid.to_owned(),
+            request_id: rid.to_owned(),
+            kind: enums::WaypointCommandKind::START,
+            waypoints: vec![
+                make_wp_item("p0", 2.0, 0.0, 0.35, true, 0.0),
+                make_wp_item("p1", 4.0, 0.0, 0.35, false, 0.0),
+            ],
+            ..Default::default()
+        };
+
+        // 1. Driver critical fault cancels an active waypoint mission.
+        rt.handle_waypoint_request(
+            &mk_start("wp-fault-1", "req-fault-1"),
+            10.0, base_mono,
+            &pubs.wp_ack, &pubs.wp_status, &pubs.goal, &pubs.global_path, &pubs.seg_status,
+        );
+        assert_eq!(rt.waypoint_mission.as_ref().unwrap().state, enums::WaypointMissionState::EXECUTING);
+        let fault = msg::DriverControlState {
+            connected: true,
+            ready: false,
+            motors_enabled: false,
+            critical_fault: true,
+            ..Default::default()
+        };
+        assert!(rt.handle_driver_control_state(&fault, base_mono + 0.2, 10.2, &pubs.goal, &pubs.seg_status));
+        assert_eq!(rt.waypoint_mission.as_ref().unwrap().state, enums::WaypointMissionState::CANCELLED);
+        assert_eq!(rt.waypoint_mission.as_ref().unwrap().reason, "driver_critical_fault");
+        assert!(rt.active_goal.is_none());
+
+        // 2. New single-point goal preempts and cancels the active waypoint mission.
+        let mono_now = rt.start_instant.elapsed().as_secs_f64();
+        seed_autonomy_floor(&mut rt, mono_now);
+        rt.handle_waypoint_request(
+            &mk_start("wp-preempt-1", "req-preempt-1"),
+            11.0, mono_now,
+            &pubs.wp_ack, &pubs.wp_status, &pubs.goal, &pubs.global_path, &pubs.seg_status,
+        );
+        assert_eq!(rt.waypoint_mission.as_ref().unwrap().state, enums::WaypointMissionState::EXECUTING);
+        let res = rt.start_goal(
+            "single-goal-1".to_owned(),
+            "req-single-1".to_owned(),
+            [1.8, 0.0, 0.35],
+            0.0,
+            false,
+            0.4,
+            None,
+            false,
+            false,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.seg_status,
+        );
+        assert!(res.is_ok(), "single goal start failed: {res:?}");
+        assert_eq!(rt.waypoint_mission.as_ref().unwrap().state, enums::WaypointMissionState::CANCELLED);
+        assert_eq!(rt.waypoint_mission.as_ref().unwrap().reason, "superseded_by_new_goal");
     }
 }

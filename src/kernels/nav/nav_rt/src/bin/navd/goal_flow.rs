@@ -233,25 +233,50 @@ impl NavdRuntime {
                     Ok((stitched, milestones, skipped)) => {
                         if !skipped.is_empty() {
                             if let Some(m) = self.waypoint_mission.as_mut() {
-                                m.record_inline_skips(&skipped);
+                                m.record_inline_skips(
+                                    &skipped,
+                                    milestones.first().map(|m| &m.step),
+                                );
                             }
                             self.waypoint_status_dirty = true;
                         }
-                        if let Some(g) = self.active_goal.as_mut() {
+                        let (eff_radius, eff_yaw, eff_align) = if let Some(g) =
+                            self.active_goal.as_mut()
+                        {
+                            if let Some(term) = milestones.last() {
+                                let snap_xy = (term.snapped_xyz[0] - term.step.xyz[0])
+                                    .hypot(term.snapped_xyz[1] - term.step.xyz[1]);
+                                let floor_rad = 0.05_f64.min(term.step.acceptance_radius_m);
+                                g.goal_xyz = term.snapped_xyz;
+                                g.requested_goal_xyz = term.step.xyz;
+                                g.goal_yaw = term.step.yaw.unwrap_or(0.0);
+                                g.align_terminal_yaw = term.step.yaw.is_some();
+                                g.acceptance_radius_m =
+                                    (term.step.acceptance_radius_m - snap_xy).max(floor_rad);
+                                g.requested_acceptance_radius_m = term.step.acceptance_radius_m;
+                            }
+                            if let Some(first) = milestones.first() {
+                                g.max_speed_mps = first.step.max_speed_mps;
+                            }
                             g.chunk_steps = milestones.iter().map(|m| m.step.clone()).collect();
                             g.via_milestones = milestones;
                             g.set_reference_path(stitched.clone());
                             g.spline_dirty = true;
-                        }
+                            (g.acceptance_radius_m, g.goal_yaw, g.align_terminal_yaw)
+                        } else {
+                            (radius, goal_yaw, align_yaw)
+                        };
                         self.last_global_path_points = stitched.len();
                         self.last_global_path = stitched.clone();
+                        let _ = local_path_pub.publish(&build_path_msg(&stitched, &self.map_frame));
+                        self.last_local_path_pub_s = mono_s;
                         self.mppi_local.on_new_path();
                         self.tracker.set_path_with_yaw(
                             stitched,
-                            radius,
+                            eff_radius,
                             self.cfg.goal_height_tolerance_m,
-                            Some(goal_yaw),
-                            align_yaw,
+                            Some(eff_yaw),
+                            eff_align,
                         );
                         if let Some(fsm_goal) =
                             self.active_goal.as_ref().map(|g| self.fsm_goal_for(g))
@@ -541,6 +566,7 @@ impl NavdRuntime {
                 from_waypoints: false,
                 chunk_steps: Vec::new(),
                 via_milestones: Vec::new(),
+                via_cursor_idx: 0,
                 execution_map: None,
                 reference_path: Vec::new(),
                 reference_path_flat: Vec::new(),
@@ -762,6 +788,7 @@ impl NavdRuntime {
                 from_waypoints: false,
                 chunk_steps: Vec::new(),
                 via_milestones: Vec::new(),
+                via_cursor_idx: 0,
                 execution_map: if used_exec_grid {
                     self.exec_grid
                         .as_ref()

@@ -83,6 +83,7 @@ impl NavdRuntime {
                                 &tick_dec.reason
                             };
                             self.cancel_active_goal(reason, goal_pub);
+                            self.cancel_active_waypoint_mission(reason);
                         }
                         LT_NAV_ACTION_FAIL => {
                             self.counters.plans_failed += 1;
@@ -100,6 +101,9 @@ impl NavdRuntime {
 
                 if goal_running && self.nav_fsm.recovering() {
                     let reached_in_recovery = self.active_goal.as_ref().is_some_and(|g| {
+                        if g.has_unreached_via() {
+                            return false;
+                        }
                         let d_xy = (g.goal_xyz[0] - pos[0]).hypot(g.goal_xyz[1] - pos[1]);
                         let d_z = (g.goal_xyz[2] - pos[2]).abs();
                         let on_stair = ref_route_on_stair(pos, &g.reference_path_flat);
@@ -240,17 +244,23 @@ impl NavdRuntime {
                         let map_gen = self.scene.generation();
                         let gf_rev = self.geofence.no_go_revision();
                         let measured_twist = self.measured_twist;
-                        let (goal_xyz, goal_yaw, align_yaw, radius) = if goal_running {
+                        let (goal_xyz, goal_yaw, align_yaw, radius, via_active) = if goal_running {
                             let g = self.active_goal.as_ref().unwrap();
-                            (
-                                g.goal_xyz,
-                                Some(g.goal_yaw),
-                                g.align_terminal_yaw,
-                                g.acceptance_radius_m,
-                            )
+                            let (_, eff_goal, via_active) = g.active_mppi_window(pos);
+                            if via_active {
+                                (eff_goal, None, false, g.acceptance_radius_m, true)
+                            } else {
+                                (
+                                    g.goal_xyz,
+                                    Some(g.goal_yaw),
+                                    g.align_terminal_yaw,
+                                    g.acceptance_radius_m,
+                                    false,
+                                )
+                            }
                         } else {
                             let seg_goal = self.tracker.waypoints.last().copied().unwrap_or(pos);
-                            (seg_goal, None, false, self.tracker.acceptance_radius_m)
+                            (seg_goal, None, false, self.tracker.acceptance_radius_m, false)
                         };
                         let mut mppi_cfg = self.cfg.mppi_config(radius, self.autonomy_speed_limit_at(mono_s));
                         mppi_cfg.loc_uncertainty_m = self.loc_gate.pose_uncertainty_m(mono_s);
@@ -261,7 +271,7 @@ impl NavdRuntime {
                             let ref_path: &[[f64; 3]] = if goal_running {
                                 self.active_goal
                                     .as_ref()
-                                    .map(|g| g.reference_path.as_slice())
+                                    .map(|g| g.active_mppi_window(pos).0)
                                     .unwrap_or(&[])
                             } else {
                                 self.tracker.waypoints.as_slice()
@@ -351,7 +361,10 @@ impl NavdRuntime {
                                 (twist, false, true)
                             }
                             Mppi3dStepOutcome::Reached => {
-                                if goal_running {
+                                if goal_running && via_active {
+                                    // Never complete the chunk while intermediate via-waypoints remain.
+                                    self.force_advance_next_via();
+                                } else if goal_running {
                                     self.finish_goal_reached(
                                         wall_s,
                                         goal_pub,

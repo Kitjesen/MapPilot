@@ -862,7 +862,27 @@ function SceneViewComponent(props: SceneViewProps) {
     && routeTaskStatus.identity.map_id === routeDraft.identity?.mapId
     && routeTaskStatus.identity.map_content_epoch === routeDraft.identity?.contentEpoch,
   )
-  const showRouteDraft = waypointMissionActive ? routeDraft.points.length > 0 : (!routeTaskOpen || runningRouteMatchesDraft)
+  const displayedRouteDraft = useMemo<RouteDraft>(() => {
+    if (waypointMissionActive && routeDraft.points.length === 0 && (waypointMission?.waypoints?.length ?? 0) > 0) {
+      return {
+        identity: routeDraftIdentity,
+        points: waypointMission!.waypoints!.map((wp, idx) => ({
+          id: wp.id ?? `wp_${idx + 1}`,
+          label: wp.label,
+          x: wp.x,
+          y: wp.y,
+          z: wp.z ?? 0,
+          yaw: wp.yaw ?? undefined,
+          acceptance_radius_m: wp.acceptance_radius_m ?? undefined,
+          max_speed_mps: wp.max_speed_mps ?? null,
+          dwell_s: wp.dwell_s,
+          pass_through: wp.pass_through,
+        })),
+      }
+    }
+    return routeDraft
+  }, [routeDraft, routeDraftIdentity, waypointMission, waypointMissionActive])
+  const showRouteDraft = waypointMissionActive ? displayedRouteDraft.points.length > 0 : (!routeTaskOpen || runningRouteMatchesDraft)
   const routeTaskPointCount = routeTaskStatus?.found && routeTaskStatus.progress.point_count > 0 ? routeTaskStatus.progress.point_count : null
   const routePointCountLabel = waypointMissionActive && waypointMission
     ? `${waypointMission.waypoint_count} 点`
@@ -2260,7 +2280,7 @@ function SceneViewComponent(props: SceneViewProps) {
               agentGoal={!isMappingWorkspace && !isMappingSession ? agentGoalPreview : null}
               agentRecipePoints={!isMappingWorkspace && !isMappingSession ? agentRecipePoints : undefined}
               agentPreviewPath={!isMappingWorkspace && !isMappingSession && !goal.pendingGoal ? agentPreviewPath : undefined}
-              routeDraftPoints={modeCaps.canUseRoutes && navigationSelectionMode === 'route' && showRouteDraft ? routeDraft.points : undefined}
+              routeDraftPoints={modeCaps.canUseRoutes && (navigationSelectionMode === 'route' || waypointMissionActive) && showRouteDraft ? displayedRouteDraft.points : undefined}
               onCanvasContextMenu={setContextMenu}
               egoCausalStatus={egoCausalStatus}
               edlEnabled={edlEnabled}
@@ -2415,7 +2435,7 @@ function SceneViewComponent(props: SceneViewProps) {
                 <RouteDraftCard
                   locale={locale}
                   connected={sseState.connected}
-                  routeDraft={routeDraft}
+                  routeDraft={displayedRouteDraft}
                   routeDraftIdentity={routeDraftIdentity}
                   routeDraftLocked={routeDraftLocked}
                   routeDraftSaved={routeDraftSaved}
