@@ -157,3 +157,38 @@ module SensorControlKind {
   const long SET_RECORDING = 6;
   const long SET_GIMBAL = 7;
 };
+
+module WaypointCommandKind {
+  const long START = 1;
+  const long APPEND = 2;
+  const long SKIP_CURRENT = 3;
+  const long JUMP_TO = 4;
+  const long PAUSE = 5;
+  const long RESUME = 6;
+  const long CANCEL = 7;
+};
+
+module WaypointLoopMode {
+  const long ONCE = 0;
+  const long LOOP = 1;
+  const long PING_PONG = 2;
+  const long RETURN_HOME = 3;
+};
+
+module WaypointFailurePolicy {
+  const long STOP = 0;
+  const long SKIP = 1;
+  const long RETRY = 2;
+};
+
+module WaypointMissionState {
+  const long IDLE = 0;
+  const long PLANNING = 1;
+  const long EXECUTING = 2;
+  const long DWELLING = 3;
+  const long PAUSED = 4;
+  const long WAITING_NEXT_LOOP = 5;
+  const long SUCCEEDED = 6;
+  const long FAILED = 7;
+  const long CANCELLED = 8;
+};

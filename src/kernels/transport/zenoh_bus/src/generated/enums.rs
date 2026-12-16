@@ -156,3 +156,38 @@ pub mod SensorControlKind {
     pub const SET_RECORDING: i32 = 6;
     pub const SET_GIMBAL: i32 = 7;
 }
+
+pub mod WaypointCommandKind {
+    pub const START: i32 = 1;
+    pub const APPEND: i32 = 2;
+    pub const SKIP_CURRENT: i32 = 3;
+    pub const JUMP_TO: i32 = 4;
+    pub const PAUSE: i32 = 5;
+    pub const RESUME: i32 = 6;
+    pub const CANCEL: i32 = 7;
+}
+
+pub mod WaypointLoopMode {
+    pub const ONCE: i32 = 0;
+    pub const LOOP: i32 = 1;
+    pub const PING_PONG: i32 = 2;
+    pub const RETURN_HOME: i32 = 3;
+}
+
+pub mod WaypointFailurePolicy {
+    pub const STOP: i32 = 0;
+    pub const SKIP: i32 = 1;
+    pub const RETRY: i32 = 2;
+}
+
+pub mod WaypointMissionState {
+    pub const IDLE: i32 = 0;
+    pub const PLANNING: i32 = 1;
+    pub const EXECUTING: i32 = 2;
+    pub const DWELLING: i32 = 3;
+    pub const PAUSED: i32 = 4;
+    pub const WAITING_NEXT_LOOP: i32 = 5;
+    pub const SUCCEEDED: i32 = 6;
+    pub const FAILED: i32 = 7;
+    pub const CANCELLED: i32 = 8;
+}

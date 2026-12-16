@@ -3,10 +3,13 @@ import test from 'node:test'
 
 import {
   EMPTY_ROUTE_DRAFT,
+  appendAdhocRouteDraftPoint,
   appendRouteDraftPoint,
   buildInspectionRouteRequest,
+  buildWaypointMissionItems,
   ensureRouteStartIntent,
   moveRouteDraftPoint,
+  optimizeRouteDraftOrder,
   removeRouteDraftPoint,
   resolveRouteDraftIdentity,
   routeDraftFromSaved,
@@ -223,4 +226,26 @@ test('task recovery resumes only one unambiguous open task', () => {
     selectUniqueOpenRouteTask([task('first', false), task('second', false)]),
     { kind: 'ambiguous', task: null },
   )
+})
+
+test('ad-hoc mapless draft builds through-waypoints and optimizes crossed order', () => {
+  let draft = EMPTY_ROUTE_DRAFT
+  draft = appendAdhocRouteDraftPoint(draft, null, { x: 0, y: 10, z: 0 })
+  draft = appendAdhocRouteDraftPoint(draft, null, { x: 10, y: 0, z: 0 })
+  draft = appendAdhocRouteDraftPoint(draft, null, { x: 0, y: 5, z: 0 })
+  draft = appendAdhocRouteDraftPoint(draft, null, { x: 10, y: 10, z: 0 })
+  assert.equal(draft.identity, null)
+  assert.equal(draft.points.length, 4)
+
+  const optimized = optimizeRouteDraftOrder(draft, { x: 0, y: 0, z: 0 }, false)
+  assert.equal(optimized.points[0].x, 0)
+  assert.equal(optimized.points[0].y, 5)
+
+  const withDwell = updateRouteDraftPoint(optimized, 1, { dwell: 3, pass_through: false })
+  const items = buildWaypointMissionItems(withDwell.points, 0.45)
+  assert.equal(items.length, 4)
+  assert.equal(items[0].pass_through, true)
+  assert.equal(items[1].pass_through, false)
+  assert.equal(items[1].dwell_s, 3)
+  assert.equal(items[3].pass_through, false)
 })

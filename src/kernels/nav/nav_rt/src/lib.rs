@@ -12,3 +12,4 @@ pub mod navd;
 pub mod specular_glass;
 pub mod teleop_avoid;
 pub mod traversability;
+pub mod waypoints;

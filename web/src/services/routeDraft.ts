@@ -6,12 +6,16 @@ import type {
   InspectionRouteResponse,
   InspectionTaskCommandResponse,
   InspectionTaskStatusResponse,
+  WaypointItemInput,
 } from '../types'
 
 export interface RouteDraftPoint extends Partial<InspectionRoutePoint> {
   x: number
   y: number
   z: number
+  pass_through?: boolean
+  label?: string
+  max_speed_mps?: number | null
 }
 
 export interface RouteDraftIdentity {
@@ -118,6 +122,17 @@ export function appendRouteDraftPoint(
   return { ...draft, identity, points: [...draft.points, point] }
 }
 
+export function appendAdhocRouteDraftPoint(
+  draft: RouteDraft,
+  identity: RouteDraftIdentity | null,
+  point: RouteDraftPoint,
+): RouteDraft {
+  if (![point.x, point.y, point.z].every(Number.isFinite)) return draft
+  if (identity) return appendRouteDraftPoint(draft, identity, point)
+  if (draft.identity !== null) return { identity: null, points: [point] }
+  return { ...draft, identity: null, points: [...draft.points, point] }
+}
+
 export function removeRouteDraftPoint(draft: RouteDraft, index: number): RouteDraft {
   if (index < 0 || index >= draft.points.length) return draft
   return { ...draft, points: draft.points.filter((_, pointIndex) => pointIndex !== index) }
@@ -126,7 +141,7 @@ export function removeRouteDraftPoint(draft: RouteDraft, index: number): RouteDr
 export function updateRouteDraftPoint(
   draft: RouteDraft,
   index: number,
-  patch: Partial<Pick<RouteDraftPoint, 'x' | 'y' | 'z' | 'yaw'>>,
+  patch: Partial<Pick<RouteDraftPoint, 'x' | 'y' | 'z' | 'yaw' | 'dwell' | 'pass_through' | 'label' | 'max_speed_mps'>>,
 ): RouteDraft {
   if (index < 0 || index >= draft.points.length) return draft
   const current = draft.points[index]
@@ -134,6 +149,9 @@ export function updateRouteDraftPoint(
   const nextY = patch.y ?? current.y
   const nextZ = patch.z ?? current.z
   if (![nextX, nextY, nextZ].every(Number.isFinite)) return draft
+  const nextDwell = patch.dwell !== undefined
+    ? (Number.isFinite(patch.dwell) ? Math.max(0, patch.dwell) : current.dwell)
+    : current.dwell
   const points = [...draft.points]
   points[index] = {
     ...current,
@@ -141,8 +159,103 @@ export function updateRouteDraftPoint(
     y: nextY,
     z: nextZ,
     ...(patch.yaw !== undefined ? { yaw: patch.yaw } : {}),
+    ...(patch.dwell !== undefined ? { dwell: nextDwell } : {}),
+    ...(patch.pass_through !== undefined ? { pass_through: patch.pass_through } : {}),
+    ...(patch.label !== undefined ? { label: patch.label } : {}),
+    ...(patch.max_speed_mps !== undefined ? { max_speed_mps: patch.max_speed_mps } : {}),
   }
   return { ...draft, points }
+}
+
+function weightedPointDist(a: { x: number; y: number; z: number }, b: { x: number; y: number; z: number }): number {
+  const dz = (b.z - a.z) * 2.5
+  return Math.hypot(b.x - a.x, b.y - a.y, dz)
+}
+
+export function optimizeRouteDraftOrder(
+  draft: RouteDraft,
+  start?: { x: number; y: number; z: number } | null,
+  closedLoop = false,
+): RouteDraft {
+  const pts = draft.points
+  if (pts.length <= 2) return draft
+  const origin = start && [start.x, start.y, start.z].every(Number.isFinite) ? start : pts[0]
+  const remaining = pts.map((_, idx) => idx)
+  const order: number[] = []
+  let cur = origin
+  while (remaining.length > 0) {
+    let bestPos = 0
+    let bestDist = Infinity
+    for (let i = 0; i < remaining.length; i += 1) {
+      const d = weightedPointDist(cur, pts[remaining[i]])
+      if (d < bestDist) {
+        bestDist = d
+        bestPos = i
+      }
+    }
+    const chosen = remaining.splice(bestPos, 1)[0]
+    order.push(chosen)
+    cur = pts[chosen]
+  }
+  const routeCost = (seq: number[]) => {
+    let total = weightedPointDist(origin, pts[seq[0]])
+    for (let i = 1; i < seq.length; i += 1) {
+      total += weightedPointDist(pts[seq[i - 1]], pts[seq[i]])
+    }
+    if (closedLoop && seq.length > 1) {
+      total += weightedPointDist(pts[seq[seq.length - 1]], origin)
+    }
+    return total
+  }
+  let bestCost = routeCost(order)
+  for (let pass = 0; pass < 16; pass += 1) {
+    let improved = false
+    for (let i = 0; i < order.length - 1; i += 1) {
+      for (let j = i + 1; j < order.length; j += 1) {
+        const candidate = [
+          ...order.slice(0, i),
+          ...order.slice(i, j + 1).reverse(),
+          ...order.slice(j + 1),
+        ]
+        const cost = routeCost(candidate)
+        if (cost + 1e-4 < bestCost) {
+          order.splice(0, order.length, ...candidate)
+          bestCost = cost
+          improved = true
+        }
+      }
+    }
+    if (!improved) break
+  }
+  return { ...draft, points: order.map(idx => pts[idx]) }
+}
+
+export function buildWaypointMissionItems(
+  points: readonly RouteDraftPoint[],
+  defaultRadiusM: number,
+): WaypointItemInput[] {
+  return points
+    .filter(point => point.enabled !== false)
+    .map((point, index) => {
+      const dwell = Math.max(0, Number(point.dwell ?? 0) || 0)
+      const hasYaw = typeof point.yaw === 'number' && Number.isFinite(point.yaw)
+      const isLast = index === points.length - 1
+      const passThrough = point.pass_through !== undefined
+        ? point.pass_through
+        : (!isLast && dwell <= 0 && !hasYaw)
+      return {
+        id: point.id ?? `wp-${index + 1}`,
+        label: point.label ?? '',
+        x: point.x,
+        y: point.y,
+        z: point.z,
+        yaw: hasYaw ? point.yaw : null,
+        acceptance_radius_m: point.tolerance ?? defaultRadiusM,
+        max_speed_mps: point.max_speed_mps ?? null,
+        dwell_s: passThrough ? 0 : dwell,
+        pass_through: passThrough,
+      }
+    })
 }
 
 export function moveRouteDraftPoint(

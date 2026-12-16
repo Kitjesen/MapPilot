@@ -1549,6 +1549,35 @@ fn read_f32_le(data: &[u8], off: usize) -> f32 {
 // Async 3D MLS Global Planner Worker
 // ============================================================================
 
+use crate::waypoints::{optimize_waypoint_order, ChunkStep};
+
+#[derive(Clone, Debug)]
+pub struct ChainMilestone {
+    pub step: ChunkStep,
+    pub path_index: usize,
+    pub snapped_xyz: [f64; 3],
+}
+
+#[derive(Clone, Debug)]
+pub struct ChainPlanOutcome {
+    pub path: Vec<[f64; 3]>,
+    pub milestones: Vec<ChainMilestone>,
+    pub skipped: Vec<ChunkStep>,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct MultiQueryOutcome {
+    pub feasible: bool,
+    pub start_valid: bool,
+    pub reason: String,
+    pub elapsed_ms: f64,
+    pub total_distance_m: f64,
+    pub ordered_indices: Vec<u32>,
+    pub legs: Vec<msg::MultiPlanLeg>,
+    pub path: Vec<[f64; 3]>,
+}
+
 pub enum PlanWorkerJob {
     Prewarm {
         request_id: String,
@@ -1576,12 +1605,41 @@ pub enum PlanWorkerJob {
         terrain_semantics: Option<(Arc<CombinedTerrainSemantics>, TerrainCostParams)>,
         cancel: Arc<AtomicBool>,
     },
+    PlanWaypointChain {
+        goal_epoch: u64,
+        task_id: String,
+        request_id: String,
+        map_path: PathBuf,
+        identity: MlsMapIdentity,
+        start: LtMlsPose,
+        chunk: Vec<ChunkStep>,
+        failure_policy: i32,
+        base_options: LtMlsPlannerConfig,
+        no_go: Vec<LtMlsMetricRegion>,
+        temporary_overlay: TemporaryOverlay,
+        live_obstacles: Vec<[f64; 4]>,
+        terrain_semantics: Option<(Arc<CombinedTerrainSemantics>, TerrainCostParams)>,
+        cancel: Arc<AtomicBool>,
+    },
     PlanQuery {
         request_id: String,
         map_path: PathBuf,
         identity: MlsMapIdentity,
         start: LtMlsPose,
         goal: LtMlsPose,
+        options: LtMlsPlannerConfig,
+        no_go: Vec<LtMlsMetricRegion>,
+        live_obstacles: Vec<[f64; 4]>,
+        terrain_semantics: Option<(Arc<CombinedTerrainSemantics>, TerrainCostParams)>,
+    },
+    PlanMultiQuery {
+        request_id: String,
+        map_path: PathBuf,
+        identity: MlsMapIdentity,
+        start: LtMlsPose,
+        waypoints: Vec<[f64; 3]>,
+        optimize_order: bool,
+        closed_loop: bool,
         options: LtMlsPlannerConfig,
         no_go: Vec<LtMlsMetricRegion>,
         live_obstacles: Vec<[f64; 4]>,
@@ -1602,11 +1660,22 @@ pub enum PlanWorkerReply {
         request_id: String,
         result: Result<MlsPlanResult, String>,
     },
+    ChainPlanned {
+        goal_epoch: u64,
+        task_id: String,
+        request_id: String,
+        result: Result<ChainPlanOutcome, String>,
+    },
     QueryPlanned {
         request_id: String,
         start: [f64; 3],
         goal: [f64; 3],
         result: Result<MlsPlanResult, String>,
+    },
+    MultiQueryPlanned {
+        request_id: String,
+        start: [f64; 3],
+        result: Result<MultiQueryOutcome, String>,
     },
 }
 
@@ -1786,6 +1855,365 @@ impl GlobalPlanWorker {
                             start: [start.point.x, start.point.y, start.point.z],
                             goal: [goal.point.x, goal.point.y, goal.point.z],
                             result,
+                        });
+                    }
+                    PlanWorkerJob::PlanWaypointChain {
+                        goal_epoch,
+                        task_id,
+                        request_id,
+                        map_path,
+                        identity,
+                        start,
+                        chunk,
+                        failure_policy,
+                        base_options,
+                        no_go,
+                        temporary_overlay,
+                        live_obstacles,
+                        terrain_semantics,
+                        cancel,
+                    } => {
+                        sync_cache_dir(&map_path);
+                        let _ = session.prepare(&map_path, &identity, &base_options, || {
+                            cancel.load(AtomicOrdering::Relaxed)
+                        });
+                        let mut blocked_aabbs = no_go;
+                        append_live_obstacles(
+                            &session,
+                            &identity,
+                            start,
+                            &base_options,
+                            &live_obstacles,
+                            &mut blocked_aabbs,
+                        );
+                        let t0 = std::time::Instant::now();
+                        let mut cur = start;
+                        let mut stitched: Vec<[f64; 3]> = Vec::new();
+                        let mut milestones: Vec<ChainMilestone> = Vec::new();
+                        let mut skipped: Vec<ChunkStep> = Vec::new();
+                        let mut fail_reason: Option<String> = None;
+                        let can_skip = failure_policy == enums::WaypointFailurePolicy::SKIP;
+
+                        for (idx, step) in chunk.iter().enumerate() {
+                            if cancel.load(AtomicOrdering::Relaxed) {
+                                fail_reason = Some("cancelled".to_owned());
+                                break;
+                            }
+                            let mut opts = base_options;
+                            let r = step.acceptance_radius_m.clamp(0.05, 5.0);
+                            opts.terminal_goal_tolerance_m = r;
+                            opts.terminal_goal_xy_tolerance_m = r;
+                            let goal = LtMlsPose {
+                                point: LtMlsPoint {
+                                    x: step.xyz[0],
+                                    y: step.xyz[1],
+                                    z: step.xyz[2],
+                                },
+                                yaw: step.yaw.unwrap_or(0.0),
+                                has_yaw: u8::from(step.yaw.is_some()),
+                            };
+                            let req = MlsPlanRequest {
+                                start: cur,
+                                goal,
+                                options: opts,
+                                temporary_overlay: temporary_overlay.clone(),
+                            };
+                            let leg_res = match terrain_semantics {
+                                Some((ref sem, ref params)) if !sem.is_empty() => {
+                                    let cost_scale = |xyz: [f64; 3]| {
+                                        sem.hazard_footprint_cost_at_surface(xyz, params) as f32
+                                    };
+                                    session.run_with_cost_scale(
+                                        &map_path,
+                                        &identity,
+                                        &req,
+                                        &blocked_aabbs,
+                                        Some(&cost_scale),
+                                        || cancel.load(AtomicOrdering::Relaxed),
+                                    )
+                                }
+                                _ => session.run(&map_path, &identity, &req, &blocked_aabbs, || {
+                                    cancel.load(AtomicOrdering::Relaxed)
+                                }),
+                            };
+                            match leg_res {
+                                Ok(pr) if pr.ok && pr.reached_goal && !pr.path.is_empty() => {
+                                    let leg_pts: Vec<[f64; 3]> = pr
+                                        .path
+                                        .iter()
+                                        .map(|p| [p.point.x, p.point.y, p.point.z])
+                                        .collect();
+                                    let skip_first = stitched.last().is_some_and(|prev| {
+                                        let first = leg_pts[0];
+                                        (prev[0] - first[0]).hypot(prev[1] - first[1]) < 0.03
+                                            && (prev[2] - first[2]).abs() < 0.03
+                                    });
+                                    let slice = if skip_first && leg_pts.len() > 1 {
+                                        &leg_pts[1..]
+                                    } else {
+                                        &leg_pts[..]
+                                    };
+                                    stitched.extend_from_slice(slice);
+                                    let snapped = *stitched.last().unwrap_or(&step.xyz);
+                                    milestones.push(ChainMilestone {
+                                        step: step.clone(),
+                                        path_index: stitched.len().saturating_sub(1),
+                                        snapped_xyz: snapped,
+                                    });
+                                    cur = LtMlsPose {
+                                        point: LtMlsPoint {
+                                            x: snapped[0],
+                                            y: snapped[1],
+                                            z: snapped[2],
+                                        },
+                                        yaw: step.yaw.unwrap_or(cur.yaw),
+                                        has_yaw: u8::from(step.yaw.is_some()),
+                                    };
+                                }
+                                Ok(pr) => {
+                                    let reason = if !pr.failure_reason.is_empty() {
+                                        pr.failure_reason
+                                    } else if pr.ok && !pr.reached_goal {
+                                        "goal_unreachable".to_owned()
+                                    } else {
+                                        "plan_failed".to_owned()
+                                    };
+                                    if can_skip && !step.is_home && idx + 1 < chunk.len() {
+                                        skipped.push(step.clone());
+                                        continue;
+                                    }
+                                    if milestones.is_empty() {
+                                        fail_reason = Some(reason);
+                                    }
+                                    break;
+                                }
+                                Err(e) => {
+                                    if can_skip && !step.is_home && idx + 1 < chunk.len() {
+                                        skipped.push(step.clone());
+                                        continue;
+                                    }
+                                    if milestones.is_empty() {
+                                        fail_reason = Some(e.0);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        let result = if let Some(err) = fail_reason {
+                            Err(err)
+                        } else if stitched.is_empty() || milestones.is_empty() {
+                            Err("empty_chain_path".to_owned())
+                        } else {
+                            Ok(ChainPlanOutcome {
+                                path: stitched,
+                                milestones,
+                                skipped,
+                                elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+                            })
+                        };
+                        let _ = rep_tx.send(PlanWorkerReply::ChainPlanned {
+                            goal_epoch,
+                            task_id,
+                            request_id,
+                            result,
+                        });
+                    }
+                    PlanWorkerJob::PlanMultiQuery {
+                        request_id,
+                        map_path,
+                        identity,
+                        start,
+                        waypoints,
+                        optimize_order,
+                        closed_loop,
+                        options,
+                        no_go,
+                        live_obstacles,
+                        terrain_semantics,
+                    } => {
+                        sync_cache_dir(&map_path);
+                        let _ = session.prepare(&map_path, &identity, &options, || false);
+                        let mut blocked_aabbs = no_go;
+                        append_live_obstacles(
+                            &session,
+                            &identity,
+                            start,
+                            &options,
+                            &live_obstacles,
+                            &mut blocked_aabbs,
+                        );
+                        let t0 = std::time::Instant::now();
+                        let start_xyz = [start.point.x, start.point.y, start.point.z];
+                        let order: Vec<usize> = if optimize_order && waypoints.len() >= 2 {
+                            optimize_waypoint_order(start_xyz, &waypoints, closed_loop)
+                        } else {
+                            (0..waypoints.len()).collect()
+                        };
+                        let mut targets: Vec<[f64; 3]> =
+                            order.iter().map(|&i| waypoints[i]).collect();
+                        if closed_loop && !targets.is_empty() {
+                            targets.push(start_xyz);
+                        }
+                        let mut cur = start;
+                        let mut stitched: Vec<[f64; 3]> = Vec::new();
+                        let mut legs: Vec<msg::MultiPlanLeg> = Vec::with_capacity(targets.len());
+                        let mut all_feasible = !targets.is_empty();
+                        let mut start_valid = true;
+                        let mut first_fail_reason = String::new();
+                        let mut total_distance_m = 0.0;
+
+                        for (leg_idx, tgt) in targets.iter().enumerate() {
+                            let goal = LtMlsPose {
+                                point: LtMlsPoint {
+                                    x: tgt[0],
+                                    y: tgt[1],
+                                    z: tgt[2],
+                                },
+                                yaw: 0.0,
+                                has_yaw: 0,
+                            };
+                            let req = MlsPlanRequest {
+                                start: cur,
+                                goal,
+                                options,
+                                temporary_overlay: TemporaryOverlay::default(),
+                            };
+                            let leg_res = match terrain_semantics {
+                                Some((ref sem, ref params)) if !sem.is_empty() => {
+                                    let cost_scale = |xyz: [f64; 3]| {
+                                        sem.hazard_footprint_cost_at_surface(xyz, params) as f32
+                                    };
+                                    session.run_with_cost_scale(
+                                        &map_path,
+                                        &identity,
+                                        &req,
+                                        &blocked_aabbs,
+                                        Some(&cost_scale),
+                                        || false,
+                                    )
+                                }
+                                _ => session.run(&map_path, &identity, &req, &blocked_aabbs, || {
+                                    false
+                                }),
+                            };
+                            match leg_res {
+                                Ok(pr) => {
+                                    if leg_idx == 0 {
+                                        start_valid = pr.meta.endpoint_failure
+                                            != lingtu_mls_core::planner::LT_MLS_ENDPOINT_FAIL_START_SNAP
+                                            && pr.meta.start_raw_outside_bounds == 0;
+                                    }
+                                    let ok = pr.ok && pr.reached_goal && !pr.path.is_empty();
+                                    if ok {
+                                        let leg_pts: Vec<[f64; 3]> = pr
+                                            .path
+                                            .iter()
+                                            .map(|p| [p.point.x, p.point.y, p.point.z])
+                                            .collect();
+                                        let leg_dist: f64 = leg_pts
+                                            .windows(2)
+                                            .map(|w| {
+                                                let dx = w[1][0] - w[0][0];
+                                                let dy = w[1][1] - w[0][1];
+                                                let dz = w[1][2] - w[0][2];
+                                                (dx * dx + dy * dy + dz * dz).sqrt()
+                                            })
+                                            .sum();
+                                        let skip_first = stitched.last().is_some_and(|prev| {
+                                            let first = leg_pts[0];
+                                            (prev[0] - first[0]).hypot(prev[1] - first[1]) < 0.03
+                                                && (prev[2] - first[2]).abs() < 0.03
+                                        });
+                                        let slice = if skip_first && leg_pts.len() > 1 {
+                                            &leg_pts[1..]
+                                        } else {
+                                            &leg_pts[..]
+                                        };
+                                        let start_i = stitched.len() as u32;
+                                        stitched.extend_from_slice(slice);
+                                        total_distance_m += leg_dist;
+                                        legs.push(msg::MultiPlanLeg {
+                                            leg_index: leg_idx as u32,
+                                            feasible: true,
+                                            reason: "ok".to_owned(),
+                                            distance_m: leg_dist,
+                                            path_start_index: start_i,
+                                            path_count: slice.len() as u32,
+                                        });
+                                        let snapped = *stitched.last().unwrap_or(tgt);
+                                        cur = LtMlsPose {
+                                            point: LtMlsPoint {
+                                                x: snapped[0],
+                                                y: snapped[1],
+                                                z: snapped[2],
+                                            },
+                                            yaw: 0.0,
+                                            has_yaw: 0,
+                                        };
+                                    } else {
+                                        all_feasible = false;
+                                        let reason = if !pr.failure_reason.is_empty() {
+                                            pr.failure_reason
+                                        } else if pr.ok && !pr.reached_goal {
+                                            "goal_unreachable".to_owned()
+                                        } else {
+                                            "empty_path".to_owned()
+                                        };
+                                        if first_fail_reason.is_empty() {
+                                            first_fail_reason = format!("leg_{leg_idx}:{reason}");
+                                        }
+                                        legs.push(msg::MultiPlanLeg {
+                                            leg_index: leg_idx as u32,
+                                            feasible: false,
+                                            reason,
+                                            distance_m: 0.0,
+                                            path_start_index: stitched.len() as u32,
+                                            path_count: 0,
+                                        });
+                                        cur = goal;
+                                    }
+                                }
+                                Err(e) => {
+                                    all_feasible = false;
+                                    if leg_idx == 0 {
+                                        start_valid = false;
+                                    }
+                                    if first_fail_reason.is_empty() {
+                                        first_fail_reason = format!("leg_{leg_idx}:{}", e.0);
+                                    }
+                                    legs.push(msg::MultiPlanLeg {
+                                        leg_index: leg_idx as u32,
+                                        feasible: false,
+                                        reason: e.0,
+                                        distance_m: 0.0,
+                                        path_start_index: stitched.len() as u32,
+                                        path_count: 0,
+                                    });
+                                    cur = goal;
+                                }
+                            }
+                        }
+
+                        let outcome = MultiQueryOutcome {
+                            feasible: all_feasible,
+                            start_valid,
+                            reason: if all_feasible {
+                                "ok".to_owned()
+                            } else if first_fail_reason.is_empty() {
+                                "empty_waypoints".to_owned()
+                            } else {
+                                first_fail_reason
+                            },
+                            elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+                            total_distance_m,
+                            ordered_indices: order.into_iter().map(|i| i as u32).collect(),
+                            legs,
+                            path: stitched,
+                        };
+                        let _ = rep_tx.send(PlanWorkerReply::MultiQueryPlanned {
+                            request_id,
+                            start: start_xyz,
+                            result: Ok(outcome),
                         });
                     }
                     PlanWorkerJob::Shutdown => break,

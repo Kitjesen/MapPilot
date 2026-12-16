@@ -10,10 +10,14 @@ import type {
   InspectionTaskStatusResponse,
   LocationEntry,
   MapInfo,
+  MultiPlanPreviewResponse,
   NavigationDdsSnapshotResponse,
   PathPoint,
   SSEState,
   ToastKind,
+  WaypointFailurePolicy,
+  WaypointLoopMode,
+  WaypointMissionStatus,
 } from '../types'
 import * as api from '../services/api'
 import { isObservationMode } from '../services/observationMode.ts'
@@ -64,15 +68,16 @@ import { resolveElevationLayer, type ElevationLayerState } from './scene3d/layer
 import { resolveNativeTraversabilityLayer, type NativeTraversabilityLayerState } from './scene3d/layers/traversabilityLayer.ts'
 import { safetyEnvelopeFromRunPlan, type SafetyEnvelope } from './scene3d/layers/safetyEnvelope.ts'
 import {
-  appendRouteDraftPoint,
+  appendAdhocRouteDraftPoint,
   buildInspectionRouteRequest,
+  buildWaypointMissionItems,
   EMPTY_ROUTE_DRAFT,
   ensureRouteStartIntent,
+  optimizeRouteDraftOrder,
   resolveRouteDraftIdentity,
   routeDraftFromSaved,
   routeDraftSignature,
   sameRouteDraftIdentity,
-  saveAndStartRouteDraft,
   selectUniqueOpenRouteTask,
   type RouteDraft,
   type RouteDraftIdentity,
@@ -292,7 +297,16 @@ function SceneViewComponent(props: SceneViewProps) {
   const [goalPickMode] = useState<GoalPickMode>('surface')
   const [routeDraft, setRouteDraft] = useState<RouteDraft>(() => initialRoute ? routeDraftFromSaved(initialRoute) : EMPTY_ROUTE_DRAFT)
   const [routeName, setRouteName] = useState(initialRoute?.name || '连续点路线')
+  const [routeLoopMode, setRouteLoopMode] = useState<WaypointLoopMode>(() => (initialRoute?.loop_count ?? 1) > 1 ? 'loop' : 'once')
   const [routeLoopCount, setRouteLoopCount] = useState<number>(Math.max(1, initialRoute?.loop_count ?? 1))
+  const [routeFailurePolicy, setRouteFailurePolicy] = useState<WaypointFailurePolicy>(() => (
+    initialRoute?.failure_policy === 'skip' || initialRoute?.failure_policy === 'retry'
+      ? initialRoute.failure_policy
+      : 'stop'
+  ))
+  const [multiPlanPreview, setMultiPlanPreview] = useState<MultiPlanPreviewResponse | null>(null)
+  const [multiPlanLoading, setMultiPlanLoading] = useState(false)
+  const [waypointMissionOverride, setWaypointMissionOverride] = useState<WaypointMissionStatus | null>(null)
   const [savedRoutes, setSavedRoutes] = useState<InspectionRoute[]>([])
   const [quickRelocPick, setQuickRelocPick] = useState(false)
   const [quickRelocPending, setQuickRelocPending] = useState(false)
@@ -309,7 +323,7 @@ function SceneViewComponent(props: SceneViewProps) {
   const [routeTaskId, setRouteTaskId] = useState<string | null>(null)
   const [routeTaskStatus, setRouteTaskStatus] = useState<InspectionTaskStatusResponse | null>(null)
   const [routeTaskError, setRouteTaskError] = useState<string | null>(null)
-  const [routeActionPending, setRouteActionPending] = useState<'save' | 'start' | 'pause' | 'resume' | 'cancel' | null>(null)
+  const [routeActionPending, setRouteActionPending] = useState<'save' | 'start' | 'pause' | 'resume' | 'cancel' | 'skip' | 'append' | null>(null)
   const [locationDeleteTarget, setLocationDeleteTarget] = useState<LocationEntry | null>(null)
   const [locationsOverride, setLocationsOverride] = useState<LocationEntry[] | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
@@ -751,8 +765,18 @@ function SceneViewComponent(props: SceneViewProps) {
     const activeRecord = maps.find(map => map.name === activeMapName && map.is_active)
     return resolveRouteDraftIdentity(activeMapName, activeRecord?.content_epoch, savedMapForScene?.contentEpoch)
   }, [activeMapName, maps, savedMapForScene?.contentEpoch])
+  const sseWaypointMission = sseState.waypointMission ?? sseState.navigationStatus?.waypoint_mission ?? null
+  const waypointMission = useMemo<WaypointMissionStatus | null>(() => {
+    if (!sseWaypointMission) return waypointMissionOverride
+    if (!waypointMissionOverride) return sseWaypointMission
+    return sseWaypointMission.updated_at >= waypointMissionOverride.updated_at
+      ? sseWaypointMission
+      : waypointMissionOverride
+  }, [sseWaypointMission, waypointMissionOverride])
+  const waypointMissionActive = Boolean(waypointMission?.active)
   const routeTaskOpen = Boolean(routeTaskId && !routeTaskStatus?.terminal)
-  const routeDraftLocked = routeTaskOpen || routeActionPending !== null
+  const routeMissionOpen = waypointMissionActive || routeTaskOpen
+  const routeDraftLocked = routeMissionOpen || routeActionPending !== null
   const normalizedRouteName = routeName.trim() || '连续点路线'
 
   const routeDisabledReason = observe ? '只读监控'
@@ -838,16 +862,18 @@ function SceneViewComponent(props: SceneViewProps) {
     && routeTaskStatus.identity.map_id === routeDraft.identity?.mapId
     && routeTaskStatus.identity.map_content_epoch === routeDraft.identity?.contentEpoch,
   )
-  const showRouteDraft = !routeTaskOpen || runningRouteMatchesDraft
+  const showRouteDraft = waypointMissionActive ? routeDraft.points.length > 0 : (!routeTaskOpen || runningRouteMatchesDraft)
   const routeTaskPointCount = routeTaskStatus?.found && routeTaskStatus.progress.point_count > 0 ? routeTaskStatus.progress.point_count : null
-  const routePointCountLabel = routeTaskOpen ? (routeTaskPointCount === null ? '读取中' : `${routeTaskPointCount} 点`) : `${routeDraft.points.length} 点`
-  const routeStartHint = routeTaskOpen ? ''
+  const routePointCountLabel = waypointMissionActive && waypointMission
+    ? `${waypointMission.waypoint_count} 点`
+    : routeTaskOpen
+      ? (routeTaskPointCount === null ? '读取中' : `${routeTaskPointCount} 点`)
+      : `${routeDraft.points.length} 点`
+  const routeStartHint = routeMissionOpen ? ''
     : routeActionPending === 'start' ? '提交启动中…'
-      : routeDraft.points.length === 1 ? '再加 1 点可开始'
-        : routeDraft.points.length === 0 ? '点击地图添加点位'
-          : !sseState.connected ? '连接中断'
-            : !routeDraftIdentity ? '读取地图中…'
-              : !canStartRoute ? routeDisabledReason : '确认点位后可开始'
+      : routeDraft.points.length === 0 ? '点击地图添加点位'
+        : !sseState.connected ? '连接中断'
+          : !canStartRoute ? routeDisabledReason : '确认点位后可开始'
 
   const mappingObservation = useMemo(() => resolveMappingObservation(
     sseState.connected && isMappingSession ? sseState.mapScene : null, { nowS: rasterNowS },
@@ -961,8 +987,67 @@ function SceneViewComponent(props: SceneViewProps) {
     setRouteTaskId(null)
     setRouteTaskStatus(null)
     setRouteTaskError(null)
+    setWaypointMissionOverride(null)
+    setMultiPlanPreview(null)
     setPickedRelocPoint(null)
   }, [activeMapName, session?.product_session_id])
+
+  useEffect(() => {
+    if (navigationSelectionMode !== 'route' || !sseState.connected || observe) return
+    let cancelled = false
+    api.fetchWaypointMission()
+      .then(result => {
+        if (!cancelled && result.ok && result.mission) {
+          setWaypointMissionOverride(result.mission)
+        }
+      })
+      .catch(() => { /* fallback to SSE snapshot */ })
+    return () => { cancelled = true }
+  }, [navigationSelectionMode, sseState.connected, observe])
+
+  useEffect(() => {
+    if (
+      navigationSelectionMode !== 'route'
+      || routeMissionOpen
+      || observe
+      || !sseState.connected
+      || !poseAvailable
+      || routeDraft.points.length === 0
+    ) {
+      setMultiPlanPreview(null)
+      setMultiPlanLoading(false)
+      return
+    }
+    let cancelled = false
+    setMultiPlanLoading(true)
+    const timer = window.setTimeout(() => {
+      const items = buildWaypointMissionItems(routeDraft.points, goal.goalAcceptanceRadius)
+      if (items.length === 0) {
+        setMultiPlanPreview(null)
+        setMultiPlanLoading(false)
+        return
+      }
+      api.previewMultiNavigationPlan({
+        waypoints: items,
+        optimize_order: false,
+        closed_loop: routeLoopMode === 'loop' || routeLoopMode === 'return_home',
+        acceptance_radius_m: goal.goalAcceptanceRadius,
+      })
+        .then(result => { if (!cancelled) setMultiPlanPreview(result) })
+        .catch(() => { if (!cancelled) setMultiPlanPreview(null) })
+        .finally(() => { if (!cancelled) setMultiPlanLoading(false) })
+    }, 180)
+    return () => { cancelled = true; window.clearTimeout(timer) }
+  }, [
+    navigationSelectionMode,
+    routeMissionOpen,
+    observe,
+    sseState.connected,
+    poseAvailable,
+    routeDraft.points,
+    routeLoopMode,
+    goal.goalAcceptanceRadius,
+  ])
 
   useEffect(() => {
     if (!routeTaskId || !sseState.connected) return
@@ -1148,13 +1233,57 @@ function SceneViewComponent(props: SceneViewProps) {
   }, [activeMapContentEpoch, activeMapName, cloud.epoch, cloud.frameId, loadMaps, mapListStatus, observe, requiredSavedMapLod, savedMapChunkFocus, savedMapCloud, savedMapFlat, showSavedMapInScene, session?.product_session_id, sseState.connected])
 
   const handleRouteDraftPoint = useCallback((x: number, y: number, selectedZ?: number, mode: GoalPickMode = 'plane') => {
-    if (routeDraftLocked) return
-    if (!routeDraftIdentity) { showToast('等待活动地图加载', 'error'); return }
     const z = sceneGoalHeight(undefined, selectedZ, mode, navigationSupportHeight)
     if (z === null) { showToast(mode === 'surface' ? '等待支撑高度' : '等待定位高度', 'error'); return }
-    setRouteDraft(current => appendRouteDraftPoint(current, routeDraftIdentity, { x, y, z }))
+    if (waypointMissionActive) {
+      if (routeActionPending || !sseState.connected) return
+      setRouteActionPending('append')
+      setRouteTaskError(null)
+      void api.appendWaypointMission([{
+        x, y, z,
+        acceptance_radius_m: goal.goalAcceptanceRadius,
+        pass_through: false,
+      }])
+        .then(res => {
+          if (!res.accepted) throw new Error(res.reason || '追点未受理')
+          if (res.mission) setWaypointMissionOverride(res.mission)
+          setRouteDraft(current => appendAdhocRouteDraftPoint(current, routeDraftIdentity, { x, y, z }))
+          showToast('已追加目标点', 'success')
+        })
+        .catch((error: unknown) => {
+          const msg = api.formatCommandError(error, '追点失败')
+          setRouteTaskError(msg)
+          showToast(msg, 'error')
+        })
+        .finally(() => setRouteActionPending(null))
+      return
+    }
+    if (routeDraftLocked) return
+    setRouteDraft(current => appendAdhocRouteDraftPoint(current, routeDraftIdentity, { x, y, z }))
     setSavedDraftRoute(null); setRouteStartIntent(null); setRouteTaskError(null); setFollowRobot(false)
-  }, [routeDraftIdentity, routeDraftLocked, showToast, navigationSupportHeight])
+  }, [
+    waypointMissionActive,
+    routeActionPending,
+    sseState.connected,
+    goal.goalAcceptanceRadius,
+    routeDraftLocked,
+    routeDraftIdentity,
+    showToast,
+    navigationSupportHeight,
+  ])
+
+  const handleOptimizeRouteOrder = useCallback(() => {
+    if (routeDraftLocked || routeDraft.points.length < 3) return
+    const closedLoop = routeLoopMode === 'loop' || routeLoopMode === 'return_home'
+    setRouteDraft(current => optimizeRouteDraftOrder(
+      current,
+      poseAvailable ? { x: robotX, y: robotY, z: robotZ } : null,
+      closedLoop,
+    ))
+    setSavedDraftRoute(null)
+    setRouteStartIntent(null)
+    setRouteTaskError(null)
+  }, [routeDraftLocked, routeDraft.points.length, routeLoopMode, poseAvailable, robotX, robotY, robotZ])
 
   const editRouteDraft = useCallback((edit: (draft: RouteDraft) => RouteDraft) => {
     if (routeDraftLocked) return
@@ -1189,26 +1318,65 @@ function SceneViewComponent(props: SceneViewProps) {
   }, [routeDraftLocked, routeDraftSaved, routeDraft, routeStartIntent, currentRouteSignature, saveRouteRequest, normalizedRouteName, goal.goalAcceptanceRadius, routeLoopCount, showToast])
 
   const startRouteDraft = useCallback(async () => {
-    if (routeActionPending || routeTaskOpen) return
-    if (!routeDraft.identity || routeDraft.points.length < 2) { setRouteTaskError('至少需要两个点位'); return }
-    if (!routeDraftIdentity || !sameRouteDraftIdentity(routeDraft.identity, routeDraftIdentity)) { setRouteTaskError('地图已变化，请重选'); return }
-    const intent = ensureRouteStartIntent(routeStartIntent, currentRouteSignature,
-      () => api.makeRequestId('inspection_start'), () => `scene-${Date.now().toString(36)}`)
-    setRouteStartIntent(intent); setRouteActionPending('start'); setRouteTaskError(null)
+    if (routeActionPending || routeMissionOpen) return
+    const items = buildWaypointMissionItems(routeDraft.points, goal.goalAcceptanceRadius)
+    if (items.length === 0) { setRouteTaskError('至少需要一个点位'); return }
+    setRouteActionPending('start'); setRouteTaskError(null)
     try {
-      const saved = savedDraftRoute
-      const receipt = !saved || saved.signature !== currentRouteSignature
-        ? await saveAndStartRouteDraft(
-          buildInspectionRouteRequest(routeDraft, { id: intent.routeId, name: normalizedRouteName, tolerance: goal.goalAcceptanceRadius, loopCount: routeLoopCount }),
-          intent.requestId, { save: saveRouteRequest, start: api.startInspectionTask },
-        )
-        : await api.startInspectionTask(saved.id, { map_id: routeDraft.identity.mapId, revision: saved.revision, request_id: intent.requestId })
-      if (!receipt.accepted || !receipt.task_id) throw new Error('任务未被接受')
-      setRouteStartIntent(null); setRouteTaskId(receipt.task_id); setRouteTaskStatus(null)
-      showToast('路线任务已提交', 'success')
-    } catch (error: unknown) { setRouteTaskError(api.formatCommandError(error, '开始路线失败')) }
+      const receipt = await api.startWaypointMission({
+        waypoints: items,
+        loop_mode: routeLoopMode,
+        loop_count: routeLoopMode === 'loop' || routeLoopMode === 'ping_pong' ? routeLoopCount : 1,
+        failure_policy: routeFailurePolicy,
+        max_retries: routeFailurePolicy === 'retry' ? 2 : 0,
+      })
+      if (!receipt.accepted) throw new Error(receipt.reason || '任务未被接受')
+      if (receipt.mission) setWaypointMissionOverride(receipt.mission)
+      setRouteStartIntent(null)
+      setFollowRobot(true)
+      showToast('多点导航已开始', 'success')
+    } catch (error: unknown) { setRouteTaskError(api.formatCommandError(error, '开始导航失败')) }
     finally { setRouteActionPending(null) }
-  }, [goal.goalAcceptanceRadius, routeActionPending, routeDraft, routeDraftIdentity, routeStartIntent, routeTaskOpen, savedDraftRoute, currentRouteSignature, normalizedRouteName, routeLoopCount, saveRouteRequest, showToast])
+  }, [
+    goal.goalAcceptanceRadius,
+    routeActionPending,
+    routeDraft.points,
+    routeMissionOpen,
+    routeLoopMode,
+    routeLoopCount,
+    routeFailurePolicy,
+    showToast,
+  ])
+
+  const runWaypointMissionAction = useCallback(async (action: 'pause' | 'resume' | 'cancel' | 'skip') => {
+    if (!waypointMissionActive || routeActionPending || !sseState.connected) return
+    setRouteActionPending(action); setRouteTaskError(null)
+    try {
+      const receipt = action === 'pause' ? await api.pauseWaypointMission()
+        : action === 'resume' ? await api.resumeWaypointMission()
+          : action === 'skip' ? await api.skipWaypointMission()
+            : await api.cancelWaypointMission()
+      if (!receipt.accepted) throw new Error(receipt.reason || '操作未被接受')
+      if (receipt.mission) setWaypointMissionOverride(receipt.mission)
+      const label = action === 'pause' ? '已暂停'
+        : action === 'resume' ? '已恢复'
+          : action === 'skip' ? '已跳过当前点' : '已取消导航'
+      showToast(label, 'success')
+    } catch (error: unknown) { setRouteTaskError(api.formatCommandError(error, '操作失败')) }
+    finally { setRouteActionPending(null) }
+  }, [waypointMissionActive, routeActionPending, sseState.connected, showToast])
+
+  const handleJumpWaypoint = useCallback(async (index: number) => {
+    if (!waypointMissionActive || routeActionPending || !sseState.connected) return
+    setRouteActionPending('skip'); setRouteTaskError(null)
+    try {
+      const receipt = await api.jumpWaypointMission(index)
+      if (!receipt.accepted) throw new Error(receipt.reason || '切换未被接受')
+      if (receipt.mission) setWaypointMissionOverride(receipt.mission)
+      showToast(`前往第 ${index + 1} 点`, 'success')
+    } catch (error: unknown) { setRouteTaskError(api.formatCommandError(error, '切换点位失败')) }
+    finally { setRouteActionPending(null) }
+  }, [waypointMissionActive, routeActionPending, sseState.connected, showToast])
 
   const runRouteTaskAction = useCallback(async (action: 'pause' | 'resume' | 'cancel') => {
     if (!routeTaskId || routeActionPending || !sseState.connected) return
@@ -1290,7 +1458,13 @@ function SceneViewComponent(props: SceneViewProps) {
       : loaded
     setRouteDraft(draft)
     setRouteName(name)
+    setRouteLoopMode(loop > 1 ? 'loop' : 'once')
     setRouteLoopCount(loop)
+    setRouteFailurePolicy(
+      route.failure_policy === 'skip' || route.failure_policy === 'retry'
+        ? route.failure_policy
+        : 'stop',
+    )
     setSavedDraftRoute(epochMismatch ? null : {
       signature: routeDraftSignature(draft, goal.goalAcceptanceRadius, name, loop),
       id: route.id,
@@ -1788,7 +1962,7 @@ function SceneViewComponent(props: SceneViewProps) {
 
   const canScenePick = (modeCaps.canPickSingleGoal || modeCaps.canDirectExplore) && !quickRelocPick && !goal.directedExplorationBusy
   const canContextNavigate = (modeCaps.canPickSingleGoal || modeCaps.canDirectExplore) && !observe && !goal.goalSendPending && !goal.directedExplorationBusy
-  const canContextAddRoute = modeCaps.canUseRoutes && !observe && !routeDraftLocked && Boolean(routeDraftIdentity)
+  const canContextAddRoute = modeCaps.canUseRoutes && !observe && (!routeDraftLocked || waypointMissionActive)
   const canContextRelocalize = modeCaps.canRelocalize && !observe
 
   return (
@@ -2054,7 +2228,7 @@ function SceneViewComponent(props: SceneViewProps) {
                 ? canProbeMapping ? (x, y) => setMappingProbe({ x, y, epoch: poseEpoch }) : undefined
                 : observe || goal.goalSendPending || navigationSelectionMode === 'browse' ? undefined
                   : navigationSelectionMode === 'route'
-                    ? (modeCaps.canUseRoutes && !routeDraftLocked ? handleRouteDraftPoint : undefined)
+                    ? (modeCaps.canUseRoutes && (!routeDraftLocked || waypointMissionActive) ? handleRouteDraftPoint : undefined)
                     : (canScenePick ? goal.selectPendingGoal : undefined)}
               onDirectGoal={!isMappingWorkspace && !isMappingSession && !isExplorationSession
                 && !observe && !goal.goalSendPending && navigationSelectionMode === 'single' && canScenePick
@@ -2080,7 +2254,9 @@ function SceneViewComponent(props: SceneViewProps) {
               goalHeadingEditing={!observe && modeCaps.canPickSingleGoal && navigationSelectionMode === 'single' && goal.goalHeadingEditing}
               onGoalHeadingChange={goal.goalHeadingEditing && !observe && modeCaps.canPickSingleGoal && !goal.goalSendPending && !routeDraftLocked && navigationSelectionMode === 'single' ? goal.handleGoalHeadingChange : undefined}
               onGoalHeadingComplete={handleGoalHeadingComplete}
-              previewPath={modeCaps.canPickSingleGoal && goal.previewCurrent ? goal.pendingGoalPreview?.path : undefined}
+              previewPath={navigationSelectionMode === 'route' && !routeMissionOpen && multiPlanPreview?.path?.length
+                ? multiPlanPreview.path
+                : (modeCaps.canPickSingleGoal && goal.previewCurrent ? goal.pendingGoalPreview?.path : undefined)}
               agentGoal={!isMappingWorkspace && !isMappingSession ? agentGoalPreview : null}
               agentRecipePoints={!isMappingWorkspace && !isMappingSession ? agentRecipePoints : undefined}
               agentPreviewPath={!isMappingWorkspace && !isMappingSession && !goal.pendingGoal ? agentPreviewPath : undefined}
@@ -2244,7 +2420,12 @@ function SceneViewComponent(props: SceneViewProps) {
                   routeDraftLocked={routeDraftLocked}
                   routeDraftSaved={routeDraftSaved}
                   routeName={routeName}
+                  routeLoopMode={routeLoopMode}
                   routeLoopCount={routeLoopCount}
+                  routeFailurePolicy={routeFailurePolicy}
+                  multiPlanPreview={multiPlanPreview}
+                  multiPlanLoading={multiPlanLoading}
+                  waypointMission={waypointMission}
                   savedRoutes={savedRoutes}
                   mapFloors={mapFloors}
                   supportHeightM={navigationSupportHeight}
@@ -2259,7 +2440,10 @@ function SceneViewComponent(props: SceneViewProps) {
                   routeDisabledReason={routeDisabledReason}
                   routeStartHint={routeStartHint}
                   onRouteNameChange={name => { setRouteName(name); setRouteStartIntent(null) }}
+                  onLoopModeChange={mode => { setRouteLoopMode(mode); setRouteStartIntent(null) }}
                   onLoopCountChange={count => { setRouteLoopCount(count); setRouteStartIntent(null) }}
+                  onFailurePolicyChange={policy => { setRouteFailurePolicy(policy); setRouteStartIntent(null) }}
+                  onOptimizeOrder={handleOptimizeRouteOrder}
                   onLoadSavedRoute={handleLoadSavedRoute}
                   onDeleteSavedRoute={route => void handleDeleteSavedRoute(route)}
                   onExitRouteMode={() => setNavigationSelectionMode('single')}
@@ -2268,6 +2452,8 @@ function SceneViewComponent(props: SceneViewProps) {
                   onSaveDraft={() => void saveRouteDraft()}
                   onStartDraft={() => void startRouteDraft()}
                   onTaskAction={action => void runRouteTaskAction(action)}
+                  onWaypointAction={action => void runWaypointMissionAction(action)}
+                  onJumpWaypoint={index => void handleJumpWaypoint(index)}
                 />
               )}
               <div ref={onMissionPanelMount} data-mission-slot="scene" className={styles.missionPanelSlot} />

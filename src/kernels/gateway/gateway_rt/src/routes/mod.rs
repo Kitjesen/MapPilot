@@ -13,6 +13,7 @@ pub mod navigation;
 pub mod realtime;
 pub mod recordings;
 pub mod safety;
+pub mod waypoints;
 
 use std::sync::Arc;
 
@@ -112,6 +113,38 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             get(navigation::get_nav_dds_snapshot),
         )
         .route("/api/v1/navigation/plan", post(navigation::post_nav_plan))
+        .route(
+            "/api/v1/navigation/plan/multi",
+            post(waypoints::post_nav_plan_multi),
+        )
+        .route(
+            "/api/v1/navigation/waypoints",
+            get(waypoints::get_nav_waypoints).post(waypoints::post_nav_waypoints),
+        )
+        .route(
+            "/api/v1/navigation/waypoints/append",
+            post(waypoints::post_nav_waypoints_append),
+        )
+        .route(
+            "/api/v1/navigation/waypoints/skip",
+            post(waypoints::post_nav_waypoints_skip),
+        )
+        .route(
+            "/api/v1/navigation/waypoints/jump",
+            post(waypoints::post_nav_waypoints_jump),
+        )
+        .route(
+            "/api/v1/navigation/waypoints/pause",
+            post(waypoints::post_nav_waypoints_pause),
+        )
+        .route(
+            "/api/v1/navigation/waypoints/resume",
+            post(waypoints::post_nav_waypoints_resume),
+        )
+        .route(
+            "/api/v1/navigation/waypoints/cancel",
+            post(waypoints::post_nav_waypoints_cancel),
+        )
         .route(
             "/api/v1/navigation/goal_candidate",
             post(navigation::post_nav_goal_candidate),

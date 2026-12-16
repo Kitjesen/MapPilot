@@ -6320,3 +6320,159 @@ async fn follow_blocked_in_raw_teleop() {
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(blocked["error"], "follow_blocked_in_teleop_mode");
 }
+
+// Verifies full multi-point waypoint mission lifecycle and multi-leg preview over HTTP.
+#[tokio::test]
+async fn waypoint_mission_http_lifecycle_and_multi_preview() {
+    let srv = spawn_server("wp_lifecycle", |_, _| {}).await;
+    {
+        let mut tel = srv.state.telemetry.write();
+        tel.odom.z = 0.42;
+        tel.odom.updated_at = Some(std::time::Instant::now());
+    }
+
+    // 1. Multi-leg 3D preview with order optimization and closed loop.
+    let (st, preview) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/plan/multi",
+        &[],
+        Some(json!({
+            "waypoints": [
+                {"x": 8.0, "y": 0.0},
+                {"x": 2.0, "y": 0.0},
+                {"x": 5.0, "y": 2.0}
+            ],
+            "optimize_order": true,
+            "closed_loop": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(preview["feasible"], true);
+    assert_eq!(preview["legs"].as_array().unwrap().len(), 4);
+    assert_eq!(preview["ordered_indices"][0], 1);
+    assert!(preview["total_distance_m"].as_f64().unwrap() > 10.0);
+
+    // 2. Start multi-point mission (ping_pong, skip on fail).
+    let (st, started) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/waypoints",
+        &[],
+        Some(json!({
+            "task_id": "patrol-1",
+            "loop_mode": "ping_pong",
+            "loop_count": 2,
+            "failure_policy": "skip",
+            "pass_through": true,
+            "waypoints": [
+                {"id": "p1", "x": 2.0, "y": 0.0},
+                {"id": "p2", "x": 4.0, "y": 1.0, "dwell_s": 2.0}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(started["accepted"], true);
+    assert_eq!(started["task_id"], "patrol-1");
+    assert_eq!(started["waypoint_count"], 2);
+    assert!((started["mission"]["waypoints"][0]["z"].as_f64().unwrap() - 0.42).abs() < 1e-6);
+    assert_eq!(started["mission"]["waypoints"][0]["pass_through"], true);
+    assert_eq!(started["mission"]["waypoints"][1]["pass_through"], false);
+
+    // 3. Append a 3rd waypoint mid-mission.
+    let (st, appended) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/waypoints/append",
+        &[],
+        Some(json!({"waypoints": [{"id": "p3", "x": 6.0, "y": 0.0}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(appended["waypoint_count"], 3);
+
+    // 4. Skip current -> advances to index 1.
+    let (st, skipped) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/waypoints/skip",
+        &[],
+        Some(json!({"reason": "blocked"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(skipped["current_index"], 1);
+
+    // 5. Jump to index 2, pause, resume, status, cancel.
+    let (st, jumped) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/waypoints/jump",
+        &[],
+        Some(json!({"target_index": 2})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(jumped["current_index"], 2);
+
+    let (st, paused) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/waypoints/pause",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(paused["mission"]["state"], "PAUSED");
+
+    let (st, resumed) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/waypoints/resume",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(resumed["accepted"], true);
+
+    let (st, status) = http_json(srv.addr, Method::GET, "/api/v1/navigation/waypoints", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status["active"], true);
+    assert_eq!(status["mission"]["waypoint_count"], 3);
+
+    let (st, cancelled) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/waypoints/cancel",
+        &[],
+        Some(json!({"reason": "done"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cancelled["mission"]["state"], "CANCELLED");
+
+    // 6. Reject empty list and invalid loop_mode.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/waypoints",
+        &[],
+        Some(json!({"waypoints": []})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/waypoints",
+        &[],
+        Some(json!({"loop_mode": "bogus", "waypoints": [{"x": 1.0, "y": 0.0}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}

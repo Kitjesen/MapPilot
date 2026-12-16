@@ -360,6 +360,158 @@ pub struct PlanPreviewOutcome {
     pub path: Vec<[f64; 3]>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaypointDispatchItem {
+    pub id: String,
+    pub label: String,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: Option<f64>,
+    pub acceptance_radius_m: f64,
+    pub max_speed_mps: f64,
+    pub dwell_s: f64,
+    pub pass_through: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct WaypointMissionCommand {
+    pub client_id: String,
+    pub task_id: String,
+    pub request_id: String,
+    pub kind: i32,
+    pub loop_mode: i32,
+    pub loop_count: u32,
+    pub loop_interval_s: f64,
+    pub failure_policy: i32,
+    pub max_retries: u32,
+    pub default_speed_mps: f64,
+    pub default_radius_m: f64,
+    pub optimize_order: bool,
+    pub target_index: u32,
+    pub reason: String,
+    pub waypoints: Vec<WaypointDispatchItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaypointCommandOutcome {
+    pub accepted: bool,
+    pub duplicate: bool,
+    pub request_id: String,
+    pub task_id: String,
+    pub reason: String,
+    pub waypoint_count: u32,
+    pub current_index: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiPlanLegOutcome {
+    pub leg_index: u32,
+    pub feasible: bool,
+    pub reason: String,
+    pub distance_m: f64,
+    pub path_start_index: u32,
+    pub path_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiPlanPreviewOutcome {
+    pub feasible: bool,
+    pub start_valid: bool,
+    pub reason: String,
+    pub elapsed_ms: f64,
+    pub total_distance_m: f64,
+    pub planner: String,
+    pub start: [f64; 3],
+    pub ordered_indices: Vec<u32>,
+    pub legs: Vec<MultiPlanLegOutcome>,
+    pub path: Vec<[f64; 3]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaypointMissionSnapshot {
+    pub task_id: String,
+    pub state: i32,
+    pub state_name: String,
+    pub loop_mode: String,
+    pub current_index: u32,
+    pub waypoint_count: u32,
+    pub completed_waypoints: u32,
+    pub skipped_waypoints: u32,
+    pub current_loop: u32,
+    pub loop_count: u32,
+    pub reverse_leg: bool,
+    pub returning_home: bool,
+    pub remaining_distance_m: f64,
+    pub dwell_remaining_s: f64,
+    pub current_waypoint_id: String,
+    pub current_waypoint_label: String,
+    pub reason: String,
+    pub waypoints: Vec<WaypointDispatchItem>,
+    pub updated_at_s: f64,
+}
+
+impl WaypointMissionSnapshot {
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.state,
+            enums::WaypointMissionState::PLANNING
+                | enums::WaypointMissionState::EXECUTING
+                | enums::WaypointMissionState::DWELLING
+                | enums::WaypointMissionState::PAUSED
+                | enums::WaypointMissionState::WAITING_NEXT_LOOP
+        )
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "active": self.is_active(),
+            "task_id": self.task_id,
+            "state": self.state_name,
+            "state_code": self.state,
+            "loop_mode": self.loop_mode,
+            "current_index": self.current_index,
+            "waypoint_count": self.waypoint_count,
+            "completed_waypoints": self.completed_waypoints,
+            "skipped_waypoints": self.skipped_waypoints,
+            "current_loop": self.current_loop,
+            "loop_count": self.loop_count,
+            "reverse_leg": self.reverse_leg,
+            "returning_home": self.returning_home,
+            "remaining_distance_m": self.remaining_distance_m,
+            "dwell_remaining_s": self.dwell_remaining_s,
+            "current_waypoint_id": self.current_waypoint_id,
+            "current_waypoint_label": self.current_waypoint_label,
+            "reason": self.reason,
+            "waypoints": self.waypoints,
+            "updated_at": self.updated_at_s,
+        })
+    }
+}
+
+pub fn waypoint_state_name(code: i32) -> &'static str {
+    match code {
+        enums::WaypointMissionState::PLANNING => "PLANNING",
+        enums::WaypointMissionState::EXECUTING => "EXECUTING",
+        enums::WaypointMissionState::DWELLING => "DWELLING",
+        enums::WaypointMissionState::PAUSED => "PAUSED",
+        enums::WaypointMissionState::WAITING_NEXT_LOOP => "WAITING_NEXT_LOOP",
+        enums::WaypointMissionState::SUCCEEDED => "SUCCEEDED",
+        enums::WaypointMissionState::FAILED => "FAILED",
+        enums::WaypointMissionState::CANCELLED => "CANCELLED",
+        _ => "IDLE",
+    }
+}
+
+pub fn waypoint_loop_mode_name(code: i32) -> &'static str {
+    match code {
+        enums::WaypointLoopMode::LOOP => "loop",
+        enums::WaypointLoopMode::PING_PONG => "ping_pong",
+        enums::WaypointLoopMode::RETURN_HOME => "return_home",
+        _ => "once",
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapActivationOp {
     Stage,
@@ -615,6 +767,32 @@ pub trait RuntimeBackend: Send + Sync {
     ) -> Result<CommandOutcome, String> {
         let _ = (kind, task_id, route_id, route_revision, reason);
         Err("inspection command unsupported by backend".to_owned())
+    }
+
+    fn send_waypoint_command(
+        &self,
+        req: &WaypointMissionCommand,
+    ) -> Result<WaypointCommandOutcome, String> {
+        let _ = req;
+        Err("waypoint mission command unsupported by backend".to_owned())
+    }
+
+    fn send_multi_plan_preview(
+        &self,
+        waypoints: &[[f64; 3]],
+        acceptance_radius_m: f64,
+        optimize_order: bool,
+        closed_loop: bool,
+        timeout_s: f64,
+    ) -> Result<MultiPlanPreviewOutcome, String> {
+        let _ = (
+            waypoints,
+            acceptance_radius_m,
+            optimize_order,
+            closed_loop,
+            timeout_s,
+        );
+        Err("multi-leg plan preview unsupported by backend".to_owned())
     }
 
     fn shutdown(&self) {}
@@ -1033,6 +1211,7 @@ pub struct NavSnapshot {
     pub goal: Option<[f64; 4]>,
     pub global_path: Vec<[f64; 3]>,
     pub local_path: Vec<[f64; 3]>,
+    pub waypoint_mission: Option<WaypointMissionSnapshot>,
     pub updated_at: Option<Instant>,
 }
 
@@ -1055,6 +1234,7 @@ impl Default for NavSnapshot {
             goal: None,
             global_path: Vec::new(),
             local_path: Vec::new(),
+            waypoint_mission: None,
             updated_at: None,
         }
     }
@@ -2482,6 +2662,7 @@ impl GatewayState {
                 "state": goal_admission_state,
                 "reason": goal_admission_reason,
             },
+            "waypoint_mission": tel.nav.waypoint_mission.as_ref().map(WaypointMissionSnapshot::to_json),
         })
     }
 

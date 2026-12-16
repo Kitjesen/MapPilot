@@ -6003,3 +6003,109 @@
   color: var(--hud-muted);
   font: 600 11px/1 var(--font-mono);
 }
+
+.routePolicyRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.routePolicySelectWrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  background: var(--hud-field);
+  color: var(--hud-fg);
+}
+
+.routePolicySelectWrap:hover {
+  background: var(--hud-hover);
+}
+
+.routePolicySelect {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 100%;
+  padding: 0 16px 0 0;
+  border: 0;
+  background: transparent;
+  color: var(--hud-fg);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  outline: none;
+}
+
+.routePolicySelect option {
+  background: var(--bg-layer-1);
+  color: var(--text);
+}
+
+.routeOptimizeBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  margin-left: auto;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--hud-field);
+  color: var(--hud-fg);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.routeOptimizeBtn:hover:not(:disabled) {
+  background: var(--hud-hover);
+}
+
+.routeOptimizeBtn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.routeModeChip {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--hud-hover);
+  color: var(--hud-muted);
+  font: 550 11px/1 var(--font-ui);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.routeModeChip[data-stop='true'] {
+  background: color-mix(in srgb, var(--hud-warn) 20%, transparent);
+  color: var(--hud-fg);
+}
+
+.routeModeChip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.routeDraftList li[data-blocked='true'] {
+  background: color-mix(in srgb, var(--hud-danger) 14%, var(--hud-field));
+}
+
+.routeMetaWarnChip {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--hud-danger) 18%, transparent);
+  color: var(--hud-danger);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}

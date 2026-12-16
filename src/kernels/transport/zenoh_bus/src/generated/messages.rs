@@ -5013,6 +5013,532 @@ impl CdrDecode for NavigationState {
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
+pub struct WaypointItem {
+    pub id: String,
+    pub label: String,
+    pub pose: Pose,
+    pub has_yaw: bool,
+    pub acceptance_radius_m: f64,
+    pub max_speed_mps: f64,
+    pub dwell_s: f64,
+    pub pass_through: bool,
+}
+
+impl WaypointItem {
+    #[inline]
+    pub(crate) fn cdr_size_into(&self, s: &mut CdrSize) {
+        s.add_str(&self.id);
+        s.add_str(&self.label);
+        self.pose.cdr_size_into(s);
+        s.add_prim(1, 1);
+        s.add_prim(8, 8);
+        s.add_prim(8, 8);
+        s.add_prim(8, 8);
+        s.add_prim(1, 1);
+    }
+}
+
+impl CdrEncode for WaypointItem {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
+        w.write_str(&self.id);
+        w.write_str(&self.label);
+        self.pose.encode_cdr_into(w);
+        w.write_bool(self.has_yaw);
+        w.write_f64(self.acceptance_radius_m);
+        w.write_f64(self.max_speed_mps);
+        w.write_f64(self.dwell_s);
+        w.write_bool(self.pass_through);
+    }
+    #[inline]
+    fn cdr_size_exact(&self) -> Option<usize> {
+        let mut s = CdrSize::new();
+        self.cdr_size_into(&mut s);
+        Some(s.finish())
+    }
+}
+
+impl CdrDecode for WaypointItem {
+    fn decode_cdr_from(r: &mut CdrReader<'_>) -> CdrResult<Self> {
+        Ok(Self {
+            id: r.read_string()?,
+            label: r.read_string()?,
+            pose: Pose::decode_cdr_from(r)?,
+            has_yaw: r.read_bool()?,
+            acceptance_radius_m: r.read_f64()?,
+            max_speed_mps: r.read_f64()?,
+            dwell_s: r.read_f64()?,
+            pass_through: r.read_bool()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WaypointMissionRequest {
+    pub header: Header,
+    pub client_id: String,
+    pub task_id: String,
+    pub request_id: String,
+    pub kind: i32,
+    pub loop_mode: i32,
+    pub loop_count: u32,
+    pub loop_interval_s: f64,
+    pub failure_policy: i32,
+    pub max_retries: u32,
+    pub default_speed_mps: f64,
+    pub default_radius_m: f64,
+    pub optimize_order: bool,
+    pub target_index: u32,
+    pub reason: String,
+    pub waypoints: Vec<WaypointItem>,
+}
+
+impl WaypointMissionRequest {
+    #[inline]
+    pub(crate) fn cdr_size_into(&self, s: &mut CdrSize) {
+        self.header.cdr_size_into(s);
+        s.add_str(&self.client_id);
+        s.add_str(&self.task_id);
+        s.add_str(&self.request_id);
+        s.add_prim(4, 4);
+        s.add_prim(4, 4);
+        s.add_prim(4, 4);
+        s.add_prim(8, 8);
+        s.add_prim(4, 4);
+        s.add_prim(4, 4);
+        s.add_prim(8, 8);
+        s.add_prim(8, 8);
+        s.add_prim(1, 1);
+        s.add_prim(4, 4);
+        s.add_str(&self.reason);
+        s.add_prim(4, 4);
+        for item in &self.waypoints { item.cdr_size_into(s); }
+    }
+}
+
+impl CdrEncode for WaypointMissionRequest {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
+        self.header.encode_cdr_into(w);
+        w.write_str(&self.client_id);
+        w.write_str(&self.task_id);
+        w.write_str(&self.request_id);
+        w.write_i32(self.kind);
+        w.write_i32(self.loop_mode);
+        w.write_u32(self.loop_count);
+        w.write_f64(self.loop_interval_s);
+        w.write_i32(self.failure_policy);
+        w.write_u32(self.max_retries);
+        w.write_f64(self.default_speed_mps);
+        w.write_f64(self.default_radius_m);
+        w.write_bool(self.optimize_order);
+        w.write_u32(self.target_index);
+        w.write_str(&self.reason);
+        w.write_u32(self.waypoints.len() as u32);
+        for item in &self.waypoints { item.encode_cdr_into(w); }
+    }
+    #[inline]
+    fn cdr_size_exact(&self) -> Option<usize> {
+        let mut s = CdrSize::new();
+        self.cdr_size_into(&mut s);
+        Some(s.finish())
+    }
+}
+
+impl CdrDecode for WaypointMissionRequest {
+    fn decode_cdr_from(r: &mut CdrReader<'_>) -> CdrResult<Self> {
+        Ok(Self {
+            header: Header::decode_cdr_from(r)?,
+            client_id: r.read_string()?,
+            task_id: r.read_string()?,
+            request_id: r.read_string()?,
+            kind: r.read_i32()?,
+            loop_mode: r.read_i32()?,
+            loop_count: r.read_u32()?,
+            loop_interval_s: r.read_f64()?,
+            failure_policy: r.read_i32()?,
+            max_retries: r.read_u32()?,
+            default_speed_mps: r.read_f64()?,
+            default_radius_m: r.read_f64()?,
+            optimize_order: r.read_bool()?,
+            target_index: r.read_u32()?,
+            reason: r.read_string()?,
+            waypoints: {
+                let n = r.read_u32()? as usize;
+                if (128 > 0 && n > 128) || n > r.remaining() {
+                    return Err(CdrError("cdr struct sequence exceeds bounds".into()));
+                }
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n { v.push(WaypointItem::decode_cdr_from(r)?); }
+                v
+            },
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WaypointMissionAck {
+    pub header: Header,
+    pub task_id: String,
+    pub request_id: String,
+    pub kind: i32,
+    pub accepted: bool,
+    pub duplicate: bool,
+    pub reason: String,
+    pub waypoint_count: u32,
+    pub current_index: u32,
+}
+
+impl WaypointMissionAck {
+    #[inline]
+    pub(crate) fn cdr_size_into(&self, s: &mut CdrSize) {
+        self.header.cdr_size_into(s);
+        s.add_str(&self.task_id);
+        s.add_str(&self.request_id);
+        s.add_prim(4, 4);
+        s.add_prim(1, 1);
+        s.add_prim(1, 1);
+        s.add_str(&self.reason);
+        s.add_prim(4, 4);
+        s.add_prim(4, 4);
+    }
+}
+
+impl CdrEncode for WaypointMissionAck {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
+        self.header.encode_cdr_into(w);
+        w.write_str(&self.task_id);
+        w.write_str(&self.request_id);
+        w.write_i32(self.kind);
+        w.write_bool(self.accepted);
+        w.write_bool(self.duplicate);
+        w.write_str(&self.reason);
+        w.write_u32(self.waypoint_count);
+        w.write_u32(self.current_index);
+    }
+    #[inline]
+    fn cdr_size_exact(&self) -> Option<usize> {
+        let mut s = CdrSize::new();
+        self.cdr_size_into(&mut s);
+        Some(s.finish())
+    }
+}
+
+impl CdrDecode for WaypointMissionAck {
+    fn decode_cdr_from(r: &mut CdrReader<'_>) -> CdrResult<Self> {
+        Ok(Self {
+            header: Header::decode_cdr_from(r)?,
+            task_id: r.read_string()?,
+            request_id: r.read_string()?,
+            kind: r.read_i32()?,
+            accepted: r.read_bool()?,
+            duplicate: r.read_bool()?,
+            reason: r.read_string()?,
+            waypoint_count: r.read_u32()?,
+            current_index: r.read_u32()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WaypointMissionStatus {
+    pub header: Header,
+    pub task_id: String,
+    pub state: i32,
+    pub loop_mode: i32,
+    pub current_index: u32,
+    pub waypoint_count: u32,
+    pub completed_waypoints: u32,
+    pub skipped_waypoints: u32,
+    pub current_loop: u32,
+    pub loop_count: u32,
+    pub reverse_leg: bool,
+    pub returning_home: bool,
+    pub remaining_distance_m: f64,
+    pub dwell_remaining_s: f64,
+    pub current_waypoint_id: String,
+    pub current_waypoint_label: String,
+    pub reason: String,
+    pub waypoints: Vec<WaypointItem>,
+}
+
+impl WaypointMissionStatus {
+    #[inline]
+    pub(crate) fn cdr_size_into(&self, s: &mut CdrSize) {
+        self.header.cdr_size_into(s);
+        s.add_str(&self.task_id);
+        s.add_prim(4, 4);
+        s.add_prim(4, 4);
+        s.add_prim(4, 4);
+        s.add_prim(4, 4);
+        s.add_prim(4, 4);
+        s.add_prim(4, 4);
+        s.add_prim(4, 4);
+        s.add_prim(4, 4);
+        s.add_prim(1, 1);
+        s.add_prim(1, 1);
+        s.add_prim(8, 8);
+        s.add_prim(8, 8);
+        s.add_str(&self.current_waypoint_id);
+        s.add_str(&self.current_waypoint_label);
+        s.add_str(&self.reason);
+        s.add_prim(4, 4);
+        for item in &self.waypoints { item.cdr_size_into(s); }
+    }
+}
+
+impl CdrEncode for WaypointMissionStatus {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
+        self.header.encode_cdr_into(w);
+        w.write_str(&self.task_id);
+        w.write_i32(self.state);
+        w.write_i32(self.loop_mode);
+        w.write_u32(self.current_index);
+        w.write_u32(self.waypoint_count);
+        w.write_u32(self.completed_waypoints);
+        w.write_u32(self.skipped_waypoints);
+        w.write_u32(self.current_loop);
+        w.write_u32(self.loop_count);
+        w.write_bool(self.reverse_leg);
+        w.write_bool(self.returning_home);
+        w.write_f64(self.remaining_distance_m);
+        w.write_f64(self.dwell_remaining_s);
+        w.write_str(&self.current_waypoint_id);
+        w.write_str(&self.current_waypoint_label);
+        w.write_str(&self.reason);
+        w.write_u32(self.waypoints.len() as u32);
+        for item in &self.waypoints { item.encode_cdr_into(w); }
+    }
+    #[inline]
+    fn cdr_size_exact(&self) -> Option<usize> {
+        let mut s = CdrSize::new();
+        self.cdr_size_into(&mut s);
+        Some(s.finish())
+    }
+}
+
+impl CdrDecode for WaypointMissionStatus {
+    fn decode_cdr_from(r: &mut CdrReader<'_>) -> CdrResult<Self> {
+        Ok(Self {
+            header: Header::decode_cdr_from(r)?,
+            task_id: r.read_string()?,
+            state: r.read_i32()?,
+            loop_mode: r.read_i32()?,
+            current_index: r.read_u32()?,
+            waypoint_count: r.read_u32()?,
+            completed_waypoints: r.read_u32()?,
+            skipped_waypoints: r.read_u32()?,
+            current_loop: r.read_u32()?,
+            loop_count: r.read_u32()?,
+            reverse_leg: r.read_bool()?,
+            returning_home: r.read_bool()?,
+            remaining_distance_m: r.read_f64()?,
+            dwell_remaining_s: r.read_f64()?,
+            current_waypoint_id: r.read_string()?,
+            current_waypoint_label: r.read_string()?,
+            reason: r.read_string()?,
+            waypoints: {
+                let n = r.read_u32()? as usize;
+                if (128 > 0 && n > 128) || n > r.remaining() {
+                    return Err(CdrError("cdr struct sequence exceeds bounds".into()));
+                }
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n { v.push(WaypointItem::decode_cdr_from(r)?); }
+                v
+            },
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MultiPlanRequest {
+    pub header: Header,
+    pub request_id: String,
+    pub acceptance_radius_m: f64,
+    pub optimize_order: bool,
+    pub closed_loop: bool,
+    pub waypoints: Vec<Point>,
+}
+
+impl MultiPlanRequest {
+    #[inline]
+    pub(crate) fn cdr_size_into(&self, s: &mut CdrSize) {
+        self.header.cdr_size_into(s);
+        s.add_str(&self.request_id);
+        s.add_prim(8, 8);
+        s.add_prim(1, 1);
+        s.add_prim(1, 1);
+        s.add_points(self.waypoints.len());
+    }
+}
+
+impl CdrEncode for MultiPlanRequest {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
+        self.header.encode_cdr_into(w);
+        w.write_str(&self.request_id);
+        w.write_f64(self.acceptance_radius_m);
+        w.write_bool(self.optimize_order);
+        w.write_bool(self.closed_loop);
+        w.write_points(&self.waypoints);
+    }
+    #[inline]
+    fn cdr_size_exact(&self) -> Option<usize> {
+        let mut s = CdrSize::new();
+        self.cdr_size_into(&mut s);
+        Some(s.finish())
+    }
+}
+
+impl CdrDecode for MultiPlanRequest {
+    fn decode_cdr_from(r: &mut CdrReader<'_>) -> CdrResult<Self> {
+        Ok(Self {
+            header: Header::decode_cdr_from(r)?,
+            request_id: r.read_string()?,
+            acceptance_radius_m: r.read_f64()?,
+            optimize_order: r.read_bool()?,
+            closed_loop: r.read_bool()?,
+            waypoints: r.read_points(128)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MultiPlanLeg {
+    pub leg_index: u32,
+    pub feasible: bool,
+    pub reason: String,
+    pub distance_m: f64,
+    pub path_start_index: u32,
+    pub path_count: u32,
+}
+
+impl MultiPlanLeg {
+    #[inline]
+    pub(crate) fn cdr_size_into(&self, s: &mut CdrSize) {
+        s.add_prim(4, 4);
+        s.add_prim(1, 1);
+        s.add_str(&self.reason);
+        s.add_prim(8, 8);
+        s.add_prim(4, 4);
+        s.add_prim(4, 4);
+    }
+}
+
+impl CdrEncode for MultiPlanLeg {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
+        w.write_u32(self.leg_index);
+        w.write_bool(self.feasible);
+        w.write_str(&self.reason);
+        w.write_f64(self.distance_m);
+        w.write_u32(self.path_start_index);
+        w.write_u32(self.path_count);
+    }
+    #[inline]
+    fn cdr_size_exact(&self) -> Option<usize> {
+        let mut s = CdrSize::new();
+        self.cdr_size_into(&mut s);
+        Some(s.finish())
+    }
+}
+
+impl CdrDecode for MultiPlanLeg {
+    fn decode_cdr_from(r: &mut CdrReader<'_>) -> CdrResult<Self> {
+        Ok(Self {
+            leg_index: r.read_u32()?,
+            feasible: r.read_bool()?,
+            reason: r.read_string()?,
+            distance_m: r.read_f64()?,
+            path_start_index: r.read_u32()?,
+            path_count: r.read_u32()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MultiPlanResult {
+    pub header: Header,
+    pub request_id: String,
+    pub feasible: bool,
+    pub start_valid: bool,
+    pub reason: String,
+    pub elapsed_ms: f64,
+    pub total_distance_m: f64,
+    pub planner: String,
+    pub start: Point,
+    pub ordered_indices: Vec<u32>,
+    pub legs: Vec<MultiPlanLeg>,
+    pub path: Vec<Point>,
+}
+
+impl MultiPlanResult {
+    #[inline]
+    pub(crate) fn cdr_size_into(&self, s: &mut CdrSize) {
+        self.header.cdr_size_into(s);
+        s.add_str(&self.request_id);
+        s.add_prim(1, 1);
+        s.add_prim(1, 1);
+        s.add_str(&self.reason);
+        s.add_prim(8, 8);
+        s.add_prim(8, 8);
+        s.add_str(&self.planner);
+        self.start.cdr_size_into(s);
+        s.add_u32_slice(&self.ordered_indices);
+        s.add_prim(4, 4);
+        for item in &self.legs { item.cdr_size_into(s); }
+        s.add_points(self.path.len());
+    }
+}
+
+impl CdrEncode for MultiPlanResult {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
+        self.header.encode_cdr_into(w);
+        w.write_str(&self.request_id);
+        w.write_bool(self.feasible);
+        w.write_bool(self.start_valid);
+        w.write_str(&self.reason);
+        w.write_f64(self.elapsed_ms);
+        w.write_f64(self.total_distance_m);
+        w.write_str(&self.planner);
+        self.start.encode_cdr_into(w);
+        w.write_u32_slice(&self.ordered_indices);
+        w.write_u32(self.legs.len() as u32);
+        for item in &self.legs { item.encode_cdr_into(w); }
+        w.write_points(&self.path);
+    }
+    #[inline]
+    fn cdr_size_exact(&self) -> Option<usize> {
+        let mut s = CdrSize::new();
+        self.cdr_size_into(&mut s);
+        Some(s.finish())
+    }
+}
+
+impl CdrDecode for MultiPlanResult {
+    fn decode_cdr_from(r: &mut CdrReader<'_>) -> CdrResult<Self> {
+        Ok(Self {
+            header: Header::decode_cdr_from(r)?,
+            request_id: r.read_string()?,
+            feasible: r.read_bool()?,
+            start_valid: r.read_bool()?,
+            reason: r.read_string()?,
+            elapsed_ms: r.read_f64()?,
+            total_distance_m: r.read_f64()?,
+            planner: r.read_string()?,
+            start: Point::decode_cdr_from(r)?,
+            ordered_indices: r.read_u32_vec(128)?,
+            legs: {
+                let n = r.read_u32()? as usize;
+                if (128 > 0 && n > 128) || n > r.remaining() {
+                    return Err(CdrError("cdr struct sequence exceeds bounds".into()));
+                }
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n { v.push(MultiPlanLeg::decode_cdr_from(r)?); }
+                v
+            },
+            path: r.read_points(0)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ExplorationCommandRequest {
     pub header: Header,
     pub request_id: String,

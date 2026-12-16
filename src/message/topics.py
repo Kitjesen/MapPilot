@@ -85,8 +85,13 @@ class RuntimeTopics:
     nav_command_ack: str = "/nav/command/ack"
     nav_command_request: str = "/nav/command/request"
     nav_goal_status: str = "/nav/goal/status"
+    nav_multi_plan_request: str = "/nav/multi_plan/request"
+    nav_multi_plan_result: str = "/nav/multi_plan/result"
     nav_state: str = "/nav/state"
     nav_way_point: str = "/nav/way_point"
+    nav_waypoints_ack: str = "/nav/waypoints/ack"
+    nav_waypoints_request: str = "/nav/waypoints/request"
+    nav_waypoints_status: str = "/nav/waypoints/status"
     navigation_boundary: str = "/nav/navigation_boundary"
     odom_prior: str = "/slam/odom_prior"
     odometry: str = "/slam/odometry"
@@ -559,6 +564,18 @@ TOPIC_SPECS = {
         "lingtu.dds.NavigationGoalStatus",
         "CommandAck",
     ),
+    "/nav/multi_plan/request": TopicSpec(
+        "/nav/multi_plan/request",
+        "rt/nav/multi_plan/request",
+        "lingtu.dds.MultiPlanRequest",
+        "CommandRequest",
+    ),
+    "/nav/multi_plan/result": TopicSpec(
+        "/nav/multi_plan/result",
+        "rt/nav/multi_plan/result",
+        "lingtu.dds.MultiPlanResult",
+        "CommandAck",
+    ),
     "/nav/state": TopicSpec(
         "/nav/state",
         "rt/nav/state",
@@ -570,6 +587,24 @@ TOPIC_SPECS = {
         "rt/nav/way_point",
         "lingtu.dds.PoseStamped",
         "ControlCommand",
+    ),
+    "/nav/waypoints/ack": TopicSpec(
+        "/nav/waypoints/ack",
+        "rt/nav/waypoints/ack",
+        "lingtu.dds.WaypointMissionAck",
+        "CommandAck",
+    ),
+    "/nav/waypoints/request": TopicSpec(
+        "/nav/waypoints/request",
+        "rt/nav/waypoints/request",
+        "lingtu.dds.WaypointMissionRequest",
+        "CommandRequest",
+    ),
+    "/nav/waypoints/status": TopicSpec(
+        "/nav/waypoints/status",
+        "rt/nav/waypoints/status",
+        "lingtu.dds.WaypointMissionStatus",
+        "SystemStatus",
     ),
     "/slam/odom_prior": TopicSpec(
         "/slam/odom_prior",

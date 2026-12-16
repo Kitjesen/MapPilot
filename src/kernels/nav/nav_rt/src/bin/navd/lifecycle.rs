@@ -596,6 +596,33 @@ impl NavdRuntime {
                 self.inspection_goal_dispatched = false;
                 self.inspection_exec.on_goal_reached(now_s);
             }
+            if g.from_waypoints {
+                let mono_s = self.start_instant.elapsed().as_secs_f64();
+                let terminal = g
+                    .via_milestones
+                    .last()
+                    .map(|m| m.step.clone())
+                    .or_else(|| g.chunk_steps.last().cloned());
+                if let Some(m) = self.waypoint_mission.as_mut() {
+                    if g.via_milestones.len() > 1 {
+                        for vm in &g.via_milestones[..g.via_milestones.len() - 1] {
+                            if !vm.reached {
+                                m.on_via_passed(&vm.step);
+                            }
+                        }
+                    }
+                    if let Some(term) = terminal {
+                        let act = m.on_terminal_reached(&term, mono_s);
+                        if let lingtu_nav_rt::waypoints::MissionAction::DispatchChunk {
+                            continue_motion,
+                        } = act
+                        {
+                            self.waypoint_pending_dispatch = Some(continue_motion);
+                        }
+                    }
+                }
+                self.waypoint_status_dirty = true;
+            }
             true
         } else {
             false
@@ -638,7 +665,7 @@ impl NavdRuntime {
         goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
     ) {
         self.cancel_pending_goal(reason, goal_pub);
-        let from_insp = if let Some(g) = self.active_goal.take() {
+        let (from_insp, from_wp) = if let Some(g) = self.active_goal.take() {
             g.cancel_flag.store(true, Ordering::SeqCst);
             self.emit_goal_status(
                 goal_pub,
@@ -648,9 +675,9 @@ impl NavdRuntime {
                 enums::NavigationGoalState::FAILED,
                 reason,
             );
-            g.from_inspection
+            (g.from_inspection, g.from_waypoints)
         } else {
-            false
+            (false, false)
         };
         self.reset_goal_executors();
         self.clear_global_path(None);
@@ -664,6 +691,18 @@ impl NavdRuntime {
             self.inspection_goal_dispatched = false;
             self.inspection_exec
                 .on_navigation_failed(reason.as_bytes(), now_seconds());
+        }
+        if from_wp {
+            let mono_s = self.start_instant.elapsed().as_secs_f64();
+            if let Some(m) = self.waypoint_mission.as_mut() {
+                if let lingtu_nav_rt::waypoints::MissionAction::DispatchChunk {
+                    continue_motion,
+                } = m.on_leg_failed(reason, mono_s)
+                {
+                    self.waypoint_pending_dispatch = Some(continue_motion);
+                }
+            }
+            self.waypoint_status_dirty = true;
         }
     }
 

@@ -21,7 +21,11 @@ use crate::http_util::{error_response, json_response, unix_now_s};
 use crate::proxy::forward_request;
 use crate::routes::maps::{load_pois_for_dir, read_active_map_file};
 use crate::routes::navigation::resolve_goal_z;
-use crate::state::{GatewayState, GoalDispatch, NavTaskRecord};
+use crate::routes::waypoints::{parse_failure_policy, parse_loop_mode};
+use crate::state::{
+    waypoint_loop_mode_name, waypoint_state_name, GatewayState, GoalDispatch, NavTaskRecord,
+    WaypointDispatchItem, WaypointMissionCommand, WaypointMissionSnapshot,
+};
 
 /// Direct Rust robot tool executor wired onto `GatewayState` via `Weak` (zero IPC / zero Python).
 pub struct GatewayToolExecutor {
@@ -194,6 +198,237 @@ impl RobotToolExecutor for GatewayToolExecutor {
             }
             Ok(res)
         })
+    }
+
+    fn navigate_waypoints(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move {
+            let state = self.upgrade()?;
+            if state.is_estop_latched() {
+                return Err("cannot navigate while E-stop is latched".to_owned());
+            }
+            let targets = args
+                .get("targets")
+                .or_else(|| args.get("waypoints"))
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
+                .ok_or("missing non-empty 'targets' array")?;
+
+            let active_map = read_active_map_file(&state.config.maps_dir);
+            let pois = active_map
+                .as_deref()
+                .map(|m| load_pois_for_dir(&state.config.maps_dir.join(m)))
+                .unwrap_or_default();
+
+            let mut items = Vec::with_capacity(targets.len());
+            for (idx, item) in targets.iter().enumerate() {
+                let dwell_s = item
+                    .get("dwell_s")
+                    .or_else(|| item.get("dwell"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 3600.0);
+                let explicit_pt = item.get("pass_through").and_then(Value::as_bool);
+
+                let (label, x, y, z, yaw) = if let Some(poi_name) = item
+                    .get("poi")
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let q_lc = poi_name.to_ascii_lowercase();
+                    let matched = pois
+                        .iter()
+                        .find(|p| {
+                            p.name.eq_ignore_ascii_case(poi_name)
+                                || p.label.eq_ignore_ascii_case(poi_name)
+                        })
+                        .or_else(|| {
+                            pois.iter().find(|p| {
+                                p.name.to_ascii_lowercase().contains(&q_lc)
+                                    || p.label.to_ascii_lowercase().contains(&q_lc)
+                            })
+                        })
+                        .ok_or_else(|| format!("POI '{poi_name}' not found"))?;
+                    (
+                        matched.name.clone(),
+                        matched.x,
+                        matched.y,
+                        matched.z,
+                        item.get("yaw").and_then(Value::as_f64),
+                    )
+                } else {
+                    let x = item
+                        .get("x")
+                        .and_then(Value::as_f64)
+                        .ok_or_else(|| format!("target[{idx}] requires 'poi' or numeric 'x'/'y'"))?;
+                    let y = item
+                        .get("y")
+                        .and_then(Value::as_f64)
+                        .ok_or_else(|| format!("target[{idx}] requires numeric 'y'"))?;
+                    let z = resolve_goal_z(&state, item.get("z").and_then(Value::as_f64));
+                    let yaw = item.get("yaw").and_then(Value::as_f64);
+                    let label = item
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    (label, x, y, z, yaw)
+                };
+                if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+                    return Err(format!("target[{idx}] coordinates must be finite"));
+                }
+                let pass_through =
+                    explicit_pt.unwrap_or(true) && dwell_s <= 0.0 && yaw.is_none();
+                items.push(WaypointDispatchItem {
+                    id: format!("agent-wp-{}", idx + 1),
+                    label,
+                    x,
+                    y,
+                    z,
+                    yaw,
+                    acceptance_radius_m: 0.0,
+                    max_speed_mps: 0.0,
+                    dwell_s,
+                    pass_through,
+                });
+            }
+
+            let loop_mode_str = args
+                .get("loop_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("once");
+            let loop_mode = parse_loop_mode(loop_mode_str).map_err(str::to_owned)?;
+            let failure_policy = parse_failure_policy(
+                args.get("failure_policy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("skip"),
+            )
+            .map_err(str::to_owned)?;
+            let loop_count = args
+                .get("loop_count")
+                .and_then(Value::as_u64)
+                .map(|v| v.min(1000) as u32)
+                .unwrap_or(1);
+            let optimize_order = args
+                .get("optimize_order")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let task_id = format!("agent-wp-{}", uuid::Uuid::new_v4());
+            let request_id = format!("agent-wpreq-{}", uuid::Uuid::new_v4().simple());
+            let cmd = WaypointMissionCommand {
+                client_id: "rust_agent".to_owned(),
+                task_id: task_id.clone(),
+                request_id,
+                kind: enums::WaypointCommandKind::START,
+                loop_mode,
+                loop_count,
+                loop_interval_s: 0.0,
+                failure_policy,
+                max_retries: 1,
+                default_speed_mps: 0.0,
+                default_radius_m: 0.0,
+                optimize_order,
+                target_index: 0,
+                reason: "agent_navigate_waypoints".to_owned(),
+                waypoints: items.clone(),
+            };
+            let backend = Arc::clone(&state.backend);
+            let cmd_clone = cmd.clone();
+            let outcome = tokio::task::spawn_blocking(move || backend.send_waypoint_command(&cmd_clone))
+                .await
+                .map_err(|e| format!("waypoint dispatch join failed: {e}"))??;
+            if !outcome.accepted {
+                return Err(format!("waypoint mission rejected: {}", outcome.reason));
+            }
+            let now = unix_now_s();
+            let snap = WaypointMissionSnapshot {
+                task_id: outcome.task_id.clone(),
+                state: enums::WaypointMissionState::PLANNING,
+                state_name: waypoint_state_name(enums::WaypointMissionState::PLANNING).to_owned(),
+                loop_mode: waypoint_loop_mode_name(loop_mode).to_owned(),
+                current_index: outcome.current_index,
+                waypoint_count: outcome.waypoint_count.max(items.len() as u32),
+                completed_waypoints: 0,
+                skipped_waypoints: 0,
+                current_loop: 0,
+                loop_count,
+                reverse_leg: false,
+                returning_home: false,
+                remaining_distance_m: 0.0,
+                dwell_remaining_s: 0.0,
+                current_waypoint_id: items.first().map(|w| w.id.clone()).unwrap_or_default(),
+                current_waypoint_label: items.first().map(|w| w.label.clone()).unwrap_or_default(),
+                reason: outcome.reason.clone(),
+                waypoints: items,
+                updated_at_s: now,
+            };
+            let snap_json = snap.to_json();
+            {
+                let mut tel = state.telemetry.write();
+                tel.nav.active_task_id = outcome.task_id.clone();
+                tel.nav.waypoint_mission = Some(snap);
+                tel.nav.updated_at = Some(Instant::now());
+            }
+            state.emit_event("waypoint_mission", snap_json);
+            Ok(json!({
+                "ok": true,
+                "accepted": true,
+                "task_id": outcome.task_id,
+                "waypoint_count": outcome.waypoint_count,
+                "loop_mode": waypoint_loop_mode_name(loop_mode),
+                "reason": outcome.reason,
+            }))
+        })
+    }
+
+    fn skip_current_waypoint(&self, reason: &str) -> BoxFuture<'_, Result<Value, String>> {
+        let reason_owned = reason.to_owned();
+        Box::pin(async move {
+            let state = self.upgrade()?;
+            let cmd = WaypointMissionCommand {
+                client_id: "rust_agent".to_owned(),
+                task_id: String::new(),
+                request_id: format!("agent-wpskip-{}", uuid::Uuid::new_v4().simple()),
+                kind: enums::WaypointCommandKind::SKIP_CURRENT,
+                loop_mode: 0,
+                loop_count: 0,
+                loop_interval_s: 0.0,
+                failure_policy: 0,
+                max_retries: 0,
+                default_speed_mps: 0.0,
+                default_radius_m: 0.0,
+                optimize_order: false,
+                target_index: 0,
+                reason: reason_owned,
+                waypoints: Vec::new(),
+            };
+            let backend = Arc::clone(&state.backend);
+            let outcome = tokio::task::spawn_blocking(move || backend.send_waypoint_command(&cmd))
+                .await
+                .map_err(|e| format!("skip join failed: {e}"))??;
+            Ok(json!({
+                "ok": outcome.accepted,
+                "accepted": outcome.accepted,
+                "task_id": outcome.task_id,
+                "current_index": outcome.current_index,
+                "waypoint_count": outcome.waypoint_count,
+                "reason": outcome.reason,
+            }))
+        })
+    }
+
+    fn waypoint_mission_status(&self) -> Value {
+        let Some(state) = self.state.upgrade() else {
+            return json!({"active": false});
+        };
+        let tel = state.telemetry.read();
+        match tel.nav.waypoint_mission.as_ref() {
+            Some(m) => m.to_json(),
+            None => json!({"active": false}),
+        }
     }
 
     fn stop_robot(&self, reason: &str) -> BoxFuture<'_, Result<Value, String>> {

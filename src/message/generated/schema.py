@@ -53,6 +53,9 @@ MESSAGE_FIELDS = {
     'lingtu.dds.MotionPostureRequest': ('header', 'host_boot_id', 'producer_boot_id', 'source_boottime_ns', 'client_id', 'request_id', 'action', 'phase', 'profile_name', 'external_session_id'),
     'lingtu.dds.MotionProfileRequest': ('header', 'task_id', 'requirement'),
     'lingtu.dds.MotionProfileState': ('header', 'task_id', 'requirement', 'phase', 'requested_profile', 'active_profile', 'reason'),
+    'lingtu.dds.MultiPlanLeg': ('leg_index', 'feasible', 'reason', 'distance_m', 'path_start_index', 'path_count'),
+    'lingtu.dds.MultiPlanRequest': ('header', 'request_id', 'acceptance_radius_m', 'optimize_order', 'closed_loop', 'waypoints'),
+    'lingtu.dds.MultiPlanResult': ('header', 'request_id', 'feasible', 'start_valid', 'reason', 'elapsed_ms', 'total_distance_m', 'planner', 'start', 'ordered_indices', 'legs', 'path'),
     'lingtu.dds.NavigationCommandAck': ('header', 'task_id', 'request_id', 'kind', 'accepted', 'duplicate', 'reason'),
     'lingtu.dds.NavigationCommandRequest': ('header', 'client_id', 'task_id', 'request_id', 'kind', 'goal', 'max_speed_mps', 'acceptance_radius_m', 'reason', 'profile_name', 'external_session_id', 'local_planner', 'map_id', 'map_content_epoch', 'continue_motion', 'control_mode', 'teleop_local_planner', 'map_path', 'map_frame'),
     'lingtu.dds.NavigationGoalStatus': ('header', 'boot_id', 'event_sequence', 'task_id', 'request_id', 'state', 'goal_epoch', 'reason'),
@@ -98,4 +101,8 @@ MESSAGE_FIELDS = {
     'lingtu.dds.TwistWithCovariance': ('twist', 'covariance'),
     'lingtu.dds.Vector3': ('x', 'y', 'z'),
     'lingtu.dds.VideoControlCommand': ('header', 'force_keyframe', 'target_bitrate_kbps', 'target_fps', 'reason'),
+    'lingtu.dds.WaypointItem': ('id', 'label', 'pose', 'has_yaw', 'acceptance_radius_m', 'max_speed_mps', 'dwell_s', 'pass_through'),
+    'lingtu.dds.WaypointMissionAck': ('header', 'task_id', 'request_id', 'kind', 'accepted', 'duplicate', 'reason', 'waypoint_count', 'current_index'),
+    'lingtu.dds.WaypointMissionRequest': ('header', 'client_id', 'task_id', 'request_id', 'kind', 'loop_mode', 'loop_count', 'loop_interval_s', 'failure_policy', 'max_retries', 'default_speed_mps', 'default_radius_m', 'optimize_order', 'target_index', 'reason', 'waypoints'),
+    'lingtu.dds.WaypointMissionStatus': ('header', 'task_id', 'state', 'loop_mode', 'current_index', 'waypoint_count', 'completed_waypoints', 'skipped_waypoints', 'current_loop', 'loop_count', 'reverse_leg', 'returning_home', 'remaining_distance_m', 'dwell_remaining_s', 'current_waypoint_id', 'current_waypoint_label', 'reason', 'waypoints'),
 }

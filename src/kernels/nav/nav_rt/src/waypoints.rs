@@ -1,0 +1,1175 @@
+//! Native multi-point waypoint mission engine: continuous through-waypoint
+//! chunking, loop/ping-pong/return-home patrol modes, dynamic append/skip/jump,
+//! failure skip/retry handling, and 3D nearest-neighbor + 2-opt order optimization.
+
+use lingtu_nav_client::client::{now_header, optional_yaw_from_quat, quat_from_yaw};
+use lingtu_zenoh_bus::generated::{enums, messages as msg};
+
+pub const MAX_WAYPOINTS: usize = 128;
+pub const MAX_CHUNK_WAYPOINTS: usize = 16;
+const FLOOR_Z_ORDER_WEIGHT: f64 = 2.5;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WaypointSpec {
+    pub id: String,
+    pub label: String,
+    pub xyz: [f64; 3],
+    pub yaw: Option<f64>,
+    pub acceptance_radius_m: f64,
+    pub max_speed_mps: Option<f64>,
+    pub dwell_s: f64,
+    pub pass_through: bool,
+}
+
+impl WaypointSpec {
+    pub fn from_msg(
+        item: &msg::WaypointItem,
+        fallback_index: usize,
+        default_radius_m: f64,
+        default_speed_mps: Option<f64>,
+    ) -> Result<Self, String> {
+        let pos = &item.pose.position;
+        if !(pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite()) {
+            return Err(format!("waypoint[{fallback_index}] coordinates must be finite"));
+        }
+        let yaw = if item.has_yaw {
+            optional_yaw_from_quat(&item.pose.orientation)
+                .filter(|y| y.is_finite())
+                .or(Some(0.0))
+        } else {
+            None
+        };
+        if !item.acceptance_radius_m.is_finite() || item.acceptance_radius_m < 0.0 {
+            return Err(format!("waypoint[{fallback_index}] acceptance_radius_m invalid"));
+        }
+        if !item.max_speed_mps.is_finite() || item.max_speed_mps < 0.0 {
+            return Err(format!("waypoint[{fallback_index}] max_speed_mps invalid"));
+        }
+        if !item.dwell_s.is_finite() || item.dwell_s < 0.0 {
+            return Err(format!("waypoint[{fallback_index}] dwell_s invalid"));
+        }
+        let id = {
+            let trimmed = item.id.trim();
+            if trimmed.is_empty() {
+                format!("wp-{}", fallback_index + 1)
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let label = item.label.trim().to_owned();
+        let acceptance_radius_m = if item.acceptance_radius_m > 0.01 {
+            item.acceptance_radius_m.clamp(0.05, 5.0)
+        } else {
+            default_radius_m.clamp(0.05, 5.0)
+        };
+        let max_speed_mps = if item.max_speed_mps > 0.01 {
+            Some(item.max_speed_mps.clamp(0.05, 5.0))
+        } else {
+            default_speed_mps
+        };
+        let dwell_s = item.dwell_s.clamp(0.0, 3600.0);
+        // Waypoints requiring a dwell or explicit yaw alignment must stop cleanly.
+        let pass_through = item.pass_through && dwell_s <= 0.0 && yaw.is_none();
+        Ok(Self {
+            id,
+            label,
+            xyz: [pos.x, pos.y, pos.z],
+            yaw,
+            acceptance_radius_m,
+            max_speed_mps,
+            dwell_s,
+            pass_through,
+        })
+    }
+
+    pub fn to_msg(&self) -> msg::WaypointItem {
+        let orientation = match self.yaw {
+            Some(y) => quat_from_yaw(y),
+            None => msg::Quaternion {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                w: 0.0,
+            },
+        };
+        msg::WaypointItem {
+            id: self.id.clone(),
+            label: self.label.clone(),
+            pose: msg::Pose {
+                position: msg::Point {
+                    x: self.xyz[0],
+                    y: self.xyz[1],
+                    z: self.xyz[2],
+                },
+                orientation,
+            },
+            has_yaw: self.yaw.is_some(),
+            acceptance_radius_m: self.acceptance_radius_m,
+            max_speed_mps: self.max_speed_mps.unwrap_or(0.0),
+            dwell_s: self.dwell_s,
+            pass_through: self.pass_through,
+        }
+    }
+}
+
+/// One step inside a continuous stitched multi-leg planning chunk.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChunkStep {
+    pub waypoint_index: usize,
+    pub is_home: bool,
+    pub id: String,
+    pub label: String,
+    pub xyz: [f64; 3],
+    pub yaw: Option<f64>,
+    pub acceptance_radius_m: f64,
+    pub max_speed_mps: Option<f64>,
+    pub dwell_s: f64,
+    pub pass_through: bool,
+    pub reverse_leg: bool,
+    pub loop_index: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MissionAction {
+    None,
+    DispatchChunk { continue_motion: bool },
+    Finished,
+    Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cursor {
+    index: usize,
+    reverse_leg: bool,
+    returning_home: bool,
+    loop_index: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepAdvance {
+    Next(Cursor),
+    WaitNextLoop(Cursor),
+    Finished,
+}
+
+/// 3D weighted distance prioritizing same-floor continuity during ordering.
+#[inline]
+fn order_dist_3d(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = (a[2] - b[2]) * FLOOR_Z_ORDER_WEIGHT;
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Order waypoints from `start` via nearest-neighbor + bounded 2-opt refinement.
+/// Returns a permutation of `0..pts.len()`.
+pub fn optimize_waypoint_order(start: [f64; 3], pts: &[[f64; 3]], closed_loop: bool) -> Vec<usize> {
+    let n = pts.len();
+    if n <= 1 {
+        return (0..n).collect();
+    }
+    let mut visited = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    let mut cur = start;
+    for _ in 0..n {
+        let mut best_idx = 0usize;
+        let mut best_d = f64::INFINITY;
+        for (i, &p) in pts.iter().enumerate() {
+            if visited[i] {
+                continue;
+            }
+            let d = order_dist_3d(cur, p);
+            if d < best_d {
+                best_d = d;
+                best_idx = i;
+            }
+        }
+        visited[best_idx] = true;
+        order.push(best_idx);
+        cur = pts[best_idx];
+    }
+
+    if n < 3 {
+        return order;
+    }
+
+    let path_cost = |ord: &[usize]| -> f64 {
+        let mut c = order_dist_3d(start, pts[ord[0]]);
+        for w in ord.windows(2) {
+            c += order_dist_3d(pts[w[0]], pts[w[1]]);
+        }
+        if closed_loop {
+            c += order_dist_3d(pts[ord[ord.len() - 1]], start);
+        }
+        c
+    };
+
+    let mut best_cost = path_cost(&order);
+    for _ in 0..64 {
+        let mut improved = false;
+        for i in 0..n - 1 {
+            for j in (i + 1)..n {
+                order[i..=j].reverse();
+                let cand = path_cost(&order);
+                if cand + 1e-6 < best_cost {
+                    best_cost = cand;
+                    improved = true;
+                } else {
+                    order[i..=j].reverse();
+                }
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+    order
+}
+
+/// Authoritative multi-point waypoint mission state machine owned by `navd`.
+#[derive(Clone, Debug)]
+pub struct WaypointMission {
+    pub task_id: String,
+    pub state: i32,
+    pub loop_mode: i32,
+    pub loop_count: u32,
+    pub loop_interval_s: f64,
+    pub failure_policy: i32,
+    pub max_retries: u32,
+    pub default_radius_m: f64,
+    pub default_speed_mps: Option<f64>,
+    pub waypoints: Vec<WaypointSpec>,
+    pub home_xyz: [f64; 3],
+    pub home_yaw: Option<f64>,
+    pub current_index: usize,
+    pub reverse_leg: bool,
+    pub returning_home: bool,
+    pub current_loop: u32,
+    pub completed_waypoints: u32,
+    pub skipped_waypoints: u32,
+    pub retry_count: u32,
+    pub reached_in_cycle: bool,
+    pub dwell_deadline_s: Option<f64>,
+    pub loop_wait_deadline_s: Option<f64>,
+    pub reason: String,
+}
+
+impl WaypointMission {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_from_request(
+        req: &msg::WaypointMissionRequest,
+        start_pose: ([f64; 3], f64),
+        fallback_radius_m: f64,
+    ) -> Result<Self, String> {
+        if req.waypoints.is_empty() {
+            return Err("waypoints_empty".to_owned());
+        }
+        if req.waypoints.len() > MAX_WAYPOINTS {
+            return Err(format!("too_many_waypoints:max_{MAX_WAYPOINTS}"));
+        }
+        if !matches!(
+            req.loop_mode,
+            enums::WaypointLoopMode::ONCE
+                | enums::WaypointLoopMode::LOOP
+                | enums::WaypointLoopMode::PING_PONG
+                | enums::WaypointLoopMode::RETURN_HOME
+        ) {
+            return Err("invalid_loop_mode".to_owned());
+        }
+        if !matches!(
+            req.failure_policy,
+            enums::WaypointFailurePolicy::STOP
+                | enums::WaypointFailurePolicy::SKIP
+                | enums::WaypointFailurePolicy::RETRY
+        ) {
+            return Err("invalid_failure_policy".to_owned());
+        }
+        let loop_interval_s = if req.loop_interval_s.is_finite() && req.loop_interval_s >= 0.0 {
+            req.loop_interval_s.clamp(0.0, 3600.0)
+        } else {
+            return Err("invalid_loop_interval_s".to_owned());
+        };
+        let default_radius_m = if req.default_radius_m.is_finite() && req.default_radius_m > 0.01 {
+            req.default_radius_m.clamp(0.05, 5.0)
+        } else {
+            fallback_radius_m.clamp(0.05, 5.0)
+        };
+        let default_speed_mps = if req.default_speed_mps.is_finite() && req.default_speed_mps > 0.01
+        {
+            Some(req.default_speed_mps.clamp(0.05, 5.0))
+        } else {
+            None
+        };
+
+        let mut waypoints = Vec::with_capacity(req.waypoints.len());
+        for (i, item) in req.waypoints.iter().enumerate() {
+            waypoints.push(WaypointSpec::from_msg(
+                item,
+                i,
+                default_radius_m,
+                default_speed_mps,
+            )?);
+        }
+        if req.optimize_order && waypoints.len() >= 2 {
+            let pts: Vec<[f64; 3]> = waypoints.iter().map(|w| w.xyz).collect();
+            let closed = matches!(
+                req.loop_mode,
+                enums::WaypointLoopMode::LOOP | enums::WaypointLoopMode::RETURN_HOME
+            );
+            let order = optimize_waypoint_order(start_pose.0, &pts, closed);
+            let reordered: Vec<WaypointSpec> = order.into_iter().map(|i| waypoints[i].clone()).collect();
+            waypoints = reordered;
+        }
+
+        let task_id = {
+            let t = req.task_id.trim();
+            if t.is_empty() {
+                format!("wp-mission-{}", std::process::id())
+            } else {
+                t.to_owned()
+            }
+        };
+        let loop_count = match req.loop_mode {
+            enums::WaypointLoopMode::ONCE | enums::WaypointLoopMode::RETURN_HOME => 1,
+            _ => req.loop_count, // 0 = infinite patrol
+        };
+
+        Ok(Self {
+            task_id,
+            state: enums::WaypointMissionState::PLANNING,
+            loop_mode: req.loop_mode,
+            loop_count,
+            loop_interval_s,
+            failure_policy: req.failure_policy,
+            max_retries: req.max_retries.min(10),
+            default_radius_m,
+            default_speed_mps,
+            waypoints,
+            home_xyz: start_pose.0,
+            home_yaw: Some(start_pose.1),
+            current_index: 0,
+            reverse_leg: false,
+            returning_home: false,
+            current_loop: 0,
+            completed_waypoints: 0,
+            skipped_waypoints: 0,
+            retry_count: 0,
+            reached_in_cycle: false,
+            dwell_deadline_s: None,
+            loop_wait_deadline_s: None,
+            reason: "mission_started".to_owned(),
+        })
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.state,
+            enums::WaypointMissionState::PLANNING
+                | enums::WaypointMissionState::EXECUTING
+                | enums::WaypointMissionState::DWELLING
+                | enums::WaypointMissionState::PAUSED
+                | enums::WaypointMissionState::WAITING_NEXT_LOOP
+        )
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(
+            self.state,
+            enums::WaypointMissionState::PLANNING
+                | enums::WaypointMissionState::EXECUTING
+                | enums::WaypointMissionState::DWELLING
+                | enums::WaypointMissionState::WAITING_NEXT_LOOP
+        )
+    }
+
+    fn cursor(&self) -> Cursor {
+        Cursor {
+            index: self.current_index,
+            reverse_leg: self.reverse_leg,
+            returning_home: self.returning_home,
+            loop_index: self.current_loop,
+        }
+    }
+
+    fn apply_cursor(&mut self, c: Cursor) {
+        if c.loop_index != self.current_loop {
+            self.reached_in_cycle = false;
+        }
+        self.current_index = c.index;
+        self.reverse_leg = c.reverse_leg;
+        self.returning_home = c.returning_home;
+        self.current_loop = c.loop_index;
+    }
+
+    fn step_after(&self, cur: Cursor) -> StepAdvance {
+        let n = self.waypoints.len();
+        if n == 0 || cur.returning_home {
+            return StepAdvance::Finished;
+        }
+        let end_of_cycle = |c: Cursor| -> StepAdvance {
+            let next_loop = c.loop_index + 1;
+            if self.loop_count > 0 && next_loop >= self.loop_count {
+                return StepAdvance::Finished;
+            }
+            let next = Cursor {
+                index: 0,
+                reverse_leg: false,
+                returning_home: false,
+                loop_index: next_loop,
+            };
+            if self.loop_interval_s > 0.0 {
+                StepAdvance::WaitNextLoop(next)
+            } else {
+                StepAdvance::Next(next)
+            }
+        };
+
+        match self.loop_mode {
+            enums::WaypointLoopMode::PING_PONG => {
+                if !cur.reverse_leg {
+                    if cur.index + 1 < n {
+                        StepAdvance::Next(Cursor {
+                            index: cur.index + 1,
+                            ..cur
+                        })
+                    } else if n >= 2 {
+                        StepAdvance::Next(Cursor {
+                            index: n - 2,
+                            reverse_leg: true,
+                            ..cur
+                        })
+                    } else {
+                        end_of_cycle(cur)
+                    }
+                } else if cur.index > 0 {
+                    StepAdvance::Next(Cursor {
+                        index: cur.index - 1,
+                        ..cur
+                    })
+                } else {
+                    end_of_cycle(cur)
+                }
+            }
+            enums::WaypointLoopMode::RETURN_HOME => {
+                if cur.index + 1 < n {
+                    StepAdvance::Next(Cursor {
+                        index: cur.index + 1,
+                        ..cur
+                    })
+                } else {
+                    StepAdvance::Next(Cursor {
+                        index: n.saturating_sub(1),
+                        reverse_leg: false,
+                        returning_home: true,
+                        loop_index: cur.loop_index,
+                    })
+                }
+            }
+            enums::WaypointLoopMode::LOOP => {
+                if cur.index + 1 < n {
+                    StepAdvance::Next(Cursor {
+                        index: cur.index + 1,
+                        ..cur
+                    })
+                } else {
+                    end_of_cycle(cur)
+                }
+            }
+            _ => {
+                if cur.index + 1 < n {
+                    StepAdvance::Next(Cursor {
+                        index: cur.index + 1,
+                        ..cur
+                    })
+                } else {
+                    StepAdvance::Finished
+                }
+            }
+        }
+    }
+
+    fn chunk_step_for(&self, cur: Cursor) -> Option<ChunkStep> {
+        if cur.returning_home {
+            return Some(ChunkStep {
+                waypoint_index: self.waypoints.len(),
+                is_home: true,
+                id: "home".to_owned(),
+                label: "起点返航".to_owned(),
+                xyz: self.home_xyz,
+                yaw: self.home_yaw,
+                acceptance_radius_m: self.default_radius_m,
+                max_speed_mps: self.default_speed_mps,
+                dwell_s: 0.0,
+                pass_through: false,
+                reverse_leg: false,
+                loop_index: cur.loop_index,
+            });
+        }
+        let wp = self.waypoints.get(cur.index)?;
+        Some(ChunkStep {
+            waypoint_index: cur.index,
+            is_home: false,
+            id: wp.id.clone(),
+            label: wp.label.clone(),
+            xyz: wp.xyz,
+            yaw: wp.yaw,
+            acceptance_radius_m: wp.acceptance_radius_m,
+            max_speed_mps: wp.max_speed_mps,
+            dwell_s: wp.dwell_s,
+            pass_through: wp.pass_through,
+            reverse_leg: cur.reverse_leg,
+            loop_index: cur.loop_index,
+        })
+    }
+
+    /// Collect the next continuous through-waypoint chunk starting at the current cursor,
+    /// ending at the first stop-point (dwell, yaw alignment, non-pass-through, end-of-mission,
+    /// loop-interval boundary, or `MAX_CHUNK_WAYPOINTS`).
+    pub fn build_next_chunk(&self) -> Vec<ChunkStep> {
+        let mut out = Vec::new();
+        let mut cur = self.cursor();
+        let mut visited_in_chunk: Vec<(usize, bool)> = Vec::new();
+        while out.len() < MAX_CHUNK_WAYPOINTS {
+            let Some(mut step) = self.chunk_step_for(cur) else {
+                break;
+            };
+            let adv = self.step_after(cur);
+            let is_boundary = matches!(adv, StepAdvance::Finished | StepAdvance::WaitNextLoop(_));
+            // Prevent wrapping onto the exact same (index, direction) inside one stitched plan.
+            let next_wraps_same = match adv {
+                StepAdvance::Next(nc) => {
+                    !nc.returning_home
+                        && visited_in_chunk.contains(&(nc.index, nc.reverse_leg))
+                }
+                _ => false,
+            };
+            let must_stop = !step.pass_through
+                || step.dwell_s > 0.0
+                || step.yaw.is_some()
+                || is_boundary
+                || next_wraps_same
+                || out.len() + 1 >= MAX_CHUNK_WAYPOINTS;
+            if must_stop {
+                step.pass_through = false;
+            }
+            if !cur.returning_home {
+                visited_in_chunk.push((cur.index, cur.reverse_leg));
+            }
+            out.push(step);
+            if must_stop {
+                break;
+            }
+            match adv {
+                StepAdvance::Next(nc) => cur = nc,
+                _ => break,
+            }
+        }
+        out
+    }
+
+    /// Advance cursor when the robot smoothly glides past an intermediate via-point.
+    pub fn on_via_passed(&mut self, step: &ChunkStep) {
+        if !self.is_running() {
+            return;
+        }
+        self.completed_waypoints += 1;
+        self.retry_count = 0;
+        self.reached_in_cycle = true;
+        let step_cur = Cursor {
+            index: step.waypoint_index,
+            reverse_leg: step.reverse_leg,
+            returning_home: step.is_home,
+            loop_index: step.loop_index,
+        };
+        if let StepAdvance::Next(next) = self.step_after(step_cur) {
+            self.apply_cursor(next);
+            self.reason = format!("passed:{}", step.id);
+        }
+    }
+
+    /// Record intermediate waypoints skipped inline by the chain planner.
+    pub fn record_inline_skips(&mut self, skipped_steps: &[ChunkStep]) {
+        if skipped_steps.is_empty() {
+            return;
+        }
+        for s in skipped_steps {
+            self.skipped_waypoints += 1;
+            self.reason = format!("skipped:{}", s.id);
+        }
+        if let Some(last) = skipped_steps.last() {
+            let last_cur = Cursor {
+                index: last.waypoint_index,
+                reverse_leg: last.reverse_leg,
+                returning_home: last.is_home,
+                loop_index: last.loop_index,
+            };
+            if let StepAdvance::Next(next) = self.step_after(last_cur) {
+                self.apply_cursor(next);
+            }
+        }
+    }
+
+    /// Handle arrival at the terminal stop-point of the current chunk.
+    pub fn on_terminal_reached(&mut self, terminal: &ChunkStep, mono_s: f64) -> MissionAction {
+        if !self.is_running() {
+            return MissionAction::None;
+        }
+        self.completed_waypoints += 1;
+        self.retry_count = 0;
+        self.reached_in_cycle = true;
+        // Sync cursor to the terminal step so dwell / advance is exact even if intermediate
+        // via-points were crossed quickly.
+        self.current_index = terminal.waypoint_index.min(self.waypoints.len().saturating_sub(1));
+        self.reverse_leg = terminal.reverse_leg;
+        self.returning_home = terminal.is_home;
+        self.current_loop = terminal.loop_index;
+
+        if terminal.dwell_s > 0.0 {
+            self.state = enums::WaypointMissionState::DWELLING;
+            self.dwell_deadline_s = Some(mono_s + terminal.dwell_s);
+            self.reason = format!("dwelling:{}", terminal.id);
+            return MissionAction::None;
+        }
+        self.advance_after_current(mono_s, false)
+    }
+
+    /// Handle failure of the current leg/chunk (planning or execution).
+    pub fn on_leg_failed(&mut self, reason: &str, mono_s: f64) -> MissionAction {
+        if !self.is_running() {
+            return MissionAction::None;
+        }
+        if self.retry_count < self.max_retries
+            && matches!(
+                self.failure_policy,
+                enums::WaypointFailurePolicy::RETRY | enums::WaypointFailurePolicy::SKIP
+            )
+        {
+            self.retry_count += 1;
+            self.state = enums::WaypointMissionState::PLANNING;
+            self.reason = format!("retry_{}:{reason}", self.retry_count);
+            return MissionAction::DispatchChunk {
+                continue_motion: false,
+            };
+        }
+        if self.failure_policy == enums::WaypointFailurePolicy::SKIP && !self.returning_home {
+            self.skipped_waypoints += 1;
+            self.retry_count = 0;
+            self.reason = format!("skipped_on_fail:{reason}");
+            return self.advance_after_current(mono_s, false);
+        }
+        self.state = enums::WaypointMissionState::FAILED;
+        self.dwell_deadline_s = None;
+        self.loop_wait_deadline_s = None;
+        self.reason = reason.to_owned();
+        MissionAction::Failed(reason.to_owned())
+    }
+
+    pub fn tick(&mut self, mono_s: f64) -> MissionAction {
+        if self.state == enums::WaypointMissionState::DWELLING {
+            if self.dwell_deadline_s.is_some_and(|dl| mono_s >= dl) {
+                self.dwell_deadline_s = None;
+                return self.advance_after_current(mono_s, false);
+            }
+        } else if self.state == enums::WaypointMissionState::WAITING_NEXT_LOOP {
+            if self.loop_wait_deadline_s.is_some_and(|dl| mono_s >= dl) {
+                self.loop_wait_deadline_s = None;
+                self.state = enums::WaypointMissionState::PLANNING;
+                self.reason = format!("loop_{}_started", self.current_loop + 1);
+                return MissionAction::DispatchChunk {
+                    continue_motion: false,
+                };
+            }
+        }
+        MissionAction::None
+    }
+
+    pub fn append_waypoints(&mut self, items: &[msg::WaypointItem]) -> Result<MissionAction, String> {
+        if !self.is_active() {
+            return Err("waypoint_mission_not_active".to_owned());
+        }
+        if items.is_empty() {
+            return Err("waypoints_empty".to_owned());
+        }
+        if self.waypoints.len() + items.len() > MAX_WAYPOINTS {
+            return Err(format!("too_many_waypoints:max_{MAX_WAYPOINTS}"));
+        }
+        let base_idx = self.waypoints.len();
+        let mut new_wps = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            new_wps.push(WaypointSpec::from_msg(
+                item,
+                base_idx + i,
+                self.default_radius_m,
+                self.default_speed_mps,
+            )?);
+        }
+        self.waypoints.extend(new_wps);
+        self.reason = format!("appended_{}_waypoints", items.len());
+        // If actively moving on a forward leg, seamlessly extend the stitched path via continue_motion.
+        if self.state == enums::WaypointMissionState::EXECUTING && !self.returning_home && !self.reverse_leg {
+            Ok(MissionAction::DispatchChunk {
+                continue_motion: true,
+            })
+        } else {
+            Ok(MissionAction::None)
+        }
+    }
+
+    pub fn skip_current(&mut self, reason: &str, mono_s: f64) -> Result<MissionAction, String> {
+        if !self.is_active() {
+            return Err("waypoint_mission_not_active".to_owned());
+        }
+        self.dwell_deadline_s = None;
+        self.loop_wait_deadline_s = None;
+        self.retry_count = 0;
+        self.skipped_waypoints += 1;
+        let was_paused = self.state == enums::WaypointMissionState::PAUSED;
+        let was_executing = self.state == enums::WaypointMissionState::EXECUTING;
+        self.reason = if reason.trim().is_empty() {
+            "operator_skipped".to_owned()
+        } else {
+            format!("skipped:{}", reason.trim())
+        };
+        let action = self.advance_after_current(mono_s, was_executing);
+        if was_paused && matches!(action, MissionAction::DispatchChunk { .. }) {
+            self.state = enums::WaypointMissionState::PAUSED;
+            return Ok(MissionAction::None);
+        }
+        Ok(action)
+    }
+
+    pub fn jump_to(&mut self, target_index: usize, reason: &str) -> Result<MissionAction, String> {
+        if !self.is_active() {
+            return Err("waypoint_mission_not_active".to_owned());
+        }
+        if target_index >= self.waypoints.len() {
+            return Err(format!(
+                "target_index_out_of_range:{target_index}>={}",
+                self.waypoints.len()
+            ));
+        }
+        self.dwell_deadline_s = None;
+        self.loop_wait_deadline_s = None;
+        self.retry_count = 0;
+        self.current_index = target_index;
+        self.reverse_leg = false;
+        self.returning_home = false;
+        self.reason = if reason.trim().is_empty() {
+            format!("jumped_to_{target_index}")
+        } else {
+            reason.trim().to_owned()
+        };
+        if self.state == enums::WaypointMissionState::PAUSED {
+            Ok(MissionAction::None)
+        } else {
+            let cont = self.state == enums::WaypointMissionState::EXECUTING;
+            self.state = enums::WaypointMissionState::PLANNING;
+            Ok(MissionAction::DispatchChunk {
+                continue_motion: cont,
+            })
+        }
+    }
+
+    pub fn pause(&mut self, reason: &str) -> Result<(), String> {
+        if !self.is_running() {
+            return Err("waypoint_mission_not_running".to_owned());
+        }
+        self.dwell_deadline_s = None;
+        self.loop_wait_deadline_s = None;
+        self.state = enums::WaypointMissionState::PAUSED;
+        self.reason = if reason.trim().is_empty() {
+            "paused".to_owned()
+        } else {
+            reason.trim().to_owned()
+        };
+        Ok(())
+    }
+
+    pub fn resume(&mut self, reason: &str) -> Result<MissionAction, String> {
+        if self.state != enums::WaypointMissionState::PAUSED {
+            return Err("waypoint_mission_not_paused".to_owned());
+        }
+        self.state = enums::WaypointMissionState::PLANNING;
+        self.reason = if reason.trim().is_empty() {
+            "resumed".to_owned()
+        } else {
+            reason.trim().to_owned()
+        };
+        Ok(MissionAction::DispatchChunk {
+            continue_motion: false,
+        })
+    }
+
+    pub fn cancel(&mut self, reason: &str) {
+        self.dwell_deadline_s = None;
+        self.loop_wait_deadline_s = None;
+        self.state = enums::WaypointMissionState::CANCELLED;
+        self.reason = if reason.trim().is_empty() {
+            "cancelled".to_owned()
+        } else {
+            reason.trim().to_owned()
+        };
+    }
+
+    fn advance_after_current(&mut self, mono_s: f64, continue_motion: bool) -> MissionAction {
+        let cur = self.cursor();
+        match self.step_after(cur) {
+            StepAdvance::Next(next) => {
+                if next.loop_index != cur.loop_index && !self.reached_in_cycle {
+                    self.state = enums::WaypointMissionState::FAILED;
+                    self.reason = "all_waypoints_unreachable".to_owned();
+                    return MissionAction::Failed(self.reason.clone());
+                }
+                self.apply_cursor(next);
+                self.state = enums::WaypointMissionState::PLANNING;
+                MissionAction::DispatchChunk { continue_motion }
+            }
+            StepAdvance::WaitNextLoop(next) => {
+                if !self.reached_in_cycle {
+                    self.state = enums::WaypointMissionState::FAILED;
+                    self.reason = "all_waypoints_unreachable".to_owned();
+                    return MissionAction::Failed(self.reason.clone());
+                }
+                self.apply_cursor(next);
+                self.state = enums::WaypointMissionState::WAITING_NEXT_LOOP;
+                self.loop_wait_deadline_s = Some(mono_s + self.loop_interval_s);
+                self.reason = "waiting_next_loop".to_owned();
+                MissionAction::None
+            }
+            StepAdvance::Finished => {
+                self.state = enums::WaypointMissionState::SUCCEEDED;
+                self.dwell_deadline_s = None;
+                self.loop_wait_deadline_s = None;
+                self.reason = "mission_complete".to_owned();
+                MissionAction::Finished
+            }
+        }
+    }
+
+    /// Estimate remaining 3D distance in meters from `robot_pos` through remaining points of this pass.
+    pub fn remaining_distance_m(&self, robot_pos: Option<[f64; 3]>) -> f64 {
+        if !self.is_active() || self.waypoints.is_empty() {
+            return 0.0;
+        }
+        let mut total = 0.0;
+        let mut prev = robot_pos;
+        let mut cur = self.cursor();
+        for _ in 0..=self.waypoints.len() {
+            let Some(step) = self.chunk_step_for(cur) else {
+                break;
+            };
+            if let Some(p) = prev {
+                let dx = step.xyz[0] - p[0];
+                let dy = step.xyz[1] - p[1];
+                let dz = step.xyz[2] - p[2];
+                total += (dx * dx + dy * dy + dz * dz).sqrt();
+            }
+            prev = Some(step.xyz);
+            match self.step_after(cur) {
+                StepAdvance::Next(nc) if nc.loop_index == cur.loop_index => cur = nc,
+                _ => break,
+            }
+        }
+        total
+    }
+
+    pub fn status_msg(&self, frame_id: &str, robot_pos: Option<[f64; 3]>, mono_s: f64) -> msg::WaypointMissionStatus {
+        let (cur_id, cur_label) = if self.returning_home {
+            ("home".to_owned(), "起点返航".to_owned())
+        } else if let Some(wp) = self.waypoints.get(self.current_index) {
+            (wp.id.clone(), wp.label.clone())
+        } else {
+            (String::new(), String::new())
+        };
+        let dwell_remaining_s = self
+            .dwell_deadline_s
+            .map(|dl| (dl - mono_s).max(0.0))
+            .unwrap_or(0.0);
+        msg::WaypointMissionStatus {
+            header: now_header(frame_id),
+            task_id: self.task_id.clone(),
+            state: self.state,
+            loop_mode: self.loop_mode,
+            current_index: self.current_index as u32,
+            waypoint_count: self.waypoints.len() as u32,
+            completed_waypoints: self.completed_waypoints,
+            skipped_waypoints: self.skipped_waypoints,
+            current_loop: self.current_loop,
+            loop_count: self.loop_count,
+            reverse_leg: self.reverse_leg,
+            returning_home: self.returning_home,
+            remaining_distance_m: self.remaining_distance_m(robot_pos),
+            dwell_remaining_s,
+            current_waypoint_id: cur_id,
+            current_waypoint_label: cur_label,
+            reason: self.reason.clone(),
+            waypoints: self.waypoints.iter().map(WaypointSpec::to_msg).collect(),
+        }
+    }
+
+    pub fn summary_json(&self, robot_pos: Option<[f64; 3]>, mono_s: f64) -> serde_json::Value {
+        let state_name = mission_state_name(self.state);
+        let loop_mode_name = loop_mode_name(self.loop_mode);
+        let dwell_remaining_s = self
+            .dwell_deadline_s
+            .map(|dl| (dl - mono_s).max(0.0))
+            .unwrap_or(0.0);
+        serde_json::json!({
+            "active": self.is_active(),
+            "task_id": self.task_id,
+            "state": state_name,
+            "state_code": self.state,
+            "loop_mode": loop_mode_name,
+            "current_index": self.current_index,
+            "waypoint_count": self.waypoints.len(),
+            "completed_waypoints": self.completed_waypoints,
+            "skipped_waypoints": self.skipped_waypoints,
+            "current_loop": self.current_loop,
+            "loop_count": self.loop_count,
+            "reverse_leg": self.reverse_leg,
+            "returning_home": self.returning_home,
+            "remaining_distance_m": self.remaining_distance_m(robot_pos),
+            "dwell_remaining_s": dwell_remaining_s,
+            "reason": self.reason,
+        })
+    }
+}
+
+pub fn mission_state_name(state: i32) -> &'static str {
+    match state {
+        enums::WaypointMissionState::PLANNING => "PLANNING",
+        enums::WaypointMissionState::EXECUTING => "EXECUTING",
+        enums::WaypointMissionState::DWELLING => "DWELLING",
+        enums::WaypointMissionState::PAUSED => "PAUSED",
+        enums::WaypointMissionState::WAITING_NEXT_LOOP => "WAITING_NEXT_LOOP",
+        enums::WaypointMissionState::SUCCEEDED => "SUCCEEDED",
+        enums::WaypointMissionState::FAILED => "FAILED",
+        enums::WaypointMissionState::CANCELLED => "CANCELLED",
+        _ => "IDLE",
+    }
+}
+
+pub fn loop_mode_name(mode: i32) -> &'static str {
+    match mode {
+        enums::WaypointLoopMode::LOOP => "loop",
+        enums::WaypointLoopMode::PING_PONG => "ping_pong",
+        enums::WaypointLoopMode::RETURN_HOME => "return_home",
+        _ => "once",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_wp(id: &str, x: f64, y: f64, z: f64, pass_through: bool, dwell_s: f64) -> msg::WaypointItem {
+        msg::WaypointItem {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            pose: msg::Pose {
+                position: msg::Point { x, y, z },
+                orientation: msg::Quaternion::default(),
+            },
+            has_yaw: false,
+            acceptance_radius_m: 0.4,
+            max_speed_mps: 0.0,
+            dwell_s,
+            pass_through,
+        }
+    }
+
+    fn mk_req(loop_mode: i32, loop_count: u32, wps: Vec<msg::WaypointItem>) -> msg::WaypointMissionRequest {
+        msg::WaypointMissionRequest {
+            task_id: "m1".to_owned(),
+            kind: enums::WaypointCommandKind::START,
+            loop_mode,
+            loop_count,
+            failure_policy: enums::WaypointFailurePolicy::STOP,
+            waypoints: wps,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn continuous_chunk_groups_via_points_until_stop() {
+        let req = mk_req(
+            enums::WaypointLoopMode::ONCE,
+            1,
+            vec![
+                mk_wp("p1", 2.0, 0.0, 0.4, true, 0.0),
+                mk_wp("p2", 4.0, 1.0, 0.4, true, 0.0),
+                mk_wp("p3", 6.0, 1.0, 0.4, true, 3.0), // dwell forces stop
+                mk_wp("p4", 8.0, 0.0, 0.4, true, 0.0),
+            ],
+        );
+        let mut m = WaypointMission::start_from_request(&req, ([0.0, 0.0, 0.4], 0.0), 0.35).unwrap();
+        let c1 = m.build_next_chunk();
+        assert_eq!(c1.len(), 3);
+        assert!(c1[0].pass_through);
+        assert!(c1[1].pass_through);
+        assert!(!c1[2].pass_through);
+        assert_eq!(c1[2].id, "p3");
+
+        // Gliding through p1, p2 advances cursor without stopping.
+        m.state = enums::WaypointMissionState::EXECUTING;
+        m.on_via_passed(&c1[0]);
+        assert_eq!(m.current_index, 1);
+        m.on_via_passed(&c1[1]);
+        assert_eq!(m.current_index, 2);
+
+        // Reaching p3 starts 3s dwell.
+        assert_eq!(m.on_terminal_reached(&c1[2], 10.0), MissionAction::None);
+        assert_eq!(m.state, enums::WaypointMissionState::DWELLING);
+        assert_eq!(m.tick(12.5), MissionAction::None);
+        assert_eq!(
+            m.tick(13.1),
+            MissionAction::DispatchChunk { continue_motion: false }
+        );
+        assert_eq!(m.current_index, 3);
+        let c2 = m.build_next_chunk();
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].id, "p4");
+        assert_eq!(m.on_terminal_reached(&c2[0], 20.0), MissionAction::Finished);
+        assert_eq!(m.state, enums::WaypointMissionState::SUCCEEDED);
+    }
+
+    #[test]
+    fn ping_pong_and_return_home_sequences() {
+        let wps = vec![
+            mk_wp("a", 2.0, 0.0, 0.4, false, 0.0),
+            mk_wp("b", 4.0, 0.0, 0.4, false, 0.0),
+            mk_wp("c", 6.0, 0.0, 0.4, false, 0.0),
+        ];
+        // Ping-pong 1 cycle: a -> b -> c -> b -> a
+        let mut pp = WaypointMission::start_from_request(
+            &mk_req(enums::WaypointLoopMode::PING_PONG, 1, wps.clone()),
+            ([0.0, 0.0, 0.4], 0.0),
+            0.35,
+        )
+        .unwrap();
+        let mut visited = Vec::new();
+        loop {
+            let chunk = pp.build_next_chunk();
+            assert_eq!(chunk.len(), 1);
+            visited.push((chunk[0].id.clone(), chunk[0].reverse_leg));
+            pp.state = enums::WaypointMissionState::EXECUTING;
+            if pp.on_terminal_reached(&chunk[0], 1.0) == MissionAction::Finished {
+                break;
+            }
+        }
+        assert_eq!(
+            visited,
+            vec![
+                ("a".into(), false),
+                ("b".into(), false),
+                ("c".into(), false),
+                ("b".into(), true),
+                ("a".into(), true),
+            ]
+        );
+
+        // Return home: a -> b -> c -> home
+        let mut rh = WaypointMission::start_from_request(
+            &mk_req(enums::WaypointLoopMode::RETURN_HOME, 1, wps),
+            ([0.5, -0.5, 0.4], 0.2),
+            0.35,
+        )
+        .unwrap();
+        let mut rh_ids = Vec::new();
+        loop {
+            let chunk = rh.build_next_chunk();
+            rh_ids.push((chunk[0].id.clone(), chunk[0].is_home));
+            rh.state = enums::WaypointMissionState::EXECUTING;
+            if rh.on_terminal_reached(&chunk[0], 1.0) == MissionAction::Finished {
+                break;
+            }
+        }
+        assert_eq!(
+            rh_ids,
+            vec![
+                ("a".into(), false),
+                ("b".into(), false),
+                ("c".into(), false),
+                ("home".into(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn skip_policy_guards_against_all_unreachable_infinite_loop() {
+        let mut req = mk_req(
+            enums::WaypointLoopMode::LOOP,
+            0, // infinite loop
+            vec![
+                mk_wp("a", 2.0, 0.0, 0.4, false, 0.0),
+                mk_wp("b", 4.0, 0.0, 0.4, false, 0.0),
+            ],
+        );
+        req.failure_policy = enums::WaypointFailurePolicy::SKIP;
+        let mut m = WaypointMission::start_from_request(&req, ([0.0, 0.0, 0.4], 0.0), 0.35).unwrap();
+        assert_eq!(
+            m.on_leg_failed("goal_unreachable", 1.0),
+            MissionAction::DispatchChunk { continue_motion: false }
+        );
+        assert_eq!(m.current_index, 1);
+        assert_eq!(
+            m.on_leg_failed("goal_unreachable", 2.0),
+            MissionAction::Failed("all_waypoints_unreachable".to_owned())
+        );
+        assert_eq!(m.state, enums::WaypointMissionState::FAILED);
+    }
+
+    #[test]
+    fn dynamic_append_skip_and_jump_preserve_mission_state() {
+        let req = mk_req(
+            enums::WaypointLoopMode::ONCE,
+            1,
+            vec![
+                mk_wp("p1", 2.0, 0.0, 0.4, true, 0.0),
+                mk_wp("p2", 4.0, 0.0, 0.4, true, 0.0),
+            ],
+        );
+        let mut m = WaypointMission::start_from_request(&req, ([0.0, 0.0, 0.4], 0.0), 0.35).unwrap();
+        m.state = enums::WaypointMissionState::EXECUTING;
+
+        // Append p3 mid-flight -> requests seamless continue_motion extension.
+        assert_eq!(
+            m.append_waypoints(&[mk_wp("p3", 6.0, 0.0, 0.4, true, 0.0)]).unwrap(),
+            MissionAction::DispatchChunk { continue_motion: true }
+        );
+        assert_eq!(m.waypoints.len(), 3);
+
+        // Skip p1 -> advances to p2 seamlessly.
+        assert_eq!(
+            m.skip_current("blocked", 5.0).unwrap(),
+            MissionAction::DispatchChunk { continue_motion: true }
+        );
+        assert_eq!(m.current_index, 1);
+        assert_eq!(m.skipped_waypoints, 1);
+
+        // Jump to p3 -> index 2.
+        assert_eq!(
+            m.jump_to(2, "urgent").unwrap(),
+            MissionAction::DispatchChunk { continue_motion: false }
+        );
+        assert_eq!(m.current_index, 2);
+    }
+
+    #[test]
+    fn optimize_order_improves_crossed_waypoints() {
+        // Scrambled order on a square: (10,0) -> (0,0) -> (10,10) -> (0,10) from origin.
+        let pts = [
+            [10.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [1.0, 10.0, 0.0],
+        ];
+        let ord = optimize_waypoint_order([0.0, 0.0, 0.0], &pts, false);
+        assert_eq!(ord[0], 1); // nearest to origin first
+        let mut sorted_cost = order_dist_3d([0.0, 0.0, 0.0], pts[ord[0]]);
+        for w in ord.windows(2) {
+            sorted_cost += order_dist_3d(pts[w[0]], pts[w[1]]);
+        }
+        assert!(sorted_cost < 31.0, "expected short tour, got {sorted_cost:.2}");
+    }
+}

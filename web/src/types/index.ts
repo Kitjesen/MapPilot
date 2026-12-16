@@ -833,6 +833,112 @@ export type NavigationStopConfirmation =
   | 'FAILED'
   | 'UNKNOWN'
 
+export type WaypointLoopMode = 'once' | 'loop' | 'ping_pong' | 'return_home'
+export type WaypointFailurePolicy = 'stop' | 'skip' | 'retry'
+
+export interface WaypointItemInput {
+  id?: string
+  label?: string
+  x: number
+  y: number
+  z?: number
+  yaw?: number | null
+  acceptance_radius_m?: number | null
+  max_speed_mps?: number | null
+  dwell_s?: number
+  pass_through?: boolean
+}
+
+export interface WaypointMissionRequest {
+  waypoints: WaypointItemInput[]
+  loop_mode?: WaypointLoopMode
+  loop_count?: number
+  failure_policy?: WaypointFailurePolicy
+  max_retries?: number
+  optimize_order?: boolean
+  request_id?: string
+  client_id?: string
+}
+
+export interface WaypointMissionStatus {
+  task_id: string
+  active: boolean
+  state: string
+  state_code?: number
+  loop_mode: WaypointLoopMode | string
+  loop_count: number
+  current_loop: number
+  waypoint_count: number
+  completed_waypoints: number
+  skipped_waypoints: number
+  current_index: number
+  reverse_leg?: boolean
+  returning_home?: boolean
+  current_waypoint_id: string
+  current_waypoint_label?: string
+  remaining_distance_m: number
+  dwell_remaining_s: number
+  reason: string
+  waypoints?: WaypointItemInput[]
+  updated_at: number
+}
+
+export interface WaypointMissionResponse {
+  ok: boolean
+  active: boolean
+  mission: WaypointMissionStatus | null
+  ts: number
+}
+
+export interface WaypointMissionCommandResponse {
+  ok: boolean
+  accepted: boolean
+  duplicate?: boolean
+  task_id?: string | null
+  request_id?: string | null
+  waypoint_count?: number
+  current_index?: number
+  reason?: string | null
+  mission?: WaypointMissionStatus | null
+}
+
+export interface WaypointMissionEvent {
+  type: 'waypoint_mission'
+  data?: WaypointMissionStatus
+}
+
+export interface MultiPlanLeg {
+  leg_index: number
+  feasible: boolean
+  reason?: string | null
+  distance_m: number
+  path_start_index: number
+  path_count: number
+}
+
+export interface MultiPlanPreviewRequest {
+  waypoints: WaypointItemInput[]
+  optimize_order?: boolean
+  closed_loop?: boolean
+  acceptance_radius_m?: number | null
+}
+
+export interface MultiPlanPreviewResponse {
+  ok: boolean
+  feasible: boolean
+  start_valid?: boolean
+  reason?: string | null
+  elapsed_ms: number
+  total_distance_m: number
+  planner?: string | null
+  start?: PathPoint | null
+  ordered_indices: number[]
+  legs: MultiPlanLeg[]
+  path: PathPoint[]
+  path_points: number
+  ts: number
+}
+
 export interface NavigationStatusResponse {
   schema_version: 3
   task: {
@@ -855,6 +961,7 @@ export interface NavigationStatusResponse {
     stop_confirmation: NavigationStopConfirmation
     reason: string
   }
+  waypoint_mission?: WaypointMissionStatus | null
   ts: number
 }
 
@@ -2124,6 +2231,7 @@ export type SSEEvent = SSEEnvelopeFields & (
   | SnapshotEvent
   | SafetyEvent
   | NavigationStatusEvent
+  | WaypointMissionEvent
   | InspectionTaskEvent
   | LeaseEvent
   | LocationEvent
@@ -2168,6 +2276,7 @@ export interface SSEState {
   session: SessionEvent['data'] | null
   mode?: import('../services/modeControl.ts').ModeSnapshot | null
   navigationStatus: NavigationStatusResponse | null
+  waypointMission?: WaypointMissionStatus | null
   inspectionTaskEvent: InspectionTaskEvent | null
   lease: LeaseResponse | Record<string, unknown> | null
   commandAck: CommandAckEvent['data'] | null

@@ -226,3 +226,99 @@ struct NavigationState {
   string hold_reason;
   string failure_code;
 };
+@final
+struct WaypointItem {
+  string id;
+  string label;
+  Pose pose;
+  boolean has_yaw;
+  double acceptance_radius_m;
+  double max_speed_mps;
+  double dwell_s;
+  boolean pass_through;
+};
+@final
+struct WaypointMissionRequest {
+  Header header;
+  string client_id;
+  string task_id;
+  string request_id;
+  long kind;
+  long loop_mode;
+  unsigned long loop_count;
+  double loop_interval_s;
+  long failure_policy;
+  unsigned long max_retries;
+  double default_speed_mps;
+  double default_radius_m;
+  boolean optimize_order;
+  unsigned long target_index;
+  string reason;
+  sequence<WaypointItem, 128> waypoints;
+};
+@final
+struct WaypointMissionAck {
+  Header header;
+  string task_id;
+  string request_id;
+  long kind;
+  boolean accepted;
+  boolean duplicate;
+  string reason;
+  unsigned long waypoint_count;
+  unsigned long current_index;
+};
+@final
+struct WaypointMissionStatus {
+  Header header;
+  string task_id;
+  long state;
+  long loop_mode;
+  unsigned long current_index;
+  unsigned long waypoint_count;
+  unsigned long completed_waypoints;
+  unsigned long skipped_waypoints;
+  unsigned long current_loop;
+  unsigned long loop_count;
+  boolean reverse_leg;
+  boolean returning_home;
+  double remaining_distance_m;
+  double dwell_remaining_s;
+  string current_waypoint_id;
+  string current_waypoint_label;
+  string reason;
+  sequence<WaypointItem, 128> waypoints;
+};
+@final
+struct MultiPlanRequest {
+  Header header;
+  string request_id;
+  double acceptance_radius_m;
+  boolean optimize_order;
+  boolean closed_loop;
+  sequence<Point, 128> waypoints;
+};
+@final
+struct MultiPlanLeg {
+  unsigned long leg_index;
+  boolean feasible;
+  string reason;
+  double distance_m;
+  unsigned long path_start_index;
+  unsigned long path_count;
+};
+@final
+struct MultiPlanResult {
+  Header header;
+  string request_id;
+  boolean feasible;
+  boolean start_valid;
+  string reason;
+  double elapsed_ms;
+  double total_distance_m;
+  string planner;
+  Point start;
+  sequence<unsigned long, 128> ordered_indices;
+  sequence<MultiPlanLeg, 128> legs;
+  sequence<Point> path;
+};

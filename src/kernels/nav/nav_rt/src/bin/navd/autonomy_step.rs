@@ -232,6 +232,9 @@ impl NavdRuntime {
                     if replan_busy && !seg_running {
                         (LtNavTwist::default(), false, false)
                     } else {
+                        if goal_running {
+                            self.advance_via_milestones(pos);
+                        }
                         let scan_s = self.scan_clock_s(mono_s);
                         self.scene.ensure_initialized(pos);
                         let map_gen = self.scene.generation();

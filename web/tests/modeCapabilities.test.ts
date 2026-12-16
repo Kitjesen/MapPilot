@@ -74,6 +74,27 @@ test('mode capability matrix cleanly separates manual, mapping, nav, follow, and
     },
   )
 
+  // Mapless navigation: single-point and ad-hoc multi-point enabled, no relocalization.
+  assert.deepEqual(
+    deriveModeCapabilities({
+      mode: 'nav',
+      activeMap: null,
+      savedMapRelocalizeSupported: true,
+      hasVisualServo: true,
+    }),
+    {
+      autoOpenTeleop: false,
+      teleopIsTakeover: true,
+      canPickSingleGoal: true,
+      canDirectExplore: false,
+      canUseRoutes: true,
+      canFollow: true,
+      canRelocalize: false,
+      canSaveLiveMap: false,
+      canStopTask: true,
+    },
+  )
+
   // Mapless follow (auto-entered from standby): no goal/route/reloc/duplicate stop-task.
   assert.deepEqual(
     deriveModeCapabilities({

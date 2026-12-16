@@ -94,6 +94,9 @@ mod autonomy_step;
 mod lifecycle;
 #[path = "navd/semantic_views.rs"]
 mod semantic_views;
+#[path = "navd/waypoint_flow.rs"]
+mod waypoint_flow;
+use waypoint_flow::ViaMilestone;
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]
@@ -145,6 +148,9 @@ struct ActiveGoal {
     semantic_replan_in_flight: bool,
     spline_dirty: bool,
     from_inspection: bool,
+    from_waypoints: bool,
+    chunk_steps: Vec<lingtu_nav_rt::waypoints::ChunkStep>,
+    via_milestones: Vec<ViaMilestone>,
     execution_map: Option<(String, u64)>,
     reference_path: Vec<[f64; 3]>,
     reference_path_flat: Vec<f64>,
@@ -579,6 +585,7 @@ struct NavdRuntime {
     pending_posture: Option<PendingPosture>,
     nav_cmd_cache: RequestIdCache<(i32, bool, String)>,
     insp_cmd_cache: RequestIdCache<(i32, bool, String)>,
+    wp_cmd_cache: RequestIdCache<(i32, bool, String, u32, u32)>,
     operator: OperatorAuthority,
     geofence: GeofenceStore,
     scene: AsyncObstacleScene,
@@ -609,6 +616,10 @@ struct NavdRuntime {
     inspection_exec: InspectionExecutor,
     inspection_goal_dispatched: bool,
     inspection_odom_stamp_s: f64,
+    waypoint_mission: Option<lingtu_nav_rt::waypoints::WaypointMission>,
+    waypoint_pending_dispatch: Option<bool>,
+    waypoint_status_dirty: bool,
+    last_waypoint_status_pub_s: f64,
     goal_epoch_seq: u64,
     plan_job_seq: u64,
     goal_event_seq: u64,
@@ -768,6 +779,7 @@ impl NavdRuntime {
             pending_posture: None,
             nav_cmd_cache: RequestIdCache::new(256, 60.0),
             insp_cmd_cache: RequestIdCache::new(256, 60.0),
+            wp_cmd_cache: RequestIdCache::new(256, 60.0),
             operator: OperatorAuthority::default(),
             geofence,
             scene,
@@ -798,6 +810,10 @@ impl NavdRuntime {
             inspection_exec,
             inspection_goal_dispatched: false,
             inspection_odom_stamp_s: 0.0,
+            waypoint_mission: None,
+            waypoint_pending_dispatch: None,
+            waypoint_status_dirty: false,
+            last_waypoint_status_pub_s: -10.0,
             goal_epoch_seq: 0,
             plan_job_seq: 0,
             goal_event_seq: 0,
@@ -1255,6 +1271,7 @@ impl NavdRuntime {
                         seg_status_pub,
                     );
                     self.cancel_active_inspection("cancelled_by_command", now_s);
+                    self.cancel_active_waypoint_mission("cancelled_by_command");
                     self.smoother.reset();
                     (true, "cancelled".to_owned())
                 } else {
@@ -1272,11 +1289,24 @@ impl NavdRuntime {
                         .active_segment
                         .as_ref()
                         .is_some_and(|s| s.request_id == req.task_id);
-                    if !matches_pending && !matches_active && !matches_insp && !matches_seg {
+                    let matches_wp = self
+                        .waypoint_mission
+                        .as_ref()
+                        .is_some_and(|m| m.is_active() && m.task_id == req.task_id);
+                    if !matches_pending
+                        && !matches_active
+                        && !matches_insp
+                        && !matches_seg
+                        && !matches_wp
+                    {
                         let reason = if self.active_goal.is_some()
                             || self.pending_goal.is_some()
                             || self.inspection_exec.active()
                             || self.active_segment.is_some()
+                            || self
+                                .waypoint_mission
+                                .as_ref()
+                                .is_some_and(|m| m.is_active())
                         {
                             "task_id_mismatch"
                         } else {
@@ -1289,6 +1319,8 @@ impl NavdRuntime {
                     } else {
                         let active_from_insp = matches_active
                             && self.active_goal.as_ref().is_some_and(|g| g.from_inspection);
+                        let active_from_wp = matches_active
+                            && self.active_goal.as_ref().is_some_and(|g| g.from_waypoints);
                         if matches_active {
                             self.cancel_active_goal("cancelled_by_command", goal_pub);
                         }
@@ -1301,6 +1333,9 @@ impl NavdRuntime {
                         }
                         if matches_insp || active_from_insp {
                             self.cancel_active_inspection("cancelled_by_command", now_s);
+                        }
+                        if matches_wp || active_from_wp {
+                            self.cancel_active_waypoint_mission("cancelled_by_command");
                         }
                         self.smoother.reset();
                         (true, "cancelled".to_owned())
@@ -1315,6 +1350,7 @@ impl NavdRuntime {
                     seg_status_pub,
                 );
                 self.cancel_active_inspection("stopped_by_command", now_s);
+                self.cancel_active_waypoint_mission("stopped_by_command");
                 self.operator.clear("stop_command");
                 self.last_teleop_cmd = LtNavTwist::default();
                 self.last_final_cmd = LtNavTwist::default();
@@ -1336,6 +1372,7 @@ impl NavdRuntime {
                 self.cancel_active_goal("estop", goal_pub);
                 self.cancel_active_segment("estop", SEGMENT_STATE_CANCELLED, seg_status_pub);
                 self.cancel_active_inspection("estop", now_s);
+                self.cancel_active_waypoint_mission("estop");
                 self.operator.clear("estop");
                 self.last_teleop_cmd = LtNavTwist::default();
                 self.last_final_cmd = LtNavTwist::default();
@@ -1372,10 +1409,17 @@ impl NavdRuntime {
                         self.cancel_pending_goal("paused", goal_pub);
                         let g = self.active_goal.as_mut().unwrap();
                         g.paused = true;
+                        let from_wp = g.from_waypoints;
                         let tid = g.task_id.clone();
                         let rid = g.request_id.clone();
                         let ep = g.goal_epoch;
                         let busy = g.planning || g.replan_in_flight;
+                        if from_wp {
+                            if let Some(m) = self.waypoint_mission.as_mut() {
+                                let _ = m.pause("paused");
+                            }
+                            self.waypoint_status_dirty = true;
+                        }
                         let _ = self.nav_fsm.sync_paused(true, mono_s, busy);
                         self.mppi_local.reset();
                         self.smoother.reset();
@@ -1411,13 +1455,14 @@ impl NavdRuntime {
                 {
                     (false, "task_id_mismatch".to_owned())
                 } else {
-                    let (tid, rid, ep, fsm_goal) = {
+                    let (tid, rid, ep, from_wp, fsm_goal) = {
                         let g = self.active_goal.as_mut().unwrap();
                         g.paused = false;
                         (
                             g.task_id.clone(),
                             g.request_id.clone(),
                             g.goal_epoch,
+                            g.from_waypoints,
                             FsmGoal {
                                 task_id: g.task_id.clone(),
                                 request_id: g.task_id.clone(),
@@ -1426,6 +1471,15 @@ impl NavdRuntime {
                             },
                         )
                     };
+                    if from_wp {
+                        if let Some(m) = self.waypoint_mission.as_mut() {
+                            if m.state == enums::WaypointMissionState::PAUSED {
+                                m.state = enums::WaypointMissionState::EXECUTING;
+                                m.reason = "resumed".to_owned();
+                            }
+                        }
+                        self.waypoint_status_dirty = true;
+                    }
                     let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
                     self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
                     self.emit_goal_status(
@@ -1461,6 +1515,7 @@ impl NavdRuntime {
                             seg_status_pub,
                         );
                         self.cancel_active_inspection("mode_switched", now_s);
+                        self.cancel_active_waypoint_mission("mode_switched");
                         self.operator.clear("mode_switched");
                         self.teleop_avoid.reset();
                         self.teleop_detour_path_active = false;
@@ -1590,6 +1645,7 @@ impl NavdRuntime {
                             seg_status_pub,
                         );
                         self.cancel_active_inspection("posture_command", now_s);
+                        self.cancel_active_waypoint_mission("posture_command");
                         self.operator.clear("posture_command");
                         self.last_teleop_cmd = LtNavTwist::default();
                         self.last_final_cmd = LtNavTwist::default();
@@ -1754,6 +1810,7 @@ impl NavdRuntime {
                                 now_s,
                             ) {
                                 Ok(()) => {
+                                    self.cancel_active_waypoint_mission("preempted_by_inspection");
                                     self.inspection_goal_dispatched = false;
                                     (true, "started".to_owned())
                                 }
@@ -3310,6 +3367,10 @@ impl NavdRuntime {
         });
         body["terrain_semantics_static_cells"] = json!(self.combined_terrain.static_len());
         body["terrain_semantics_live_cells"] = json!(self.combined_terrain.live_len());
+        body["waypoint_mission"] = match self.waypoint_mission.as_ref() {
+            Some(m) => m.summary_json(self.pose.map(|(p, _)| p), mono_s),
+            None => Value::Null,
+        };
         body
     }
 }
@@ -3622,6 +3683,14 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         topics::PLAN_REQUEST.wire_key,
         topics::PLAN_REQUEST.qos,
     )?;
+    let wp_req_sub = session.declare_typed_subscriber::<msg::WaypointMissionRequest>(
+        topics::NAV_WAYPOINTS_REQUEST.wire_key,
+        topics::NAV_WAYPOINTS_REQUEST.qos,
+    )?;
+    let multi_plan_req_sub = session.declare_typed_subscriber::<msg::MultiPlanRequest>(
+        topics::NAV_MULTI_PLAN_REQUEST.wire_key,
+        topics::NAV_MULTI_PLAN_REQUEST.qos,
+    )?;
     let op_ctrl_sub = session.declare_typed_subscriber::<msg::OperatorMotionControl>(
         topics::OPERATOR_MOTION_CONTROL.wire_key,
         topics::OPERATOR_MOTION_CONTROL.qos,
@@ -3713,6 +3782,18 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
     let plan_result_pub = session.declare_typed_publisher::<msg::PlanResult>(
         topics::PLAN_RESULT.wire_key,
         topics::PLAN_RESULT.qos,
+    )?;
+    let wp_ack_pub = session.declare_typed_publisher::<msg::WaypointMissionAck>(
+        topics::NAV_WAYPOINTS_ACK.wire_key,
+        topics::NAV_WAYPOINTS_ACK.qos,
+    )?;
+    let wp_status_pub = session.declare_typed_publisher::<msg::WaypointMissionStatus>(
+        topics::NAV_WAYPOINTS_STATUS.wire_key,
+        topics::NAV_WAYPOINTS_STATUS.qos,
+    )?;
+    let multi_plan_res_pub = session.declare_typed_publisher::<msg::MultiPlanResult>(
+        topics::NAV_MULTI_PLAN_RESULT.wire_key,
+        topics::NAV_MULTI_PLAN_RESULT.qos,
     )?;
     let op_ack_pub = session.declare_typed_publisher::<msg::OperatorMotionAck>(
         topics::OPERATOR_MOTION_ACK.wire_key,
@@ -3816,6 +3897,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                             &seg_status_pub,
                         );
                         rt.cancel_active_inspection("map_frame_jump", now_s);
+                        rt.cancel_active_waypoint_mission("map_frame_jump");
                         rt.teleop_avoid.reset();
                         rt.operator.clear("map_frame_jump");
                         rt.smoother.reset();
@@ -4435,14 +4517,31 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         while let Ok(Some((req, _))) = sem_view_req_sub.take() {
             rt.handle_semantic_view_request(&req, mono_s, &sem_view_res_pub);
         }
+        while let Ok(Some((req, _))) = wp_req_sub.take() {
+            rt.handle_waypoint_request(
+                &req,
+                now_s,
+                mono_s,
+                &wp_ack_pub,
+                &wp_status_pub,
+                &goal_status_pub,
+                &global_path_pub,
+                &seg_status_pub,
+            );
+            status_dirty = true;
+        }
+        while let Ok(Some((req, _))) = multi_plan_req_sub.take() {
+            rt.handle_multi_plan_request(req, mono_s, &multi_plan_res_pub);
+        }
 
-        // 3. Refresh live static-map obstacle clearing, collect planner results, advance inspection.
+        // 3. Refresh live static-map obstacle clearing, collect planner results, advance missions.
         rt.submit_live_map_clear(mono_s, false);
         rt.drain_planner_replies(
             &goal_status_pub,
             &global_path_pub,
             &local_path_pub,
             &plan_result_pub,
+            &multi_plan_res_pub,
         );
         rt.tick_inspection(
             now_s,
@@ -4452,6 +4551,13 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             &insp_event_pub,
             &insp_status_pub,
             &insp_evid_req_pub,
+        );
+        rt.tick_waypoint_mission(
+            mono_s,
+            &goal_status_pub,
+            &global_path_pub,
+            &seg_status_pub,
+            &wp_status_pub,
         );
 
         // 4. Compute safe final velocity command & publish `/nav/cmd_vel`.
@@ -5118,6 +5224,9 @@ mod tests {
             semantic_replan_in_flight: false,
             spline_dirty: false,
             from_inspection: false,
+            from_waypoints: false,
+            chunk_steps: Vec::new(),
+            via_milestones: Vec::new(),
             execution_map: None,
             reference_path: Vec::new(),
             reference_path_flat: Vec::new(),
@@ -5560,6 +5669,9 @@ mod tests {
             semantic_replan_in_flight: false,
             spline_dirty: false,
             from_inspection: false,
+            from_waypoints: false,
+            chunk_steps: Vec::new(),
+            via_milestones: Vec::new(),
             execution_map: None,
             reference_path: Vec::new(),
             reference_path_flat: Vec::new(),
@@ -5834,6 +5946,9 @@ mod tests {
         seg_status: lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
         geofence_alert: lingtu_zenoh_bus::TypedPublisher<msg::GeofenceAlert>,
         posture_req: lingtu_zenoh_bus::TypedPublisher<msg::MotionPostureRequest>,
+        wp_ack: lingtu_zenoh_bus::TypedPublisher<msg::WaypointMissionAck>,
+        wp_status: lingtu_zenoh_bus::TypedPublisher<msg::WaypointMissionStatus>,
+        multi_plan_res: lingtu_zenoh_bus::TypedPublisher<msg::MultiPlanResult>,
     }
 
     impl TestNavPubs {
@@ -5881,6 +5996,24 @@ mod tests {
                     topics::MOTION_POSTURE_REQUEST.qos,
                 )
                 .expect("posture_req pub");
+            let wp_ack = session
+                .declare_typed_publisher::<msg::WaypointMissionAck>(
+                    topics::NAV_WAYPOINTS_ACK.wire_key,
+                    topics::NAV_WAYPOINTS_ACK.qos,
+                )
+                .expect("wp_ack pub");
+            let wp_status = session
+                .declare_typed_publisher::<msg::WaypointMissionStatus>(
+                    topics::NAV_WAYPOINTS_STATUS.wire_key,
+                    topics::NAV_WAYPOINTS_STATUS.qos,
+                )
+                .expect("wp_status pub");
+            let multi_plan_res = session
+                .declare_typed_publisher::<msg::MultiPlanResult>(
+                    topics::NAV_MULTI_PLAN_RESULT.wire_key,
+                    topics::NAV_MULTI_PLAN_RESULT.qos,
+                )
+                .expect("multi_plan_res pub");
             Self {
                 _session: session,
                 ack,
@@ -5890,6 +6023,9 @@ mod tests {
                 seg_status,
                 geofence_alert,
                 posture_req,
+                wp_ack,
+                wp_status,
+                multi_plan_res,
             }
         }
     }
@@ -5913,6 +6049,9 @@ mod tests {
             semantic_replan_in_flight: false,
             spline_dirty: false,
             from_inspection: false,
+            from_waypoints: false,
+            chunk_steps: Vec::new(),
+            via_milestones: Vec::new(),
             execution_map: None,
             reference_path: Vec::new(),
             reference_path_flat: Vec::new(),
@@ -6954,5 +7093,400 @@ mod tests {
         assert!(scene.submit_glass_observation(
             1.00, 3, [0.0, 0.0, 0.45], 0.0, [0.0; 6], false, None, tf, ok_json.to_vec(), 14.55, 1.3,
         ));
+    }
+
+    fn make_wp_item(id: &str, x: f64, y: f64, z: f64, pass_through: bool, dwell_s: f64) -> msg::WaypointItem {
+        msg::WaypointItem {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            pose: msg::Pose {
+                position: msg::Point { x, y, z },
+                orientation: msg::Quaternion { w: 1.0, ..Default::default() },
+            },
+            has_yaw: false,
+            acceptance_radius_m: 0.35,
+            max_speed_mps: 0.8,
+            dwell_s,
+            pass_through,
+        }
+    }
+
+    fn seed_autonomy_floor(rt: &mut NavdRuntime, now_mono: f64) {
+        rt.pose = Some(([0.0, 0.0, 0.35], 0.0));
+        rt.last_odom_frame_id = "map".to_owned();
+        rt.last_odom_mono_s = now_mono;
+        rt.last_map_odom_at_s = now_mono;
+        rt.map_odom_tf = RigidTransform::from_pose_stamp(
+            &msg::Point::default(),
+            &msg::Quaternion { w: 1.0, ..Default::default() },
+            now_mono,
+        );
+        rt.stop_evidence.on_driver_state(
+            &msg::DriverControlState {
+                connected: true,
+                ready: true,
+                motors_enabled: true,
+                ..Default::default()
+            },
+            now_mono,
+        );
+        let mut pts = Vec::new();
+        for ix in -16..=110 {
+            for iy in -24..=60 {
+                pts.push([ix as f32 * 0.08, iy as f32 * 0.08, 0.0]);
+            }
+        }
+        push_test_cloud(&mut rt.scene, [0.0, 0.0, 0.35], &pts, now_mono);
+        assert!(rt.scene.cloud_count() >= 1);
+    }
+
+    // Closed-loop 3D MPPI simulation: robot glides smoothly through intermediate pass-through
+    // waypoints without braking, reaches final stop, and automatically returns home.
+    #[test]
+    fn multipoint_closed_loop_glide_and_return_home() {
+        let mut cfg = NavdConfig::default();
+        cfg.control_mode = enums::NavigationControlMode::AUTONOMY;
+        cfg.goal_reached_m = 0.35;
+        cfg.require_localization_health = Some(false);
+        let mut rt = NavdRuntime::new(cfg);
+        let base_mono = rt.start_instant.elapsed().as_secs_f64();
+        seed_autonomy_floor(&mut rt, base_mono);
+
+        let pubs = TestNavPubs::new(251);
+        let req = msg::WaypointMissionRequest {
+            header: now_header("map"),
+            task_id: "wp-sim-1".to_owned(),
+            request_id: "req-wp-sim-1".to_owned(),
+            kind: enums::WaypointCommandKind::START,
+            loop_mode: enums::WaypointLoopMode::RETURN_HOME,
+            loop_count: 1,
+            failure_policy: enums::WaypointFailurePolicy::STOP,
+            waypoints: vec![
+                make_wp_item("p0", 1.8, 0.0, 0.35, true, 0.0),
+                make_wp_item("p1", 3.2, 0.0, 0.35, true, 0.0),
+                make_wp_item("p2", 3.2, 1.8, 0.35, false, 0.0),
+            ],
+            ..Default::default()
+        };
+        rt.handle_waypoint_request(
+            &req,
+            10.0,
+            base_mono,
+            &pubs.wp_ack,
+            &pubs.wp_status,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.seg_status,
+        );
+        let g = rt.active_goal.as_ref().expect("stitched multi-leg goal active");
+        assert!(g.from_waypoints);
+        assert_eq!(g.via_milestones.len(), 3, "all 3 legs stitched in one chunk");
+
+        let dt = 0.05;
+        let mut pos = [0.0_f64, 0.0, 0.35];
+        let mut yaw = 0.0_f64;
+        let mut via_speeds: Vec<f64> = Vec::new();
+        let mut prev_completed = 0_u32;
+        let mut saw_return_home = false;
+        let mut safety_stops = 0_u32;
+
+        for step in 1..=700 {
+            let sim_t = 10.0 + step as f64 * dt;
+            let mono_s = base_mono + step as f64 * dt;
+            rt.pose = Some((pos, yaw));
+            rt.last_odom_mono_s = mono_s;
+            rt.last_map_odom_at_s = mono_s;
+            if step % 10 == 0 {
+                rt.stop_evidence.on_driver_state(
+                    &msg::DriverControlState {
+                        connected: true,
+                        ready: true,
+                        motors_enabled: true,
+                        ..Default::default()
+                    },
+                    mono_s,
+                );
+                let mut local_floor = Vec::with_capacity(625);
+                for ix in -12..=12 {
+                    for iy in -12..=12 {
+                        local_floor.push([
+                            pos[0] as f32 + ix as f32 * 0.15,
+                            pos[1] as f32 + iy as f32 * 0.15,
+                            0.0,
+                        ]);
+                    }
+                }
+                push_test_cloud(&mut rt.scene, pos, &local_floor, mono_s);
+            }
+
+            let res = rt.step_autonomy_motion(
+                sim_t,
+                mono_s,
+                false,
+                &pubs.goal,
+                &pubs.global_path,
+                &pubs.local_path,
+                &pubs.seg_status,
+            );
+            rt.tick_waypoint_mission(
+                mono_s,
+                &pubs.goal,
+                &pubs.global_path,
+                &pubs.seg_status,
+                &pubs.wp_status,
+            );
+            if rt.last_safety_stopped {
+                safety_stops += 1;
+            }
+            let cmd = res.raw_cmd;
+            let spd = cmd.vx.hypot(cmd.vy);
+            if let Some(ref m) = rt.waypoint_mission {
+                if m.returning_home {
+                    saw_return_home = true;
+                }
+                if m.completed_waypoints > prev_completed {
+                    if prev_completed < 2 {
+                        via_speeds.push(spd);
+                    }
+                    prev_completed = m.completed_waypoints;
+                }
+                if m.state == enums::WaypointMissionState::SUCCEEDED {
+                    break;
+                }
+                assert_ne!(
+                    m.state,
+                    enums::WaypointMissionState::FAILED,
+                    "mission failed unexpectedly at step {step}: {}",
+                    m.reason
+                );
+            }
+
+            // Integrate holonomic body velocity into world pose.
+            let c = yaw.cos();
+            let s = yaw.sin();
+            pos[0] += (cmd.vx * c - cmd.vy * s) * dt;
+            pos[1] += (cmd.vx * s + cmd.vy * c) * dt;
+            yaw += cmd.wz * dt;
+            rt.measured_twist = cmd;
+        }
+
+        let m = rt.waypoint_mission.as_ref().expect("mission present");
+        assert_eq!(
+            m.state,
+            enums::WaypointMissionState::SUCCEEDED,
+            "expected SUCCEEDED, got state={} completed={} pos={pos:?} hold={} reason={}",
+            m.state,
+            m.completed_waypoints,
+            rt.hold_reason,
+            m.reason
+        );
+        assert_eq!(m.completed_waypoints, 4, "3 waypoints + return home");
+        assert!(saw_return_home, "mission must enter return_home leg");
+        assert_eq!(safety_stops, 0, "no safety stops on open 3D floor");
+        assert!(
+            via_speeds.len() == 2 && via_speeds.iter().all(|&v| v > 0.15),
+            "robot must glide smoothly through via-points without stopping: speeds={via_speeds:?}"
+        );
+        assert!(
+            pos[0].hypot(pos[1]) <= 0.50,
+            "final pose must be back at home origin, got {pos:?}"
+        );
+    }
+
+    // Dynamic obstacle replan must preserve all remaining unreached waypoints in the chain.
+    #[test]
+    fn multipoint_replan_preserves_remaining_waypoints() {
+        let mut cfg = NavdConfig::default();
+        cfg.control_mode = enums::NavigationControlMode::AUTONOMY;
+        cfg.goal_reached_m = 0.35;
+        cfg.require_localization_health = Some(false);
+        let mut rt = NavdRuntime::new(cfg);
+        let base_mono = rt.start_instant.elapsed().as_secs_f64();
+        seed_autonomy_floor(&mut rt, base_mono);
+
+        let pubs = TestNavPubs::new(252);
+        let req = msg::WaypointMissionRequest {
+            header: now_header("map"),
+            task_id: "wp-replan-1".to_owned(),
+            request_id: "req-wp-replan-1".to_owned(),
+            kind: enums::WaypointCommandKind::START,
+            loop_mode: enums::WaypointLoopMode::ONCE,
+            loop_count: 1,
+            failure_policy: enums::WaypointFailurePolicy::STOP,
+            waypoints: vec![
+                make_wp_item("p0", 1.5, 0.0, 0.35, true, 0.0),
+                make_wp_item("p1", 3.0, 0.0, 0.35, true, 0.0),
+                make_wp_item("p2", 4.5, 0.0, 0.35, false, 0.0),
+            ],
+            ..Default::default()
+        };
+        rt.handle_waypoint_request(
+            &req,
+            10.0,
+            base_mono,
+            &pubs.wp_ack,
+            &pubs.wp_status,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.seg_status,
+        );
+        // Move past p0 so milestone 0 is completed, then trigger a dynamic replan.
+        rt.pose = Some(([1.6, 0.0, 0.35], 0.0));
+        rt.advance_via_milestones([1.6, 0.0, 0.35]);
+        assert_eq!(rt.waypoint_mission.as_ref().unwrap().completed_waypoints, 1);
+
+        rt.submit_goal_replan(
+            [1.6, 0.0, 0.35],
+            0.0,
+            base_mono + 0.5,
+            &pubs.goal,
+            &pubs.global_path,
+        );
+        let g = rt.active_goal.as_ref().expect("active goal preserved");
+        assert!(g.from_waypoints);
+        assert_eq!(g.via_milestones.len(), 2, "must preserve both p1 and p2 after replan");
+        assert_eq!(g.via_milestones[0].step.waypoint_index, 1);
+        assert_eq!(g.via_milestones[1].step.waypoint_index, 2);
+        assert!((g.goal_xyz[0] - 4.5).abs() < 0.15);
+    }
+
+    // Live mission queue mutations (append/pause/resume/skip/jump/cancel) and multi-leg 3D preview.
+    #[test]
+    fn multipoint_live_controls_and_multi_plan_preview() {
+        let mut cfg = NavdConfig::default();
+        cfg.control_mode = enums::NavigationControlMode::AUTONOMY;
+        cfg.goal_reached_m = 0.35;
+        cfg.require_localization_health = Some(false);
+        let mut rt = NavdRuntime::new(cfg);
+        let base_mono = rt.start_instant.elapsed().as_secs_f64();
+        seed_autonomy_floor(&mut rt, base_mono);
+
+        let pubs = TestNavPubs::new(253);
+        let preview_sub = pubs
+            ._session
+            .declare_typed_subscriber::<msg::MultiPlanResult>(
+                topics::NAV_MULTI_PLAN_RESULT.wire_key,
+                topics::NAV_MULTI_PLAN_RESULT.qos,
+            )
+            .expect("multi plan sub");
+
+        let preview_req = msg::MultiPlanRequest {
+            header: now_header("map"),
+            request_id: "mp-1".to_owned(),
+            waypoints: vec![
+                msg::Point { x: 4.0, y: 0.0, z: 0.35 },
+                msg::Point { x: 1.5, y: 0.0, z: 0.35 },
+                msg::Point { x: 2.8, y: 1.2, z: 0.35 },
+            ],
+            acceptance_radius_m: 0.35,
+            optimize_order: true,
+            closed_loop: true,
+        };
+        rt.handle_multi_plan_request(preview_req, base_mono, &pubs.multi_plan_res);
+        let (preview, _) = preview_sub
+            .wait_take(Duration::from_secs(2))
+            .expect("decode MultiPlanResult")
+            .expect("receive MultiPlanResult");
+        assert!(preview.feasible, "preview must succeed: {}", preview.reason);
+        assert_eq!(preview.legs.len(), 4, "3 waypoints + closed loop home leg");
+        assert_eq!(preview.ordered_indices[0], 1, "nearest waypoint (1.5, 0) comes first");
+        assert!(preview.path.len() >= 4);
+
+        let start_req = msg::WaypointMissionRequest {
+            header: now_header("map"),
+            task_id: "wp-ctl-1".to_owned(),
+            request_id: "req-ctl-start".to_owned(),
+            kind: enums::WaypointCommandKind::START,
+            loop_mode: enums::WaypointLoopMode::ONCE,
+            loop_count: 1,
+            failure_policy: enums::WaypointFailurePolicy::SKIP,
+            waypoints: vec![
+                make_wp_item("a", 1.5, 0.0, 0.35, false, 0.2),
+                make_wp_item("b", 3.0, 0.0, 0.35, true, 0.0),
+            ],
+            ..Default::default()
+        };
+        rt.handle_waypoint_request(
+            &start_req, 10.0, base_mono,
+            &pubs.wp_ack, &pubs.wp_status, &pubs.goal, &pubs.global_path, &pubs.seg_status,
+        );
+        assert_eq!(rt.waypoint_mission.as_ref().unwrap().waypoints.len(), 2);
+
+        // APPEND
+        let app_req = msg::WaypointMissionRequest {
+            request_id: "req-ctl-app".to_owned(),
+            kind: enums::WaypointCommandKind::APPEND,
+            waypoints: vec![make_wp_item("c", 4.5, 1.0, 0.35, false, 0.0)],
+            ..Default::default()
+        };
+        rt.handle_waypoint_request(
+            &app_req, 10.1, base_mono + 0.1,
+            &pubs.wp_ack, &pubs.wp_status, &pubs.goal, &pubs.global_path, &pubs.seg_status,
+        );
+        assert_eq!(rt.waypoint_mission.as_ref().unwrap().waypoints.len(), 3);
+
+        // PAUSE -> RESUME
+        let pause_req = msg::WaypointMissionRequest {
+            request_id: "req-ctl-pause".to_owned(),
+            kind: enums::WaypointCommandKind::PAUSE,
+            ..Default::default()
+        };
+        rt.handle_waypoint_request(
+            &pause_req, 10.2, base_mono + 0.2,
+            &pubs.wp_ack, &pubs.wp_status, &pubs.goal, &pubs.global_path, &pubs.seg_status,
+        );
+        assert_eq!(rt.waypoint_mission.as_ref().unwrap().state, enums::WaypointMissionState::PAUSED);
+        assert!(rt.active_goal.is_none());
+
+        let resume_req = msg::WaypointMissionRequest {
+            request_id: "req-ctl-resume".to_owned(),
+            kind: enums::WaypointCommandKind::RESUME,
+            ..Default::default()
+        };
+        rt.handle_waypoint_request(
+            &resume_req, 10.3, base_mono + 0.3,
+            &pubs.wp_ack, &pubs.wp_status, &pubs.goal, &pubs.global_path, &pubs.seg_status,
+        );
+        assert_eq!(rt.waypoint_mission.as_ref().unwrap().state, enums::WaypointMissionState::EXECUTING);
+        assert!(rt.active_goal.is_some());
+
+        // SKIP_CURRENT -> advances to index 1
+        let skip_req = msg::WaypointMissionRequest {
+            request_id: "req-ctl-skip".to_owned(),
+            kind: enums::WaypointCommandKind::SKIP_CURRENT,
+            ..Default::default()
+        };
+        rt.handle_waypoint_request(
+            &skip_req, 10.4, base_mono + 0.4,
+            &pubs.wp_ack, &pubs.wp_status, &pubs.goal, &pubs.global_path, &pubs.seg_status,
+        );
+        assert_eq!(rt.waypoint_mission.as_ref().unwrap().skipped_waypoints, 1);
+        assert_eq!(rt.waypoint_mission.as_ref().unwrap().current_index, 1);
+
+        // JUMP_TO(2)
+        let jump_req = msg::WaypointMissionRequest {
+            request_id: "req-ctl-jump".to_owned(),
+            kind: enums::WaypointCommandKind::JUMP_TO,
+            target_index: 2,
+            ..Default::default()
+        };
+        rt.handle_waypoint_request(
+            &jump_req, 10.5, base_mono + 0.5,
+            &pubs.wp_ack, &pubs.wp_status, &pubs.goal, &pubs.global_path, &pubs.seg_status,
+        );
+        assert_eq!(rt.waypoint_mission.as_ref().unwrap().current_index, 2);
+
+        // CANCEL
+        let cancel_req = msg::WaypointMissionRequest {
+            request_id: "req-ctl-cancel".to_owned(),
+            kind: enums::WaypointCommandKind::CANCEL,
+            ..Default::default()
+        };
+        rt.handle_waypoint_request(
+            &cancel_req, 10.6, base_mono + 0.6,
+            &pubs.wp_ack, &pubs.wp_status, &pubs.goal, &pubs.global_path, &pubs.seg_status,
+        );
+        assert_eq!(rt.waypoint_mission.as_ref().unwrap().state, enums::WaypointMissionState::CANCELLED);
+        assert!(rt.active_goal.is_none());
     }
 }
