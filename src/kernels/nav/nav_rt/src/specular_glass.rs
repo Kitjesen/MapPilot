@@ -16,7 +16,8 @@ const N_BINS: usize = 180; // 2-degree azimuth sectors
 const BIN_RAD: f64 = 2.0 * PI / (N_BINS as f64);
 const INV_BIN_RAD: f64 = (N_BINS as f64) / (2.0 * PI);
 
-const SPEC_INTENSITY_MIN: f32 = 155.0;
+pub const DEFAULT_SPEC_INTENSITY_MIN: f32 = 155.0;
+const SPEC_INTENSITY_MIN: f32 = DEFAULT_SPEC_INTENSITY_MIN;
 const MIN_RANGE_M: f64 = 0.22;
 const MIN_RANGE_SQ: f64 = MIN_RANGE_M * MIN_RANGE_M;
 const MAX_SCAN_RANGE_SQ: f64 = 64.0;
@@ -281,6 +282,7 @@ impl GlassPlaneTrack {
 
 pub struct SpecularGlassDetector {
     enabled: bool,
+    spec_intensity_min: f32,
     last_body: Option<[f64; 3]>,
     pub(crate) peak_points: usize,
     overhang_m: f64,
@@ -302,6 +304,7 @@ impl SpecularGlassDetector {
     pub(crate) fn new(half_width_m: f64, voxel_m: f64) -> Self {
         Self {
             enabled: true,
+            spec_intensity_min: SPEC_INTENSITY_MIN,
             last_body: None,
             peak_points: 0,
             // TOPGN extends a hotspot by the robot radius. Here the observed
@@ -319,6 +322,12 @@ impl SpecularGlassDetector {
         self.enabled = enabled;
         if !enabled && !self.planes.is_empty() {
             self.clear();
+        }
+    }
+
+    pub fn set_spec_intensity_min(&mut self, threshold: f32) {
+        if threshold.is_finite() && threshold > 0.0 {
+            self.spec_intensity_min = threshold.clamp(1.0, 65535.0);
         }
     }
 
@@ -509,7 +518,7 @@ impl SpecularGlassDetector {
             if inten > bin.max_intensity {
                 bin.max_intensity = inten;
             }
-            if inten >= SPEC_INTENSITY_MIN && r <= MAX_RANGE_M {
+            if inten >= self.spec_intensity_min && r <= MAX_RANGE_M {
                 self.peak_points += 1;
                 bin.spec_count = bin.spec_count.saturating_add(1);
                 if r < bin.spec_min_r {

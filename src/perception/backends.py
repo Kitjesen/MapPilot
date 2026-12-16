@@ -9,6 +9,7 @@ from typing import Any, Protocol, cast, overload
 
 import numpy as np
 
+from perception.glass_observation import GlassInstance2D, extract_glass_instances
 from perception.tracking.projection import (
     Detection3D,
     bbox_center_depth,
@@ -52,6 +53,7 @@ class ObservationBatch(Sequence[Detection3D]):
     detections: tuple[Detection3D, ...]
     observed_count: int
     unprojected_people: tuple[Any, ...] = ()
+    glass_observations: tuple[GlassInstance2D, ...] = ()
 
     def __iter__(self) -> Iterator[Detection3D]:
         return iter(self.detections)
@@ -147,6 +149,7 @@ class RgbdObservationSource:
             and getattr(getattr(color, "format", None), "name", None) == "NV12"
         )
         det_input = color if use_nv12 else color.to_bgr().data
+        from_stale_cache = False
         if self._detector_tracker is not None:
             try:
                 try:
@@ -165,6 +168,7 @@ class RgbdObservationSource:
                 cached = list(getattr(self._detector_tracker, "_last_dets", ()) or ())
                 if cached:
                     detections_2d = cached
+                    from_stale_cache = True
                 elif use_nv12 and hasattr(self._detector, "detect_nv12"):
                     detections_2d = list(
                         self._detector.detect_nv12(
@@ -185,6 +189,15 @@ class RgbdObservationSource:
         if not detections_2d:
             return ObservationBatch((), observed_count=0)
 
+        glass_observations = (
+            ()
+            if from_stale_cache
+            else extract_glass_instances(
+                detections_2d,
+                width=int(color.width),
+                height=int(color.height),
+            )
+        )
         transform = np.asarray(frame.map_from_camera, dtype=np.float64)
         K = intrinsics.K_matrix
         D = intrinsics.D_vector
@@ -213,6 +226,7 @@ class RgbdObservationSource:
             tuple(projected),
             observed_count=len(detections_2d),
             unprojected_people=tuple(unprojected_people),
+            glass_observations=glass_observations,
         )
 
     def _project_detection(

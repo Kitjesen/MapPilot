@@ -13,6 +13,7 @@ import numpy as np
 
 from perception.backends import DetectorSpec, ObservationSource
 from perception.frames import FrameDrop, FrameResult, FrameSynchronizer, SynchronizedFrame
+from perception.glass_observation import GlassObservationPublisher, build_glass_payload
 from perception.pipeline import PerceptionOutcome, PerceptionPipeline, PerceptionSettings
 from perception.tracking.projection import depth_scale_for_image
 from runtime.module import Module
@@ -57,6 +58,7 @@ class PerceptionModule(Module, layer=3):
         max_odom_age_s: float,
         max_map_odom_age_s: float,
         product_session_id: str = "",
+        publish_glass_zenoh: bool | None = None,
         **config: Any,
     ) -> None:
         super().__init__(**config)
@@ -102,6 +104,9 @@ class PerceptionModule(Module, layer=3):
         self._last_outcome_reason = ""
         self._outcome_counts: dict[str, int] = {}
         self._failure_counts: dict[str, int] = {}
+        self._glass_publisher = GlassObservationPublisher(enabled=publish_glass_zenoh)
+        self._last_had_glass = False
+        self._last_glass_payload: dict[str, Any] | None = None
 
     def setup(self) -> None:
         """Load the configured backend before exposing any input callback."""
@@ -379,6 +384,7 @@ class PerceptionModule(Module, layer=3):
                 try:
                     if callable(observe_frame) and callable(finalize_scene_graph):
                         stage = observe_frame(frame)
+                        self._publish_glass_stage(frame, stage)
                         if stage.outcome is None and stage.status in _PUBLISHABLE_OUTCOMES:
                             shared_sequence = self._publish_follow_stage(frame, stage)
                             staged_follow = True
@@ -434,6 +440,18 @@ class PerceptionModule(Module, layer=3):
                 )
         finally:
             self._close_pipeline_once()
+
+    def _publish_glass_stage(self, frame: SynchronizedFrame, stage: Any) -> None:
+        instances = tuple(getattr(stage, "glass_observations", ()) or ())
+        if not instances and not self._last_had_glass:
+            return
+        with self._publish_lock:
+            if not self._can_publish() or self._frame_stale_reason(frame):
+                return
+            payload = build_glass_payload(frame, instances)
+            self._last_had_glass = bool(instances)
+            self._last_glass_payload = payload
+            self._glass_publisher.publish(payload)
 
     def _publish_follow_stage(self, frame: SynchronizedFrame, stage: Any) -> int | None:
         with self._publish_lock:
@@ -596,6 +614,7 @@ class PerceptionModule(Module, layer=3):
             if self._pipeline_closed:
                 return
             self._pipeline_closed = True
+        self._glass_publisher.close()
         self._pipeline.close()
 
 

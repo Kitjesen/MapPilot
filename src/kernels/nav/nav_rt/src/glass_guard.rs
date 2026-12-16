@@ -17,7 +17,8 @@ use std::f64::consts::FRAC_PI_2;
 use lingtu_zenoh_bus::generated::messages as msg;
 use serde_json::Value;
 
-use crate::depth_supplement::{transform_from_xyz_rpy, DepthIntrinsics};
+use crate::depth_supplement::{transform_from_xyz_rpy, DepthFrame, DepthIntrinsics};
+use crate::specular_glass::DEFAULT_SPEC_INTENSITY_MIN;
 use crate::traversability::RigidTransform;
 
 /// Pinhole camera intrinsics and rigid base-link mount (optical Z forward, X right, Y down).
@@ -184,6 +185,334 @@ impl CameraModel2d {
         }
         Some((u, v, fwd))
     }
+
+    /// Unproject pixel `(u, v)` into a world-frame `(origin, unit_dir)` ray matching `project_world`.
+    #[inline]
+    pub fn unproject_ray_world(
+        &self,
+        u: f64,
+        v: f64,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+    ) -> Option<([f64; 3], [f64; 3])> {
+        if !(self.fx.is_finite()
+            && self.fy.is_finite()
+            && self.fx > 1.0
+            && self.fy > 1.0
+            && u.is_finite()
+            && v.is_finite())
+        {
+            return None;
+        }
+        let rx = (u - self.cx) / self.fx;
+        let ry = (v - self.cy) / self.fy;
+        let (origin, dir) = if let Some(cfw) = self.cam_from_world {
+            let wfc = cfw.inverse();
+            let o = wfc.transform_point([0.0, 0.0, 0.0]);
+            let p1 = wfc.transform_point([rx, ry, 1.0]);
+            (o, [p1[0] - o[0], p1[1] - o[1], p1[2] - o[2]])
+        } else if let Some(cfb) = self.cam_from_body {
+            let bfc = cfb.inverse();
+            let ob = bfc.transform_point([0.0, 0.0, 0.0]);
+            let p1b = bfc.transform_point([rx, ry, 1.0]);
+            let db = [p1b[0] - ob[0], p1b[1] - ob[1], p1b[2] - ob[2]];
+            let (sy, cy) = robot_yaw.sin_cos();
+            let o = [
+                robot_pos[0] + ob[0] * cy - ob[1] * sy,
+                robot_pos[1] + ob[0] * sy + ob[1] * cy,
+                robot_pos[2] + ob[2],
+            ];
+            let d = [db[0] * cy - db[1] * sy, db[0] * sy + db[1] * cy, db[2]];
+            (o, d)
+        } else {
+            let (sy, cy) = robot_yaw.sin_cos();
+            let o = [
+                robot_pos[0] + self.mount_xyz[0] * cy - self.mount_xyz[1] * sy,
+                robot_pos[1] + self.mount_xyz[0] * sy + self.mount_xyz[1] * cy,
+                robot_pos[2] + self.mount_xyz[2],
+            ];
+            let (csy, ccy) = (robot_yaw + self.mount_yaw).sin_cos();
+            let d = [ccy + rx * csy, csy - rx * ccy, -ry];
+            (o, d)
+        };
+        let norm = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        if !norm.is_finite() || norm <= 1e-9 {
+            return None;
+        }
+        Some((origin, [dir[0] / norm, dir[1] / norm, dir[2] / norm]))
+    }
+}
+
+/// Wire topic published by `PerceptionModule` for 2D glass observations (`glass_observation_v1`).
+pub const GLASS_OBSERVATION_TOPIC: &str = "rt/perception/glass_observation";
+pub const GLASS_OBSERVATION_SCHEMA: &str = "glass_observation_v1";
+
+/// 2D glass instance observation carrying bbox plus optional pixel contour & decoded RLE mask.
+#[derive(Clone, Debug)]
+pub struct GlassInstanceObs {
+    pub mask: GlassMask2d,
+    /// Per-column bottom-most mask pixel `(u, v)` in camera image coordinates.
+    pub bottom_edge_uv: Vec<(f64, f64)>,
+    pub mask_w: u32,
+    pub mask_h: u32,
+    /// Decoded row-major binary mask (`mask_w * mask_h`, 0 or 1).
+    pub mask_bits: Vec<u8>,
+    pub is_real_prediction: bool,
+}
+
+impl GlassInstanceObs {
+    pub fn from_mask(mask: GlassMask2d) -> Self {
+        Self {
+            mask,
+            bottom_edge_uv: Vec::new(),
+            mask_w: 0,
+            mask_h: 0,
+            mask_bits: Vec::new(),
+            is_real_prediction: false,
+        }
+    }
+
+    #[inline]
+    fn contains_eroded_uv(&self, u: f64, v: f64, img_w: f64, img_h: f64) -> bool {
+        if self.mask_bits.is_empty() || self.mask_w < 3 || self.mask_h < 3 || img_w <= 0.0 || img_h <= 0.0 {
+            return u >= self.mask.u_min
+                && u <= self.mask.u_max
+                && v >= self.mask.v_min
+                && v <= self.mask.v_max;
+        }
+        let mw = self.mask_w as usize;
+        let mh = self.mask_h as usize;
+        let mx = ((u * mw as f64 / img_w).floor() as isize).clamp(0, (mw - 1) as isize) as usize;
+        let my = ((v * mh as f64 / img_h).floor() as isize).clamp(0, (mh - 1) as isize) as usize;
+        if self.mask_bits[my * mw + mx] == 0 {
+            return false;
+        }
+        if mx == 0 || mx + 1 >= mw || my == 0 || my + 1 >= mh {
+            return false;
+        }
+        self.mask_bits[my * mw + (mx - 1)] != 0
+            && self.mask_bits[my * mw + (mx + 1)] != 0
+            && self.mask_bits[(my - 1) * mw + mx] != 0
+            && self.mask_bits[(my + 1) * mw + mx] != 0
+    }
+}
+
+/// Decoded `glass_observation_v1` message from `rt/perception/glass_observation`.
+#[derive(Clone, Debug)]
+pub struct DecodedGlassObs {
+    pub stamp_s: f64,
+    pub depth_stamp_s: Option<f64>,
+    pub source_generation: i64,
+    pub image_w: u32,
+    pub image_h: u32,
+    pub intrinsics: Option<DepthIntrinsics>,
+    pub instances: Vec<GlassInstanceObs>,
+}
+
+/// Unfiltered raw `DepthFrame` context used for frameless glass hole-contrast and far-depth checks.
+#[derive(Clone, Copy)]
+pub struct DepthGlassContext<'a> {
+    pub frame: &'a DepthFrame,
+    pub fallback_scale: f64,
+}
+
+/// Short-term caution segment for frameless `G ∧ T` hypotheses lacking an independent positive cue.
+/// Never promoted to a 25 s hard wall; caps forward approach speed to `0.30 m/s`.
+#[derive(Clone, Copy, Debug)]
+pub struct GlassCautionZone {
+    pub p0: [f64; 2],
+    pub p1: [f64; 2],
+    pub tx: f64,
+    pub ty: f64,
+    pub len_m: f64,
+    pub ground_z: f64,
+    pub expires_s: f64,
+}
+
+/// Evaluate whether any active caution zone ahead of the robot warrants a `0.30 m/s` speed cap.
+pub fn caution_speed_cap_for_zones(
+    zones: &[GlassCautionZone],
+    robot_pos: [f64; 3],
+    robot_yaw: f64,
+    mono_s: f64,
+) -> Option<f64> {
+    if zones.is_empty() || !mono_s.is_finite() || !robot_yaw.is_finite() {
+        return None;
+    }
+    let (sy, cy) = robot_yaw.sin_cos();
+    for z in zones {
+        if mono_s > z.expires_s || (robot_pos[2] - (z.ground_z + 0.35)).abs() > 0.85 {
+            continue;
+        }
+        let along = (robot_pos[0] - z.p0[0]) * z.tx + (robot_pos[1] - z.p0[1]) * z.ty;
+        if along < -0.45 || along > z.len_m + 0.45 {
+            continue;
+        }
+        let mut nx = -z.ty;
+        let mut ny = z.tx;
+        let sd = (robot_pos[0] - z.p0[0]) * nx + (robot_pos[1] - z.p0[1]) * ny;
+        if sd < 0.0 {
+            nx = -nx;
+            ny = -ny;
+        }
+        let dist = sd.abs();
+        if dist <= 1.80 {
+            // Heading points toward the caution plane (`cos(heading, -normal) > 0.20`).
+            let toward = -(cy * nx + sy * ny);
+            if toward > 0.20 || dist <= 0.75 {
+                return Some(0.30);
+            }
+        }
+    }
+    None
+}
+
+fn decode_rle_mask_and_contour(
+    runs: &[Value],
+    mask_w: u32,
+    mask_h: u32,
+    img_w: f64,
+    img_h: f64,
+) -> Option<(Vec<u8>, Vec<(f64, f64)>)> {
+    if !(3..=640).contains(&mask_w) || !(3..=480).contains(&mask_h) {
+        return None;
+    }
+    let mw = mask_w as usize;
+    let mh = mask_h as usize;
+    let total = mw.checked_mul(mh)?;
+    let mut bits = vec![0u8; total];
+    let mut cursor = 0usize;
+    let mut val = 0u8;
+    for r in runs {
+        let len = usize::try_from(r.as_u64()?).ok()?;
+        if cursor.checked_add(len)? > total {
+            return None;
+        }
+        if val != 0 && len > 0 {
+            bits[cursor..cursor + len].fill(1);
+        }
+        cursor += len;
+        val ^= 1;
+    }
+    if cursor != total {
+        return None;
+    }
+    let scale_x = img_w / mw as f64;
+    let scale_y = img_h / mh as f64;
+    let col_step = (mw / 96).max(1);
+    let mut bottom = Vec::with_capacity(mw.min(96));
+    for mx in (0..mw).step_by(col_step) {
+        let mut count = 0usize;
+        let mut max_y = 0usize;
+        for my in 0..mh {
+            if bits[my * mw + mx] != 0 {
+                count += 1;
+                max_y = my;
+            }
+        }
+        // Exclude columns touching top/bottom mask borders so cropped FOV edges
+        // are never mistaken for the physical floor-contact line after downsampling.
+        if count >= 2 && max_y > 0 && max_y + 1 < mh {
+            bottom.push(((mx as f64 + 0.5) * scale_x, (max_y as f64 + 0.5) * scale_y));
+        }
+    }
+    Some((bits, bottom))
+}
+
+/// Decode compact JSON `glass_observation_v1` payload published by `PerceptionModule`.
+/// Rejects invalid schemas, zero/non-finite timestamps, and malformed RLE masks.
+pub fn decode_glass_observation_json(bytes: &[u8]) -> Option<DecodedGlassObs> {
+    let root: Value = serde_json::from_slice(bytes).ok()?;
+    if root.get("schema").and_then(Value::as_str)? != GLASS_OBSERVATION_SCHEMA {
+        return None;
+    }
+    let stamp_s = root.get("stamp_s").and_then(Value::as_f64)?;
+    if !stamp_s.is_finite() || stamp_s <= 0.0 {
+        return None;
+    }
+    let depth_stamp_s = root
+        .get("depth_stamp_s")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let source_generation = root
+        .get("source_generation")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let image_w = root.get("image_w").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok())?;
+    let image_h = root.get("image_h").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok())?;
+    if image_w < 3 || image_h < 3 {
+        return None;
+    }
+    let intrinsics = root.get("intrinsics").and_then(|intr| {
+        let w = intr.get("width")?.as_u64().and_then(|v| u32::try_from(v).ok())?;
+        let h = intr.get("height")?.as_u64().and_then(|v| u32::try_from(v).ok())?;
+        let fx = intr.get("fx")?.as_f64()?;
+        let fy = intr.get("fy")?.as_f64()?;
+        let cx = intr.get("cx")?.as_f64()?;
+        let cy = intr.get("cy")?.as_f64()?;
+        let depth_scale = intr
+            .get("depth_scale")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        let d = DepthIntrinsics {
+            width: w,
+            height: h,
+            fx,
+            fy,
+            cx,
+            cy,
+            depth_scale,
+        };
+        d.is_valid().then_some(d)
+    });
+    let max_w = image_w as f64;
+    let max_h = image_h as f64;
+    let mut instances = Vec::new();
+    if let Some(arr) = root.get("instances").and_then(Value::as_array) {
+        for item in arr.iter().take(MAX_SEMANTIC_MASKS) {
+            let label = item.get("label").and_then(Value::as_str).unwrap_or("");
+            if !is_glass_label(label) {
+                continue;
+            }
+            let Some(mask) = parse_bbox_entry(item, max_w, max_h) else {
+                continue;
+            };
+            let mask_w = item
+                .get("mask_w")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let mask_h = item
+                .get("mask_h")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let (mask_bits, bottom_edge_uv) = item
+                .get("mask_rle")
+                .and_then(Value::as_array)
+                .and_then(|runs| decode_rle_mask_and_contour(runs, mask_w, mask_h, max_w, max_h))
+                .unwrap_or_default();
+            let (mw, mh) = if mask_bits.is_empty() { (0, 0) } else { (mask_w, mask_h) };
+            instances.push(GlassInstanceObs {
+                mask,
+                bottom_edge_uv,
+                mask_w: mw,
+                mask_h: mh,
+                mask_bits,
+                is_real_prediction: true,
+            });
+        }
+    }
+    Some(DecodedGlassObs {
+        stamp_s,
+        depth_stamp_s,
+        source_generation,
+        image_w,
+        image_h,
+        intrinsics,
+        instances,
+    })
 }
 
 /// 2D glass instance bounding box from any upstream camera segmenter (e.g. Slim SAM3).
@@ -266,6 +595,17 @@ pub(crate) fn decode_glass_masks(
     default_glass_class_id: u32,
     camera: Option<&mut CameraModel2d>,
 ) -> Vec<GlassMask2d> {
+    decode_semantic_instances(img, default_glass_class_id, camera)
+        .into_iter()
+        .map(|inst| inst.mask)
+        .collect()
+}
+
+pub(crate) fn decode_semantic_instances(
+    img: &msg::SemanticImage,
+    default_glass_class_id: u32,
+    camera: Option<&mut CameraModel2d>,
+) -> Vec<GlassInstanceObs> {
     let w = img.width as usize;
     let h = img.height as usize;
     if w < 3 || h < 3 {
@@ -273,7 +613,7 @@ pub(crate) fn decode_glass_masks(
     }
     let max_w = w as f64;
     let max_h = h as f64;
-    let mut masks = Vec::new();
+    let mut instances = Vec::new();
     let mut glass_class_ids: Vec<u32> = Vec::new();
     if default_glass_class_id > 0 {
         glass_class_ids.push(default_glass_class_id);
@@ -308,17 +648,17 @@ pub(crate) fn decode_glass_masks(
             }
             if let Some(arr) = meta.get("glass_masks").and_then(Value::as_array) {
                 for item in arr {
-                    if masks.len() >= MAX_SEMANTIC_MASKS {
+                    if instances.len() >= MAX_SEMANTIC_MASKS {
                         break;
                     }
                     if let Some(m) = parse_bbox_entry(item, max_w, max_h) {
-                        masks.push(m);
+                        instances.push(GlassInstanceObs::from_mask(m));
                     }
                 }
             }
             if let Some(arr) = meta.get("detections").and_then(Value::as_array) {
                 for item in arr {
-                    if masks.len() >= MAX_SEMANTIC_MASKS {
+                    if instances.len() >= MAX_SEMANTIC_MASKS {
                         break;
                     }
                     let label = item
@@ -329,7 +669,7 @@ pub(crate) fn decode_glass_masks(
                         .unwrap_or("");
                     if is_glass_label(label) {
                         if let Some(m) = parse_bbox_entry(item, max_w, max_h) {
-                            masks.push(m);
+                            instances.push(GlassInstanceObs::from_mask(m));
                         }
                     }
                 }
@@ -358,23 +698,32 @@ pub(crate) fn decode_glass_masks(
         }
     }
 
-    if !masks.is_empty() || glass_class_ids.is_empty() {
-        return masks;
+    if !instances.is_empty() || glass_class_ids.is_empty() {
+        return instances;
     }
 
     let n_pix = w.saturating_mul(h);
     if img.class_ids.len() < n_pix {
-        return masks;
+        return instances;
     }
     let has_inst = img.instance_ids.len() >= n_pix;
     let has_valid = img.valid_mask.len() >= n_pix;
     let stride = if w >= 160 && h >= 120 { 2usize } else { 1usize };
-    // Map `(class_id, instance_id)` -> `(u_min, u_max, v_min, v_max, hit_count)`.
-    let mut boxes: HashMap<(u32, u32), (usize, usize, usize, usize, usize)> = HashMap::new();
+    struct BoxAcc {
+        u0: usize,
+        u1: usize,
+        v0: usize,
+        v1: usize,
+        count: usize,
+        bottom: Vec<(f64, f64)>,
+    }
+    let mut boxes: HashMap<(u32, u32), BoxAcc> = HashMap::new();
     // Without instance IDs, a single class box can bridge an open doorway.
     // Scan columns in order and retain separate runs for disconnected panes.
-    let mut entries = Vec::new();
+    let mut entries: Vec<BoxAcc> = Vec::new();
+    let mut col_bot: HashMap<(u32, u32), (usize, usize)> = HashMap::new();
     for u in (0..w).step_by(stride) {
+        col_bot.clear();
         for v in (0..h).step_by(stride) {
             let idx = v * w + u;
             if has_valid && img.valid_mask[idx] == 0 {
@@ -385,37 +734,84 @@ pub(crate) fn decode_glass_masks(
                 continue;
             }
             let inst = if has_inst { img.instance_ids[idx] } else { 0 };
+            col_bot
+                .entry((cid, inst))
+                .and_modify(|(c, vmax)| {
+                    *c += 1;
+                    *vmax = (*vmax).max(v);
+                })
+                .or_insert((1, v));
             boxes
                 .entry((cid, inst))
                 .and_modify(|b| {
-                    if inst == 0 && u > b.1 + stride {
-                        entries.push(*b);
-                        *b = (u, u, v, v, 1);
+                    if inst == 0 && u > b.u1 + stride {
+                        let prev = std::mem::replace(
+                            b,
+                            BoxAcc {
+                                u0: u,
+                                u1: u,
+                                v0: v,
+                                v1: v,
+                                count: 1,
+                                bottom: Vec::new(),
+                            },
+                        );
+                        entries.push(prev);
                         return;
                     }
-                    b.1 = u;
-                    b.2 = b.2.min(v);
-                    b.3 = b.3.max(v);
-                    b.4 += 1;
+                    b.u1 = u;
+                    b.v0 = b.v0.min(v);
+                    b.v1 = b.v1.max(v);
+                    b.count += 1;
                 })
-                .or_insert((u, u, v, v, 1));
+                .or_insert_with(|| BoxAcc {
+                    u0: u,
+                    u1: u,
+                    v0: v,
+                    v1: v,
+                    count: 1,
+                    bottom: Vec::new(),
+                });
+        }
+        for (key, (col_cnt, vmax)) in &col_bot {
+            if *col_cnt >= 2 && *vmax > 0 && *vmax + stride < h {
+                if let Some(b) = boxes.get_mut(key) {
+                    b.bottom.push((
+                        u as f64 + 0.5 * stride as f64,
+                        *vmax as f64 + 0.5 * stride as f64,
+                    ));
+                }
+            }
         }
     }
     entries.extend(boxes.into_values());
-    entries.sort_by(|a, b| b.4.cmp(&a.4));
-    for (u0, u1, v0, v1, count) in entries.into_iter().take(MAX_SEMANTIC_MASKS) {
-        if count < 12 {
+    entries.sort_by(|a, b| b.count.cmp(&a.count));
+    for acc in entries.into_iter().take(MAX_SEMANTIC_MASKS) {
+        if acc.count < 12 {
             continue;
         }
-        masks.push(GlassMask2d {
-            u_min: u0 as f64,
-            u_max: (u1 + stride).min(w) as f64,
-            v_min: v0 as f64,
-            v_max: (v1 + stride).min(h) as f64,
-            confidence: 0.90,
+        let bottom = if acc.bottom.len() > 96 {
+            let last = acc.bottom.len() - 1;
+            (0..96).map(|i| acc.bottom[(i * last) / 95]).collect()
+        } else {
+            acc.bottom
+        };
+        instances.push(GlassInstanceObs {
+            mask: GlassMask2d {
+                u_min: acc.u0 as f64,
+                u_max: (acc.u1 + stride).min(w) as f64,
+                v_min: acc.v0 as f64,
+                v_max: (acc.v1 + stride).min(h) as f64,
+                confidence: 0.90,
+            },
+            bottom_edge_uv: bottom,
+            mask_w: 0,
+            mask_h: 0,
+            mask_bits: Vec::new(),
+            is_real_prediction: false,
         });
     }
-    masks
+    instances
 }
 
 #[derive(Clone, Copy)]
@@ -438,9 +834,22 @@ struct TrackedGlassPlane {
     ground_z: f64,
     obs_count: u32,
     confirmed: bool,
+    frameless: bool,
+    left_confirmed_edge: bool,
+    right_confirmed_edge: bool,
+    first_obs_s: f64,
     last_obs_s: f64,
     expires_s: f64,
     points: Vec<[f64; 3]>,
+}
+
+#[derive(Clone, Copy)]
+struct DepthInteriorMetrics {
+    r_invalid_in: f64,
+    delta_r_invalid: f64,
+    r_far: f64,
+    r_on_plane: f64,
+    r_front: f64,
 }
 
 /// A close approach or a crossing of the infinite plane outside the observed
@@ -468,11 +877,14 @@ pub(crate) fn crosses_pane(
     along > lo && along < hi
 }
 
-/// Verified multi-view depth-free 3D glass plane detector (`GlassGuard`, arXiv:2610.02110).
+/// Verified multi-view depth-free 3D glass plane detector (`GlassGuard`, arXiv:2610.02110)
+/// extended with frameless floor-contact RGB-D+LiDAR fusion and `G ∧ T ∧ P` 3-tier gating.
 pub struct GlassGuardDetector {
     enabled: bool,
+    spec_intensity_min: f32,
     last_body: Option<[f64; 3]>,
     planes: Vec<TrackedGlassPlane>,
+    caution_zones: Vec<GlassCautionZone>,
     flat_points: Vec<[f64; 3]>,
     confirmed_total: u64,
     rev: u64,
@@ -483,8 +895,10 @@ impl Default for GlassGuardDetector {
     fn default() -> Self {
         Self {
             enabled: true,
+            spec_intensity_min: DEFAULT_SPEC_INTENSITY_MIN,
             last_body: None,
             planes: Vec::new(),
+            caution_zones: Vec::new(),
             flat_points: Vec::new(),
             confirmed_total: 0,
             rev: 0,
@@ -505,10 +919,14 @@ impl GlassGuardDetector {
     const MIN_PROJECTIVE_IOU: f64 = 0.72;
     const MIN_ANCHOR_Z_SPAN_M: f64 = 0.18;
     const MIN_CONFIRM_OBS: u32 = 2;
+    const MIN_FRAMELESS_CONFIRM_OBS: u32 = 3;
+    const MIN_FRAMELESS_SPAN_S: f64 = 0.20;
     const MIN_VIEW_GAP_S: f64 = 0.08;
     const TENTATIVE_TTL_S: f64 = 1.5;
     const CONFIRMED_TTL_S: f64 = 25.0;
+    const CAUTION_TTL_S: f64 = 1.2;
     const MAX_PLANES: usize = 12;
+    const MAX_CAUTION_ZONES: usize = 8;
 
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
@@ -517,8 +935,15 @@ impl GlassGuardDetector {
         }
     }
 
+    pub fn set_spec_intensity_min(&mut self, threshold: f32) {
+        if threshold.is_finite() && threshold > 0.0 {
+            self.spec_intensity_min = threshold.clamp(1.0, 65535.0);
+        }
+    }
+
     pub fn clear(&mut self) {
         self.last_body = None;
+        self.caution_zones.clear();
         if !self.planes.is_empty() || !self.flat_points.is_empty() {
             self.planes.clear();
             self.flat_points.clear();
@@ -529,6 +954,21 @@ impl GlassGuardDetector {
     #[inline]
     pub fn points(&self) -> &[[f64; 3]] {
         &self.flat_points
+    }
+
+    #[inline]
+    pub fn caution_zones(&self) -> &[GlassCautionZone] {
+        &self.caution_zones
+    }
+
+    #[inline]
+    pub fn caution_speed_cap_mps(
+        &self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        mono_s: f64,
+    ) -> Option<f64> {
+        caution_speed_cap_for_zones(&self.caution_zones, robot_pos, robot_yaw, mono_s)
     }
 
     #[inline]
@@ -546,9 +986,9 @@ impl GlassGuardDetector {
         self.confirmed_total
     }
 
-    /// Prune expired or robot-traversed glass planes without requiring a new semantic frame.
+    /// Prune expired or robot-traversed glass planes and caution zones without a new semantic frame.
     pub fn prune(&mut self, robot_pos: [f64; 3], mono_s: f64) -> bool {
-        if !self.enabled || self.planes.is_empty() || !mono_s.is_finite() {
+        if !self.enabled || (self.planes.is_empty() && self.caution_zones.is_empty()) || !mono_s.is_finite() {
             return false;
         }
         if self.prune_expired_and_traversed(robot_pos, mono_s) {
@@ -574,6 +1014,38 @@ impl GlassGuardDetector {
         point_stride: usize,
         mono_s: f64,
     ) -> bool {
+        let obs: Vec<GlassInstanceObs> = masks.iter().copied().map(GlassInstanceObs::from_mask).collect();
+        self.ingest_observations_and_scan(
+            robot_pos,
+            robot_yaw,
+            ground_z,
+            camera,
+            &obs,
+            scan_points,
+            point_stride,
+            None,
+            None,
+            mono_s,
+        )
+    }
+
+    /// Ingest rich 2D glass observations (bbox + optional bottom-edge contour & RLE mask) with
+    /// live LiDAR points, optional true-intensity `scan_xyzi` (`P_lidar`), and optional raw
+    /// `DepthFrame` (`DepthGlassContext`) for frameless RGB-D+LiDAR verification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_observations_and_scan(
+        &mut self,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        ground_z: f64,
+        camera: &CameraModel2d,
+        instances: &[GlassInstanceObs],
+        scan_points: &[f32],
+        point_stride: usize,
+        scan_xyzi: Option<&[[f32; 4]]>,
+        depth_ctx: Option<DepthGlassContext<'_>>,
+        mono_s: f64,
+    ) -> bool {
         if !self.enabled
             || !mono_s.is_finite()
             || !robot_pos[0].is_finite()
@@ -585,7 +1057,7 @@ impl GlassGuardDetector {
         }
 
         let mut changed = self.prune_expired_and_traversed(robot_pos, mono_s);
-        if masks.is_empty() || scan_points.len() < point_stride {
+        if instances.is_empty() || (scan_points.len() < point_stride && depth_ctx.is_none()) {
             if changed {
                 self.rebuild_flat();
                 self.rev = self.rev.wrapping_add(1);
@@ -626,23 +1098,29 @@ impl GlassGuardDetector {
             });
         }
 
-        if self.proj_scratch.is_empty() {
+        let has_contours = instances.iter().any(|inst| inst.bottom_edge_uv.len() >= 6);
+        if self.proj_scratch.is_empty() && !has_contours {
             if changed {
                 self.rebuild_flat();
                 self.rev = self.rev.wrapping_add(1);
             }
             return changed;
         }
+        let need_ground = has_contours || scan_xyzi.is_some();
+        let ground_plane = need_ground
+            .then(|| fit_local_ground_plane(scan_points, point_stride, robot_pos, ground_z));
 
-        // 2. For each 2D glass mask, derive a depth-free 3D plane hypothesis from LiDAR vertical
-        //    frame/jamb clusters and run 2D projective + penetration consistency verification.
-        // Pixel gates are calibrated at 640 x 480. Semantic images can be
-        // downsampled independently of the RGB-D camera.
+        // 2. For each 2D glass instance, solve 3D plane geometry (framed jambs first, else
+        //    frameless floor-contact solver), verify transparency `T`, and gate by `G ∧ T ∧ P`.
         let sx = camera.width / 640.0;
         let sy = camera.height / 480.0;
         let v_pad = 12.0 * sy;
-        let mut accepted: Vec<([f64; 2], [f64; 2])> = Vec::new();
-        for mask in masks {
+        // (p0, p1, frameless, left_confirmed_edge, right_confirmed_edge)
+        let mut accepted: Vec<([f64; 2], [f64; 2], bool, bool, bool)> = Vec::new();
+        let mut cautions: Vec<([f64; 2], [f64; 2])> = Vec::new();
+
+        for inst in instances {
+            let mask = inst.mask;
             if !mask.confidence.is_finite() || mask.confidence < Self::MIN_CONFIDENCE {
                 continue;
             }
@@ -657,65 +1135,139 @@ impl GlassGuardDetector {
             }
             if u0 == 0.0 || u1 == camera.width {
                 self.refresh_cropped(
-                    robot_pos, robot_yaw, ground_z, camera, [u0, u1, v0, v1], mono_s,
+                    robot_pos,
+                    robot_yaw,
+                    ground_z,
+                    camera,
+                    inst,
+                    [u0, u1, v0, v1],
+                    depth_ctx,
+                    mono_s,
                 );
             }
             let border_px = (0.11 * mw).clamp(10.0 * sx, 34.0 * sx);
-            let Some(p_left) = self.extract_edge_anchor(u0, border_px, v0 - v_pad, v1 + v_pad) else {
-                continue;
-            };
-            let Some(p_right) = self.extract_edge_anchor(u1, border_px, v0 - v_pad, v1 + v_pad)
-            else {
-                continue;
-            };
-            let dx = p_right[0] - p_left[0];
-            let dy = p_right[1] - p_left[1];
-            let span = dx.hypot(dy);
-            if !(Self::MIN_SPAN_M..=Self::MAX_SPAN_M).contains(&span) {
+            let p_left_jamb = self.extract_edge_anchor(u0, border_px, v0 - v_pad, v1 + v_pad);
+            let p_right_jamb = self.extract_edge_anchor(u1, border_px, v0 - v_pad, v1 + v_pad);
+
+            if let (Some(p_left), Some(p_right)) = (p_left_jamb, p_right_jamb) {
+                // Tier 1: Framed jamb-anchored geometry (`G_jamb ∧ T`).
+                if !self.check_framed_pair(
+                    p_left, p_right, u0, u1, v0, v1, ground_z, robot_pos, robot_yaw, camera, inst,
+                    depth_ctx,
+                ) {
+                    continue;
+                }
+                if inst.is_real_prediction {
+                    // On real detections, two jambs + behind wall match an open doorway too;
+                    // require an independent in-plane LiDAR cue before locking a 25 s hard wall.
+                    let gp = ground_plane.unwrap_or(([0.0, 0.0, 1.0], -ground_z, false));
+                    let has_pos_cue = scan_xyzi.is_some_and(|xyzi| {
+                        has_coplanar_positive_lidar_cue(
+                            p_left,
+                            p_right,
+                            gp,
+                            xyzi,
+                            self.spec_intensity_min,
+                        )
+                    });
+                    if has_pos_cue {
+                        accepted.push((p_left, p_right, false, true, true));
+                    } else {
+                        cautions.push((p_left, p_right));
+                    }
+                } else {
+                    accepted.push((p_left, p_right, false, true, true));
+                }
                 continue;
             }
-            // Reject pathological near-foreground-to-distant-wall pairings by checking 2D
-            // reprojection IoU and incidence angle.
-            let Some((ul_p, _, zl)) =
-                camera.project_world([p_left[0], p_left[1], ground_z + 0.55], robot_pos, robot_yaw)
-            else {
+
+            // Frameless / partially framed floor-contact 3D plane solver.
+            let Some(gp) = ground_plane else {
                 continue;
             };
-            let Some((ur_p, _, zr)) = camera.project_world(
-                [p_right[0], p_right[1], ground_z + 0.55],
+            if inst.bottom_edge_uv.len() < 6 {
+                continue;
+            }
+            let Some((mut p_left, mut p_right)) = fit_frameless_floor_segment(
+                &inst.bottom_edge_uv,
+                camera,
                 robot_pos,
                 robot_yaw,
+                (gp.0, gp.1),
+                depth_ctx,
             ) else {
                 continue;
             };
-            let p_lo = ul_p.min(ur_p).clamp(0.0, camera.width);
-            let p_hi = ul_p.max(ur_p).clamp(0.0, camera.width);
-            let inter = (p_hi.min(u1) - p_lo.max(u0)).max(0.0);
-            let union = (p_hi.max(u1) - p_lo.min(u0)).max(1e-6);
-            if inter / union < Self::MIN_PROJECTIVE_IOU {
+            let mut left_edge = false;
+            let mut right_edge = false;
+            let fdx = p_right[0] - p_left[0];
+            let fdy = p_right[1] - p_left[1];
+            let flen = fdx.hypot(fdy).max(1e-6);
+            let fnx = -fdy / flen;
+            let fny = fdx / flen;
+            if let Some(jl) = p_left_jamb {
+                if ((jl[0] - p_left[0]) * fnx + (jl[1] - p_left[1]) * fny).abs() <= 0.15 {
+                    p_left = jl;
+                    left_edge = true;
+                }
+            }
+            if let Some(jr) = p_right_jamb {
+                if ((jr[0] - p_left[0]) * fnx + (jr[1] - p_left[1]) * fny).abs() <= 0.15 {
+                    p_right = jr;
+                    right_edge = true;
+                }
+            }
+            // Confirm a non-jamb edge only when clearly inside the image FOV (never FOV-clipped).
+            if u0 <= 4.0 {
+                left_edge = false;
+            }
+            if u1 >= camera.width - 4.0 {
+                right_edge = false;
+            }
+            if !self.check_reprojection_bounds(p_left, p_right, u0, u1, ground_z, robot_pos, robot_yaw, camera) {
                 continue;
             }
-            let max_z = zl.max(zr);
-            if max_z > Self::MAX_ANCHOR_RANGE_M || span > 1.35 * max_z + 0.80 {
+            if !self.verify_interior_transparent_ext(
+                p_left, p_right, u0, u1, v0, v1, robot_pos, robot_yaw, camera, inst, depth_ctx,
+            ) {
                 continue;
             }
-            // Reject hallucinated masks in open corridors that merely pair two featureless
-            // parallel corridor side walls with zero 3D jamb/mullion/corner discontinuity.
-            let left_smooth_wall = self.is_continuous_side_wall(p_left, p_right);
-            let right_smooth_wall = self.is_continuous_side_wall(p_right, p_left);
-            if left_smooth_wall && right_smooth_wall {
-                continue;
+            // Independent in-plane positive cue `P`: coplanar specular glint or narrow raised rail.
+            // Structural jambs refine endpoints (`G`) but do not independently prove closed glass.
+            let has_pos_cue = scan_xyzi.is_some_and(|xyzi| {
+                has_coplanar_positive_lidar_cue(
+                    p_left,
+                    p_right,
+                    gp,
+                    xyzi,
+                    self.spec_intensity_min,
+                )
+            });
+            if has_pos_cue {
+                accepted.push((p_left, p_right, true, left_edge, right_edge));
+            } else {
+                // `G ∧ T` without `P` (possible open doorway or 100% zero-return frameless AR glass):
+                // emit short-term caution speed cap only, NEVER a 25 s hard wall.
+                cautions.push((p_left, p_right));
             }
-            if !self.verify_interior_transparent(p_left, p_right, u0, u1, v0, v1, robot_pos) {
-                continue;
-            }
-            accepted.push((p_left, p_right));
         }
 
-        for (p0, p1) in accepted {
-            if self.consolidate_plane(p0, p1, ground_z, mono_s) {
+        for (p0, p1, frameless, left_edge, right_edge) in accepted {
+            let (pts_changed, confirmed) = self.consolidate_plane_ext(
+                p0, p1, ground_z, mono_s, frameless, left_edge, right_edge,
+            );
+            if pts_changed {
                 changed = true;
             }
+            if confirmed {
+                self.clear_caution_for_plane(p0, p1, ground_z);
+            } else {
+                // Keep speed-cap protection active while tentative candidates await confirmation.
+                self.record_caution_zone(p0, p1, ground_z, mono_s);
+            }
+        }
+        for (p0, p1) in cautions {
+            self.record_caution_zone(p0, p1, ground_z, mono_s);
         }
 
         if changed {
@@ -725,15 +1277,88 @@ impl GlassGuardDetector {
         changed
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn check_reprojection_bounds(
+        &self,
+        p_left: [f64; 2],
+        p_right: [f64; 2],
+        u0: f64,
+        u1: f64,
+        ground_z: f64,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        camera: &CameraModel2d,
+    ) -> bool {
+        let span = (p_right[0] - p_left[0]).hypot(p_right[1] - p_left[1]);
+        if !(Self::MIN_SPAN_M..=Self::MAX_SPAN_M).contains(&span) {
+            return false;
+        }
+        let Some((ul_p, _, zl)) =
+            camera.project_world([p_left[0], p_left[1], ground_z + 0.55], robot_pos, robot_yaw)
+        else {
+            return false;
+        };
+        let Some((ur_p, _, zr)) =
+            camera.project_world([p_right[0], p_right[1], ground_z + 0.55], robot_pos, robot_yaw)
+        else {
+            return false;
+        };
+        let p_lo = ul_p.min(ur_p).clamp(0.0, camera.width);
+        let p_hi = ul_p.max(ur_p).clamp(0.0, camera.width);
+        let inter = (p_hi.min(u1) - p_lo.max(u0)).max(0.0);
+        let union = (p_hi.max(u1) - p_lo.min(u0)).max(1e-6);
+        if inter / union < Self::MIN_PROJECTIVE_IOU {
+            return false;
+        }
+        let max_z = zl.max(zr);
+        max_z <= Self::MAX_ANCHOR_RANGE_M && span <= 1.35 * max_z + 0.80
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_framed_pair(
+        &self,
+        p_left: [f64; 2],
+        p_right: [f64; 2],
+        u0: f64,
+        u1: f64,
+        v0: f64,
+        v1: f64,
+        ground_z: f64,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        camera: &CameraModel2d,
+        inst: &GlassInstanceObs,
+        depth_ctx: Option<DepthGlassContext<'_>>,
+    ) -> bool {
+        if !self.check_reprojection_bounds(
+            p_left, p_right, u0, u1, ground_z, robot_pos, robot_yaw, camera,
+        ) {
+            return false;
+        }
+        // Reject hallucinated masks in open corridors that merely pair two featureless
+        // parallel corridor side walls with zero 3D jamb/mullion/corner discontinuity.
+        let left_smooth_wall = self.is_continuous_side_wall(p_left, p_right);
+        let right_smooth_wall = self.is_continuous_side_wall(p_right, p_left);
+        if left_smooth_wall && right_smooth_wall {
+            return false;
+        }
+        self.verify_interior_transparent_ext(
+            p_left, p_right, u0, u1, v0, v1, robot_pos, robot_yaw, camera, inst, depth_ctx,
+        )
+    }
+
     // At close range the jambs leave the image before the pane does. Only
     // refresh existing geometry when its visible span and transmitted rays agree.
+    #[allow(clippy::too_many_arguments)]
     fn refresh_cropped(
         &mut self,
         robot_pos: [f64; 3],
         robot_yaw: f64,
         ground_z: f64,
         camera: &CameraModel2d,
+        inst: &GlassInstanceObs,
         [u0, u1, v0, v1]: [f64; 4],
+        depth_ctx: Option<DepthGlassContext<'_>>,
         mono_s: f64,
     ) {
         for i in 0..self.planes.len() {
@@ -753,7 +1378,9 @@ impl GlassGuardDetector {
             let overlap = hi.min(u1) - lo.max(u0);
             let union = hi.max(u1) - lo.min(u0);
             if overlap >= Self::MIN_PROJECTIVE_IOU * union
-                && self.verify_interior_transparent(p.p0, p.p1, u0, u1, v0, v1, robot_pos)
+                && self.verify_interior_transparent_ext(
+                    p.p0, p.p1, u0, u1, v0, v1, robot_pos, robot_yaw, camera, inst, depth_ctx,
+                )
             {
                 self.planes[i].expires_s = mono_s + Self::CONFIRMED_TTL_S;
             }
@@ -856,11 +1483,11 @@ impl GlassGuardDetector {
         front_wall >= 2 && back_wall >= 2
     }
 
-    /// Verify LiDAR rays through the mask interior match transparent glass (behind-plane
-    /// transmission with sparse/zero on-plane returns), rejecting solid walls and empty
-    /// max-range corridor air.
+    /// Verify LiDAR rays + optional raw RGB-D depth through the mask interior match transparent
+    /// glass (rejecting opaque walls, matte-black LiDAR-visible walls, foreground occluders,
+    /// whole-frame sunlight dropout, and empty corridor air).
     #[allow(clippy::too_many_arguments)]
-    fn verify_interior_transparent(
+    fn verify_interior_transparent_ext(
         &self,
         p0: [f64; 2],
         p1: [f64; 2],
@@ -869,6 +1496,10 @@ impl GlassGuardDetector {
         v0: f64,
         v1: f64,
         robot_pos: [f64; 3],
+        robot_yaw: f64,
+        camera: &CameraModel2d,
+        inst: &GlassInstanceObs,
+        depth_ctx: Option<DepthGlassContext<'_>>,
     ) -> bool {
         let dx = p1[0] - p0[0];
         let dy = p1[1] - p0[1];
@@ -912,16 +1543,36 @@ impl GlassGuardDetector {
             }
         }
 
-        // Reject if blocked by a closer foreground obstacle or if the surface itself is opaque
-        // (dense LiDAR hits across >= 4 horizontal interior sectors -> normal solid wall/poster).
+        // Reject if blocked by a closer foreground obstacle or if LiDAR sees a solid opaque surface
+        // (including matte black walls that drop out in RGB-D IR but reflect LiDAR across >= 4 bins).
         if front_hits >= 4 || (on_plane_bins.count_ones() >= 4 && on_plane_hits >= 8) {
             return false;
         }
-        // Require verified LiDAR transmission behind the transparent pane (excludes empty
-        // max-range corridor air where no structure exists behind a hallucinated mask).
+        let depth_m = depth_ctx.and_then(|dctx| {
+            evaluate_depth_interior(
+                p0, nx, ny, u0, u1, v0, v1, robot_pos, robot_yaw, camera, inst, dctx,
+            )
+        });
+        if let Some(dm) = depth_m {
+            // Solid/opaque surface in RGB-D depth or foreground occluder -> reject unconditionally.
+            if dm.r_on_plane >= 0.30 || dm.r_front >= 0.35 {
+                return false;
+            }
+            if behind_hits >= 2 || dm.r_far >= 0.22 {
+                return true;
+            }
+            // Selective interior depth dropout relative to exterior ring (rejects whole-frame
+            // sunlight dropout where exterior ring is also invalid -> delta_r_invalid ~ 0).
+            return dm.delta_r_invalid >= 0.35
+                && dm.r_invalid_in >= 0.55
+                && dm.r_on_plane <= 0.10
+                && on_plane_bins.count_ones() <= 2;
+        }
+        // Without raw depth frame, require verified LiDAR transmission behind the transparent pane.
         behind_hits >= 2
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn consolidate_plane(
         &mut self,
         p0: [f64; 2],
@@ -929,11 +1580,26 @@ impl GlassGuardDetector {
         ground_z: f64,
         mono_s: f64,
     ) -> bool {
+        self.consolidate_plane_ext(p0, p1, ground_z, mono_s, false, true, true).0
+    }
+
+    /// Returns `(confirmed_points_changed, is_confirmed)`.
+    #[allow(clippy::too_many_arguments)]
+    fn consolidate_plane_ext(
+        &mut self,
+        p0: [f64; 2],
+        p1: [f64; 2],
+        ground_z: f64,
+        mono_s: f64,
+        frameless: bool,
+        left_confirmed_edge: bool,
+        right_confirmed_edge: bool,
+    ) -> (bool, bool) {
         let dx = p1[0] - p0[0];
         let dy = p1[1] - p0[1];
         let len = dx.hypot(dy);
         if len < Self::MIN_SPAN_M {
-            return false;
+            return (false, false);
         }
         let tx = dx / len;
         let ty = dy / len;
@@ -944,14 +1610,18 @@ impl GlassGuardDetector {
             if (ground_z - pl.ground_z).abs() > 0.80 {
                 continue;
             }
-            let dot = (pl.tx * tx + pl.ty * ty).abs();
-            if dot < 0.90 {
+            let dot_signed = pl.tx * tx + pl.ty * ty;
+            let dot = dot_signed.abs();
+            let strict_frameless = frameless && pl.frameless;
+            let min_dot = if strict_frameless { 0.996 } else { 0.90 };
+            if dot < min_dot {
                 continue;
             }
             let pl_nx = -pl.ty;
             let pl_ny = pl.tx;
             let perp = ((mid[0] - pl.p0[0]) * pl_nx + (mid[1] - pl.p0[1]) * pl_ny).abs();
-            if perp > 0.35 {
+            let max_perp = if strict_frameless { 0.08 } else { 0.35 };
+            if perp > max_perp {
                 continue;
             }
             let s0 = (p0[0] - pl.p0[0]) * pl.tx + (p0[1] - pl.p0[1]) * pl.ty;
@@ -972,6 +1642,15 @@ impl GlassGuardDetector {
                 pl.obs_count = pl.obs_count.saturating_add(1);
                 pl.last_obs_s = mono_s;
             }
+            if !frameless {
+                pl.frameless = false;
+            }
+            let (l_edge, r_edge) = if dot_signed >= 0.0 {
+                (left_confirmed_edge, right_confirmed_edge)
+            } else {
+                (right_confirmed_edge, left_confirmed_edge)
+            };
+
             // Gently refine endpoints within `MAX_SPAN_M` so noisy jambs cannot creep across doors.
             let prev_len = pl.len_m;
             let prev_gz = pl.ground_z;
@@ -985,9 +1664,27 @@ impl GlassGuardDetector {
                 new_lo += excess * (lo_grow / total_grow);
                 new_hi -= excess * (hi_grow / total_grow);
             }
+            // Bind edge-confirmation flags to the observation that owns each endpoint.
+            let new_left_edge = if new_lo < -0.02 {
+                l_edge
+            } else if lo <= 0.02 {
+                pl.left_confirmed_edge || l_edge
+            } else {
+                pl.left_confirmed_edge
+            };
+            let new_right_edge = if new_hi > prev_len + 0.02 {
+                r_edge
+            } else if hi >= prev_len - 0.02 {
+                pl.right_confirmed_edge || r_edge
+            } else {
+                pl.right_confirmed_edge
+            };
             let geom_changed = new_lo.abs() > 0.02
                 || (new_hi - prev_len).abs() > 0.02
-                || (ground_z - prev_gz).abs() > 0.03;
+                || (ground_z - prev_gz).abs() > 0.03
+                || (pl.left_confirmed_edge, pl.right_confirmed_edge) != (new_left_edge, new_right_edge);
+            pl.left_confirmed_edge = new_left_edge;
+            pl.right_confirmed_edge = new_right_edge;
             if geom_changed {
                 let base = pl.p0;
                 pl.p0 = [base[0] + new_lo * pl.tx, base[1] + new_lo * pl.ty];
@@ -997,21 +1694,35 @@ impl GlassGuardDetector {
             }
 
             let was_confirmed = pl.confirmed;
-            if pl.obs_count >= Self::MIN_CONFIRM_OBS {
+            let ready_to_confirm = if pl.frameless {
+                pl.obs_count >= Self::MIN_FRAMELESS_CONFIRM_OBS
+                    && (mono_s - pl.first_obs_s) >= Self::MIN_FRAMELESS_SPAN_S - 1e-6
+            } else {
+                pl.obs_count >= Self::MIN_CONFIRM_OBS
+            };
+            if ready_to_confirm {
                 pl.confirmed = true;
                 pl.expires_s = mono_s + Self::CONFIRMED_TTL_S;
                 if !was_confirmed || geom_changed {
-                    pl.points =
-                        sample_glass_segment(pl.p0, pl.p1, pl.tx, pl.ty, pl.len_m, pl.ground_z);
+                    pl.points = sample_glass_segment(
+                        pl.p0,
+                        pl.p1,
+                        pl.tx,
+                        pl.ty,
+                        pl.len_m,
+                        pl.ground_z,
+                        pl.left_confirmed_edge,
+                        pl.right_confirmed_edge,
+                    );
                     if !was_confirmed {
                         self.confirmed_total = self.confirmed_total.saturating_add(1);
                     }
-                    return true;
+                    return (true, true);
                 }
-                return false;
+                return (false, true);
             }
             pl.expires_s = mono_s + Self::TENTATIVE_TTL_S;
-            return false;
+            return (false, false);
         }
 
         let mut evicted_confirmed = false;
@@ -1038,15 +1749,91 @@ impl GlassGuardDetector {
             ground_z,
             obs_count: 1,
             confirmed: false,
+            frameless,
+            left_confirmed_edge,
+            right_confirmed_edge,
+            first_obs_s: mono_s,
             last_obs_s: mono_s,
             expires_s: mono_s + Self::TENTATIVE_TTL_S,
             points: Vec::new(),
         });
-        evicted_confirmed
+        (evicted_confirmed, false)
     }
 
-    /// Prune expired planes and any stale hypothesis contradicted by verified robot traversal
-    /// (free-space floor-conflict pruning).
+    fn clear_caution_for_plane(&mut self, p0: [f64; 2], p1: [f64; 2], ground_z: f64) {
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let len = dx.hypot(dy);
+        if len < 1e-6 {
+            return;
+        }
+        let tx = dx / len;
+        let ty = dy / len;
+        self.caution_zones.retain(|z| {
+            if (ground_z - z.ground_z).abs() > 0.80 || (z.tx * tx + z.ty * ty).abs() < 0.90 {
+                return true;
+            }
+            let zmid = [0.5 * (z.p0[0] + z.p1[0]), 0.5 * (z.p0[1] + z.p1[1])];
+            let perp = ((zmid[0] - p0[0]) * (-ty) + (zmid[1] - p0[1]) * tx).abs();
+            if perp > 0.35 {
+                return true;
+            }
+            let s0 = (z.p0[0] - p0[0]) * tx + (z.p0[1] - p0[1]) * ty;
+            let s1 = (z.p1[0] - p0[0]) * tx + (z.p1[1] - p0[1]) * ty;
+            s0.max(s1) < 0.0 || s0.min(s1) > len
+        });
+    }
+
+    fn record_caution_zone(&mut self, p0: [f64; 2], p1: [f64; 2], ground_z: f64, mono_s: f64) {
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let len = dx.hypot(dy);
+        if len < Self::MIN_SPAN_M {
+            return;
+        }
+        let tx = dx / len;
+        let ty = dy / len;
+        let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
+        for z in &mut self.caution_zones {
+            if (ground_z - z.ground_z).abs() > 0.80 {
+                continue;
+            }
+            if (z.tx * tx + z.ty * ty).abs() < 0.90 {
+                continue;
+            }
+            let perp = ((mid[0] - z.p0[0]) * (-z.ty) + (mid[1] - z.p0[1]) * z.tx).abs();
+            if perp > 0.30 {
+                continue;
+            }
+            let s0 = (p0[0] - z.p0[0]) * z.tx + (p0[1] - z.p0[1]) * z.ty;
+            let s1 = (p1[0] - z.p0[0]) * z.tx + (p1[1] - z.p0[1]) * z.ty;
+            if s0.max(s1) < 0.0 || s0.min(s1) > z.len_m {
+                continue;
+            }
+            z.p0 = p0;
+            z.p1 = p1;
+            z.tx = tx;
+            z.ty = ty;
+            z.len_m = len;
+            z.ground_z = ground_z;
+            z.expires_s = mono_s + Self::CAUTION_TTL_S;
+            return;
+        }
+        if self.caution_zones.len() >= Self::MAX_CAUTION_ZONES {
+            self.caution_zones.remove(0);
+        }
+        self.caution_zones.push(GlassCautionZone {
+            p0,
+            p1,
+            tx,
+            ty,
+            len_m: len,
+            ground_z,
+            expires_s: mono_s + Self::CAUTION_TTL_S,
+        });
+    }
+
+    /// Prune expired planes and caution zones, plus any hypothesis contradicted by robot traversal.
     fn prune_expired_and_traversed(&mut self, robot_pos: [f64; 3], mono_s: f64) -> bool {
         let previous = self.last_body.replace(robot_pos);
         let before_conf = self.active_plane_count();
@@ -1055,6 +1842,14 @@ impl GlassGuardDetector {
                 crosses_pane(
                     from, robot_pos, pl.p0, [pl.tx, pl.ty],
                     [0.12, pl.len_m - 0.12], [pl.ground_z - 0.45, pl.ground_z + 1.35],
+                )
+            })
+        });
+        self.caution_zones.retain(|z| {
+            mono_s <= z.expires_s && !previous.is_some_and(|from| {
+                crosses_pane(
+                    from, robot_pos, z.p0, [z.tx, z.ty],
+                    [0.05, (z.len_m - 0.05).max(0.05)], [z.ground_z - 0.45, z.ground_z + 1.35],
                 )
             })
         });
@@ -1071,6 +1866,440 @@ impl GlassGuardDetector {
     }
 }
 
+fn solve_ground_ls(pts: &[[f64; 3]]) -> Option<([f64; 3], f64, f64)> {
+    let n = pts.len();
+    if n < 12 {
+        return None;
+    }
+    let inv_n = 1.0 / n as f64;
+    let (mut sx, mut sy, mut sz) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for &[x, y, z] in pts {
+        sx += x;
+        sy += y;
+        sz += z;
+    }
+    let (mx, my, mz) = (sx * inv_n, sy * inv_n, sz * inv_n);
+    let (mut sxx, mut sxy, mut syy, mut sxz, mut syz) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for &[x, y, z] in pts {
+        let dx = x - mx;
+        let dy = y - my;
+        let dz = z - mz;
+        sxx += dx * dx;
+        sxy += dx * dy;
+        syy += dy * dy;
+        sxz += dx * dz;
+        syz += dy * dz;
+    }
+    let det = sxx * syy - sxy * sxy;
+    if det <= 1e-3 {
+        return None;
+    }
+    let a = (syy * sxz - sxy * syz) / det;
+    let b = (sxx * syz - sxy * sxz) / det;
+    let inv_norm = 1.0 / (a * a + b * b + 1.0).sqrt();
+    let ng = [-a * inv_norm, -b * inv_norm, inv_norm];
+    if ng[2] < 0.85 {
+        return None;
+    }
+    let dg = -(ng[0] * mx + ng[1] * my + ng[2] * mz);
+    let mut err2 = 0.0_f64;
+    for &[x, y, z] in pts {
+        let r = ng[0] * x + ng[1] * y + ng[2] * z + dg;
+        err2 += r * r;
+    }
+    Some((ng, dg, (err2 * inv_n).sqrt()))
+}
+
+/// Fit local observed LiDAR ground plane `n_g · X + d_g = 0` (`n_g[2] > 0`) near the robot with
+/// 1-pass residual outlier rejection so low thresholds/curbs cannot bias the floor fit.
+/// Returns `(ng, dg, fitted_from_lidar)`.
+fn fit_local_ground_plane(
+    scan_points: &[f32],
+    point_stride: usize,
+    robot_pos: [f64; 3],
+    ground_z: f64,
+) -> ([f64; 3], f64, bool) {
+    let fallback = ([0.0, 0.0, 1.0], -ground_z, false);
+    if point_stride < 3 {
+        return fallback;
+    }
+    let mut cands: Vec<[f64; 3]> = Vec::new();
+    for chunk in scan_points.chunks_exact(point_stride) {
+        let (wx, wy, wz) = (chunk[0] as f64, chunk[1] as f64, chunk[2] as f64);
+        if !(wx.is_finite() && wy.is_finite() && wz.is_finite()) {
+            continue;
+        }
+        if (wz - ground_z).abs() <= 0.25
+            && (wx - robot_pos[0]).hypot(wy - robot_pos[1]) <= 5.5
+        {
+            cands.push([wx, wy, wz]);
+        }
+    }
+    let Some((ng0, dg0, _)) = solve_ground_ls(&cands) else {
+        return fallback;
+    };
+    let inliers: Vec<[f64; 3]> = cands
+        .into_iter()
+        .filter(|&[x, y, z]| (ng0[0] * x + ng0[1] * y + ng0[2] * z + dg0).abs() <= 0.05)
+        .collect();
+    let Some((ng, dg, rms)) = solve_ground_ls(&inliers) else {
+        return fallback;
+    };
+    if rms > 0.045 {
+        return fallback;
+    }
+    (ng, dg, true)
+}
+
+/// Fit a vertical frameless glass segment in XY by intersecting bottom-edge contour rays with
+/// the local LiDAR ground plane, filtering cropped borders and foreground depth occluders,
+/// and running 2D RANSAC + PCA line refinement.
+fn fit_frameless_floor_segment(
+    bottom_edge_uv: &[(f64, f64)],
+    camera: &CameraModel2d,
+    robot_pos: [f64; 3],
+    robot_yaw: f64,
+    (ng, dg): ([f64; 3], f64),
+    depth_ctx: Option<DepthGlassContext<'_>>,
+) -> Option<([f64; 2], [f64; 2])> {
+    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(bottom_edge_uv.len());
+    for &(u, v) in bottom_edge_uv {
+        // Cropped bottom image border is not the physical floor-contact line.
+        if v >= camera.height - 4.0 || v <= 4.0 {
+            continue;
+        }
+        let Some((orig, dir)) = camera.unproject_ray_world(u, v, robot_pos, robot_yaw) else {
+            continue;
+        };
+        let denom = ng[0] * dir[0] + ng[1] * dir[1] + ng[2] * dir[2];
+        if denom >= -0.04 {
+            continue;
+        }
+        let t = -(ng[0] * orig[0] + ng[1] * orig[1] + ng[2] * orig[2] + dg) / denom;
+        if !(GlassGuardDetector::MIN_RANGE_M..=GlassGuardDetector::MAX_ANCHOR_RANGE_M).contains(&t) {
+            continue;
+        }
+        let hit = [
+            orig[0] + t * dir[0],
+            orig[1] + t * dir[1],
+            orig[2] + t * dir[2],
+        ];
+        // Exclude bottom contour pixels occluded by a closer foreground object in raw RGB-D depth.
+        if let Some(dctx) = depth_ctx {
+            if let Some((_, _, z_exp)) = camera.project_world(hit, robot_pos, robot_yaw) {
+                let du = ((u * dctx.frame.width as f64 / camera.width).floor() as isize)
+                    .clamp(0, dctx.frame.width.saturating_sub(1) as isize)
+                    as usize;
+                let dv = (((v - 3.0).max(0.0) * dctx.frame.height as f64 / camera.height).floor()
+                    as isize)
+                    .clamp(0, dctx.frame.height.saturating_sub(1) as isize)
+                    as usize;
+                if let Some(d_obs) = dctx.frame.sample_depth_m(du, dv, dctx.fallback_scale) {
+                    if d_obs < z_exp - 0.25 {
+                        continue;
+                    }
+                }
+            }
+        }
+        pts.push([hit[0], hit[1]]);
+    }
+    let n = pts.len();
+    if n < 6 {
+        return None;
+    }
+
+    // Deterministic RANSAC over evenly-spaced candidate pairs.
+    const INLIER_THR_M: f64 = 0.06;
+    let stride = (n / 10).max(1);
+    let mut best_cnt = 0usize;
+    let mut best_line: Option<([f64; 2], [f64; 2])> = None; // (origin, unit_normal)
+    for i in (0..n).step_by(stride) {
+        for j in ((i + 1)..n).step_by(stride) {
+            let dx = pts[j][0] - pts[i][0];
+            let dy = pts[j][1] - pts[i][1];
+            let d = dx.hypot(dy);
+            if d < 0.20 {
+                continue;
+            }
+            let nx = -dy / d;
+            let ny = dx / d;
+            let mut cnt = 0usize;
+            for p in &pts {
+                if ((p[0] - pts[i][0]) * nx + (p[1] - pts[i][1]) * ny).abs() <= INLIER_THR_M {
+                    cnt += 1;
+                }
+            }
+            if cnt > best_cnt {
+                best_cnt = cnt;
+                best_line = Some((pts[i], [nx, ny]));
+            }
+        }
+    }
+    let (line_p, line_n) = best_line?;
+    if best_cnt < 6 || best_cnt * 5 < n * 3 {
+        return None;
+    }
+
+    // Exact 2D PCA refinement on RANSAC inliers.
+    let (mut cx, mut cy) = (0.0_f64, 0.0_f64);
+    let mut inliers: Vec<[f64; 2]> = Vec::with_capacity(best_cnt);
+    for &p in &pts {
+        if ((p[0] - line_p[0]) * line_n[0] + (p[1] - line_p[1]) * line_n[1]).abs() <= INLIER_THR_M {
+            cx += p[0];
+            cy += p[1];
+            inliers.push(p);
+        }
+    }
+    let inv_k = 1.0 / inliers.len() as f64;
+    cx *= inv_k;
+    cy *= inv_k;
+    let (mut cxx, mut cxy, mut cyy) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for &p in &inliers {
+        let dx = p[0] - cx;
+        let dy = p[1] - cy;
+        cxx += dx * dx;
+        cxy += dx * dy;
+        cyy += dy * dy;
+    }
+    let theta = 0.5 * (2.0 * cxy).atan2(cxx - cyy);
+    let (ty, tx) = theta.sin_cos();
+    let nx = -ty;
+    let ny = tx;
+    let mut err2 = 0.0_f64;
+    let mut s_min = f64::INFINITY;
+    let mut s_max = f64::NEG_INFINITY;
+    for &p in &inliers {
+        let dx = p[0] - cx;
+        let dy = p[1] - cy;
+        let perp = dx * nx + dy * ny;
+        err2 += perp * perp;
+        let s = dx * tx + dy * ty;
+        s_min = s_min.min(s);
+        s_max = s_max.max(s);
+    }
+    if (err2 * inv_k).sqrt() > 0.05 {
+        return None;
+    }
+    let span = s_max - s_min;
+    if !(GlassGuardDetector::MIN_SPAN_M..=GlassGuardDetector::MAX_SPAN_M).contains(&span) {
+        return None;
+    }
+    let pa = [cx + s_min * tx, cy + s_min * ty];
+    let pb = [cx + s_max * tx, cy + s_max * ty];
+    let gz = -(dg + ng[0] * cx + ng[1] * cy) / ng[2].max(0.5);
+    let ua = camera
+        .project_world([pa[0], pa[1], gz + 0.5], robot_pos, robot_yaw)
+        .map_or(0.0, |(u, _, _)| u);
+    let ub = camera
+        .project_world([pb[0], pb[1], gz + 0.5], robot_pos, robot_yaw)
+        .map_or(0.0, |(u, _, _)| u);
+    if ua <= ub {
+        Some((pa, pb))
+    } else {
+        Some((pb, pa))
+    }
+}
+
+/// Evaluate raw RGB-D depth statistics inside the eroded glass mask vs horizontal exterior ring.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_depth_interior(
+    p0: [f64; 2],
+    nx: f64,
+    ny: f64,
+    u0: f64,
+    u1: f64,
+    v0: f64,
+    v1: f64,
+    robot_pos: [f64; 3],
+    robot_yaw: f64,
+    camera: &CameraModel2d,
+    inst: &GlassInstanceObs,
+    dctx: DepthGlassContext<'_>,
+) -> Option<DepthInteriorMetrics> {
+    let mw = u1 - u0;
+    let mh = v1 - v0;
+    let eu = (0.12 * mw).max(2.0);
+    let ev = (0.12 * mh).max(2.0);
+    let iu0 = u0 + eu;
+    let iu1 = u1 - eu;
+    let iv0 = v0 + ev;
+    let iv1 = v1 - ev;
+    if iu1 <= iu0 || iv1 <= iv0 {
+        return None;
+    }
+    let dw = dctx.frame.width as f64;
+    let dh = dctx.frame.height as f64;
+    let sx = dw / camera.width;
+    let sy = dh / camera.height;
+
+    let (mut in_total, mut in_invalid, mut in_front, mut in_on_plane, mut in_far) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let nu = 10usize;
+    let nv = 8usize;
+    for iy in 0..nv {
+        let v = iv0 + (iy as f64 + 0.5) * (iv1 - iv0) / nv as f64;
+        for ix in 0..nu {
+            let u = iu0 + (ix as f64 + 0.5) * (iu1 - iu0) / nu as f64;
+            if !inst.contains_eroded_uv(u, v, camera.width, camera.height) {
+                continue;
+            }
+            let Some((orig, dir)) = camera.unproject_ray_world(u, v, robot_pos, robot_yaw) else {
+                continue;
+            };
+            let denom = dir[0] * nx + dir[1] * ny;
+            if denom >= -1e-4 {
+                continue;
+            }
+            let d_orig = (orig[0] - p0[0]) * nx + (orig[1] - p0[1]) * ny;
+            let t_plane = -d_orig / denom;
+            if !(0.20..=GlassGuardDetector::MAX_PROJ_RANGE_M).contains(&t_plane) {
+                continue;
+            }
+            let x_plane = [
+                orig[0] + t_plane * dir[0],
+                orig[1] + t_plane * dir[1],
+                orig[2] + t_plane * dir[2],
+            ];
+            let Some((_, _, z_plane)) = camera.project_world(x_plane, robot_pos, robot_yaw) else {
+                continue;
+            };
+            let du = ((u * sx).floor() as isize).clamp(0, dctx.frame.width.saturating_sub(1) as isize) as usize;
+            let dv = ((v * sy).floor() as isize).clamp(0, dctx.frame.height.saturating_sub(1) as isize) as usize;
+            in_total += 1;
+            match dctx.frame.sample_depth_m(du, dv, dctx.fallback_scale) {
+                None => in_invalid += 1,
+                Some(d_obs) if d_obs < z_plane - 0.22 => in_front += 1,
+                Some(d_obs) if (d_obs - z_plane).abs() <= 0.15 => in_on_plane += 1,
+                Some(d_obs) if d_obs > z_plane + 0.25 => in_far += 1,
+                Some(_) => {}
+            }
+        }
+    }
+    if in_total < 10 {
+        return None;
+    }
+
+    // Horizontal exterior comparison bands (avoiding top sky/ceiling 15%).
+    let ext_v0 = v0.max(0.15 * camera.height);
+    let ext_v1 = v1.min(0.92 * camera.height);
+    let mut out_total = 0usize;
+    let mut out_invalid = 0usize;
+    if ext_v1 > ext_v0 + 4.0 {
+        let band_w = (0.28 * mw).max(16.0);
+        let bands = [
+            ((u0 - band_w).max(2.0), (u0 - 4.0).max(2.0)),
+            ((u1 + 4.0).min(camera.width - 2.0), (u1 + band_w).min(camera.width - 2.0)),
+        ];
+        for (bu0, bu1) in bands {
+            if bu1 <= bu0 + 2.0 {
+                continue;
+            }
+            for iy in 0..5 {
+                let v = ext_v0 + (iy as f64 + 0.5) * (ext_v1 - ext_v0) / 5.0;
+                for ix in 0..4 {
+                    let u = bu0 + (ix as f64 + 0.5) * (bu1 - bu0) / 4.0;
+                    let du = ((u * sx).floor() as isize)
+                        .clamp(0, dctx.frame.width.saturating_sub(1) as isize) as usize;
+                    let dv = ((v * sy).floor() as isize)
+                        .clamp(0, dctx.frame.height.saturating_sub(1) as isize) as usize;
+                    out_total += 1;
+                    if dctx.frame.sample_depth_m(du, dv, dctx.fallback_scale).is_none() {
+                        out_invalid += 1;
+                    }
+                }
+            }
+        }
+    }
+    let inv_in = 1.0 / in_total as f64;
+    let r_invalid_in = in_invalid as f64 * inv_in;
+    let delta_r_invalid = if out_total >= 8 {
+        r_invalid_in - (out_invalid as f64 / out_total as f64)
+    } else {
+        0.0
+    };
+    Some(DepthInteriorMetrics {
+        r_invalid_in,
+        delta_r_invalid,
+        r_far: in_far as f64 * inv_in,
+        r_on_plane: in_on_plane as f64 * inv_in,
+        r_front: in_front as f64 * inv_in,
+    })
+}
+
+/// Check independent positive physical cue `P_lidar` on the hypothesized plane from true-intensity
+/// LiDAR points: either coplanar specular glint (`>= 2` torso returns at `>= 0.85 * spec_min`)
+/// or a narrow raised floor channel/rail standing proud above the fitted local ground plane
+/// (excluding sloping ramps and broad steps/thresholds via perpendicular flank checks).
+fn has_coplanar_positive_lidar_cue(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    (ng, dg, ground_fitted): ([f64; 3], f64, bool),
+    scan_xyzi: &[[f32; 4]],
+    spec_intensity_min: f32,
+) -> bool {
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let len = dx.hypot(dy);
+    if len < 1e-6 {
+        return false;
+    }
+    let tx = dx / len;
+    let ty = dy / len;
+    let nx = -ty;
+    let ny = tx;
+    // Exclude door-jamb posts near p0/p1 so glossy frames or jamb bases on an open doorway
+    // cannot satisfy P_glint or P_rail without genuine interior in-pane returns.
+    let inset = (0.14 * len).clamp(0.12, 0.25);
+    if len <= 2.0 * inset + 0.15 {
+        return false;
+    }
+    let glint_thr = spec_intensity_min * 0.85;
+    let mut glint_hits = 0usize;
+    let mut rail_hits = 0usize;
+    let mut flank_raised_hits = 0usize;
+    let mut rail_s_min = f64::INFINITY;
+    let mut rail_s_max = f64::NEG_INFINITY;
+    let mut rail_bin_mask = 0u64;
+    for &[wx_f, wy_f, wz_f, inten] in scan_xyzi {
+        if !(wx_f.is_finite() && wy_f.is_finite() && wz_f.is_finite() && inten.is_finite()) {
+            continue;
+        }
+        let (wx, wy, wz) = (wx_f as f64, wy_f as f64, wz_f as f64);
+        let rx = wx - p0[0];
+        let ry = wy - p0[1];
+        let along = rx * tx + ry * ty;
+        if along < inset || along > len - inset {
+            continue;
+        }
+        let perp = (rx * nx + ry * ny).abs();
+        if perp > 0.28 {
+            continue;
+        }
+        let h_local = ng[0] * wx + ng[1] * wy + ng[2] * wz + dg;
+        if perp <= 0.12 && (0.16..=1.85).contains(&h_local) && inten >= glint_thr {
+            glint_hits += 1;
+            if glint_hits >= 2 {
+                return true;
+            }
+        } else if ground_fitted && (0.04..=0.16).contains(&h_local) {
+            if perp <= 0.06 {
+                rail_hits += 1;
+                rail_s_min = rail_s_min.min(along);
+                rail_s_max = rail_s_max.max(along);
+                let bin = (((along - inset) / 0.15).floor() as usize).min(63);
+                rail_bin_mask |= 1u64 << bin;
+            } else if perp > 0.10 {
+                flank_raised_hits += 1;
+            }
+        }
+    }
+    ground_fitted
+        && rail_hits >= 4
+        && rail_bin_mask.count_ones() >= 2
+        && (rail_s_max - rail_s_min) >= 0.25
+        && flank_raised_hits < 3
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sample_glass_segment(
     p0: [f64; 2],
     _p1: [f64; 2],
@@ -1078,11 +2307,21 @@ fn sample_glass_segment(
     ty: f64,
     len_m: f64,
     ground_z: f64,
+    left_confirmed_edge: bool,
+    right_confirmed_edge: bool,
 ) -> Vec<[f64; 3]> {
-    // Trim 4 cm at each jamb anchor so the glass overlay seals the transparent pane tightly
-    // without spilling into an adjacent open doorway.
-    let s_lo = 0.04_f64.min(0.20 * len_m);
-    let s_hi = (len_m - 0.04).max(s_lo);
+    // Trim 4 cm only on confirmed jamb edges so adjacent doorways stay clear, while preserving
+    // full extent on FOV-clipped frameless glass edges.
+    let s_lo = if left_confirmed_edge {
+        0.04_f64.min(0.20 * len_m)
+    } else {
+        0.0
+    };
+    let s_hi = if right_confirmed_edge {
+        (len_m - 0.04).max(s_lo)
+    } else {
+        len_m.max(s_lo)
+    };
     let n_steps = (((s_hi - s_lo) / 0.08).ceil() as usize).max(2);
     let mut pts = Vec::with_capacity((n_steps + 1) * 4);
     for i in 0..=n_steps {
@@ -1533,5 +2772,723 @@ mod tests {
         assert!(gg.prune([0.0, 0.0, 0.45], 30.0));
         assert_eq!(gg.active_plane_count(), 0);
         assert!(gg.points().is_empty());
+    }
+
+    fn make_depth_frame(w: u32, h: u32, fill_mm: u16) -> DepthFrame {
+        let mut data = Vec::with_capacity((w * h * 2) as usize);
+        let bytes = fill_mm.to_le_bytes();
+        for _ in 0..(w * h) {
+            data.extend_from_slice(&bytes);
+        }
+        DepthFrame {
+            stamp_s: 1.0,
+            width: w,
+            height: h,
+            step: (w * 2) as usize,
+            encoding: "16UC1".to_owned(),
+            data,
+            source: "test",
+            inline_intrinsics: None,
+        }
+    }
+
+    fn set_depth_rect(frame: &mut DepthFrame, u0: usize, u1: usize, v0: usize, v1: usize, val_mm: u16) {
+        let bytes = val_mm.to_le_bytes();
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        for v in v0.min(h)..v1.min(h) {
+            for u in u0.min(w)..u1.min(w) {
+                let off = v * frame.step + u * 2;
+                frame.data[off] = bytes[0];
+                frame.data[off + 1] = bytes[1];
+            }
+        }
+    }
+
+    fn make_frameless_obs(
+        cam: &CameraModel2d,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        p0: [f64; 2],
+        p1: [f64; 2],
+        ground_z: f64,
+    ) -> GlassInstanceObs {
+        let mut bottom = Vec::new();
+        let (mut u_min, mut u_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut v_min, mut v_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        for i in 0..=24 {
+            let f = i as f64 / 24.0;
+            let x = p0[0] + f * (p1[0] - p0[0]);
+            let y = p0[1] + f * (p1[1] - p0[1]);
+            let (ub, vb, _) = cam.project_world([x, y, ground_z], robot_pos, robot_yaw).unwrap();
+            let (ut, vt, _) = cam.project_world([x, y, ground_z + 1.15], robot_pos, robot_yaw).unwrap();
+            bottom.push((ub, vb));
+            u_min = u_min.min(ub).min(ut);
+            u_max = u_max.max(ub).max(ut);
+            v_min = v_min.min(vt);
+            v_max = v_max.max(vb);
+        }
+        GlassInstanceObs {
+            mask: GlassMask2d {
+                u_min: u_min.clamp(0.0, cam.width),
+                u_max: u_max.clamp(0.0, cam.width),
+                v_min: v_min.clamp(0.0, cam.height),
+                v_max: v_max.clamp(0.0, cam.height),
+                confidence: 0.90,
+            },
+            bottom_edge_uv: bottom,
+            mask_w: 0,
+            mask_h: 0,
+            mask_bits: Vec::new(),
+            is_real_prediction: true,
+        }
+    }
+
+    // All 3 CameraModel2d modes must unproject rays whose world points reproject to < 1e-5 px.
+    #[test]
+    fn unproject_project_roundtrip() {
+        let intr = DepthIntrinsics {
+            width: 640,
+            height: 480,
+            fx: 580.0,
+            fy: 585.0,
+            cx: 318.0,
+            cy: 242.0,
+            depth_scale: 0.001,
+        };
+        let cam_legacy = CameraModel2d { mount_yaw: 0.12, ..Default::default() };
+        let cam_body = CameraModel2d::from_intrinsics_and_extrinsic(
+            &intr,
+            [0.24, -0.02, 0.16, -FRAC_PI_2 - 0.15, 0.04, -FRAC_PI_2 + 0.08],
+            true,
+        );
+        let map_body = transform_from_xyz_rpy([1.2, -0.5, 0.48, 0.05, -0.18, 0.63]);
+        let cam_world = cam_body.with_map_body(map_body);
+
+        for (label, cam, rpos, ryaw) in [
+            ("legacy", cam_legacy, [1.2, -0.5, 0.45], 0.63),
+            ("body", cam_body, [1.2, -0.5, 0.45], 0.63),
+            ("world", cam_world, [1.2, -0.5, 0.48], 0.63),
+        ] {
+            for (u, v) in [(120.0, 90.0), (320.0, 240.0), (540.0, 390.0)] {
+                let (orig, dir) = cam.unproject_ray_world(u, v, rpos, ryaw).expect(label);
+                let pt = [orig[0] + 2.8 * dir[0], orig[1] + 2.8 * dir[1], orig[2] + 2.8 * dir[2]];
+                let (pu, pv, _) = cam.project_world(pt, rpos, ryaw).expect(label);
+                assert!(
+                    (pu - u).abs() < 1e-5 && (pv - v).abs() < 1e-5,
+                    "{label}: ({u},{v}) -> ({pu},{pv})"
+                );
+            }
+        }
+    }
+
+    // Compact glass_observation_v1 RLE decoder must recover angled bottom contour and reject bad inputs.
+    #[test]
+    fn decode_glass_obs_rle_contour() {
+        let (w, h) = (32usize, 24usize);
+        let mut bits = vec![0u8; w * h];
+        for mx in 6..26 {
+            let v_bot = 14 + (mx - 6) / 4;
+            for my in 4..v_bot {
+                bits[my * w + mx] = 1;
+            }
+        }
+        let mut runs: Vec<usize> = Vec::new();
+        let mut cur_val = 0u8;
+        let mut run = 0usize;
+        for &b in &bits {
+            if b == cur_val {
+                run += 1;
+            } else {
+                runs.push(run);
+                cur_val = b;
+                run = 1;
+            }
+        }
+        runs.push(run);
+        let payload = serde_json::json!({
+            "schema": GLASS_OBSERVATION_SCHEMA,
+            "stamp_s": 10.25,
+            "source_generation": 3,
+            "image_w": 640,
+            "image_h": 480,
+            "intrinsics": {"fx": 615.0, "fy": 615.0, "cx": 320.0, "cy": 240.0, "width": 640, "height": 480, "depth_scale": 0.001},
+            "instances": [{
+                "label": "glass_wall",
+                "confidence": 0.89,
+                "bbox": [120.0, 80.0, 520.0, 380.0],
+                "mask_w": w,
+                "mask_h": h,
+                "mask_rle": runs,
+            }]
+        });
+        let dec = decode_glass_observation_json(payload.to_string().as_bytes()).unwrap();
+        assert_eq!(dec.source_generation, 3);
+        assert_eq!(dec.instances.len(), 1);
+        let bot = &dec.instances[0].bottom_edge_uv;
+        assert_eq!(bot.len(), 20);
+        // Bottom contour must slant downward from left to right.
+        assert!(bot.last().unwrap().1 > bot.first().unwrap().1 + 60.0);
+
+        // Zero timestamp must be rejected strictly.
+        let bad_ts = serde_json::json!({
+            "schema": GLASS_OBSERVATION_SCHEMA,
+            "stamp_s": 0.0,
+            "image_w": 640,
+            "image_h": 480,
+            "instances": []
+        });
+        assert!(decode_glass_observation_json(bad_ts.to_string().as_bytes()).is_none());
+    }
+
+    // Angled frameless glass (no jambs) with floor contour + RGB-D interior hole contrast +
+    // coplanar LiDAR specular glint must confirm in 3 views spanning >= 0.20 s.
+    #[test]
+    fn frameless_glass_confirms_with_glint() {
+        let cam = CameraModel2d::default();
+        let robot_pos = [0.0, 0.0, 0.45];
+        let p0 = [2.6, 0.9];
+        let p1 = [3.1, -0.7];
+        let obs = make_frameless_obs(&cam, robot_pos, 0.0, p0, p1, 0.0);
+
+        // Floor LiDAR points (for ground plane fit) + 3 coplanar specular glint hits, NO jambs!
+        let mut scan_xyzh = Vec::new();
+        for ix in 1..=8 {
+            for iy in -4..=4 {
+                scan_xyzh.extend_from_slice(&[ix as f32 * 0.4, iy as f32 * 0.35, 0.0, 0.0]);
+            }
+        }
+        let mut scan_xyzi: Vec<[f32; 4]> = Vec::new();
+        for f in [0.45_f64, 0.50, 0.55] {
+            let x = (p0[0] + f * (p1[0] - p0[0])) as f32;
+            let y = (p0[1] + f * (p1[1] - p0[1])) as f32;
+            scan_xyzi.push([x, y, 0.55, 190.0]);
+        }
+
+        // Raw DepthFrame: valid 2800 mm exterior walls/floor, invalid 0 mm hole inside glass mask.
+        let mut depth = make_depth_frame(640, 480, 2800);
+        set_depth_rect(
+            &mut depth,
+            obs.mask.u_min as usize,
+            obs.mask.u_max as usize,
+            obs.mask.v_min as usize,
+            obs.mask.v_max as usize,
+            0,
+        );
+        let dctx = DepthGlassContext { frame: &depth, fallback_scale: 0.001 };
+
+        let mut gg = GlassGuardDetector::default();
+        assert!(!gg.ingest_observations_and_scan(
+            robot_pos, 0.0, 0.0, &cam, &[obs.clone()], &scan_xyzh, 4, Some(&scan_xyzi), Some(dctx), 1.00
+        ));
+        assert_eq!(gg.active_plane_count(), 0);
+        assert!(!gg.ingest_observations_and_scan(
+            robot_pos, 0.0, 0.0, &cam, &[obs.clone()], &scan_xyzh, 4, Some(&scan_xyzi), Some(dctx), 1.10
+        ));
+        assert_eq!(gg.active_plane_count(), 0, "frameless requires >= 3 frames & >= 0.20 s");
+        assert!(gg.ingest_observations_and_scan(
+            robot_pos, 0.0, 0.0, &cam, &[obs], &scan_xyzh, 4, Some(&scan_xyzi), Some(dctx), 1.22
+        ));
+        assert_eq!(gg.active_plane_count(), 1);
+        // Check recovered points lie within 0.05 m of the true angled line.
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let len = dx.hypot(dy);
+        let nx = -dy / len;
+        let ny = dx / len;
+        for pt in gg.points() {
+            let err = ((pt[0] - p0[0]) * nx + (pt[1] - p0[1]) * ny).abs();
+            assert!(err <= 0.05, "frameless plane perp error {err:.3}m");
+        }
+    }
+
+    // Matte black wall (RGB-D hole, solid LiDAR hits) and sunlight dropout (all-zero depth, no
+    // LiDAR behind hits) must both be rejected cleanly.
+    #[test]
+    fn frameless_matte_black_and_sunlight_rejected() {
+        let cam = CameraModel2d::default();
+        let robot_pos = [0.0, 0.0, 0.45];
+        let p0 = [2.8, 0.8];
+        let p1 = [2.8, -0.8];
+        let obs = make_frameless_obs(&cam, robot_pos, 0.0, p0, p1, 0.0);
+
+        // 1) Matte black wall: depth=0 inside, valid outside, BUT dense opaque LiDAR returns on plane.
+        let mut matte_scan = Vec::new();
+        for iy in -8..=8 {
+            let y = iy as f32 * 0.10;
+            for iz in 0..3 {
+                matte_scan.extend_from_slice(&[2.8, y, 0.35 + iz as f32 * 0.22, 0.0]);
+            }
+        }
+        let mut depth_hole = make_depth_frame(640, 480, 2800);
+        set_depth_rect(
+            &mut depth_hole,
+            obs.mask.u_min as usize,
+            obs.mask.u_max as usize,
+            obs.mask.v_min as usize,
+            obs.mask.v_max as usize,
+            0,
+        );
+        let d_hole = DepthGlassContext { frame: &depth_hole, fallback_scale: 0.001 };
+        let mut gg_matte = GlassGuardDetector::default();
+        for t in [1.0, 1.12, 1.25] {
+            gg_matte.ingest_observations_and_scan(
+                robot_pos, 0.0, 0.0, &cam, &[obs.clone()], &matte_scan, 4, None, Some(d_hole), t,
+            );
+        }
+        assert_eq!(gg_matte.active_plane_count(), 0);
+        assert!(gg_matte.caution_zones().is_empty());
+
+        // 2) Sunlight dropout: entire depth frame invalid (0 mm everywhere), no behind-plane LiDAR.
+        let depth_sun = make_depth_frame(640, 480, 0);
+        let d_sun = DepthGlassContext { frame: &depth_sun, fallback_scale: 0.001 };
+        let mut gg_sun = GlassGuardDetector::default();
+        for t in [1.0, 1.12, 1.25] {
+            gg_sun.ingest_observations_and_scan(
+                robot_pos, 0.0, 0.0, &cam, &[obs.clone()], &[], 4, None, Some(d_sun), t,
+            );
+        }
+        assert_eq!(gg_sun.active_plane_count(), 0);
+        assert!(gg_sun.caution_zones().is_empty());
+    }
+
+    // Frameless mask over an open doorway (G ∧ T without positive cue P) must NEVER confirm a
+    // 25 s hard wall; it emits only a 1.2 s 0.30 m/s caution cap that expires/prunes cleanly.
+    #[test]
+    fn open_doorway_cautions_never_locks() {
+        let cam = CameraModel2d::default();
+        let obs_pos = [0.2, 0.0, 0.45];
+        let near_pos = [1.5, 0.0, 0.45];
+        let p0 = [2.8, 0.6];
+        let p1 = [2.8, -0.6];
+        let obs = make_frameless_obs(&cam, obs_pos, 0.0, p0, p1, 0.0);
+
+        // Background wall behind the open doorway (5.5 m) -> T passes, NO jambs, NO glint/rail -> P fails!
+        let mut scan_xyzh = Vec::new();
+        for iy in -6..=6 {
+            scan_xyzh.extend_from_slice(&[5.5, iy as f32 * 0.10, 0.55, 0.55]);
+        }
+        let mut gg = GlassGuardDetector::default();
+        for t in [1.0, 1.12, 1.25, 1.40] {
+            gg.ingest_observations_and_scan(
+                obs_pos, 0.0, 0.0, &cam, &[obs.clone()], &scan_xyzh, 4, Some(&[]), None, t,
+            );
+        }
+        assert_eq!(gg.active_plane_count(), 0, "open doorway without P must never lock 25 s wall");
+        assert_eq!(gg.caution_speed_cap_mps(near_pos, 0.0, 1.50), Some(0.30));
+        // Facing away or expired -> no speed cap.
+        assert_eq!(gg.caution_speed_cap_mps(near_pos, std::f64::consts::PI, 1.50), None);
+        assert_eq!(gg.caution_speed_cap_mps(near_pos, 0.0, 2.75), None);
+    }
+
+    // FOV-clipped frameless glass endpoints must not be trimmed by 4 cm jamb clearance.
+    #[test]
+    fn fov_clipped_frameless_skips_trim() {
+        let pts_jamb = sample_glass_segment([3.0, -1.0], [3.0, 1.0], 0.0, 1.0, 2.0, 0.0, true, true);
+        let pts_fov = sample_glass_segment([3.0, -1.0], [3.0, 1.0], 0.0, 1.0, 2.0, 0.0, false, false);
+        let y_min_jamb = pts_jamb.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        let y_max_jamb = pts_jamb.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        let y_min_fov = pts_fov.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        let y_max_fov = pts_fov.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((y_min_jamb - (-0.96)).abs() < 1e-6 && (y_max_jamb - 0.96).abs() < 1e-6);
+        assert!((y_min_fov - (-1.00)).abs() < 1e-6 && (y_max_fov - 1.00).abs() < 1e-6);
+    }
+
+    // 1080p bottom-cropped RLE mask (stride=12 -> mask_h=90) must drop cropped border columns
+    // instead of letting row 89 (v=1074 < 1076) pose as a physical floor-contact line.
+    #[test]
+    fn rle_bottom_crop_and_wide_semantic_sampling() {
+        let (mw, mh) = (160usize, 90usize);
+        let mut bits = vec![0u8; mw * mh];
+        for mx in 20..140 {
+            for my in 10..mh {
+                bits[my * mw + mx] = 1;
+            }
+        }
+        let mut runs: Vec<usize> = Vec::new();
+        let (mut cur, mut len) = (0u8, 0usize);
+        for &b in &bits {
+            if b == cur {
+                len += 1;
+            } else {
+                runs.push(len);
+                cur = b;
+                len = 1;
+            }
+        }
+        runs.push(len);
+        let payload = serde_json::json!({
+            "schema": GLASS_OBSERVATION_SCHEMA,
+            "stamp_s": 5.5,
+            "depth_stamp_s": 5.496,
+            "image_w": 1920,
+            "image_h": 1080,
+            "instances": [{
+                "label": "glass_wall",
+                "confidence": 0.91,
+                "bbox": [240.0, 120.0, 1680.0, 1080.0],
+                "mask_w": mw,
+                "mask_h": mh,
+                "mask_rle": runs,
+            }]
+        });
+        let dec = decode_glass_observation_json(payload.to_string().as_bytes()).unwrap();
+        assert_eq!(dec.depth_stamp_s, Some(5.496));
+        assert!(
+            dec.instances[0].bottom_edge_uv.is_empty(),
+            "bottom-cropped 1080p mask must yield zero floor-contact contour points"
+        );
+
+        // Wide 640x480 semantic glass pane must uniformly sample across full width (not first 96 cols).
+        let mut sem = msg::SemanticImage {
+            width: 640,
+            height: 480,
+            class_ids: vec![0; 640 * 480],
+            ..Default::default()
+        };
+        for row in sem.class_ids.chunks_exact_mut(640).skip(80).take(300) {
+            row[100..540].fill(7);
+        }
+        let insts = decode_semantic_instances(&sem, 7, None);
+        assert_eq!(insts.len(), 1);
+        let bot = &insts[0].bottom_edge_uv;
+        assert_eq!(bot.len(), 96);
+        assert!(bot.first().unwrap().0 <= 104.0);
+        assert!(bot.last().unwrap().0 >= 534.0);
+    }
+
+    // Real predictions on framed open doorways (2 jambs + wall behind, NO in-plane positive cue)
+    // must only emit short-term caution and NEVER lock a 25 s hard wall.
+    #[test]
+    fn framed_open_doorway_cautions_never_locks() {
+        let cam = CameraModel2d::default();
+        let robot_pos = [0.6, 0.0, 0.45];
+        let mut scan = Vec::new();
+        push_pillar(&mut scan, 3.25, -0.75);
+        push_pillar(&mut scan, 3.25, 0.75);
+        for iy in -8..=8 {
+            scan.extend_from_slice(&[6.0_f32, iy as f32 * 0.10, 0.55, 60.0]);
+        }
+        let (u_l, v_t, _) = cam.project_world([3.25, 0.75, 1.05], robot_pos, 0.0).unwrap();
+        let (u_r, v_b, _) = cam.project_world([3.25, -0.75, 0.18], robot_pos, 0.0).unwrap();
+        let real_obs = GlassInstanceObs {
+            mask: GlassMask2d {
+                u_min: u_l.min(u_r),
+                u_max: u_l.max(u_r),
+                v_min: v_t.min(v_b),
+                v_max: v_t.max(v_b),
+                confidence: 0.90,
+            },
+            bottom_edge_uv: Vec::new(),
+            mask_w: 0,
+            mask_h: 0,
+            mask_bits: Vec::new(),
+            is_real_prediction: true,
+        };
+        // Feed real jamb-containing scan_xyzi (including glossy frame + low jamb bases at p0/p1)
+        // matching live navd::scene.rs; open doorway must still caution only and never lock!
+        let mut live_jamb_xyzi: Vec<[f32; 4]> = scan
+            .chunks_exact(4)
+            .map(|c| [c[0], c[1], c[2], 210.0])
+            .collect();
+        for &jy in &[-0.75_f32, 0.75] {
+            for iz in 0..3 {
+                live_jamb_xyzi.push([3.25, jy, 0.06 + iz as f32 * 0.03, 210.0]);
+            }
+        }
+        let mut gg = GlassGuardDetector::default();
+        for t in [1.0, 1.15, 1.30] {
+            gg.ingest_observations_and_scan(
+                robot_pos, 0.0, 0.0, &cam, &[real_obs.clone()], &scan, 4, Some(&live_jamb_xyzi), None, t,
+            );
+        }
+        assert_eq!(gg.active_plane_count(), 0, "framed open doorway with real jambs must not lock 25 s wall");
+        assert_eq!(gg.caution_speed_cap_mps([2.0, 0.0, 0.45], 0.0, 1.40), Some(0.30));
+
+        // Adding coplanar interior in-pane specular glint confirms the closed framed glass door.
+        let mut glint_xyzi = live_jamb_xyzi;
+        glint_xyzi.push([3.25_f32, -0.05, 0.55, 195.0]);
+        glint_xyzi.push([3.25, 0.05, 0.55, 195.0]);
+        assert!(!gg.ingest_observations_and_scan(
+            robot_pos, 0.0, 0.0, &cam, &[real_obs.clone()], &scan, 4, Some(&glint_xyzi), None, 2.0,
+        ));
+        assert!(gg.ingest_observations_and_scan(
+            robot_pos, 0.0, 0.0, &cam, &[real_obs], &scan, 4, Some(&glint_xyzi), None, 2.15,
+        ));
+        assert_eq!(gg.active_plane_count(), 1);
+    }
+
+    // 2% uphill ramp floor and wide steps must NOT trigger P_rail, while a true narrow aluminum
+    // channel proud of the fitted ramp plane does; tentative frameless candidates keep caution.
+    #[test]
+    fn ramp_rail_guard_tentative_caution_and_merge() {
+        let robot_pos = [0.0, 0.0, 0.45];
+        // 2% uphill ramp: z = 0.02 * x (at x = 3.0 m, z = +0.06 m > 0.03 m flat threshold).
+        let mut ramp_scan = Vec::new();
+        let mut ramp_xyzi = Vec::new();
+        for ix in 1..=10 {
+            let x = ix as f32 * 0.4;
+            let z = 0.02 * x;
+            for iy in -5..=5 {
+                let y = iy as f32 * 0.25;
+                ramp_scan.extend_from_slice(&[x, y, z, 0.0]);
+                ramp_xyzi.push([x, y, z, 40.0]);
+            }
+        }
+        let gp = fit_local_ground_plane(&ramp_scan, 4, robot_pos, 0.0);
+        assert!(gp.2, "ramp plane must fit cleanly");
+        assert!(
+            !has_coplanar_positive_lidar_cue([3.0, -0.8], [3.0, 0.8], gp, &ramp_xyzi, 140.0),
+            "2% uphill ramp floor must never trigger fake P_rail"
+        );
+        // Broad raised step (25 cm deep) must fail narrow-rail flank check.
+        let mut broad_step = ramp_xyzi.clone();
+        for iy in -4..=4 {
+            for &dx in &[-0.18_f32, 0.0, 0.18] {
+                let x = 3.0 + dx;
+                broad_step.push([x, iy as f32 * 0.12, 0.02 * x + 0.07, 40.0]);
+            }
+        }
+        assert!(
+            !has_coplanar_positive_lidar_cue([3.0, -0.8], [3.0, 0.8], gp, &broad_step, 140.0),
+            "broad curb/step must not trigger narrow P_rail"
+        );
+        // Narrow aluminum channel (perp <= 0.02 m, proud by 7 cm above ramp) succeeds.
+        let mut narrow_rail = ramp_xyzi;
+        for iy in -3..=3 {
+            narrow_rail.push([3.0, iy as f32 * 0.10, 0.06 + 0.07, 40.0]);
+        }
+        assert!(has_coplanar_positive_lidar_cue(
+            [3.0, -0.8], [3.0, 0.8], gp, &narrow_rail, 140.0
+        ));
+
+        // Coplanar separate caution zones must NOT overwrite each other (P2-04).
+        let mut gg = GlassGuardDetector::default();
+        gg.record_caution_zone([3.0, -1.6], [3.0, -0.5], 0.0, 1.0);
+        gg.record_caution_zone([3.0, 0.5], [3.0, 1.6], 0.0, 1.0);
+        assert_eq!(gg.caution_zones().len(), 2);
+
+        // Extending a confirmed plane outward with a FOV-clipped edge (r_edge=false) must clear
+        // right_confirmed_edge so the new FOV edge is not trimmed by 4 cm (P2-05).
+        assert_eq!(gg.consolidate_plane_ext([3.0, -1.0], [3.0, 0.5], 0.0, 1.0, false, true, true), (false, false));
+        assert_eq!(gg.consolidate_plane_ext([3.0, -1.0], [3.0, 0.5], 0.0, 1.15, false, true, true), (true, true));
+        let (changed, confirmed) =
+            gg.consolidate_plane_ext([3.0, -1.0], [3.0, 0.68], 0.0, 1.30, true, true, false);
+        assert!(changed && confirmed);
+        let y_max = gg.planes[0].points.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            (y_max - 0.68).abs() < 1e-6,
+            "FOV-clipped extension must reach full 0.68 without 4 cm trim, got {y_max:.3}"
+        );
+    }
+
+    // Tentative frameless G+T+P candidate must keep 0.30 m/s caution during its 3-frame window
+    // and clear that caution zone once promoted to a confirmed hard wall (P1-06).
+    #[test]
+    fn tentative_frameless_keeps_caution_until_confirmed() {
+        let cam = CameraModel2d::default();
+        let robot_pos = [0.0, 0.0, 0.45];
+        let p0 = [2.6, 0.8];
+        let p1 = [2.6, -0.8];
+        let obs = make_frameless_obs(&cam, robot_pos, 0.0, p0, p1, 0.0);
+        let mut scan_xyzh = Vec::new();
+        for ix in 1..=8 {
+            for iy in -4..=4 {
+                scan_xyzh.extend_from_slice(&[ix as f32 * 0.4, iy as f32 * 0.35, 0.0, 0.0]);
+            }
+        }
+        let glint = vec![[2.6_f32, -0.1, 0.55, 195.0], [2.6, 0.1, 0.55, 195.0]];
+        let mut depth = make_depth_frame(640, 480, 2600);
+        set_depth_rect(
+            &mut depth,
+            obs.mask.u_min as usize,
+            obs.mask.u_max as usize,
+            obs.mask.v_min as usize,
+            obs.mask.v_max as usize,
+            0,
+        );
+        let dctx = DepthGlassContext { frame: &depth, fallback_scale: 0.001 };
+        let mut gg = GlassGuardDetector::default();
+        assert!(!gg.ingest_observations_and_scan(
+            robot_pos, 0.0, 0.0, &cam, &[obs.clone()], &scan_xyzh, 4, Some(&glint), Some(dctx), 1.00,
+        ));
+        assert_eq!(gg.active_plane_count(), 0);
+        assert_eq!(
+            gg.caution_speed_cap_mps([1.4, 0.0, 0.45], 0.0, 1.05),
+            Some(0.30),
+            "tentative frameless candidate must emit caution immediately on frame 1"
+        );
+        assert!(!gg.ingest_observations_and_scan(
+            robot_pos, 0.0, 0.0, &cam, &[obs.clone()], &scan_xyzh, 4, Some(&glint), Some(dctx), 1.12,
+        ));
+        assert_eq!(gg.caution_speed_cap_mps([1.4, 0.0, 0.45], 0.0, 1.15), Some(0.30));
+        assert!(gg.ingest_observations_and_scan(
+            robot_pos, 0.0, 0.0, &cam, &[obs], &scan_xyzh, 4, Some(&glint), Some(dctx), 1.24,
+        ));
+        assert_eq!(gg.active_plane_count(), 1);
+        assert!(gg.caution_zones().is_empty(), "confirmed hard plane clears replaced caution");
+    }
+
+    // Adversarial wire/RLE fuzzing must never panic, allocate unbounded memory, or emit NaN,
+    // and must decode exact Python `build_glass_payload()` wire JSON cleanly.
+    #[test]
+    fn adversarial_glass_json_fuzz_and_wire_contract() {
+        // Exact wire shape emitted by `src/perception/glass_observation.py::build_glass_payload`.
+        let py_wire = br#"{"schema":"glass_observation_v1","stamp_s":123.45,"depth_stamp_s":123.44,"frame_id":"cam_color","source_generation":3,"image_w":640,"image_h":480,"instances":[{"id":7,"label":"glass door","confidence":0.92,"bbox":[160.0,80.0,480.0,360.0],"mask_w":8,"mask_h":6,"mask_rle":[10,4,4,4,4,4,4,4,10]}],"intrinsics":{"width":640,"height":480,"fx":615.0,"fy":615.0,"cx":320.0,"cy":240.0,"depth_scale":0.001}}"#;
+        let dec = decode_glass_observation_json(py_wire).expect("valid Python wire payload");
+        assert_eq!(dec.stamp_s, 123.45);
+        assert_eq!(dec.depth_stamp_s, Some(123.44));
+        assert_eq!(dec.source_generation, 3);
+        assert_eq!((dec.image_w, dec.image_h), (640, 480));
+        let intr = dec.intrinsics.expect("valid intrinsics");
+        assert!((intr.depth_scale - 0.001).abs() < 1e-9);
+        assert_eq!(dec.instances.len(), 1);
+        assert!(dec.instances[0].is_real_prediction);
+        assert!(!dec.instances[0].mask_bits.is_empty());
+        assert!(!dec.instances[0].bottom_edge_uv.is_empty());
+
+        // Malformed / adversarial payloads must reject cleanly or drop bad instances without panicking.
+        let bad_payloads: &[&[u8]] = &[
+            b"",
+            b"{",
+            b"null",
+            br#"{"schema":"wrong_v0","stamp_s":1.0,"image_w":640,"image_h":480,"instances":[]}"#,
+            br#"{"schema":"glass_observation_v1","stamp_s":-1.0,"image_w":640,"image_h":480,"instances":[]}"#,
+            br#"{"schema":"glass_observation_v1","stamp_s":0.0,"image_w":640,"image_h":480,"instances":[]}"#,
+            br#"{"schema":"glass_observation_v1","stamp_s":1.0,"width":640,"height":480,"instances":[]}"#,
+            br#"{"schema":"glass_observation_v1","stamp_s":1.0,"image_w":0,"image_h":480,"instances":[]}"#,
+            br#"{"schema":"glass_observation_v1","stamp_s":1.0,"image_w":640,"image_h":2,"instances":[]}"#,
+        ];
+        for raw in bad_payloads {
+            assert!(decode_glass_observation_json(raw).is_none());
+        }
+
+        // Valid outer header with adversarial instances: overflow RLE, negative run, truncated RLE,
+        // huge mask dims, reversed/OOB bbox, non-glass label, zero confidence, and >MAX instances.
+        let mut arr = Vec::new();
+        arr.push(serde_json::json!({
+            "label": "glass_wall", "confidence": 0.9, "bbox": [100.0, 80.0, 300.0, 320.0],
+            "mask_w": 100000, "mask_h": 100000, "mask_rle": [18446744073709551615u64]
+        }));
+        arr.push(serde_json::json!({
+            "label": "glass", "confidence": 0.9, "bbox": [100.0, 80.0, 300.0, 320.0],
+            "mask_w": 8, "mask_h": 6, "mask_rle": [-5, 53]
+        }));
+        arr.push(serde_json::json!({
+            "label": "glass", "confidence": 0.9, "bbox": [300.0, 320.0, 100.0, 80.0],
+            "mask_w": 8, "mask_h": 6, "mask_rle": [10, 4]
+        }));
+        arr.push(serde_json::json!({
+            "label": "chair", "confidence": 0.99, "bbox": [100.0, 80.0, 300.0, 320.0]
+        }));
+        arr.push(serde_json::json!({
+            "label": "glass", "confidence": 0.0, "bbox": [100.0, 80.0, 300.0, 320.0]
+        }));
+        for i in 0..32 {
+            arr.push(serde_json::json!({
+                "label": "glass", "confidence": 0.85,
+                "bbox": [50.0 + i as f64, 50.0, 250.0 + i as f64, 300.0]
+            }));
+        }
+        let adv = serde_json::json!({
+            "schema": GLASS_OBSERVATION_SCHEMA,
+            "stamp_s": 10.0,
+            "depth_stamp_s": -5.0,
+            "image_w": 640,
+            "image_h": 480,
+            "intrinsics": {"width": 640, "height": 480, "fx": 0.0, "fy": 500.0, "cx": 320.0, "cy": 240.0},
+            "instances": arr,
+        });
+        let dec_adv = decode_glass_observation_json(adv.to_string().as_bytes()).unwrap();
+        assert_eq!(dec_adv.depth_stamp_s, None, "negative depth_stamp_s must be ignored");
+        assert!(dec_adv.intrinsics.is_none(), "fx=0 intrinsics must be rejected");
+        assert!(dec_adv.instances.len() <= MAX_SEMANTIC_MASKS);
+        for inst in &dec_adv.instances {
+            assert!(inst.mask_bits.is_empty(), "malformed RLE must degrade to empty bits cleanly");
+            assert!(inst.mask.u_min.is_finite() && inst.mask.u_max.is_finite());
+            assert!(inst.mask.v_min.is_finite() && inst.mask.v_max.is_finite());
+        }
+    }
+
+    // Sliding glass door opening mid-approach must expire its barrier cleanly and never re-lock
+    // on bright jamb posts; oblique ~45 deg glass pane with interior glint must confirm cleanly.
+    #[test]
+    fn sliding_door_and_oblique_pane() {
+        let cam = CameraModel2d::default();
+        let robot_pos = [0.0, 0.0, 0.45];
+        let p0 = [2.8, 0.75];
+        let p1 = [2.8, -0.75];
+        let obs = make_frameless_obs(&cam, robot_pos, 0.0, p0, p1, 0.0);
+        let mut scan_xyzh = Vec::new();
+        for ix in 1..=9 {
+            for iy in -4..=4 {
+                scan_xyzh.extend_from_slice(&[ix as f32 * 0.4, iy as f32 * 0.35, 0.0, 0.0]);
+            }
+        }
+        let glint = vec![[2.8_f32, -0.10, 0.55, 200.0], [2.8, 0.10, 0.55, 200.0]];
+        let mut depth_closed = make_depth_frame(640, 480, 2800);
+        set_depth_rect(
+            &mut depth_closed,
+            obs.mask.u_min as usize,
+            obs.mask.u_max as usize,
+            obs.mask.v_min as usize,
+            obs.mask.v_max as usize,
+            0,
+        );
+        let dctx_closed = DepthGlassContext { frame: &depth_closed, fallback_scale: 0.001 };
+        let mut gg = GlassGuardDetector::default();
+        for i in 0..3 {
+            let t = 1.0 + i as f64 * 0.15;
+            gg.ingest_observations_and_scan(
+                robot_pos, 0.0, 0.0, &cam, &[obs.clone()], &scan_xyzh, 4,
+                Some(&glint), Some(dctx_closed), t,
+            );
+        }
+        assert_eq!(gg.active_plane_count(), 1, "closed sliding door must confirm");
+
+        // Door slides open: no glass mask, only bright metal door-jamb posts at endpoints.
+        let jambs_only = vec![
+            [2.8_f32, 0.76, 0.55, 220.0],
+            [2.8, 0.74, 0.75, 220.0],
+            [2.8, -0.76, 0.55, 220.0],
+            [2.8, -0.74, 0.75, 220.0],
+        ];
+        let depth_open = make_depth_frame(640, 480, 5000);
+        let dctx_open = DepthGlassContext { frame: &depth_open, fallback_scale: 0.001 };
+        // After plane TTL expires, open doorway with bright jambs must stay unlocked.
+        let t_open = 1.3 + GlassGuardDetector::CONFIRMED_TTL_S + 2.0;
+        gg.ingest_observations_and_scan(
+            robot_pos, 0.0, 0.0, &cam, &[], &scan_xyzh, 4,
+            Some(&jambs_only), Some(dctx_open), t_open,
+        );
+        assert_eq!(gg.active_plane_count(), 0, "opened sliding door must clear after TTL");
+        assert!(
+            !has_coplanar_positive_lidar_cue(p0, p1, ([0.0, 0.0, 1.0], 0.0, true), &jambs_only, 140.0),
+            "open doorway jambs must never count as interior glass cues"
+        );
+
+        // Oblique ~45 deg frameless glass pane with interior glint + depth dropout locks cleanly.
+        let ob0 = [2.2, 0.85];
+        let ob1 = [3.2, -0.15];
+        let ob_obs = make_frameless_obs(&cam, robot_pos, 0.0, ob0, ob1, 0.0);
+        let ob_glint = vec![[2.65_f32, 0.40, 0.55, 195.0], [2.75, 0.30, 0.55, 195.0]];
+        let mut depth_ob = make_depth_frame(640, 480, 2700);
+        set_depth_rect(
+            &mut depth_ob,
+            ob_obs.mask.u_min as usize,
+            ob_obs.mask.u_max as usize,
+            ob_obs.mask.v_min as usize,
+            ob_obs.mask.v_max as usize,
+            0,
+        );
+        let dctx_ob = DepthGlassContext { frame: &depth_ob, fallback_scale: 0.001 };
+        for i in 0..3 {
+            let t = t_open + 1.0 + i as f64 * 0.15;
+            gg.ingest_observations_and_scan(
+                robot_pos, 0.0, 0.0, &cam, &[ob_obs.clone()], &scan_xyzh, 4,
+                Some(&ob_glint), Some(dctx_ob), t,
+            );
+        }
+        assert_eq!(gg.active_plane_count(), 1, "oblique glass pane with glint+depth must confirm");
     }
 }

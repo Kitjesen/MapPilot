@@ -1860,7 +1860,7 @@ fn narrow_corridor_behind_goal_reaches() {
         kind: enums::NavigationCommandKind::GOAL,
         goal: msg::Pose {
             position: msg::Point { x: -0.65, y: 0.0, z: 0.0 },
-            orientation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+            orientation: msg::Quaternion::default(),
         },
         acceptance_radius_m: 0.20,
         continue_motion: false,

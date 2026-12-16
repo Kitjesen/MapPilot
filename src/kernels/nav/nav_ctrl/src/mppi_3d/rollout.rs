@@ -528,9 +528,11 @@ fn eval_cached_pred<const RELAXED_DYN: bool>(
         let d_dyn = d_dyn_sq.sqrt();
         let pen = (pred.hard_r - d_dyn) * (1.0 / 0.25);
         if RELAXED_DYN {
-            let near_scale = if t < 6 { 1.15 } else { 1.0 };
+            let time_decay = (1.0 - (t as f64) * 0.05).clamp(0.50, 1.0);
+            let base_w = 260.0 + 260.0 * time_decay;
+            let near_scale = 1.0 + 0.15 * time_decay;
             *max_relaxed_pen = max_relaxed_pen.max(pen * near_scale);
-            delta += (40.0 + 450.0 * pen * pen) * DT;
+            delta += (base_w + 900.0 * pen * pen) * DT;
         } else {
             delta += (140.0 + 360.0 * pen * pen) * DT;
         }
@@ -540,7 +542,7 @@ fn eval_cached_pred<const RELAXED_DYN: bool>(
         delta += 22.0 * pen * pen * DT;
         if d_dyn < pred.near_r {
             let npen = (pred.near_r - d_dyn) * pred.inv_near_span;
-            delta += 60.0 * npen * npen * DT;
+            delta += pred.near_weight * npen * npen * DT;
         }
     }
     if t < 4 {
@@ -920,9 +922,10 @@ impl Mppi3dController {
             let pred_half_step = 0.5 * DT * inv_h * plen;
             let tube_reach = if has_tube { tube_r + rlen } else { 0.0 };
             let broad_r = (dyn_buf + 0.5 * max_step_disp + pred_half_step).max(tube_reach) + cyl_off + 1e-3;
-            let f4 = ((pred_age + 4.0 * DT) * inv_h).clamp(0.0, 1.35);
+            let max_f = (2.02 * inv_h).min(1.35);
+            let f4 = ((pred_age + 4.0 * DT) * inv_h).clamp(0.0, max_f);
             let broad_early_r = broad_r.max(stop_r + f4 * plen + cyl_off + 1e-3);
-            let f0 = (pred_age * inv_h).clamp(0.0, 1.35);
+            let f0 = (pred_age * inv_h).clamp(0.0, max_f);
             let px0 = pred.start_x + f0 * pdx;
             let py0 = pred.start_y + f0 * pdy;
             let init_sep_sq = ((fx0 - px0) * (fx0 - px0) + (fy0 - py0) * (fy0 - py0))
@@ -933,10 +936,13 @@ impl Mppi3dController {
             slot.hard_r_sq = hard_r * hard_r;
             slot.dyn_buf = dyn_buf;
             slot.dyn_buf_sq = dyn_buf * dyn_buf;
-            slot.near_r = hard_r + 0.08 + 0.5 * age_pad + 0.55 * cp_pad;
-            // Normalize only the conformal expansion so stale-sensor `age_pad`
-            // keeps its steep near-field penalty while `cp_pad` widens smoothly.
-            slot.inv_near_span = 1.0 / (0.08 + 0.55 * cp_pad);
+            // Normalize near_r over its full span and cap near_weight <= 108 so
+            // max outer soft rate (22 + 108 = 130) stays strictly below inside-hard_r (140),
+            // giving strong conformal repulsion for juking actors without cost inversion.
+            let near_span = 0.08 + 0.5 * age_pad + 0.55 * cp_pad;
+            slot.near_r = hard_r + near_span;
+            slot.inv_near_span = 1.0 / near_span;
+            slot.near_weight = 60.0 + 48.0 * (cp_pad / 0.20).clamp(0.0, 1.0);
             slot.stop_r = stop_r;
             slot.stop_r_sq = stop_r * stop_r;
             slot.tube_r = tube_r;
@@ -958,9 +964,6 @@ impl Mppi3dController {
             slot.init_sep_sq = init_sep_sq;
             slot.curr_xy = [px0, py0];
             slot.start_xy = [pred.start_x, pred.start_y];
-            // Cap constant-velocity extrapolation at ~2.0 s on the 2.4 s static horizon so
-            // stale/noisy velocity jitter does not inflate late-horizon dynamic ghost sweeps.
-            let max_f = (2.02 * inv_h).min(1.55);
             for t in 0..HORIZON_STEPS {
                 let f_mid = ((pred_age + (t as f64 + 0.5) * DT) * inv_h).clamp(0.0, max_f);
                 let f_end = ((pred_age + (t as f64 + 1.0) * DT) * inv_h).clamp(0.0, max_f);
@@ -1042,7 +1045,6 @@ impl Mppi3dController {
             && !RELAXED_DYN
             && !ctx.in_start_margin
             && !ctx.reverse_yield
-            && ctx.flat_plane.is_none()
             && ctx.flat_z_slice.is_none()
             && ctx.flat_occ_z.is_none()
             && ctx.esdf_valid;
@@ -1108,7 +1110,7 @@ impl Mppi3dController {
         ctx: &RolloutCtx<'_>,
         cost_cutoff: f64,
     ) -> [RolloutEval; 4] {
-        let fp_opt = if FLAT { ctx.flat_plane } else { None };
+        let fp_opt = ctx.flat_plane;
         let focc_opt = if FLAT { ctx.flat_occ_plane } else { None };
         let act = ActuatorFast::from_model(ctx.actuator, ctx.disturb_gain, ctx.disturb_bias_y);
         let lag_alpha = ctx.actuator.lag_alpha(DT);
@@ -1154,6 +1156,7 @@ impl Mppi3dController {
         let mut hint = [0usize; 4];
         let mut alive = [true; 4];
         let mut alive_count = 4usize;
+        let mut pitch_sin = [0.0_f64; 4];
         let dummy_brake = [[0.0_f64; 2]; 2];
         let dyn_turn_dir = if ctx.threat_hits_pos { 0 } else { self.dyn_turn_dir };
 
@@ -1171,7 +1174,6 @@ impl Mppi3dController {
             let mut ox_f64 = [0.0_f64; 4];
             let mut oy_f64 = [0.0_f64; 4];
             let mut z_half = [0.0_f64; 4];
-            let mut pitch_sin = [0.0_f64; 4];
             let mut s_cur = [0.0_f64; 4];
             let mut cross_sq = [0.0_f64; 4];
             let mut signed_cross = [0.0_f64; 4];
@@ -1227,26 +1229,45 @@ impl Mppi3dController {
                     raw_tc[l] = tc;
                     raw_ts[l] = ts;
                     eff_slope[l] = slope_s;
-                    let z_decay = (1.0 - (sc - ctx.start_s).abs() * (1.0 / 1.2)).clamp(0.0, 1.0);
-                    let z_target = z_ref + ctx.z_ref_offset * z_decay;
-                    let step_xy = (x[l] - prev_x[l]).hypot(y[l] - prev_y[l]);
-                    let max_dz = (step_xy * 1.10).clamp(0.015, 0.14);
-                    z[l] += (z_target - z[l]).clamp(-max_dz, max_dz);
-                    let bp = if slope_s.abs() > 0.02 {
-                        (slope_s * (cy[l] * tc + sy[l] * ts)).clamp(-0.78, 0.78)
+                    if fp_opt.is_some() {
+                        rx_loc[l] = (x[l] - start_x) as f32;
+                        ry_loc[l] = (y[l] - start_y) as f32;
+                        ox_f32[l] = (ctx.cyl_off * cy[l]) as f32;
+                        oy_f32[l] = (ctx.cyl_off * sy[l]) as f32;
+                        ox_f64[l] = ctx.cyl_off * cy[l];
+                        oy_f64[l] = ctx.cyl_off * sy[l];
+                        if !has_full_body {
+                            pitch_sin[l] = 0.0;
+                        }
+                        z_half[l] = ctx.cyl_off * pitch_sin[l];
                     } else {
-                        0.0
-                    };
-                    pitch_sin[l] = bp;
-                    ox_f64[l] = ctx.cyl_off * cy[l];
-                    oy_f64[l] = ctx.cyl_off * sy[l];
-                    z_half[l] = ctx.cyl_off * bp;
+                        let z_decay = (1.0 - (sc - ctx.start_s).abs() * (1.0 / 1.2)).clamp(0.0, 1.0);
+                        let z_target = z_ref + ctx.z_ref_offset * z_decay;
+                        let step_xy = (x[l] - prev_x[l]).hypot(y[l] - prev_y[l]);
+                        let max_dz = (step_xy * 1.10).clamp(0.015, 0.14);
+                        z[l] += (z_target - z[l]).clamp(-max_dz, max_dz);
+                        let bp = if slope_s.abs() > 0.02 {
+                            (slope_s * (cy[l] * tc + sy[l] * ts)).clamp(-0.78, 0.78)
+                        } else {
+                            0.0
+                        };
+                        pitch_sin[l] = bp;
+                        ox_f64[l] = ctx.cyl_off * cy[l];
+                        oy_f64[l] = ctx.cyl_off * sy[l];
+                        z_half[l] = ctx.cyl_off * bp;
+                    }
                 }
             }
 
             // 2. 4-wide ESDF twin-cylinder screening + exact 3D voxel occupancy + rect guard.
-            let step_esdf_f32 = if FLAT {
-                let fp = fp_opt.unwrap();
+            // Use the flat-plane ESDF only while every active lane stays on the flat slice.
+            let all_lanes_flat = fp_opt.is_some()
+                && (!has_full_body
+                    || (0..4).all(|l| {
+                        !alive[l]
+                            || ((z[l] - start_z).abs() <= 0.04 && pitch_sin[l].abs() <= 0.04)
+                    }));
+            let step_esdf_f32 = if let Some(fp) = fp_opt.filter(|_| all_lanes_flat) {
                 if alive_count == 4 {
                     fp.twin_cylinder_local_4(rx_loc, ry_loc, ox_f32, oy_f32)
                 } else {
@@ -1293,7 +1314,7 @@ impl Mppi3dController {
                     };
                 let blocked_occ = if has_full_body {
                     let need_occ = step_esdf[l] <= ctx.esdf_safe_shell
-                        || !ctx.esdf.inside_safe_xy([x[l], y[l], z[l]], esdf_xy_pad as f64);
+                        || !ctx.esdf.inside_safe_xy([x[l], y[l], z[l]], ctx.cyl_off + ctx.esdf_safe_shell);
                     if need_occ {
                         match full_body_step_occ(
                             ctx.grid, x[l], y[l], z[l], yaw[l], pitch_sin[l], true,
@@ -1306,7 +1327,7 @@ impl Mppi3dController {
                                     pitch_sin[l] = psin;
                                     z_half[l] = ctx.cyl_off * psin;
                                     t < 10
-                                        && speed_sq[l] > 0.16
+                                        && (speed_sq[l] > 0.16 || ex_u[l][2].abs() > 0.35)
                                         && full_body_step_occ(
                                             ctx.grid,
                                             0.5 * (prev_x[l] + x[l]),
@@ -1674,6 +1695,7 @@ impl Mppi3dController {
         let mut last_clr = 0.0;
         let mut last_signed_cross = 0.0;
         let mut last_slope_sin = 0.0;
+        let mut pitch_sin = 0.0_f64;
         let inv_target_w = 1.0 / if ctx.ref_blocked_ahead { 3.5 } else { 6.5 };
 
         let mut cur_esdf_grad = if CBF_PROJECT {
@@ -1733,8 +1755,10 @@ impl Mppi3dController {
             let (s_cur, cross_sq, signed_cross, raw_tc, raw_ts, z_ref, slope_sin, next_hint) =
                 self.project_local(x, y, hint);
             let mut eff_slope = slope_sin;
-            let mut pitch_sin = if FLAT_FAST || ctx.flat_plane.is_some() || ctx.flat_z_slice.is_some() {
-                0.0
+            if FLAT_FAST || ctx.flat_plane.is_some() || ctx.flat_z_slice.is_some() {
+                if !has_full_body {
+                    pitch_sin = 0.0;
+                }
             } else {
                 let z_target = if ctx.reverse_yield && self.ref_len > 0 {
                     let r0 = self.ref_local[0];
@@ -1774,17 +1798,19 @@ impl Mppi3dController {
                 let step_xy = (x - prev_pos[0]).hypot(y - prev_pos[1]);
                 let max_dz = (step_xy * 1.10).clamp(0.015, 0.14);
                 z += (z_target + z_off - z).clamp(-max_dz, max_dz);
-                if eff_slope.abs() > 0.02 {
+                pitch_sin = if eff_slope.abs() > 0.02 {
                     (eff_slope * (cy * raw_tc + sy * raw_ts)).clamp(-0.78, 0.78)
                 } else {
                     0.0
-                }
-            };
+                };
+            }
             let (ox, oy) = (ctx.cyl_off * cy, ctx.cyl_off * sy);
             let rx_loc = (x - ctx.start_pos[0]) as f32;
             let ry_loc = (y - ctx.start_pos[1]) as f32;
 
             // 1. ESDF twin-cylinder screening + exact 3D voxel occupancy + rect guard.
+            let stay_on_flat = !has_full_body
+                || ((z - ctx.start_pos[2]).abs() <= 0.04 && pitch_sin.abs() <= 0.04);
             let step_esdf = if CBF_PROJECT {
                 let fp = fp_opt.unwrap();
                 let d_fast = fp.twin_cylinder_local(rx_loc, ry_loc, ox as f32, oy as f32);
@@ -1794,9 +1820,9 @@ impl Mppi3dController {
                     (d_fast, 0.0, 0.0)
                 };
                 d_fast as f64
-            } else if let Some(fp) = fp_opt {
+            } else if let Some(fp) = fp_opt.filter(|_| stay_on_flat) {
                 fp.twin_cylinder_local(rx_loc, ry_loc, ox as f32, oy as f32) as f64
-            } else if let Some(zs) = ctx.flat_z_slice {
+            } else if let Some(zs) = ctx.flat_z_slice.filter(|_| stay_on_flat) {
                 ctx.esdf.twin_cylinder_distance_flat(x, y, ox, oy, zs) as f64
             } else if ctx.esdf_valid {
                 ctx.esdf.twin_cylinder_distance_pitched([x, y, z], cy, sy, ctx.cyl_off, ctx.cyl_off * pitch_sin) as f64
@@ -1997,7 +2023,7 @@ impl Mppi3dController {
                     let inv_h = 1.0 / pred_horizon;
                     let age_hard_pad = (pred_age.max(0.0) * 0.22).min(0.06);
                     let age_pad = (pred_age.max(0.0) * 0.20).min(0.10);
-                    let max_f = (2.02 * inv_h).min(1.55);
+                    let max_f = (2.02 * inv_h).min(1.35);
                     let f_mid = ((pred_age + (t as f64 + 0.5) * DT) * inv_h).clamp(0.0, max_f);
                     let f_end = ((pred_age + (t as f64 + 1.0) * DT) * inv_h).clamp(0.0, max_f);
                     for pred in extra_preds {
@@ -2024,7 +2050,7 @@ impl Mppi3dController {
                             }
                             if RELAXED_DYN && t < 2 {
                                 if t == 0 {
-                                    let f_now = (pred_age * inv_h).clamp(0.0, 1.35);
+                                    let f_now = (pred_age * inv_h).clamp(0.0, max_f);
                                     let (cx0, cy0) = (pred.start_x + f_now * pdx, pred.start_y + f_now * pdy);
                                     let (ifx, ify) = (ctx.start_pos[0] + ctx.cyl_off * ctx.start_cy, ctx.start_pos[1] + ctx.cyl_off * ctx.start_sy);
                                     let (irx, iry) = (ctx.start_pos[0] - ctx.cyl_off * ctx.start_cy, ctx.start_pos[1] - ctx.cyl_off * ctx.start_sy);
@@ -2055,9 +2081,11 @@ impl Mppi3dController {
                             }
                             let pen = (hard_r - d_dyn_sq.sqrt()) * (1.0 / 0.25);
                             if RELAXED_DYN {
-                                let near_scale = if t < 6 { 1.15 } else { 1.0 };
+                                let time_decay = (1.0 - (t as f64) * 0.05).clamp(0.50, 1.0);
+                                let base_w = 260.0 + 260.0 * time_decay;
+                                let near_scale = 1.0 + 0.15 * time_decay;
                                 max_relaxed_pen = max_relaxed_pen.max(pen * near_scale);
-                                cost += (40.0 + 450.0 * pen * pen) * DT;
+                                cost += (base_w + 900.0 * pen * pen) * DT;
                             } else {
                                 cost += (140.0 + 360.0 * pen * pen) * DT;
                             }
@@ -2146,7 +2174,14 @@ impl Mppi3dController {
                     lane_pen += 6.5 * shortfall * shortfall;
                 }
             }
-            cost += lane_pen - (5.0 * retreat_m.min(0.95) + 3.5 * last_clr.min(0.28) + bay_pullout);
+            // Once safely tucked clear of the oncoming actor's lane on a wide shoulder, moderate
+            // further reverse reward so the robot holds cleanly instead of over-reversing.
+            let retreat_term = if !on_slope && lane_pen < 0.05 && last_signed_cross.abs() >= 0.55 && last_clr >= 0.04 {
+                2.5 * retreat_m.min(0.45)
+            } else {
+                5.0 * retreat_m.min(0.95)
+            };
+            cost += lane_pen - (retreat_term + 3.5 * last_clr.min(0.28) + bay_pullout);
         } else {
             cost -= 6.0 * retreat_m + 5.0 * last_clr.min(0.65);
         }

@@ -223,6 +223,8 @@ pub struct ScanGridView<'a> {
     pub support_bits: &'a [u8],
     pub obstacle_bits: &'a [u8],
     pub known_free_bits: &'a [u8],
+    pub support_z_cols: &'a [u128],
+    pub obstacle_z_cols: &'a [u128],
 }
 
 impl<'a> ScanGridView<'a> {
@@ -244,6 +246,17 @@ impl<'a> ScanGridView<'a> {
         self.support_bits = support_bits;
         self.obstacle_bits = obstacle_bits;
         self.known_free_bits = known_free_bits;
+        self
+    }
+
+    #[inline]
+    pub fn with_surface_layer_cols(
+        mut self,
+        support_z_cols: &'a [u128],
+        obstacle_z_cols: &'a [u128],
+    ) -> Self {
+        self.support_z_cols = support_z_cols;
+        self.obstacle_z_cols = obstacle_z_cols;
         self
     }
 
@@ -1344,8 +1357,57 @@ impl<'a> ScanGridView<'a> {
         let mut wz_arr = [None::<f64>; 4];
         let mut observed = 0u8;
 
+        let use_sup_cols = (sz as usize) <= 128 && self.support_z_cols.len() >= plane;
+        let range_mask = if use_sup_cols {
+            z_range_mask_u128(iz_lo, iz_hi)
+        } else {
+            0
+        };
         let best_in_col = |ix: usize, iy: usize, target_z: f64| -> Option<f64> {
             let col = iy * sx_u + ix;
+            if use_sup_cols {
+                let bits_in_range = self.support_z_cols[col] & range_mask;
+                if bits_in_range == 0 {
+                    return None;
+                }
+                // Keep exact IEEE-754 division parity with the raw Z-major bitmap path.
+                let f_iz = (target_z - g.aabb_min[2]) / res - 0.5;
+                let iz_c = (f_iz.round() as isize).clamp(iz_lo as isize, iz_hi as isize) as usize;
+                if (bits_in_range & (1u128 << iz_c)) != 0 {
+                    return Some(g.aabb_min[2] + (iz_c as f64 + 0.5) * res);
+                }
+                let up_mask = if iz_c < 127 {
+                    bits_in_range & (u128::MAX << (iz_c + 1))
+                } else {
+                    0
+                };
+                let dn_mask = if iz_c > 0 {
+                    bits_in_range & (u128::MAX >> (128 - iz_c))
+                } else {
+                    0
+                };
+                let up_iz = (up_mask != 0).then(|| up_mask.trailing_zeros() as usize);
+                let dn_iz = (dn_mask != 0).then(|| 127 - dn_mask.leading_zeros() as usize);
+                let chosen = match (up_iz, dn_iz) {
+                    (Some(u), Some(d)) => {
+                        let du = u - iz_c;
+                        let dd = iz_c - d;
+                        if du < dd {
+                            u
+                        } else if dd < du {
+                            d
+                        } else if f_iz >= iz_c as f64 {
+                            u
+                        } else {
+                            d
+                        }
+                    }
+                    (Some(u), None) => u,
+                    (None, Some(d)) => d,
+                    (None, None) => return None,
+                };
+                return Some(g.aabb_min[2] + (chosen as f64 + 0.5) * res);
+            }
             let f_iz = (target_z - g.aabb_min[2]) / res - 0.5;
             let iz_c = (f_iz.round() as isize).clamp(iz_lo as isize, iz_hi as isize) as usize;
             let check_iz = |iz: usize| -> Option<f64> {
@@ -1554,7 +1616,7 @@ impl<'a> ScanGridView<'a> {
         let sz_u = g.size_z as usize;
         let plane = sx * sy_u;
 
-        let check_obb = |bits: &[u8], x_hl: f64, y_hw: f64, z_min: f64, z_max: f64| -> i32 {
+        let check_obb = |bits: &[u8], z_cols: &[u128], x_hl: f64, y_hw: f64, z_min: f64, z_max: f64| -> i32 {
             if bits.len() * 8 < plane * sz_u || z_min >= z_max {
                 return 0;
             }
@@ -1585,6 +1647,35 @@ impl<'a> ScanGridView<'a> {
             let hy_lim = y_hw + half_res;
             let hz_lim = hz_b + half_res;
             let x_base_w = g.aabb_min[0] + 0.5 * res - cg[0];
+            if sz_u <= 128 && z_cols.len() >= plane {
+                let z_mask = z_range_mask_u128(iz0, iz1);
+                for iy in iy0..=iy1 {
+                    let vy = g.aabb_min[1] + (iy as f64 + 0.5) * res - cg[1];
+                    let (yx, yy, yz) = (vy * ex[1], vy * ey[1], vy * ez[1]);
+                    let row_col = iy * sx;
+                    for ix in ix0..=ix1 {
+                        let mut col_bits = z_cols[row_col + ix] & z_mask;
+                        if col_bits == 0 {
+                            continue;
+                        }
+                        let vx = x_base_w + (ix as f64) * res;
+                        let (vx_x, vx_y, vx_z) = (vx * ex[0], vx * ey[0], vx * ez[0]);
+                        while col_bits != 0 {
+                            let iz = col_bits.trailing_zeros() as usize;
+                            col_bits &= col_bits - 1;
+                            // Match raw-bitmap coordinate arithmetic and summation order exactly.
+                            let vz = g.aabb_min[2] + (iz as f64 + 0.5) * res - cg[2];
+                            let bx = (vx_x + (yx + vz * ex[2])).abs();
+                            let by = (vx_y + (yy + vz * ey[2])).abs();
+                            let bz = (vx_z + (yz + vz * ez[2])).abs();
+                            if bx <= hx_lim && by <= hy_lim && bz <= hz_lim {
+                                return 1;
+                            }
+                        }
+                    }
+                }
+                return 0;
+            }
             for iz in iz0..=iz1 {
                 let vz = g.aabb_min[2] + (iz as f64 + 0.5) * res - cg[2];
                 let (vzx, vzy, vzz) = (vz * ex[2], vz * ey[2], vz * ez[2]);
@@ -1631,6 +1722,7 @@ impl<'a> ScanGridView<'a> {
         let low_top = -profile.upper_clearance_below_m.min(low_bot.abs() - 0.01);
         let lower_hit = check_obb(
             self.obstacle_bits,
+            self.obstacle_z_cols,
             profile.lower_half_length_m,
             profile.lower_half_width_m,
             low_bot,
@@ -1641,6 +1733,7 @@ impl<'a> ScanGridView<'a> {
         }
         check_obb(
             self.obstacle_bits,
+            self.obstacle_z_cols,
             profile.upper_half_length_m,
             profile.upper_half_width_m,
             -profile.upper_clearance_below_m,
@@ -2559,6 +2652,93 @@ fn z_range_mask_u64(lo: usize, hi: usize) -> u64 {
     (u64::MAX >> (63 - hi)) & (u64::MAX << lo)
 }
 
+#[inline(always)]
+fn z_range_mask_u128(lo: usize, hi: usize) -> u128 {
+    debug_assert!(lo <= hi && hi < 128);
+    (u128::MAX >> (127 - hi)) & (u128::MAX << lo)
+}
+
+/// Transpose sparse Z-major surface bitmap (`sz <= 128`) into 1 `u128` per `(x, y)` column
+/// via 64-bit word scanning so empty 64-voxel spans skip in 1 cycle.
+pub fn build_z_cols_u128(bits: &[u8], sx: usize, sy: usize, sz: usize, cols: &mut Vec<u128>) {
+    let plane = sx.saturating_mul(sy);
+    if plane == 0 || sz == 0 || sz > 128 || bits.len().saturating_mul(8) < plane.saturating_mul(sz)
+    {
+        cols.clear();
+        return;
+    }
+    cols.clear();
+    cols.resize(plane, 0);
+    let avail_bytes = bits.len();
+    for iz in 0..sz {
+        let z_bit = 1u128 << iz;
+        let slice_bit_start = iz * plane;
+        let byte_start = slice_bit_start >> 3;
+        if byte_start >= avail_bytes {
+            break;
+        }
+        let shift = (slice_bit_start & 7) as u32;
+        if shift == 0 {
+            let full_words = (plane >> 6).min((avail_bytes - byte_start) >> 3);
+            for w_idx in 0..full_words {
+                let mut w = load_le_u64(bits, byte_start + (w_idx << 3));
+                if w != 0 {
+                    let base_xy = w_idx << 6;
+                    while w != 0 {
+                        let b = w.trailing_zeros() as usize;
+                        w &= w - 1;
+                        cols[base_xy + b] |= z_bit;
+                    }
+                }
+            }
+            let mut xy = full_words << 6;
+            while xy < plane {
+                let lin = slice_bit_start + xy;
+                let byte_idx = lin >> 3;
+                if byte_idx >= avail_bytes {
+                    break;
+                }
+                if (bits[byte_idx] & (1u8 << (lin & 7))) != 0 {
+                    cols[xy] |= z_bit;
+                }
+                xy += 1;
+            }
+        } else {
+            let inv_shift = 64 - shift;
+            let safe_words = if avail_bytes >= byte_start + 9 {
+                (plane >> 6).min((avail_bytes - byte_start - 9) / 8 + 1)
+            } else {
+                0
+            };
+            for w_idx in 0..safe_words {
+                let bp = byte_start + (w_idx << 3);
+                let mut w = (load_le_u64(bits, bp) >> shift)
+                    | ((bits[bp + 8] as u64) << inv_shift);
+                if w != 0 {
+                    let base_xy = w_idx << 6;
+                    while w != 0 {
+                        let b = w.trailing_zeros() as usize;
+                        w &= w - 1;
+                        cols[base_xy + b] |= z_bit;
+                    }
+                }
+            }
+            let mut xy = safe_words << 6;
+            while xy < plane {
+                let lin = slice_bit_start + xy;
+                let byte_idx = lin >> 3;
+                if byte_idx >= avail_bytes {
+                    break;
+                }
+                if (bits[byte_idx] & (1u8 << (lin & 7))) != 0 {
+                    cols[xy] |= z_bit;
+                }
+                xy += 1;
+            }
+        }
+    }
+}
+
 /// Transpose sparse Z-major measured bitmap (`sz <= 64`) into 1 `u64` per `(x, y)` column
 /// via 64-bit word scanning so empty 64-voxel spans skip in 1 cycle.
 fn build_measured_cols(measured: &[u8], sx: usize, sy: usize, sz: usize, cols: &mut Vec<u64>) {
@@ -2685,6 +2865,8 @@ impl ScanGrid {
             support_bits: &[],
             obstacle_bits: &[],
             known_free_bits: &[],
+            support_z_cols: &[],
+            obstacle_z_cols: &[],
         }
     }
 
@@ -9477,5 +9659,169 @@ mod tests {
                 0
             );
         }
+    }
+
+    // Column-indexed u128 bitmasks must match raw Z-major bitmap queries bit-for-bit across
+    // multi-floor slabs, ramps, steps, sparse support, and pitched/rolled full-body OBBs.
+    #[test]
+    fn surface_layer_z_cols_exact_parity() {
+        let (sx, sy, sz) = (64usize, 48usize, 80usize);
+        let plane = sx * sy;
+        let bytes = (plane * sz).div_ceil(8);
+        let res = 0.05;
+        let mut cfg = make_cfg(sx as i32, sy as i32, sz as i32, res);
+        cfg.aabb_min = [-1.6, -1.2, -0.5];
+        cfg.aabb_max = [
+            -1.6 + sx as f64 * res,
+            -1.2 + sy as f64 * res,
+            -0.5 + sz as f64 * res,
+        ];
+        cfg.cylinder_offset = 0.17;
+        cfg.cylinder_radius = 0.31;
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new())
+            .with_body_profile(BodyProfile3d::default());
+        let inf = vec![0u8; bytes];
+        let meas = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let set_bit = |buf: &mut [u8], ix: usize, iy: usize, iz: usize| {
+            let lin = iz * plane + iy * sx + ix;
+            buf[lin >> 3] |= 1u8 << (lin & 7);
+        };
+        // Ramp + multi-floor overhang + sparse gap + side obstacle boxes.
+        for ix in 4usize..60 {
+            let z_ramp = 10 + (ix.saturating_sub(14) / 3).min(24);
+            for iy in 6..42 {
+                if ix % 7 == 0 && iy % 5 == 0 {
+                    continue; // sparse floor hole
+                }
+                set_bit(&mut sup, ix, iy, z_ramp);
+                if ix >= 30 && iy >= 20 {
+                    set_bit(&mut sup, ix, iy, (z_ramp + 36).min(sz - 1)); // upper floor
+                }
+            }
+            for iz in (z_ramp + 2)..(z_ramp + 18).min(sz) {
+                set_bit(&mut obs, ix, 6, iz);
+                set_bit(&mut obs, ix, 41, iz);
+            }
+        }
+        // Mid-ramp floating obstacle pillar.
+        for ix in 34..38 {
+            for iy in 22..27 {
+                for iz in 20..36 {
+                    set_bit(&mut obs, ix, iy, iz);
+                }
+            }
+        }
+        let mut sup_cols = Vec::new();
+        let mut obs_cols = Vec::new();
+        build_z_cols_u128(&sup, sx, sy, sz, &mut sup_cols);
+        build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
+        let bits = ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        };
+        let raw_view = grid.view(bits).with_surface_layers(&sup, &obs, &kf);
+        let fast_view = raw_view.with_surface_layer_cols(&sup_cols, &obs_cols);
+
+        for ix in (8..56).step_by(3) {
+            let x = -1.6 + (ix as f64 + 0.5) * res;
+            for iy in (10..38).step_by(4) {
+                let y = -1.2 + (iy as f64 + 0.5) * res;
+                for &yaw in &[0.0_f64, 0.35, -0.62, 1.48] {
+                    for &ref_z in &[0.45_f64, 0.72, 1.15, 2.25] {
+                        for &pitch in &[0.0_f64, 0.28, -0.22] {
+                            let q_raw = raw_view.query_4wheel_support_pitched([x, y], yaw, ref_z, pitch);
+                            let q_fast = fast_view.query_4wheel_support_pitched([x, y], yaw, ref_z, pitch);
+                            assert_eq!(
+                                q_raw, q_fast,
+                                "support mismatch at ({x:.2},{y:.2},{ref_z:.2}) yaw={yaw} pitch={pitch}"
+                            );
+                            let o_raw = raw_view.full_body_occupancy_3d([x, y, ref_z], yaw, pitch, 0.08);
+                            let o_fast = fast_view.full_body_occupancy_3d([x, y, ref_z], yaw, pitch, 0.08);
+                            assert_eq!(
+                                o_raw, o_fast,
+                                "obb mismatch at ({x:.2},{y:.2},{ref_z:.2}) yaw={yaw} pitch={pitch}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Non-64-aligned plane (53 x 37 = 1961), full 128 Z-layers including bit 127,
+        // and exact IEEE-754 half-voxel boundaries (e.g. 0.15 / 0.05 vs 0.15 * 20.0).
+        let (nsx, nsy, nsz) = (53usize, 37usize, 128usize);
+        let nplane = nsx * nsy;
+        let nbytes = (nplane * nsz).div_ceil(8);
+        let mut ncfg = make_cfg(nsx as i32, nsy as i32, nsz as i32, res);
+        ncfg.aabb_min = [-1.0, -0.9, 0.0];
+        ncfg.aabb_max = [
+            -1.0 + nsx as f64 * res,
+            -0.9 + nsy as f64 * res,
+            nsz as f64 * res,
+        ];
+        let ngrid = ScanGrid::from_parts(&ncfg, Vec::new(), Vec::new())
+            .with_body_profile(BodyProfile3d::default());
+        let ninf = vec![0u8; nbytes];
+        let nmeas = vec![0u8; nbytes];
+        let mut nsup = vec![0u8; nbytes];
+        let mut nobs = vec![0u8; nbytes];
+        let nkf = vec![0u8; nbytes];
+        let nset = |buf: &mut [u8], ix: usize, iy: usize, iz: usize| {
+            let lin = iz * nplane + iy * nsx + ix;
+            buf[lin >> 3] |= 1u8 << (lin & 7);
+        };
+        for ix in 2..50 {
+            for iy in 2..35 {
+                nset(&mut nsup, ix, iy, 2);
+                nset(&mut nsup, ix, iy, 3); // adjacent layers for exact half-voxel tiebreak!
+                if (ix + iy) % 3 == 0 {
+                    nset(&mut nsup, ix, iy, 127); // top u128 bit
+                }
+                if ix == 26 && iy >= 10 && iy <= 26 {
+                    nset(&mut nobs, ix, iy, 12);
+                    nset(&mut nobs, ix, iy, 127);
+                }
+            }
+        }
+        let mut nsup_cols = Vec::new();
+        let mut nobs_cols = Vec::new();
+        build_z_cols_u128(&nsup, nsx, nsy, nsz, &mut nsup_cols);
+        build_z_cols_u128(&nobs, nsx, nsy, nsz, &mut nobs_cols);
+        assert_eq!(nsup_cols.len(), nplane);
+        let nraw = ngrid
+            .view(ScanBitmaps { inflated: &ninf, measured: &nmeas })
+            .with_surface_layers(&nsup, &nobs, &nkf);
+        let nfast = nraw.with_surface_layer_cols(&nsup_cols, &nobs_cols);
+        let sh = BodyProfile3d::default().support_height_m;
+        // Exact half-voxel targets (0.15 m -> 0.15/0.05 - 0.5 = 2.5) and top bit 127 (6.375 m).
+        for &floor_z in &[0.15_f64, 0.175, 6.375] {
+            let rz = floor_z + sh;
+            for ix in (8..44).step_by(5) {
+                let x = -1.0 + (ix as f64 + 0.5) * res;
+                for iy in (8..30).step_by(5) {
+                    let y = -0.9 + (iy as f64 + 0.5) * res;
+                    for &yaw in &[0.0_f64, 0.42] {
+                        assert_eq!(
+                            nraw.query_4wheel_support_pitched([x, y], yaw, rz, 0.0),
+                            nfast.query_4wheel_support_pitched([x, y], yaw, rz, 0.0),
+                            "non-aligned half-voxel support mismatch at z={floor_z}"
+                        );
+                        assert_eq!(
+                            nraw.full_body_occupancy_3d([x, y, rz], yaw, 0.12, -0.05),
+                            nfast.full_body_occupancy_3d([x, y, rz], yaw, 0.12, -0.05),
+                            "non-aligned obb mismatch at z={floor_z}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // sz > 128 must clear column index and cleanly fall back to raw bitmap queries.
+        let mut over_cols = vec![1u128; 16];
+        build_z_cols_u128(&nsup, 16, 16, 136, &mut over_cols);
+        assert!(over_cols.is_empty(), "sz > 128 must not populate truncated u128 columns");
     }
 }

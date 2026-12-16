@@ -57,9 +57,52 @@ struct GeofenceFileDoc {
     zones: Vec<GeofenceZone>,
 }
 
+#[derive(Deserialize)]
+struct MapNoGoRegionDoc {
+    min: [f64; 3],
+    max: [f64; 3],
+}
+
+#[derive(Deserialize)]
+struct MapNoGoDoc {
+    schema: String,
+    frame_id: String,
+    regions: Vec<MapNoGoRegionDoc>,
+}
+
+pub fn load_map_no_go_regions(map_path: &Path) -> Result<Vec<LtMlsMetricRegion>, String> {
+    let dir = match map_path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let no_go_path = dir.join("no_go.json");
+    if !no_go_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(&no_go_path).map_err(|e| format!("read no_go.json: {e}"))?;
+    let doc: MapNoGoDoc =
+        serde_json::from_str(&text).map_err(|e| format!("parse no_go.json: {e}"))?;
+    if doc.schema != "lingtu.no_go.v1" || doc.frame_id != "map" {
+        return Err("no_go.json requires schema lingtu.no_go.v1 in frame map".to_owned());
+    }
+    let mut out = Vec::with_capacity(doc.regions.len());
+    for r in doc.regions {
+        if !(0..3).all(|i| r.min[i].is_finite() && r.max[i].is_finite() && r.min[i] < r.max[i]) {
+            return Err("no_go.json region bounds must be finite with min < max".to_owned());
+        }
+        out.push(LtMlsMetricRegion {
+            min: LtMlsPoint { x: r.min[0], y: r.min[1], z: r.min[2] },
+            max: LtMlsPoint { x: r.max[0], y: r.max[1], z: r.max[2] },
+        });
+    }
+    Ok(out)
+}
+
 pub struct GeofenceStore {
     zones: BTreeMap<String, GeofenceZone>,
     revision: u64,
+    map_no_go: Vec<LtMlsMetricRegion>,
+    map_no_go_rev: u64,
     persist_path: Option<PathBuf>,
     corrupt_on_load: bool,
     recent_acks: VecDeque<(String, msg::GeofenceCommandAck)>,
@@ -70,6 +113,8 @@ impl GeofenceStore {
         let mut store = Self {
             zones: BTreeMap::new(),
             revision: 0,
+            map_no_go: Vec::new(),
+            map_no_go_rev: 0,
             persist_path,
             corrupt_on_load: false,
             recent_acks: VecDeque::new(),
@@ -84,6 +129,26 @@ impl GeofenceStore {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn no_go_revision(&self) -> u64 {
+        self.revision.wrapping_add(self.map_no_go_rev)
+    }
+
+    pub fn set_map_no_go(&mut self, regions: Vec<LtMlsMetricRegion>) {
+        let same = self.map_no_go.len() == regions.len()
+            && self.map_no_go.iter().zip(regions.iter()).all(|(a, b)| {
+                a.min.x == b.min.x
+                    && a.min.y == b.min.y
+                    && a.min.z == b.min.z
+                    && a.max.x == b.max.x
+                    && a.max.y == b.max.y
+                    && a.max.z == b.max.z
+            });
+        if !same {
+            self.map_no_go = regions;
+            self.map_no_go_rev = self.map_no_go_rev.wrapping_add(1);
+        }
     }
 
     pub fn has_enabled_zones(&self) -> bool {
@@ -126,7 +191,8 @@ impl GeofenceStore {
     }
 
     pub fn scan_no_go_boxes(&self) -> Vec<LtScanNoGoBox> {
-        self.zones
+        let mut boxes: Vec<LtScanNoGoBox> = self
+            .zones
             .values()
             .filter(|z| z.enabled && z.polygon.len() >= 3)
             .filter_map(|z| {
@@ -136,11 +202,17 @@ impl GeofenceStore {
                     max: [hi[0], hi[1], 1e3],
                 })
             })
-            .collect()
+            .collect();
+        boxes.extend(self.map_no_go.iter().map(|r| LtScanNoGoBox {
+            min: [r.min.x, r.min.y, r.min.z],
+            max: [r.max.x, r.max.y, r.max.z],
+        }));
+        boxes
     }
 
     pub fn mls_no_go_regions(&self) -> Vec<LtMlsMetricRegion> {
-        self.zones
+        let mut regions: Vec<LtMlsMetricRegion> = self
+            .zones
             .values()
             .filter(|z| z.enabled && z.polygon.len() >= 3)
             .filter_map(|z| {
@@ -158,7 +230,9 @@ impl GeofenceStore {
                     },
                 })
             })
-            .collect()
+            .collect();
+        regions.extend_from_slice(&self.map_no_go);
+        regions
     }
 
     pub fn handle_command(&mut self, req: &msg::GeofenceCommandRequest) -> msg::GeofenceCommandAck {

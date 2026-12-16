@@ -676,9 +676,6 @@ fn run(mut cfg: Config) -> Result<(), String> {
             req.goal.position.x = w.target.x;
             req.goal.position.y = w.target.y;
             req.goal.position.z = if goal_z.is_finite() { goal_z } else { 0.0 };
-            let half = w.target.yaw * 0.5;
-            req.goal.orientation.z = half.sin();
-            req.goal.orientation.w = half.cos();
         }
         cmd_req_pub.publish(&req).is_ok()
     };
