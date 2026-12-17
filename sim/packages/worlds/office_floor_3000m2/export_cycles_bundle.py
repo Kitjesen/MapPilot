@@ -14,7 +14,7 @@ import numpy as np
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
 WORLD_DIR = pathlib.Path(__file__).resolve().parent
 THUNDER_XML = REPO_ROOT / "sim" / "packages" / "robots" / "doso" / "thunder_v4" / "mjcf" / "thunderv4.xml"
-DEFAULT_RUN_DIR = REPO_ROOT / "artifacts" / "office_multipoint_eval_r6" / "grand_tour"
+DEFAULT_RUN_DIR = REPO_ROOT / "artifacts" / "office_multipoint_eval_r8" / "grand_tour"
 
 
 def floor_z_at(x: float, y: float) -> float:
@@ -339,10 +339,10 @@ def build_bundle(run_dir: pathlib.Path, out_path: pathlib.Path, fps: int = 24) -
         ),
         make_still_cam(
             "02_robot_closeup",
-            "ThunderV4 碳纤维质感与路径光带特写",
+            "ThunderV4 R35 航空银钛旗舰前瞻特写",
             t_lobby,
-            cam_pos=[5.35, 6.25, 0.92],
-            target_offset=[0.35, 0.25, -0.02],
+            cam_pos=[8.28, 7.36, 0.80],
+            target_offset=[0.04, 0.02, -0.04],
             lens_mm=38.0,
         ),
         make_still_cam(
@@ -396,7 +396,7 @@ def build_bundle(run_dir: pathlib.Path, out_path: pathlib.Path, fps: int = 24) -
     ]
 
     # Build 6-shot cinematic tour reel (18.0 s @ 24 fps = 432 frames, 3.0 s / 72 frames per iconic zone)
-    # Runs at ~2.0x real motion speed (~6.0 s real mission per 3.0 s screen time) for brisk, fluid cinema pacing!
+    # Tighter low-angle Steadicam dolly tracks showcasing R35 aerospace silver silhouette & architectural depth!
     clip_specs = [
         {
             "id": "clip1_lobby",
@@ -405,9 +405,9 @@ def build_bundle(run_dir: pathlib.Path, out_path: pathlib.Path, fps: int = 24) -
             "t_end": min(float(times[-1]), t_lobby + 4.8),
             "n_frames": 72,
             "cam_mode": "dolly",
-            "cam_start": [3.2, 3.5, 1.78],
-            "cam_end": [6.0, 5.4, 1.56],
-            "lens_mm": 25.0,
+            "cam_start": [3.7, 3.8, 1.56],
+            "cam_end": [6.3, 5.2, 1.18],
+            "lens_mm": 26.0,
         },
         {
             "id": "clip2_cafe",
@@ -416,9 +416,9 @@ def build_bundle(run_dir: pathlib.Path, out_path: pathlib.Path, fps: int = 24) -
             "t_end": min(float(times[-1]), t_cafe + 3.8),
             "n_frames": 72,
             "cam_mode": "dolly",
-            "cam_start": [14.2, 20.4, 1.66],
-            "cam_end": [12.5, 22.4, 1.56],
-            "lens_mm": 25.0,
+            "cam_start": [14.0, 20.6, 1.52],
+            "cam_end": [12.1, 22.3, 1.18],
+            "lens_mm": 26.0,
         },
         {
             "id": "clip3_bullpen",
@@ -427,9 +427,9 @@ def build_bundle(run_dir: pathlib.Path, out_path: pathlib.Path, fps: int = 24) -
             "t_end": min(float(times[-1]), t_bullpen + 3.5),
             "n_frames": 72,
             "cam_mode": "dolly",
-            "cam_start": [21.0, 23.6, 1.70],
-            "cam_end": [25.2, 24.0, 1.60],
-            "lens_mm": 26.0,
+            "cam_start": [21.2, 23.8, 1.58],
+            "cam_end": [25.0, 24.3, 1.24],
+            "lens_mm": 28.0,
         },
         {
             "id": "clip4_server_ramp",
@@ -438,9 +438,9 @@ def build_bundle(run_dir: pathlib.Path, out_path: pathlib.Path, fps: int = 24) -
             "t_end": min(float(times[-1]), t_ramp + 5.0),
             "n_frames": 72,
             "cam_mode": "dolly",
-            "cam_start": [24.65, 34.05, 1.48],
-            "cam_end": [25.4, 37.2, 1.52],
-            "lens_mm": 24.0,
+            "cam_start": [24.65, 34.05, 1.38],
+            "cam_end": [25.35, 37.3, 1.34],
+            "lens_mm": 25.0,
         },
         {
             "id": "clip5_showroom",
@@ -449,9 +449,9 @@ def build_bundle(run_dir: pathlib.Path, out_path: pathlib.Path, fps: int = 24) -
             "t_end": min(float(times[-1]), t_showroom + 3.5),
             "n_frames": 72,
             "cam_mode": "dolly",
-            "cam_start": [48.2, 13.6, 1.72],
-            "cam_end": [50.2, 11.4, 1.58],
-            "lens_mm": 24.0,
+            "cam_start": [48.4, 13.3, 1.56],
+            "cam_end": [50.2, 11.1, 1.22],
+            "lens_mm": 25.0,
         },
         {
             "id": "clip6_return_home",
@@ -460,9 +460,9 @@ def build_bundle(run_dir: pathlib.Path, out_path: pathlib.Path, fps: int = 24) -
             "t_end": min(float(times[-1]) - 0.2, home_hit_t + 0.5),
             "n_frames": 72,
             "cam_mode": "dolly",
-            "cam_start": [16.5, 9.7, 1.64],
-            "cam_end": [13.2, 9.4, 1.54],
-            "lens_mm": 25.0,
+            "cam_start": [16.2, 9.6, 1.52],
+            "cam_end": [12.4, 8.9, 1.18],
+            "lens_mm": 26.0,
         },
     ]
 

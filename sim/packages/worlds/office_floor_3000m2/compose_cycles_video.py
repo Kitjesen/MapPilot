@@ -202,30 +202,20 @@ def main() -> None:
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdin is not None
 
-    # Pre-identify clip transition boundaries for crisp 3-frame cinema dip-to-black fades
-    clip_ids = [item[2]["clip_id"] for item in available]
+    # Clean straight editorial cuts + subtle fade ONLY at reel start/end (never muddy half-black frames at clip cuts!)
     fade_len = 3
-
-    kf_margin = min(6, max(0, len(available) // 20))
+    kf_margin = min(10, max(0, len(available) // 20))
     kf_indices = np.linspace(kf_margin, len(available) - 1 - kf_margin, 9, dtype=int).tolist()
     kf_imgs: list[Image.Image] = []
 
     for pos_i, (_, fp, fm) in enumerate(available):
         im = Image.open(fp).convert("RGB")
 
-        # Gentle fade at start/end of each clip boundary on the 3D video layer (keep HUD sharp!)
         fade_alpha = 1.0
-        cur_clip = clip_ids[pos_i]
-        dist_from_start = 0
-        while pos_i - dist_from_start > 0 and clip_ids[pos_i - dist_from_start - 1] == cur_clip:
-            dist_from_start += 1
-        dist_to_end = 0
-        while pos_i + dist_to_end < len(clip_ids) - 1 and clip_ids[pos_i + dist_to_end + 1] == cur_clip:
-            dist_to_end += 1
-        if dist_from_start < fade_len:
-            fade_alpha = min(fade_alpha, (dist_from_start + 1) / (fade_len + 1))
-        if dist_to_end < fade_len:
-            fade_alpha = min(fade_alpha, (dist_to_end + 1) / (fade_len + 1))
+        if pos_i < fade_len:
+            fade_alpha = (pos_i + 1) / (fade_len + 1)
+        elif pos_i >= len(available) - fade_len:
+            fade_alpha = (len(available) - pos_i) / (fade_len + 1)
 
         if fade_alpha < 0.999:
             arr = np.asarray(im, dtype=np.float32) * fade_alpha

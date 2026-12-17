@@ -37,6 +37,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--start-frame", type=int, default=0)
     parser.add_argument("--end-frame", type=int, default=-1)
     parser.add_argument("--shot-filter", type=str, default="")
+    parser.add_argument(
+        "--r35-rig",
+        type=pathlib.Path,
+        default=pathlib.Path(
+            r"C:\Users\99563\.gemini\antigravity\brain\194ddb42-d0f9-4cb0-aaf3-8405e9063590\scratch\thunder_r35_rig.blend"
+        ),
+    )
     parser.add_argument("--save-blend", type=pathlib.Path, default=None)
     return parser.parse_args(argv)
 
@@ -123,7 +130,7 @@ def configure_cycles(scene: bpy.types.Scene, width: int, height: int, samples: i
             break
         except Exception:
             continue
-    scene.view_settings.exposure = 0.35
+    scene.view_settings.exposure = 0.42
     scene.view_settings.gamma = 1.0
 
     # Subtle optical Fog Glow compositor glare (only true HDR light sources > 1.7 bloom)
@@ -164,17 +171,17 @@ def build_nishita_world(scene: bpy.types.Scene) -> None:
     sky.sky_type = "NISHITA"
     sky.sun_disc = True
     sky.sun_size = math.radians(1.1)
-    sky.sun_intensity = 1.08
-    sky.sun_elevation = math.radians(21.0)
+    sky.sun_intensity = 1.24
+    sky.sun_elevation = math.radians(18.5)
     # South-Southeast afternoon sun: streams diagonally through South AND East curtain walls!
-    sky.sun_rotation = math.radians(144.0)
+    sky.sun_rotation = math.radians(142.0)
     sky.altitude = 65.0
     sky.air_density = 1.0
-    sky.dust_density = 0.65
-    sky.ozone_density = 2.2
+    sky.dust_density = 0.58
+    sky.ozone_density = 2.25
 
     bg = nt.nodes.new("ShaderNodeBackground")
-    bg.inputs["Strength"].default_value = 0.36
+    bg.inputs["Strength"].default_value = 0.40
 
     out = nt.nodes.new("ShaderNodeOutputWorld")
     nt.links.new(sky.outputs["Color"], bg.inputs["Color"])
@@ -717,21 +724,38 @@ class MaterialLibrary:
             bsdf.inputs["Base Color"].default_value = tint_col
 
         if not has_orm:
-            # Architectural surface polish calibration (terrazzo/marble/concrete get crisp clearcoat reflection!)
+            # Architectural surface polish calibration with procedural micro-roughness breakup!
             r_val = md["roughness"]
             if mat_name in ("floor_stone", "floor_corridor", "floor_concrete", "marble_white"):
                 r_val = min(r_val, 0.22)
-                bsdf.inputs["Coat Weight"].default_value = 0.35
-                bsdf.inputs["Coat Roughness"].default_value = 0.10
+                bsdf.inputs["Coat Weight"].default_value = 0.38
+                bsdf.inputs["Coat Roughness"].default_value = 0.09
             elif mat_name in ("floor_oak", "floor_exec_walnut", "walnut_wood", "oak_wood"):
                 r_val = min(r_val, 0.36)
-                bsdf.inputs["Coat Weight"].default_value = 0.18
-                bsdf.inputs["Coat Roughness"].default_value = 0.18
+                bsdf.inputs["Coat Weight"].default_value = 0.20
+                bsdf.inputs["Coat Roughness"].default_value = 0.16
             elif mat_name == "cafe_subway_tile_mat":
                 r_val = 0.14
                 bsdf.inputs["Coat Weight"].default_value = 0.55
                 bsdf.inputs["Coat Roughness"].default_value = 0.06
-            bsdf.inputs["Roughness"].default_value = max(0.04, min(0.96, r_val))
+            base_r = max(0.04, min(0.96, r_val))
+            if (not is_mesh) and mat_name.startswith("floor_"):
+                g_pos = nt.nodes.new("ShaderNodeNewGeometry")
+                noise = nt.nodes.new("ShaderNodeTexNoise")
+                noise.inputs["Scale"].default_value = 0.85
+                noise.inputs["Detail"].default_value = 5.0
+                noise.inputs["Roughness"].default_value = 0.62
+                nt.links.new(g_pos.outputs["Position"], noise.inputs["Vector"])
+                mr_r = nt.nodes.new("ShaderNodeMapRange")
+                mr_r.clamp = True
+                mr_r.inputs["From Min"].default_value = 0.25
+                mr_r.inputs["From Max"].default_value = 0.78
+                mr_r.inputs["To Min"].default_value = max(0.05, base_r - 0.05)
+                mr_r.inputs["To Max"].default_value = min(0.55, base_r + 0.09)
+                nt.links.new(noise.outputs["Fac"], mr_r.inputs["Value"])
+                nt.links.new(mr_r.outputs["Result"], bsdf.inputs["Roughness"])
+            else:
+                bsdf.inputs["Roughness"].default_value = base_r
             bsdf.inputs["Metallic"].default_value = md["metallic"]
 
         # Normal map + V-Ray style architectural Bevel micro-catchlights on sharp edges
@@ -1098,11 +1122,11 @@ def import_office_world(
                 tmat = bpy.data.materials.new("Exhibit_BrushedTitanium")
                 tmat.use_nodes = True
                 tbsdf = tmat.node_tree.nodes["Principled BSDF"]
-                tbsdf.inputs["Base Color"].default_value = (0.42, 0.46, 0.52, 1.0)
-                tbsdf.inputs["Metallic"].default_value = 0.90
+                tbsdf.inputs["Base Color"].default_value = (0.58, 0.62, 0.67, 1.0)
+                tbsdf.inputs["Metallic"].default_value = 0.86
                 tbsdf.inputs["Roughness"].default_value = 0.22
-                tbsdf.inputs["Coat Weight"].default_value = 0.35
-                tbsdf.inputs["Coat Roughness"].default_value = 0.08
+                tbsdf.inputs["Coat Weight"].default_value = 0.42
+                tbsdf.inputs["Coat Roughness"].default_value = 0.06
                 mat_lib.cache[("__exhibit_titanium__", True)] = tmat
             mat = mat_lib.cache[("__exhibit_titanium__", True)]
         else:
@@ -1178,6 +1202,47 @@ def import_office_world(
         n_lights += 1
 
     build_skyline_backdrop(world_dir, col_world)
+
+    # Framed minimalist architectural artwork on Lobby west wall next to clock (adds gallery poise to 01_lobby_hero)
+    art_frame = bpy.data.objects.new("Lobby_West_Art_Frame", unit_box)
+    art_frame.location = (0.24, 12.1, 1.62)
+    art_frame.scale = (0.025, 0.88, 0.56)
+    col_world.objects.link(art_frame)
+    art_frame.material_slots[0].link = "OBJECT"
+    art_frame.material_slots[0].material = mat_lib.get("mullion_dark", is_mesh=False)
+
+    art_mat = bpy.data.materials.new("Lobby_Modern_Canvas")
+    art_mat.use_nodes = True
+    ant = art_mat.node_tree
+    ant.nodes.clear()
+    aout = ant.nodes.new("ShaderNodeOutputMaterial")
+    absdf = ant.nodes.new("ShaderNodeBsdfPrincipled")
+    absdf.inputs["Roughness"].default_value = 0.72
+    ntex = ant.nodes.new("ShaderNodeTexWave")
+    ntex.wave_type = "RINGS"
+    ntex.rings_direction = "SPHERICAL"
+    ntex.inputs["Scale"].default_value = 2.6
+    ntex.inputs["Distortion"].default_value = 3.2
+    atc = ant.nodes.new("ShaderNodeTexCoord")
+    ant.links.new(atc.outputs["UV"], ntex.inputs["Vector"])
+    ramp = ant.nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].position = 0.15
+    ramp.color_ramp.elements[0].color = (0.09, 0.17, 0.28, 1.0)
+    ramp.color_ramp.elements[1].position = 0.82
+    ramp.color_ramp.elements[1].color = (0.76, 0.62, 0.42, 1.0)
+    e_mid = ramp.color_ramp.elements.new(0.48)
+    e_mid.color = (0.88, 0.86, 0.82, 1.0)
+    ant.links.new(ntex.outputs["Fac"], ramp.inputs["Fac"])
+    ant.links.new(ramp.outputs["Color"], absdf.inputs["Base Color"])
+    ant.links.new(absdf.outputs["BSDF"], aout.inputs["Surface"])
+
+    art_canvas = bpy.data.objects.new("Lobby_West_Art_Canvas", unit_box)
+    art_canvas.location = (0.258, 12.1, 1.62)
+    art_canvas.scale = (0.012, 0.82, 0.50)
+    col_world.objects.link(art_canvas)
+    art_canvas.material_slots[0].link = "OBJECT"
+    art_canvas.material_slots[0].material = art_mat
+
     print(f"[World] Built {n_spawned} geoms + {n_lights} real Cycles lights in {time.perf_counter() - t0:.2f}s")
 
 
@@ -1269,10 +1334,30 @@ def create_thunderv4_materials() -> dict[str, bpy.types.Material]:
     return mats
 
 
-def import_thunderv4(links: list[dict[str, Any]], col_robot: bpy.types.Collection) -> dict[str, bpy.types.Object]:
-    """Import ThunderV4's 21 visual STL meshes with industrial PBR shaders."""
+def import_thunderv4(
+    links: list[dict[str, Any]],
+    col_robot: bpy.types.Collection,
+    r35_rig: pathlib.Path | None = None,
+) -> dict[str, bpy.types.Object]:
+    """Import articulated ThunderV4 flagship R35 rig (.blend) or fallback to STL meshes."""
+    if r35_rig is not None and r35_rig.exists():
+        with bpy.data.libraries.load(str(r35_rig), link=False) as (data_from, data_to):
+            data_to.objects = [n for n in data_from.objects if n.startswith("R35_")]
+        robot_objs: dict[str, bpy.types.Object] = {}
+        for obj in data_to.objects:
+            if obj is None:
+                continue
+            bname = obj.name.removeprefix("R35_")
+            col_robot.objects.link(obj)
+            obj.hide_render = False
+            obj.hide_viewport = False
+            obj.rotation_mode = "QUATERNION"
+            robot_objs[bname] = obj
+        print(f"[Robot] Loaded {len(robot_objs)} articulated R35 flagship links from {r35_rig.name}")
+        return robot_objs
+
     mats = create_thunderv4_materials()
-    robot_objs: dict[str, bpy.types.Object] = {}
+    robot_objs = {}
     for lk in links:
         bname = lk["body"]
         stl_path = lk["stl"]
@@ -1792,7 +1877,7 @@ def main() -> None:
         scene.collection.children.link(c)
 
     import_office_world(world_xml, world_dir, col_world, col_lights)
-    robot_objs = import_thunderv4(bundle["robot_links"], col_robot)
+    robot_objs = import_thunderv4(bundle["robot_links"], col_robot, r35_rig=args.r35_rig)
     _, val_cur_s, val_phase = build_web_trajectory_ribbon(bundle["path_points"], bundle["path_s"], col_fx)
     wp_records, robot_ring, fx_mats = build_web_waypoints_and_robot_ring(bundle["waypoints"], col_fx)
     cam = setup_camera(scene)
