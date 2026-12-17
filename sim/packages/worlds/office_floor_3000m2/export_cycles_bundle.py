@@ -341,9 +341,9 @@ def build_bundle(run_dir: pathlib.Path, out_path: pathlib.Path, fps: int = 24) -
             "02_robot_closeup",
             "ThunderV4 R35 航空银钛旗舰前瞻特写",
             t_lobby,
-            cam_pos=[8.28, 7.36, 0.80],
-            target_offset=[0.04, 0.02, -0.04],
-            lens_mm=38.0,
+            cam_pos=[8.62, 7.72, 0.78],
+            target_offset=[0.04, 0.02, -0.10],
+            lens_mm=34.0,
         ),
         make_still_cam(
             "03_cafe_barista",

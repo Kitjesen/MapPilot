@@ -68,7 +68,13 @@ def clear_scene() -> None:
     bpy.ops.wm.read_factory_settings(use_empty=True)
 
 
-def configure_cycles(scene: bpy.types.Scene, width: int, height: int, samples: int) -> None:
+def configure_cycles(
+    scene: bpy.types.Scene,
+    width: int,
+    height: int,
+    samples: int,
+    motion_blur: bool = False,
+) -> None:
     scene.render.engine = "CYCLES"
     prefs = bpy.context.preferences.addons["cycles"].preferences
     device_type = "OPTIX"
@@ -121,6 +127,8 @@ def configure_cycles(scene: bpy.types.Scene, width: int, height: int, samples: i
     scene.render.image_settings.file_format = "PNG"
     scene.render.image_settings.color_mode = "RGB"
     scene.render.image_settings.compression = 15
+    scene.render.use_motion_blur = motion_blur
+    scene.render.motion_blur_shutter = 0.5
 
     # AgX Filmic color management
     scene.view_settings.view_transform = "AgX"
@@ -133,7 +141,7 @@ def configure_cycles(scene: bpy.types.Scene, width: int, height: int, samples: i
     scene.view_settings.exposure = 0.42
     scene.view_settings.gamma = 1.0
 
-    # Subtle optical Fog Glow compositor glare (only true HDR light sources > 1.7 bloom)
+    # Subtle cinema optical finishing: restrained Fog Glow, hairline lens CA/distortion, and soft edge vignette
     scene.use_nodes = True
     nt = scene.node_tree
     nt.nodes.clear()
@@ -142,21 +150,51 @@ def configure_cycles(scene: bpy.types.Scene, width: int, height: int, samples: i
     glare.glare_type = "FOG_GLOW"
     glare.quality = "HIGH"
     if "Threshold" in glare.inputs:
-        glare.inputs["Threshold"].default_value = 1.75
+        glare.inputs["Threshold"].default_value = 1.55
     else:
-        glare.threshold = 1.75
+        glare.threshold = 1.55
     if "Strength" in glare.inputs:
-        glare.inputs["Strength"].default_value = 0.16
+        glare.inputs["Strength"].default_value = 0.14
     elif hasattr(glare, "mix"):
-        glare.mix = -0.82
+        glare.mix = -0.84
     if "Size" in glare.inputs:
         glare.inputs["Size"].default_value = 7
     elif hasattr(glare, "size"):
         glare.size = 7
+
+    lens = nt.nodes.new("CompositorNodeLensdist")
+    lens.inputs["Fit"].default_value = True
+    lens.inputs["Distortion"].default_value = -0.004
+    lens.inputs["Dispersion"].default_value = 0.0018
+
+    mask = nt.nodes.new("CompositorNodeEllipseMask")
+    mask.inputs["Size"].default_value = (1.18, 1.12)
+    blur = nt.nodes.new("CompositorNodeBlur")
+    blur.filter_type = "GAUSS"
+    blur.inputs["Size"].default_value = (240.0, 240.0)
+    mrange = nt.nodes.new("CompositorNodeMapRange")
+    mrange.use_clamp = True
+    mrange.inputs["From Min"].default_value = 0.0
+    mrange.inputs["From Max"].default_value = 1.0
+    mrange.inputs["To Min"].default_value = 0.85
+    mrange.inputs["To Max"].default_value = 1.0
+
+    vig = nt.nodes.new("CompositorNodeMixRGB")
+    vig.blend_type = "MULTIPLY"
+    vig.inputs["Fac"].default_value = 1.0
+
     comp = nt.nodes.new("CompositorNodeComposite")
     nt.links.new(rl.outputs["Image"], glare.inputs["Image"])
-    nt.links.new(glare.outputs["Image"], comp.inputs["Image"])
-    print(f"[Cycles] device={scene.cycles.device} ({device_type}) {width}x{height} @ {samples} spp (AgX)")
+    nt.links.new(glare.outputs["Image"], lens.inputs["Image"])
+    nt.links.new(mask.outputs["Mask"], blur.inputs["Image"])
+    nt.links.new(blur.outputs["Image"], mrange.inputs["Value"])
+    nt.links.new(lens.outputs["Image"], vig.inputs[1])
+    nt.links.new(mrange.outputs["Value"], vig.inputs[2])
+    nt.links.new(vig.outputs["Image"], comp.inputs["Image"])
+    print(
+        f"[Cycles] device={scene.cycles.device} ({device_type}) {width}x{height} @ {samples} spp "
+        f"(AgX, mb={motion_blur})"
+    )
 
 
 def build_nishita_world(scene: bpy.types.Scene) -> None:
@@ -576,29 +614,29 @@ class MaterialLibrary:
             self.cache[key] = mat
             return mat
 
-        # 1b. Designer frosted opal milk-glass pendant globes (warm glowing core -> creamy rim, never flat white disc!)
+        # 1b. Designer frosted opal milk-glass pendant globes (warm glowing core -> creamy rim, never blown-out white)
         if mat_name == "pendant_opal_glow":
             lw = nt.nodes.new("ShaderNodeLayerWeight")
-            lw.inputs["Blend"].default_value = 0.35
+            lw.inputs["Blend"].default_value = 0.38
             col_mix = nt.nodes.new("ShaderNodeMix")
             col_mix.data_type = "RGBA"
-            col_mix.inputs["A"].default_value = (1.0, 0.90, 0.72, 1.0)
-            col_mix.inputs["B"].default_value = (0.92, 0.84, 0.74, 1.0)
+            col_mix.inputs["A"].default_value = (1.0, 0.87, 0.66, 1.0)
+            col_mix.inputs["B"].default_value = (0.88, 0.78, 0.64, 1.0)
             nt.links.new(lw.outputs["Facing"], col_mix.inputs["Factor"])
 
             str_map = nt.nodes.new("ShaderNodeMapRange")
             str_map.clamp = True
             str_map.inputs["From Min"].default_value = 0.0
             str_map.inputs["From Max"].default_value = 1.0
-            str_map.inputs["To Min"].default_value = 3.4
-            str_map.inputs["To Max"].default_value = 1.25
+            str_map.inputs["To Min"].default_value = 1.65
+            str_map.inputs["To Max"].default_value = 0.55
             nt.links.new(lw.outputs["Facing"], str_map.inputs["Value"])
 
             bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
-            bsdf.inputs["Base Color"].default_value = (0.96, 0.92, 0.86, 1.0)
-            bsdf.inputs["Roughness"].default_value = 0.22
-            bsdf.inputs["Coat Weight"].default_value = 0.65
-            bsdf.inputs["Coat Roughness"].default_value = 0.08
+            bsdf.inputs["Base Color"].default_value = (0.95, 0.90, 0.82, 1.0)
+            bsdf.inputs["Roughness"].default_value = 0.24
+            bsdf.inputs["Coat Weight"].default_value = 0.60
+            bsdf.inputs["Coat Roughness"].default_value = 0.09
             nt.links.new(col_mix.outputs["Result"], bsdf.inputs["Emission Color"])
             nt.links.new(str_map.outputs["Result"], bsdf.inputs["Emission Strength"])
             nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
@@ -655,11 +693,23 @@ class MaterialLibrary:
 
         layers = md["layers"]
 
-        # Base color + RGB texture + tint
+        # Base color + RGB texture + tint (with crisp Cycles overrides for IDE screens & R35 showroom signage)
         tint_col = (rgba[0], rgba[1], rgba[2], 1.0)
         color_socket = None
         if "rgb" in layers:
-            img_rgb = self.load_image(layers["rgb"], "sRGB")
+            img_rgb = None
+            orig_tex = self.textures.get(layers["rgb"])
+            if orig_tex is not None:
+                override_map = {
+                    "ide_code.png": self.world_dir / "textures" / "cycles_ide_code.png",
+                    "showroom_wall.png": self.world_dir / "textures" / "cycles_showroom_wall.png",
+                }
+                ov_path = override_map.get(orig_tex.name)
+                if ov_path is not None and ov_path.exists():
+                    img_rgb = bpy.data.images.load(str(ov_path), check_existing=True)
+                    img_rgb.colorspace_settings.name = "sRGB"
+            if img_rgb is None:
+                img_rgb = self.load_image(layers["rgb"], "sRGB")
             if img_rgb is not None:
                 tn = nt.nodes.new("ShaderNodeTexImage")
                 tn.image = img_rgb
@@ -761,14 +811,38 @@ class MaterialLibrary:
         # Normal map + V-Ray style architectural Bevel micro-catchlights on sharp edges
         bevel_mats = {
             "marble_white", "walnut_wood", "oak_wood", "mullion_dark",
-            "metal_steel", "wall_plaster", "wall_exterior", "floor_stone", "floor_corridor",
+            "metal_steel", "wall_plaster", "wall_exterior", "floor_stone", "floor_corridor", "rack_black",
         }
         use_bevel = (not is_mesh) and (mat_name in bevel_mats)
         bevel_node = None
         if use_bevel:
             bevel_node = nt.nodes.new("ShaderNodeBevel")
             bevel_node.samples = 4
-            bevel_node.inputs["Radius"].default_value = 0.0045
+            bevel_node.inputs["Radius"].default_value = 0.0055 if mat_name == "rack_black" else 0.0045
+
+        # Subtle micro-relief bump for matte drywall orange-peel & powder-coated rack steel
+        micro_bump = None
+        if (not is_mesh) and mat_name in ("wall_plaster", "wall_exterior", "rack_black"):
+            gp = nt.nodes.new("ShaderNodeNewGeometry")
+            ns = nt.nodes.new("ShaderNodeTexNoise")
+            ns.inputs["Scale"].default_value = 185.0 if mat_name == "rack_black" else 74.0
+            ns.inputs["Detail"].default_value = 5.0 if mat_name == "rack_black" else 4.0
+            ns.inputs["Roughness"].default_value = 0.62
+            nt.links.new(gp.outputs["Position"], ns.inputs["Vector"])
+            micro_bump = nt.nodes.new("ShaderNodeBump")
+            micro_bump.inputs["Strength"].default_value = 0.065 if mat_name == "rack_black" else 0.05
+            micro_bump.inputs["Distance"].default_value = 0.0012 if mat_name == "rack_black" else 0.002
+            nt.links.new(ns.outputs["Fac"], micro_bump.inputs["Height"])
+            if mat_name == "rack_black":
+                bsdf.inputs["Metallic"].default_value = 0.38
+                mr_rk = nt.nodes.new("ShaderNodeMapRange")
+                mr_rk.clamp = True
+                mr_rk.inputs["From Min"].default_value = 0.25
+                mr_rk.inputs["From Max"].default_value = 0.78
+                mr_rk.inputs["To Min"].default_value = 0.34
+                mr_rk.inputs["To Max"].default_value = 0.46
+                nt.links.new(ns.outputs["Fac"], mr_rk.inputs["Value"])
+                nt.links.new(mr_rk.outputs["Result"], bsdf.inputs["Roughness"])
 
         if "normal" in layers:
             img_nrm = self.load_image(layers["normal"], "Non-Color")
@@ -782,11 +856,20 @@ class MaterialLibrary:
                 nm = nt.nodes.new("ShaderNodeNormalMap")
                 nm.inputs["Strength"].default_value = 0.58 if not is_mesh else 0.72
                 nt.links.new(tn_nrm.outputs["Color"], nm.inputs["Color"])
+                n_out = nm.outputs["Normal"]
+                if micro_bump is not None:
+                    nt.links.new(n_out, micro_bump.inputs["Normal"])
+                    n_out = micro_bump.outputs["Normal"]
                 if bevel_node is not None:
-                    nt.links.new(nm.outputs["Normal"], bevel_node.inputs["Normal"])
+                    nt.links.new(n_out, bevel_node.inputs["Normal"])
                     nt.links.new(bevel_node.outputs["Normal"], bsdf.inputs["Normal"])
                 else:
-                    nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+                    nt.links.new(n_out, bsdf.inputs["Normal"])
+        elif micro_bump is not None and bevel_node is not None:
+            nt.links.new(micro_bump.outputs["Normal"], bevel_node.inputs["Normal"])
+            nt.links.new(bevel_node.outputs["Normal"], bsdf.inputs["Normal"])
+        elif micro_bump is not None:
+            nt.links.new(micro_bump.outputs["Normal"], bsdf.inputs["Normal"])
         elif bevel_node is not None:
             nt.links.new(bevel_node.outputs["Normal"], bsdf.inputs["Normal"])
 
@@ -1026,6 +1109,9 @@ def import_office_world(
             continue
         if "_sky_" in gname and gname.startswith("win_"):
             continue
+        # Replaced with crisp right-facing Swiss analog clocks in add_architectural_details()
+        if gname.startswith("wall_clock_"):
+            continue
 
         gtype = g.attrib.get("type", "box")
         mname = g.attrib.get("material", "")
@@ -1101,7 +1187,33 @@ def import_office_world(
         elif gname.startswith("show_case_g_"):
             eff_mat_name = "glass_vitrine"
 
-        if gname.startswith("elev_door_"):
+        if gname == "srv_aisle_gl":
+            if ("__aisle_glass__", False) not in mat_lib.cache:
+                gmat = bpy.data.materials.new("Server_Containment_Glass")
+                gmat.use_nodes = True
+                gnt = gmat.node_tree
+                gnt.nodes.clear()
+                gout = gnt.nodes.new("ShaderNodeOutputMaterial")
+                glp = gnt.nodes.new("ShaderNodeLightPath")
+                gtr = gnt.nodes.new("ShaderNodeBsdfTransparent")
+                gtr.inputs["Color"].default_value = (0.94, 0.96, 0.98, 1.0)
+                ggl = gnt.nodes.new("ShaderNodeBsdfGlossy")
+                ggl.inputs["Color"].default_value = (0.86, 0.90, 0.94, 1.0)
+                ggl.inputs["Roughness"].default_value = 0.24
+                glw = gnt.nodes.new("ShaderNodeLayerWeight")
+                glw.inputs["Blend"].default_value = 0.045
+                gmix = gnt.nodes.new("ShaderNodeMixShader")
+                gnt.links.new(glw.outputs["Fresnel"], gmix.inputs["Fac"])
+                gnt.links.new(gtr.outputs["BSDF"], gmix.inputs[1])
+                gnt.links.new(ggl.outputs["BSDF"], gmix.inputs[2])
+                gsh = gnt.nodes.new("ShaderNodeMixShader")
+                gnt.links.new(glp.outputs["Is Shadow Ray"], gsh.inputs["Fac"])
+                gnt.links.new(gmix.outputs["Shader"], gsh.inputs[1])
+                gnt.links.new(gtr.outputs["BSDF"], gsh.inputs[2])
+                gnt.links.new(gsh.outputs["Shader"], gout.inputs["Surface"])
+                mat_lib.cache[("__aisle_glass__", False)] = gmat
+            mat = mat_lib.cache[("__aisle_glass__", False)]
+        elif gname.startswith("elev_door_"):
             if ("__elev_stainless__", False) not in mat_lib.cache:
                 emat = bpy.data.materials.new("Brushed_Stainless_Elevator")
                 emat.use_nodes = True
@@ -1134,6 +1246,10 @@ def import_office_world(
         col_world.objects.link(obj)
         obj.material_slots[0].link = "OBJECT"
         obj.material_slots[0].material = mat
+        if gname.startswith("potted_plant_01_") and mname.endswith("_p0"):
+            sub = obj.modifiers.new("SmoothPot", type="SUBSURF")
+            sub.levels = 1
+            sub.render_levels = 1
 
         # Prevent acoustic ceiling slab from casting dark downward roof occlusion on exterior sun? No, keep real ceiling shadow!
         # Spawn real Cycles architectural lights at actual light fixtures!
@@ -1243,7 +1359,129 @@ def import_office_world(
     art_canvas.material_slots[0].link = "OBJECT"
     art_canvas.material_slots[0].material = art_mat
 
+    add_architectural_details(col_world, unit_box, unit_cyl, mat_lib, world_dir)
+
     print(f"[World] Built {n_spawned} geoms + {n_lights} real Cycles lights in {time.perf_counter() - t0:.2f}s")
+
+
+def add_architectural_details(
+    col_world: bpy.types.Collection,
+    unit_box: bpy.types.Mesh,
+    unit_cyl: bpy.types.Mesh,
+    mat_lib: MaterialLibrary,
+    world_dir: pathlib.Path,
+) -> None:
+    """Add real analog wall clocks, ceiling MEP fixtures, railing anchor flanges, switches & rack LEDs."""
+    def put(name: str, mesh: bpy.types.Mesh, loc, scale, mat, rot_quat=None):
+        o = bpy.data.objects.new(name, mesh)
+        o.location = loc
+        o.scale = scale
+        if rot_quat is not None:
+            o.rotation_mode = "QUATERNION"
+            o.rotation_quaternion = rot_quat
+        col_world.objects.link(o)
+        o.material_slots[0].link = "OBJECT"
+        o.material_slots[0].material = mat
+        return o
+
+    # Shared architectural fixture materials
+    def make_solid_mat(name: str, rgba, metal: float = 0.0, rough: float = 0.4, emit=None, emit_str: float = 0.0):
+        m = bpy.data.materials.new(name)
+        m.use_nodes = True
+        b = m.node_tree.nodes["Principled BSDF"]
+        b.inputs["Base Color"].default_value = (*rgba, 1.0)
+        b.inputs["Metallic"].default_value = metal
+        b.inputs["Roughness"].default_value = rough
+        if emit is not None and emit_str > 0.0:
+            b.inputs["Emission Color"].default_value = (*emit, 1.0)
+            b.inputs["Emission Strength"].default_value = emit_str
+        return m
+
+    mat_alu = make_solid_mat("MEP_BrushedAlu", (0.72, 0.74, 0.76), metal=0.86, rough=0.26)
+    mat_white_mep = make_solid_mat("MEP_PowderWhite", (0.86, 0.85, 0.82), metal=0.0, rough=0.38)
+    mat_dark_vent = make_solid_mat("MEP_VentRecess", (0.04, 0.045, 0.055), metal=0.25, rough=0.72)
+    mat_chrome_flange = make_solid_mat("Railing_StainlessFlange", (0.74, 0.76, 0.79), metal=0.95, rough=0.18)
+    mat_led_g = make_solid_mat("Rack_StatusGreen", (0.12, 0.95, 0.42), emit=(0.12, 0.95, 0.42), emit_str=3.5)
+    mat_led_a = make_solid_mat("Rack_StatusAmber", (1.0, 0.62, 0.14), emit=(1.0, 0.62, 0.14), emit_str=3.2)
+
+    # 1. Right-facing Swiss architectural analog wall clocks (Lobby + NOC)
+    dial_path = world_dir / "textures" / "cycles_clock_dial.png"
+    if dial_path.exists():
+        dial_mat = bpy.data.materials.new("Clock_Dial_Mat")
+        dial_mat.use_nodes = True
+        dnt = dial_mat.node_tree
+        dbsdf = dnt.nodes["Principled BSDF"]
+        dbsdf.inputs["Roughness"].default_value = 0.22
+        dbsdf.inputs["Coat Weight"].default_value = 0.78
+        dbsdf.inputs["Coat Roughness"].default_value = 0.04
+        dtex = dnt.nodes.new("ShaderNodeTexImage")
+        dtex.image = bpy.data.images.load(str(dial_path), check_existing=True)
+        dtex.image.colorspace_settings.name = "sRGB"
+        dnt.links.new(dtex.outputs["Color"], dbsdf.inputs["Base Color"])
+
+        # Build clean flat disc with upright planar UV facing -Y
+        disc = bpy.data.meshes.new("Clock_Dial_Disc")
+        bm = bmesh.new()
+        segs = 48
+        uv_l = bm.loops.layers.uv.new("UVMap")
+        vs = [bm.verts.new((math.cos(2 * math.pi * i / segs), 0.0, math.sin(2 * math.pi * i / segs))) for i in range(segs)]
+        f = bm.faces.new(vs)
+        for lp in f.loops:
+            lp[uv_l].uv = (0.5 + 0.5 * lp.vert.co.x, 0.5 + 0.5 * lp.vert.co.z)
+        bm.to_mesh(disc)
+        bm.free()
+        disc.materials.append(dial_mat)
+
+        rot_face_ny = Matrix.Rotation(math.pi / 2.0, 4, "X").to_quaternion()
+        for cname, (cx, cy, cz) in (("Lobby_Clock", (8.20, 13.34, 2.02)), ("NOC_Clock", (50.00, 49.64, 2.08))):
+            put(f"{cname}_Bezel", unit_cyl, (cx, cy, cz), (0.215, 0.215, 0.022), mat_alu, rot_face_ny)
+            put(f"{cname}_Face", disc, (cx, cy - 0.024, cz), (0.195, 1.0, 0.195), dial_mat)
+
+    # 2. Stainless steel anchor baseplate flanges under all 6 server ramp railing posts
+    for idx, (px, py) in enumerate((
+        (24.62, 37.05), (24.62, 38.00), (24.62, 38.95),
+        (27.38, 37.05), (27.38, 38.00), (27.38, 38.95),
+    )):
+        fz = 0.12 if py >= 37.95 else 0.12 * max(0.0, (py - 35.9) / 2.05)
+        put(f"Ramp_Flange_{idx}", unit_cyl, (px, py, fz + 0.006), (0.056, 0.056, 0.008), mat_chrome_flange)
+        put(f"Ramp_Collar_{idx}", unit_cyl, (px, py, fz + 0.018), (0.032, 0.032, 0.012), mat_alu)
+
+    # 3. Wall light switches & electrical outlets on hero matte drywall planes
+    for sname, loc, sc in (
+        ("Switch_Server1805", (24.08, 35.81, 1.24), (0.045, 0.008, 0.068)),
+        ("Switch_LobbyWest", (0.23, 10.65, 1.24), (0.008, 0.045, 0.068)),
+        ("Outlet_LobbyWest", (0.23, 10.65, 0.34), (0.008, 0.062, 0.042)),
+    ):
+        put(sname, unit_box, loc, sc, mat_white_mep)
+
+    # 4. Ceiling MEP fixtures (AC supply diffusers, fire sprinklers, smoke detectors) at z ~ 2.976
+    diffusers = [
+        (6.4, 9.2), (12.2, 9.2), (9.0, 23.0), (14.2, 23.0),
+        (24.0, 25.0), (31.0, 25.0), (26.0, 41.0), (26.0, 46.0),
+        (50.0, 7.6), (55.0, 10.5),
+    ]
+    for i, (dx, dy) in enumerate(diffusers):
+        put(f"MEP_DiffFrame_{i}", unit_box, (dx, dy, 2.978), (0.29, 0.29, 0.010), mat_white_mep)
+        put(f"MEP_DiffSlot_{i}", unit_box, (dx, dy, 2.972), (0.23, 0.23, 0.006), mat_dark_vent)
+        put(f"MEP_DiffCore_{i}", unit_box, (dx, dy, 2.968), (0.14, 0.14, 0.005), mat_white_mep)
+
+    sprinklers = [
+        (5.0, 6.2), (10.5, 11.0), (7.5, 25.5), (12.5, 21.0),
+        (25.5, 22.0), (29.5, 28.0), (24.5, 43.0), (27.5, 39.2),
+        (48.5, 9.8), (53.5, 6.8),
+    ]
+    for i, (sx, sy) in enumerate(sprinklers):
+        put(f"MEP_Sprinkler_{i}", unit_cyl, (sx, sy, 2.972), (0.032, 0.032, 0.008), mat_chrome_flange)
+        put(f"MEP_SmokeDet_{i}", unit_cyl, (sx + 1.1, sy - 0.8, 2.966), (0.068, 0.068, 0.018), mat_white_mep)
+
+    # 5. Server room foreground right rack trim & live status LEDs (south face of rack_e1_cab at y=40.20)
+    for lx in (28.36, 28.58, 29.82, 30.04):
+        put(f"Rack_E1_Trim_{lx:.2f}", unit_box, (lx, 40.195, 1.19), (0.018, 0.006, 0.98), mat_alu)
+    for i, (lx, lz, m) in enumerate((
+        (28.44, 1.88, mat_led_g), (28.49, 1.88, mat_led_g),
+        (28.44, 1.82, mat_led_a), (28.49, 1.82, mat_led_g),
+    )):
+        put(f"Rack_E1_LED_{i}", unit_box, (lx, 40.188, lz), (0.012, 0.006, 0.009), m)
 
 
 def create_thunderv4_materials() -> dict[str, bpy.types.Material]:
@@ -1354,6 +1592,7 @@ def import_thunderv4(
             obj.rotation_mode = "QUATERNION"
             robot_objs[bname] = obj
         print(f"[Robot] Loaded {len(robot_objs)} articulated R35 flagship links from {r35_rig.name}")
+        upgrade_r35_materials(robot_objs)
         return robot_objs
 
     mats = create_thunderv4_materials()
@@ -1417,6 +1656,129 @@ def import_thunderv4(
         robot_objs[bname] = obj
     print(f"[Robot] Loaded {len(robot_objs)} ThunderV4 visual STL links")
     return robot_objs
+
+
+def upgrade_r35_materials(robot_objs: dict[str, bpy.types.Object]) -> None:
+    """Elevate R35 studio preview shaders to real optics, anodized metal grain, crevice AO & tire rubber."""
+    seen: set[int] = set()
+    n_upgraded = 0
+    for obj in robot_objs.values():
+        if obj.data is None or not hasattr(obj.data, "materials"):
+            continue
+        for mat in obj.data.materials:
+            if mat is None or mat.as_pointer() in seen or not mat.use_nodes:
+                continue
+            seen.add(mat.as_pointer())
+            nt = mat.node_tree
+            bsdfs = [n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"]
+            if not bsdfs:
+                continue
+            b = bsdfs[0]
+            mn = mat.name
+
+            # 1. Optical AR-coated camera visor & LiDAR dome (deep black cavity + sharp sapphire-tinted reflection)
+            if mn == "sensor":
+                b.inputs["Base Color"].default_value = (0.004, 0.007, 0.014, 1.0)
+                b.inputs["Metallic"].default_value = 0.08
+                b.inputs["Roughness"].default_value = 0.016
+                if "Specular IOR Level" in b.inputs:
+                    b.inputs["Specular IOR Level"].default_value = 0.85
+                b.inputs["Coat Weight"].default_value = 1.0
+                b.inputs["Coat Roughness"].default_value = 0.010
+                if "Coat IOR" in b.inputs:
+                    b.inputs["Coat IOR"].default_value = 1.60
+                if "Coat Tint" in b.inputs:
+                    b.inputs["Coat Tint"].default_value = (0.68, 0.82, 1.0, 1.0)
+                n_upgraded += 1
+                continue
+
+            # 2. Refined frosted opal side status bar & battery LEDs (never blow out under AgX)
+            if mn == "R34_opal_PC_status_light":
+                b.inputs["Emission Strength"].default_value = 2.2
+                n_upgraded += 1
+                continue
+            if mn == "emissive_battery_led_green":
+                b.inputs["Emission Strength"].default_value = 3.8
+                n_upgraded += 1
+                continue
+
+            # 3. Vulcanized tire & TPU elastomer rubber (micro-grain, satin sheen, readable dark charcoal)
+            is_rubber = any(k in mn for k in ("rubber", "Rubber", "TPU_"))
+            is_silver = mn in (
+                "R26_satin_titanium_continuous_shell", "V081_head_silver",
+                "R21_satin_silver", "R21_satin_silver.001", "silver",
+            )
+            is_dark_metal = mn in (
+                "R21_graphite_wave_face", "graphite", "V081_device_dark",
+                "R49_Titanium_BlueGrey_Guard", "R50_Restored_original_cap_screws", "静态展示_深灰金属",
+            )
+            if not (is_rubber or is_silver or is_dark_metal):
+                continue
+
+            tc = nt.nodes.new("ShaderNodeTexCoord")
+            noise = nt.nodes.new("ShaderNodeTexNoise")
+            noise.inputs["Detail"].default_value = 6.0
+            noise.inputs["Roughness"].default_value = 0.64
+            nt.links.new(tc.outputs["Object"], noise.inputs["Vector"])
+
+            bump = nt.nodes.new("ShaderNodeBump")
+            nt.links.new(noise.outputs["Fac"], bump.inputs["Height"])
+            if not b.inputs["Normal"].is_linked:
+                nt.links.new(bump.outputs["Normal"], b.inputs["Normal"])
+
+            mr_r = nt.nodes.new("ShaderNodeMapRange")
+            mr_r.clamp = True
+            mr_r.inputs["From Min"].default_value = 0.25
+            mr_r.inputs["From Max"].default_value = 0.78
+            nt.links.new(noise.outputs["Fac"], mr_r.inputs["Value"])
+
+            if is_rubber:
+                if mn == "rubber":
+                    b.inputs["Base Color"].default_value = (0.024, 0.027, 0.032, 1.0)
+                elif "Black rubber" in mn:
+                    b.inputs["Base Color"].default_value = (0.022, 0.025, 0.029, 1.0)
+                noise.inputs["Scale"].default_value = 680.0
+                bump.inputs["Strength"].default_value = 0.14
+                bump.inputs["Distance"].default_value = 0.0005
+                mr_r.inputs["To Min"].default_value = 0.44
+                mr_r.inputs["To Max"].default_value = 0.62
+                b.inputs["Coat Weight"].default_value = 0.10
+                b.inputs["Coat Roughness"].default_value = 0.35
+            else:
+                # Bead-blasted anodized titanium/aluminum & CNC gunmetal with subtle crevice AO darkening
+                noise.inputs["Scale"].default_value = 920.0
+                bump.inputs["Strength"].default_value = 0.045
+                bump.inputs["Distance"].default_value = 0.0003
+                if is_silver:
+                    b.inputs["Metallic"].default_value = 0.80 if "R26" in mn or "V081" in mn or mn == "silver" else 0.70
+                    mr_r.inputs["To Min"].default_value = 0.19
+                    mr_r.inputs["To Max"].default_value = 0.29
+                    b.inputs["Coat Weight"].default_value = 0.38
+                    b.inputs["Coat Roughness"].default_value = 0.09
+                else:
+                    b.inputs["Metallic"].default_value = 0.86 if "R50" in mn else 0.62
+                    mr_r.inputs["To Min"].default_value = 0.23
+                    mr_r.inputs["To Max"].default_value = 0.36
+                    b.inputs["Coat Weight"].default_value = 0.24
+                    b.inputs["Coat Roughness"].default_value = 0.12
+
+                if not b.inputs["Base Color"].is_linked:
+                    bc = tuple(b.inputs["Base Color"].default_value)
+                    ao = nt.nodes.new("ShaderNodeAmbientOcclusion")
+                    ao.samples = 8
+                    ao.inputs["Distance"].default_value = 0.055
+                    ao.inputs["Color"].default_value = bc
+                    mul = nt.nodes.new("ShaderNodeMix")
+                    mul.data_type = "RGBA"
+                    mul.blend_type = "MULTIPLY"
+                    mul.inputs["Factor"].default_value = 0.38
+                    mul.inputs["A"].default_value = bc
+                    nt.links.new(ao.outputs["AO"], mul.inputs["B"])
+                    nt.links.new(mul.outputs["Result"], b.inputs["Base Color"])
+
+            nt.links.new(mr_r.outputs["Result"], b.inputs["Roughness"])
+            n_upgraded += 1
+    print(f"[Robot] Upgraded {n_upgraded} R35 flagship shaders (AR optics, anodized metal, AO, tire rubber)")
 
 
 def apply_robot_pose(robot_objs: dict[str, bpy.types.Object], poses: dict[str, list[float]]) -> None:
@@ -1608,16 +1970,16 @@ def build_web_trajectory_ribbon(
     nt.links.new(pulse_band.outputs["Result"], col_pulse.inputs["Factor"])
     nt.links.new(col_core.outputs["Result"], col_pulse.inputs["A"])
 
-    # Opacity = ahead_mask * edge_feather * (0.24 + 0.14 * spine + 0.12 * pulse) — crystal-clear wood/stone grain underneath!
+    # Restrained projected floor-light opacity so real wood/terrazzo & contact shadows dominate cleanly
     op1 = nt.nodes.new("ShaderNodeMath")
     op1.operation = "MULTIPLY_ADD"
-    op1.inputs[1].default_value = 0.14
-    op1.inputs[2].default_value = 0.24
+    op1.inputs[1].default_value = 0.09
+    op1.inputs[2].default_value = 0.13
     nt.links.new(spine.outputs["Value"], op1.inputs[0])
 
     op2 = nt.nodes.new("ShaderNodeMath")
     op2.operation = "MULTIPLY_ADD"
-    op2.inputs[1].default_value = 0.12
+    op2.inputs[1].default_value = 0.07
     nt.links.new(pulse_band.outputs["Result"], op2.inputs[0])
     nt.links.new(op1.outputs["Value"], op2.inputs[2])
 
@@ -1631,11 +1993,11 @@ def build_web_trajectory_ribbon(
     nt.links.new(op3.outputs["Value"], final_alpha.inputs[0])
     nt.links.new(ahead_mask.outputs["Value"], final_alpha.inputs[1])
 
-    # Restrained silk emission 0.95 + 0.45 * pulse (never blows out to white under AgX!)
+    # Restrained silk emission 0.68 + 0.28 * pulse (never blows out to white under AgX!)
     em_str = nt.nodes.new("ShaderNodeMath")
     em_str.operation = "MULTIPLY_ADD"
-    em_str.inputs[1].default_value = 0.45
-    em_str.inputs[2].default_value = 0.95
+    em_str.inputs[1].default_value = 0.28
+    em_str.inputs[2].default_value = 0.68
     nt.links.new(pulse_band.outputs["Result"], em_str.inputs[0])
 
     em = nt.nodes.new("ShaderNodeEmission")
@@ -1866,7 +2228,7 @@ def main() -> None:
 
     clear_scene()
     scene = bpy.context.scene
-    configure_cycles(scene, args.width, args.height, args.samples)
+    configure_cycles(scene, args.width, args.height, args.samples, motion_blur=(args.mode == "video"))
     build_nishita_world(scene)
 
     col_world = bpy.data.collections.new("Office_3000m2")
