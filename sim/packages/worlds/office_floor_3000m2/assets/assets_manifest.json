@@ -213,6 +213,36 @@
         }
       ]
     },
+    "anthurium_botany_01": {
+      "id": "anthurium_botany_01",
+      "dims_xyz_m": [
+        2.7708,
+        1.7762,
+        0.4801
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_anthurium_botany_01_p0",
+          "obj": "meshes/anthurium_botany_01_p0.obj",
+          "verts": 2863,
+          "tris": 4625,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": true,
+            "rgb": "meshes/anthurium_botany_01_p0_rgb.png",
+            "normal": "meshes/anthurium_botany_01_p0_normal.png",
+            "orm": "meshes/anthurium_botany_01_p0_orm.png"
+          }
+        }
+      ]
+    },
     "bar_chair_round_01": {
       "id": "bar_chair_round_01",
       "dims_xyz_m": [
@@ -413,6 +443,66 @@
         }
       ]
     },
+    "ceramic_vase_02": {
+      "id": "ceramic_vase_02",
+      "dims_xyz_m": [
+        0.2184,
+        0.2184,
+        0.3092
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_ceramic_vase_02_p0",
+          "obj": "meshes/ceramic_vase_02_p0.obj",
+          "verts": 7094,
+          "tris": 11128,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/ceramic_vase_02_p0_rgb.png",
+            "normal": "meshes/ceramic_vase_02_p0_normal.png",
+            "orm": "meshes/ceramic_vase_02_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "ceramic_vase_03": {
+      "id": "ceramic_vase_03",
+      "dims_xyz_m": [
+        0.1122,
+        0.1122,
+        0.4144
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_ceramic_vase_03_p0",
+          "obj": "meshes/ceramic_vase_03_p0.obj",
+          "verts": 7263,
+          "tris": 11136,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/ceramic_vase_03_p0_rgb.png",
+            "normal": "meshes/ceramic_vase_03_p0_normal.png",
+            "orm": "meshes/ceramic_vase_03_p0_orm.png"
+          }
+        }
+      ]
+    },
     "classic_laptop": {
       "id": "classic_laptop",
       "dims_xyz_m": [
@@ -456,6 +546,36 @@
             "metallic": 0.0,
             "roughness": 0.6000000238418579,
             "alpha_mask": false
+          }
+        }
+      ]
+    },
+    "clipboard": {
+      "id": "clipboard",
+      "dims_xyz_m": [
+        0.2286,
+        0.3366,
+        0.042
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_clipboard_p0",
+          "obj": "meshes/clipboard_p0.obj",
+          "verts": 4608,
+          "tris": 6176,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/clipboard_p0_rgb.png",
+            "normal": "meshes/clipboard_p0_normal.png",
+            "orm": "meshes/clipboard_p0_orm.png"
           }
         }
       ]
@@ -630,6 +750,36 @@
         }
       ]
     },
+    "hand_truck": {
+      "id": "hand_truck",
+      "dims_xyz_m": [
+        0.5933,
+        0.6925,
+        1.4025
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_hand_truck_p0",
+          "obj": "meshes/hand_truck_p0.obj",
+          "verts": 14262,
+          "tris": 13220,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/hand_truck_p0_rgb.png",
+            "normal": "meshes/hand_truck_p0_normal.png",
+            "orm": "meshes/hand_truck_p0_orm.png"
+          }
+        }
+      ]
+    },
     "hanging_picture_frame_01": {
       "id": "hanging_picture_frame_01",
       "dims_xyz_m": [
@@ -699,6 +849,136 @@
         }
       ]
     },
+    "industrial_microscope": {
+      "id": "industrial_microscope",
+      "dims_xyz_m": [
+        0.2145,
+        0.4981,
+        0.4617
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_industrial_microscope_p0",
+          "obj": "meshes/industrial_microscope_p0.obj",
+          "verts": 15713,
+          "tris": 16598,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/industrial_microscope_p0_rgb.png",
+            "normal": "meshes/industrial_microscope_p0_normal.png",
+            "orm": "meshes/industrial_microscope_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "industrial_storage_cart": {
+      "id": "industrial_storage_cart",
+      "dims_xyz_m": [
+        1.6027,
+        1.1014,
+        1.3766
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_industrial_storage_cart_p0",
+          "obj": "meshes/industrial_storage_cart_p0.obj",
+          "verts": 3361,
+          "tris": 4916,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/industrial_storage_cart_p0_rgb.png",
+            "normal": "meshes/industrial_storage_cart_p0_normal.png",
+            "orm": "meshes/industrial_storage_cart_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "korean_fire_extinguisher_01": {
+      "id": "korean_fire_extinguisher_01",
+      "dims_xyz_m": [
+        0.28,
+        0.3674,
+        0.6593
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_korean_fire_extinguisher_01_p0",
+          "obj": "meshes/korean_fire_extinguisher_01_p0.obj",
+          "verts": 6575,
+          "tris": 9561,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/korean_fire_extinguisher_01_p0_rgb.png",
+            "normal": "meshes/korean_fire_extinguisher_01_p0_normal.png",
+            "orm": "meshes/korean_fire_extinguisher_01_p0_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_korean_fire_extinguisher_01_p1",
+          "obj": "meshes/korean_fire_extinguisher_01_p1.obj",
+          "verts": 270,
+          "tris": 320,
+          "material": {
+            "base_rgba": [
+              1.0,
+              1.0,
+              1.0,
+              0.30000001192092896
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": true,
+            "rgb": "meshes/korean_fire_extinguisher_01_p1_rgb.png",
+            "normal": "meshes/korean_fire_extinguisher_01_p1_normal.png",
+            "orm": "meshes/korean_fire_extinguisher_01_p1_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_korean_fire_extinguisher_01_p2",
+          "obj": "meshes/korean_fire_extinguisher_01_p2.obj",
+          "verts": 30,
+          "tris": 32,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": true,
+            "rgb": "meshes/korean_fire_extinguisher_01_p2_rgb.png",
+            "normal": "meshes/korean_fire_extinguisher_01_p2_normal.png",
+            "orm": "meshes/korean_fire_extinguisher_01_p2_orm.png"
+          }
+        }
+      ]
+    },
     "metal_tool_chest": {
       "id": "metal_tool_chest",
       "dims_xyz_m": [
@@ -725,6 +1005,106 @@
             "rgb": "meshes/metal_tool_chest_p0_rgb.png",
             "normal": "meshes/metal_tool_chest_p0_normal.png",
             "orm": "meshes/metal_tool_chest_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "metal_toolbox": {
+      "id": "metal_toolbox",
+      "dims_xyz_m": [
+        0.4,
+        0.2705,
+        0.3047
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_metal_toolbox_p0",
+          "obj": "meshes/metal_toolbox_p0.obj",
+          "verts": 11985,
+          "tris": 14228,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/metal_toolbox_p0_rgb.png",
+            "normal": "meshes/metal_toolbox_p0_normal.png",
+            "orm": "meshes/metal_toolbox_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "metal_trash_can": {
+      "id": "metal_trash_can",
+      "dims_xyz_m": [
+        1.778,
+        0.5563,
+        0.9062
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_metal_trash_can_p0",
+          "obj": "meshes/metal_trash_can_p0.obj",
+          "verts": 4358,
+          "tris": 6428,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/metal_trash_can_p0_rgb.png",
+            "normal": "meshes/metal_trash_can_p0_normal.png",
+            "orm": "meshes/metal_trash_can_p0_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_metal_trash_can_p1",
+          "obj": "meshes/metal_trash_can_p1.obj",
+          "verts": 3335,
+          "tris": 4928,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/metal_trash_can_p1_rgb.png",
+            "normal": "meshes/metal_trash_can_p1_normal.png",
+            "orm": "meshes/metal_trash_can_p1_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_metal_trash_can_p2",
+          "obj": "meshes/metal_trash_can_p2.obj",
+          "verts": 1589,
+          "tris": 2604,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/metal_trash_can_p2_rgb.png",
+            "normal": "meshes/metal_trash_can_p2_normal.png",
+            "orm": "meshes/metal_trash_can_p2_orm.png"
           }
         }
       ]
@@ -1019,6 +1399,66 @@
         }
       ]
     },
+    "plastic_crate_02": {
+      "id": "plastic_crate_02",
+      "dims_xyz_m": [
+        0.5055,
+        0.4055,
+        0.2541
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_plastic_crate_02_p0",
+          "obj": "meshes/plastic_crate_02_p0.obj",
+          "verts": 4744,
+          "tris": 5840,
+          "material": {
+            "base_rgba": [
+              1.0,
+              0.40816283226013184,
+              0.0,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": true,
+            "rgb": "meshes/plastic_crate_02_p0_rgb.png",
+            "normal": "meshes/plastic_crate_02_p0_normal.png",
+            "orm": "meshes/plastic_crate_02_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "plastic_thermos": {
+      "id": "plastic_thermos",
+      "dims_xyz_m": [
+        0.1406,
+        0.1093,
+        0.3204
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_plastic_thermos_p0",
+          "obj": "meshes/plastic_thermos_p0.obj",
+          "verts": 4293,
+          "tris": 5514,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/plastic_thermos_p0_rgb.png",
+            "normal": "meshes/plastic_thermos_p0_normal.png",
+            "orm": "meshes/plastic_thermos_p0_orm.png"
+          }
+        }
+      ]
+    },
     "potted_plant_01": {
       "id": "potted_plant_01",
       "dims_xyz_m": [
@@ -1149,6 +1589,86 @@
         }
       ]
     },
+    "power_box_01": {
+      "id": "power_box_01",
+      "dims_xyz_m": [
+        0.4603,
+        0.399,
+        0.5031
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_power_box_01_p0",
+          "obj": "meshes/power_box_01_p0.obj",
+          "verts": 6360,
+          "tris": 5576,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/power_box_01_p0_rgb.png",
+            "normal": "meshes/power_box_01_p0_normal.png",
+            "orm": "meshes/power_box_01_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "retro_multimeter": {
+      "id": "retro_multimeter",
+      "dims_xyz_m": [
+        0.216,
+        0.2026,
+        0.2786
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_retro_multimeter_p0",
+          "obj": "meshes/retro_multimeter_p0.obj",
+          "verts": 6861,
+          "tris": 8946,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/retro_multimeter_p0_rgb.png",
+            "normal": "meshes/retro_multimeter_p0_normal.png",
+            "orm": "meshes/retro_multimeter_p0_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_retro_multimeter_p1",
+          "obj": "meshes/retro_multimeter_p1.obj",
+          "verts": 4,
+          "tris": 2,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": true,
+            "rgb": "meshes/retro_multimeter_p1_rgb.png",
+            "normal": "meshes/retro_multimeter_p1_normal.png",
+            "orm": "meshes/retro_multimeter_p1_orm.png"
+          }
+        }
+      ]
+    },
     "round_wooden_table_01": {
       "id": "round_wooden_table_01",
       "dims_xyz_m": [
@@ -1175,6 +1695,36 @@
             "rgb": "meshes/round_wooden_table_01_p0_rgb.png",
             "normal": "meshes/round_wooden_table_01_p0_normal.png",
             "orm": "meshes/round_wooden_table_01_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "screwdrivers_02": {
+      "id": "screwdrivers_02",
+      "dims_xyz_m": [
+        0.1005,
+        0.2699,
+        0.0271
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_screwdrivers_02_p0",
+          "obj": "meshes/screwdrivers_02_p0.obj",
+          "verts": 2576,
+          "tris": 3548,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/screwdrivers_02_p0_rgb.png",
+            "normal": "meshes/screwdrivers_02_p0_normal.png",
+            "orm": "meshes/screwdrivers_02_p0_orm.png"
           }
         }
       ]
@@ -1225,6 +1775,66 @@
             "rgb": "meshes/security_camera_01_p1_rgb.png",
             "normal": "meshes/security_camera_01_p1_normal.png",
             "orm": "meshes/security_camera_01_p1_orm.png"
+          }
+        }
+      ]
+    },
+    "side_table_01": {
+      "id": "side_table_01",
+      "dims_xyz_m": [
+        0.55,
+        0.45,
+        0.5507
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_side_table_01_p0",
+          "obj": "meshes/side_table_01_p0.obj",
+          "verts": 3164,
+          "tris": 2756,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/side_table_01_p0_rgb.png",
+            "normal": "meshes/side_table_01_p0_normal.png",
+            "orm": "meshes/side_table_01_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "sofa_02": {
+      "id": "sofa_02",
+      "dims_xyz_m": [
+        1.8072,
+        0.8178,
+        0.7095
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_sofa_02_p0",
+          "obj": "meshes/sofa_02_p0.obj",
+          "verts": 1828,
+          "tris": 2728,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/sofa_02_p0_rgb.png",
+            "normal": "meshes/sofa_02_p0_normal.png",
+            "orm": "meshes/sofa_02_p0_orm.png"
           }
         }
       ]
@@ -1329,6 +1939,76 @@
         }
       ]
     },
+    "standing_picture_frame_01": {
+      "id": "standing_picture_frame_01",
+      "dims_xyz_m": [
+        0.1003,
+        0.2008,
+        0.2497
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_standing_picture_frame_01_p0",
+          "obj": "meshes/standing_picture_frame_01_p0.obj",
+          "verts": 4,
+          "tris": 2,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": true,
+            "rgb": "meshes/standing_picture_frame_01_p0_rgb.png",
+            "normal": "meshes/standing_picture_frame_01_p0_normal.png",
+            "orm": "meshes/standing_picture_frame_01_p0_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_standing_picture_frame_01_p1",
+          "obj": "meshes/standing_picture_frame_01_p1.obj",
+          "verts": 4,
+          "tris": 2,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/standing_picture_frame_01_p1_rgb.png",
+            "normal": "meshes/standing_picture_frame_01_p1_normal.png",
+            "orm": "meshes/standing_picture_frame_01_p1_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_standing_picture_frame_01_p2",
+          "obj": "meshes/standing_picture_frame_01_p2.obj",
+          "verts": 1418,
+          "tris": 1630,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/standing_picture_frame_01_p2_rgb.png",
+            "normal": "meshes/standing_picture_frame_01_p2_normal.png",
+            "orm": "meshes/standing_picture_frame_01_p2_orm.png"
+          }
+        }
+      ]
+    },
     "stationery_supplies": {
       "id": "stationery_supplies",
       "dims_xyz_m": [
@@ -1419,6 +2099,36 @@
         }
       ]
     },
+    "throw_pillows_01": {
+      "id": "throw_pillows_01",
+      "dims_xyz_m": [
+        0.9401,
+        0.4519,
+        0.4502
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_throw_pillows_01_p0",
+          "obj": "meshes/throw_pillows_01_p0.obj",
+          "verts": 3370,
+          "tris": 6362,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/throw_pillows_01_p0_rgb.png",
+            "normal": "meshes/throw_pillows_01_p0_normal.png",
+            "orm": "meshes/throw_pillows_01_p0_orm.png"
+          }
+        }
+      ]
+    },
     "tool_cart": {
       "id": "tool_cart",
       "dims_xyz_m": [
@@ -1445,6 +2155,86 @@
             "rgb": "meshes/tool_cart_p0_rgb.png",
             "normal": "meshes/tool_cart_p0_normal.png",
             "orm": "meshes/tool_cart_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "vintage_electric_kettle": {
+      "id": "vintage_electric_kettle",
+      "dims_xyz_m": [
+        0.3209,
+        0.2486,
+        0.3047
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_vintage_electric_kettle_p0",
+          "obj": "meshes/vintage_electric_kettle_p0.obj",
+          "verts": 10130,
+          "tris": 14650,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/vintage_electric_kettle_p0_rgb.png",
+            "normal": "meshes/vintage_electric_kettle_p0_normal.png",
+            "orm": "meshes/vintage_electric_kettle_p0_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_vintage_electric_kettle_p1",
+          "obj": "meshes/vintage_electric_kettle_p1.obj",
+          "verts": 107,
+          "tris": 188,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": true,
+            "rgb": "meshes/vintage_electric_kettle_p1_rgb.png",
+            "normal": "meshes/vintage_electric_kettle_p1_normal.png",
+            "orm": "meshes/vintage_electric_kettle_p1_orm.png"
+          }
+        }
+      ]
+    },
+    "vintage_stapler": {
+      "id": "vintage_stapler",
+      "dims_xyz_m": [
+        0.2085,
+        0.0474,
+        0.0953
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_vintage_stapler_p0",
+          "obj": "meshes/vintage_stapler_p0.obj",
+          "verts": 4157,
+          "tris": 4370,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/vintage_stapler_p0_rgb.png",
+            "normal": "meshes/vintage_stapler_p0_normal.png",
+            "orm": "meshes/vintage_stapler_p0_orm.png"
           }
         }
       ]

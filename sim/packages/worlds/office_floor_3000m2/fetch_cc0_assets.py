@@ -91,6 +91,28 @@ CC0_MODELS: list[str] = [
     "WetFloorSign_01",
     "cardboard_box_01",
     "standing_chalkboard_01",
+    # Round 5 lived-in richness, hospitality, lab & safety CC0 props
+    "throw_pillows_01",
+    "korean_fire_extinguisher_01",
+    "hand_truck",
+    "industrial_microscope",
+    "retro_multimeter",
+    "screwdrivers_02",
+    "metal_toolbox",
+    "industrial_storage_cart",
+    "plastic_crate_02",
+    "vintage_electric_kettle",
+    "plastic_thermos",
+    "clipboard",
+    "vintage_stapler",
+    "standing_picture_frame_01",
+    "ceramic_vase_02",
+    "ceramic_vase_03",
+    "side_table_01",
+    "power_box_01",
+    "sofa_02",
+    "anthurium_botany_01",
+    "metal_trash_can",
 ]
 
 

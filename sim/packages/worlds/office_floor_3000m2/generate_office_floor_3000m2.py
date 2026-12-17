@@ -411,17 +411,34 @@ class OfficeBuilder:
                 self.box(self._uid(f"{prefix}_base"), x - thick * 0.5 - 0.012, sy0, x + thick * 0.5 + 0.012, sy1, 0.0, 0.11, "walnut_wood", solid=False)
                 self.box(self._uid(f"{prefix}_cap"), x - thick * 0.5 - 0.006, sy0, x + thick * 0.5 + 0.006, sy1, height - 0.035, height + 0.005, "wall_cap_slate", solid=False)
 
-    def add_column_pier(self, idx: int, cx: float, cy: float, *, fire_cabinet: bool = False, camera: bool = False) -> None:
+    def add_column_pier(
+        self,
+        idx: int,
+        cx: float,
+        cy: float,
+        *,
+        fire_cabinet: bool = False,
+        camera: bool = False,
+        wayfinding: bool = False,
+        extinguisher: bool = False,
+    ) -> None:
         self.box(f"col_pier_{idx:02d}", cx - 0.24, cy - 0.24, cx + 0.24, cy + 0.24, 0.0, WALL_H + 0.09, "column_concrete", solid=True)
         self.box(f"col_plinth_{idx:02d}", cx - 0.258, cy - 0.258, cx + 0.258, cy + 0.258, 0.0, 0.24, "mullion_dark", solid=False)
         self.box(f"col_collar_{idx:02d}", cx - 0.252, cy - 0.252, cx + 0.252, cy + 0.252, WALL_H + 0.09, WALL_H + 0.14, "wall_cap_slate", solid=False)
         self.box(f"col_wood_x_{idx:02d}", cx - 0.248, cy - 0.13, cx + 0.248, cy + 0.13, 0.28, WALL_H + 0.05, "walnut_wood", solid=False)
         self.box(f"col_wood_y_{idx:02d}", cx - 0.13, cy - 0.248, cx + 0.13, cy + 0.248, 0.28, WALL_H + 0.05, "walnut_wood", solid=False)
         self.box(f"col_led_{idx:02d}", cx - 0.251, cy - 0.014, cx + 0.251, cy + 0.014, 0.34, WALL_H - 0.08, "led_warm", solid=False)
+        # Architectural brushed-steel wall power outlet plate near base of every pier
+        self.box(f"col_pwr_{idx:02d}", cx - 0.05, cy - 0.254, cx + 0.05, cy - 0.248, 0.34, 0.42, "metal_steel", solid=False)
         if fire_cabinet:
             self.place_cc0("fire_alarm", cx, cy - 0.255, 1.32, yaw_deg=180.0, scale=1.3)
         if camera:
             self.place_cc0("security_camera_01", cx, cy + 0.24, 2.52, yaw_deg=0.0, scale=0.65)
+        if wayfinding:
+            self.box(f"col_wf_bk_{idx:02d}", cx + 0.242, cy - 0.20, cx + 0.268, cy + 0.20, 1.24, 1.88, "mullion_dark", solid=False)
+            self.box(f"col_wf_fg_{idx:02d}", cx + 0.268, cy - 0.185, cx + 0.276, cy + 0.185, 1.26, 1.86, "wayfinding_mat", solid=False)
+        if extinguisher:
+            self.place_cc0("korean_fire_extinguisher_01", cx - 0.36, cy, 0.0, yaw_deg=90.0, scale=0.92)
 
     # -------------------------------------------------------------------------
     # Real 3D Mesh Furniture, Plants & Architectural Assemblies
@@ -497,19 +514,34 @@ class OfficeBuilder:
         facing: str = "north",
         *,
         style: str = "sofa_03",
+        pillows: bool = True,
     ) -> None:
-        """Real sculpted Poly Haven CC0 plush sofa with hidden group=4 physics proxy & Contact-AO."""
+        """Real sculpted Poly Haven CC0 plush sofa + throw pillows with hidden group=4 physics proxy."""
         hx, hy = 0.5 * lx, 0.5 * ly
         # Exact same collision footprint as before (group=4 hidden proxy!)
         self.box(f"{name}_base", cx - hx, cy - hy, cx + hx, cy + hy, 0.0, 0.44, "sofa_slate", solid=True, group=4)
         yaw_map = {"south": 0.0, "north": 180.0, "east": 90.0, "west": -90.0}
         yaw_deg = yaw_map.get(facing, 0.0)
-        # Poly Haven sofa_03 faces +Y (or -Y); scale cleanly to target length
         if style == "sofa_03":
             sc = (min(1.0, max(lx, ly) / 2.73), 0.94, 0.86)
+        elif style == "sofa_02":
+            sc = (min(1.15, max(lx, ly) / 1.81), 0.96, 1.02)
         else:
             sc = (min(1.15, max(lx, ly) / 1.57), 1.05, 1.00)
-        self.place_cc0(style, cx, cy, 0.0, yaw_deg=yaw_deg, scale=sc, ao_pad=(hx + 0.14, hy + 0.14))
+        self.place_cc0(style, cx, cy, 0.0, yaw_deg=yaw_deg, scale=sc)
+        # Artfully placed real CC0 throw pillows nestled on sofa seat cushion
+        if pillows:
+            off_d = 0.08
+            px, py = cx, cy
+            if facing == "south":
+                py += off_d
+            elif facing == "north":
+                py -= off_d
+            elif facing == "east":
+                px -= off_d
+            else:
+                px += off_d
+            self.place_cc0("throw_pillows_01", px, py, 0.42, yaw_deg=yaw_deg + self.rng.uniform(-12, 12), scale=0.58)
 
     def add_workstation_pod(self, name: str, cx: float, cy: float, pod_idx: int) -> None:
         """4-seat R&D engineering workstation pod with curved 34\" ultrawide screens, CC0 lamps/plants & ergo chairs."""
@@ -523,16 +555,25 @@ class OfficeBuilder:
             self.box(self._uid(f"{name}_lb"), lx - 0.020, cy - 0.68, lx + 0.020, cy + 0.68, 0.06, 0.095, "desk_frame", solid=False)
             self.box(self._uid(f"{name}_lt"), lx - 0.024, cy - 0.68, lx + 0.024, cy + 0.68, 0.67, 0.72, "desk_frame", solid=False)
         self.box(f"{name}_tray", cx - 1.52, cy - 0.09, cx + 1.52, cy + 0.09, 0.54, 0.70, "mullion_dark", solid=False)
-        # 4 rolling matte-charcoal under-desk drawer pedestals
+        # 4 rolling matte-charcoal under-desk drawer pedestals + sleek cylindrical deskside waste bins
         for px in (cx - 1.32, cx + 1.32):
             for py in (cy - 0.45, cy + 0.45):
                 self.box(self._uid(f"{name}_ped"), px - 0.18, py - 0.21, px + 0.18, py + 0.21, 0.04, 0.62, "mullion_dark", solid=False)
                 self.box(self._uid(f"{name}_ph"), px - 0.12, py - 0.216, px + 0.12, py + 0.216, 0.46, 0.48, "metal_chrome", solid=False)
+        for bx in (cx - 1.56, cx + 1.56):
+            self.cyl(self._uid(f"{name}_bin"), bx, cy, 0.0, 0.34, 0.125, "chair_charcoal", solid=False)
+            self.cyl(self._uid(f"{name}_binr"), bx, cy, 0.32, 0.345, 0.130, "metal_steel", solid=False)
         # Real Poly Haven oak-veneer desktop surface
         self.box(f"{name}_top", cx - 1.62, cy - 0.74, cx + 1.62, cy + 0.74, 0.72, 0.76, "oak_wood", solid=False)
-        # Acoustic felt divider + aluminum top bar
+        # Acoustic felt divider + aluminum top bar + lived-in colorful sticky-note clusters!
         self.box(f"{name}_div", cx - 1.55, cy - 0.028, cx + 1.55, cy + 0.028, 0.76, 1.16, "felt_blue", solid=True)
         self.box(f"{name}_divtop", cx - 1.56, cy - 0.034, cx + 1.56, cy + 0.034, 1.15, 1.18, "metal_steel", solid=False)
+        note_mats = ("sticky_yellow", "sticky_coral", "sticky_mint", "pillow_cream")
+        for sgn_n in (-1.0, 1.0):
+            for ni, nx_off in enumerate((-1.28, -1.16, 0.18, 1.24)):
+                nm = note_mats[(pod_idx + ni) % len(note_mats)]
+                nz = 0.94 + (ni % 2) * 0.09
+                self.box(self._uid(f"{name}_stky"), cx + nx_off - 0.042, cy + sgn_n * 0.029, cx + nx_off + 0.042, cy + sgn_n * 0.034, nz, nz + 0.075, nm, solid=False)
 
         seat_i = 0
         for dx in (-0.80, 0.80):
@@ -546,21 +587,41 @@ class OfficeBuilder:
                 self.place_mesh("custom_mon_stand", sx, my, 0.76, "metal_steel", yaw_deg=facing_deg)
                 self.place_mesh("custom_mon_body", sx, my, 0.76, "mullion_dark", yaw_deg=facing_deg)
                 self.place_mesh("custom_mon_screen", sx, my, 0.76, scr_mat, yaw_deg=facing_deg)
-                # Desk pad + slim keyboard + mouse
+                # Half of engineering desks feature an angled secondary vertical code monitor OR docked laptop!
+                if (pod_idx + seat_i) % 2 == 0:
+                    vx = sx + 0.44
+                    vy = cy + sgn * 0.24
+                    self.cyl(self._uid(f"{name}_vst"), vx, vy, 0.76, 1.02, 0.016, "metal_steel", solid=False)
+                    self.box(self._uid(f"{name}_vbd"), vx - 0.15, vy - 0.018, vx + 0.15, vy + 0.018, 0.84, 1.26, "mullion_dark", solid=False, euler=(0.0, 0.0, math.radians(-22.0 * sgn)))
+                    self.box(self._uid(f"{name}_vsc"), vx - 0.135, vy + sgn * 0.018, vx + 0.135, vy + sgn * 0.024, 0.86, 1.24, "ide_code_mat", solid=False, euler=(0.0, 0.0, math.radians(-22.0 * sgn)))
+                else:
+                    self.place_cc0("classic_laptop", sx + 0.46, cy + sgn * 0.34, 0.76, yaw_deg=facing_deg - 24.0 * sgn, scale=0.45)
+                # Desk pad + slim keyboard + mouse + ceramic coffee mug
                 ky = cy + sgn * 0.47
                 self.box(self._uid(f"{name}_pad"), sx - 0.34, ky - 0.12, sx + 0.28, ky + 0.12, 0.76, 0.765, "mullion_dark", solid=False)
                 self.box(self._uid(f"{name}_kbd"), sx - 0.20, ky - 0.055, sx + 0.10, ky + 0.055, 0.765, 0.782, "chair_charcoal", solid=False)
                 self.box(self._uid(f"{name}_mse"), sx + 0.17, ky - 0.038, sx + 0.22, ky + 0.038, 0.765, 0.783, "metal_steel", solid=False)
-                # Lived-in personal desk props (real CC0 desk lamps, succulents, stationery, notepads!)
-                prop_k = (pod_idx * 4 + seat_i) % 4
+                self.cyl(self._uid(f"{name}_mug"), sx - 0.46, cy + sgn * 0.50, 0.76, 0.85, 0.036, "ceramic_white" if seat_i % 2 else "accent_teal", solid=False)
+                # Rich lived-in personal desk micro-clutter (CC0 lamps, flasks, clipboards, staplers, succulents, frames!)
+                prop_k = (pod_idx * 4 + seat_i) % 6
                 if prop_k == 0:
-                    self.place_cc0("desk_lamp_arm_01", sx + 0.50, cy + sgn * 0.24, 0.76, yaw_deg=facing_deg + 35.0, scale=0.58)
+                    self.place_cc0("desk_lamp_arm_01", sx - 0.50, cy + sgn * 0.24, 0.76, yaw_deg=facing_deg - 35.0, scale=0.56)
+                    self.place_cc0("plastic_thermos", sx + 0.34, cy + sgn * 0.52, 0.76, yaw_deg=seat_i * 40.0, scale=0.76)
                 elif prop_k == 1:
                     self.place_cc0("potted_plant_04", sx - 0.52, cy + sgn * 0.26, 0.76, yaw_deg=seat_i * 75.0, scale=0.95)
+                    self.place_cc0("clipboard", sx + 0.36, cy + sgn * 0.52, 0.76, yaw_deg=facing_deg + 16.0, scale=0.88)
                 elif prop_k == 2:
-                    self.place_cc0("stationery_supplies", sx + 0.48, cy + sgn * 0.30, 0.76, yaw_deg=facing_deg - 18.0, scale=0.85)
+                    self.place_cc0("stationery_supplies", sx - 0.48, cy + sgn * 0.26, 0.76, yaw_deg=facing_deg - 18.0, scale=0.85)
+                    self.place_cc0("vintage_stapler", sx + 0.32, cy + sgn * 0.50, 0.76, yaw_deg=facing_deg + 25.0, scale=0.85)
+                elif prop_k == 3:
+                    self.place_cc0("standing_picture_frame_01", sx - 0.50, cy + sgn * 0.26, 0.76, yaw_deg=facing_deg + 22.0, scale=0.90)
+                    self.place_cc0("plastic_thermos", sx + 0.36, cy + sgn * 0.50, 0.76, yaw_deg=seat_i * 55.0, scale=0.78)
+                elif prop_k == 4:
+                    self.place_cc0("binder_notebook", sx - 0.48, cy + sgn * 0.34, 0.76, yaw_deg=facing_deg + 14.0, scale=0.75)
+                    self.place_cc0("desk_lamp_arm_01", sx - 0.54, cy + sgn * 0.20, 0.76, yaw_deg=facing_deg - 45.0, scale=0.54)
                 else:
-                    self.place_cc0("office_notepads", sx - 0.46, cy + sgn * 0.44, 0.76, yaw_deg=facing_deg + 14.0, scale=0.34)
+                    self.place_cc0("potted_plant_04", sx - 0.50, cy + sgn * 0.26, 0.76, yaw_deg=seat_i * 50.0, scale=0.92)
+                    self.place_cc0("stationery_supplies", sx + 0.34, cy + sgn * 0.50, 0.76, yaw_deg=facing_deg + 12.0, scale=0.82)
                 # Smooth-curved Herman-Miller ergonomic swivel chair with organic human angle jitter!
                 cy_ch = cy + sgn * 0.96
                 chair_face = 180.0 if sgn > 0 else 0.0
@@ -591,22 +652,41 @@ class OfficeBuilder:
         self.place_mesh(top_mesh, cx, cy, 0.0, mat)
         self.place_mesh(leg_mesh, cx, cy, 0.0, "mullion_dark")
 
-        # Recessed brushed-steel AV cable box + conference speakerphone puck
+        # Recessed brushed-steel AV cable box + conference speakerphone puck + translucent glass water carafe & tumblers
         self.box(f"{name}_avbox", cx - hx * 0.36, cy - 0.10, cx + hx * 0.36, cy + 0.10, 0.758, 0.768, "metal_steel", solid=False)
         self.cyl(f"{name}_spkr", cx, cy, 0.768, 0.805, 0.105, "mullion_dark", solid=False)
         self.cyl(f"{name}_spkr_l", cx, cy, 0.802, 0.812, 0.072, "led_cyan", solid=False)
+        if large:
+            self.cyl(f"{name}_carf", cx - 0.55, cy + 0.06, 0.76, 0.98, 0.048, "glass_wall", solid=False)
+            self.cyl(f"{name}_carf_t", cx - 0.55, cy + 0.06, 0.96, 1.00, 0.032, "metal_chrome", solid=False)
+            for gx_g in (cx - 0.72, cx - 0.40, cx + 0.44, cx + 0.62):
+                self.cyl(self._uid(f"{name}_gls"), gx_g, cy - 0.06, 0.76, 0.85, 0.032, "glass_wall", solid=False)
 
         if seats_per_side > 0:
             step = lx / (seats_per_side + 0.65)
             start = cx - 0.5 * step * (seats_per_side - 1)
+            scr_cycle = ("boardroom_deck_mat", "noc_fleet_kpi_mat", "ide_cad_mat", "noc_map_mat")
             for i in range(seats_per_side):
                 sx = start + i * step
                 for sgn in (-1.0, 1.0):
                     ny = cy + sgn * (hy - 0.28)
                     face = 180.0 if sgn > 0 else 0.0
-                    # Crisp 3D conference props: CC0 laptops, leather folders with paper edge & ceramic coffee mugs!
+                    # Crisp 3D conference props: CC0 laptops with LUMINOUS LIVE SCREENS, leather folios & ceramic mugs!
                     if (i + (0 if sgn < 0 else 1)) % 2 == 0:
-                        self.place_cc0("classic_laptop", sx, ny, 0.76, yaw_deg=face + self.rng.uniform(-14, 14), scale=0.52)
+                        jy_l = self.rng.uniform(-10, 10)
+                        self.place_cc0("classic_laptop", sx, ny, 0.76, yaw_deg=face + jy_l, scale=0.52)
+                        # Luminous live presentation/chart screen mounted cleanly onto open laptop lid!
+                        ang_r = math.radians(face + jy_l)
+                        lx_off = -math.sin(ang_r) * (-0.095)
+                        ly_off = math.cos(ang_r) * (-0.095)
+                        self.box_center(
+                            self._uid(f"{name}_lscr"),
+                            (sx + lx_off, ny + ly_off, 0.885),
+                            (0.145, 0.004, 0.088),
+                            scr_cycle[(i + (1 if sgn > 0 else 0)) % len(scr_cycle)],
+                            solid=False,
+                            euler=(math.radians(-14.0 if sgn < 0 else 14.0), 0.0, ang_r),
+                        )
                         self.cyl(self._uid(f"{name}_mug"), sx + 0.24, ny - sgn * 0.04, 0.76, 0.855, 0.038, "ceramic_white", solid=False)
                     else:
                         # Sleek navy leather folio + crisp white paper sheet + ceramic mug
@@ -651,17 +731,37 @@ class OfficeBuilder:
             self.box(f"{name}_bk", cx - 0.012, cy - 0.24, cx + 0.012, cy + 0.24, cz - 0.10, cz + 0.10, "mullion_dark", solid=False)
             self.box(f"{name}_fg", cx + sgn * 0.012, cy - 0.23, cx + sgn * 0.018, cy + 0.23, cz - 0.092, cz + 0.092, mat, solid=False)
 
+    def add_room_tablet(self, name: str, cx: float, cy: float, cz: float, face_axis: str, mat: str) -> None:
+        """Wall-mounted conference room booking touchscreen tablet with glowing status bevel."""
+        if face_axis in ("+y", "-y"):
+            sgn = 1.0 if face_axis == "+y" else -1.0
+            self.box(f"{name}_bk", cx - 0.16, cy - 0.014, cx + 0.16, cy + 0.014, cz - 0.10, cz + 0.10, "mullion_dark", solid=False)
+            self.box(f"{name}_scr", cx - 0.15, cy + sgn * 0.014, cx + 0.15, cy + sgn * 0.022, cz - 0.092, cz + 0.092, mat, solid=False)
+        else:
+            sgn = 1.0 if face_axis == "+x" else -1.0
+            self.box(f"{name}_bk", cx - 0.014, cy - 0.16, cx + 0.014, cy + 0.16, cz - 0.10, cz + 0.10, "mullion_dark", solid=False)
+            self.box(f"{name}_scr", cx + sgn * 0.014, cy - 0.15, cx + sgn * 0.022, cy + 0.15, cz - 0.092, cz + 0.092, mat, solid=False)
+
+    def add_floor_lamp(self, name: str, cx: float, cy: float) -> None:
+        """Minimalist brushed-brass & glowing frosted-opal standing architectural floor lamp."""
+        self.cyl(f"{name}_base", cx, cy, 0.0, 0.032, 0.18, "brass_trim", solid=False)
+        self.cyl(f"{name}_stem", cx, cy, 0.032, 1.56, 0.014, "brass_trim", solid=False)
+        self.cyl(f"{name}_shade", cx, cy, 1.50, 1.78, 0.155, "pendant_opal_glow", solid=False)
+        self.cyl(f"{name}_core", cx, cy, 1.56, 1.72, 0.08, "led_warm_bright", solid=False)
+
     def add_mobile_whiteboard(self, name: str, cx: float, cy: float, axis: str = "x") -> None:
-        """Rolling anodized-aluminum agile Scrum whiteboard with live Kanban sticky notes."""
+        """Double-sided rolling anodized-aluminum agile Scrum whiteboard (readable from BOTH sides!)."""
         if axis == "x":
-            self.box(f"{name}_fr", cx - 0.72, cy - 0.020, cx + 0.72, cy + 0.020, 0.80, 1.86, "metal_steel", solid=False)
-            self.box(f"{name}_gl", cx - 0.68, cy - 0.025, cx + 0.68, cy + 0.025, 0.84, 1.82, "agile_whiteboard_mat", solid=False)
+            self.box(f"{name}_fr", cx - 0.72, cy - 0.018, cx + 0.72, cy + 0.018, 0.80, 1.86, "metal_steel", solid=False)
+            self.box(f"{name}_g1", cx - 0.68, cy - 0.024, cx + 0.68, cy - 0.018, 0.84, 1.82, "agile_whiteboard_mat", solid=False)
+            self.box(f"{name}_g2", cx - 0.68, cy + 0.018, cx + 0.68, cy + 0.024, 0.84, 1.82, "agile_whiteboard_flip_mat", solid=False)
             for lx in (cx - 0.68, cx + 0.68):
                 self.cyl(self._uid(f"{name}_lg"), lx, cy, 0.06, 1.86, 0.018, "mullion_dark", solid=False)
                 self.box(self._uid(f"{name}_ft"), lx - 0.025, cy - 0.26, lx + 0.025, cy + 0.26, 0.03, 0.07, "mullion_dark", solid=False)
         else:
-            self.box(f"{name}_fr", cx - 0.020, cy - 0.72, cx + 0.020, cy + 0.72, 0.80, 1.86, "metal_steel", solid=False)
-            self.box(f"{name}_gl", cx - 0.025, cy - 0.68, cx + 0.025, cy + 0.68, 0.84, 1.82, "agile_whiteboard_mat", solid=False)
+            self.box(f"{name}_fr", cx - 0.018, cy - 0.72, cx + 0.018, cy + 0.72, 0.80, 1.86, "metal_steel", solid=False)
+            self.box(f"{name}_g1", cx + 0.018, cy - 0.68, cx + 0.024, cy + 0.68, 0.84, 1.82, "agile_whiteboard_mat", solid=False)
+            self.box(f"{name}_g2", cx - 0.024, cy - 0.68, cx - 0.018, cy + 0.68, 0.84, 1.82, "agile_whiteboard_flip_mat", solid=False)
             for ly in (cy - 0.68, cy + 0.68):
                 self.cyl(self._uid(f"{name}_lg"), cx, ly, 0.06, 1.86, 0.018, "mullion_dark", solid=False)
                 self.box(self._uid(f"{name}_ft"), cx - 0.26, ly - 0.025, cx + 0.26, ly + 0.025, 0.03, 0.07, "mullion_dark", solid=False)
@@ -788,9 +888,12 @@ def build_office() -> tuple[str, dict[str, Any]]:
             # Skip North window directly behind IT NOC 6-screen video wall!
             if y_w > 45.0 and 32.5 <= x_m <= 40.5:
                 continue
-            # Recessed luminous 18F city skyline panorama + reflective low-iron inner pane
+            # Recessed luminous 18F city skyline panorama + reflective low-iron inner pane + motorized solar roller blind!
             b.box(b._uid("win_h_sky"), x_m - 1.92, y_w, x_m + 1.92, y_w + sgn * 0.025, 0.64, 2.72, "city_skyline_mat", solid=False)
             b.box(b._uid("win_h_gl"), x_m - 1.92, y_w + sgn * 0.032, x_m + 1.92, y_w + sgn * 0.044, 0.64, 2.72, "window_sky", solid=False)
+            # Translucent woven motorized roller blind lowered over top 22% + brushed-aluminum hem bar
+            b.box(b._uid("win_h_bld"), x_m - 1.88, y_w + sgn * 0.056, x_m + 1.88, y_w + sgn * 0.064, 2.16, 2.72, "roller_blind_mat", solid=False)
+            b.box(b._uid("win_h_hem"), x_m - 1.89, y_w + sgn * 0.050, x_m + 1.89, y_w + sgn * 0.072, 2.135, 2.162, "metal_steel", solid=False)
             b.box(b._uid("win_h_sill"), x_m - 1.98, y_w, x_m + 1.98, y_w + sgn * 0.14, 0.56, 0.64, "mullion_dark", solid=False)
             b.box(b._uid("win_h_hdr"), x_m - 1.98, y_w, x_m + 1.98, y_w + sgn * 0.12, 2.72, 2.82, "mullion_dark", solid=False)
             b.box(b._uid("win_h_tr"), x_m - 1.96, y_w, x_m + 1.96, y_w + sgn * 0.08, 2.10, 2.15, "mullion_dark", solid=False)
@@ -801,6 +904,8 @@ def build_office() -> tuple[str, dict[str, Any]]:
         if not (21.0 <= y_m <= 28.0):
             b.box(b._uid("win_e_sky"), FLOOR_W - 0.245, y_m - 1.85, FLOOR_W - 0.22, y_m + 1.85, 0.64, 2.72, "city_skyline_mat", solid=False)
             b.box(b._uid("win_e_gl"), FLOOR_W - 0.264, y_m - 1.85, FLOOR_W - 0.252, y_m + 1.85, 0.64, 2.72, "window_sky", solid=False)
+            b.box(b._uid("win_e_bld"), FLOOR_W - 0.284, y_m - 1.82, FLOOR_W - 0.276, y_m + 1.82, 2.16, 2.72, "roller_blind_mat", solid=False)
+            b.box(b._uid("win_e_hem"), FLOOR_W - 0.292, y_m - 1.83, FLOOR_W - 0.270, y_m + 1.83, 2.135, 2.162, "metal_steel", solid=False)
             b.box(b._uid("win_e_sill"), FLOOR_W - 0.36, y_m - 1.90, FLOOR_W - 0.22, y_m + 1.90, 0.56, 0.64, "mullion_dark", solid=False)
             b.box(b._uid("win_e_hdr"), FLOOR_W - 0.34, y_m - 1.90, FLOOR_W - 0.22, y_m + 1.90, 2.72, 2.82, "mullion_dark", solid=False)
             b.box(b._uid("win_e_tr"), FLOOR_W - 0.30, y_m - 1.88, FLOOR_W - 0.22, y_m + 1.88, 2.10, 2.15, "mullion_dark", solid=False)
@@ -810,6 +915,8 @@ def build_office() -> tuple[str, dict[str, Any]]:
         if y_m >= 38 or (14 <= y_m <= 18):
             b.box(b._uid("win_w_sky"), 0.22, y_m - 1.85, 0.245, y_m + 1.85, 0.64, 2.72, "city_skyline_mat", solid=False)
             b.box(b._uid("win_w_gl"), 0.252, y_m - 1.85, 0.264, y_m + 1.85, 0.64, 2.72, "window_sky", solid=False)
+            b.box(b._uid("win_w_bld"), 0.276, y_m - 1.82, 0.284, y_m + 1.82, 2.16, 2.72, "roller_blind_mat", solid=False)
+            b.box(b._uid("win_w_hem"), 0.270, y_m - 1.83, 0.292, y_m + 1.83, 2.135, 2.162, "metal_steel", solid=False)
             b.box(b._uid("win_w_sill"), 0.22, y_m - 1.90, 0.36, y_m + 1.90, 0.56, 0.64, "mullion_dark", solid=False)
             b.box(b._uid("win_w_hdr"), 0.22, y_m - 1.90, 0.34, y_m + 1.90, 2.72, 2.82, "mullion_dark", solid=False)
             b.box(b._uid("win_w_tr"), 0.22, y_m - 1.88, 0.30, y_m + 1.88, 2.10, 2.15, "mullion_dark", solid=False)
@@ -817,7 +924,7 @@ def build_office() -> tuple[str, dict[str, Any]]:
                 b.box(b._uid("win_w_ml"), 0.22, y_m + my_off - 0.035, 0.32, y_m + my_off + 0.035, 0.64, 2.72, "mullion_dark", solid=False)
 
     # =========================================================================
-    # 3. 16 ARCHITECTURAL BOULEVARD COLUMNS (WITH FIRE ALARMS & CCTV CAMERAS)
+    # 3. 16 ARCHITECTURAL BOULEVARD COLUMNS (FIRE ALARMS, EXTINGUISHERS, WAYFINDING & CCTV)
     # =========================================================================
     col_coords = [
         (16.0, 13.5), (19.5, 13.5), (40.5, 13.5), (44.0, 13.5),
@@ -826,7 +933,13 @@ def build_office() -> tuple[str, dict[str, Any]]:
         (16.0, 36.5), (19.5, 36.5), (40.5, 36.5), (44.0, 36.5),
     ]
     for idx, (cx, cy) in enumerate(col_coords, 1):
-        b.add_column_pier(idx, cx, cy, fire_cabinet=(idx in {2, 3, 10, 11}), camera=(idx in {1, 4, 13, 16}))
+        b.add_column_pier(
+            idx, cx, cy,
+            fire_cabinet=(idx in {2, 3, 10, 11}),
+            camera=(idx in {1, 4, 13, 16}),
+            wayfinding=(idx in {2, 6, 10, 14}),
+            extinguisher=(idx in {5, 8, 12}),
+        )
 
     # =========================================================================
     # 4. ZONE 1 (SW): GRAND RECEPTION, ELEVATOR CORE & HOME CHARGING BAY
@@ -862,9 +975,22 @@ def build_office() -> tuple[str, dict[str, Any]]:
         b.place_mesh("custom_mon_stand", mx, 4.62, 1.12, "metal_steel", yaw_deg=180.0)
         b.place_mesh("custom_mon_body", mx, 4.62, 1.12, "mullion_dark", yaw_deg=180.0)
         b.place_mesh("custom_mon_screen", mx, 4.62, 1.12, "ide_code_mat", yaw_deg=180.0)
-    b.place_cc0("ceramic_vase_01", 11.02, 4.82, 1.12, yaw_deg=25.0, scale=0.95)
+    b.place_cc0("ceramic_vase_03", 11.02, 4.82, 1.12, yaw_deg=25.0, scale=1.05)
     b.place_cc0("potted_plant_04", 7.75, 4.82, 1.12, yaw_deg=60.0, scale=1.05)
+    # Visitor check-in iPad stand + guest sign-in clipboard + standing photo frame on Reception Counter!
+    b.box("recep_ipad_st", 9.22, 5.05, 9.48, 5.20, 1.22, 1.25, "metal_steel", solid=False)
+    b.box("recep_ipad_bd", 9.24, 5.08, 9.46, 5.12, 1.25, 1.43, "mullion_dark", solid=False, euler=(math.radians(24.0), 0.0, 0.0))
+    b.box("recep_ipad_sc", 9.26, 5.12, 9.44, 5.135, 1.27, 1.41, "lobby_dir_mat", solid=False, euler=(math.radians(24.0), 0.0, 0.0))
+    b.place_cc0("clipboard", 8.20, 4.72, 1.12, yaw_deg=165.0, scale=0.92)
+    b.place_cc0("standing_picture_frame_01", 10.65, 4.62, 1.12, yaw_deg=195.0, scale=1.0)
     b.add_ergonomic_chair("recep_ch", 9.4, 3.85, facing_deg=0.0, solid=False)
+    # Brushed-Stainless Optical Security Speed-Gate Turnstiles flanking Lobby East glass portal (2.48m wide VIP/Robot lane!)
+    for ty_sg in (7.08, 10.08):
+        b.box(b._uid("sg_body"), 15.10, ty_sg - 0.14, 16.05, ty_sg + 0.14, 0.0, 0.96, "metal_steel", solid=False)
+        b.box(b._uid("sg_top"), 15.08, ty_sg - 0.15, 16.07, ty_sg + 0.15, 0.96, 1.00, "rack_black", solid=False)
+        b.box(b._uid("sg_rfid"), 15.12, ty_sg - 0.08, 15.32, ty_sg + 0.08, 1.00, 1.015, "led_cyan", solid=False)
+        b.box(b._uid("sg_led"), 15.06, ty_sg - 0.05, 15.10, ty_sg + 0.05, 0.72, 0.86, "dock_green", solid=False)
+    b.box("sg_floor_lane", 15.10, 8.48, 16.05, 8.68, -0.001, 0.004, "dock_green", solid=False)
     # 2 Glowing Opal-Glass Designer Pendant Lamps anchored cleanly to ceiling slab (z=2.98)
     b.box("ceil_recep_track", 7.8, 5.12, 11.0, 5.18, 2.94, 2.99, "mullion_dark", solid=False)
     for rx_r in (8.0, 10.8):
@@ -886,13 +1012,17 @@ def build_office() -> tuple[str, dict[str, Any]]:
     b.place_cc0("modern_coffee_table_01", 4.85, 9.80, 0.0, yaw_deg=90.0, scale=1.08, ao_pad=(0.72, 0.42))
     b.place_cc0("tea_set_01", 5.05, 9.82, 0.42, yaw_deg=18.0, scale=0.52)
     b.place_cc0("book_encyclopedia_set_01", 4.46, 9.78, 0.42, yaw_deg=12.0, scale=0.72)
-    # Designer Mid-Century accent lounge chair across from sofa (clear of lobby_home & reception_plaza!)
-    b.place_cc0("mid_century_lounge_chair", 6.35, 8.75, 0.0, yaw_deg=-135.0, scale=0.76, ao_pad=(0.48, 0.48))
+    # Designer Mid-Century accent lounge chair + side table + brass floor lamp!
+    b.place_cc0("mid_century_lounge_chair", 6.35, 8.75, 0.0, yaw_deg=-135.0, scale=0.76)
+    b.place_cc0("side_table_01", 6.55, 10.05, 0.0, yaw_deg=15.0, scale=0.92)
+    b.place_cc0("ceramic_vase_02", 6.55, 10.05, 0.51, yaw_deg=0.0, scale=0.95)
+    b.add_floor_lamp("lobby_flamp", 2.15, 11.85)
 
-    # Monumental 2.1m real CC0 multi-leaf potted trees in Grand Reception Lobby
+    # Monumental 2.1m real CC0 multi-leaf potted trees in Grand Reception Lobby (including hero tree framing Shot 1!)
     b.add_potted_tree("lobby_plant_1", 1.2, 12.2, 0.38, variant=1, scale=1.55)
     b.add_potted_tree("lobby_plant_2", 14.9, 1.2, 0.38, variant=1, scale=1.55)
     b.add_potted_tree("lobby_plant_3", 6.2, 1.4, 0.34, variant=2, scale=1.42)
+    b.add_potted_tree("lobby_plant_hero", 6.1, 3.2, 0.34, variant=1, scale=1.50)
 
     # Subtle stone-and-brass architectural plaza border + Lobby wooden bench + 18F Directory Kiosk
     b.box("lobby_inlay_out", 7.8, 6.2, 14.9, 12.2, -0.002, 0.0028, "brass_trim", solid=False)
@@ -926,13 +1056,18 @@ def build_office() -> tuple[str, dict[str, Any]]:
         b.place_cc0("modern_ceiling_lamp_01", px, 6.55, 2.485, scale=0.52, mat_override="pendant_opal_glow", name_prefix="ceil_pendant")
         b.cyl(f"ceil_hor_bulb_{px:.1f}", px, 6.55, 2.480, 2.54, 0.074, "led_warm_bright", solid=False)
     b.add_room_sign("sign_horizon", 23.55, 13.59, 1.54, "+y", "sign_horizon_mat")
-    # 98-inch 4K Presentation Deck + Real CC0 Wooden Credenza + Walnut Acoustic Slats
+    b.add_room_tablet("tab_horizon", 23.92, 13.59, 1.24, "+y", "tablet_horizon_mat")
+    # 98-inch 4K Presentation Deck + Real CC0 Wooden Credenza + Kettle/Vase Coffee Service + Walnut Acoustic Slats
     b.box("horizon_cred", 23.0, 0.28, 28.0, 0.82, 0.0, 0.72, "walnut_wood", solid=True, group=4)
-    b.place_cc0("modern_wooden_cabinet", 24.3, 0.56, 0.0, yaw_deg=0.0, scale=0.96, ao_pad=(1.25, 0.34))
-    b.place_cc0("modern_wooden_cabinet", 26.7, 0.56, 0.0, yaw_deg=0.0, scale=0.96, ao_pad=(1.25, 0.34))
-    b.place_cc0("ceramic_vase_01", 23.4, 0.56, 0.65, scale=0.90)
+    b.place_cc0("modern_wooden_cabinet", 24.3, 0.56, 0.0, yaw_deg=0.0, scale=0.96)
+    b.place_cc0("modern_wooden_cabinet", 26.7, 0.56, 0.0, yaw_deg=0.0, scale=0.96)
+    b.place_cc0("ceramic_vase_02", 23.4, 0.56, 0.65, scale=0.95)
+    b.place_cc0("vintage_electric_kettle", 26.2, 0.56, 0.65, yaw_deg=25.0, scale=0.82)
     b.place_cc0("tea_set_01", 27.4, 0.56, 0.65, yaw_deg=10.0, scale=0.52)
     b.add_wall_display("horizon_tv", 23.5, 0.24, 27.5, 0.34, 1.02, 2.34, "+y", screen_mat="boardroom_deck_mat", with_soundbar=True)
+    # Dual-lens PTZ video-conferencing camera mounted centered above 98" display
+    b.box("horizon_ptz_b", 25.32, 0.30, 25.68, 0.44, 2.36, 2.46, "rack_black", solid=False)
+    b.cyl("horizon_ptz_l", 25.50, 0.44, 2.39, 2.44, 0.032, "metal_chrome", solid=False)
     for sx in (21.4, 21.7, 22.0, 22.3, 22.6, 22.9, 28.1, 28.4, 28.7, 29.0, 29.3, 29.6):
         b.box(b._uid("hor_slat"), sx - 0.05, 0.22, sx + 0.05, 0.28, 0.12, 2.74, "walnut_wood", solid=False)
     b.box("horizon_wb", 31.36, 4.2, 31.42, 8.4, 0.95, 2.15, "marble_white", solid=False)
@@ -944,6 +1079,7 @@ def build_office() -> tuple[str, dict[str, Any]]:
     # Atlas (South) & Nova (North) Meeting Rooms
     b.wall_h("atlas_nova_div", 6.8, 31.5, 40.5, doors=[], glass=False)
     b.wall_h("nova_n", 13.5, 31.5, 40.5, doors=[(34.8, 37.2)], glass=True, door_swing_dir=-1.0)
+    b.add_room_tablet("tab_nova", 34.45, 13.59, 1.32, "+y", "tablet_nova_mat")
     b.wall_v("atlas_nova_e", 40.5, 0.22, 13.5, doors=[(2.4, 4.6)], glass=True, door_swing_dir=-1.0)
     b.add_conference_table("atlas_tbl", 35.4, 3.5, 3.2, 1.3, seats_per_side=3, mat="oak_wood", large=False)
     b.add_conference_table("nova_tbl", 36.0, 9.6, 3.2, 1.3, seats_per_side=3, mat="oak_wood", large=False)
@@ -977,9 +1113,9 @@ def build_office() -> tuple[str, dict[str, Any]]:
         b.capsule(b._uid("stanch_rp"), p0, p1, 0.014, "mullion_dark")
     b.place_mesh("custom_exhibit_chassis", 49.4, 7.3, 0.21, "accent_navy", yaw_deg=32.0)
     b.place_mesh("custom_exhibit_accent", 49.4, 7.3, 0.21, "metal_chrome", yaw_deg=32.0)
-    # Information podium beside demo stage
-    b.box("showroom_podium", 50.95, 7.0, 51.35, 7.6, 0.0, 1.02, "walnut_wood", solid=False)
-    b.place_cc0("classic_laptop", 51.15, 7.3, 1.02, yaw_deg=90.0, scale=0.48)
+    # Information podium neatly offset to corner of demo stage (ZERO occlusion of centerpiece ThunderV4 robot!)
+    b.box("showroom_podium", 51.05, 5.65, 51.45, 6.25, 0.0, 1.02, "walnut_wood", solid=False)
+    b.place_cc0("classic_laptop", 51.25, 5.95, 1.02, yaw_deg=110.0, scale=0.48)
     # 3 Illuminated Exhibition Plinths with SCULPTED QUADRUPED EXHIBIT .obj models!
     plinths = [
         ("plinth_1", 46.2, 1.5, 48.0, 2.7, 25.0),
@@ -1006,14 +1142,24 @@ def build_office() -> tuple[str, dict[str, Any]]:
     b.box("show_totem_p", 52.06, 4.46, 52.59, 4.64, 0.08, 1.92, "mullion_dark", solid=False)
     b.box("show_totem_s", 52.10, 4.64, 52.55, 4.66, 0.62, 1.82, "lobby_dir_mat", solid=False)
 
-    # Visitor Observation Lounge + Architectural Leather Bench framed cleanly inside Showroom
+    # Visitor Observation Lounge + Architectural Leather Bench + Designer Side Table framed cleanly inside Showroom
     b.place_cc0("mid_century_lounge_chair", 45.4, 10.6, 0.0, yaw_deg=-45.0, scale=0.75)
     b.place_cc0("coffee_table_round_01", 46.3, 11.6, 0.0, scale=0.68)
     b.place_cc0("potted_plant_04", 46.3, 11.6, 0.34, scale=1.0)
     b.box("show_bench_l", 47.4, 10.65, 49.4, 11.25, 0.0, 0.36, "mullion_dark", solid=False)
     b.box("show_bench_t", 47.35, 10.62, 49.45, 11.28, 0.36, 0.44, "leather_brown_mat", solid=False)
     b.place_cc0("modern_arm_chair_01", 52.2, 11.9, 0.0, yaw_deg=180.0, scale=0.82)
+    b.place_cc0("side_table_01", 52.85, 12.1, 0.0, yaw_deg=0.0, scale=0.88)
+    b.place_cc0("ceramic_vase_03", 52.85, 12.1, 0.49, scale=0.85)
     b.place_cc0("modern_arm_chair_01", 53.5, 11.9, 0.0, yaw_deg=195.0, scale=0.82)
+    # Overhead brushed-aluminum Exhibition Lighting Truss + Aimed Spotlight Cans over Showroom Demo Stage!
+    for tx_tr in (47.4, 51.4):
+        b.box(b._uid("ceil_shtr_y"), tx_tr - 0.04, 5.2, tx_tr + 0.04, 9.4, 2.74, 2.82, "metal_steel", solid=False)
+    for ty_tr in (5.2, 9.4):
+        b.box(b._uid("ceil_shtr_x"), 47.4, ty_tr - 0.04, 51.4, ty_tr + 0.04, 2.74, 2.82, "metal_steel", solid=False)
+    for spx, spy in ((47.8, 5.5), (49.4, 5.5), (51.0, 5.5), (47.8, 9.1), (49.4, 9.1), (51.0, 9.1)):
+        b.cyl(b._uid("ceil_shcan"), spx, spy, 2.60, 2.76, 0.055, "mullion_dark", solid=False)
+        b.cyl(b._uid("ceil_shglw"), spx, spy, 2.58, 2.61, 0.046, "led_warm_bright", solid=False)
 
     # Distinct ThunderV4 Spec Wall + Real CC0 Metal Tool Chest + Workshop Cart + Refined Fast-Charge Hub
     b.add_wall_display("showroom_tv", 59.68, 1.8, 59.76, 5.2, 1.00, 2.38, "-x", screen_mat="showroom_wall_mat")
@@ -1045,11 +1191,30 @@ def build_office() -> tuple[str, dict[str, Any]]:
         for cy_mug in (27.1, 27.45, 27.8, 28.25, 28.65, 29.05):
             mat_m = "ceramic_white" if (int(cy_mug * 10) + sh_i) % 2 == 0 else "pastry_gold"
             b.cyl(b._uid("cafe_jar"), 0.46, cy_mug, sh_z + 0.04, sh_z + 0.19, 0.058, mat_m, solid=False)
-    # Sculpted curved stainless dual-group espresso machine (.obj)
+    # Sculpted curved stainless dual-group espresso machine + Commercial Coffee Grinder + Pour-Over Kettle + Syrup Bottles + Bar Sink!
     b.place_mesh("custom_espresso_body", 0.88, 24.85, 1.00, "mullion_dark", yaw_deg=0.0)
     b.place_mesh("custom_espresso_chrome", 0.88, 24.85, 1.00, "metal_chrome", yaw_deg=0.0)
-    b.place_cc0("tea_set_01", 0.90, 26.25, 1.00, yaw_deg=90.0, scale=0.60)
-    b.place_cc0("ceramic_vase_01", 0.88, 27.45, 1.00, scale=0.85)
+    # Stacked white porcelain espresso cups on top warmer rail of espresso machine
+    for cy_c in (24.55, 24.75, 24.95, 25.15):
+        b.cyl(b._uid("esp_cup"), 0.84, cy_c, 1.48, 1.56, 0.036, "ceramic_white", solid=False)
+    # Commercial Mazzer-style Espresso Bean Grinder with clear hopper & dark roasted coffee beans
+    b.box("cafe_grinder_b", 0.72, 25.44, 1.02, 25.68, 1.00, 1.34, "mullion_dark", solid=False)
+    b.cyl("cafe_grinder_h", 0.87, 25.56, 1.34, 1.54, 0.095, "glass_wall", solid=False)
+    b.cyl("cafe_grinder_bn", 0.87, 25.56, 1.35, 1.48, 0.078, "soil_dark", solid=False)
+    # 3 Flavored Artisan Coffee Syrup Bottles (caramel, vanilla, hazelnut pumps) + Pour-Over Electric Kettle!
+    for sy_b, smat in ((25.88, "pastry_gold"), (25.98, "accent_teal"), (26.08, "sticky_coral")):
+        b.cyl(b._uid("syrup_b"), 0.56, sy_b, 1.00, 1.24, 0.036, smat, solid=False)
+        b.cyl(b._uid("syrup_p"), 0.56, sy_b, 1.24, 1.31, 0.010, "ceramic_white", solid=False)
+    b.place_cc0("vintage_electric_kettle", 0.92, 26.02, 1.00, yaw_deg=70.0, scale=0.82)
+    b.place_cc0("tea_set_01", 0.90, 26.68, 1.00, yaw_deg=90.0, scale=0.58)
+    b.place_cc0("ceramic_vase_02", 0.88, 27.55, 1.00, scale=0.92)
+    # Recessed Stainless Under-Counter Bar Sink + Curved Chrome Gooseneck Faucet (y=28.2..29.1)
+    b.box("cafe_sink_basin", 0.62, 28.20, 1.22, 28.95, 0.985, 1.005, "metal_steel", solid=False)
+    b.cyl("cafe_faucet_p", 0.54, 28.58, 1.00, 1.32, 0.016, "metal_chrome", solid=False)
+    b.capsule("cafe_faucet_n", (0.54, 28.58, 1.32), (0.74, 28.58, 1.26), 0.014, "metal_chrome")
+    # Trailing botanical foliage cascading off the upper floating walnut shelf!
+    b.place_cc0("fern_02", 0.48, 29.15, 1.94, yaw_deg=45.0, scale=(0.45, 0.28, 0.95))
+    b.place_cc0("potted_plant_04", 0.48, 27.15, 1.94, yaw_deg=15.0, scale=0.95)
     # Illuminated Glass Pastry Showcase with 2 internal shelves & sculpted golden croissants/muffins (.obj)!
     b.box("cafe_pastry_b", 0.58, 22.3, 1.38, 23.7, 1.00, 1.12, "mullion_dark", solid=False)
     b.box("cafe_pastry_sh1", 0.64, 22.36, 1.32, 23.64, 1.12, 1.135, "marble_white", solid=False)
@@ -1078,10 +1243,17 @@ def build_office() -> tuple[str, dict[str, Any]]:
     b.box("cafe_menu_fr", 0.25, 23.45, 0.32, 26.65, 1.96, 2.70, "walnut_wood", solid=False)
     b.box("cafe_menu", 0.32, 23.51, 0.34, 26.59, 2.02, 2.64, "cafe_menu_mat", solid=False)
 
-    # Serving Marble Island Bar + 4 Real CC0 Bar Stools + 3 Anchored Ceiling Pendant Lamps!
+    # Serving Marble Island Bar + Kraft Coffee Bean Bags + Napkin Caddy + Pour-Over Carafe + 4 Bar Stools!
     b.box("cafe_island", 3.4, 23.0, 4.5, 27.0, 0.0, 0.96, "walnut_wood", solid=True)
     b.box("cafe_island_top", 3.35, 22.95, 4.62, 27.05, 0.96, 1.02, "marble_white", solid=False)
     b.box("cafe_isl_kick", 4.48, 23.04, 4.52, 26.96, 0.03, 0.08, "led_warm", solid=False)
+    # Specialty café island storytelling props (kraft bean bags, wooden napkin box, glass pour-over server & ceramic mugs)
+    b.box("cafe_isl_nap", 3.85, 23.38, 4.06, 23.56, 1.02, 1.13, "walnut_wood", solid=False)
+    b.box("cafe_isl_bag1", 3.82, 26.25, 3.96, 26.42, 1.02, 1.24, "pastry_gold", solid=False)
+    b.box("cafe_isl_bag2", 3.92, 26.46, 4.06, 26.62, 1.02, 1.22, "oak_wood", solid=False)
+    b.cyl("cafe_isl_srv", 3.95, 24.85, 1.02, 1.18, 0.055, "glass_wall", solid=False)
+    b.cyl("cafe_isl_m1", 4.18, 24.45, 1.02, 1.11, 0.036, "ceramic_white", solid=False)
+    b.cyl("cafe_isl_m2", 4.15, 25.55, 1.02, 1.11, 0.036, "accent_teal", solid=False)
     for sy_st in (23.6, 24.55, 25.45, 26.4):
         b.place_cc0("bar_chair_round_01", 4.86, sy_st, 0.0, yaw_deg=b.rng.uniform(0, 360), scale=0.98)
     b.box("ceil_cafe_track", 3.92, 23.4, 3.98, 26.6, 2.94, 2.99, "mullion_dark", solid=False)
@@ -1099,10 +1271,10 @@ def build_office() -> tuple[str, dict[str, Any]]:
     b.place_cc0("modern_wooden_cabinet", 15.45, 28.4, 0.0, yaw_deg=-90.0, scale=0.88)
     b.place_cc0("ceramic_vase_01", 15.45, 28.0, 0.60, scale=0.80)
 
-    # Low Walnut Botanical Divider Planter in Mid-Café + 8 Cozy Bistro Tables (keeping >1.5m clear around POI!)
+    # Low Walnut Botanical Divider Planter in Mid-Café + 8 Cozy Bistro Tables (clean foreground sightline to Island Bar!)
     b.add_planter_box("cafe_mid_planter", 8.2, 22.7, hx=0.72, hy=0.22, idx=3)
     for k, (tx, ty) in enumerate(
-        [(6.8, 20.8), (9.8, 20.3), (13.0, 20.6), (6.6, 25.0), (11.8, 23.2), (6.8, 29.2), (9.8, 29.7), (13.0, 29.4)], 1
+        [(6.8, 20.8), (9.8, 20.3), (13.0, 20.6), (6.8, 27.6), (11.8, 23.2), (6.8, 29.8), (9.8, 29.7), (13.0, 29.4)], 1
     ):
         b.cyl(f"bistro_base_{k}", tx, ty, 0.0, 0.72, 0.44, "desk_frame", solid=True, group=4)
         b.cyl(f"bistro_top_{k}", tx, ty, 0.72, 0.76, 0.56, "oak_wood", solid=True, group=4)
@@ -1172,38 +1344,62 @@ def build_office() -> tuple[str, dict[str, Any]]:
     b.wall_h("studio_n", 32.5, 44.0, 59.78, doors=[(50.4, 53.2)], glass=True, door_swing_dir=-1.0)
     b.wall_v("studio_w", 44.0, 17.5, 32.5, doors=[(23.6, 26.4)], glass=True, door_swing_dir=1.0)
     b.add_room_sign("sign_studio", 49.75, 32.59, 1.54, "+y", "sign_studio_mat")
+    b.add_room_tablet("tab_studio", 50.12, 32.59, 1.24, "+y", "tablet_studio_mat")
 
-    # Central ESD Hardware Workbench Island with Laptop, Lamp & Sculpted Quadruped Prototype!
+    # Central ESD Hardware Workbench Island + 80/20 Aluminum Quadruped Gait-Test Gantry + Optical Microscope!
     b.box("studio_island_base", 48.2, 22.8, 51.4, 24.1, 0.0, 0.84, "desk_frame", solid=True)
     b.box("studio_island_top", 48.1, 22.7, 51.5, 24.2, 0.84, 0.89, "oak_wood", solid=True)
     b.box("studio_esd_mat", 48.35, 22.85, 51.25, 24.05, 0.89, 0.90, "esd_green", solid=False)
-    b.place_cc0("classic_laptop", 48.85, 23.45, 0.90, yaw_deg=165.0, scale=0.55)
-    b.place_cc0("desk_lamp_arm_01", 48.45, 23.85, 0.90, yaw_deg=-40.0, scale=0.65)
-    b.place_cc0("stationery_supplies", 49.55, 23.80, 0.90, yaw_deg=20.0, scale=0.90)
-    b.place_mesh("custom_exhibit_chassis", 50.45, 23.42, 0.90, "accent_navy", yaw_deg=15.0)
-    b.place_mesh("custom_exhibit_accent", 50.45, 23.42, 0.90, "metal_chrome", yaw_deg=15.0)
+    # Sleek brushed-aluminum 80/20 overhead test gantry + warm LED workbench task bar spanning the island!
+    for gx in (48.22, 51.38):
+        b.box(b._uid("st_gant_p"), gx - 0.025, 23.42, gx + 0.025, 23.48, 0.89, 2.08, "metal_steel", solid=False)
+    b.box("st_gant_top", 48.20, 23.41, 51.40, 23.49, 2.04, 2.10, "metal_steel", solid=False)
+    b.box("st_gant_led", 48.45, 23.43, 51.15, 23.47, 2.025, 2.042, "led_daylight", solid=False)
+    b.place_cc0("classic_laptop", 48.75, 23.45, 0.90, yaw_deg=165.0, scale=0.55)
+    b.place_cc0("industrial_microscope", 49.45, 23.58, 0.90, yaw_deg=-25.0, scale=0.92)
+    b.place_cc0("screwdrivers_02", 49.85, 23.20, 0.90, yaw_deg=35.0, scale=1.0)
+    b.place_cc0("desk_lamp_arm_01", 48.35, 23.85, 0.90, yaw_deg=-40.0, scale=0.65)
+    b.place_cc0("plastic_thermos", 51.15, 23.85, 0.90, yaw_deg=15.0, scale=0.80)
+    # Glowing green-waveform benchtop oscilloscope + power strip + component organizer tray right on ESD island!
+    b.box("st_is_osc_b", 48.35, 23.02, 48.72, 23.36, 0.90, 1.14, "mullion_dark", solid=False)
+    b.box("st_is_osc_s", 48.33, 23.07, 48.355, 23.31, 0.96, 1.11, "noc_fleet_kpi_mat", solid=False)
+    b.box("st_is_pstrip", 49.05, 23.94, 49.65, 24.02, 0.90, 0.93, "ceramic_white", solid=False)
+    b.box("st_is_tray", 49.75, 23.75, 50.15, 24.00, 0.90, 0.95, "accent_navy", solid=False)
+    b.place_mesh("custom_exhibit_chassis", 50.52, 23.42, 0.90, "accent_navy", yaw_deg=15.0)
+    b.place_mesh("custom_exhibit_accent", 50.52, 23.42, 0.90, "metal_chrome", yaw_deg=15.0)
     b.add_ergonomic_chair("studio_ch1", 49.0, 22.25, facing_deg=0.0, solid=False)
     b.add_ergonomic_chair("studio_ch2", 50.5, 22.25, facing_deg=0.0, solid=False)
 
-    # East Fabrication Bench + Wall-Mounted Tool Pegboard + Enclosed 3D Printers + Tool Chest!
+    # East Fabrication Bench + Wall Tool Pegboard + 6-Spool Filament Rack + 3D Printers + Real CC0 Multimeter & Toolbox!
     b.box("studio_ebench", 58.2, 19.6, 59.7, 30.4, 0.0, 0.88, "metal_steel", solid=True)
     b.box("studio_eb_top", 58.15, 19.55, 59.72, 30.45, 0.88, 0.92, "oak_wood", solid=False)
     b.box("studio_peg_fr", 59.68, 22.8, 59.76, 26.6, 1.18, 2.22, "mullion_dark", solid=False)
     b.box("studio_peg_bd", 59.66, 22.86, 59.68, 26.54, 1.24, 2.16, "studio_pegboard_mat", solid=False)
+    # 6-Spool colorful 3D-printer filament wall rack above South 3D printer
+    b.box("studio_fil_bar", 59.54, 26.75, 59.72, 29.15, 1.88, 1.94, "metal_steel", solid=False)
+    for fi, (fy_sp, fmat) in enumerate(zip(
+        (27.0, 27.38, 27.76, 28.14, 28.52, 28.90),
+        ("accent_teal", "sticky_coral", "safety_yellow", "accent_navy", "dock_green", "ceramic_white"),
+    )):
+        b.cyl(f"studio_spool_{fi}", 59.56, fy_sp, 1.94, 2.04, 0.11, fmat, solid=False)
     for k, py_pr in enumerate((21.6, 28.0), 1):
         b.box(f"studio_printer_{k}", 58.4, py_pr - 0.45, 59.3, py_pr + 0.45, 0.92, 1.66, "mullion_dark", solid=False)
         b.box(f"studio_pr_win_{k}", 58.38, py_pr - 0.34, 58.42, py_pr + 0.34, 1.04, 1.54, "glass_wall", solid=False)
         b.box(f"studio_pr_glow_{k}", 58.48, py_pr - 0.28, 59.18, py_pr + 0.28, 1.06, 1.50, "led_warm", solid=False)
         b.cyl(f"studio_pr_spl_{k}", 58.85, py_pr, 1.66, 1.76, 0.14, "accent_teal", solid=False)
     b.place_cc0("metal_tool_chest", 58.95, 24.4, 0.92, yaw_deg=-90.0, scale=0.95)
+    b.place_cc0("retro_multimeter", 58.85, 23.45, 0.92, yaw_deg=-80.0, scale=0.95)
+    b.place_cc0("metal_toolbox", 58.90, 29.45, 0.92, yaw_deg=-90.0, scale=0.95)
     b.place_cc0("classic_laptop", 58.85, 25.8, 0.92, yaw_deg=-90.0, scale=0.55)
     b.place_cc0("desk_lamp_arm_01", 59.15, 26.5, 0.92, yaw_deg=-115.0, scale=0.65)
-    # 2 Rolling Tool Carts + 2 Steel Industrial Parts Shelves stocked with prototype cartons
+    b.place_cc0("power_box_01", 59.56, 20.1, 1.48, yaw_deg=-90.0, scale=0.90)
+    b.place_cc0("korean_fire_extinguisher_01", 59.25, 18.6, 0.0, yaw_deg=-90.0, scale=0.92)
+    # 2 Rolling Tool Carts + Industrial Storage Cart + 2 Steel Parts Shelves stocked with cartons & plastic crates
     b.place_cc0("tool_cart", 56.6, 21.2, 0.0, yaw_deg=-15.0, scale=0.88)
-    b.place_cc0("tool_cart", 46.6, 20.6, 0.0, yaw_deg=72.0, scale=0.86)
+    b.place_cc0("industrial_storage_cart", 46.6, 20.6, 0.0, yaw_deg=72.0, scale=0.72)
     for sh_x in (54.4, 56.8):
         b.place_cc0("steel_frame_shelves_01", sh_x, 18.55, 0.0, yaw_deg=0.0, scale=0.105)
-        b.place_cc0("cardboard_box_01", sh_x - 0.22, 18.55, 0.56, yaw_deg=8.0, scale=0.78)
+        b.place_cc0("plastic_crate_02", sh_x - 0.24, 18.55, 0.56, yaw_deg=4.0, scale=0.88)
         b.place_cc0("cardboard_box_01", sh_x + 0.22, 18.55, 1.12, yaw_deg=-12.0, scale=0.74)
 
     # 2nd & 3rd ESD Electronics & Firmware Workbenches (replacing mismatched living-room sofa!)
@@ -1229,9 +1425,9 @@ def build_office() -> tuple[str, dict[str, Any]]:
     b.box("studio_osc_scr", 55.62, 31.20, 56.18, 31.22, 0.96, 1.18, "noc_cloud3d_mat", solid=False)
     b.place_cc0("bar_chair_round_01", 54.6, 30.35, 0.0, yaw_deg=0.0, scale=0.92)
     b.place_cc0("bar_chair_round_01", 55.9, 30.35, 0.0, yaw_deg=12.0, scale=0.92)
-    # Engineering Critique Zone + Rolling Mobile Oscilloscope Test Cart & 2nd Circuit Whiteboard in Mid-Studio!
+    # Engineering Critique Zone + Rolling Mobile Oscilloscope Test Cart & 2nd Circuit Whiteboard (clean Shot 8 framing!)
     b.add_mobile_whiteboard("studio_wb_mob", 47.0, 29.2, axis="x")
-    b.add_mobile_whiteboard("studio_wb_mid", 50.0, 26.8, axis="y")
+    b.add_mobile_whiteboard("studio_wb_mid", 51.4, 27.6, axis="x")
     # Mobile 2-tier Oscilloscope & Power-Supply Testing Cart (3.2m South of design_studio POI!)
     b.box("studio_ocart_b", 53.35, 21.65, 54.25, 22.35, 0.06, 0.84, "mullion_dark", solid=True, group=4)
     for clx in (53.40, 54.20):
@@ -1263,21 +1459,26 @@ def build_office() -> tuple[str, dict[str, Any]]:
     b.place_mesh("custom_mon_body", 4.1, 45.52, 0.76, "mullion_dark", yaw_deg=0.0)
     b.place_mesh("custom_mon_screen", 4.1, 45.52, 0.76, "boardroom_deck_mat", yaw_deg=0.0)
     b.place_cc0("desk_lamp_arm_01", 3.15, 45.82, 0.76, yaw_deg=45.0, scale=0.62)
+    b.place_cc0("standing_picture_frame_01", 5.35, 45.82, 0.76, yaw_deg=-25.0, scale=1.0)
     b.place_cc0("book_encyclopedia_set_01", 5.38, 44.5, 0.76, yaw_deg=90.0, scale=0.80)
     b.add_ergonomic_chair("ceo_ch", 4.1, 46.85, facing_deg=180.0, solid=False, mesh_mat="leather_brown_mat")
     # 2 Guest executive armchairs facing CEO desk
-    b.place_cc0("modern_arm_chair_01", 3.4, 44.15, 0.0, yaw_deg=15.0, scale=0.82, ao_pad=(0.42, 0.42))
-    b.place_cc0("modern_arm_chair_01", 4.5, 44.15, 0.0, yaw_deg=-15.0, scale=0.82, ao_pad=(0.42, 0.42))
-    # Credenza + Modern Art + Sofa & Round Coffee Table Lounge
+    b.place_cc0("modern_arm_chair_01", 3.4, 44.15, 0.0, yaw_deg=15.0, scale=0.82)
+    b.place_cc0("modern_arm_chair_01", 4.5, 44.15, 0.0, yaw_deg=-15.0, scale=0.82)
+    # Credenza + Modern Art + Sleek Sofa_02 Lounge + Standing Brass Floor Lamp + Coffee Service!
     b.box("ceo_credenza", 1.8, 48.9, 6.8, 49.65, 0.0, 0.82, "walnut_wood", solid=True, group=4)
-    b.place_cc0("modern_wooden_cabinet", 3.0, 49.30, 0.0, yaw_deg=180.0, scale=0.96, ao_pad=(1.22, 0.34))
-    b.place_cc0("modern_wooden_cabinet", 5.6, 49.30, 0.0, yaw_deg=180.0, scale=0.96, ao_pad=(1.22, 0.34))
-    b.place_cc0("ceramic_vase_01", 2.4, 49.28, 0.65, scale=0.95)
+    b.place_cc0("modern_wooden_cabinet", 3.0, 49.30, 0.0, yaw_deg=180.0, scale=0.96)
+    b.place_cc0("modern_wooden_cabinet", 5.6, 49.30, 0.0, yaw_deg=180.0, scale=0.96)
+    b.place_cc0("ceramic_vase_02", 2.4, 49.28, 0.65, scale=0.98)
+    b.place_cc0("vintage_electric_kettle", 5.95, 49.28, 0.65, yaw_deg=155.0, scale=0.84)
     b.add_framed_art("ceo_art", 4.3, 49.64, 1.72, 2.20, 1.25, "-y", "art_01_mat")
-    b.add_cc0_sofa("ceo_sofa", 2.0, 39.8, 0.90, 2.4, facing="east", style="sofa_03")
+    b.add_cc0_sofa("ceo_sofa", 2.0, 39.8, 0.90, 2.1, facing="east", style="sofa_02")
+    b.add_floor_lamp("ceo_flamp", 1.55, 41.35)
     b.place_cc0("coffee_table_round_01", 3.65, 39.8, 0.0, scale=0.72)
     b.place_cc0("tea_set_01", 3.65, 39.8, 0.36, scale=0.46)
     b.place_cc0("mid_century_lounge_chair", 4.65, 38.6, 0.0, yaw_deg=-130.0, scale=0.76)
+    b.place_cc0("side_table_01", 5.45, 39.3, 0.0, yaw_deg=20.0, scale=0.90)
+    b.place_cc0("ceramic_vase_03", 5.45, 39.3, 0.50, scale=0.90)
     b.add_framed_art("ceo_art2", 8.50, 42.2, 1.65, 1.15, 1.40, "-x", "art_02_mat")
     b.add_potted_tree("ceo_plant", 7.4, 48.4, 0.36, variant=1, scale=1.42)
 
@@ -1358,8 +1559,16 @@ def build_office() -> tuple[str, dict[str, Any]]:
     b.box("srv_crac_vent", 24.45, 48.98, 27.55, 49.00, 0.22, 1.02, "crac_louver_mat", solid=False)
     b.box("srv_crac_scr_fr", 24.48, 48.96, 27.52, 49.00, 1.12, 2.16, "mullion_dark", solid=False)
     b.box("srv_crac_scr", 24.55, 48.94, 27.45, 48.96, 1.18, 2.10, "dcim_wall_mat", solid=False)
+    # Tier-4 Data-Center MEP Realism: Red Fire-Suppression Pipe Manifold, PDU Breaker Box, Extinguisher & Parked KVM Crash-Cart!
+    for fpx in (19.95, 32.05):
+        b.capsule(b._uid("srv_fpipe"), (fpx, 39.6, 2.66), (fpx, 49.3, 2.66), 0.036, "fire_pipe_red")
+    b.place_cc0("power_box_01", 19.80, 40.5, 1.45, yaw_deg=90.0, scale=0.95)
+    b.place_cc0("korean_fire_extinguisher_01", 24.20, 39.55, 0.12, yaw_deg=0.0, scale=0.92)
+    b.place_cc0("tool_cart", 20.55, 47.2, 0.12, yaw_deg=90.0, scale=0.82)
+    b.place_cc0("classic_laptop", 20.55, 47.2, 0.94, yaw_deg=90.0, scale=0.48)
+    b.place_cc0("retro_multimeter", 20.55, 47.55, 0.94, yaw_deg=70.0, scale=0.85)
 
-    # IT NOC Operations Room: 6-PANEL VIDEO WALL + Dual-Tier Dark Console with 6 Curved Operator Monitors!
+    # IT NOC Operations Room: 6-PANEL VIDEO WALL + Illuminated World-Clock Strip + Dual-Tier 6-Monitor Console!
     b.wall_h("noc_s", 36.5, 32.5, 40.5, doors=[(35.4, 37.8)], glass=True, door_swing_dir=1.0)
     b.wall_v("noc_e", 40.5, 36.5, 49.78, doors=[(41.5, 43.7)], glass=True, door_swing_dir=-1.0)
     b.box("noc_console", 34.1, 44.95, 39.1, 46.05, 0.0, 0.76, "desk_frame", solid=True)
@@ -1374,7 +1583,13 @@ def build_office() -> tuple[str, dict[str, Any]]:
             b.place_mesh("custom_mon_body", mx + dx_m, 45.82, 0.90, "mullion_dark", yaw_deg=yaw_m)
             b.place_mesh("custom_mon_screen", mx + dx_m, 45.82, 0.90, scr, yaw_deg=yaw_m)
         b.box(b._uid("noc_kbd"), mx - 0.22, 45.18, mx + 0.14, 45.32, 0.80, 0.818, "chair_charcoal", solid=False)
+        b.cyl(b._uid("noc_mug"), mx + 0.28, 45.22, 0.80, 0.89, 0.036, "ceramic_white", solid=False)
         b.add_ergonomic_chair(f"noc_ch_{k+1}", mx, 44.38, facing_deg=0.0, solid=False)
+    b.place_cc0("plastic_thermos", 34.35, 45.24, 0.80, scale=0.78)
+    b.place_cc0("clipboard", 38.75, 45.22, 0.80, yaw_deg=12.0, scale=0.90)
+    # Illuminated 4-City Global Operations World-Clock Strip above the 3x2 NOC Video Wall!
+    b.box("noc_clocks_fr", 34.4, 49.55, 38.8, 49.70, 2.58, 2.86, "mullion_dark", solid=False)
+    b.box("noc_clocks_sc", 34.46, 49.53, 38.74, 49.55, 2.61, 2.83, "world_clocks_mat", solid=False)
     # 3x2 Bezel-Framed Operations Video Wall with 6 UNIQUE PANELS!
     noc_mats = [
         ["noc_map_mat", "noc_cloud3d_mat", "noc_cameras_mat"],
@@ -1412,12 +1627,20 @@ def build_office() -> tuple[str, dict[str, Any]]:
         b.box(f"mail_bin_l_{idx_bin}", 44.32, by_b - 0.28, 44.94, by_b + 0.28, 0.84, 0.89, bmat, solid=False)
         b.box(f"mail_bin_s_{idx_bin}", 44.52, by_b - 0.14, 44.74, by_b + 0.14, 0.89, 0.90, "rack_black", solid=False)
 
-    # Sorting table with real CC0 parcels, laptop & stationery
+    # Sorting table with real CC0 parcels, laptop, digital parcel scale, clipboard, stapler & crate!
     b.box("mail_sort_tbl", 54.0, 41.2, 56.6, 43.0, 0.0, 0.82, "oak_wood", solid=True)
     b.place_cc0("classic_laptop", 54.5, 41.7, 0.82, yaw_deg=15.0, scale=0.52)
+    b.box("mail_scale_b", 54.35, 42.20, 54.82, 42.65, 0.82, 0.87, "metal_steel", solid=False)
+    b.box("mail_scale_d", 54.38, 42.15, 54.78, 42.22, 0.87, 0.92, "mullion_dark", solid=False)
     b.place_cc0("cardboard_box_01", 55.5, 41.8, 0.82, yaw_deg=18.0, scale=0.88)
-    b.place_cc0("cardboard_box_01", 56.0, 42.4, 0.82, yaw_deg=-24.0, scale=0.72)
-    b.place_cc0("stationery_supplies", 54.6, 42.5, 0.82, yaw_deg=-10.0, scale=0.95)
+    b.place_cc0("plastic_crate_02", 56.05, 42.45, 0.82, yaw_deg=-14.0, scale=0.86)
+    b.place_cc0("clipboard", 55.05, 42.55, 0.82, yaw_deg=-10.0, scale=0.92)
+    b.place_cc0("vintage_stapler", 54.95, 41.55, 0.82, yaw_deg=25.0, scale=0.90)
+    # Wall-mounted 4x6 Walnut Employee Mail Cubby Pigeonholes + Industrial Hand-Truck Dolly + Extinguisher!
+    b.box("mail_cubby_fr", 59.56, 44.75, 59.75, 47.25, 1.10, 2.28, "walnut_wood", solid=False)
+    b.box("mail_cubby_bd", 59.54, 44.82, 59.57, 47.18, 1.15, 2.22, "mail_cubbies_mat", solid=False)
+    b.place_cc0("hand_truck", 50.2, 48.95, 0.0, yaw_deg=170.0, scale=0.90)
+    b.place_cc0("korean_fire_extinguisher_01", 49.0, 49.25, 0.0, yaw_deg=180.0, scale=0.92)
     # East Parcel Cubby Bench for outgoing courier pickups
     b.box("mail_ecubby", 58.35, 44.6, 59.55, 47.4, 0.0, 0.86, "walnut_wood", solid=True)
     b.place_cc0("cardboard_box_01", 58.95, 45.3, 0.86, yaw_deg=10.0, scale=0.86)
@@ -1434,9 +1657,13 @@ def build_office() -> tuple[str, dict[str, Any]]:
         for sh_z in (0.14, 0.68, 1.24):
             b.place_cc0("cardboard_box_01", sx_sh - 0.38, 49.22, sh_z, yaw_deg=b.rng.uniform(-16, 16), scale=0.84)
             b.place_cc0("cardboard_box_01", sx_sh + 0.32, 49.22, sh_z, yaw_deg=b.rng.uniform(-16, 16), scale=0.76)
-    # Extra parcel cart + wooden consultation huddle corner in Mailroom/HR
+    # Extra parcel cart + Mid-Right Express Sorting Rack & Turnover Crates + Consultation Huddle Corner (zero bare void!)
     b.place_cc0("tool_cart", 55.6, 38.6, 0.0, yaw_deg=82.0, scale=0.86)
     b.place_cc0("cardboard_box_01", 55.6, 38.6, 0.84, yaw_deg=12.0, scale=0.80)
+    b.place_cc0("industrial_storage_cart", 54.4, 45.6, 0.0, yaw_deg=12.0, scale=0.76)
+    b.place_cc0("plastic_crate_02", 54.15, 45.6, 0.72, yaw_deg=5.0, scale=0.86)
+    b.place_cc0("plastic_crate_02", 54.72, 45.6, 0.72, yaw_deg=-8.0, scale=0.86)
+    b.place_cc0("cardboard_box_01", 54.42, 45.6, 1.15, yaw_deg=14.0, scale=0.78)
     b.place_cc0("round_wooden_table_01", 46.8, 39.2, 0.0, scale=(0.82, 0.82, 0.75))
     b.place_cc0("dining_chair_02", 46.05, 39.2, 0.0, yaw_deg=85.0, scale=0.96)
     b.place_cc0("dining_chair_02", 47.55, 39.2, 0.0, yaw_deg=-80.0, scale=0.96)
@@ -1485,6 +1712,31 @@ def build_office() -> tuple[str, dict[str, Any]]:
     for tx_t, ty_t, tw_t, th_t in room_troffers:
         b.box(b._uid("ceil_trf_f"), tx_t - 0.5 * tw_t, ty_t - 0.5 * th_t, tx_t + 0.5 * tw_t, ty_t + 0.5 * th_t, 2.95, 2.98, "mullion_dark", solid=False)
         b.box(b._uid("ceil_trf_l"), tx_t - 0.5 * tw_t + 0.05, ty_t - 0.5 * th_t + 0.04, tx_t + 0.5 * tw_t - 0.05, ty_t + 0.5 * th_t - 0.04, 2.942, 2.955, "led_daylight", solid=False)
+    # Building MEP Ceiling Realism: HVAC Linear Air-Conditioning Slot Diffusers, Fire Sprinklers, Wi-Fi 6E APs & EXIT Signs!
+    for by_h in (14.4, 16.6, 33.4, 35.6):
+        for lx_h in range(5, 56, 6):
+            b.box(b._uid("ceil_hvac"), lx_h - 0.90, by_h - 0.045, lx_h + 0.90, by_h + 0.045, 2.955, 2.98, "rack_black", solid=False)
+    for sx_sp in range(5, 56, 7):
+        for sy_sp in (6, 15, 25, 35, 44):
+            b.cyl(b._uid("ceil_sprk"), float(sx_sp), float(sy_sp), 2.94, 2.98, 0.028, "metal_chrome", solid=False)
+    for wx_ap, wy_ap in ((11.0, 15.5), (30.0, 15.5), (49.0, 15.5), (30.0, 34.5)):
+        b.cyl(b._uid("ceil_wifi_b"), wx_ap, wy_ap, 2.935, 2.98, 0.11, "ceramic_white", solid=False)
+        b.cyl(b._uid("ceil_wifi_l"), wx_ap, wy_ap, 2.930, 2.938, 0.045, "led_cyan", solid=False)
+    # Illuminated Emerald Commercial Building EXIT Hanging Signs (double-sided -> readable left-to-right from BOTH sides!)
+    for ex_x, ex_y in ((17.75, 15.5), (23.2, 15.5), (42.25, 15.5), (17.75, 34.5), (42.25, 34.5)):
+        b.box(b._uid("ceil_exit_f"), ex_x - 0.020, ex_y - 0.28, ex_x + 0.020, ex_y + 0.28, 2.50, 2.70, "mullion_dark", solid=False)
+        b.box(b._uid("ceil_exit_p1"), ex_x + 0.020, ex_y - 0.26, ex_x + 0.028, ex_y + 0.26, 2.515, 2.685, "exit_sign_mat", solid=False)
+        b.box(b._uid("ceil_exit_p2"), ex_x - 0.028, ex_y - 0.26, ex_x - 0.020, ex_y + 0.26, 2.515, 2.685, "exit_sign_flip_mat", solid=False)
+        b.cyl(b._uid("ceil_exit_r1"), ex_x, ex_y - 0.19, 2.70, 2.98, 0.008, "metal_steel", solid=False)
+        b.cyl(b._uid("ceil_exit_r2"), ex_x, ex_y + 0.19, 2.70, 2.98, 0.008, "metal_steel", solid=False)
+    # Recessed Warm Architectural Downlight Canisters along Lobby, Boardroom & Café perimeter coves
+    for dlx, dly in (
+        (2.4, 5.2), (2.4, 7.9), (5.5, 4.2), (13.2, 4.2),
+        (21.2, 3.0), (29.8, 3.0), (21.2, 10.5), (29.8, 10.5),
+        (2.2, 22.0), (2.2, 25.0), (2.2, 28.0), (13.5, 25.0),
+    ):
+        b.cyl(b._uid("ceil_can_r"), dlx, dly, 2.955, 2.98, 0.085, "mullion_dark", solid=False)
+        b.cyl(b._uid("ceil_can_l"), dlx, dly, 2.948, 2.96, 0.062, "led_warm_bright", solid=False)
 
     # =========================================================================
     # NAMED POIS & CLEARANCE VERIFICATION (unchanged exact 13 POIs >= 0.70 m!)
@@ -1613,8 +1865,17 @@ def build_office() -> tuple[str, dict[str, Any]]:
         '    <texture name="tex_cafe_subway" type="2d" file="textures/cafe_subway_tile.png"/>',
         '    <texture name="tex_cafe_menu" type="2d" file="textures/cafe_menu_board.png"/>',
         '    <texture name="tex_agile_wb" type="2d" file="textures/agile_whiteboard.png"/>',
+        '    <texture name="tex_agile_wb_flip" type="2d" file="textures/agile_whiteboard_flip.png"/>',
         '    <texture name="tex_dcim_wall" type="2d" file="textures/dcim_wall_monitor.png"/>',
         '    <texture name="tex_crac_louver" type="2d" file="textures/crac_louver_grille.png"/>',
+        '    <texture name="tex_exit_sign" type="2d" file="textures/exit_sign.png"/>',
+        '    <texture name="tex_exit_sign_flip" type="2d" file="textures/exit_sign_flip.png"/>',
+        '    <texture name="tex_tab_horizon" type="2d" file="textures/tablet_horizon.png"/>',
+        '    <texture name="tex_tab_nova" type="2d" file="textures/tablet_nova.png"/>',
+        '    <texture name="tex_tab_studio" type="2d" file="textures/tablet_studio.png"/>',
+        '    <texture name="tex_world_clocks" type="2d" file="textures/world_clocks.png"/>',
+        '    <texture name="tex_mail_cubbies" type="2d" file="textures/mail_cubbies.png"/>',
+        '    <texture name="tex_wayfinding" type="2d" file="textures/wayfinding_pillar.png"/>',
         '    <texture name="tex_elev_display" type="2d" file="textures/elev_display_18f.png"/>',
         '    <texture name="tex_studio_pegboard" type="2d" file="textures/studio_pegboard.png"/>',
         '    <texture name="tex_sign_horizon" type="2d" file="textures/sign_horizon.png"/>',
@@ -1640,23 +1901,23 @@ def build_office() -> tuple[str, dict[str, Any]]:
         '    <texture name="tex_art_02" type="2d" file="textures/art_02.png"/>',
         '    <texture name="tex_art_03" type="2d" file="textures/art_03.png"/>',
         "",
-        # Calibrated Sunlit Grade-A Skyscraper PBR Materials (balanced exposure — ZERO white floor blowout!)
-        '    <material name="floor_stone" texrepeat="0.48 0.48" texuniform="true" rgba="0.69 0.68 0.66 1" roughness="0.28" reflectance="0.15">'
+        # Calibrated Sunlit Grade-A Skyscraper PBR Materials (satin sealed reflections, crisp veining, zero white clip!)
+        '    <material name="floor_stone" texrepeat="0.48 0.48" texuniform="true" rgba="0.64 0.63 0.61 1" roughness="0.26" reflectance="0.16">'
         '<layer texture="tex_terrazzo_venetian" role="rgb"/><layer texture="pbr_terrazzo_tiles_normal" role="normal"/></material>',
-        '    <material name="floor_corridor" texrepeat="0.45 0.45" texuniform="true" rgba="0.74 0.73 0.71 1" roughness="0.30" reflectance="0.16">'
+        '    <material name="floor_corridor" texrepeat="0.45 0.45" texuniform="true" rgba="0.72 0.71 0.69 1" roughness="0.24" reflectance="0.18">'
         '<layer texture="tex_corridor_stone_clean" role="rgb"/><layer texture="pbr_terrazzo_tiles_normal" role="normal"/></material>',
-        _pbr_mat("floor_oak", "herringbone_parquet", repeat="0.48 0.48", rgba="0.86 0.82 0.76 1", roughness=0.45, reflectance=0.06),
-        '    <material name="floor_exec_walnut" texrepeat="0.46 0.46" texuniform="true" rgba="0.86 0.82 0.78 1" roughness="0.40" reflectance="0.07">'
+        _pbr_mat("floor_oak", "herringbone_parquet", repeat="0.48 0.48", rgba="0.86 0.82 0.76 1", roughness=0.42, reflectance=0.07),
+        '    <material name="floor_exec_walnut" texrepeat="0.46 0.46" texuniform="true" rgba="0.86 0.82 0.78 1" roughness="0.38" reflectance="0.08">'
         '<layer texture="tex_exec_walnut_parquet" role="rgb"/><layer texture="pbr_herringbone_parquet_normal" role="normal"/></material>',
-        '    <material name="floor_concrete" texrepeat="0.32 0.32" texuniform="true" rgba="0.64 0.66 0.68 1" roughness="0.50" reflectance="0.08">'
-        '<layer texture="tex_studio_concrete_clean" role="rgb"/><layer texture="pbr_hangar_concrete_floor_normal" role="normal"/></material>',
-        '    <material name="wall_plaster" texrepeat="0.35 0.35" texuniform="true" rgba="0.96 0.95 0.92 1" emission="0.24" roughness="0.88">'
+        '    <material name="floor_concrete" texrepeat="0.34 0.34" texuniform="true" rgba="0.64 0.66 0.69 1" roughness="0.24" reflectance="0.16">'
+        '<layer texture="tex_studio_concrete_clean" role="rgb"/><layer texture="pbr_terrazzo_tiles_normal" role="normal"/></material>',
+        '    <material name="wall_plaster" texrepeat="0.35 0.35" texuniform="true" rgba="0.95 0.94 0.91 1" emission="0.18" roughness="0.88">'
         '<layer texture="tex_wall_plaster_clean" role="rgb"/><layer texture="pbr_beige_wall_001_normal" role="normal"/></material>',
-        '    <material name="wall_exterior" texrepeat="0.32 0.32" texuniform="true" rgba="0.92 0.92 0.91 1" emission="0.18" roughness="0.85">'
+        '    <material name="wall_exterior" texrepeat="0.32 0.32" texuniform="true" rgba="0.90 0.90 0.89 1" emission="0.14" roughness="0.85">'
         '<layer texture="tex_wall_accent_stone" role="rgb"/><layer texture="pbr_grey_plaster_normal" role="normal"/></material>',
-        _pbr_mat("walnut_wood", "american_walnut_veneer", repeat="0.65 0.65", rgba="0.86 0.80 0.74 1", roughness=0.44, reflectance=0.05),
-        _pbr_mat("oak_wood", "oak_veneer_01", repeat="0.65 0.65", rgba="0.88 0.84 0.78 1", roughness=0.48),
-        '    <material name="marble_white" texture="tex_carrara" texrepeat="0.75 0.75" texuniform="true" rgba="0.82 0.81 0.79 1" roughness="0.22" reflectance="0.10"/>',
+        _pbr_mat("walnut_wood", "american_walnut_veneer", repeat="0.65 0.65", rgba="0.86 0.80 0.74 1", roughness=0.42, reflectance=0.05),
+        _pbr_mat("oak_wood", "oak_veneer_01", repeat="0.65 0.65", rgba="0.88 0.84 0.78 1", roughness=0.46),
+        '    <material name="marble_white" texture="tex_carrara" texrepeat="0.75 0.75" texuniform="true" rgba="0.76 0.75 0.73 1" roughness="0.20" reflectance="0.12"/>',
         _pbr_mat("leather_brown_mat", "brown_leather", repeat="1.2 1.2", rgba="0.86 0.80 0.74 1", roughness=0.40),
         # Rich heathered commercial woven carpet tiles
         '    <material name="carpet_bluegrey" texrepeat="0.44 0.44" texuniform="true" rgba="0.92 0.93 0.95 1" roughness="0.94">'
@@ -1669,14 +1930,28 @@ def build_office() -> tuple[str, dict[str, Any]]:
         '<layer texture="pbr_denim_fabric_05_normal" role="normal"/></material>',
         # Suspended ceiling slab (alpha=0.99 lets directional sun stream through cleanly while looking 100% solid!)
         '    <material name="ceiling_acoustic_mat" texture="tex_ceiling_grid" texrepeat="0.55 0.55" texuniform="true" rgba="0.94 0.93 0.91 0.99" emission="0.40" roughness="0.90"/>',
-        '    <material name="city_skyline_mat" texture="tex_city_skyline" texrepeat="1 1" texuniform="false" rgba="1 1 1 1" emission="0.46" roughness="0.16" reflectance="0.18"/>',
-        '    <material name="cafe_subway_tile_mat" texture="tex_cafe_subway" texrepeat="1.1 1.1" texuniform="true" rgba="0.96 0.95 0.93 1" emission="0.22" roughness="0.18" reflectance="0.14"/>',
-        '    <material name="cafe_menu_mat" texture="tex_cafe_menu" texrepeat="1 1" texuniform="false" rgba="1 1 1 1" emission="0.42" roughness="0.68"/>',
-        '    <material name="agile_whiteboard_mat" texture="tex_agile_wb" texrepeat="1 1" texuniform="false" rgba="0.96 0.96 0.96 1" emission="0.22" roughness="0.32"/>',
+        '    <material name="city_skyline_mat" texture="tex_city_skyline" texrepeat="1 1" texuniform="false" rgba="1 1 1 1" emission="0.62" roughness="0.14" reflectance="0.16"/>',
+        '    <material name="cafe_subway_tile_mat" texture="tex_cafe_subway" texrepeat="1.1 1.1" texuniform="true" rgba="0.84 0.83 0.81 1" emission="0.06" roughness="0.18" reflectance="0.14"/>',
+        '    <material name="cafe_menu_mat" texture="tex_cafe_menu" texrepeat="1 1" texuniform="false" rgba="1 1 1 1" emission="0.34" roughness="0.68"/>',
+        '    <material name="agile_whiteboard_mat" texture="tex_agile_wb" texrepeat="1 1" texuniform="false" rgba="0.82 0.82 0.82 1" emission="0.06" roughness="0.35"/>',
+        '    <material name="agile_whiteboard_flip_mat" texture="tex_agile_wb_flip" texrepeat="1 1" texuniform="false" rgba="0.82 0.82 0.82 1" emission="0.06" roughness="0.35"/>',
         '    <material name="dcim_wall_mat" texture="tex_dcim_wall" texrepeat="1 1" texuniform="false" rgba="1 1 1 1" emission="0.56" roughness="0.22"/>',
         '    <material name="crac_louver_mat" texture="tex_crac_louver" texrepeat="1 1" texuniform="false" rgba="0.94 0.95 0.96 1" metallic="0.45" roughness="0.34"/>',
-        '    <material name="pendant_opal_glow" rgba="0.98 0.94 0.85 1" emission="0.68" roughness="0.22" metallic="0.08"/>',
-        '    <material name="led_warm_bright" rgba="1.0 0.94 0.80 1" emission="0.96"/>',
+        '    <material name="exit_sign_mat" texture="tex_exit_sign" texrepeat="1 1" texuniform="false" rgba="1 1 1 1" emission="0.82" roughness="0.24"/>',
+        '    <material name="exit_sign_flip_mat" texture="tex_exit_sign_flip" texrepeat="1 1" texuniform="false" rgba="1 1 1 1" emission="0.82" roughness="0.24"/>',
+        '    <material name="tablet_horizon_mat" texture="tex_tab_horizon" texrepeat="1 1" texuniform="false" rgba="1 1 1 1" emission="0.62" roughness="0.20"/>',
+        '    <material name="tablet_nova_mat" texture="tex_tab_nova" texrepeat="1 1" texuniform="false" rgba="1 1 1 1" emission="0.62" roughness="0.20"/>',
+        '    <material name="tablet_studio_mat" texture="tex_tab_studio" texrepeat="1 1" texuniform="false" rgba="1 1 1 1" emission="0.62" roughness="0.20"/>',
+        '    <material name="world_clocks_mat" texture="tex_world_clocks" texrepeat="1 1" texuniform="false" rgba="1 1 1 1" emission="0.66" roughness="0.22"/>',
+        '    <material name="mail_cubbies_mat" texture="tex_mail_cubbies" texrepeat="1 1" texuniform="false" rgba="0.94 0.92 0.90 1" roughness="0.78"/>',
+        '    <material name="wayfinding_mat" texture="tex_wayfinding" texrepeat="1 1" texuniform="false" rgba="1 1 1 1" emission="0.28" roughness="0.32"/>',
+        '    <material name="roller_blind_mat" rgba="0.88 0.87 0.84 0.64" emission="0.16" roughness="0.92"/>',
+        '    <material name="sticky_yellow" rgba="0.96 0.86 0.36 1" roughness="0.85"/>',
+        '    <material name="sticky_coral" rgba="0.92 0.46 0.38 1" roughness="0.85"/>',
+        '    <material name="sticky_mint" rgba="0.48 0.86 0.68 1" roughness="0.85"/>',
+        '    <material name="fire_pipe_red" rgba="0.72 0.14 0.12 1" metallic="0.35" roughness="0.34"/>',
+        '    <material name="pendant_opal_glow" rgba="0.98 0.94 0.85 1" emission="0.76" roughness="0.22" metallic="0.08"/>',
+        '    <material name="led_warm_bright" rgba="1.0 0.94 0.80 1" emission="0.98"/>',
         '    <material name="elev_display_mat" texture="tex_elev_display" texrepeat="1 1" texuniform="false" rgba="1 1 1 1" emission="0.58" roughness="0.20"/>',
         '    <material name="studio_pegboard_mat" texture="tex_studio_pegboard" texrepeat="1 1" texuniform="false" rgba="0.95 0.95 0.95 1" roughness="0.60"/>',
         '    <material name="sign_horizon_mat" texture="tex_sign_horizon" texrepeat="1 1" texuniform="false" rgba="1 1 1 1" emission="0.18" roughness="0.35"/>',
@@ -1751,10 +2026,16 @@ def build_office() -> tuple[str, dict[str, Any]]:
         '    <light name="zone_bullpen_day" pos="30 25 8.5" dir="0 0 -1" diffuse="0.21 0.22 0.24" specular="0.03 0.03 0.04" castshadow="false" attenuation="1 0.014 0.001"/>',
         '    <light name="zone_server_cool" pos="30 44 5.5" dir="0 0 -1" diffuse="0.22 0.26 0.31" specular="0.04 0.05 0.06" castshadow="false" attenuation="1 0.020 0.0014"/>',
         '    <light name="zone_east_neutral" pos="52 24 8.5" dir="0 0 -1" diffuse="0.20 0.21 0.22" specular="0.03 0.03 0.03" castshadow="false" attenuation="1 0.014 0.001"/>',
-        # Dedicated Interior Architectural 3-Point Rig (z < 2.98m ceiling -> crisp real shadows + luminous light pools!)
-        '    <light name="int_shadow_spot" active="false" directional="false" pos="9 6 2.74" dir="0.1 -0.2 -0.97" cutoff="82" exponent="1.2" diffuse="0.62 0.57 0.50" specular="0.18 0.16 0.14" castshadow="true" attenuation="1 0.018 0.0012"/>',
-        '    <light name="int_pool_fill" active="false" directional="false" pos="9 5 2.52" dir="0 0 -1" cutoff="85" exponent="1.4" diffuse="0.52 0.46 0.37" specular="0.12 0.10 0.08" castshadow="false" attenuation="1 0.025 0.0020"/>',
-        '    <light name="int_window_key" active="false" directional="false" pos="12 10 2.35" dir="-0.5 -0.5 -0.7" cutoff="88" exponent="1.0" diffuse="0.44 0.45 0.47" specular="0.10 0.10 0.11" castshadow="false" attenuation="1 0.020 0.0015"/>',
+        # Dedicated Interior Architectural 6-Light Rig (+ bounce_gi = 7 active lights <= 8 OpenGL hardware limit!)
+        '    <light name="int_shadow_spot" active="false" directional="false" pos="9 6 2.74" dir="0.1 -0.2 -0.97" cutoff="78" exponent="1.4" diffuse="0.58 0.54 0.48" specular="0.16 0.15 0.13" castshadow="true" attenuation="1 0.020 0.0014"/>',
+        '    <light name="int_pool_fill" active="false" directional="false" pos="9 5 2.52" dir="0 0 -1" cutoff="72" exponent="2.2" diffuse="0.46 0.40 0.32" specular="0.10 0.09 0.07" castshadow="false" attenuation="1 0.028 0.0024"/>',
+        '    <light name="int_window_key" active="false" directional="false" pos="12 10 2.35" dir="-0.5 -0.5 -0.7" cutoff="84" exponent="1.2" diffuse="0.30 0.33 0.38" specular="0.08 0.09 0.10" castshadow="false" attenuation="1 0.024 0.0018"/>',
+        # Tight Golden Window Sunbeam Spot (casts warm 3800K afternoon sunlight pools onto floors & tables!)
+        '    <light name="int_sun_beam" active="false" directional="false" pos="4 0.6 2.45" dir="0.55 0.65 -0.52" cutoff="34" exponent="4.5" diffuse="0.96 0.78 0.52" specular="0.26 0.21 0.14" castshadow="false" attenuation="1 0.015 0.001"/>',
+        # Tight Parabolic IES Wall-Washer Spot (carves warm architectural light scallops on hero feature walls!)
+        '    <light name="int_wall_wash_1" active="false" directional="false" pos="9.4 2.75 2.76" dir="0 -0.28 -0.96" cutoff="40" exponent="5.5" diffuse="0.72 0.58 0.40" specular="0.16 0.13 0.09" castshadow="false" attenuation="1 0.04 0.006"/>',
+        # Tight Focal Accent Spot (2700K croissants / Bullpen orange desk lamp / Showroom ThunderV4 / Studio ESD!)
+        '    <light name="int_accent_spot" active="false" directional="false" pos="1.1 23.0 1.56" dir="0 0 -1" cutoff="36" exponent="4.5" diffuse="0.82 0.64 0.38" specular="0.18 0.14 0.09" castshadow="false" attenuation="1 0.05 0.012"/>',
         "  </worldbody>",
         "</mujoco>",
         "",

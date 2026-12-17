@@ -162,52 +162,68 @@ def _make_ceiling_acoustic_grid(path: Path, size: int = 512) -> None:
 
 
 def _make_city_skyline_18f(path: Path) -> None:
-    """Soft sunlit 18th-floor urban skyline panorama placed outside curtain-wall glass."""
+    """Crisp sunny golden-afternoon 18th-floor urban CBD skyline with blue-gold sky & sunlit glass towers."""
     w, h = 1024, 384
-    # Soft architectural sky gradient (warm daylight horizon -> soft hazy sky blue)
+    # Vibrant sunny blue-to-warm-golden-horizon architectural sky gradient (ZERO foggy grey!)
     yy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
-    top_col = np.array([154.0, 182.0, 212.0], dtype=np.float32)
-    hor_col = np.array([228.0, 232.0, 236.0], dtype=np.float32)
-    sky = top_col * (1.0 - yy) + hor_col * yy
+    top_col = np.array([76.0, 136.0, 208.0], dtype=np.float32)
+    mid_col = np.array([152.0, 198.0, 236.0], dtype=np.float32)
+    hor_col = np.array([246.0, 224.0, 188.0], dtype=np.float32)
+    sky = np.where(
+        yy < 0.55,
+        top_col * (1.0 - yy / 0.55) + mid_col * (yy / 0.55),
+        mid_col * (1.0 - (yy - 0.55) / 0.45) + hor_col * ((yy - 0.55) / 0.45),
+    )
     arr = np.broadcast_to(sky[:, None, :], (h, w, 3)).copy()
+    # Soft warm afternoon sun glow disk near upper-left-center sky
+    yg, xg = np.mgrid[0:h, 0:w].astype(np.float32)
+    sun_d = np.hypot((xg - w * 0.28) / 260.0, (yg - h * 0.28) / 140.0)
+    sun_glow = np.exp(-sun_d * sun_d * 2.2)[:, :, None]
+    arr += sun_glow * np.array([58.0, 44.0, 22.0], dtype=np.float32)
     im = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
     dr = ImageDraw.Draw(im)
     rng = np.random.default_rng(1818)
 
-    # Soft distant hazy clouds
-    for _ in range(18):
+    # Crisp sunlit wispy cumulus clouds with warm cream tops
+    for _ in range(14):
         cx = int(rng.integers(0, w))
-        cy = int(rng.integers(20, 145))
-        rx = int(rng.integers(55, 150))
-        ry = int(rng.integers(14, 34))
-        dr.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=(232, 236, 240))
+        cy = int(rng.integers(24, 138))
+        rx = int(rng.integers(58, 145))
+        ry = int(rng.integers(12, 26))
+        dr.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=(244, 242, 238))
 
-    # Back-row distant misty CBD skyscrapers (soft blue-grey aerial perspective)
+    # Distant blue-haze CBD skyline silhouettes
     x = 0
     while x < w:
-        bw = int(rng.integers(32, 76))
-        bh = int(rng.integers(100, 235))
-        tone = int(rng.integers(168, 194))
-        dr.rectangle((x, h - bh, x + bw - 3, h), fill=(tone - 8, tone, tone + 12))
+        bw = int(rng.integers(32, 74))
+        bh = int(rng.integers(95, 225))
+        t = int(rng.integers(134, 166))
+        dr.rectangle((x, h - bh, x + bw - 3, h), fill=(t - 10, t + 6, t + 26))
         x += bw
 
-    # Mid-ground sleek glass & concrete high-rise towers with window bands
-    x = 12
+    # Mid-ground architectural glass curtain-wall skyscrapers with sunlit warm left face & cool blue right face!
+    x = 10
     while x < w:
-        bw = int(rng.integers(44, 96))
-        bh = int(rng.integers(85, 220))
+        bw = int(rng.integers(46, 94))
+        bh = int(rng.integers(90, 226))
         y0 = h - bh
-        base_c = (int(rng.integers(126, 154)), int(rng.integers(136, 162)), int(rng.integers(148, 174)))
-        dr.rectangle((x, y0, x + bw - 6, h), fill=base_c, outline=(108, 118, 130), width=1)
-        # Glass floor ribbon bands
+        split = x + int(bw * 0.34)
+        # Warm golden sun-lit facade edge
+        warm_c = (int(rng.integers(186, 214)), int(rng.integers(178, 200)), int(rng.integers(164, 184)))
+        # Cool sky-reflecting glass curtain wall
+        cool_c = (int(rng.integers(84, 114)), int(rng.integers(114, 144)), int(rng.integers(146, 176)))
+        dr.rectangle((x, y0, split, h), fill=warm_c)
+        dr.rectangle((split, y0, x + bw - 6, h), fill=cool_c, outline=(66, 86, 108), width=1)
+        # Sparkling glass ribbon bands & sunlit highlights
         for fy in range(y0 + 8, h - 4, 10):
-            dr.rectangle((x + 4, fy, x + bw - 10, fy + 4), fill=(186, 204, 218))
-        x += bw + int(rng.integers(8, 28))
+            dr.rectangle((x + 3, fy, split - 2, fy + 4), fill=(246, 232, 204))
+            dr.rectangle((split + 3, fy, x + bw - 10, fy + 4), fill=(154, 194, 224))
+        x += bw + int(rng.integers(8, 26))
 
-    # Soft bright atmospheric horizon mist along bottom
+    # Subtle golden horizon atmospheric perspective glow along bottom 28%
     arr2 = np.asarray(im, dtype=np.float32)
-    mist = np.clip((yy - 0.58) / 0.42, 0.0, 1.0) ** 1.6 * 0.42
-    arr2 = arr2 * (1.0 - mist[:, :, None]) + np.array([224.0, 228.0, 232.0]) * mist[:, :, None]
+    mist = np.clip((yy - 0.64) / 0.36, 0.0, 1.0) ** 1.7 * 0.36
+    arr2 = arr2 * (1.0 - mist[:, :, None]) + np.array([242.0, 226.0, 202.0]) * mist[:, :, None]
     Image.fromarray(np.clip(arr2, 0, 255).astype(np.uint8), mode="RGB").save(path, format="PNG", optimize=True)
 
 
@@ -321,6 +337,110 @@ def _make_crac_louver_grille(path: Path) -> None:
     im.save(path, format="PNG", optimize=True)
 
 
+def _make_exit_sign(path: Path) -> None:
+    """Illuminated emerald commercial building EXIT overhead hanging sign."""
+    w, h = 256, 96
+    im = Image.new("RGB", (w, h), (18, 134, 82))
+    dr = ImageDraw.Draw(im)
+    dr.rectangle((4, 4, w - 5, h - 5), outline=(228, 252, 238), width=4)
+    f_big = _load_font(44, bold=True)
+    dr.text((22, 18), "EXIT", font=f_big, fill=(244, 255, 248))
+    # Clean running-person / directional arrow pictogram
+    dr.polygon([(164, 48), (206, 48), (206, 30), (236, 48), (206, 66), (206, 48)], fill=(244, 255, 248))
+    im.save(path, format="PNG", optimize=True)
+    im.transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(
+        path.with_name("exit_sign_flip.png"), format="PNG", optimize=True
+    )
+
+
+def _make_room_tablet(path: Path, room_name: str, status: str, accent: tuple[int, int, int], flip_h: bool = False) -> None:
+    """Glass wall-mounted conference room booking tablet with glowing status sidebar."""
+    w, h = 256, 160
+    im = Image.new("RGB", (w, h), (18, 24, 34))
+    dr = ImageDraw.Draw(im)
+    dr.rectangle((0, 0, 22, h), fill=accent)
+    dr.rectangle((2, 2, w - 3, h - 3), outline=accent, width=3)
+    f_h = _load_font(22, bold=True)
+    f_m = _load_font(16, bold=True)
+    f_s = _load_font(14, bold=False)
+    dr.text((34, 18), room_name, font=f_h, fill=(244, 248, 252))
+    dr.rounded_rectangle((34, 56, 178, 88), radius=6, fill=accent)
+    dr.text((46, 63), status, font=f_m, fill=(14, 20, 28))
+    dr.text((34, 106), "14:00 - 15:30  NAV SYNC", font=f_s, fill=(176, 198, 218))
+    dr.text((34, 128), "BOOK NOW  ·  ROOM 18F", font=f_s, fill=(124, 152, 178))
+    if flip_h:
+        im = im.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    im.save(path, format="PNG", optimize=True)
+
+
+def _make_world_clocks(path: Path) -> None:
+    """NOC illuminated 4-city global operations clock strip."""
+    w, h = 640, 96
+    im = Image.new("RGB", (w, h), (16, 21, 30))
+    dr = ImageDraw.Draw(im)
+    dr.rectangle((2, 2, w - 3, h - 3), outline=(58, 76, 98), width=2)
+    f_c = _load_font(15, bold=True)
+    f_t = _load_font(32, bold=True)
+    cities = [("SHANGHAI", "14:28", (54, 224, 164)), ("SAN FRANCISCO", "22:28", (58, 198, 248)),
+              ("TOKYO", "15:28", (246, 196, 72)), ("UTC", "06:28", (226, 236, 246))]
+    for i, (city, tm, col) in enumerate(cities):
+        x0 = 16 + i * 156
+        dr.text((x0, 12), city, font=f_c, fill=(154, 176, 198))
+        dr.text((x0, 38), tm, font=f_t, fill=col)
+        if i > 0:
+            dr.line([(x0 - 10, 14), (x0 - 10, h - 14)], fill=(44, 58, 76), width=2)
+    im.save(path, format="PNG", optimize=True)
+
+
+def _make_mail_cubbies(path: Path) -> None:
+    """Wall-mounted 4x6 walnut employee mail pigeonholes stocked with envelopes & folders."""
+    w, h = 512, 320
+    im = Image.new("RGB", (w, h), (92, 66, 46))
+    dr = ImageDraw.Draw(im)
+    rng = np.random.default_rng(88)
+    cw, ch = w // 6, h // 4
+    env_cols = [(238, 234, 224), (218, 186, 134), (62, 108, 148), (192, 82, 64), (232, 228, 218)]
+    for r in range(4):
+        for c in range(6):
+            x0, y0 = c * cw + 6, r * ch + 6
+            x1, y1 = (c + 1) * cw - 6, (r + 1) * ch - 6
+            dr.rectangle((x0, y0, x1, y1), fill=(36, 28, 22), outline=(128, 96, 68), width=2)
+            # Nameplate strip below slot
+            dr.rectangle((x0 + 10, y1 - 10, x1 - 10, y1 - 2), fill=(198, 186, 158))
+            if rng.random() < 0.78:
+                ec = env_cols[int(rng.integers(0, len(env_cols)))]
+                sh = int(rng.integers(14, 34))
+                dr.rectangle((x0 + 6, y1 - 12 - sh, x1 - 8, y1 - 12), fill=ec)
+    im.save(path, format="PNG", optimize=True)
+
+
+def _make_wayfinding_pillar(path: Path) -> None:
+    """Architectural brushed-slate & champagne-bronze corridor intersection wayfinding sign."""
+    w, h = 256, 384
+    im = Image.new("RGB", (w, h), (26, 31, 38))
+    dr = ImageDraw.Draw(im)
+    dr.rectangle((4, 4, w - 5, h - 5), outline=(176, 154, 114), width=3)
+    f_h = _load_font(22, bold=True)
+    f_i = _load_font(16, bold=True)
+    dr.rectangle((0, 0, w, 58), fill=(36, 44, 54))
+    dr.text((22, 16), "FLOOR 18F  GUIDE", font=f_h, fill=(238, 214, 158))
+    rows = [
+        ("<-  18A  RECEPTION", (52, 220, 156)),
+        ("<-  18D  ESPRESSO CAFE", (242, 164, 96)),
+        ("->  18B  HORIZON ROOM", (64, 198, 246)),
+        ("->  18C  SHOWROOM", (246, 196, 72)),
+        ("^   18E  R&D BULLPEN", (64, 198, 246)),
+        ("^   18G  SERVER / NOC", (52, 220, 156)),
+        ("->  18F  HW STUDIO", (188, 152, 246)),
+    ]
+    for i, (txt, col) in enumerate(rows):
+        y = 74 + i * 42
+        dr.rectangle((16, y + 6, 24, y + 26), fill=col)
+        dr.text((36, y + 6), txt, font=f_i, fill=(236, 242, 248))
+        dr.line([(16, y + 36), (w - 16, y + 36)], fill=(48, 56, 68), width=1)
+    im.save(path, format="PNG", optimize=True)
+
+
 def _make_cafe_menu_board(path: Path) -> None:
     """Crisp high-contrast specialty espresso menu chalkboard (+X facing)."""
     w, h = 512, 256
@@ -371,6 +491,9 @@ def _make_agile_whiteboard(path: Path) -> None:
     dr.line([(406, 274), (434, 224), (464, 198), (492, 148)], fill=(214, 78, 56), width=4)
     dr.line([(402, 274), (496, 274)], fill=(62, 74, 88), width=2)
     im.save(path, format="PNG", optimize=True)
+    im.transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(
+        path.with_name("agile_whiteboard_flip.png"), format="PNG", optimize=True
+    )
 
 
 def _make_elev_display(path: Path) -> None:
@@ -741,7 +864,8 @@ def generate_all_textures(tex_dir: Path) -> list[Path]:
     _regrade_photo_surface(ASSETS_PBR / "grey_plaster_rgb.png", tex_dir / "wall_accent_stone.png", (0.85, 0.86, 0.87), contrast=0.50, sat_keep=0.08, size=512)
     _make_venetian_terrazzo(ASSETS_PBR / "terrazzo_tiles_rgb.png", tex_dir / "terrazzo_venetian.png", size=1024)
     _make_honed_limestone_slabs(ASSETS_PBR / "terrazzo_tiles_rgb.png", tex_dir / "corridor_stone_clean.png", size=1024)
-    _regrade_photo_surface(ASSETS_PBR / "hangar_concrete_floor_rgb.png", tex_dir / "studio_concrete_clean.png", (0.56, 0.58, 0.61), contrast=0.88, sat_keep=0.10, size=1024)
+    # Refined satin-sealed troweled architectural micro-cement (smooth sheen, low noise, zero gritty rough patch!)
+    _regrade_photo_surface(ASSETS_PBR / "hangar_concrete_floor_rgb.png", tex_dir / "studio_concrete_clean.png", (0.58, 0.60, 0.63), contrast=0.38, sat_keep=0.06, size=1024)
     _regrade_photo_surface(ASSETS_PBR / "herringbone_parquet_rgb.png", tex_dir / "exec_walnut_parquet.png", (0.34, 0.24, 0.17), contrast=0.95, sat_keep=0.30, size=1024)
 
     # 2. Rich heathered dark commercial modular carpet tiles (zero baby-blue plastic squares!)
@@ -758,6 +882,13 @@ def generate_all_textures(tex_dir: Path) -> list[Path]:
     _make_agile_whiteboard(tex_dir / "agile_whiteboard.png")
     _make_dcim_wall_monitor(tex_dir / "dcim_wall_monitor.png")
     _make_crac_louver_grille(tex_dir / "crac_louver_grille.png")
+    _make_exit_sign(tex_dir / "exit_sign.png")
+    _make_room_tablet(tex_dir / "tablet_horizon.png", "HORIZON 1801", "AVAILABLE", (46, 224, 148), flip_h=True)
+    _make_room_tablet(tex_dir / "tablet_nova.png", "NOVA 1803", "IN MEETING", (246, 168, 52), flip_h=True)
+    _make_room_tablet(tex_dir / "tablet_studio.png", "HW STUDIO 1806", "LAB ACTIVE", (58, 198, 248), flip_h=True)
+    _make_world_clocks(tex_dir / "world_clocks.png")
+    _make_mail_cubbies(tex_dir / "mail_cubbies.png")
+    _make_wayfinding_pillar(tex_dir / "wayfinding_pillar.png")
     _make_elev_display(tex_dir / "elev_display_18f.png")
     _make_studio_pegboard(tex_dir / "studio_pegboard.png")
     _make_room_sign(tex_dir / "sign_horizon.png", "1801", "HORIZON BOARDROOM", flip_h=True)
