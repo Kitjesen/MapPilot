@@ -843,6 +843,11 @@ impl LtlioBackend {
         self.r_bl = mat3_mul(&self.r_bi, &r_il);
         self.t_bl = add3(self.t_bi, mat3_vec(&self.r_bi, fe_cfg.imu_from_lidar_translation));
         self.frontend.set_body_from_lidar(self.r_bl, self.t_bl);
+        self.online_loop.set_dufo_sensor_origin([
+            self.t_bl[0] as f32,
+            self.t_bl[1] as f32,
+            self.t_bl[2] as f32,
+        ]);
     }
 
     fn anchor_frontend_output(&mut self) {

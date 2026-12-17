@@ -23,14 +23,20 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::f64::consts::PI;
+use std::fs::{self, File};
 use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering as AtomicOrdering};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::math::{is_finite3, is_finite_mat3, mat3_mul, mat3_vec};
 use crate::reloc_core::LtSlamPose3d;
 
+const BBS3D_CACHE_MAGIC: &[u8; 8] = b"LTBBS3D1";
+const BBS3D_CACHE_END_MAGIC: &[u8; 8] = b"LTBBS3DE";
+const BBS3D_CACHE_VERSION: u32 = 1;
 const MIN_FILTERED_SCAN_POINTS: usize = 20;
 const MAX_ALLOWED_LEVEL: usize = 16;
 const PACK_BIAS: i64 = 1 << 20;
@@ -572,25 +578,32 @@ impl DenseBitGrid {
             let dst_row = x * o_sy * out_wpz;
             for y in 0..in_sy {
                 let sb = src_row + y * out_wpz;
-                for dy in 0..3 {
-                    let db = dst_row + (y + dy) * out_wpz;
-                    for wi in 0..out_wpz {
-                        zy_dil[db + wi] |= z_dil[sb + wi];
+                for wi in 0..out_wpz {
+                    let v = z_dil[sb + wi];
+                    if v == 0 {
+                        continue;
                     }
+                    zy_dil[dst_row + y * out_wpz + wi] |= v;
+                    zy_dil[dst_row + (y + 1) * out_wpz + wi] |= v;
+                    zy_dil[dst_row + (y + 2) * out_wpz + wi] |= v;
                 }
             }
         }
+        drop(z_dil);
 
         // Pass 3 (X): spread each `zy_dil` row `x` into `out` rows `x..=x+2`.
         let mut out_bits = vec![0u64; o_sx * o_sy * out_wpz];
         let row_words = o_sy * out_wpz;
         for x in 0..in_sx {
             let sb = x * row_words;
-            for dx in 0..3 {
-                let db = (x + dx) * row_words;
-                for k in 0..row_words {
-                    out_bits[db + k] |= zy_dil[sb + k];
+            for k in 0..row_words {
+                let v = zy_dil[sb + k];
+                if v == 0 {
+                    continue;
                 }
+                out_bits[sb + k] |= v;
+                out_bits[sb + row_words + k] |= v;
+                out_bits[sb + 2 * row_words + k] |= v;
             }
         }
 
@@ -2123,6 +2136,15 @@ impl Bbs3dLocalizer {
     /// Non-finite points are skipped. Returns `false` if configuration parameters are invalid
     /// or no finite map points are provided.
     pub fn set_map(&mut self, points: &[[f64; 3]]) -> bool {
+        self.set_map_from_slice(points, |p| *p)
+    }
+
+    /// Zero-copy generic builder avoiding intermediate `Vec<[f64; 3]>` conversions.
+    pub fn set_map_from_slice<T: Sync>(
+        &mut self,
+        points: &[T],
+        extract: impl Fn(&T) -> [f64; 3] + Sync,
+    ) -> bool {
         self.pyramid = None;
         if points.is_empty()
             || !self.config.min_level_res.is_finite()
@@ -2134,19 +2156,66 @@ impl Bbs3dLocalizer {
             return false;
         }
 
-        let mut map_min = [f64::INFINITY; 3];
-        let mut map_max = [f64::NEG_INFINITY; 3];
-        let mut finite_count = 0usize;
-        for &p in points {
-            if !is_finite3(p) {
-                continue;
+        let extract_ref = &extract;
+        let (map_min, map_max, finite_count) = if points.len() >= 262_144 {
+            let workers = thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .clamp(2, 6);
+            let chunk_len = points.len().div_ceil(workers);
+            thread::scope(|s| {
+                let handles: Vec<_> = points
+                    .chunks(chunk_len)
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            let mut lmin = [f64::INFINITY; 3];
+                            let mut lmax = [f64::NEG_INFINITY; 3];
+                            let mut cnt = 0usize;
+                            for item in chunk {
+                                let p = extract_ref(item);
+                                if !is_finite3(p) {
+                                    continue;
+                                }
+                                cnt += 1;
+                                for axis in 0..3 {
+                                    lmin[axis] = lmin[axis].min(p[axis]);
+                                    lmax[axis] = lmax[axis].max(p[axis]);
+                                }
+                            }
+                            (lmin, lmax, cnt)
+                        })
+                    })
+                    .collect();
+                let mut gmin = [f64::INFINITY; 3];
+                let mut gmax = [f64::NEG_INFINITY; 3];
+                let mut total = 0usize;
+                for h in handles {
+                    let (lmin, lmax, cnt) = h.join().unwrap();
+                    total += cnt;
+                    for axis in 0..3 {
+                        gmin[axis] = gmin[axis].min(lmin[axis]);
+                        gmax[axis] = gmax[axis].max(lmax[axis]);
+                    }
+                }
+                (gmin, gmax, total)
+            })
+        } else {
+            let mut lmin = [f64::INFINITY; 3];
+            let mut lmax = [f64::NEG_INFINITY; 3];
+            let mut cnt = 0usize;
+            for item in points {
+                let p = extract_ref(item);
+                if !is_finite3(p) {
+                    continue;
+                }
+                cnt += 1;
+                for axis in 0..3 {
+                    lmin[axis] = lmin[axis].min(p[axis]);
+                    lmax[axis] = lmax[axis].max(p[axis]);
+                }
             }
-            finite_count += 1;
-            for axis in 0..3 {
-                map_min[axis] = map_min[axis].min(p[axis]);
-                map_max[axis] = map_max[axis].max(p[axis]);
-            }
-        }
+            (lmin, lmax, cnt)
+        };
         if finite_count == 0 {
             return false;
         }
@@ -2221,8 +2290,80 @@ impl Bbs3dLocalizer {
         };
 
         match (&mut raw_half, &mut raw_cur) {
+            (VoxelGrid::Dense(dh), VoxelGrid::Dense(dc)) if points.len() >= 262_144 => {
+                let dh_atoms: Vec<AtomicU64> =
+                    (0..dh.bits.len()).map(|_| AtomicU64::new(0)).collect();
+                let dc_atoms: Vec<AtomicU64> =
+                    (0..dc.bits.len()).map(|_| AtomicU64::new(0)).collect();
+                let (h_min_x, h_min_y, h_min_z, h_sx, h_sy, h_sz, h_wpz) = (
+                    dh.min_x,
+                    dh.min_y,
+                    dh.min_z,
+                    dh.sx,
+                    dh.sy,
+                    dh.sz,
+                    dh.words_per_z,
+                );
+                let (c_min_x, c_min_y, c_min_z, c_sx, c_sy, c_sz, c_wpz) = (
+                    dc.min_x,
+                    dc.min_y,
+                    dc.min_z,
+                    dc.sx,
+                    dc.sy,
+                    dc.sz,
+                    dc.words_per_z,
+                );
+                let dh_ref = &dh_atoms;
+                let dc_ref = &dc_atoms;
+                let workers = thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(2)
+                    .clamp(2, 6);
+                let chunk_len = points.len().div_ceil(workers);
+                thread::scope(|s| {
+                    for chunk in points.chunks(chunk_len) {
+                        s.spawn(move || {
+                            for item in chunk {
+                                let p = extract_ref(item);
+                                if !is_finite3(p) {
+                                    continue;
+                                }
+                                let sx = p[0] - origin_xyz[0];
+                                let sy = p[1] - origin_xyz[1];
+                                let sz = p[2] - origin_xyz[2];
+                                let rx = (fast_floor_i64(sx * inv_half + 0.5) - h_min_x) as u64;
+                                let ry = (fast_floor_i64(sy * inv_half + 0.5) - h_min_y) as u64;
+                                let rz = (fast_floor_i64(sz * inv_half + 0.5) - h_min_z) as u64;
+                                if rx < h_sx && ry < h_sy && rz < h_sz {
+                                    let idx = (rx * h_sy + ry) as usize * h_wpz + (rz as usize >> 6);
+                                    let mask = 1u64 << (rz & 63);
+                                    let atom = &dh_ref[idx];
+                                    if (atom.load(AtomicOrdering::Relaxed) & mask) == 0 {
+                                        atom.fetch_or(mask, AtomicOrdering::Relaxed);
+                                    }
+                                }
+                                let crx = (fast_floor_i64(sx * inv_res0) - c_min_x) as u64;
+                                let cry = (fast_floor_i64(sy * inv_res0) - c_min_y) as u64;
+                                let crz = (fast_floor_i64(sz * inv_res0) - c_min_z) as u64;
+                                if crx < c_sx && cry < c_sy && crz < c_sz {
+                                    let idx =
+                                        (crx * c_sy + cry) as usize * c_wpz + (crz as usize >> 6);
+                                    let mask = 1u64 << (crz & 63);
+                                    let atom = &dc_ref[idx];
+                                    if (atom.load(AtomicOrdering::Relaxed) & mask) == 0 {
+                                        atom.fetch_or(mask, AtomicOrdering::Relaxed);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+                dh.bits = dh_atoms.into_iter().map(AtomicU64::into_inner).collect();
+                dc.bits = dc_atoms.into_iter().map(AtomicU64::into_inner).collect();
+            }
             (VoxelGrid::Dense(dh), VoxelGrid::Dense(dc)) => {
-                for &p in points {
+                for item in points {
+                    let p = extract_ref(item);
                     if !is_finite3(p) {
                         continue;
                     }
@@ -2242,7 +2383,8 @@ impl Bbs3dLocalizer {
                 }
             }
             _ => {
-                for &p in points {
+                for item in points {
+                    let p = extract_ref(item);
                     if !is_finite3(p) {
                         continue;
                     }
@@ -2297,13 +2439,315 @@ impl Bbs3dLocalizer {
         true
     }
 
-    /// Convenience wrapper around [`Self::set_map`] accepting `f32` points.
+    /// Zero-copy wrapper around [`Self::set_map_from_slice`] accepting `f32` points.
     pub fn set_map_f32(&mut self, points: &[[f32; 3]]) -> bool {
-        let pts: Vec<[f64; 3]> = points
-            .iter()
-            .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
-            .collect();
-        self.set_map(&pts)
+        self.set_map_from_slice(points, |p| [p[0] as f64, p[1] as f64, p[2] as f64])
+    }
+
+    /// Exact resident heap byte footprint of the loaded voxel pyramid.
+    pub fn pyramid_memory_bytes(&self) -> usize {
+        let Some(ref p) = self.pyramid else {
+            return 0;
+        };
+        let grid_bytes = |g: &VoxelGrid| match g {
+            VoxelGrid::Dense(d) => d.bits.len() * std::mem::size_of::<u64>(),
+            VoxelGrid::Sparse(s) => {
+                s.slots.len() * std::mem::size_of::<u64>()
+                    + s.overflow.len() * std::mem::size_of::<[i64; 3]>()
+            }
+        };
+        p.resolutions.len() * std::mem::size_of::<f64>()
+            + grid_bytes(&p.raw_half)
+            + p.levels.iter().map(grid_bytes).sum::<usize>()
+    }
+
+    /// Persists the built multi-resolution voxel pyramid atomically to `path`.
+    pub fn save_pyramid_cache(
+        &self,
+        path: &Path,
+        pcd_size_bytes: u64,
+        pcd_mtime_ns: i64,
+    ) -> Result<(), String> {
+        let Some(ref pyr) = self.pyramid else {
+            return Err("no pyramid loaded".to_owned());
+        };
+        let tmp = path.with_extension("cache.tmp");
+        let write_all = || -> Result<(), String> {
+            let file = File::create(&tmp).map_err(|e| format!("create bbs3d cache: {e}"))?;
+            let mut w = BufWriter::with_capacity(256 * 1024, file);
+            let io_err = |e: std::io::Error| format!("write bbs3d cache: {e}");
+            w.write_all(BBS3D_CACHE_MAGIC).map_err(io_err)?;
+            w.write_all(&BBS3D_CACHE_VERSION.to_le_bytes()).map_err(io_err)?;
+            w.write_all(&pcd_size_bytes.to_le_bytes()).map_err(io_err)?;
+            w.write_all(&pcd_mtime_ns.to_le_bytes()).map_err(io_err)?;
+            w.write_all(&self.config.min_level_res.to_le_bytes()).map_err(io_err)?;
+            w.write_all(&(self.config.max_level as u64).to_le_bytes()).map_err(io_err)?;
+            w.write_all(&self.config.trans_search_margin.to_le_bytes()).map_err(io_err)?;
+            for arr in [
+                pyr.origin_xyz,
+                pyr.map_min,
+                pyr.map_max,
+                pyr.search_min,
+                pyr.search_max,
+            ] {
+                for v in arr {
+                    w.write_all(&v.to_le_bytes()).map_err(io_err)?;
+                }
+            }
+            w.write_all(&(pyr.resolutions.len() as u64).to_le_bytes()).map_err(io_err)?;
+            for &res in &pyr.resolutions {
+                w.write_all(&res.to_le_bytes()).map_err(io_err)?;
+            }
+            w.write_all(&(pyr.levels.len() as u64).to_le_bytes()).map_err(io_err)?;
+            let mut buf = Vec::with_capacity(64 * 1024);
+            let write_grid = |w: &mut BufWriter<File>, g: &VoxelGrid, buf: &mut Vec<u8>| -> Result<(), String> {
+                match g {
+                    VoxelGrid::Dense(d) => {
+                        w.write_all(&[0u8]).map_err(io_err)?;
+                        w.write_all(&d.min_x.to_le_bytes()).map_err(io_err)?;
+                        w.write_all(&d.min_y.to_le_bytes()).map_err(io_err)?;
+                        w.write_all(&d.min_z.to_le_bytes()).map_err(io_err)?;
+                        w.write_all(&d.sx.to_le_bytes()).map_err(io_err)?;
+                        w.write_all(&d.sy.to_le_bytes()).map_err(io_err)?;
+                        w.write_all(&d.sz.to_le_bytes()).map_err(io_err)?;
+                        w.write_all(&(d.words_per_z as u64).to_le_bytes()).map_err(io_err)?;
+                        w.write_all(&(d.bits.len() as u64).to_le_bytes()).map_err(io_err)?;
+                        for chunk in d.bits.chunks(8192) {
+                            buf.clear();
+                            for &word in chunk {
+                                buf.extend_from_slice(&word.to_le_bytes());
+                            }
+                            w.write_all(buf).map_err(io_err)?;
+                        }
+                    }
+                    VoxelGrid::Sparse(s) => {
+                        w.write_all(&[1u8]).map_err(io_err)?;
+                        let nz_keys: Vec<u64> = s.slots.iter().copied().filter(|&k| k != 0).collect();
+                        w.write_all(&(nz_keys.len() as u64).to_le_bytes()).map_err(io_err)?;
+                        for chunk in nz_keys.chunks(8192) {
+                            buf.clear();
+                            for &key in chunk {
+                                buf.extend_from_slice(&key.to_le_bytes());
+                            }
+                            w.write_all(buf).map_err(io_err)?;
+                        }
+                        w.write_all(&(s.overflow.len() as u64).to_le_bytes()).map_err(io_err)?;
+                        buf.clear();
+                        for coord in &s.overflow {
+                            for &c in coord {
+                                buf.extend_from_slice(&c.to_le_bytes());
+                            }
+                            if buf.len() >= 64 * 1024 {
+                                w.write_all(buf).map_err(io_err)?;
+                                buf.clear();
+                            }
+                        }
+                        if !buf.is_empty() {
+                            w.write_all(buf).map_err(io_err)?;
+                        }
+                    }
+                }
+                Ok(())
+            };
+            write_grid(&mut w, &pyr.raw_half, &mut buf)?;
+            for g in &pyr.levels {
+                write_grid(&mut w, g, &mut buf)?;
+            }
+            w.write_all(BBS3D_CACHE_END_MAGIC).map_err(io_err)?;
+            w.flush().map_err(io_err)?;
+            Ok(())
+        };
+        if let Err(e) = write_all() {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if fs::rename(&tmp, path).is_err() {
+            #[cfg(windows)]
+            {
+                let _ = fs::remove_file(path);
+                if fs::rename(&tmp, path).is_ok() {
+                    return Ok(());
+                }
+            }
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("rename bbs3d cache -> {}", path.display()));
+        }
+        Ok(())
+    }
+
+    /// Loads a persisted voxel pyramid if header, config, and PCD file stamp match exactly.
+    pub fn load_pyramid_cache(
+        &mut self,
+        path: &Path,
+        pcd_size_bytes: u64,
+        pcd_mtime_ns: i64,
+    ) -> bool {
+        let Ok(file) = File::open(path) else {
+            return false;
+        };
+        let mut r = BufReader::with_capacity(256 * 1024, file);
+        let read_u8 = |r: &mut BufReader<File>| -> Option<u8> {
+            let mut b = [0u8; 1];
+            r.read_exact(&mut b).ok()?;
+            Some(b[0])
+        };
+        let read_u32 = |r: &mut BufReader<File>| -> Option<u32> {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b).ok()?;
+            Some(u32::from_le_bytes(b))
+        };
+        let read_u64 = |r: &mut BufReader<File>| -> Option<u64> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b).ok()?;
+            Some(u64::from_le_bytes(b))
+        };
+        let read_i64 = |r: &mut BufReader<File>| -> Option<i64> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b).ok()?;
+            Some(i64::from_le_bytes(b))
+        };
+        let read_f64 = |r: &mut BufReader<File>| -> Option<f64> {
+            Some(f64::from_bits(read_u64(r)?))
+        };
+        let read_arr3 = |r: &mut BufReader<File>| -> Option<[f64; 3]> {
+            Some([read_f64(r)?, read_f64(r)?, read_f64(r)?])
+        };
+        let read_grid = |r: &mut BufReader<File>| -> Option<VoxelGrid> {
+            match read_u8(r)? {
+                0 => {
+                    let min_x = read_i64(r)?;
+                    let min_y = read_i64(r)?;
+                    let min_z = read_i64(r)?;
+                    let sx = read_u64(r)?;
+                    let sy = read_u64(r)?;
+                    let sz = read_u64(r)?;
+                    let words_per_z = usize::try_from(read_u64(r)?).ok()?;
+                    let bits_len = usize::try_from(read_u64(r)?).ok()?;
+                    let expected = (sx as usize).checked_mul(sy as usize)?.checked_mul(words_per_z)?;
+                    if bits_len != expected || bits_len > MAX_DENSE_WORDS {
+                        return None;
+                    }
+                    let mut bits = vec![0u64; bits_len];
+                    let mut raw = vec![0u8; bits_len.min(8192) * 8];
+                    let mut off = 0usize;
+                    while off < bits_len {
+                        let n = (bits_len - off).min(8192);
+                        r.read_exact(&mut raw[..n * 8]).ok()?;
+                        for (i, c) in raw[..n * 8].chunks_exact(8).enumerate() {
+                            bits[off + i] = u64::from_le_bytes(c.try_into().ok()?);
+                        }
+                        off += n;
+                    }
+                    Some(VoxelGrid::Dense(DenseBitGrid {
+                        min_x,
+                        min_y,
+                        min_z,
+                        sx,
+                        sy,
+                        sz,
+                        words_per_z,
+                        bits,
+                    }))
+                }
+                1 => {
+                    let nz_len = usize::try_from(read_u64(r)?).ok()?;
+                    let mut set = FlatVoxelSet::with_capacity(nz_len.max(64));
+                    let mut raw = vec![0u8; nz_len.min(8192) * 8];
+                    let mut rem = nz_len;
+                    while rem > 0 {
+                        let n = rem.min(8192);
+                        r.read_exact(&mut raw[..n * 8]).ok()?;
+                        for c in raw[..n * 8].chunks_exact(8) {
+                            let key = u64::from_le_bytes(c.try_into().ok()?);
+                            if key == 0 {
+                                return None;
+                            }
+                            let [ix, iy, iz] = unpack_voxel_key(key);
+                            set.insert(ix, iy, iz);
+                        }
+                        rem -= n;
+                    }
+                    let ov_len = usize::try_from(read_u64(r)?).ok()?;
+                    for _ in 0..ov_len {
+                        set.overflow.insert([read_i64(r)?, read_i64(r)?, read_i64(r)?]);
+                    }
+                    Some(VoxelGrid::Sparse(set))
+                }
+                _ => None,
+            }
+        };
+
+        let parsed = (|| -> Option<PyramidData> {
+            let mut magic = [0u8; 8];
+            r.read_exact(&mut magic).ok()?;
+            if &magic != BBS3D_CACHE_MAGIC {
+                return None;
+            }
+            if read_u32(&mut r)? != BBS3D_CACHE_VERSION {
+                return None;
+            }
+            if read_u64(&mut r)? != pcd_size_bytes || read_i64(&mut r)? != pcd_mtime_ns {
+                return None;
+            }
+            let min_res = read_f64(&mut r)?;
+            let max_level = usize::try_from(read_u64(&mut r)?).ok()?;
+            let margin = read_f64(&mut r)?;
+            if min_res.to_bits() != self.config.min_level_res.to_bits()
+                || max_level != self.config.max_level
+                || margin.to_bits() != self.config.trans_search_margin.to_bits()
+            {
+                return None;
+            }
+            let origin_xyz = read_arr3(&mut r)?;
+            let map_min = read_arr3(&mut r)?;
+            let map_max = read_arr3(&mut r)?;
+            let search_min = read_arr3(&mut r)?;
+            let search_max = read_arr3(&mut r)?;
+            let res_len = usize::try_from(read_u64(&mut r)?).ok()?;
+            if res_len != max_level + 1 {
+                return None;
+            }
+            let mut resolutions = Vec::with_capacity(res_len);
+            for _ in 0..res_len {
+                resolutions.push(read_f64(&mut r)?);
+            }
+            let levels_len = usize::try_from(read_u64(&mut r)?).ok()?;
+            if levels_len != res_len {
+                return None;
+            }
+            let raw_half = read_grid(&mut r)?;
+            let mut levels = Vec::with_capacity(levels_len);
+            for _ in 0..levels_len {
+                levels.push(read_grid(&mut r)?);
+            }
+            let mut end = [0u8; 8];
+            r.read_exact(&mut end).ok()?;
+            if &end != BBS3D_CACHE_END_MAGIC {
+                return None;
+            }
+            // Reject trailing garbage bytes.
+            let mut extra = [0u8; 1];
+            if r.read(&mut extra).ok()? != 0 {
+                return None;
+            }
+            Some(PyramidData {
+                origin_xyz,
+                map_min,
+                map_max,
+                search_min,
+                search_max,
+                resolutions,
+                levels,
+                raw_half,
+            })
+        })();
+
+        if let Some(pyr) = parsed {
+            self.pyramid = Some(pyr);
+            true
+        } else {
+            false
+        }
     }
 
     /// Globally localize `scan_points` (in body frame) against the loaded target map.
@@ -3451,13 +3895,76 @@ mod tests {
         for x in -4..=4 {
             for y in -3..=5 {
                 for z in -2..=66 {
-                    assert_eq!(
-                        d_coarse.contains(x, y, z),
-                        s_coarse.contains(x, y, z),
-                        "coarsen mismatch at ({x}, {y}, {z})"
-                    );
+        assert!(d_coarse.contains(x, y, z) == s_coarse.contains(x, y, z), "coarsen mismatch at ({x}, {y}, {z})");
                 }
             }
         }
+    }
+
+    // Verify parallel f32 set_map and LTBBS3D1 cache roundtrip match serial f64 pyramid exactly.
+    #[test]
+    fn f32_parallel_and_cache_roundtrip() {
+        let mut pts_f32 = Vec::with_capacity(300_000);
+        let mut pts_f64 = Vec::with_capacity(300_000);
+        for i in 0..300_000usize {
+            let p = [
+                (i % 100) as f32 * 0.2 - 10.0,
+                ((i / 100) % 60) as f32 * 0.2 - 6.0,
+                ((i / 6000) % 10) as f32 * 0.3,
+            ];
+            pts_f32.push(p);
+            pts_f64.push([p[0] as f64, p[1] as f64, p[2] as f64]);
+        }
+        let cfg = Bbs3dConfig::indoor_field();
+        let mut ref_loc = Bbs3dLocalizer::new(cfg.clone());
+        let mut par_loc = Bbs3dLocalizer::new(cfg.clone());
+        assert!(ref_loc.set_map(&pts_f64));
+        assert!(par_loc.set_map_f32(&pts_f32));
+        assert_eq!(ref_loc.map_bounds(), par_loc.map_bounds());
+        let rp = ref_loc.pyramid.as_ref().unwrap();
+        let pp = par_loc.pyramid.as_ref().unwrap();
+        assert_eq!(rp.levels.len(), pp.levels.len());
+        let assert_grid_eq = |a: &VoxelGrid, b: &VoxelGrid| match (a, b) {
+            (VoxelGrid::Dense(da), VoxelGrid::Dense(db)) => {
+                assert_eq!((da.min_x, da.min_y, da.min_z, da.sx, da.sy, da.sz), (db.min_x, db.min_y, db.min_z, db.sx, db.sy, db.sz));
+                assert_eq!(da.bits, db.bits);
+            }
+            _ => panic!("expected dense grids"),
+        };
+        assert_grid_eq(&rp.raw_half, &pp.raw_half);
+        for (a, b) in rp.levels.iter().zip(pp.levels.iter()) {
+            assert_grid_eq(a, b);
+        }
+
+        let cache_path = std::env::temp_dir().join(format!(
+            "lt_bbs3d_cache_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        par_loc.save_pyramid_cache(&cache_path, 4242, 999).unwrap();
+
+        let mut loaded = Bbs3dLocalizer::new(cfg.clone());
+        assert!(!loaded.load_pyramid_cache(&cache_path, 4243, 999));
+        assert!(!loaded.load_pyramid_cache(&cache_path, 4242, 1000));
+        assert!(loaded.load_pyramid_cache(&cache_path, 4242, 999));
+        let lp = loaded.pyramid.as_ref().unwrap();
+        assert_grid_eq(&rp.raw_half, &lp.raw_half);
+        for (a, b) in rp.levels.iter().zip(lp.levels.iter()) {
+            assert_grid_eq(a, b);
+        }
+
+        let mut bad_cfg = cfg;
+        bad_cfg.min_level_res = 0.4;
+        let mut wrong_cfg = Bbs3dLocalizer::new(bad_cfg);
+        assert!(!wrong_cfg.load_pyramid_cache(&cache_path, 4242, 999));
+
+        let mut bytes = fs::read(&cache_path).unwrap();
+        bytes.push(0);
+        fs::write(&cache_path, &bytes).unwrap();
+        assert!(!loaded.load_pyramid_cache(&cache_path, 4242, 999));
+        let _ = fs::remove_file(&cache_path);
     }
 }

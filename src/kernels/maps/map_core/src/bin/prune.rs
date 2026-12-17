@@ -51,6 +51,8 @@ where
         dry_run: false,
         num_threads: 0,
         remove_under_floor: true,
+        collect_kept_xyz: false,
+        skip_clean_pcd_write: false,
     };
 
     let mut i = 0usize;

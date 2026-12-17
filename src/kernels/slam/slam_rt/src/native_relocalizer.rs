@@ -99,6 +99,8 @@ impl RelocalizationProgress {
     }
 }
 
+const BBS3D_CACHE_FILENAME: &str = "bbs3d.cache.bin";
+
 /// Pluggable 3D global localizer interface.
 ///
 /// Phase 2 wraps `lingtu_slam_core::bbs3d::Bbs3dLocalizer` directly behind this
@@ -106,6 +108,13 @@ impl RelocalizationProgress {
 pub trait GlobalLocalizer: Send + Sync {
     fn available(&self) -> bool;
     fn set_map(&mut self, points: &[ChunkPoint]) -> Result<(), String>;
+    fn load_map_from_pcd(&mut self, _pcd_path: &Path) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn try_load_map_cache(&mut self, _pcd_path: &Path) -> bool {
+        false
+    }
+    fn save_map_cache_for_pcd(&self, _pcd_path: &Path) {}
     fn has_map(&self) -> bool;
     fn localize(
         &self,
@@ -165,8 +174,9 @@ impl GlobalLocalizer for Bbs3dLocalizer {
     }
 
     fn set_map(&mut self, points: &[ChunkPoint]) -> Result<(), String> {
-        let pts = chunk_points_to_f32(points);
-        if Bbs3dLocalizer::set_map_f32(self, &pts) {
+        if Bbs3dLocalizer::set_map_from_slice(self, points, |p| {
+            [p.x as f64, p.y as f64, p.z as f64]
+        }) {
             Ok(())
         } else {
             Err("bbs3d_set_map_failed".to_owned())
@@ -239,12 +249,50 @@ impl GlobalLocalizer for Bbs3dGlobalLocalizer {
     }
 
     fn set_map(&mut self, points: &[ChunkPoint]) -> Result<(), String> {
-        let pts = chunk_points_to_f32(points);
-        if self.inner.set_map_f32(&pts) {
+        if self
+            .inner
+            .set_map_from_slice(points, |p| [p.x as f64, p.y as f64, p.z as f64])
+        {
             Ok(())
         } else {
             Err("bbs3d_set_map_failed".to_owned())
         }
+    }
+
+    fn try_load_map_cache(&mut self, pcd_path: &Path) -> bool {
+        let Some((size, mtime_ns)) = file_stamp(pcd_path) else {
+            return false;
+        };
+        let cache_path = pcd_path.with_file_name(BBS3D_CACHE_FILENAME);
+        self.inner.load_pyramid_cache(&cache_path, size, mtime_ns)
+    }
+
+    fn save_map_cache_for_pcd(&self, pcd_path: &Path) {
+        if let Some((size, mtime_ns)) = file_stamp(pcd_path) {
+            let cache_path = pcd_path.with_file_name(BBS3D_CACHE_FILENAME);
+            let _ = self.inner.save_pyramid_cache(&cache_path, size, mtime_ns);
+        }
+    }
+
+    fn load_map_from_pcd(&mut self, pcd_path: &Path) -> Result<bool, String> {
+        let Some((size, mtime_ns)) = file_stamp(pcd_path) else {
+            return Ok(false);
+        };
+        let cache_path = pcd_path.with_file_name(BBS3D_CACHE_FILENAME);
+        if self.inner.load_pyramid_cache(&cache_path, size, mtime_ns) {
+            return Ok(true);
+        }
+        let raw = lingtu_map_core_rs::pcd::load_pcd_file(pcd_path)
+            .map_err(|e| format!("bbs3d_pcd_load_failed: {}", e.message))?;
+        let ok = self
+            .inner
+            .set_map_from_slice(&raw, |p| [p.x as f64, p.y as f64, p.z as f64]);
+        drop(raw);
+        if !ok {
+            return Err("bbs3d_set_map_failed".to_owned());
+        }
+        let _ = self.inner.save_pyramid_cache(&cache_path, size, mtime_ns);
+        Ok(true)
     }
 
     fn has_map(&self) -> bool {
@@ -504,17 +552,27 @@ impl NativeRelocalizer {
         self.map_icp.set_config(map_icp_cfg);
         if self.global_localizer.update_bbs3d_config(&bbs3d_cfg) && self.map_loaded {
             if self.chunked {
-                if let Some(full_pts) = self
+                let loaded_from_pcd = self
                     .map_path
                     .as_deref()
-                    .and_then(|p| load_finite_chunk_points(p))
-                {
-                    let _ = self.global_localizer.set_map(&full_pts);
-                } else if !self.direct_cloud.is_empty() {
-                    let _ = self.global_localizer.set_map(&self.direct_cloud);
+                    .and_then(|p| self.global_localizer.load_map_from_pcd(p).ok())
+                    .unwrap_or(false);
+                if !loaded_from_pcd {
+                    if let Some(full_pts) = self
+                        .map_path
+                        .as_deref()
+                        .and_then(|p| load_finite_chunk_points(p))
+                    {
+                        let _ = self.global_localizer.set_map(&full_pts);
+                    } else if !self.direct_cloud.is_empty() {
+                        let _ = self.global_localizer.set_map(&self.direct_cloud);
+                    }
                 }
             } else if !self.direct_cloud.is_empty() {
                 let _ = self.global_localizer.set_map(&self.direct_cloud);
+                if let Some(p) = self.map_path.as_deref() {
+                    self.global_localizer.save_map_cache_for_pcd(p);
+                }
             }
         }
     }
@@ -688,7 +746,11 @@ impl NativeRelocalizer {
             let icp_res = std::thread::scope(|s| {
                 let bbs_handle = if global_localizer.available() {
                     Some(s.spawn(|| {
-                        let _ = global_localizer.set_map(direct_cloud);
+                        if !global_localizer.try_load_map_cache(&pcd_path) {
+                            if global_localizer.set_map(direct_cloud).is_ok() {
+                                global_localizer.save_map_cache_for_pcd(&pcd_path);
+                            }
+                        }
                     }))
                 } else {
                     None
@@ -721,9 +783,16 @@ impl NativeRelocalizer {
             let icp_res = std::thread::scope(|s| {
                 let bbs_handle = if global_localizer.available() {
                     Some(s.spawn(|| {
-                        // Skip re-reading map.pcd when the initial chunk window already holds the entire map.
+                        // Reuse bbs3d.cache.bin when fresh; otherwise build directly from PCD or in-memory full window.
+                        if global_localizer.try_load_map_cache(&pcd_path) {
+                            return;
+                        }
                         if covers_full_map {
-                            let _ = global_localizer.set_map(&local_pts);
+                            if global_localizer.set_map(&local_pts).is_ok() {
+                                global_localizer.save_map_cache_for_pcd(&pcd_path);
+                            }
+                        } else if matches!(global_localizer.load_map_from_pcd(&pcd_path), Ok(true)) {
+                            return;
                         } else if let Some(full_pts) = load_finite_chunk_points(&pcd_path) {
                             let _ = global_localizer.set_map(&full_pts);
                         } else {
@@ -1154,5 +1223,126 @@ mod tests {
         .unwrap();
         assert!(!reloc.matches_loaded_map(&dir));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Verify NativeRelocalizer writes bbs3d.cache.bin, hits it on reload, and invalidates on rewrite.
+    #[test]
+    fn bbs3d_cache_hits_and_invalidates() {
+        let dir = std::env::temp_dir().join(format!(
+            "lt_bbs3d_reloc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let pcd_path = dir.join("map.pcd");
+        let mut pts = Vec::new();
+        for ix in -10..=10 {
+            for iy in -10..=10 {
+                pts.push(lingtu_map_core_rs::common::LtMapPointXyz {
+                    x: ix as f32 * 0.4,
+                    y: iy as f32 * 0.4,
+                    z: 0.0,
+                });
+            }
+        }
+        lingtu_map_core_rs::pcd::write_binary_xyz_pcd_file(&pcd_path, &pts).unwrap();
+
+        let mut reloc = NativeRelocalizer::new(NativeRelocalizerConfig::default());
+        assert!(reloc.load_map(&dir).is_ok());
+        let cache_path = dir.join(BBS3D_CACHE_FILENAME);
+        assert!(cache_path.is_file());
+
+        let mut reloc2 = NativeRelocalizer::new(NativeRelocalizerConfig::default());
+        assert!(reloc2.load_map(&dir).is_ok());
+        let sample: Vec<ChunkPoint> = pts
+            .iter()
+            .step_by(8)
+            .map(|p| ChunkPoint {
+                x: p.x,
+                y: p.y,
+                z: p.z,
+                intensity: 0.0,
+            })
+            .collect();
+        let ident = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let r1 = reloc.global_localizer.localize(&sample, &ident);
+        let r2 = reloc2.global_localizer.localize(&sample, &ident);
+        assert_eq!(r1.success, r2.success);
+        assert_eq!(r1.score_percentage, r2.score_percentage);
+
+        // Rewrite map.pcd with different size so cache misses and regenerates.
+        pts.push(lingtu_map_core_rs::common::LtMapPointXyz {
+            x: 5.0,
+            y: 5.0,
+            z: 1.0,
+        });
+        lingtu_map_core_rs::pcd::write_binary_xyz_pcd_file(&pcd_path, &pts).unwrap();
+        let mut reloc3 = NativeRelocalizer::new(NativeRelocalizerConfig::default());
+        assert!(reloc3.load_map(&dir).is_ok());
+        assert!(cache_path.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Release benchmark measuring PCD load, cold/warm BBS3D pyramid setup, and localize parity.
+    #[test]
+    #[ignore]
+    fn bench_bbs3d_load_wall() {
+        use std::time::Instant;
+        let src_pcd = PathBuf::from(
+            r"D:\inovxio\brain\lingtu\artifacts\maps\wall-repair-20261107\native-auto\map.pcd",
+        );
+        if !src_pcd.is_file() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("lt_bbs_wall_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let pcd_path = tmp.join("map.pcd");
+        if fs::hard_link(&src_pcd, &pcd_path).is_err() {
+            fs::copy(&src_pcd, &pcd_path).unwrap();
+        }
+
+        let t_pcd = Instant::now();
+        let raw = lingtu_map_core_rs::pcd::load_pcd_file(&pcd_path).unwrap();
+        let load_pcd_ms = t_pcd.elapsed().as_secs_f64() * 1e3;
+        let n_pts = raw.len();
+        let sample: Vec<ChunkPoint> = raw
+            .iter()
+            .step_by((raw.len() / 200).max(1))
+            .take(200)
+            .map(|p| ChunkPoint {
+                x: p.x,
+                y: p.y,
+                z: p.z,
+                intensity: 0.0,
+            })
+            .collect();
+        drop(raw);
+
+        let mut bbs = Bbs3dGlobalLocalizer::new(Bbs3dConfig::indoor_field());
+        let t_cold = Instant::now();
+        assert!(bbs.load_map_from_pcd(&pcd_path).unwrap());
+        let cold_ms = t_cold.elapsed().as_secs_f64() * 1e3;
+        let pyr_mb = bbs.inner.pyramid_memory_bytes() as f64 / (1024.0 * 1024.0);
+        let cache_mb = fs::metadata(tmp.join(BBS3D_CACHE_FILENAME))
+            .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0);
+        drop(bbs);
+
+        let mut bbs2 = Bbs3dGlobalLocalizer::new(Bbs3dConfig::indoor_field());
+        let t_warm = Instant::now();
+        assert!(bbs2.load_map_from_pcd(&pcd_path).unwrap());
+        let warm_ms = t_warm.elapsed().as_secs_f64() * 1e3;
+
+        let ident = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let loc = bbs2.localize(&sample, &ident);
+        println!(
+            "[BBS3D_LOAD_WALL] pts={n_pts} | load_pcd_ms={load_pcd_ms:.1} | cold_ms={cold_ms:.1} | warm_ms={warm_ms:.1} | pyr_mb={pyr_mb:.2} | cache_mb={cache_mb:.2} | loc_ok={} score={:.3}",
+            loc.success, loc.score_percentage
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

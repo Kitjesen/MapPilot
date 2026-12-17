@@ -154,9 +154,10 @@ impl FloorPlane {
 }
 
 /// Multi-view floor evidence: one representative height per 0.1 m voxel,
-/// grouped by packed `(ix, iy)` column.
+/// stored in a flat CSR array indexed by packed `(ix, iy)` column.
 struct FloorEvidence {
-    columns: FastHashMap<u64, Vec<f32>>,
+    columns: FastHashMap<u64, (u32, u32)>,
+    zs: Vec<f32>,
 }
 
 impl FloorEvidence {
@@ -165,16 +166,51 @@ impl FloorEvidence {
     fn from_ordered_chunks(chunks: Vec<Vec<(u64, i32, i32, f32)>>) -> Self {
         let total: usize = chunks.iter().map(Vec::len).sum();
         let mut seen = fast_set_with_capacity::<u64>(total.min(1 << 20));
-        let mut columns: FastHashMap<u64, Vec<f32>> =
-            fast_map_with_capacity((total / 2).clamp(64, 1 << 19));
+        let col_cap = (total / 2).clamp(64, 1 << 19);
+        let mut col_ids: FastHashMap<u64, u32> = fast_map_with_capacity(col_cap);
+        let mut col_keys: Vec<u64> = Vec::with_capacity(col_cap);
+        let mut col_counts: Vec<u32> = Vec::with_capacity(col_cap);
+        let mut dedup: Vec<(u32, f32)> = Vec::with_capacity(total);
         for chunk in chunks {
             for (vk, ix, iy, z) in chunk {
                 if seen.insert(vk) {
-                    columns.entry(pack_xy(ix, iy)).or_default().push(z);
+                    let key = pack_xy(ix, iy);
+                    let cid = match col_ids.get(&key) {
+                        Some(&id) => id,
+                        None => {
+                            let id = col_keys.len() as u32;
+                            col_ids.insert(key, id);
+                            col_keys.push(key);
+                            col_counts.push(0);
+                            id
+                        }
+                    };
+                    col_counts[cid as usize] += 1;
+                    dedup.push((cid, z));
                 }
             }
         }
-        Self { columns }
+        let mut columns: FastHashMap<u64, (u32, u32)> = fast_map_with_capacity(col_keys.len());
+        let mut col_write: Vec<u32> = Vec::with_capacity(col_keys.len());
+        let mut cursor = 0u32;
+        for (&key, &len) in col_keys.iter().zip(col_counts.iter()) {
+            columns.insert(key, (cursor, len));
+            col_write.push(cursor);
+            cursor += len;
+        }
+        let mut zs = vec![0.0_f32; dedup.len()];
+        for (cid, z) in dedup {
+            let slot = &mut col_write[cid as usize];
+            zs[*slot as usize] = z;
+            *slot += 1;
+        }
+        Self { columns, zs }
+    }
+
+    #[inline(always)]
+    fn col(&self, key: u64) -> Option<&[f32]> {
+        let &(start, len) = self.columns.get(&key)?;
+        Some(&self.zs[start as usize..(start + len) as usize])
     }
 
     /// Median height of 2D-spread floor evidence within `SUPPORT_RADIUS_M` of
@@ -202,7 +238,7 @@ impl FloorEvidence {
                     continue;
                 }
                 let q = qx | (usize::from(cy < 0.0) << 1);
-                if let Some(col) = self.columns.get(&pack_xy(ix, iy)) {
+                if let Some(col) = self.col(pack_xy(ix, iy)) {
                     for &z in col {
                         let zd = z as f64;
                         if (zd - near).abs() < LOCAL_HEIGHT_TOL_M {
@@ -257,7 +293,7 @@ impl FloorEvidence {
                     continue;
                 }
                 let q = qx | (usize::from(cy < 0.0) << 1);
-                if let Some(col) = self.columns.get(&pack_xy(ix, iy)) {
+                if let Some(col) = self.col(pack_xy(ix, iy)) {
                     let mut hit_cell = false;
                     for &z in col {
                         let zd = z as f64;
@@ -302,7 +338,7 @@ impl FloorEvidence {
         };
         let hi = h + INTERIOR_ABOVE_TOL_M;
         let cell_ok = |dx: i32, dy: i32| -> bool {
-            let Some(col) = self.columns.get(&pack_xy(cx + dx, cy + dy)) else {
+            let Some(col) = self.col(pack_xy(cx + dx, cy + dy)) else {
                 return false;
             };
             let px = (cx + dx) as f64 * VOXEL_M + 0.5 * VOXEL_M;
@@ -528,10 +564,13 @@ pub(crate) fn mark_under_floor_threads(
 
     // Pass 1: median sensor height above the local floor across all keyframes.
     let mut heights: Vec<f64> = if chunks.len() <= 1 {
+        let mut zs_scratch = Vec::with_capacity(512);
         frame_spans
             .iter()
             .enumerate()
-            .filter_map(|(i, &(start, end))| raw_sensor_height(sensors[i]?, &source[start..end]))
+            .filter_map(|(i, &(start, end))| {
+                raw_sensor_height(sensors[i]?, &source[start..end], &mut zs_scratch)
+            })
             .collect()
     } else {
         std::thread::scope(|scope| {
@@ -542,9 +581,12 @@ pub(crate) fn mark_under_floor_threads(
                     let sensors_ref = &sensors[f0..f1];
                     scope.spawn(move || {
                         let mut local = Vec::with_capacity(spans_ref.len());
+                        let mut zs_scratch = Vec::with_capacity(512);
                         for (k, &(start, end)) in spans_ref.iter().enumerate() {
                             if let Some(s) = sensors_ref[k] {
-                                if let Some(h) = raw_sensor_height(s, &source[start..end]) {
+                                if let Some(h) =
+                                    raw_sensor_height(s, &source[start..end], &mut zs_scratch)
+                                {
                                     local.push(h);
                                 }
                             }
@@ -598,14 +640,16 @@ pub(crate) fn mark_under_floor_threads(
 
     // Pass 4: single parallel scan over `source` serving both strictly-below-floor
     // multi-view ghost cluster completion (4A) and lone deep spike cleanup (4B).
-    let post_removed = mark_post_pass(&removed_cands, &surv_cands, source, mask, &chunks);
+    let (post_removed, pending_4a) =
+        mark_post_pass(&removed_cands, &surv_cands, source, mask, &chunks);
     stats.removed += post_removed;
 
-    // Finalize temporary Pass-3/4A markers (`MASK_PENDING` -> 1).
-    for m in mask.iter_mut() {
-        if *m == MASK_PENDING {
-            *m = 1;
-        }
+    // Finalize only Pass-3/4A pending indices (`MASK_PENDING` -> 1).
+    for c in &removed_cands {
+        mask[c.idx] = 1;
+    }
+    for idx in pending_4a {
+        mask[idx] = 1;
     }
 
     stats.evaluated = true;
@@ -623,6 +667,8 @@ fn build_planes_and_evidence(
         let mut local_planes = Vec::with_capacity(f1 - f0);
         let mut local_seen = fast_set_with_capacity::<u64>(1 << 14);
         let mut local_entries: Vec<(u64, i32, i32, f32)> = Vec::with_capacity(1 << 14);
+        let mut seed_scratch = Vec::with_capacity(512);
+        let mut inlier_scratch = Vec::with_capacity(512);
         let r_min_sq = RING_MIN_M * RING_MIN_M;
         for i in f0..f1 {
             let Some(s) = sensors[i] else {
@@ -631,7 +677,13 @@ fn build_planes_and_evidence(
             };
             let (start, end) = frame_spans[i];
             let world = &source[start..end];
-            let plane = fit_floor(s, s[2] - sensor_height, world);
+            let plane = fit_floor(
+                s,
+                s[2] - sensor_height,
+                world,
+                &mut seed_scratch,
+                &mut inlier_scratch,
+            );
             if let Some(pl) = plane {
                 let r_max = if pl.tilt <= LEVEL_TILT_RAD {
                     EVIDENCE_MAX_M
@@ -639,7 +691,20 @@ fn build_planes_and_evidence(
                     RING_MAX_M
                 };
                 let r_max_sq = r_max * r_max;
+                let max_dz = r_max * pl.a.hypot(pl.b) + INLIER_BAND_M + 1e-3;
+                let ez_lo = (pl.c - max_dz) as f32;
+                let ez_hi = (pl.c + max_dz) as f32;
+                let er_bound = (r_max + 1e-3) as f32;
+                let sx_f32 = s[0] as f32;
+                let sy_f32 = s[1] as f32;
                 for p in world {
+                    if !(p.z > ez_lo
+                        && p.z < ez_hi
+                        && (p.x - sx_f32).abs() < er_bound
+                        && (p.y - sy_f32).abs() < er_bound)
+                    {
+                        continue;
+                    }
                     if !finite_pt(p) {
                         continue;
                     }
@@ -711,10 +776,16 @@ fn eval_slab_candidates(
                 continue;
             };
             let (start, end) = frame_spans[i];
+            let cand_ceil_f32 = (if pl.tilt <= LEVEL_TILT_RAD {
+                pl.c + MAX_PLANE_SHIFT_M
+            } else {
+                pl.c
+            } - MARGIN_M
+                + 1e-2) as f32;
             for (j, q) in source[start..end].iter().enumerate() {
                 let idx = start + j;
                 let local_idx = idx - base_pt;
-                if mask_slice[local_idx] != 0 || !finite_pt(q) {
+                if !(q.z < cand_ceil_f32) || mask_slice[local_idx] != 0 || !finite_pt(q) {
                     continue;
                 }
                 let p = [q.x as f64, q.y as f64, q.z as f64];
@@ -787,9 +858,9 @@ fn mark_post_pass(
     source: &[LtMapDufoPointXyzi],
     mask: &mut [u8],
     chunks: &[(usize, usize)],
-) -> u64 {
+) -> (u64, Vec<usize>) {
     if surv_cands.is_empty() {
-        return 0;
+        return (0, Vec::new());
     }
 
     // Build Pass-4A local floor cutoffs (`nbr_ceil`) when Pass 3 found enough seeds.
@@ -907,15 +978,16 @@ fn mark_post_pass(
     let do_cc = !nbr_ceil.is_empty();
     let do_iso = !needed_coarse.is_empty();
     if !do_cc && !do_iso {
-        return 0;
+        return (0, Vec::new());
     }
 
-    let iso_z_lo = (deep_min_z - DEEP_ISOLATED_RADIUS_M) as f32;
-    let iso_z_hi = (deep_max_z + DEEP_ISOLATED_RADIUS_M) as f32;
+    let iso_z_lo = (deep_min_z - DEEP_ISOLATED_RADIUS_M - 1e-3) as f32;
+    let iso_z_hi = (deep_max_z + DEEP_ISOLATED_RADIUS_M + 1e-3) as f32;
+    let cc_z_hi = (cc_max_z + 1e-3) as f32;
     let scan_z_hi = if do_cc && do_iso {
-        (cc_max_z as f32).max(iso_z_hi)
+        cc_z_hi.max(iso_z_hi)
     } else if do_cc {
-        cc_max_z as f32
+        cc_z_hi
     } else {
         iso_z_hi
     };
@@ -927,13 +999,14 @@ fn mark_post_pass(
         let mut local_iso_seen = fast_set_with_capacity::<u64>(if do_iso { 1024 } else { 0 });
         let mut local_iso_vox: Vec<(u64, u64, [f32; 3])> = Vec::new();
         for idx in pt_start..pt_end {
-            // `mask == 1` is prior DUFOMap removal; `0` is kept; `MASK_PENDING` is Pass 3.
-            let m = mask_ref[idx];
-            if m == 1 {
+            // Check Z upper bound before loading `mask_ref[idx]` (>99% of points skip).
+            let q = &source[idx];
+            if !(q.z <= scan_z_hi) {
                 continue;
             }
-            let q = &source[idx];
-            if q.z > scan_z_hi || !finite_pt(q) {
+            // `mask == 1` is prior DUFOMap removal; `0` is kept; `MASK_PENDING` is Pass 3.
+            let m = mask_ref[idx];
+            if m == 1 || !finite_pt(q) {
                 continue;
             }
             let (px, py, pz) = (q.x as f64, q.y as f64, q.z as f64);
@@ -1017,6 +1090,7 @@ fn mark_post_pass(
     }
 
     let mut total_added = 0u64;
+    let mut pending_4a = Vec::new();
 
     // Pass 4A: 26-neighbor connected components on `CC_CELL_M` grid strictly below floor.
     if do_cc {
@@ -1095,6 +1169,7 @@ fn mark_post_pass(
                 {
                     if ghost_cells.contains(&pack_voxel(gx, gy, gz)) && mask[c.idx] == 0 {
                         mask[c.idx] = MASK_PENDING;
+                        pending_4a.push(c.idx);
                         total_added += 1;
                     }
                 }
@@ -1188,16 +1263,26 @@ fn mark_post_pass(
         }
     }
 
-    total_added
+    (total_added, pending_4a)
 }
 
 /// Sensor height above the median of the lowest fifth of ring points. Robust
 /// across a bundle (median over keyframes), not per single keyframe.
-fn raw_sensor_height(s: [f64; 3], world: &[LtMapDufoPointXyzi]) -> Option<f64> {
+fn raw_sensor_height(
+    s: [f64; 3],
+    world: &[LtMapDufoPointXyzi],
+    zs: &mut Vec<f64>,
+) -> Option<f64> {
     let r_min_sq = RING_MIN_M * RING_MIN_M;
     let r_max_sq = RING_MAX_M * RING_MAX_M;
-    let mut zs = Vec::with_capacity(512);
+    let sx_f32 = s[0] as f32;
+    let sy_f32 = s[1] as f32;
+    let r_bound = (RING_MAX_M + 1e-3) as f32;
+    zs.clear();
     for p in world {
+        if !((p.x - sx_f32).abs() < r_bound && (p.y - sy_f32).abs() < r_bound) {
+            continue;
+        }
         if !finite_pt(p) {
             continue;
         }
@@ -1219,14 +1304,32 @@ fn raw_sensor_height(s: [f64; 3], world: &[LtMapDufoPointXyzi]) -> Option<f64> {
 
 /// Least-squares floor plane around the expected height, refit on inliers.
 /// Returns `None` where the keyframe does not stand on a broad planar floor.
-fn fit_floor(s: [f64; 3], expected: f64, world: &[LtMapDufoPointXyzi]) -> Option<FloorPlane> {
+fn fit_floor(
+    s: [f64; 3],
+    expected: f64,
+    world: &[LtMapDufoPointXyzi],
+    seed: &mut Vec<[f64; 3]>,
+    inliers: &mut Vec<[f64; 3]>,
+) -> Option<FloorPlane> {
     if !expected.is_finite() {
         return None;
     }
     let r_min_sq = RING_MIN_M * RING_MIN_M;
     let r_max_sq = RING_MAX_M * RING_MAX_M;
-    let mut seed = Vec::with_capacity(512);
+    let sx_f32 = s[0] as f32;
+    let sy_f32 = s[1] as f32;
+    let r_bound = (RING_MAX_M + 1e-3) as f32;
+    let z_lo = (expected - SEED_BAND_M - 1e-3) as f32;
+    let z_hi = (expected + SEED_BAND_M + 1e-3) as f32;
+    seed.clear();
     for p in world {
+        if !(p.z > z_lo
+            && p.z < z_hi
+            && (p.x - sx_f32).abs() < r_bound
+            && (p.y - sy_f32).abs() < r_bound)
+        {
+            continue;
+        }
         if !finite_pt(p) {
             continue;
         }
@@ -1236,12 +1339,14 @@ fn fit_floor(s: [f64; 3], expected: f64, world: &[LtMapDufoPointXyzi]) -> Option
             seed.push([dx, dy, pz]);
         }
     }
-    let (a, b, c) = solve_plane(&seed)?;
-    let inliers: Vec<[f64; 3]> = seed
-        .into_iter()
-        .filter(|p| (p[2] - (a * p[0] + b * p[1] + c)).abs() < INLIER_BAND_M)
-        .collect();
-    let (a, b, c) = solve_plane(&inliers)?;
+    let (a, b, c) = solve_plane(seed)?;
+    inliers.clear();
+    for &p in seed.iter() {
+        if (p[2] - (a * p[0] + b * p[1] + c)).abs() < INLIER_BAND_M {
+            inliers.push(p);
+        }
+    }
+    let (a, b, c) = solve_plane(inliers)?;
     let rms = (inliers
         .iter()
         .map(|p| (p[2] - (a * p[0] + b * p[1] + c)).powi(2))
