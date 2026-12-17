@@ -88,20 +88,7 @@ def draw_hud(
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     dr = ImageDraw.Draw(overlay)
 
-    # 1. Top-left sleek frosted title pill
-    title_txt = f"3000m² 办公楼连续多点导航 · {st['zone']}"
-    tb = dr.textbbox((0, 0), title_txt, font=font_title)
-    tw, th = tb[2] - tb[0], tb[3] - tb[1]
-    px, py = 20, 18
-    pill_w = tw + 44
-    pill_h = th + 18
-    dr.rounded_rectangle((px, py, px + pill_w, py + pill_h), radius=10, fill=(12, 16, 24, 178), outline=(148, 163, 184, 72), width=1)
-    # Emerald live indicator dot
-    cy = py + pill_h // 2
-    dr.ellipse((px + 13, cy - 4, px + 21, cy + 4), fill=(16, 185, 129, 255))
-    dr.text((px + 29, py + (pill_h - th) // 2 - 2), title_txt, font=font_title, fill=(241, 245, 249, 250))
-
-    # 2. Bottom-left compact telemetry pill
+    # 1. Bottom-left compact telemetry pill (top-left title pill omitted per UI request)
     stat_txt = (
         f"航点 {st['reached_count']}/{st['total_waypoints']}  |  "
         f"速度 {st['speed_mps']:.2f} m/s  |  "

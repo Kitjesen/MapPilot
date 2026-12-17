@@ -986,7 +986,7 @@ def build_office() -> tuple[str, dict[str, Any]]:
     b.add_ergonomic_chair("recep_ch", 9.4, 3.85, facing_deg=0.0, solid=False)
     # Brushed-Stainless Optical Security Speed-Gate Turnstiles flanking Lobby East glass portal (2.48m wide VIP/Robot lane!)
     for ty_sg in (7.08, 10.08):
-        b.box(b._uid("sg_body"), 15.10, ty_sg - 0.14, 16.05, ty_sg + 0.14, 0.0, 0.96, "metal_steel", solid=False)
+        b.box(b._uid("sg_body"), 15.10, ty_sg - 0.14, 16.05, ty_sg + 0.14, 0.0, 0.96, "metal_steel", solid=True)
         b.box(b._uid("sg_top"), 15.08, ty_sg - 0.15, 16.07, ty_sg + 0.15, 0.96, 1.00, "rack_black", solid=False)
         b.box(b._uid("sg_rfid"), 15.12, ty_sg - 0.08, 15.32, ty_sg + 0.08, 1.00, 1.015, "led_cyan", solid=False)
         b.box(b._uid("sg_led"), 15.06, ty_sg - 0.05, 15.10, ty_sg + 0.05, 0.72, 0.86, "dock_green", solid=False)
@@ -1102,19 +1102,21 @@ def build_office() -> tuple[str, dict[str, Any]]:
     b.box("showroom_stage_t", 47.96, 5.96, 50.84, 8.64, 0.16, 0.20, "oak_wood", solid=False)
     for slat_y in (6.2, 6.6, 7.0, 7.4, 7.8, 8.2):
         b.box(b._uid("stage_slat"), 48.08, slat_y - 0.03, 50.72, slat_y + 0.03, 0.20, 0.212, "walnut_wood", solid=False)
-    # Subtle warm perimeter toe-kick glow & brushed-steel museum stanchions with dark braided ropes
+    # Subtle warm perimeter toe-kick glow & brushed-steel museum stanchions hugging the stage with solid collision proxies
     b.box("showroom_stage_led", 47.94, 5.94, 50.86, 8.66, 0.01, 0.035, "led_warm", solid=False)
-    stanchions = [(47.1, 5.1), (49.4, 5.1), (51.7, 5.1), (47.1, 9.5), (49.4, 9.5), (51.7, 9.5)]
+    stanchions = [(47.7, 5.7), (49.4, 5.7), (51.1, 5.7), (47.7, 8.9), (49.4, 8.9), (51.1, 8.9)]
     for sx_s, sy_s in stanchions:
-        b.cyl(b._uid("stanch_b"), sx_s, sy_s, 0.0, 0.025, 0.14, "metal_steel", solid=False)
-        b.cyl(b._uid("stanch_p"), sx_s, sy_s, 0.025, 0.90, 0.018, "metal_chrome", solid=False)
-    for (p0, p1) in [((47.1, 5.1, 0.80), (49.4, 5.1, 0.80)), ((49.4, 5.1, 0.80), (51.7, 5.1, 0.80)),
-                     ((47.1, 9.5, 0.80), (49.4, 9.5, 0.80)), ((49.4, 9.5, 0.80), (51.7, 9.5, 0.80))]:
+        b.cyl(b._uid("stanch_b"), sx_s, sy_s, 0.0, 0.025, 0.14, "metal_steel", solid=True)
+        b.cyl(b._uid("stanch_p"), sx_s, sy_s, 0.025, 0.90, 0.018, "metal_chrome", solid=True)
+    for (p0, p1) in [((47.7, 5.7, 0.80), (49.4, 5.7, 0.80)), ((49.4, 5.7, 0.80), (51.1, 5.7, 0.80)),
+                     ((47.7, 8.9, 0.80), (49.4, 8.9, 0.80)), ((49.4, 8.9, 0.80), (51.1, 8.9, 0.80))]:
         b.capsule(b._uid("stanch_rp"), p0, p1, 0.014, "mullion_dark")
+    b.box("stanch_guard_n", 47.65, 8.84, 51.15, 8.96, 0.0, 0.88, "mullion_dark", solid=True, group=4)
+    b.box("stanch_guard_s", 47.65, 5.64, 51.15, 5.76, 0.0, 0.88, "mullion_dark", solid=True, group=4)
     b.place_mesh("custom_exhibit_chassis", 49.4, 7.3, 0.21, "accent_navy", yaw_deg=32.0)
     b.place_mesh("custom_exhibit_accent", 49.4, 7.3, 0.21, "metal_chrome", yaw_deg=32.0)
     # Information podium neatly offset to corner of demo stage (ZERO occlusion of centerpiece ThunderV4 robot!)
-    b.box("showroom_podium", 51.05, 5.65, 51.45, 6.25, 0.0, 1.02, "walnut_wood", solid=False)
+    b.box("showroom_podium", 51.05, 5.65, 51.45, 6.25, 0.0, 1.02, "walnut_wood", solid=True)
     b.place_cc0("classic_laptop", 51.25, 5.95, 1.02, yaw_deg=110.0, scale=0.48)
     # 3 Illuminated Exhibition Plinths with SCULPTED QUADRUPED EXHIBIT .obj models!
     plinths = [
@@ -1138,15 +1140,15 @@ def build_office() -> tuple[str, dict[str, Any]]:
         b.cyl(f"show_case_m_{idx_dc}", dcx, dcy, 0.92, 1.24, 0.16, "metal_chrome", solid=False)
         b.cyl(f"show_case_r_{idx_dc}", dcx, dcy, 1.24, 1.32, 0.12, "accent_navy", solid=False)
     # Illuminated vertical Showroom Info Totem Kiosk flanking the demo stage (3.7m clear of showroom_dock!)
-    b.box("show_totem_b", 52.0, 4.35, 52.65, 4.75, 0.0, 0.08, "mullion_dark", solid=False)
-    b.box("show_totem_p", 52.06, 4.46, 52.59, 4.64, 0.08, 1.92, "mullion_dark", solid=False)
+    b.box("show_totem_b", 52.0, 4.35, 52.65, 4.75, 0.0, 0.08, "mullion_dark", solid=True)
+    b.box("show_totem_p", 52.06, 4.46, 52.59, 4.64, 0.08, 1.92, "mullion_dark", solid=True)
     b.box("show_totem_s", 52.10, 4.64, 52.55, 4.66, 0.62, 1.82, "lobby_dir_mat", solid=False)
 
     # Visitor Observation Lounge + Architectural Leather Bench + Designer Side Table framed cleanly inside Showroom
     b.place_cc0("mid_century_lounge_chair", 45.4, 10.6, 0.0, yaw_deg=-45.0, scale=0.75)
     b.place_cc0("coffee_table_round_01", 46.3, 11.6, 0.0, scale=0.68)
     b.place_cc0("potted_plant_04", 46.3, 11.6, 0.34, scale=1.0)
-    b.box("show_bench_l", 47.4, 10.65, 49.4, 11.25, 0.0, 0.36, "mullion_dark", solid=False)
+    b.box("show_bench_l", 47.4, 10.65, 49.4, 11.25, 0.0, 0.36, "mullion_dark", solid=True)
     b.box("show_bench_t", 47.35, 10.62, 49.45, 11.28, 0.36, 0.44, "leather_brown_mat", solid=False)
     b.place_cc0("modern_arm_chair_01", 52.2, 11.9, 0.0, yaw_deg=180.0, scale=0.82)
     b.place_cc0("side_table_01", 52.85, 12.1, 0.0, yaw_deg=0.0, scale=0.88)

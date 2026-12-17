@@ -1239,11 +1239,11 @@
     <geom name="custom_ergo_chrome_0376" type="mesh" mesh="custom_ergo_chrome" pos="9.3708 3.8381 0.0000" euler="0 0.00000 0.20680" material="metal_chrome" group="2" contype="0" conaffinity="0"/>
     <geom name="custom_ergo_frame_0377" type="mesh" mesh="custom_ergo_frame" pos="9.3708 3.8381 0.0000" euler="0 0.00000 0.20680" material="mullion_dark" group="2" contype="0" conaffinity="0"/>
     <geom name="custom_ergo_mesh_0378" type="mesh" mesh="custom_ergo_mesh" pos="9.3708 3.8381 0.0000" euler="0 0.00000 0.20680" material="chair_mesh_mat" group="2" contype="0" conaffinity="0"/>
-    <geom name="sg_body_0379" type="box" pos="15.5750 7.0800 0.4800" size="0.4750 0.1400 0.4800" material="metal_steel" group="2" contype="0" conaffinity="0"/>
+    <geom name="sg_body_0379" type="box" pos="15.5750 7.0800 0.4800" size="0.4750 0.1400 0.4800" material="metal_steel" contype="1" conaffinity="1" condim="3"/>
     <geom name="sg_top_0380" type="box" pos="15.5750 7.0800 0.9800" size="0.4950 0.1500 0.0200" material="rack_black" group="2" contype="0" conaffinity="0"/>
     <geom name="sg_rfid_0381" type="box" pos="15.2200 7.0800 1.0075" size="0.1000 0.0800 0.0075" material="led_cyan" group="2" contype="0" conaffinity="0"/>
     <geom name="sg_led_0382" type="box" pos="15.0800 7.0800 0.7900" size="0.0200 0.0500 0.0700" material="dock_green" group="2" contype="0" conaffinity="0"/>
-    <geom name="sg_body_0383" type="box" pos="15.5750 10.0800 0.4800" size="0.4750 0.1400 0.4800" material="metal_steel" group="2" contype="0" conaffinity="0"/>
+    <geom name="sg_body_0383" type="box" pos="15.5750 10.0800 0.4800" size="0.4750 0.1400 0.4800" material="metal_steel" contype="1" conaffinity="1" condim="3"/>
     <geom name="sg_top_0384" type="box" pos="15.5750 10.0800 0.9800" size="0.4950 0.1500 0.0200" material="rack_black" group="2" contype="0" conaffinity="0"/>
     <geom name="sg_rfid_0385" type="box" pos="15.2200 10.0800 1.0075" size="0.1000 0.0800 0.0075" material="led_cyan" group="2" contype="0" conaffinity="0"/>
     <geom name="sg_led_0386" type="box" pos="15.0800 10.0800 0.7900" size="0.0200 0.0500 0.0700" material="dock_green" group="2" contype="0" conaffinity="0"/>
@@ -1763,25 +1763,27 @@
     <geom name="stage_slat_0815" type="box" pos="49.4000 7.8000 0.2060" size="1.3200 0.0300 0.0060" material="walnut_wood" group="2" contype="0" conaffinity="0"/>
     <geom name="stage_slat_0816" type="box" pos="49.4000 8.2000 0.2060" size="1.3200 0.0300 0.0060" material="walnut_wood" group="2" contype="0" conaffinity="0"/>
     <geom name="showroom_stage_led" type="box" pos="49.4000 7.3000 0.0225" size="1.4600 1.3600 0.0125" material="led_warm" group="2" contype="0" conaffinity="0"/>
-    <geom name="stanch_b_0817" type="cylinder" pos="47.1000 5.1000 0.0125" size="0.1400 0.0125" material="metal_steel" group="2" contype="0" conaffinity="0"/>
-    <geom name="stanch_p_0818" type="cylinder" pos="47.1000 5.1000 0.4625" size="0.0180 0.4375" material="metal_chrome" group="2" contype="0" conaffinity="0"/>
-    <geom name="stanch_b_0819" type="cylinder" pos="49.4000 5.1000 0.0125" size="0.1400 0.0125" material="metal_steel" group="2" contype="0" conaffinity="0"/>
-    <geom name="stanch_p_0820" type="cylinder" pos="49.4000 5.1000 0.4625" size="0.0180 0.4375" material="metal_chrome" group="2" contype="0" conaffinity="0"/>
-    <geom name="stanch_b_0821" type="cylinder" pos="51.7000 5.1000 0.0125" size="0.1400 0.0125" material="metal_steel" group="2" contype="0" conaffinity="0"/>
-    <geom name="stanch_p_0822" type="cylinder" pos="51.7000 5.1000 0.4625" size="0.0180 0.4375" material="metal_chrome" group="2" contype="0" conaffinity="0"/>
-    <geom name="stanch_b_0823" type="cylinder" pos="47.1000 9.5000 0.0125" size="0.1400 0.0125" material="metal_steel" group="2" contype="0" conaffinity="0"/>
-    <geom name="stanch_p_0824" type="cylinder" pos="47.1000 9.5000 0.4625" size="0.0180 0.4375" material="metal_chrome" group="2" contype="0" conaffinity="0"/>
-    <geom name="stanch_b_0825" type="cylinder" pos="49.4000 9.5000 0.0125" size="0.1400 0.0125" material="metal_steel" group="2" contype="0" conaffinity="0"/>
-    <geom name="stanch_p_0826" type="cylinder" pos="49.4000 9.5000 0.4625" size="0.0180 0.4375" material="metal_chrome" group="2" contype="0" conaffinity="0"/>
-    <geom name="stanch_b_0827" type="cylinder" pos="51.7000 9.5000 0.0125" size="0.1400 0.0125" material="metal_steel" group="2" contype="0" conaffinity="0"/>
-    <geom name="stanch_p_0828" type="cylinder" pos="51.7000 9.5000 0.4625" size="0.0180 0.4375" material="metal_chrome" group="2" contype="0" conaffinity="0"/>
-    <geom name="stanch_rp_0829" type="capsule" fromto="47.1000 5.1000 0.8000 49.4000 5.1000 0.8000" size="0.0140" material="mullion_dark" group="2" contype="0" conaffinity="0"/>
-    <geom name="stanch_rp_0830" type="capsule" fromto="49.4000 5.1000 0.8000 51.7000 5.1000 0.8000" size="0.0140" material="mullion_dark" group="2" contype="0" conaffinity="0"/>
-    <geom name="stanch_rp_0831" type="capsule" fromto="47.1000 9.5000 0.8000 49.4000 9.5000 0.8000" size="0.0140" material="mullion_dark" group="2" contype="0" conaffinity="0"/>
-    <geom name="stanch_rp_0832" type="capsule" fromto="49.4000 9.5000 0.8000 51.7000 9.5000 0.8000" size="0.0140" material="mullion_dark" group="2" contype="0" conaffinity="0"/>
+    <geom name="stanch_b_0817" type="cylinder" pos="47.7000 5.7000 0.0125" size="0.1400 0.0125" material="metal_steel" contype="1" conaffinity="1" condim="3"/>
+    <geom name="stanch_p_0818" type="cylinder" pos="47.7000 5.7000 0.4625" size="0.0180 0.4375" material="metal_chrome" contype="1" conaffinity="1" condim="3"/>
+    <geom name="stanch_b_0819" type="cylinder" pos="49.4000 5.7000 0.0125" size="0.1400 0.0125" material="metal_steel" contype="1" conaffinity="1" condim="3"/>
+    <geom name="stanch_p_0820" type="cylinder" pos="49.4000 5.7000 0.4625" size="0.0180 0.4375" material="metal_chrome" contype="1" conaffinity="1" condim="3"/>
+    <geom name="stanch_b_0821" type="cylinder" pos="51.1000 5.7000 0.0125" size="0.1400 0.0125" material="metal_steel" contype="1" conaffinity="1" condim="3"/>
+    <geom name="stanch_p_0822" type="cylinder" pos="51.1000 5.7000 0.4625" size="0.0180 0.4375" material="metal_chrome" contype="1" conaffinity="1" condim="3"/>
+    <geom name="stanch_b_0823" type="cylinder" pos="47.7000 8.9000 0.0125" size="0.1400 0.0125" material="metal_steel" contype="1" conaffinity="1" condim="3"/>
+    <geom name="stanch_p_0824" type="cylinder" pos="47.7000 8.9000 0.4625" size="0.0180 0.4375" material="metal_chrome" contype="1" conaffinity="1" condim="3"/>
+    <geom name="stanch_b_0825" type="cylinder" pos="49.4000 8.9000 0.0125" size="0.1400 0.0125" material="metal_steel" contype="1" conaffinity="1" condim="3"/>
+    <geom name="stanch_p_0826" type="cylinder" pos="49.4000 8.9000 0.4625" size="0.0180 0.4375" material="metal_chrome" contype="1" conaffinity="1" condim="3"/>
+    <geom name="stanch_b_0827" type="cylinder" pos="51.1000 8.9000 0.0125" size="0.1400 0.0125" material="metal_steel" contype="1" conaffinity="1" condim="3"/>
+    <geom name="stanch_p_0828" type="cylinder" pos="51.1000 8.9000 0.4625" size="0.0180 0.4375" material="metal_chrome" contype="1" conaffinity="1" condim="3"/>
+    <geom name="stanch_rp_0829" type="capsule" fromto="47.7000 5.7000 0.8000 49.4000 5.7000 0.8000" size="0.0140" material="mullion_dark" group="2" contype="0" conaffinity="0"/>
+    <geom name="stanch_rp_0830" type="capsule" fromto="49.4000 5.7000 0.8000 51.1000 5.7000 0.8000" size="0.0140" material="mullion_dark" group="2" contype="0" conaffinity="0"/>
+    <geom name="stanch_rp_0831" type="capsule" fromto="47.7000 8.9000 0.8000 49.4000 8.9000 0.8000" size="0.0140" material="mullion_dark" group="2" contype="0" conaffinity="0"/>
+    <geom name="stanch_rp_0832" type="capsule" fromto="49.4000 8.9000 0.8000 51.1000 8.9000 0.8000" size="0.0140" material="mullion_dark" group="2" contype="0" conaffinity="0"/>
+    <geom name="stanch_guard_n" type="box" pos="49.4000 8.9000 0.4400" size="1.7500 0.0600 0.4400" material="mullion_dark" group="4" contype="1" conaffinity="1" condim="3"/>
+    <geom name="stanch_guard_s" type="box" pos="49.4000 5.7000 0.4400" size="1.7500 0.0600 0.4400" material="mullion_dark" group="4" contype="1" conaffinity="1" condim="3"/>
     <geom name="custom_exhibit_chassis_0833" type="mesh" mesh="custom_exhibit_chassis" pos="49.4000 7.3000 0.2100" euler="0 0.00000 0.55851" material="accent_navy" group="2" contype="0" conaffinity="0"/>
     <geom name="custom_exhibit_accent_0834" type="mesh" mesh="custom_exhibit_accent" pos="49.4000 7.3000 0.2100" euler="0 0.00000 0.55851" material="metal_chrome" group="2" contype="0" conaffinity="0"/>
-    <geom name="showroom_podium" type="box" pos="51.2500 5.9500 0.5100" size="0.2000 0.3000 0.5100" material="walnut_wood" group="2" contype="0" conaffinity="0"/>
+    <geom name="showroom_podium" type="box" pos="51.2500 5.9500 0.5100" size="0.2000 0.3000 0.5100" material="walnut_wood" contype="1" conaffinity="1" condim="3"/>
     <geom name="classic_laptop_0835" type="mesh" mesh="cc0_classic_laptop_p0_s48_48_48" pos="51.2500 5.9500 1.0200" euler="0 0 1.91986" material="mat_cc0_classic_laptop_p0" group="2" contype="0" conaffinity="0"/>
     <geom name="classic_laptop_0836" type="mesh" mesh="cc0_classic_laptop_p1_s48_48_48" pos="51.2500 5.9500 1.0200" euler="0 0 1.91986" material="mat_cc0_classic_laptop_p1" group="2" contype="0" conaffinity="0"/>
     <geom name="plinth_1" type="box" pos="47.1000 2.1000 0.3400" size="0.9000 0.6000 0.3400" material="mullion_dark" contype="1" conaffinity="1" condim="3"/>
@@ -1809,13 +1811,13 @@
     <geom name="show_case_g_2" type="box" pos="54.8000 11.0000 1.2400" size="0.4400 0.4400 0.3200" material="glass_wall" group="2" contype="0" conaffinity="0"/>
     <geom name="show_case_m_2" type="cylinder" pos="54.8000 11.0000 1.0800" size="0.1600 0.1600" material="metal_chrome" group="2" contype="0" conaffinity="0"/>
     <geom name="show_case_r_2" type="cylinder" pos="54.8000 11.0000 1.2800" size="0.1200 0.0400" material="accent_navy" group="2" contype="0" conaffinity="0"/>
-    <geom name="show_totem_b" type="box" pos="52.3250 4.5500 0.0400" size="0.3250 0.2000 0.0400" material="mullion_dark" group="2" contype="0" conaffinity="0"/>
-    <geom name="show_totem_p" type="box" pos="52.3250 4.5500 1.0000" size="0.2650 0.0900 0.9200" material="mullion_dark" group="2" contype="0" conaffinity="0"/>
+    <geom name="show_totem_b" type="box" pos="52.3250 4.5500 0.0400" size="0.3250 0.2000 0.0400" material="mullion_dark" contype="1" conaffinity="1" condim="3"/>
+    <geom name="show_totem_p" type="box" pos="52.3250 4.5500 1.0000" size="0.2650 0.0900 0.9200" material="mullion_dark" contype="1" conaffinity="1" condim="3"/>
     <geom name="show_totem_s" type="box" pos="52.3250 4.6500 1.2200" size="0.2250 0.0100 0.6000" material="lobby_dir_mat" group="2" contype="0" conaffinity="0"/>
     <geom name="mid_century_lounge_chair_0843" type="mesh" mesh="cc0_mid_century_lounge_chair_p0_s75_75_75" pos="45.4000 10.6000 0.0000" euler="0 0 -0.78540" material="mat_cc0_mid_century_lounge_chair_p0" group="2" contype="0" conaffinity="0"/>
     <geom name="coffee_table_round_01_0844" type="mesh" mesh="cc0_coffee_table_round_01_p0_s68_68_68" pos="46.3000 11.6000 0.0000" material="mat_cc0_coffee_table_round_01_p0" group="2" contype="0" conaffinity="0"/>
     <geom name="potted_plant_04_0845" type="mesh" mesh="cc0_potted_plant_04_p0_s100_100_100" pos="46.3000 11.6000 0.3400" material="mat_cc0_potted_plant_04_p0" group="2" contype="0" conaffinity="0"/>
-    <geom name="show_bench_l" type="box" pos="48.4000 10.9500 0.1800" size="1.0000 0.3000 0.1800" material="mullion_dark" group="2" contype="0" conaffinity="0"/>
+    <geom name="show_bench_l" type="box" pos="48.4000 10.9500 0.1800" size="1.0000 0.3000 0.1800" material="mullion_dark" contype="1" conaffinity="1" condim="3"/>
     <geom name="show_bench_t" type="box" pos="48.4000 10.9500 0.4000" size="1.0500 0.3300 0.0400" material="leather_brown_mat" group="2" contype="0" conaffinity="0"/>
     <geom name="modern_arm_chair_01_0846" type="mesh" mesh="cc0_modern_arm_chair_01_p0_s82_82_82" pos="52.2000 11.9000 0.0000" euler="0 0 3.14159" material="mat_cc0_modern_arm_chair_01_p0" group="2" contype="0" conaffinity="0"/>
     <geom name="modern_arm_chair_01_0847" type="mesh" mesh="cc0_modern_arm_chair_01_p1_s82_82_82" pos="52.2000 11.9000 0.0000" euler="0 0 3.14159" material="mat_cc0_modern_arm_chair_01_p1" group="2" contype="0" conaffinity="0"/>
