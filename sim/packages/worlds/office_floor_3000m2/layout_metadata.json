@@ -7,8 +7,9 @@
     60.0,
     50.0
   ],
-  "geom_count": 3418,
-  "solid_obstacle_count": 202,
+  "geom_count": 2817,
+  "solid_obstacle_count": 228,
+  "cc0_mesh_assets": 114,
   "default_start": [
     4.0,
     4.5,

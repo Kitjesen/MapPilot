@@ -124,8 +124,11 @@ def _wait_nav_ready(nav_status_path: Path, timeout_s: float = 40.0) -> dict[str,
 def _build_scenario_xml(scenario: str, out_xml: Path) -> tuple[Path, list[str]]:
     """Inject unmapped dynamic obstacles/colleagues/barricades without modifying the base map."""
     xml = BASE_XML.read_text(encoding="utf-8")
-    tex_dir_abs = (BASE_XML.parent.parent / "textures").resolve().as_posix()
-    xml = xml.replace('texturedir="../textures"', f'texturedir="{tex_dir_abs}"')
+    pkg_abs = BASE_XML.parent.parent.resolve().as_posix()
+    assets_abs = (BASE_XML.parent.parent / "assets").resolve().as_posix()
+    xml = xml.replace('meshdir="../assets"', f'meshdir="{assets_abs}"')
+    xml = xml.replace('texturedir=".."', f'texturedir="{pkg_abs}"')
+    xml = xml.replace('texturedir="../textures"', f'texturedir="{pkg_abs}/textures"')
     if scenario == "grand_tour":
         out_xml.write_text(xml, encoding="utf-8")
         return out_xml, []

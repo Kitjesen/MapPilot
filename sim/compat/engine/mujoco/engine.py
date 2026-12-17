@@ -81,6 +81,9 @@ def _strip_visual_only_scene_assets(scene_root: Any) -> None:
         elif el.tag == "material" and el.attrib.get("name") not in used_materials:
             asset.remove(el)
     used_textures = {m.attrib["texture"] for m in asset.findall("material") if m.attrib.get("texture")}
+    for layer in asset.findall("material/layer"):
+        if layer.attrib.get("texture"):
+            used_textures.add(layer.attrib["texture"])
     for tex in list(asset.findall("texture")):
         if "file" in tex.attrib and tex.attrib.get("name") not in used_textures:
             asset.remove(tex)

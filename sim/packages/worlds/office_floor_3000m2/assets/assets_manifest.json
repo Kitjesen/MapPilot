@@ -1,0 +1,1534 @@
+{
+  "source": "Poly Haven (CC0 Public Domain, https://polyhaven.com)",
+  "pbr_textures": {
+    "american_walnut_veneer": {
+      "id": "american_walnut_veneer",
+      "rgb": "pbr/american_walnut_veneer_rgb.png",
+      "normal": "pbr/american_walnut_veneer_normal.png",
+      "orm": "pbr/american_walnut_veneer_orm.png"
+    },
+    "beige_wall_001": {
+      "id": "beige_wall_001",
+      "rgb": "pbr/beige_wall_001_rgb.png",
+      "normal": "pbr/beige_wall_001_normal.png",
+      "orm": "pbr/beige_wall_001_orm.png"
+    },
+    "brown_leather": {
+      "id": "brown_leather",
+      "rgb": "pbr/brown_leather_rgb.png",
+      "normal": "pbr/brown_leather_normal.png",
+      "orm": "pbr/brown_leather_orm.png"
+    },
+    "caban": {
+      "id": "caban",
+      "rgb": "pbr/caban_rgb.png",
+      "normal": "pbr/caban_normal.png",
+      "orm": "pbr/caban_orm.png"
+    },
+    "denim_fabric_05": {
+      "id": "denim_fabric_05",
+      "rgb": "pbr/denim_fabric_05_rgb.png",
+      "normal": "pbr/denim_fabric_05_normal.png",
+      "orm": "pbr/denim_fabric_05_orm.png"
+    },
+    "fabric_pattern_07": {
+      "id": "fabric_pattern_07",
+      "normal": "pbr/fabric_pattern_07_normal.png",
+      "orm": "pbr/fabric_pattern_07_orm.png"
+    },
+    "floor_tiles_06": {
+      "id": "floor_tiles_06",
+      "rgb": "pbr/floor_tiles_06_rgb.png",
+      "normal": "pbr/floor_tiles_06_normal.png",
+      "orm": "pbr/floor_tiles_06_orm.png"
+    },
+    "grey_plaster": {
+      "id": "grey_plaster",
+      "rgb": "pbr/grey_plaster_rgb.png",
+      "normal": "pbr/grey_plaster_normal.png",
+      "orm": "pbr/grey_plaster_orm.png"
+    },
+    "hangar_concrete_floor": {
+      "id": "hangar_concrete_floor",
+      "rgb": "pbr/hangar_concrete_floor_rgb.png",
+      "normal": "pbr/hangar_concrete_floor_normal.png",
+      "orm": "pbr/hangar_concrete_floor_orm.png"
+    },
+    "herringbone_parquet": {
+      "id": "herringbone_parquet",
+      "rgb": "pbr/herringbone_parquet_rgb.png",
+      "normal": "pbr/herringbone_parquet_normal.png",
+      "orm": "pbr/herringbone_parquet_orm.png"
+    },
+    "laminate_floor_02": {
+      "id": "laminate_floor_02",
+      "rgb": "pbr/laminate_floor_02_rgb.png",
+      "normal": "pbr/laminate_floor_02_normal.png",
+      "orm": "pbr/laminate_floor_02_orm.png"
+    },
+    "marble_01": {
+      "id": "marble_01",
+      "rgb": "pbr/marble_01_rgb.png",
+      "normal": "pbr/marble_01_normal.png",
+      "orm": "pbr/marble_01_orm.png"
+    },
+    "oak_veneer_01": {
+      "id": "oak_veneer_01",
+      "rgb": "pbr/oak_veneer_01_rgb.png",
+      "normal": "pbr/oak_veneer_01_normal.png",
+      "orm": "pbr/oak_veneer_01_orm.png"
+    },
+    "terrazzo_tiles": {
+      "id": "terrazzo_tiles",
+      "rgb": "pbr/terrazzo_tiles_rgb.png",
+      "normal": "pbr/terrazzo_tiles_normal.png",
+      "orm": "pbr/terrazzo_tiles_orm.png"
+    }
+  },
+  "models": {
+    "CoffeeCart_01": {
+      "id": "CoffeeCart_01",
+      "dims_xyz_m": [
+        2.1676,
+        1.0733,
+        1.7177
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_CoffeeCart_01_p0",
+          "obj": "meshes/CoffeeCart_01_p0.obj",
+          "verts": 7928,
+          "tris": 8970,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/CoffeeCart_01_p0_rgb.png",
+            "normal": "meshes/CoffeeCart_01_p0_normal.png",
+            "orm": "meshes/CoffeeCart_01_p0_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_CoffeeCart_01_p1",
+          "obj": "meshes/CoffeeCart_01_p1.obj",
+          "verts": 12787,
+          "tris": 16929,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/CoffeeCart_01_p1_rgb.png",
+            "normal": "meshes/CoffeeCart_01_p1_normal.png",
+            "orm": "meshes/CoffeeCart_01_p1_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_CoffeeCart_01_p2",
+          "obj": "meshes/CoffeeCart_01_p2.obj",
+          "verts": 1152,
+          "tris": 1760,
+          "material": {
+            "base_rgba": [
+              0.800000011920929,
+              0.800000011920929,
+              0.800000011920929,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.15454545617103577,
+            "alpha_mask": false
+          }
+        }
+      ]
+    },
+    "Sofa_01": {
+      "id": "Sofa_01",
+      "dims_xyz_m": [
+        1.5715,
+        0.658,
+        0.7965
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_Sofa_01_p0",
+          "obj": "meshes/Sofa_01_p0.obj",
+          "verts": 2708,
+          "tris": 4101,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/Sofa_01_p0_rgb.png",
+            "normal": "meshes/Sofa_01_p0_normal.png",
+            "orm": "meshes/Sofa_01_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "WetFloorSign_01": {
+      "id": "WetFloorSign_01",
+      "dims_xyz_m": [
+        0.3001,
+        0.3585,
+        0.6295
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_WetFloorSign_01_p0",
+          "obj": "meshes/WetFloorSign_01_p0.obj",
+          "verts": 254,
+          "tris": 228,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/WetFloorSign_01_p0_rgb.png",
+            "normal": "meshes/WetFloorSign_01_p0_normal.png",
+            "orm": "meshes/WetFloorSign_01_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "bar_chair_round_01": {
+      "id": "bar_chair_round_01",
+      "dims_xyz_m": [
+        0.4832,
+        0.486,
+        0.7506
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_bar_chair_round_01_p0",
+          "obj": "meshes/bar_chair_round_01_p0.obj",
+          "verts": 29091,
+          "tris": 14373,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/bar_chair_round_01_p0_rgb.png",
+            "normal": "meshes/bar_chair_round_01_p0_normal.png",
+            "orm": "meshes/bar_chair_round_01_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "binder_notebook": {
+      "id": "binder_notebook",
+      "dims_xyz_m": [
+        0.5822,
+        0.1999,
+        0.025
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_binder_notebook_p0",
+          "obj": "meshes/binder_notebook_p0.obj",
+          "verts": 2969,
+          "tris": 3963,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/binder_notebook_p0_rgb.png",
+            "normal": "meshes/binder_notebook_p0_normal.png",
+            "orm": "meshes/binder_notebook_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "book_encyclopedia_set_01": {
+      "id": "book_encyclopedia_set_01",
+      "dims_xyz_m": [
+        0.5513,
+        0.163,
+        0.2374
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_book_encyclopedia_set_01_p0",
+          "obj": "meshes/book_encyclopedia_set_01_p0.obj",
+          "verts": 3005,
+          "tris": 4111,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/book_encyclopedia_set_01_p0_rgb.png",
+            "normal": "meshes/book_encyclopedia_set_01_p0_normal.png",
+            "orm": "meshes/book_encyclopedia_set_01_p0_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_book_encyclopedia_set_01_p1",
+          "obj": "meshes/book_encyclopedia_set_01_p1.obj",
+          "verts": 3970,
+          "tris": 6832,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/book_encyclopedia_set_01_p1_rgb.png",
+            "normal": "meshes/book_encyclopedia_set_01_p1_normal.png",
+            "orm": "meshes/book_encyclopedia_set_01_p1_orm.png"
+          }
+        }
+      ]
+    },
+    "calathea_orbifolia_01": {
+      "id": "calathea_orbifolia_01",
+      "dims_xyz_m": [
+        1.0472,
+        1.063,
+        0.3032
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_calathea_orbifolia_01_p0",
+          "obj": "meshes/calathea_orbifolia_01_p0.obj",
+          "verts": 3270,
+          "tris": 5627,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": true,
+            "rgb": "meshes/calathea_orbifolia_01_p0_rgb.png",
+            "normal": "meshes/calathea_orbifolia_01_p0_normal.png",
+            "orm": "meshes/calathea_orbifolia_01_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "cardboard_box_01": {
+      "id": "cardboard_box_01",
+      "dims_xyz_m": [
+        0.387,
+        0.5159,
+        0.3418
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_cardboard_box_01_p0",
+          "obj": "meshes/cardboard_box_01_p0.obj",
+          "verts": 8757,
+          "tris": 16952,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/cardboard_box_01_p0_rgb.png",
+            "normal": "meshes/cardboard_box_01_p0_normal.png",
+            "orm": "meshes/cardboard_box_01_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "ceramic_vase_01": {
+      "id": "ceramic_vase_01",
+      "dims_xyz_m": [
+        0.2036,
+        0.2036,
+        0.4003
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_ceramic_vase_01_p0",
+          "obj": "meshes/ceramic_vase_01_p0.obj",
+          "verts": 6590,
+          "tris": 10296,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/ceramic_vase_01_p0_rgb.png",
+            "normal": "meshes/ceramic_vase_01_p0_normal.png",
+            "orm": "meshes/ceramic_vase_01_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "classic_laptop": {
+      "id": "classic_laptop",
+      "dims_xyz_m": [
+        0.6519,
+        0.4859,
+        0.5428
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_classic_laptop_p0",
+          "obj": "meshes/classic_laptop_p0.obj",
+          "verts": 13158,
+          "tris": 14424,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/classic_laptop_p0_rgb.png",
+            "normal": "meshes/classic_laptop_p0_normal.png",
+            "orm": "meshes/classic_laptop_p0_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_classic_laptop_p1",
+          "obj": "meshes/classic_laptop_p1.obj",
+          "verts": 24,
+          "tris": 26,
+          "material": {
+            "base_rgba": [
+              0.018754420801997185,
+              0.018754420801997185,
+              0.018754420801997185,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.6000000238418579,
+            "alpha_mask": false
+          }
+        }
+      ]
+    },
+    "coffee_table_round_01": {
+      "id": "coffee_table_round_01",
+      "dims_xyz_m": [
+        1.3013,
+        1.3013,
+        0.491
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_coffee_table_round_01_p0",
+          "obj": "meshes/coffee_table_round_01_p0.obj",
+          "verts": 3339,
+          "tris": 4044,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/coffee_table_round_01_p0_rgb.png",
+            "normal": "meshes/coffee_table_round_01_p0_normal.png",
+            "orm": "meshes/coffee_table_round_01_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "desk_lamp_arm_01": {
+      "id": "desk_lamp_arm_01",
+      "dims_xyz_m": [
+        0.2004,
+        0.6127,
+        0.89
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_desk_lamp_arm_01_p0",
+          "obj": "meshes/desk_lamp_arm_01_p0.obj",
+          "verts": 3125,
+          "tris": 4230,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/desk_lamp_arm_01_p0_rgb.png",
+            "normal": "meshes/desk_lamp_arm_01_p0_normal.png",
+            "orm": "meshes/desk_lamp_arm_01_p0_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_desk_lamp_arm_01_p1",
+          "obj": "meshes/desk_lamp_arm_01_p1.obj",
+          "verts": 973,
+          "tris": 1504,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/desk_lamp_arm_01_p1_rgb.png",
+            "normal": "meshes/desk_lamp_arm_01_p1_normal.png",
+            "orm": "meshes/desk_lamp_arm_01_p1_orm.png"
+          }
+        }
+      ]
+    },
+    "dining_chair_02": {
+      "id": "dining_chair_02",
+      "dims_xyz_m": [
+        0.4336,
+        0.5764,
+        0.9731
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_dining_chair_02_p0",
+          "obj": "meshes/dining_chair_02_p0.obj",
+          "verts": 5027,
+          "tris": 8459,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/dining_chair_02_p0_rgb.png",
+            "normal": "meshes/dining_chair_02_p0_normal.png",
+            "orm": "meshes/dining_chair_02_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "fern_02": {
+      "id": "fern_02",
+      "dims_xyz_m": [
+        0.9506,
+        1.678,
+        0.4277
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_fern_02_p0",
+          "obj": "meshes/fern_02_p0.obj",
+          "verts": 1746,
+          "tris": 2339,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": true,
+            "rgb": "meshes/fern_02_p0_rgb.png",
+            "normal": "meshes/fern_02_p0_normal.png",
+            "orm": "meshes/fern_02_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "fire_alarm": {
+      "id": "fire_alarm",
+      "dims_xyz_m": [
+        0.0994,
+        0.0264,
+        0.1436
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_fire_alarm_p0",
+          "obj": "meshes/fire_alarm_p0.obj",
+          "verts": 2995,
+          "tris": 2705,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/fire_alarm_p0_rgb.png",
+            "normal": "meshes/fire_alarm_p0_normal.png",
+            "orm": "meshes/fire_alarm_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "hanging_picture_frame_01": {
+      "id": "hanging_picture_frame_01",
+      "dims_xyz_m": [
+        0.594,
+        0.0157,
+        0.841
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_hanging_picture_frame_01_p0",
+          "obj": "meshes/hanging_picture_frame_01_p0.obj",
+          "verts": 4,
+          "tris": 2,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": true,
+            "rgb": "meshes/hanging_picture_frame_01_p0_rgb.png",
+            "normal": "meshes/hanging_picture_frame_01_p0_normal.png",
+            "orm": "meshes/hanging_picture_frame_01_p0_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_hanging_picture_frame_01_p1",
+          "obj": "meshes/hanging_picture_frame_01_p1.obj",
+          "verts": 4,
+          "tris": 2,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/hanging_picture_frame_01_p1_rgb.png",
+            "orm": "meshes/hanging_picture_frame_01_p1_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_hanging_picture_frame_01_p2",
+          "obj": "meshes/hanging_picture_frame_01_p2.obj",
+          "verts": 2209,
+          "tris": 2582,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/hanging_picture_frame_01_p2_rgb.png",
+            "normal": "meshes/hanging_picture_frame_01_p2_normal.png",
+            "orm": "meshes/hanging_picture_frame_01_p2_orm.png"
+          }
+        }
+      ]
+    },
+    "metal_tool_chest": {
+      "id": "metal_tool_chest",
+      "dims_xyz_m": [
+        0.6854,
+        0.4072,
+        0.6518
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_metal_tool_chest_p0",
+          "obj": "meshes/metal_tool_chest_p0.obj",
+          "verts": 11073,
+          "tris": 13360,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/metal_tool_chest_p0_rgb.png",
+            "normal": "meshes/metal_tool_chest_p0_normal.png",
+            "orm": "meshes/metal_tool_chest_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "mid_century_lounge_chair": {
+      "id": "mid_century_lounge_chair",
+      "dims_xyz_m": [
+        1.0086,
+        1.1903,
+        1.1691
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_mid_century_lounge_chair_p0",
+          "obj": "meshes/mid_century_lounge_chair_p0.obj",
+          "verts": 4203,
+          "tris": 6148,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/mid_century_lounge_chair_p0_rgb.png",
+            "normal": "meshes/mid_century_lounge_chair_p0_normal.png",
+            "orm": "meshes/mid_century_lounge_chair_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "modern_arm_chair_01": {
+      "id": "modern_arm_chair_01",
+      "dims_xyz_m": [
+        0.8203,
+        0.9866,
+        1.0229
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_modern_arm_chair_01_p0",
+          "obj": "meshes/modern_arm_chair_01_p0.obj",
+          "verts": 3884,
+          "tris": 5608,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/modern_arm_chair_01_p0_rgb.png",
+            "normal": "meshes/modern_arm_chair_01_p0_normal.png",
+            "orm": "meshes/modern_arm_chair_01_p0_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_modern_arm_chair_01_p1",
+          "obj": "meshes/modern_arm_chair_01_p1.obj",
+          "verts": 1967,
+          "tris": 3308,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/modern_arm_chair_01_p1_rgb.png",
+            "normal": "meshes/modern_arm_chair_01_p1_normal.png",
+            "orm": "meshes/modern_arm_chair_01_p1_orm.png"
+          }
+        }
+      ]
+    },
+    "modern_ceiling_lamp_01": {
+      "id": "modern_ceiling_lamp_01",
+      "dims_xyz_m": [
+        0.4316,
+        0.4317,
+        0.9516
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_modern_ceiling_lamp_01_p0",
+          "obj": "meshes/modern_ceiling_lamp_01_p0.obj",
+          "verts": 1642,
+          "tris": 2944,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/modern_ceiling_lamp_01_p0_rgb.png",
+            "normal": "meshes/modern_ceiling_lamp_01_p0_normal.png",
+            "orm": "meshes/modern_ceiling_lamp_01_p0_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_modern_ceiling_lamp_01_p1",
+          "obj": "meshes/modern_ceiling_lamp_01_p1.obj",
+          "verts": 1714,
+          "tris": 2354,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/modern_ceiling_lamp_01_p1_rgb.png",
+            "normal": "meshes/modern_ceiling_lamp_01_p1_normal.png",
+            "orm": "meshes/modern_ceiling_lamp_01_p1_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_modern_ceiling_lamp_01_p2",
+          "obj": "meshes/modern_ceiling_lamp_01_p2.obj",
+          "verts": 182,
+          "tris": 304,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/modern_ceiling_lamp_01_p2_rgb.png",
+            "normal": "meshes/modern_ceiling_lamp_01_p2_normal.png",
+            "orm": "meshes/modern_ceiling_lamp_01_p2_orm.png"
+          }
+        }
+      ]
+    },
+    "modern_coffee_table_01": {
+      "id": "modern_coffee_table_01",
+      "dims_xyz_m": [
+        0.6,
+        1.2018,
+        0.39
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_modern_coffee_table_01_p0",
+          "obj": "meshes/modern_coffee_table_01_p0.obj",
+          "verts": 3995,
+          "tris": 4504,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/modern_coffee_table_01_p0_rgb.png",
+            "normal": "meshes/modern_coffee_table_01_p0_normal.png",
+            "orm": "meshes/modern_coffee_table_01_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "modern_wooden_cabinet": {
+      "id": "modern_wooden_cabinet",
+      "dims_xyz_m": [
+        2.4398,
+        0.5198,
+        0.6796
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_modern_wooden_cabinet_p0",
+          "obj": "meshes/modern_wooden_cabinet_p0.obj",
+          "verts": 4346,
+          "tris": 2952,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/modern_wooden_cabinet_p0_rgb.png",
+            "normal": "meshes/modern_wooden_cabinet_p0_normal.png",
+            "orm": "meshes/modern_wooden_cabinet_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "office_notepads": {
+      "id": "office_notepads",
+      "dims_xyz_m": [
+        1.1028,
+        0.6598,
+        0.022
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_office_notepads_p0",
+          "obj": "meshes/office_notepads_p0.obj",
+          "verts": 497,
+          "tris": 666,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/office_notepads_p0_rgb.png",
+            "normal": "meshes/office_notepads_p0_normal.png",
+            "orm": "meshes/office_notepads_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "pachira_aquatica_01": {
+      "id": "pachira_aquatica_01",
+      "dims_xyz_m": [
+        0.1683,
+        0.7577,
+        0.7344
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_pachira_aquatica_01_p0",
+          "obj": "meshes/pachira_aquatica_01_p0.obj",
+          "verts": 42,
+          "tris": 56,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/pachira_aquatica_01_p0_rgb.png",
+            "normal": "meshes/pachira_aquatica_01_p0_normal.png",
+            "orm": "meshes/pachira_aquatica_01_p0_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_pachira_aquatica_01_p1",
+          "obj": "meshes/pachira_aquatica_01_p1.obj",
+          "verts": 1762,
+          "tris": 2496,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/pachira_aquatica_01_p1_rgb.png",
+            "normal": "meshes/pachira_aquatica_01_p1_normal.png",
+            "orm": "meshes/pachira_aquatica_01_p1_orm.png"
+          }
+        }
+      ]
+    },
+    "potted_plant_01": {
+      "id": "potted_plant_01",
+      "dims_xyz_m": [
+        0.5859,
+        0.6308,
+        1.3365
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_potted_plant_01_p0",
+          "obj": "meshes/potted_plant_01_p0.obj",
+          "verts": 5993,
+          "tris": 9982,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/potted_plant_01_p0_rgb.png",
+            "normal": "meshes/potted_plant_01_p0_normal.png",
+            "orm": "meshes/potted_plant_01_p0_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_potted_plant_01_p1",
+          "obj": "meshes/potted_plant_01_p1.obj",
+          "verts": 8635,
+          "tris": 13707,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": true,
+            "rgb": "meshes/potted_plant_01_p1_rgb.png",
+            "normal": "meshes/potted_plant_01_p1_normal.png",
+            "orm": "meshes/potted_plant_01_p1_orm.png"
+          }
+        }
+      ]
+    },
+    "potted_plant_02": {
+      "id": "potted_plant_02",
+      "dims_xyz_m": [
+        0.7012,
+        0.6574,
+        0.8412
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_potted_plant_02_p0",
+          "obj": "meshes/potted_plant_02_p0.obj",
+          "verts": 19743,
+          "tris": 34049,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/potted_plant_02_p0_rgb.png",
+            "normal": "meshes/potted_plant_02_p0_normal.png",
+            "orm": "meshes/potted_plant_02_p0_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_potted_plant_02_p1",
+          "obj": "meshes/potted_plant_02_p1.obj",
+          "verts": 7348,
+          "tris": 10692,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": true,
+            "rgb": "meshes/potted_plant_02_p1_rgb.png",
+            "normal": "meshes/potted_plant_02_p1_normal.png",
+            "orm": "meshes/potted_plant_02_p1_orm.png"
+          }
+        }
+      ]
+    },
+    "potted_plant_04": {
+      "id": "potted_plant_04",
+      "dims_xyz_m": [
+        0.1679,
+        0.1848,
+        0.2675
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_potted_plant_04_p0",
+          "obj": "meshes/potted_plant_04_p0.obj",
+          "verts": 5882,
+          "tris": 8929,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/potted_plant_04_p0_rgb.png",
+            "normal": "meshes/potted_plant_04_p0_normal.png",
+            "orm": "meshes/potted_plant_04_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "round_wooden_table_01": {
+      "id": "round_wooden_table_01",
+      "dims_xyz_m": [
+        1.3993,
+        1.3993,
+        1.005
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_round_wooden_table_01_p0",
+          "obj": "meshes/round_wooden_table_01_p0.obj",
+          "verts": 5964,
+          "tris": 8640,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/round_wooden_table_01_p0_rgb.png",
+            "normal": "meshes/round_wooden_table_01_p0_normal.png",
+            "orm": "meshes/round_wooden_table_01_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "security_camera_01": {
+      "id": "security_camera_01",
+      "dims_xyz_m": [
+        0.1696,
+        0.5537,
+        0.2861
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_security_camera_01_p0",
+          "obj": "meshes/security_camera_01_p0.obj",
+          "verts": 9540,
+          "tris": 13569,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/security_camera_01_p0_rgb.png",
+            "normal": "meshes/security_camera_01_p0_normal.png",
+            "orm": "meshes/security_camera_01_p0_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_security_camera_01_p1",
+          "obj": "meshes/security_camera_01_p1.obj",
+          "verts": 4,
+          "tris": 2,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": true,
+            "rgb": "meshes/security_camera_01_p1_rgb.png",
+            "normal": "meshes/security_camera_01_p1_normal.png",
+            "orm": "meshes/security_camera_01_p1_orm.png"
+          }
+        }
+      ]
+    },
+    "sofa_03": {
+      "id": "sofa_03",
+      "dims_xyz_m": [
+        2.7312,
+        0.9251,
+        1.1183
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_sofa_03_p0",
+          "obj": "meshes/sofa_03_p0.obj",
+          "verts": 4507,
+          "tris": 6994,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/sofa_03_p0_rgb.png",
+            "normal": "meshes/sofa_03_p0_normal.png",
+            "orm": "meshes/sofa_03_p0_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_sofa_03_p1",
+          "obj": "meshes/sofa_03_p1.obj",
+          "verts": 1148,
+          "tris": 1010,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": true,
+            "rgb": "meshes/sofa_03_p1_rgb.png",
+            "normal": "meshes/sofa_03_p1_normal.png",
+            "orm": "meshes/sofa_03_p1_orm.png"
+          }
+        }
+      ]
+    },
+    "standing_chalkboard_01": {
+      "id": "standing_chalkboard_01",
+      "dims_xyz_m": [
+        0.9195,
+        0.7587,
+        1.509
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_standing_chalkboard_01_p0",
+          "obj": "meshes/standing_chalkboard_01_p0.obj",
+          "verts": 2668,
+          "tris": 2364,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/standing_chalkboard_01_p0_rgb.png",
+            "normal": "meshes/standing_chalkboard_01_p0_normal.png",
+            "orm": "meshes/standing_chalkboard_01_p0_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_standing_chalkboard_01_p1",
+          "obj": "meshes/standing_chalkboard_01_p1.obj",
+          "verts": 16,
+          "tris": 8,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/standing_chalkboard_01_p1_rgb.png",
+            "normal": "meshes/standing_chalkboard_01_p1_normal.png",
+            "orm": "meshes/standing_chalkboard_01_p1_orm.png"
+          }
+        }
+      ]
+    },
+    "stationery_supplies": {
+      "id": "stationery_supplies",
+      "dims_xyz_m": [
+        0.3019,
+        0.0837,
+        0.1643
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_stationery_supplies_p0",
+          "obj": "meshes/stationery_supplies_p0.obj",
+          "verts": 3202,
+          "tris": 4412,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/stationery_supplies_p0_rgb.png",
+            "normal": "meshes/stationery_supplies_p0_normal.png",
+            "orm": "meshes/stationery_supplies_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "steel_frame_shelves_01": {
+      "id": "steel_frame_shelves_01",
+      "dims_xyz_m": [
+        10.9741,
+        5.0212,
+        21.405
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_steel_frame_shelves_01_p0",
+          "obj": "meshes/steel_frame_shelves_01_p0.obj",
+          "verts": 3632,
+          "tris": 4348,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/steel_frame_shelves_01_p0_rgb.png",
+            "normal": "meshes/steel_frame_shelves_01_p0_normal.png",
+            "orm": "meshes/steel_frame_shelves_01_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "tea_set_01": {
+      "id": "tea_set_01",
+      "dims_xyz_m": [
+        0.9172,
+        0.4786,
+        0.1628
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_tea_set_01_p0",
+          "obj": "meshes/tea_set_01_p0.obj",
+          "verts": 4212,
+          "tris": 7135,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/tea_set_01_p0_rgb.png",
+            "normal": "meshes/tea_set_01_p0_normal.png",
+            "orm": "meshes/tea_set_01_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "tool_cart": {
+      "id": "tool_cart",
+      "dims_xyz_m": [
+        1.2703,
+        0.7509,
+        0.9646
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_tool_cart_p0",
+          "obj": "meshes/tool_cart_p0.obj",
+          "verts": 3532,
+          "tris": 4822,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/tool_cart_p0_rgb.png",
+            "normal": "meshes/tool_cart_p0_normal.png",
+            "orm": "meshes/tool_cart_p0_orm.png"
+          }
+        }
+      ]
+    },
+    "wall_clock": {
+      "id": "wall_clock",
+      "dims_xyz_m": [
+        0.3205,
+        0.0472,
+        0.3205
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_wall_clock_p0",
+          "obj": "meshes/wall_clock_p0.obj",
+          "verts": 3139,
+          "tris": 3130,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/wall_clock_p0_rgb.png",
+            "normal": "meshes/wall_clock_p0_normal.png",
+            "orm": "meshes/wall_clock_p0_orm.png"
+          }
+        },
+        {
+          "mesh_name": "cc0_wall_clock_p1",
+          "obj": "meshes/wall_clock_p1.obj",
+          "verts": 313,
+          "tris": 528,
+          "material": {
+            "base_rgba": [
+              0.800000011920929,
+              0.800000011920929,
+              0.800000011920929,
+              0.4000000059604645
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": true,
+            "orm": "meshes/wall_clock_p1_orm.png"
+          }
+        }
+      ]
+    },
+    "wooden_display_shelves_01": {
+      "id": "wooden_display_shelves_01",
+      "dims_xyz_m": [
+        0.3715,
+        1.0778,
+        1.5562
+      ],
+      "parts": [
+        {
+          "mesh_name": "cc0_wooden_display_shelves_01_p0",
+          "obj": "meshes/wooden_display_shelves_01_p0.obj",
+          "verts": 2717,
+          "tris": 3174,
+          "material": {
+            "base_rgba": [
+              0.85,
+              0.85,
+              0.85,
+              1.0
+            ],
+            "metallic": 0.0,
+            "roughness": 0.65,
+            "alpha_mask": false,
+            "rgb": "meshes/wooden_display_shelves_01_p0_rgb.png",
+            "normal": "meshes/wooden_display_shelves_01_p0_normal.png",
+            "orm": "meshes/wooden_display_shelves_01_p0_orm.png"
+          }
+        }
+      ]
+    }
+  },
+  "errors": [
+    "Model decorative_book_set_01: No gltf entry for decorative_book_set_01"
+  ]
+}
