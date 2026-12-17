@@ -60,8 +60,102 @@ class OfficeBuilder:
         self._registered_cc0_meshes: set[str] = set()
         self.geoms: list[str] = []
         self.solid_boxes: list[tuple[str, float, float, float, float, float, float]] = []
+        self.searchable_objects: list[dict[str, Any]] = []
         self._seq = 0
         self.rng = random.Random(20261217)
+
+    _CC0_SEARCHABLE: dict[str, tuple[str, str]] = {
+        "korean_fire_extinguisher_01": ("fire_extinguisher", "灭火器"),
+        "classic_laptop": ("laptop", "笔记本电脑"),
+        "plastic_thermos": ("thermos", "保温杯"),
+        "vintage_electric_kettle": ("kettle", "电热水壶"),
+        "metal_toolbox": ("toolbox", "手提工具箱"),
+        "metal_tool_chest": ("tool_chest", "工具柜"),
+        "retro_multimeter": ("multimeter", "万用表"),
+        "industrial_microscope": ("microscope", "显微镜"),
+        "screwdrivers_02": ("screwdrivers", "螺丝刀"),
+        "cardboard_box_01": ("parcel_box", "快递纸箱"),
+        "plastic_crate_02": ("plastic_crate", "周转箱"),
+        "tea_set_01": ("tea_set", "茶具"),
+        "ceramic_vase_01": ("vase", "花瓶"),
+        "ceramic_vase_02": ("vase", "花瓶"),
+        "ceramic_vase_03": ("vase", "花瓶"),
+        "clipboard": ("clipboard", "文件夹"),
+        "binder_notebook": ("notebook", "活页本"),
+        "vintage_stapler": ("stapler", "订书机"),
+        "stationery_supplies": ("stationery", "文具"),
+        "book_encyclopedia_set_01": ("book_set", "书籍"),
+        "WetFloorSign_01": ("wet_floor_sign", "小心地滑牌"),
+        "hand_truck": ("hand_truck", "手推车"),
+        "tool_cart": ("tool_cart", "移动工具车"),
+        "industrial_storage_cart": ("storage_cart", "物料推车"),
+        "CoffeeCart_01": ("coffee_cart", "咖啡餐车"),
+        "standing_chalkboard_01": ("chalkboard", "黑板立牌"),
+        "desk_lamp_arm_01": ("desk_lamp", "台灯"),
+        "power_box_01": ("power_box", "配电箱"),
+        "fire_alarm": ("fire_alarm", "火灾报警器"),
+        "security_camera_01": ("security_camera", "安防摄像头"),
+    }
+
+    @staticmethod
+    def zone_at(x: float, y: float) -> str:
+        if 16.0 <= x < 19.5:
+            return "west_avenue"
+        if 40.5 <= x < 44.0:
+            return "east_avenue"
+        if y < 13.5:
+            if x < 16.0:
+                return "grand_reception"
+            if x < 31.5:
+                return "horizon_boardroom"
+            if x < 40.5:
+                return "nova_meeting" if y >= 6.8 else "atlas_meeting"
+            return "robotics_showroom"
+        if y < 17.5:
+            return "south_boulevard"
+        if y < 32.5:
+            if x < 16.0:
+                return "cafe_pantry"
+            if x < 40.5:
+                return "eng_bullpen"
+            return "design_studio"
+        if y < 36.5:
+            return "north_boulevard"
+        if x < 8.6:
+            return "ceo_suite"
+        if x < 16.0:
+            return "exec_library"
+        if x < 32.5:
+            return "server_room"
+        if x < 40.5:
+            return "it_noc"
+        return "mailroom_hub"
+
+    def record_target(
+        self,
+        obj_id: str,
+        category: str,
+        label_zh: str,
+        x: float,
+        y: float,
+        z: float,
+        *,
+        support: str | None = None,
+        difficulty: str | None = None,
+    ) -> None:
+        sup = support or ("floor" if z < 0.16 else ("tabletop" if z < 1.15 else "shelf_or_wall"))
+        diff = difficulty or ("easy" if sup == "floor" else ("medium" if sup == "tabletop" else "hard"))
+        self.searchable_objects.append(
+            {
+                "id": obj_id,
+                "category": category,
+                "label_zh": label_zh,
+                "zone": self.zone_at(x, y),
+                "xyz": [round(float(x), 3), round(float(y), 3), round(float(z), 3)],
+                "support": sup,
+                "difficulty": diff,
+            }
+        )
 
     def _uid(self, prefix: str) -> str:
         self._seq += 1
@@ -138,13 +232,20 @@ class OfficeBuilder:
         yaw_rad = math.radians(yaw_deg)
         euler_attr = f' euler="0 0 {yaw_rad:.5f}"' if abs(yaw_deg) > 1e-3 else ""
         pref = name_prefix or model_id
+        first_id = ""
         for part_i, (mname, mat_name) in enumerate(pairs):
             use_mat = mat_override or mat_name
+            gid = self._uid(pref)
+            if part_i == 0:
+                first_id = gid
             self.geoms.append(
-                f'    <geom name="{self._uid(pref)}" type="mesh" mesh="{mname}"'
+                f'    <geom name="{gid}" type="mesh" mesh="{mname}"'
                 f' pos="{x:.4f} {y:.4f} {z:.4f}"{euler_attr} material="{use_mat}"'
                 f' group="2" contype="0" conaffinity="0"/>'
             )
+        if first_id and model_id in self._CC0_SEARCHABLE:
+            cat, lbl = self._CC0_SEARCHABLE[model_id]
+            self.record_target(first_id, cat, lbl, x, y, z)
         if ao_pad is not None and z < 0.05:
             self.add_contact_ao(x, y, ao_pad[0], ao_pad[1], z=z + 0.0042, yaw_deg=yaw_deg)
 
@@ -948,7 +1049,9 @@ def build_office() -> tuple[str, dict[str, Any]]:
     b.wall_v("lobby_e", 16.0, 0.22, 13.5, doors=[(6.8, 10.4)], glass=True, door_swing_dir=-1.0)
     # Modern framed artwork & wall clock on Reception North Wall
     b.add_framed_art("lobby_art1", 4.5, 13.40, 1.65, 1.15, 1.45, "-y", "art_01_mat")
-    b.place_cc0("wall_clock", 8.2, 13.38, 2.02, yaw_deg=180.0, scale=1.25)
+    b.place_mesh("custom_wall_clock_rim", 8.20, 13.318, 2.02, "metal_steel")
+    b.place_mesh("custom_wall_clock_face", 8.20, 13.318, 2.02, "clock_dial_mat")
+    b.record_target("lobby_clock_face", "wall_clock", "挂钟", 8.20, 13.32, 2.02, support="wall", difficulty="medium")
 
     # 3 Brushed-Steel Elevator Bays + Double-Beveled Stainless Portals + 18F LED Indicators
     for k, ey in enumerate((2.5, 5.2, 7.9), 1):
@@ -1526,8 +1629,10 @@ def build_office() -> tuple[str, dict[str, Any]]:
     b.box("srv_ramp_tact_bot", 24.65, 36.82, 27.35, 36.98, 0.0, 0.004, "safety_yellow", solid=False)
     b.box("srv_ramp_tact_top", 24.65, 39.02, 27.35, 39.20, 0.12, 0.124, "safety_yellow", solid=False)
     for rx_rail in (24.62, 27.38):
-        for ry_post, rz_base in ((37.05, 0.0), (38.00, 0.06), (38.95, 0.12)):
+        for ry_post, rz_base in ((37.05, 0.067), (38.00, 0.12), (38.95, 0.12)):
             b.cyl(b._uid("ramp_post"), rx_rail, ry_post, rz_base, rz_base + 0.92, 0.022, "metal_chrome", solid=False)
+            b.cyl(b._uid("ramp_flange"), rx_rail, ry_post, rz_base, rz_base + 0.014, 0.056, "metal_chrome", solid=False)
+            b.cyl(b._uid("ramp_collar"), rx_rail, ry_post, rz_base + 0.014, rz_base + 0.032, 0.032, "metal_steel", solid=False)
         b.capsule(b._uid("ramp_rail_t"), (rx_rail, 37.05, 0.92), (rx_rail, 38.95, 1.04), 0.024, "metal_chrome")
         b.capsule(b._uid("ramp_rail_m"), (rx_rail, 37.05, 0.50), (rx_rail, 38.95, 0.62), 0.016, "metal_chrome")
 
@@ -1669,7 +1774,9 @@ def build_office() -> tuple[str, dict[str, Any]]:
     b.place_cc0("round_wooden_table_01", 46.8, 39.2, 0.0, scale=(0.82, 0.82, 0.75))
     b.place_cc0("dining_chair_02", 46.05, 39.2, 0.0, yaw_deg=85.0, scale=0.96)
     b.place_cc0("dining_chair_02", 47.55, 39.2, 0.0, yaw_deg=-80.0, scale=0.96)
-    b.place_cc0("wall_clock", 50.0, 49.68, 2.08, yaw_deg=180.0, scale=1.25)
+    b.place_mesh("custom_wall_clock_rim", 50.0, 49.628, 2.08, "metal_steel")
+    b.place_mesh("custom_wall_clock_face", 50.0, 49.628, 2.08, "clock_dial_mat")
+    b.record_target("noc_wall_clock_face", "wall_clock", "挂钟", 50.0, 49.63, 2.08, support="wall", difficulty="medium")
     b.add_potted_tree("mail_plant", 58.5, 37.8, 0.36, variant=1)
     b.add_potted_tree("mail_plant2", 45.2, 47.2, 0.34, variant=2)
 
@@ -1739,6 +1846,102 @@ def build_office() -> tuple[str, dict[str, Any]]:
     ):
         b.cyl(b._uid("ceil_can_r"), dlx, dly, 2.955, 2.98, 0.085, "mullion_dark", solid=False)
         b.cyl(b._uid("ceil_can_l"), dlx, dly, 2.948, 2.96, 0.062, "led_warm_bright", solid=False)
+
+    # Single-source MEP fixtures in XML (AC square diffusers, smoke detectors, wall switches & rack_e1 LEDs)
+    for i, (dx, dy) in enumerate((
+        (6.4, 9.2), (12.2, 9.2), (9.0, 23.0), (14.2, 23.0),
+        (24.0, 25.0), (31.0, 25.0), (26.0, 41.0), (26.0, 46.0),
+        (50.0, 7.6), (55.0, 10.5),
+    )):
+        b.box(f"ceil_diff_fr_{i}", dx - 0.29, dy - 0.29, dx + 0.29, dy + 0.29, 2.968, 2.982, "ceramic_white", solid=False)
+        b.box(f"ceil_diff_sl_{i}", dx - 0.23, dy - 0.23, dx + 0.23, dy + 0.23, 2.964, 2.972, "rack_black", solid=False)
+        b.box(f"ceil_diff_cr_{i}", dx - 0.14, dy - 0.14, dx + 0.14, dy + 0.14, 2.961, 2.968, "ceramic_white", solid=False)
+        b.cyl(f"ceil_smoke_{i}", dx + 1.1, dy - 0.8, 2.950, 2.982, 0.068, "ceramic_white", solid=False)
+
+    b.box("sw_srv_1805", 24.035, 36.41, 24.125, 36.43, 1.172, 1.308, "ceramic_white", solid=False)
+    b.box("sw_lobby_w", 0.22, 10.605, 0.24, 10.695, 1.172, 1.308, "ceramic_white", solid=False)
+    b.box("out_lobby_w", 0.22, 10.588, 0.24, 10.712, 0.298, 0.382, "ceramic_white", solid=False)
+    for lx in (28.36, 28.58, 29.82, 30.04):
+        b.box(f"rack_e1_trim_{lx:.2f}", lx - 0.018, 40.189, lx + 0.018, 40.201, 0.21, 2.17, "metal_steel", solid=False)
+    for i, (lx, lz, lm) in enumerate((
+        (28.44, 1.88, "led_status_green"), (28.49, 1.88, "led_status_green"),
+        (28.44, 1.82, "led_status_amber"), (28.49, 1.82, "led_status_green"),
+    )):
+        b.box(f"rack_e1_led_{i}", lx - 0.012, 40.182, lx + 0.012, 40.194, lz - 0.009, lz + 0.009, lm, solid=False)
+
+    # =========================================================================
+    # 14. SEARCHABLE EXPLORATION & OBJECT-SEARCH TARGETS (REAL XML + METADATA!)
+    # =========================================================================
+    # First-aid kits (red + white cross)
+    for idx, (fx, fy, fz, fyaw) in enumerate((
+        (1.22, 29.15, 1.00, 90.0),
+        (59.56, 20.85, 1.48, 90.0),
+        (54.25, 42.82, 0.82, 180.0),
+    ), 1):
+        b.place_mesh("custom_first_aid_body", fx, fy, fz, "med_red", yaw_deg=fyaw)
+        b.place_mesh("custom_first_aid_cross", fx, fy, fz, "reflective_white", yaw_deg=fyaw)
+        b.record_target(f"first_aid_{idx}", "first_aid_kit", "急救箱", fx, fy, fz)
+
+    # Safety traffic cones (orange + white reflective bands, solid floor obstacles!)
+    for idx, (cx, cy, cz) in enumerate((
+        (14.55, 21.55, 0.0),
+        (15.40, 21.25, 0.0),
+        (22.65, 35.65, 0.0),
+        (47.55, 21.85, 0.0),
+    ), 1):
+        b.box(f"cone_col_{idx}", cx - 0.16, cy - 0.16, cx + 0.16, cy + 0.16, cz, cz + 0.56, "safety_orange", solid=True, group=4)
+        b.place_mesh("custom_traffic_cone_body", cx, cy, cz, "safety_orange")
+        b.place_mesh("custom_traffic_cone_stripe", cx, cy, cz, "reflective_white")
+        b.record_target(f"traffic_cone_{idx}", "traffic_cone", "安全锥桶", cx, cy, cz, support="floor", difficulty="easy")
+
+    # Yellow safety hard hats
+    for idx, (hx, hy, hz, hyaw) in enumerate((
+        (59.15, 6.40, 0.86, 35.0),
+        (50.90, 23.05, 0.90, -40.0),
+    ), 1):
+        b.place_mesh("custom_hard_hat_shell", hx, hy, hz, "hard_hat_yellow", yaw_deg=hyaw)
+        b.record_target(f"hard_hat_{idx}", "hard_hat", "安全帽", hx, hy, hz, support="tabletop", difficulty="medium")
+
+    # Commuter backpacks tucked beside lounge chairs & desks (classic lost-and-found ObjectNav!)
+    for idx, (bx, by, bz, byaw, bmat) in enumerate((
+        (6.02, 9.72, 0.0, -35.0, "accent_navy"),
+        (11.15, 20.05, 0.0, 25.0, "rack_black"),
+        (29.02, 31.35, 0.0, -15.0, "accent_teal"),
+        (10.75, 38.75, 0.0, 55.0, "leather_brown_mat"),
+    ), 1):
+        b.box(f"backpack_col_{idx}", bx - 0.14, by - 0.16, bx + 0.14, by + 0.16, bz, bz + 0.44, bmat, solid=True, group=4)
+        b.place_mesh("custom_backpack_body", bx, by, bz, bmat, yaw_deg=byaw)
+        b.place_mesh("custom_backpack_trim", bx, by, bz, "mullion_dark", yaw_deg=byaw)
+        b.record_target(f"backpack_{idx}", "backpack", "双肩包", bx, by, bz, support="floor", difficulty="medium")
+
+    # Industrial cable reels (orange spool + steel frame)
+    for idx, (rx, ry, rz, ryaw) in enumerate((
+        (20.65, 40.65, 0.12, 22.0),
+        (57.75, 23.15, 0.0, -68.0),
+    ), 1):
+        b.box(f"cable_reel_col_{idx}", rx - 0.16, ry - 0.18, rx + 0.16, ry + 0.18, rz, rz + 0.40, "safety_orange", solid=True, group=4)
+        b.place_mesh("custom_cable_reel_drum", rx, ry, rz, "safety_orange", yaw_deg=ryaw)
+        b.place_mesh("custom_cable_reel_frame", rx, ry, rz, "mullion_dark", yaw_deg=ryaw)
+        b.record_target(f"cable_reel_{idx}", "cable_reel", "绕线盘", rx, ry, rz, support="floor", difficulty="easy")
+
+    # Cylindrical matte-charcoal office waste bins (solid, tucked against furniture edges)
+    for idx, (wx, wy, wz) in enumerate((
+        (7.02, 4.78, 0.0),
+        (1.85, 20.15, 0.0),
+        (20.90, 21.20, 0.0),
+        (39.10, 28.80, 0.0),
+        (20.60, 12.60, 0.0),
+        (57.75, 28.10, 0.0),
+    ), 1):
+        b.cyl(f"waste_bin_{idx}", wx, wy, wz, wz + 0.34, 0.145, "chair_charcoal", solid=True)
+        b.cyl(f"waste_bin_rim_{idx}", wx, wy, wz + 0.33, wz + 0.355, 0.152, "metal_steel", solid=False)
+        b.record_target(f"waste_bin_{idx}", "waste_bin", "垃圾桶", wx, wy, wz, support="floor", difficulty="medium")
+
+    # Extra inspection fire extinguishers & forgotten tabletop lost-and-found items
+    b.place_cc0("korean_fire_extinguisher_01", 15.35, 12.65, 0.0, yaw_deg=180.0, scale=0.92)
+    b.place_cc0("korean_fire_extinguisher_01", 1.25, 18.05, 0.0, yaw_deg=90.0, scale=0.92)
+    b.place_cc0("plastic_thermos", 24.75, 6.15, 0.76, yaw_deg=15.0, scale=0.80)
+    b.place_cc0("clipboard", 25.95, 6.35, 0.76, yaw_deg=-24.0, scale=0.92)
 
     # =========================================================================
     # NAMED POIS & CLEARANCE VERIFICATION (unchanged exact 13 POIs >= 0.70 m!)
@@ -1846,6 +2049,17 @@ def build_office() -> tuple[str, dict[str, Any]]:
         '    <mesh name="custom_rack_shell" file="custom_meshes/server_rack_shell.obj" inertia="shell"/>',
         '    <mesh name="custom_rack_trim" file="custom_meshes/server_rack_trim.obj" inertia="shell"/>',
         '    <mesh name="custom_cafe_pastries" file="custom_meshes/cafe_pastries.obj" inertia="shell"/>',
+        '    <mesh name="custom_first_aid_body" file="custom_meshes/first_aid_body.obj" inertia="shell"/>',
+        '    <mesh name="custom_first_aid_cross" file="custom_meshes/first_aid_cross.obj" inertia="shell"/>',
+        '    <mesh name="custom_traffic_cone_body" file="custom_meshes/traffic_cone_body.obj" inertia="shell"/>',
+        '    <mesh name="custom_traffic_cone_stripe" file="custom_meshes/traffic_cone_stripe.obj" inertia="shell"/>',
+        '    <mesh name="custom_hard_hat_shell" file="custom_meshes/hard_hat_shell.obj" inertia="shell"/>',
+        '    <mesh name="custom_backpack_body" file="custom_meshes/backpack_body.obj" inertia="shell"/>',
+        '    <mesh name="custom_backpack_trim" file="custom_meshes/backpack_trim.obj" inertia="shell"/>',
+        '    <mesh name="custom_cable_reel_drum" file="custom_meshes/cable_reel_drum.obj" inertia="shell"/>',
+        '    <mesh name="custom_cable_reel_frame" file="custom_meshes/cable_reel_frame.obj" inertia="shell"/>',
+        '    <mesh name="custom_wall_clock_face" file="custom_meshes/wall_clock_face.obj" inertia="shell"/>',
+        '    <mesh name="custom_wall_clock_rim" file="custom_meshes/wall_clock_rim.obj" inertia="shell"/>',
         *b.cc0_mesh_assets,
         "",
         # Downloaded CC0 Poly Haven PBR texture maps
@@ -1889,15 +2103,16 @@ def build_office() -> tuple[str, dict[str, Any]]:
         '    <texture name="tex_ramp_hazard" type="2d" file="textures/safety_hazard_ramp.png"/>',
         '    <texture name="tex_logo_wall" type="2d" file="textures/logo_feature_wall.png"/>',
         '    <texture name="tex_boardroom_deck" type="2d" file="textures/boardroom_deck.png"/>',
-        '    <texture name="tex_showroom_wall" type="2d" file="textures/showroom_wall.png"/>',
+        '    <texture name="tex_showroom_wall" type="2d" file="textures/cycles_showroom_wall.png"/>',
         '    <texture name="tex_lobby_dir" type="2d" file="textures/lobby_directory.png"/>',
+        '    <texture name="tex_clock_dial" type="2d" file="textures/cycles_clock_dial.png"/>',
         '    <texture name="tex_noc_map" type="2d" file="textures/noc_map.png"/>',
         '    <texture name="tex_noc_cloud3d" type="2d" file="textures/noc_cloud3d.png"/>',
         '    <texture name="tex_noc_cameras" type="2d" file="textures/noc_cameras.png"/>',
         '    <texture name="tex_noc_fleet_kpi" type="2d" file="textures/noc_fleet_kpi.png"/>',
         '    <texture name="tex_noc_alerts" type="2d" file="textures/noc_alerts.png"/>',
         '    <texture name="tex_noc_power_heat" type="2d" file="textures/noc_power_heat.png"/>',
-        '    <texture name="tex_ide_code" type="2d" file="textures/ide_code.png"/>',
+        '    <texture name="tex_ide_code" type="2d" file="textures/cycles_ide_code.png"/>',
         '    <texture name="tex_ide_cad" type="2d" file="textures/ide_cad.png"/>',
         '    <texture name="tex_art_01" type="2d" file="textures/art_01.png"/>',
         '    <texture name="tex_art_02" type="2d" file="textures/art_02.png"/>',
@@ -2001,6 +2216,13 @@ def build_office() -> tuple[str, dict[str, Any]]:
         '    <material name="led_warm" rgba="0.98 0.86 0.66 1" emission="0.54"/>',
         '    <material name="dock_green" rgba="0.16 0.78 0.46 0.90" emission="0.24"/>',
         '    <material name="safety_yellow" rgba="0.82 0.64 0.20 1" roughness="0.65"/>',
+        '    <material name="safety_orange" rgba="0.92 0.34 0.06 1" roughness="0.38"/>',
+        '    <material name="med_red" rgba="0.78 0.11 0.10 1" roughness="0.34"/>',
+        '    <material name="hard_hat_yellow" rgba="0.95 0.76 0.08 1" roughness="0.28"/>',
+        '    <material name="reflective_white" rgba="0.95 0.96 0.98 1" roughness="0.22" metallic="0.15"/>',
+        '    <material name="clock_dial_mat" texture="tex_clock_dial" texrepeat="1 1" texuniform="false" rgba="1 1 1 1" roughness="0.22"/>',
+        '    <material name="led_status_green" rgba="0.12 0.95 0.42 1" emission="0.92"/>',
+        '    <material name="led_status_amber" rgba="1.0 0.62 0.14 1" emission="0.88"/>',
         '    <material name="esd_green" rgba="0.20 0.48 0.38 1" roughness="0.72"/>',
         '    <material name="accent_navy" rgba="0.16 0.28 0.44 1" metallic="0.25" roughness="0.40"/>',
         '    <material name="accent_teal" rgba="0.18 0.56 0.62 1" roughness="0.50"/>',
@@ -2043,6 +2265,25 @@ def build_office() -> tuple[str, dict[str, Any]]:
         "",
     ]
 
+    rooms = {
+        "grand_reception": {"label_zh": "大堂接待区", "bounds_xy": [0.2, 0.2, 16.0, 13.5], "floor_z": 0.0},
+        "horizon_boardroom": {"label_zh": "天际会议室", "bounds_xy": [19.5, 0.2, 31.5, 13.5], "floor_z": 0.0},
+        "atlas_meeting": {"label_zh": "阿特拉斯会议室", "bounds_xy": [31.5, 0.2, 40.5, 6.8], "floor_z": 0.0},
+        "nova_meeting": {"label_zh": "新星会议室", "bounds_xy": [31.5, 6.8, 40.5, 13.5], "floor_z": 0.0},
+        "robotics_showroom": {"label_zh": "机器人展厅", "bounds_xy": [44.0, 0.2, 59.8, 13.5], "floor_z": 0.0},
+        "south_boulevard": {"label_zh": "南主干道", "bounds_xy": [0.2, 13.5, 59.8, 17.5], "floor_z": 0.0},
+        "west_avenue": {"label_zh": "西纵廊", "bounds_xy": [16.0, 0.2, 19.5, 49.8], "floor_z": 0.0},
+        "east_avenue": {"label_zh": "东纵廊", "bounds_xy": [40.5, 0.2, 44.0, 49.8], "floor_z": 0.0},
+        "cafe_pantry": {"label_zh": "咖啡茶水间", "bounds_xy": [0.2, 17.5, 16.0, 32.5], "floor_z": 0.0},
+        "eng_bullpen": {"label_zh": "研发办公区", "bounds_xy": [16.0, 17.5, 44.0, 32.5], "floor_z": 0.0},
+        "design_studio": {"label_zh": "硬件设计坊", "bounds_xy": [44.0, 17.5, 59.8, 32.5], "floor_z": 0.0},
+        "north_boulevard": {"label_zh": "北主干道", "bounds_xy": [0.2, 32.5, 59.8, 36.5], "floor_z": 0.0},
+        "ceo_suite": {"label_zh": "总裁办公室", "bounds_xy": [0.2, 36.5, 8.6, 49.8], "floor_z": 0.0},
+        "exec_library": {"label_zh": "静思阅览室", "bounds_xy": [8.6, 36.5, 16.0, 49.8], "floor_z": 0.0},
+        "server_room": {"label_zh": "数据中心机房", "bounds_xy": [19.5, 36.5, 32.5, 49.8], "floor_z": 0.12},
+        "it_noc": {"label_zh": "运维指挥室", "bounds_xy": [32.5, 36.5, 40.5, 49.8], "floor_z": 0.0},
+        "mailroom_hub": {"label_zh": "文印收发室", "bounds_xy": [44.0, 36.5, 59.8, 49.8], "floor_z": 0.0},
+    }
     meta = {
         "id": "office_floor_3000m2",
         "area_m2": FLOOR_W * FLOOR_H,
@@ -2050,8 +2291,11 @@ def build_office() -> tuple[str, dict[str, Any]]:
         "geom_count": len(b.geoms),
         "solid_obstacle_count": len(b.solid_boxes),
         "cc0_mesh_assets": len(b.cc0_mesh_assets),
+        "searchable_object_count": len(b.searchable_objects),
         "default_start": [4.0, 4.5, 0.48],
+        "rooms": rooms,
         "pois": pois,
+        "searchable_objects": b.searchable_objects,
         "recommended_tours": {
             "grand_office_tour_return_home": {
                 "loop_mode": "return_home",

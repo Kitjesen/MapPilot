@@ -481,6 +481,8 @@ class MaterialLibrary:
         "led_warm": 6.5,
         "pendant_opal_glow": 7.5,
         "led_cyan": 5.0,
+        "led_status_green": 3.8,
+        "led_status_amber": 3.4,
         "exit_sign_mat": 4.2,
         "exit_sign_flip_mat": 4.2,
         "dock_green": 2.4,
@@ -1359,8 +1361,8 @@ def import_office_world(
     art_canvas.material_slots[0].link = "OBJECT"
     art_canvas.material_slots[0].material = art_mat
 
-    add_architectural_details(col_world, unit_box, unit_cyl, mat_lib, world_dir)
-
+    # Clocks, MEP fixtures, railing flanges, switches & rack LEDs live inside office_floor_3000m2.xml
+    # so MuJoCo RGB-D, LiDAR, and Cycles share a single source of truth.
     print(f"[World] Built {n_spawned} geoms + {n_lights} real Cycles lights in {time.perf_counter() - t0:.2f}s")
 
 
@@ -1676,17 +1678,17 @@ def upgrade_r35_materials(robot_objs: dict[str, bpy.types.Object]) -> None:
             b = bsdfs[0]
             mn = mat.name
 
-            # 1. Optical AR-coated camera visor & LiDAR dome (deep black cavity + sharp sapphire-tinted reflection)
-            if mn == "sensor":
-                b.inputs["Base Color"].default_value = (0.004, 0.007, 0.014, 1.0)
-                b.inputs["Metallic"].default_value = 0.08
-                b.inputs["Roughness"].default_value = 0.016
+            # 1. Optical AR-coated camera visor, nose pod & LiDAR dome (deep obsidian cavity + sapphire reflection)
+            if mn in ("sensor", "V081_device_dark"):
+                b.inputs["Base Color"].default_value = (0.005, 0.008, 0.013, 1.0)
+                b.inputs["Metallic"].default_value = 0.14 if mn == "V081_device_dark" else 0.08
+                b.inputs["Roughness"].default_value = 0.032 if mn == "V081_device_dark" else 0.016
                 if "Specular IOR Level" in b.inputs:
                     b.inputs["Specular IOR Level"].default_value = 0.85
                 b.inputs["Coat Weight"].default_value = 1.0
-                b.inputs["Coat Roughness"].default_value = 0.010
+                b.inputs["Coat Roughness"].default_value = 0.014
                 if "Coat IOR" in b.inputs:
-                    b.inputs["Coat IOR"].default_value = 1.60
+                    b.inputs["Coat IOR"].default_value = 1.58
                 if "Coat Tint" in b.inputs:
                     b.inputs["Coat Tint"].default_value = (0.68, 0.82, 1.0, 1.0)
                 n_upgraded += 1
@@ -1709,7 +1711,7 @@ def upgrade_r35_materials(robot_objs: dict[str, bpy.types.Object]) -> None:
                 "R21_satin_silver", "R21_satin_silver.001", "silver",
             )
             is_dark_metal = mn in (
-                "R21_graphite_wave_face", "graphite", "V081_device_dark",
+                "R21_graphite_wave_face", "graphite",
                 "R49_Titanium_BlueGrey_Guard", "R50_Restored_original_cap_screws", "静态展示_深灰金属",
             )
             if not (is_rubber or is_silver or is_dark_metal):

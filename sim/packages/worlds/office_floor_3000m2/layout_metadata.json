@@ -7,14 +7,187 @@
     60.0,
     50.0
   ],
-  "geom_count": 3395,
-  "solid_obstacle_count": 242,
-  "cc0_mesh_assets": 163,
+  "geom_count": 3516,
+  "solid_obstacle_count": 258,
+  "cc0_mesh_assets": 161,
+  "searchable_object_count": 206,
   "default_start": [
     4.0,
     4.5,
     0.48
   ],
+  "rooms": {
+    "grand_reception": {
+      "label_zh": "大堂接待区",
+      "bounds_xy": [
+        0.2,
+        0.2,
+        16.0,
+        13.5
+      ],
+      "floor_z": 0.0
+    },
+    "horizon_boardroom": {
+      "label_zh": "天际会议室",
+      "bounds_xy": [
+        19.5,
+        0.2,
+        31.5,
+        13.5
+      ],
+      "floor_z": 0.0
+    },
+    "atlas_meeting": {
+      "label_zh": "阿特拉斯会议室",
+      "bounds_xy": [
+        31.5,
+        0.2,
+        40.5,
+        6.8
+      ],
+      "floor_z": 0.0
+    },
+    "nova_meeting": {
+      "label_zh": "新星会议室",
+      "bounds_xy": [
+        31.5,
+        6.8,
+        40.5,
+        13.5
+      ],
+      "floor_z": 0.0
+    },
+    "robotics_showroom": {
+      "label_zh": "机器人展厅",
+      "bounds_xy": [
+        44.0,
+        0.2,
+        59.8,
+        13.5
+      ],
+      "floor_z": 0.0
+    },
+    "south_boulevard": {
+      "label_zh": "南主干道",
+      "bounds_xy": [
+        0.2,
+        13.5,
+        59.8,
+        17.5
+      ],
+      "floor_z": 0.0
+    },
+    "west_avenue": {
+      "label_zh": "西纵廊",
+      "bounds_xy": [
+        16.0,
+        0.2,
+        19.5,
+        49.8
+      ],
+      "floor_z": 0.0
+    },
+    "east_avenue": {
+      "label_zh": "东纵廊",
+      "bounds_xy": [
+        40.5,
+        0.2,
+        44.0,
+        49.8
+      ],
+      "floor_z": 0.0
+    },
+    "cafe_pantry": {
+      "label_zh": "咖啡茶水间",
+      "bounds_xy": [
+        0.2,
+        17.5,
+        16.0,
+        32.5
+      ],
+      "floor_z": 0.0
+    },
+    "eng_bullpen": {
+      "label_zh": "研发办公区",
+      "bounds_xy": [
+        16.0,
+        17.5,
+        44.0,
+        32.5
+      ],
+      "floor_z": 0.0
+    },
+    "design_studio": {
+      "label_zh": "硬件设计坊",
+      "bounds_xy": [
+        44.0,
+        17.5,
+        59.8,
+        32.5
+      ],
+      "floor_z": 0.0
+    },
+    "north_boulevard": {
+      "label_zh": "北主干道",
+      "bounds_xy": [
+        0.2,
+        32.5,
+        59.8,
+        36.5
+      ],
+      "floor_z": 0.0
+    },
+    "ceo_suite": {
+      "label_zh": "总裁办公室",
+      "bounds_xy": [
+        0.2,
+        36.5,
+        8.6,
+        49.8
+      ],
+      "floor_z": 0.0
+    },
+    "exec_library": {
+      "label_zh": "静思阅览室",
+      "bounds_xy": [
+        8.6,
+        36.5,
+        16.0,
+        49.8
+      ],
+      "floor_z": 0.0
+    },
+    "server_room": {
+      "label_zh": "数据中心机房",
+      "bounds_xy": [
+        19.5,
+        36.5,
+        32.5,
+        49.8
+      ],
+      "floor_z": 0.12
+    },
+    "it_noc": {
+      "label_zh": "运维指挥室",
+      "bounds_xy": [
+        32.5,
+        36.5,
+        40.5,
+        49.8
+      ],
+      "floor_z": 0.0
+    },
+    "mailroom_hub": {
+      "label_zh": "文印收发室",
+      "bounds_xy": [
+        44.0,
+        36.5,
+        59.8,
+        49.8
+      ],
+      "floor_z": 0.0
+    }
+  },
   "pois": {
     "lobby_home": {
       "label": "大堂充电位",
@@ -134,6 +307,2686 @@
       ]
     }
   },
+  "searchable_objects": [
+    {
+      "id": "security_camera_01_0281",
+      "category": "security_camera",
+      "label_zh": "安防摄像头",
+      "zone": "west_avenue",
+      "xyz": [
+        16.0,
+        13.74,
+        2.52
+      ],
+      "support": "shelf_or_wall",
+      "difficulty": "hard"
+    },
+    {
+      "id": "fire_alarm_0283",
+      "category": "fire_alarm",
+      "label_zh": "火灾报警器",
+      "zone": "horizon_boardroom",
+      "xyz": [
+        19.5,
+        13.245,
+        1.32
+      ],
+      "support": "shelf_or_wall",
+      "difficulty": "hard"
+    },
+    {
+      "id": "fire_alarm_0284",
+      "category": "fire_alarm",
+      "label_zh": "火灾报警器",
+      "zone": "east_avenue",
+      "xyz": [
+        40.5,
+        13.245,
+        1.32
+      ],
+      "support": "shelf_or_wall",
+      "difficulty": "hard"
+    },
+    {
+      "id": "security_camera_01_0285",
+      "category": "security_camera",
+      "label_zh": "安防摄像头",
+      "zone": "south_boulevard",
+      "xyz": [
+        44.0,
+        13.74,
+        2.52
+      ],
+      "support": "shelf_or_wall",
+      "difficulty": "hard"
+    },
+    {
+      "id": "korean_fire_extinguisher_01_0287",
+      "category": "fire_extinguisher",
+      "label_zh": "灭火器",
+      "zone": "cafe_pantry",
+      "xyz": [
+        15.64,
+        17.5,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "korean_fire_extinguisher_01_0290",
+      "category": "fire_extinguisher",
+      "label_zh": "灭火器",
+      "zone": "east_avenue",
+      "xyz": [
+        43.64,
+        17.5,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "fire_alarm_0293",
+      "category": "fire_alarm",
+      "label_zh": "火灾报警器",
+      "zone": "eng_bullpen",
+      "xyz": [
+        19.5,
+        32.245,
+        1.32
+      ],
+      "support": "shelf_or_wall",
+      "difficulty": "hard"
+    },
+    {
+      "id": "fire_alarm_0294",
+      "category": "fire_alarm",
+      "label_zh": "火灾报警器",
+      "zone": "east_avenue",
+      "xyz": [
+        40.5,
+        32.245,
+        1.32
+      ],
+      "support": "shelf_or_wall",
+      "difficulty": "hard"
+    },
+    {
+      "id": "korean_fire_extinguisher_01_0295",
+      "category": "fire_extinguisher",
+      "label_zh": "灭火器",
+      "zone": "east_avenue",
+      "xyz": [
+        43.64,
+        32.5,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "security_camera_01_0298",
+      "category": "security_camera",
+      "label_zh": "安防摄像头",
+      "zone": "west_avenue",
+      "xyz": [
+        16.0,
+        36.74,
+        2.52
+      ],
+      "support": "shelf_or_wall",
+      "difficulty": "hard"
+    },
+    {
+      "id": "security_camera_01_0300",
+      "category": "security_camera",
+      "label_zh": "安防摄像头",
+      "zone": "mailroom_hub",
+      "xyz": [
+        44.0,
+        36.74,
+        2.52
+      ],
+      "support": "shelf_or_wall",
+      "difficulty": "hard"
+    },
+    {
+      "id": "lobby_clock_face",
+      "category": "wall_clock",
+      "label_zh": "挂钟",
+      "zone": "grand_reception",
+      "xyz": [
+        8.2,
+        13.32,
+        2.02
+      ],
+      "support": "wall",
+      "difficulty": "medium"
+    },
+    {
+      "id": "ceramic_vase_03_0370",
+      "category": "vase",
+      "label_zh": "花瓶",
+      "zone": "grand_reception",
+      "xyz": [
+        11.02,
+        4.82,
+        1.12
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "clipboard_0372",
+      "category": "clipboard",
+      "label_zh": "文件夹",
+      "zone": "grand_reception",
+      "xyz": [
+        8.2,
+        4.72,
+        1.12
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "tea_set_01_0399",
+      "category": "tea_set",
+      "label_zh": "茶具",
+      "zone": "grand_reception",
+      "xyz": [
+        5.05,
+        9.82,
+        0.42
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "book_encyclopedia_set_01_0400",
+      "category": "book_set",
+      "label_zh": "书籍",
+      "zone": "grand_reception",
+      "xyz": [
+        4.46,
+        9.78,
+        0.42
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "ceramic_vase_02_0404",
+      "category": "vase",
+      "label_zh": "花瓶",
+      "zone": "grand_reception",
+      "xyz": [
+        6.55,
+        10.05,
+        0.51
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_0488",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "horizon_boardroom",
+      "xyz": [
+        23.758,
+        5.58,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_0510",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "horizon_boardroom",
+      "xyz": [
+        24.919,
+        6.82,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_0518",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "horizon_boardroom",
+      "xyz": [
+        26.081,
+        5.58,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_0540",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "horizon_boardroom",
+      "xyz": [
+        27.242,
+        6.82,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "ceramic_vase_02_0559",
+      "category": "vase",
+      "label_zh": "花瓶",
+      "zone": "horizon_boardroom",
+      "xyz": [
+        23.4,
+        0.56,
+        0.65
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "vintage_electric_kettle_0560",
+      "category": "kettle",
+      "label_zh": "电热水壶",
+      "zone": "horizon_boardroom",
+      "xyz": [
+        26.2,
+        0.56,
+        0.65
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "tea_set_01_0562",
+      "category": "tea_set",
+      "label_zh": "茶具",
+      "zone": "horizon_boardroom",
+      "xyz": [
+        27.4,
+        0.56,
+        0.65
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_0648",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "atlas_meeting",
+      "xyz": [
+        34.523,
+        3.13,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_0670",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "atlas_meeting",
+      "xyz": [
+        35.4,
+        3.87,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_0678",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "atlas_meeting",
+      "xyz": [
+        36.277,
+        3.13,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_0695",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "nova_meeting",
+      "xyz": [
+        35.123,
+        9.23,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_0717",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "nova_meeting",
+      "xyz": [
+        36.0,
+        9.97,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_0725",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "nova_meeting",
+      "xyz": [
+        36.877,
+        9.23,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_0835",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "robotics_showroom",
+      "xyz": [
+        51.25,
+        5.95,
+        1.02
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "ceramic_vase_03_0849",
+      "category": "vase",
+      "label_zh": "花瓶",
+      "zone": "robotics_showroom",
+      "xyz": [
+        52.85,
+        12.1,
+        0.49
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "tool_cart_0868",
+      "category": "tool_cart",
+      "label_zh": "移动工具车",
+      "zone": "robotics_showroom",
+      "xyz": [
+        59.15,
+        6.4,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "metal_tool_chest_0869",
+      "category": "tool_chest",
+      "label_zh": "工具柜",
+      "zone": "robotics_showroom",
+      "xyz": [
+        59.22,
+        7.9,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "vintage_electric_kettle_1001",
+      "category": "kettle",
+      "label_zh": "电热水壶",
+      "zone": "cafe_pantry",
+      "xyz": [
+        0.92,
+        26.02,
+        1.0
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "tea_set_01_1003",
+      "category": "tea_set",
+      "label_zh": "茶具",
+      "zone": "cafe_pantry",
+      "xyz": [
+        0.9,
+        26.68,
+        1.0
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "ceramic_vase_02_1004",
+      "category": "vase",
+      "label_zh": "花瓶",
+      "zone": "cafe_pantry",
+      "xyz": [
+        0.88,
+        27.55,
+        1.0
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "CoffeeCart_01_1041",
+      "category": "coffee_cart",
+      "label_zh": "咖啡餐车",
+      "zone": "cafe_pantry",
+      "xyz": [
+        3.6,
+        31.55,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "standing_chalkboard_01_1044",
+      "category": "chalkboard",
+      "label_zh": "黑板立牌",
+      "zone": "cafe_pantry",
+      "xyz": [
+        6.2,
+        18.4,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "WetFloorSign_01_1050",
+      "category": "wet_floor_sign",
+      "label_zh": "小心地滑牌",
+      "zone": "cafe_pantry",
+      "xyz": [
+        15.1,
+        22.2,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "ceramic_vase_01_1052",
+      "category": "vase",
+      "label_zh": "花瓶",
+      "zone": "cafe_pantry",
+      "xyz": [
+        15.45,
+        28.0,
+        0.6
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "tea_set_01_1056",
+      "category": "tea_set",
+      "label_zh": "茶具",
+      "zone": "cafe_pantry",
+      "xyz": [
+        6.8,
+        20.8,
+        0.755
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "tea_set_01_1060",
+      "category": "tea_set",
+      "label_zh": "茶具",
+      "zone": "cafe_pantry",
+      "xyz": [
+        9.8,
+        20.3,
+        0.755
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "tea_set_01_1064",
+      "category": "tea_set",
+      "label_zh": "茶具",
+      "zone": "cafe_pantry",
+      "xyz": [
+        13.0,
+        20.6,
+        0.755
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_1068",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "cafe_pantry",
+      "xyz": [
+        6.7,
+        27.66,
+        0.755
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_1073",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "cafe_pantry",
+      "xyz": [
+        11.7,
+        23.26,
+        0.755
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "tea_set_01_1078",
+      "category": "tea_set",
+      "label_zh": "茶具",
+      "zone": "cafe_pantry",
+      "xyz": [
+        6.8,
+        29.8,
+        0.755
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "tea_set_01_1082",
+      "category": "tea_set",
+      "label_zh": "茶具",
+      "zone": "cafe_pantry",
+      "xyz": [
+        9.8,
+        29.7,
+        0.755
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "tea_set_01_1086",
+      "category": "tea_set",
+      "label_zh": "茶具",
+      "zone": "cafe_pantry",
+      "xyz": [
+        13.0,
+        29.4,
+        0.755
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "stationery_supplies_1152",
+      "category": "stationery",
+      "label_zh": "文具",
+      "zone": "eng_bullpen",
+      "xyz": [
+        22.54,
+        20.7,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_1160",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "eng_bullpen",
+      "xyz": [
+        22.66,
+        21.54,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "desk_lamp_arm_01_1166",
+      "category": "desk_lamp",
+      "label_zh": "台灯",
+      "zone": "eng_bullpen",
+      "xyz": [
+        21.7,
+        21.44,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "plastic_thermos_1168",
+      "category": "thermos",
+      "label_zh": "保温杯",
+      "zone": "eng_bullpen",
+      "xyz": [
+        22.54,
+        21.72,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "clipboard_1184",
+      "category": "clipboard",
+      "label_zh": "文件夹",
+      "zone": "eng_bullpen",
+      "xyz": [
+        24.16,
+        20.68,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_1192",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "eng_bullpen",
+      "xyz": [
+        24.26,
+        21.54,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "stationery_supplies_1198",
+      "category": "stationery",
+      "label_zh": "文具",
+      "zone": "eng_bullpen",
+      "xyz": [
+        23.32,
+        21.46,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "vintage_stapler_1199",
+      "category": "stapler",
+      "label_zh": "订书机",
+      "zone": "eng_bullpen",
+      "xyz": [
+        24.12,
+        21.7,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_1239",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "eng_bullpen",
+      "xyz": [
+        29.66,
+        20.86,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "plastic_thermos_1248",
+      "category": "thermos",
+      "label_zh": "保温杯",
+      "zone": "eng_bullpen",
+      "xyz": [
+        29.56,
+        20.7,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "binder_notebook_1263",
+      "category": "notebook",
+      "label_zh": "活页本",
+      "zone": "eng_bullpen",
+      "xyz": [
+        28.72,
+        21.54,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "desk_lamp_arm_01_1264",
+      "category": "desk_lamp",
+      "label_zh": "台灯",
+      "zone": "eng_bullpen",
+      "xyz": [
+        28.66,
+        21.4,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_1273",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "eng_bullpen",
+      "xyz": [
+        31.26,
+        20.86,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "stationery_supplies_1280",
+      "category": "stationery",
+      "label_zh": "文具",
+      "zone": "eng_bullpen",
+      "xyz": [
+        31.14,
+        20.7,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "desk_lamp_arm_01_1295",
+      "category": "desk_lamp",
+      "label_zh": "台灯",
+      "zone": "eng_bullpen",
+      "xyz": [
+        30.3,
+        21.44,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "plastic_thermos_1297",
+      "category": "thermos",
+      "label_zh": "保温杯",
+      "zone": "eng_bullpen",
+      "xyz": [
+        31.14,
+        21.72,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "clipboard_1345",
+      "category": "clipboard",
+      "label_zh": "文件夹",
+      "zone": "eng_bullpen",
+      "xyz": [
+        36.56,
+        20.68,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_1353",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "eng_bullpen",
+      "xyz": [
+        36.66,
+        21.54,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "stationery_supplies_1359",
+      "category": "stationery",
+      "label_zh": "文具",
+      "zone": "eng_bullpen",
+      "xyz": [
+        35.72,
+        21.46,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "vintage_stapler_1360",
+      "category": "stapler",
+      "label_zh": "订书机",
+      "zone": "eng_bullpen",
+      "xyz": [
+        36.52,
+        21.7,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "plastic_thermos_1378",
+      "category": "thermos",
+      "label_zh": "保温杯",
+      "zone": "eng_bullpen",
+      "xyz": [
+        38.16,
+        20.7,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_1386",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "eng_bullpen",
+      "xyz": [
+        38.26,
+        21.54,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "binder_notebook_1392",
+      "category": "notebook",
+      "label_zh": "活页本",
+      "zone": "eng_bullpen",
+      "xyz": [
+        37.32,
+        21.54,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "desk_lamp_arm_01_1393",
+      "category": "desk_lamp",
+      "label_zh": "台灯",
+      "zone": "eng_bullpen",
+      "xyz": [
+        37.26,
+        21.4,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_1434",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "eng_bullpen",
+      "xyz": [
+        22.66,
+        28.46,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "stationery_supplies_1441",
+      "category": "stationery",
+      "label_zh": "文具",
+      "zone": "eng_bullpen",
+      "xyz": [
+        22.54,
+        28.3,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "desk_lamp_arm_01_1456",
+      "category": "desk_lamp",
+      "label_zh": "台灯",
+      "zone": "eng_bullpen",
+      "xyz": [
+        21.7,
+        29.04,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "plastic_thermos_1458",
+      "category": "thermos",
+      "label_zh": "保温杯",
+      "zone": "eng_bullpen",
+      "xyz": [
+        22.54,
+        29.32,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_1466",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "eng_bullpen",
+      "xyz": [
+        24.26,
+        28.46,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "clipboard_1473",
+      "category": "clipboard",
+      "label_zh": "文件夹",
+      "zone": "eng_bullpen",
+      "xyz": [
+        24.16,
+        28.28,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "stationery_supplies_1488",
+      "category": "stationery",
+      "label_zh": "文具",
+      "zone": "eng_bullpen",
+      "xyz": [
+        23.32,
+        29.06,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "vintage_stapler_1489",
+      "category": "stapler",
+      "label_zh": "订书机",
+      "zone": "eng_bullpen",
+      "xyz": [
+        24.12,
+        29.3,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "plastic_thermos_1539",
+      "category": "thermos",
+      "label_zh": "保温杯",
+      "zone": "eng_bullpen",
+      "xyz": [
+        29.56,
+        28.3,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_1547",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "eng_bullpen",
+      "xyz": [
+        29.66,
+        29.14,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "binder_notebook_1553",
+      "category": "notebook",
+      "label_zh": "活页本",
+      "zone": "eng_bullpen",
+      "xyz": [
+        28.72,
+        29.14,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "desk_lamp_arm_01_1554",
+      "category": "desk_lamp",
+      "label_zh": "台灯",
+      "zone": "eng_bullpen",
+      "xyz": [
+        28.66,
+        29.0,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "stationery_supplies_1571",
+      "category": "stationery",
+      "label_zh": "文具",
+      "zone": "eng_bullpen",
+      "xyz": [
+        31.14,
+        28.3,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_1579",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "eng_bullpen",
+      "xyz": [
+        31.26,
+        29.14,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "desk_lamp_arm_01_1585",
+      "category": "desk_lamp",
+      "label_zh": "台灯",
+      "zone": "eng_bullpen",
+      "xyz": [
+        30.3,
+        29.04,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "plastic_thermos_1587",
+      "category": "thermos",
+      "label_zh": "保温杯",
+      "zone": "eng_bullpen",
+      "xyz": [
+        31.14,
+        29.32,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_1627",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "eng_bullpen",
+      "xyz": [
+        36.66,
+        28.46,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "clipboard_1634",
+      "category": "clipboard",
+      "label_zh": "文件夹",
+      "zone": "eng_bullpen",
+      "xyz": [
+        36.56,
+        28.28,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "stationery_supplies_1649",
+      "category": "stationery",
+      "label_zh": "文具",
+      "zone": "eng_bullpen",
+      "xyz": [
+        35.72,
+        29.06,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "vintage_stapler_1650",
+      "category": "stapler",
+      "label_zh": "订书机",
+      "zone": "eng_bullpen",
+      "xyz": [
+        36.52,
+        29.3,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_1658",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "eng_bullpen",
+      "xyz": [
+        38.26,
+        28.46,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "plastic_thermos_1667",
+      "category": "thermos",
+      "label_zh": "保温杯",
+      "zone": "eng_bullpen",
+      "xyz": [
+        38.16,
+        28.3,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "binder_notebook_1682",
+      "category": "notebook",
+      "label_zh": "活页本",
+      "zone": "eng_bullpen",
+      "xyz": [
+        37.32,
+        29.14,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "desk_lamp_arm_01_1683",
+      "category": "desk_lamp",
+      "label_zh": "台灯",
+      "zone": "eng_bullpen",
+      "xyz": [
+        37.26,
+        29.0,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_1702",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "eng_bullpen",
+      "xyz": [
+        33.45,
+        25.05,
+        1.03
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "binder_notebook_1704",
+      "category": "notebook",
+      "label_zh": "活页本",
+      "zone": "eng_bullpen",
+      "xyz": [
+        34.25,
+        24.92,
+        1.03
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_1826",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "design_studio",
+      "xyz": [
+        48.75,
+        23.45,
+        0.9
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "industrial_microscope_1828",
+      "category": "microscope",
+      "label_zh": "显微镜",
+      "zone": "design_studio",
+      "xyz": [
+        49.45,
+        23.58,
+        0.9
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "screwdrivers_02_1829",
+      "category": "screwdrivers",
+      "label_zh": "螺丝刀",
+      "zone": "design_studio",
+      "xyz": [
+        49.85,
+        23.2,
+        0.9
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "desk_lamp_arm_01_1830",
+      "category": "desk_lamp",
+      "label_zh": "台灯",
+      "zone": "design_studio",
+      "xyz": [
+        48.35,
+        23.85,
+        0.9
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "plastic_thermos_1832",
+      "category": "thermos",
+      "label_zh": "保温杯",
+      "zone": "design_studio",
+      "xyz": [
+        51.15,
+        23.85,
+        0.9
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "metal_tool_chest_1841",
+      "category": "tool_chest",
+      "label_zh": "工具柜",
+      "zone": "design_studio",
+      "xyz": [
+        58.95,
+        24.4,
+        0.92
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "retro_multimeter_1842",
+      "category": "multimeter",
+      "label_zh": "万用表",
+      "zone": "design_studio",
+      "xyz": [
+        58.85,
+        23.45,
+        0.92
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "metal_toolbox_1844",
+      "category": "toolbox",
+      "label_zh": "手提工具箱",
+      "zone": "design_studio",
+      "xyz": [
+        58.9,
+        29.45,
+        0.92
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_1845",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "design_studio",
+      "xyz": [
+        58.85,
+        25.8,
+        0.92
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "desk_lamp_arm_01_1847",
+      "category": "desk_lamp",
+      "label_zh": "台灯",
+      "zone": "design_studio",
+      "xyz": [
+        59.15,
+        26.5,
+        0.92
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "power_box_01_1849",
+      "category": "power_box",
+      "label_zh": "配电箱",
+      "zone": "design_studio",
+      "xyz": [
+        59.56,
+        20.1,
+        1.48
+      ],
+      "support": "shelf_or_wall",
+      "difficulty": "hard"
+    },
+    {
+      "id": "korean_fire_extinguisher_01_1850",
+      "category": "fire_extinguisher",
+      "label_zh": "灭火器",
+      "zone": "design_studio",
+      "xyz": [
+        59.25,
+        18.6,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "tool_cart_1853",
+      "category": "tool_cart",
+      "label_zh": "移动工具车",
+      "zone": "design_studio",
+      "xyz": [
+        56.6,
+        21.2,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "industrial_storage_cart_1854",
+      "category": "storage_cart",
+      "label_zh": "物料推车",
+      "zone": "design_studio",
+      "xyz": [
+        46.6,
+        20.6,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "plastic_crate_02_1856",
+      "category": "plastic_crate",
+      "label_zh": "周转箱",
+      "zone": "design_studio",
+      "xyz": [
+        54.16,
+        18.55,
+        0.56
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "cardboard_box_01_1857",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "design_studio",
+      "xyz": [
+        54.62,
+        18.55,
+        1.12
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "plastic_crate_02_1859",
+      "category": "plastic_crate",
+      "label_zh": "周转箱",
+      "zone": "design_studio",
+      "xyz": [
+        56.56,
+        18.55,
+        0.56
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "cardboard_box_01_1860",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "design_studio",
+      "xyz": [
+        57.02,
+        18.55,
+        1.12
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_1864",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "design_studio",
+      "xyz": [
+        55.9,
+        28.25,
+        0.9
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "desk_lamp_arm_01_1866",
+      "category": "desk_lamp",
+      "label_zh": "台灯",
+      "zone": "design_studio",
+      "xyz": [
+        56.45,
+        28.55,
+        0.9
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "binder_notebook_1891",
+      "category": "notebook",
+      "label_zh": "活页本",
+      "zone": "design_studio",
+      "xyz": [
+        46.2,
+        31.1,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "stationery_supplies_1892",
+      "category": "stationery",
+      "label_zh": "文具",
+      "zone": "design_studio",
+      "xyz": [
+        47.2,
+        31.1,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "desk_lamp_arm_01_1989",
+      "category": "desk_lamp",
+      "label_zh": "台灯",
+      "zone": "ceo_suite",
+      "xyz": [
+        3.15,
+        45.82,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "book_encyclopedia_set_01_1994",
+      "category": "book_set",
+      "label_zh": "书籍",
+      "zone": "ceo_suite",
+      "xyz": [
+        5.38,
+        44.5,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "ceramic_vase_02_2005",
+      "category": "vase",
+      "label_zh": "花瓶",
+      "zone": "ceo_suite",
+      "xyz": [
+        2.4,
+        49.28,
+        0.65
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "vintage_electric_kettle_2006",
+      "category": "kettle",
+      "label_zh": "电热水壶",
+      "zone": "ceo_suite",
+      "xyz": [
+        5.95,
+        49.28,
+        0.65
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "tea_set_01_2011",
+      "category": "tea_set",
+      "label_zh": "茶具",
+      "zone": "ceo_suite",
+      "xyz": [
+        3.65,
+        39.8,
+        0.36
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "ceramic_vase_03_2014",
+      "category": "vase",
+      "label_zh": "花瓶",
+      "zone": "ceo_suite",
+      "xyz": [
+        5.45,
+        39.3,
+        0.5
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "book_encyclopedia_set_01_2018",
+      "category": "book_set",
+      "label_zh": "书籍",
+      "zone": "exec_library",
+      "xyz": [
+        10.2,
+        49.28,
+        0.56
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "book_encyclopedia_set_01_2020",
+      "category": "book_set",
+      "label_zh": "书籍",
+      "zone": "exec_library",
+      "xyz": [
+        10.2,
+        49.28,
+        1.08
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "book_encyclopedia_set_01_2023",
+      "category": "book_set",
+      "label_zh": "书籍",
+      "zone": "exec_library",
+      "xyz": [
+        11.4,
+        49.28,
+        0.56
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "book_encyclopedia_set_01_2025",
+      "category": "book_set",
+      "label_zh": "书籍",
+      "zone": "exec_library",
+      "xyz": [
+        11.4,
+        49.28,
+        1.08
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "book_encyclopedia_set_01_2028",
+      "category": "book_set",
+      "label_zh": "书籍",
+      "zone": "exec_library",
+      "xyz": [
+        12.6,
+        49.28,
+        0.56
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "book_encyclopedia_set_01_2030",
+      "category": "book_set",
+      "label_zh": "书籍",
+      "zone": "exec_library",
+      "xyz": [
+        12.6,
+        49.28,
+        1.08
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "book_encyclopedia_set_01_2033",
+      "category": "book_set",
+      "label_zh": "书籍",
+      "zone": "exec_library",
+      "xyz": [
+        13.8,
+        49.28,
+        0.56
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "book_encyclopedia_set_01_2035",
+      "category": "book_set",
+      "label_zh": "书籍",
+      "zone": "exec_library",
+      "xyz": [
+        13.8,
+        49.28,
+        1.08
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "desk_lamp_arm_01_2037",
+      "category": "desk_lamp",
+      "label_zh": "台灯",
+      "zone": "exec_library",
+      "xyz": [
+        11.5,
+        45.4,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "desk_lamp_arm_01_2045",
+      "category": "desk_lamp",
+      "label_zh": "台灯",
+      "zone": "exec_library",
+      "xyz": [
+        12.9,
+        45.4,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "power_box_01_2201",
+      "category": "power_box",
+      "label_zh": "配电箱",
+      "zone": "server_room",
+      "xyz": [
+        19.8,
+        40.5,
+        1.45
+      ],
+      "support": "shelf_or_wall",
+      "difficulty": "hard"
+    },
+    {
+      "id": "korean_fire_extinguisher_01_2202",
+      "category": "fire_extinguisher",
+      "label_zh": "灭火器",
+      "zone": "server_room",
+      "xyz": [
+        24.2,
+        39.55,
+        0.12
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "tool_cart_2205",
+      "category": "tool_cart",
+      "label_zh": "移动工具车",
+      "zone": "server_room",
+      "xyz": [
+        20.55,
+        47.2,
+        0.12
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "classic_laptop_2206",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "server_room",
+      "xyz": [
+        20.55,
+        47.2,
+        0.94
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "retro_multimeter_2208",
+      "category": "multimeter",
+      "label_zh": "万用表",
+      "zone": "server_room",
+      "xyz": [
+        20.55,
+        47.55,
+        0.94
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "plastic_thermos_2307",
+      "category": "thermos",
+      "label_zh": "保温杯",
+      "zone": "it_noc",
+      "xyz": [
+        34.35,
+        45.24,
+        0.8
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "clipboard_2308",
+      "category": "clipboard",
+      "label_zh": "文件夹",
+      "zone": "it_noc",
+      "xyz": [
+        38.75,
+        45.22,
+        0.8
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "binder_notebook_2380",
+      "category": "notebook",
+      "label_zh": "活页本",
+      "zone": "mailroom_hub",
+      "xyz": [
+        50.72,
+        45.82,
+        0.89
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "stationery_supplies_2381",
+      "category": "stationery",
+      "label_zh": "文具",
+      "zone": "mailroom_hub",
+      "xyz": [
+        51.2,
+        45.75,
+        0.89
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "desk_lamp_arm_01_2382",
+      "category": "desk_lamp",
+      "label_zh": "台灯",
+      "zone": "mailroom_hub",
+      "xyz": [
+        48.62,
+        46.18,
+        0.89
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "classic_laptop_2387",
+      "category": "laptop",
+      "label_zh": "笔记本电脑",
+      "zone": "mailroom_hub",
+      "xyz": [
+        54.5,
+        41.7,
+        0.82
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "cardboard_box_01_2389",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        55.5,
+        41.8,
+        0.82
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "plastic_crate_02_2390",
+      "category": "plastic_crate",
+      "label_zh": "周转箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        56.05,
+        42.45,
+        0.82
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "clipboard_2391",
+      "category": "clipboard",
+      "label_zh": "文件夹",
+      "zone": "mailroom_hub",
+      "xyz": [
+        55.05,
+        42.55,
+        0.82
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "vintage_stapler_2392",
+      "category": "stapler",
+      "label_zh": "订书机",
+      "zone": "mailroom_hub",
+      "xyz": [
+        54.95,
+        41.55,
+        0.82
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "hand_truck_2393",
+      "category": "hand_truck",
+      "label_zh": "手推车",
+      "zone": "mailroom_hub",
+      "xyz": [
+        50.2,
+        48.95,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "korean_fire_extinguisher_01_2394",
+      "category": "fire_extinguisher",
+      "label_zh": "灭火器",
+      "zone": "mailroom_hub",
+      "xyz": [
+        49.0,
+        49.25,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "cardboard_box_01_2397",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        58.95,
+        45.3,
+        0.86
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "cardboard_box_01_2398",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        58.95,
+        46.5,
+        0.86
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "cardboard_box_01_2404",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        51.62,
+        49.22,
+        0.14
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "cardboard_box_01_2405",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        52.32,
+        49.22,
+        0.14
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "cardboard_box_01_2406",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        51.62,
+        49.22,
+        0.68
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "cardboard_box_01_2407",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        52.32,
+        49.22,
+        0.68
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "cardboard_box_01_2408",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        51.62,
+        49.22,
+        1.24
+      ],
+      "support": "shelf_or_wall",
+      "difficulty": "hard"
+    },
+    {
+      "id": "cardboard_box_01_2409",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        52.32,
+        49.22,
+        1.24
+      ],
+      "support": "shelf_or_wall",
+      "difficulty": "hard"
+    },
+    {
+      "id": "cardboard_box_01_2411",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        54.12,
+        49.22,
+        0.14
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "cardboard_box_01_2412",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        54.82,
+        49.22,
+        0.14
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "cardboard_box_01_2413",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        54.12,
+        49.22,
+        0.68
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "cardboard_box_01_2414",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        54.82,
+        49.22,
+        0.68
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "cardboard_box_01_2415",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        54.12,
+        49.22,
+        1.24
+      ],
+      "support": "shelf_or_wall",
+      "difficulty": "hard"
+    },
+    {
+      "id": "cardboard_box_01_2416",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        54.82,
+        49.22,
+        1.24
+      ],
+      "support": "shelf_or_wall",
+      "difficulty": "hard"
+    },
+    {
+      "id": "cardboard_box_01_2418",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        56.62,
+        49.22,
+        0.14
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "cardboard_box_01_2419",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        57.32,
+        49.22,
+        0.14
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "cardboard_box_01_2420",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        56.62,
+        49.22,
+        0.68
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "cardboard_box_01_2421",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        57.32,
+        49.22,
+        0.68
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "cardboard_box_01_2422",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        56.62,
+        49.22,
+        1.24
+      ],
+      "support": "shelf_or_wall",
+      "difficulty": "hard"
+    },
+    {
+      "id": "cardboard_box_01_2423",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        57.32,
+        49.22,
+        1.24
+      ],
+      "support": "shelf_or_wall",
+      "difficulty": "hard"
+    },
+    {
+      "id": "tool_cart_2424",
+      "category": "tool_cart",
+      "label_zh": "移动工具车",
+      "zone": "mailroom_hub",
+      "xyz": [
+        55.6,
+        38.6,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "cardboard_box_01_2425",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        55.6,
+        38.6,
+        0.84
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "industrial_storage_cart_2426",
+      "category": "storage_cart",
+      "label_zh": "物料推车",
+      "zone": "mailroom_hub",
+      "xyz": [
+        54.4,
+        45.6,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "plastic_crate_02_2427",
+      "category": "plastic_crate",
+      "label_zh": "周转箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        54.15,
+        45.6,
+        0.72
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "plastic_crate_02_2428",
+      "category": "plastic_crate",
+      "label_zh": "周转箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        54.72,
+        45.6,
+        0.72
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "cardboard_box_01_2429",
+      "category": "parcel_box",
+      "label_zh": "快递纸箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        54.42,
+        45.6,
+        1.15
+      ],
+      "support": "shelf_or_wall",
+      "difficulty": "hard"
+    },
+    {
+      "id": "noc_wall_clock_face",
+      "category": "wall_clock",
+      "label_zh": "挂钟",
+      "zone": "mailroom_hub",
+      "xyz": [
+        50.0,
+        49.63,
+        2.08
+      ],
+      "support": "wall",
+      "difficulty": "medium"
+    },
+    {
+      "id": "first_aid_1",
+      "category": "first_aid_kit",
+      "label_zh": "急救箱",
+      "zone": "cafe_pantry",
+      "xyz": [
+        1.22,
+        29.15,
+        1.0
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "first_aid_2",
+      "category": "first_aid_kit",
+      "label_zh": "急救箱",
+      "zone": "design_studio",
+      "xyz": [
+        59.56,
+        20.85,
+        1.48
+      ],
+      "support": "shelf_or_wall",
+      "difficulty": "hard"
+    },
+    {
+      "id": "first_aid_3",
+      "category": "first_aid_kit",
+      "label_zh": "急救箱",
+      "zone": "mailroom_hub",
+      "xyz": [
+        54.25,
+        42.82,
+        0.82
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "traffic_cone_1",
+      "category": "traffic_cone",
+      "label_zh": "安全锥桶",
+      "zone": "cafe_pantry",
+      "xyz": [
+        14.55,
+        21.55,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "traffic_cone_2",
+      "category": "traffic_cone",
+      "label_zh": "安全锥桶",
+      "zone": "cafe_pantry",
+      "xyz": [
+        15.4,
+        21.25,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "traffic_cone_3",
+      "category": "traffic_cone",
+      "label_zh": "安全锥桶",
+      "zone": "north_boulevard",
+      "xyz": [
+        22.65,
+        35.65,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "traffic_cone_4",
+      "category": "traffic_cone",
+      "label_zh": "安全锥桶",
+      "zone": "design_studio",
+      "xyz": [
+        47.55,
+        21.85,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "hard_hat_1",
+      "category": "hard_hat",
+      "label_zh": "安全帽",
+      "zone": "robotics_showroom",
+      "xyz": [
+        59.15,
+        6.4,
+        0.86
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "hard_hat_2",
+      "category": "hard_hat",
+      "label_zh": "安全帽",
+      "zone": "design_studio",
+      "xyz": [
+        50.9,
+        23.05,
+        0.9
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "backpack_1",
+      "category": "backpack",
+      "label_zh": "双肩包",
+      "zone": "grand_reception",
+      "xyz": [
+        6.02,
+        9.72,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "medium"
+    },
+    {
+      "id": "backpack_2",
+      "category": "backpack",
+      "label_zh": "双肩包",
+      "zone": "cafe_pantry",
+      "xyz": [
+        11.15,
+        20.05,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "medium"
+    },
+    {
+      "id": "backpack_3",
+      "category": "backpack",
+      "label_zh": "双肩包",
+      "zone": "eng_bullpen",
+      "xyz": [
+        29.02,
+        31.35,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "medium"
+    },
+    {
+      "id": "backpack_4",
+      "category": "backpack",
+      "label_zh": "双肩包",
+      "zone": "exec_library",
+      "xyz": [
+        10.75,
+        38.75,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "medium"
+    },
+    {
+      "id": "cable_reel_1",
+      "category": "cable_reel",
+      "label_zh": "绕线盘",
+      "zone": "server_room",
+      "xyz": [
+        20.65,
+        40.65,
+        0.12
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "cable_reel_2",
+      "category": "cable_reel",
+      "label_zh": "绕线盘",
+      "zone": "design_studio",
+      "xyz": [
+        57.75,
+        23.15,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "waste_bin_1",
+      "category": "waste_bin",
+      "label_zh": "垃圾桶",
+      "zone": "grand_reception",
+      "xyz": [
+        7.02,
+        4.78,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "medium"
+    },
+    {
+      "id": "waste_bin_2",
+      "category": "waste_bin",
+      "label_zh": "垃圾桶",
+      "zone": "cafe_pantry",
+      "xyz": [
+        1.85,
+        20.15,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "medium"
+    },
+    {
+      "id": "waste_bin_3",
+      "category": "waste_bin",
+      "label_zh": "垃圾桶",
+      "zone": "eng_bullpen",
+      "xyz": [
+        20.9,
+        21.2,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "medium"
+    },
+    {
+      "id": "waste_bin_4",
+      "category": "waste_bin",
+      "label_zh": "垃圾桶",
+      "zone": "eng_bullpen",
+      "xyz": [
+        39.1,
+        28.8,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "medium"
+    },
+    {
+      "id": "waste_bin_5",
+      "category": "waste_bin",
+      "label_zh": "垃圾桶",
+      "zone": "horizon_boardroom",
+      "xyz": [
+        20.6,
+        12.6,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "medium"
+    },
+    {
+      "id": "waste_bin_6",
+      "category": "waste_bin",
+      "label_zh": "垃圾桶",
+      "zone": "design_studio",
+      "xyz": [
+        57.75,
+        28.1,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "medium"
+    },
+    {
+      "id": "korean_fire_extinguisher_01_2821",
+      "category": "fire_extinguisher",
+      "label_zh": "灭火器",
+      "zone": "grand_reception",
+      "xyz": [
+        15.35,
+        12.65,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "korean_fire_extinguisher_01_2824",
+      "category": "fire_extinguisher",
+      "label_zh": "灭火器",
+      "zone": "cafe_pantry",
+      "xyz": [
+        1.25,
+        18.05,
+        0.0
+      ],
+      "support": "floor",
+      "difficulty": "easy"
+    },
+    {
+      "id": "plastic_thermos_2827",
+      "category": "thermos",
+      "label_zh": "保温杯",
+      "zone": "horizon_boardroom",
+      "xyz": [
+        24.75,
+        6.15,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    },
+    {
+      "id": "clipboard_2828",
+      "category": "clipboard",
+      "label_zh": "文件夹",
+      "zone": "horizon_boardroom",
+      "xyz": [
+        25.95,
+        6.35,
+        0.76
+      ],
+      "support": "tabletop",
+      "difficulty": "medium"
+    }
+  ],
   "recommended_tours": {
     "grand_office_tour_return_home": {
       "loop_mode": "return_home",

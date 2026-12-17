@@ -522,6 +522,115 @@ def _build_pastry_platter(out_dir: Path) -> dict[str, Any]:
     return {"pastry": m_pastry.write_obj(out_dir / "cafe_pastries.obj")}
 
 
+def _build_first_aid_kit(out_dir: Path) -> dict[str, Any]:
+    """Wall/bench medical first-aid kit box facing -Y, grounded at Z=0."""
+    m_body = MeshBuilder()
+    m_cross = MeshBuilder()
+    m_body.add_rounded_box(0.0, 0.0, 0.13, 0.16, 0.06, 0.13, bevel=0.016, n_seg=2)
+    m_body.add_curved_tube([(-0.05, 0.0, 0.26), (-0.04, 0.0, 0.29), (0.04, 0.0, 0.29), (0.05, 0.0, 0.26)], 0.011, 8)
+    # Raised crisp white cross emblem on both -Y and +Y faces so visible from either side
+    for sy in (-0.062, 0.062):
+        m_cross.add_rounded_box(0.0, sy, 0.13, 0.022, 0.008, 0.066, bevel=0.003, n_seg=1)
+        m_cross.add_rounded_box(0.0, sy, 0.13, 0.066, 0.008, 0.022, bevel=0.003, n_seg=1)
+    return {
+        "body": m_body.write_obj(out_dir / "first_aid_body.obj"),
+        "cross": m_cross.write_obj(out_dir / "first_aid_cross.obj"),
+    }
+
+
+def _build_traffic_cone(out_dir: Path) -> dict[str, Any]:
+    """Weighted-base safety traffic cone (0.58m tall) with raised white reflective bands."""
+    m_body = MeshBuilder()
+    m_stripe = MeshBuilder()
+    m_body.add_rounded_box(0.0, 0.0, 0.022, 0.165, 0.165, 0.022, bevel=0.008, n_seg=1)
+    m_body.add_cylinder((0.0, 0.0, 0.040), (0.0, 0.0, 0.575), 0.125, 0.030, n_seg=24)
+    m_stripe.add_cylinder((0.0, 0.0, 0.24), (0.0, 0.0, 0.32), 0.094, 0.080, n_seg=24, caps=False)
+    m_stripe.add_cylinder((0.0, 0.0, 0.40), (0.0, 0.0, 0.46), 0.066, 0.055, n_seg=24, caps=False)
+    return {
+        "body": m_body.write_obj(out_dir / "traffic_cone_body.obj"),
+        "stripe": m_stripe.write_obj(out_dir / "traffic_cone_stripe.obj"),
+    }
+
+
+def _build_hard_hat(out_dir: Path) -> dict[str, Any]:
+    """Sculpted safety hard hat helmet facing +X, grounded at Z=0."""
+    m_shell = MeshBuilder()
+    n_lat, n_lon = 10, 24
+    pts = np.zeros((n_lat + 1, n_lon + 1, 3), dtype=np.float64)
+    for i in range(n_lat + 1):
+        phi = (0.5 * math.pi) * (i / n_lat)
+        cp, sp = math.cos(phi), math.sin(phi)
+        for j in range(n_lon + 1):
+            th = 2.0 * math.pi * (j / n_lon)
+            ct, st = math.cos(th), math.sin(th)
+            brim = 1.0 + (0.28 * max(0.0, ct) if i <= 1 else 0.0)
+            flare = 1.12 if i == 0 else 1.0
+            rx = 0.125 * cp * flare * brim
+            ry = 0.105 * cp * flare
+            rz = 0.145 * sp + (0.012 if abs(st) < 0.16 and phi > 0.35 else 0.0)
+            pts[i, j] = (rx * ct, ry * st, max(0.0, rz))
+    m_shell.add_grid(pts)
+    return {"shell": m_shell.write_obj(out_dir / "hard_hat_shell.obj")}
+
+
+def _build_backpack(out_dir: Path) -> dict[str, Any]:
+    """Upright commuter backpack grounded at Z=0, front pocket facing +X."""
+    m_body = MeshBuilder()
+    m_trim = MeshBuilder()
+    m_body.add_rounded_box(0.0, 0.0, 0.215, 0.095, 0.155, 0.215, bevel=0.055, n_seg=3)
+    m_body.add_rounded_box(0.095, 0.0, 0.145, 0.036, 0.120, 0.115, bevel=0.024, n_seg=2)
+    m_trim.add_curved_tube([(-0.02, -0.045, 0.425), (-0.02, 0.0, 0.468), (-0.02, 0.045, 0.425)], 0.012, 8)
+    for sy in (-0.075, 0.075):
+        m_trim.add_curved_tube([(-0.075, sy, 0.385), (-0.125, sy, 0.24), (-0.095, sy, 0.05)], 0.018, 8)
+    m_trim.add_rounded_box(0.115, 0.0, 0.22, 0.014, 0.088, 0.010, bevel=0.004, n_seg=1)
+    return {
+        "body": m_body.write_obj(out_dir / "backpack_body.obj"),
+        "trim": m_trim.write_obj(out_dir / "backpack_trim.obj"),
+    }
+
+
+def _build_cable_reel(out_dir: Path) -> dict[str, Any]:
+    """Industrial orange/steel extension cord reel drum grounded at Z=0."""
+    m_drum = MeshBuilder()
+    m_frame = MeshBuilder()
+    for sx in (-0.085, 0.085):
+        m_drum.add_cylinder((sx - 0.012, 0.0, 0.205), (sx + 0.012, 0.0, 0.205), 0.16, 0.16, n_seg=24)
+    m_frame.add_cylinder((-0.075, 0.0, 0.205), (0.075, 0.0, 0.205), 0.125, 0.125, n_seg=24)
+    m_frame.add_curved_tube(
+        [(0.0, -0.145, 0.016), (0.0, -0.175, 0.09), (0.0, -0.145, 0.29),
+         (0.0, -0.055, 0.395), (0.0, 0.055, 0.395), (0.0, 0.145, 0.29),
+         (0.0, 0.175, 0.09), (0.0, 0.145, 0.016), (0.0, -0.145, 0.016)],
+        radius=0.014,
+        n_ring=8,
+    )
+    return {
+        "drum": m_drum.write_obj(out_dir / "cable_reel_drum.obj"),
+        "frame": m_frame.write_obj(out_dir / "cable_reel_frame.obj"),
+    }
+
+
+def _build_wall_clock_face(out_dir: Path) -> dict[str, Any]:
+    """Circular analog clock dial disc (r=0.195m) + aluminum bezel rim (r=0.215m) facing -Y."""
+    mb = MeshBuilder()
+    mr = MeshBuilder()
+    segs = 40
+    mb.verts.append((0.0, 0.0, 0.0))
+    mb.uvs.append((0.5, 0.5))
+    for i in range(segs):
+        a = 2.0 * math.pi * (i / segs)
+        x, z = 0.195 * math.cos(a), 0.195 * math.sin(a)
+        mb.verts.append((x, 0.0, z))
+        mb.uvs.append((0.5 + 0.5 * math.cos(a), 0.5 + 0.5 * math.sin(a)))
+    for i in range(segs):
+        nxt = 1 + ((i + 1) % segs)
+        mb.tris.append((0, 1 + i, nxt))
+    mr.add_cylinder((0.0, 0.004, 0.0), (0.0, 0.044, 0.0), 0.215, 0.215, n_seg=40)
+    return {
+        "face": mb.write_obj(out_dir / "wall_clock_face.obj"),
+        "rim": mr.write_obj(out_dir / "wall_clock_rim.obj"),
+    }
+
+
 def build_all_custom_meshes(out_dir: Path = CUSTOM_MESH_DIR) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     return {
@@ -533,6 +642,12 @@ def build_all_custom_meshes(out_dir: Path = CUSTOM_MESH_DIR) -> dict[str, Any]:
         "quadruped_exhibit": _build_quadruped_exhibit(out_dir),
         "server_rack_42u": _build_server_rack_42u(out_dir),
         "pastry_platter": _build_pastry_platter(out_dir),
+        "first_aid_kit": _build_first_aid_kit(out_dir),
+        "traffic_cone": _build_traffic_cone(out_dir),
+        "hard_hat": _build_hard_hat(out_dir),
+        "backpack": _build_backpack(out_dir),
+        "cable_reel": _build_cable_reel(out_dir),
+        "wall_clock_face": _build_wall_clock_face(out_dir),
     }
 
 
