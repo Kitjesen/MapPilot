@@ -10,6 +10,7 @@ import uuid
 from bisect import bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -1114,16 +1115,19 @@ class OnlineSceneMemory:
         *,
         room: str = "",
         summary: str = "",
+        source: str = "user_note",
         ts: float | None = None,
         snapshot_id: str = "",
     ) -> dict[str, Any]:
-        """Store an operator-named spot in the persistent place forest without adding a landmark."""
+        """Store a named spot in the persistent place forest without adding a landmark."""
         eff_ts = float(ts if ts is not None else time.time())
         node = self._places.remember_spot(
             name,
             (float(xyz[0]), float(xyz[1])),
             room_label=room or "unknown",
+            center_z=float(xyz[2]),
             summary=summary,
+            source=source,
             ts=eff_ts,
             snapshot_id=snapshot_id,
         )
@@ -1135,6 +1139,107 @@ class OnlineSceneMemory:
                     pids.append(node.parent_place_id)
                 self._history.save_places(map_id, epoch, [self._places._nodes[p].to_row() for p in pids])
         return node.to_dict()
+
+    def seed_layout_metadata(
+        self,
+        meta: Mapping[str, Any] | str | Path,
+        *,
+        ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Seed level-1 room zones, level-2 POIs, and tour edges from layout_metadata.json."""
+        data = json.loads(Path(meta).read_text(encoding="utf-8")) if isinstance(meta, (str, Path)) else dict(meta)
+        eff_ts = float(ts if ts is not None else time.time())
+        pois = data.get("pois") or {}
+        zone_buckets: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
+        for poi_key, info in pois.items():
+            if not isinstance(info, Mapping):
+                continue
+            zone = str(info.get("zone") or poi_key)
+            zone_buckets.setdefault(zone, []).append((str(poi_key), info))
+
+        zone_nodes: dict[str, Any] = {}
+        poi_to_zone: dict[str, str] = {}
+        touched_ids: set[str] = set()
+        for zone, items in zone_buckets.items():
+            xs = [float(info["xyz"][0]) for _, info in items]
+            ys = [float(info["xyz"][1]) for _, info in items]
+            zs = [float(info["xyz"][2]) for _, info in items]
+            canon = _canonical_room(zone)
+            zone_low = zone.strip().lower()
+            if canon == zone_low:
+                z_rooms, _ = _room_terms(zone)
+                if z_rooms:
+                    canon = next(iter(sorted(z_rooms)))
+                else:
+                    for poi_key, info in items:
+                        lbl = str(info.get("label") or poi_key)
+                        p_rooms, _ = _room_terms(f"{poi_key} {lbl}")
+                        if p_rooms:
+                            canon = next(iter(sorted(p_rooms)))
+                            break
+            znode = self._places.upsert_zone(
+                canon,
+                (sum(xs) / len(xs), sum(ys) / len(ys)),
+                [str(info.get("label") or pk) for pk, info in items],
+                ts=eff_ts,
+                center_z=sum(zs) / len(zs),
+                radius_m=4.5,
+                summary=zone,
+                source="map_poi",
+                link_last=False,
+            )
+            zone_nodes[zone] = znode
+            touched_ids.add(znode.place_id)
+            for poi_key, _info in items:
+                poi_to_zone[poi_key] = znode.place_id
+
+        poi_count = 0
+        for zone, items in zone_buckets.items():
+            znode = zone_nodes[zone]
+            for poi_key, info in items:
+                x, y, z = (float(v) for v in info["xyz"][:3])
+                label = str(info.get("label") or poi_key).strip()
+                spot = self._places.remember_spot(
+                    label,
+                    (x, y),
+                    room_label=znode.room_label,
+                    center_z=z,
+                    summary=f"{poi_key} ({zone})",
+                    source="map_poi",
+                    ts=eff_ts,
+                )
+                spot.parent_place_id = znode.place_id
+                touched_ids.add(spot.place_id)
+                poi_count += 1
+
+        edge_count = 0
+        tours = data.get("recommended_tours") or {}
+        for tour in tours.values():
+            if not isinstance(tour, Mapping):
+                continue
+            seq = [
+                poi_to_zone[str(wp.get("poi") or "")]
+                for wp in (tour.get("waypoints") or ())
+                if isinstance(wp, Mapping) and str(wp.get("poi") or "") in poi_to_zone
+            ]
+            for a_id, b_id in pairwise(seq):
+                if self._places.link_zones(a_id, b_id):
+                    edge_count += 1
+
+        if self._history is not None and self._map_context and touched_ids:
+            _, map_id, epoch = self._map_context
+            if map_id and epoch > 0:
+                self._history.save_places(
+                    map_id,
+                    epoch,
+                    [self._places._nodes[pid].to_row() for pid in touched_ids if pid in self._places._nodes],
+                )
+        return {
+            "world_id": str(data.get("id") or ""),
+            "zones": len(zone_nodes),
+            "pois": poi_count,
+            "edges": edge_count,
+        }
 
     def query_places(
         self,

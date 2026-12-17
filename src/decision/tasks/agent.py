@@ -256,6 +256,14 @@ _PLANNER_HANDLER_TOOLS.extend([
         ),
         "parameters": {"type": "object", "properties": {
             "destination": {"type": "string", "minLength": 1, "description": "Destination place, room, or object phrase."},
+            "destinations": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional multi-stop sequence for continuous waypoint guide tours.",
+            },
+            "loop_mode": {"type": "string", "enum": ["once", "loop", "ping_pong", "return_home"], "default": "once"},
+            "failure_policy": {"type": "string", "enum": ["stop", "skip", "retry"], "default": "skip"},
+            "optimize_order": {"type": "boolean", "default": False},
             "mode": {"type": "string", "enum": ["escort", "direct"], "default": "escort"},
             "narration": {"type": "boolean", "default": True},
             "snapshot_id": {"type": "string", "description": "Optional prior snapshot anchoring the object/place."},

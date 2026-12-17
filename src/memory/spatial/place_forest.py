@@ -10,8 +10,8 @@ from dataclasses import dataclass
 from typing import Any
 
 _ROOM_SYNONYMS: dict[str, tuple[str, ...]] = {
-    "kitchen": ("kitchen", "厨房", "茶水间"),
-    "office": ("office", "办公室", "工位", "办公区"),
+    "kitchen": ("kitchen", "厨房", "茶水间", "咖啡茶水间", "咖啡吧台", "cafe_pantry", "cafe"),
+    "office": ("office", "办公室", "工位", "办公区", "研发办公区", "研发工位", "eng_bullpen", "bullpen"),
     "living_room": ("living_room", "living room", "客厅", "休息室", "会客厅"),
     "bedroom": ("bedroom", "卧室", "睡房"),
     "bathroom": ("bathroom", "restroom", "toilet", "卫生间", "洗手间", "厕所"),
@@ -19,9 +19,20 @@ _ROOM_SYNONYMS: dict[str, tuple[str, ...]] = {
     "charging_bay": ("charging_bay", "charging bay", "charging", "充电区", "充电桩"),
     "loading_dock": ("loading_dock", "loading dock", "装卸区", "装货区"),
     "qc_lab": ("qc_lab", "lab", "质检室", "实验室"),
-    "electrical_room": ("electrical_room", "server_room", "配电室", "机房"),
+    "electrical_room": ("electrical_room", "配电室"),
+    "server_room": ("server_room", "data_center", "server_aisle", "机房", "机房巡检道"),
     "warehouse_racks": ("warehouse_racks", "storage", "仓库", "货架区"),
-    "corridor": ("corridor", "hallway", "走廊", "过道"),
+    "corridor": ("corridor", "hallway", "north_boulevard", "boulevard", "走廊", "过道", "机房坡道口"),
+    "reception": ("reception", "grand_reception", "lobby", "前台", "大堂", "前台广场", "大堂充电位"),
+    "meeting_room": (
+        "meeting_room", "boardroom", "conference", "horizon_boardroom", "nova_meeting",
+        "会议室", "天际会议室", "新星会议室",
+    ),
+    "showroom": ("showroom", "robotics_showroom", "exhibition", "展厅", "机器人展厅", "展厅快充区"),
+    "design_studio": ("design_studio", "hardware_studio", "studio", "硬件设计坊", "原型坊", "设计坊"),
+    "noc": ("noc", "it_noc", "ops", "运维指挥室", "指挥室"),
+    "mailroom": ("mailroom", "hr_mailroom", "print_room", "文印室", "收发室", "文印收发室"),
+    "library": ("library", "exec_library", "executive_wing", "reading_room", "阅览室", "静思阅览室"),
 }
 
 _ALIAS_TO_ROOM: dict[str, str] = {
@@ -57,6 +68,7 @@ class PlaceNode:
     room_label: str = "unknown"
     name: str = ""
     center_xy: tuple[float, float] = (0.0, 0.0)
+    center_z: float = 0.0
     radius_m: float = 2.5
     summary_text: str = ""
     labels: tuple[str, ...] = ()
@@ -75,6 +87,7 @@ class PlaceNode:
             "name": self.name,
             "center_x": float(self.center_xy[0]),
             "center_y": float(self.center_xy[1]),
+            "center_z": float(self.center_z),
             "radius_m": float(self.radius_m),
             "summary_text": self.summary_text,
             "labels": list(self.labels),
@@ -94,6 +107,7 @@ class PlaceNode:
             "name": self.name,
             "x": round(float(self.center_xy[0]), 3),
             "y": round(float(self.center_xy[1]), 3),
+            "z": round(float(self.center_z), 3),
             "radius_m": round(float(self.radius_m), 2),
             "summary_text": self.summary_text,
             "labels": list(self.labels),
@@ -125,6 +139,7 @@ class PlaceNode:
             room_label=str(row.get("room_label") or "unknown"),
             name=str(row.get("name") or ""),
             center_xy=(float(row.get("center_x", row.get("x", 0.0))), float(row.get("center_y", row.get("y", 0.0)))),
+            center_z=float(row.get("center_z", row.get("z", 0.0))),
             radius_m=float(row.get("radius_m", 2.5)),
             summary_text=str(row.get("summary_text") or ""),
             labels=tuple(str(x) for x in (raw_labels or ())),
@@ -179,6 +194,15 @@ class SemanticPlaceForest:
         if other is not None and a.place_id not in other.neighbors:
             other.neighbors = (*other.neighbors, a.place_id)
 
+    def link_zones(self, zone_id_a: str, zone_id_b: str) -> bool:
+        """Bidirectionally connect two existing place nodes without altering traversal history."""
+        node_a = self._nodes.get(zone_id_a)
+        if node_a is None or zone_id_b not in self._nodes or zone_id_a == zone_id_b:
+            return False
+        had_edge = zone_id_b in node_a.neighbors
+        self._link_neighbor(node_a, zone_id_b)
+        return not had_edge
+
     def upsert_zone(
         self,
         room_label: str,
@@ -187,11 +211,14 @@ class SemanticPlaceForest:
         *,
         ts: float,
         snapshot_id: str = "",
+        center_z: float = 0.0,
         radius_m: float = 2.5,
         summary: str = "",
+        source: str = "camera",
+        link_last: bool = True,
     ) -> PlaceNode:
         room = _canonical_room(room_label)
-        x, y = float(center_xy[0]), float(center_xy[1])
+        x, y, z = float(center_xy[0]), float(center_xy[1]), float(center_z)
         clean_labels = tuple(dict.fromkeys(str(lbl).strip().lower() for lbl in labels if str(lbl).strip()))
 
         best: PlaceNode | None = None
@@ -215,10 +242,11 @@ class SemanticPlaceForest:
                 room_label=room,
                 name=room,
                 center_xy=(x, y),
+                center_z=z,
                 radius_m=float(radius_m),
                 summary_text=desc,
                 labels=lbls,
-                source="camera",
+                source=str(source or "camera"),
                 visits=1,
                 updated_ts=float(ts),
                 snapshot_id=str(snapshot_id or ""),
@@ -227,6 +255,7 @@ class SemanticPlaceForest:
         else:
             v = best.visits
             best.center_xy = ((best.center_xy[0] * v + x) / (v + 1), (best.center_xy[1] * v + y) / (v + 1))
+            best.center_z = (best.center_z * v + z) / (v + 1)
             best.visits = v + 1
             best.labels = _merge_labels(best.labels, clean_labels, limit=8)
             best.updated_ts = max(best.updated_ts, float(ts))
@@ -237,9 +266,10 @@ class SemanticPlaceForest:
             elif best.labels:
                 best.summary_text = f"{room}: {', '.join(best.labels[:4])}"
 
-        if self._last_zone_id and self._last_zone_id != best.place_id:
+        if link_last and self._last_zone_id and self._last_zone_id != best.place_id:
             self._link_neighbor(best, self._last_zone_id)
-        self._last_zone_id = best.place_id
+        if link_last:
+            self._last_zone_id = best.place_id
         return best
 
     def remember_spot(
@@ -248,18 +278,21 @@ class SemanticPlaceForest:
         center_xy: tuple[float, float],
         *,
         room_label: str = "unknown",
+        center_z: float = 0.0,
         summary: str = "",
+        source: str = "user_note",
         ts: float = 0.0,
         snapshot_id: str = "",
     ) -> PlaceNode:
         clean_name = str(name or "").strip()
         if not clean_name:
             raise ValueError("place name must not be empty")
-        x, y = float(center_xy[0]), float(center_xy[1])
-        parent = self._nearest_room(x, y, max_dist=4.0)
+        x, y, z = float(center_xy[0]), float(center_xy[1]), float(center_z)
+        parent = self._nearest_room(x, y, max_dist=6.0)
         eff_room = _canonical_room(room_label)
         if eff_room == "unknown" and parent is not None:
             eff_room = parent.room_label
+        eff_source = str(source or "user_note").strip() or "user_note"
 
         existing = next(
             (n for n in self._nodes.values() if n.level == 2 and n.name.lower() == clean_name.lower()),
@@ -275,10 +308,11 @@ class SemanticPlaceForest:
                 room_label=eff_room,
                 name=clean_name,
                 center_xy=(x, y),
+                center_z=z,
                 radius_m=1.2,
                 summary_text=summary.strip() or clean_name,
                 labels=(),
-                source="user_note",
+                source=eff_source,
                 visits=1,
                 updated_ts=float(ts),
                 snapshot_id=str(snapshot_id or ""),
@@ -288,8 +322,9 @@ class SemanticPlaceForest:
             existing.parent_place_id = parent.place_id if parent is not None else existing.parent_place_id
             existing.room_label = eff_room if eff_room != "unknown" else existing.room_label
             existing.center_xy = (x, y)
+            existing.center_z = z
             existing.summary_text = summary.strip() or existing.summary_text
-            existing.source = "user_note"
+            existing.source = eff_source
             existing.visits += 1
             existing.updated_ts = max(existing.updated_ts, float(ts))
             if snapshot_id:
