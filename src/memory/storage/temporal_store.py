@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS semantic_places (
     name            TEXT    NOT NULL DEFAULT '',
     center_x        REAL    NOT NULL,
     center_y        REAL    NOT NULL,
+    center_z        REAL    NOT NULL DEFAULT 0.0,
     radius_m        REAL    NOT NULL DEFAULT 2.5,
     summary_text    TEXT    NOT NULL DEFAULT '',
     labels_json     TEXT    NOT NULL DEFAULT '[]',
@@ -290,6 +291,11 @@ class TemporalStore:
                             label_rows,
                         )
                     conn.execute("PRAGMA user_version = 2")
+                if ver < 3:
+                    cols = {row[1] for row in conn.execute("PRAGMA table_info(semantic_places)").fetchall()}
+                    if "center_z" not in cols:
+                        conn.execute("ALTER TABLE semantic_places ADD COLUMN center_z REAL NOT NULL DEFAULT 0.0")
+                    conn.execute("PRAGMA user_version = 3")
                 conn.commit()
                 self._conn = conn
             return self._conn
@@ -553,6 +559,7 @@ class TemporalStore:
                 str(p.get("name") or ""),
                 float(p["center_x"]),
                 float(p["center_y"]),
+                float(p.get("center_z", 0.0)),
                 float(p.get("radius_m", 2.5)),
                 str(p.get("summary_text") or ""),
                 json.dumps(list(p.get("labels", ())), ensure_ascii=False),
@@ -568,9 +575,9 @@ class TemporalStore:
             conn.executemany(
                 """INSERT INTO semantic_places (
                        map_id, epoch, place_id, parent_place_id, level, room_label,
-                       name, center_x, center_y, radius_m, summary_text,
+                       name, center_x, center_y, center_z, radius_m, summary_text,
                        labels_json, neighbors_json, source, visits, updated_ts, snapshot_id
-                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(map_id, epoch, place_id) DO UPDATE SET
                        parent_place_id=excluded.parent_place_id,
                        level=excluded.level,
@@ -578,6 +585,7 @@ class TemporalStore:
                        name=excluded.name,
                        center_x=excluded.center_x,
                        center_y=excluded.center_y,
+                       center_z=excluded.center_z,
                        radius_m=excluded.radius_m,
                        summary_text=excluded.summary_text,
                        labels_json=excluded.labels_json,
@@ -594,7 +602,7 @@ class TemporalStore:
     ) -> list[dict[str, Any]]:
         """Load persisted semantic place nodes for one map/epoch."""
         sql = (
-            "SELECT place_id, parent_place_id, level, room_label, name, center_x, center_y, "
+            "SELECT place_id, parent_place_id, level, room_label, name, center_x, center_y, center_z, "
             "radius_m, summary_text, labels_json, neighbors_json, source, visits, updated_ts, snapshot_id "
             "FROM semantic_places WHERE map_id=? AND epoch=?"
         )
@@ -616,14 +624,15 @@ class TemporalStore:
                 "name": row[4],
                 "center_x": row[5],
                 "center_y": row[6],
-                "radius_m": row[7],
-                "summary_text": row[8],
-                "labels": json.loads(row[9]),
-                "neighbors": json.loads(row[10]),
-                "source": row[11],
-                "visits": row[12],
-                "updated_ts": row[13],
-                "snapshot_id": row[14],
+                "center_z": row[7],
+                "radius_m": row[8],
+                "summary_text": row[9],
+                "labels": json.loads(row[10]),
+                "neighbors": json.loads(row[11]),
+                "source": row[12],
+                "visits": row[13],
+                "updated_ts": row[14],
+                "snapshot_id": row[15],
             })
         return out
 

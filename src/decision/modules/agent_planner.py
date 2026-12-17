@@ -148,6 +148,7 @@ class AgentPlannerModule(Module, layer=4):
         timeout: float = 120.0,
         approach_distance: float = 0.5,
         conversation_db_path: str = "",
+        waypoints_client: Any | None = None,
         **kw,
     ):
         super().__init__(**kw)
@@ -205,6 +206,7 @@ class AgentPlannerModule(Module, layer=4):
             pause_fn=lambda tid, reason: self._guide_control("pause", tid, reason),
             resume_fn=lambda tid, reason: self._guide_control("resume", tid, reason),
             speed_fn=lambda tid, speed, reason: self._guide_speed(tid, speed, reason),
+            waypoints_client=waypoints_client,
         )
 
     # ------------------------------------------------------------------
@@ -213,6 +215,8 @@ class AgentPlannerModule(Module, layer=4):
 
     def on_system_modules(self, modules: dict) -> None:
         self._backends = BackendManager(modules)
+        if self._guide._waypoints_client is None and modules.get("nav.waypoints") is not None:
+            self._guide.bind_waypoints_client(modules.get("nav.waypoints"))
         self._refresh_agent_tools(modules)
 
     def _refresh_agent_tools(self, modules: dict[str, Any]) -> None:
@@ -1712,6 +1716,21 @@ class AgentPlannerModule(Module, layer=4):
         )
 
     def _guide_control(self, operation: str, task_id: str, reason: str) -> dict[str, Any] | None:
+        wp_client = self._guide._waypoints_client
+        gstate = self._guide.state
+        if gstate is not None and gstate.waypoint_mission_active and wp_client is not None:
+            method_map = {
+                "pause": "pause_waypoints",
+                "resume": "resume_waypoints",
+                "cancel": "cancel_waypoints",
+                "skip": "skip_waypoint",
+            }
+            fn = getattr(wp_client, method_map.get(operation, ""), None)
+            if callable(fn):
+                res = fn(reason=reason)
+                if isinstance(res, dict):
+                    return res
+                return {"accepted": bool(getattr(res, "accepted", False)), "task_id": gstate.task_id}
         run = self._active_run
         if run is not None and run.domain_task_id == task_id:
             return self._control_domain_task(run, operation, reason)
@@ -1758,15 +1777,20 @@ class AgentPlannerModule(Module, layer=4):
 
     async def _tool_guide_to(
         self,
-        destination: str,
+        destination: str = "",
         mode: str = "escort",
         narration: bool = True,
         snapshot_id: str = "",
         site: str = "",
+        destinations: list[str] | None = None,
+        loop_mode: str = "once",
+        failure_policy: str = "skip",
+        optimize_order: bool = False,
+        body_z_offset: float = 0.0,
         *,
         run: AgentRun | None = None,
     ) -> str:
-        """Guide the operator to a remembered place or object via owned native navigation."""
+        """Guide the operator to a remembered place, tour, or object via owned native navigation."""
         run = run or self._active_run
         if run is None or not self._run_is_current(run):
             raise asyncio.CancelledError
@@ -1778,19 +1802,35 @@ class AgentPlannerModule(Module, layer=4):
         else:
             robot_pose = (float(self._robot_pos[0]), float(self._robot_pos[1]), float(self._robot_pos[2]), 0.0)
         memory = self._world_tools.get_memory() if self._backends is not None else None
-        state = self._guide.start_guide(
-            destination,
-            memory,
-            robot_pose,
-            mode=mode,
-            narration=narration,
-            task_id=run.domain_task_id,
-            snapshot_id=snapshot_id,
-            site=site,
-            ts=float(pose.ts if pose is not None else time.time()),
-        )
+        clean_stops = [s for s in (destinations or ()) if (isinstance(s, dict) and s) or str(s or "").strip()]
+        if len(clean_stops) >= 2:
+            state = self._guide.start_tour(
+                clean_stops,
+                memory,
+                robot_pose,
+                mode=mode,
+                narration=narration,
+                loop_mode=loop_mode,
+                failure_policy=failure_policy,
+                optimize_order=optimize_order,
+                task_id=run.domain_task_id,
+                ts=float(pose.ts if pose is not None else time.time()),
+            )
+        else:
+            eff_dest = destination or (str(clean_stops[0]) if clean_stops else "")
+            state = self._guide.start_guide(
+                eff_dest,
+                memory,
+                robot_pose,
+                mode=mode,
+                narration=narration,
+                task_id=run.domain_task_id,
+                snapshot_id=snapshot_id,
+                site=site,
+                ts=float(pose.ts if pose is not None else time.time()),
+            )
         anchor = state.anchor
-        if anchor.needs_clarification and anchor.clarification:
+        if anchor.needs_clarification and anchor.clarification and len(clean_stops) < 2:
             state.stage = "awaiting_clarification"
             return _json.dumps(
                 {
@@ -1801,7 +1841,39 @@ class AgentPlannerModule(Module, layer=4):
                 ensure_ascii=False,
             )
         raw_result: str
-        if anchor.kind in {"place", "support_surface"} and anchor.target_xyz is not None:
+        use_waypoints = (
+            self._guide._waypoints_client is not None
+            and bool(state.waypoints)
+            and (bool(clean_stops) or anchor.kind in {"place", "support_surface"})
+        )
+        if use_waypoints:
+            receipt = self._guide.dispatch_waypoints(body_z_offset=body_z_offset)
+            run.motion_attempted = True
+            run.motion_submitted = bool(receipt.get("accepted"))
+            if state.task_id:
+                run.domain_task_id = state.task_id
+                run.domain_task_type = "navigation"
+            if not run.motion_submitted:
+                run.motion_success = False
+                raw_result = _json.dumps({"success": False, **receipt}, ensure_ascii=False)
+            else:
+                terminal_state = "RUNNING"
+                last_sync: dict[str, Any] = {}
+                while True:
+                    if not self._run_is_current(run):
+                        self._guide.cancel_guide("agent_cancelled")
+                        raise asyncio.CancelledError
+                    last_sync = self._guide.sync_waypoint_status(robot_pose=robot_pose)
+                    terminal_state = str(last_sync.get("state") or "RUNNING").upper()
+                    if terminal_state in {"SUCCEEDED", "FAILED", "CANCELLED"}:
+                        break
+                    await asyncio.sleep(0.1)
+                run.motion_success = terminal_state == "SUCCEEDED"
+                raw_result = _json.dumps(
+                    {"success": run.motion_success, "state": terminal_state, **last_sync},
+                    ensure_ascii=False,
+                )
+        elif anchor.kind in {"place", "support_surface"} and anchor.target_xyz is not None:
             for wp in state.waypoints[:-1]:
                 await self._tool_navigate_to(wp.x, wp.y, wp.yaw, wp.z, run=run, waypoint=True)
                 if not run.motion_success:

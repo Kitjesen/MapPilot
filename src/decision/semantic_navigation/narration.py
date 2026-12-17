@@ -27,6 +27,14 @@ _ROOM_LABELS_ZH: dict[str, str] = {
     "machining_bay": "加工区",
     "workbench_area": "工作台区",
     "exterior_yard": "室外广场",
+    "reception": "前台大堂",
+    "meeting_room": "会议室",
+    "showroom": "机器人展厅",
+    "design_studio": "硬件设计坊",
+    "server_room": "机房",
+    "noc": "运维指挥室",
+    "mailroom": "文印收发室",
+    "library": "阅览室",
 }
 
 _TIMELINE_TERMS = (
@@ -491,8 +499,13 @@ class NarrationRouter:
                     answer = f"此前记录过{lbl_zh}，当前是否仍在需要现场确认。"
             elif places:
                 top = places[0]
-                p_name = room_name_zh(str(top.get("room_label") or "")) or str(top.get("name") or "该区域")
-                answer = f"记忆中有{p_name}的位置记录，历史记录不代表当前实况。"
+                p_name = str(top.get("name") or "") or room_name_zh(str(top.get("room_label") or "")) or "该区域"
+                pz = float(top.get("z", 0.0) or 0.0)
+                elev = f"（高程 {pz:+.2f} m）" if abs(pz) >= 0.05 else ""
+                if str(top.get("source") or "") == "map_poi":
+                    answer = f"地图标注中有{p_name}{elev}的位置，当前现场情况需到场确认。"
+                else:
+                    answer = f"记忆中有{p_name}{elev}的位置记录，历史记录不代表当前实况。"
             elif visible_labels:
                 names = "、".join(_object_name_zh(lbl) for lbl in list(visible_labels)[:4])
                 answer = f"当前视野看到：{names}。"
