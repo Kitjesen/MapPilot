@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass, field
+from typing import Any
+
+import cv2
 
 from decision.vision.vlm_scene import encode_image_b64
 from runtime.msgs.numpy_compat import np
@@ -77,14 +80,71 @@ def image_bbox(values: list[float], width: int, height: int) -> tuple[int, int, 
     return (x0, y0, x1, y1) if x1 - x0 >= 2 and y1 - y0 >= 2 else None
 
 
+def _draw_reticle(bgr: np.ndarray, box: tuple[int, int, int, int]) -> np.ndarray:
+    """Draw a thin high-contrast bounding box and corner ticks on a context copy."""
+    canvas = bgr.copy()
+    x0, y0, x1, y1 = box
+    h, w = canvas.shape[:2]
+    x0, y0 = max(0, min(w - 2, int(x0))), max(0, min(h - 2, int(y0)))
+    x1, y1 = max(x0 + 1, min(w - 1, int(x1))), max(y0 + 1, min(h - 1, int(y1)))
+    color = (0, 230, 255)
+    cv2.rectangle(canvas, (x0, y0), (x1, y1), color, 2)
+    tick = max(6, min(18, min(x1 - x0, y1 - y0) // 3))
+    for cx, cy, dx, dy in (
+        (x0, y0, tick, tick),
+        (x1, y0, -tick, tick),
+        (x0, y1, tick, -tick),
+        (x1, y1, -tick, -tick),
+    ):
+        cv2.line(canvas, (cx, cy), (cx + dx, cy), (255, 255, 255), 2)
+        cv2.line(canvas, (cx, cy), (cx, cy + dy), (255, 255, 255), 2)
+    return canvas
+
+
 def verification_messages(
-    instruction: str, target: ObjectTarget, sample: VerificationSample, *, reference_url: str = "",
+    instruction: str,
+    target: ObjectTarget,
+    sample: VerificationSample,
+    *,
+    reference_url: str = "",
+    pad_ratio: float = 0.0,
+    min_crop_dim: int = 0,
+    target_spec: dict[str, Any] | None = None,
 ) -> list[dict]:
     x0, y0, x1, y1 = sample.bbox
-    full_image = encode_image_b64(sample.bgr)
-    crop = encode_image_b64(sample.bgr[y0:y1, x0:x1])
+    h, w = sample.bgr.shape[:2]
+    context_img = _draw_reticle(sample.bgr, (x0, y0, x1, y1)) if (h >= 64 and w >= 64) else sample.bgr
+    if pad_ratio > 0.0:
+        bw, bh = max(1, x1 - x0), max(1, y1 - y0)
+        px = int(round(bw * float(pad_ratio)))
+        py = int(round(bh * float(pad_ratio)))
+        cx0, cy0 = max(0, x0 - px), max(0, y0 - py)
+        cx1, cy1 = min(w, x1 + px), min(h, y1 + py)
+    else:
+        cx0, cy0, cx1, cy1 = x0, y0, x1, y1
+    crop_arr = sample.bgr[cy0:cy1, cx0:cx1]
+    if min_crop_dim > 0 and crop_arr.size:
+        ch, cw = crop_arr.shape[:2]
+        largest = max(ch, cw)
+        if largest < int(min_crop_dim):
+            scale = float(min_crop_dim) / float(max(1, largest))
+            crop_arr = cv2.resize(
+                crop_arr,
+                (max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))),
+                interpolation=cv2.INTER_CUBIC,
+            )
+    full_image = encode_image_b64(context_img)
+    crop = encode_image_b64(crop_arr)
     if not full_image or not crop:
         raise ValueError("verification image encoding failed")
+    user_payload: dict[str, Any] = {
+        "instruction": instruction,
+        "target_id": target.object_id,
+        "candidate_label": target.label,
+        "candidate_bbox_normalized": [x0 / w, y0 / h, x1 / w, y1 / h],
+    }
+    if target_spec:
+        user_payload["target_spec"] = target_spec
     messages: list[dict] = [
         {"role": "system", "content": (
             "Verify only the indicated object or landmark against the user's complete navigation instruction. "
@@ -102,12 +162,7 @@ def verification_messages(
             "a large close-up target may extend past the crop edges, and an elevated or wall-mounted target such as a television above a bed/console is match when clearly visible and unobstructed)."
         )},
         {"role": "user", "content": [
-            {"type": "text", "text": json.dumps({
-                "instruction": instruction, "target_id": target.object_id,
-                "candidate_label": target.label,
-                "candidate_bbox_normalized": [x0 / sample.bgr.shape[1], y0 / sample.bgr.shape[0],
-                                               x1 / sample.bgr.shape[1], y1 / sample.bgr.shape[0]],
-            }, ensure_ascii=False)},
+            {"type": "text", "text": json.dumps(user_payload, ensure_ascii=False)},
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{full_image}"}},
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{crop}"}},
         ]},

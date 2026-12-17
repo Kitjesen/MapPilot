@@ -737,6 +737,10 @@ impl SurfaceView {
         let mut counts = [0; 5];
         let mut rect = [width, height, 0, 0];
         let (mut min_delta, mut max_delta) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut min_through_delta = f64::INFINITY;
+        let mut surf_min_delta = f64::INFINITY;
+        let mut surf_max_z = f64::NEG_INFINITY;
+        let (mut patch_min_z, mut patch_max_z) = (f64::INFINITY, f64::NEG_INFINITY);
         for p in points.chunks_exact(3) {
             // Invert the rigid camera pose with R^T, using optical depth rather than ray length.
             let dx = p[0] - m[3];
@@ -764,11 +768,39 @@ impl SurfaceView {
                 counts[3] += 1;
                 continue;
             }
+            patch_min_z = patch_min_z.min(p[2]);
+            patch_max_z = patch_max_z.max(p[2]);
             let delta = depth - z;
             min_delta = min_delta.min(delta);
             max_delta = max_delta.max(delta);
-            let kind = if delta < -margin { 1 } else if delta > margin { 2 } else { 0 };
+            let kind = if delta < -margin {
+                1
+            } else if delta > margin {
+                min_through_delta = min_through_delta.min(delta);
+                2
+            } else {
+                surf_min_delta = surf_min_delta.min(delta);
+                surf_max_z = surf_max_z.max(p[2]);
+                0
+            };
             counts[kind] += 1;
+        }
+        // Reclassify trailing bottom-band grazing hits on horizontal support planes when pitched down.
+        let z_span = patch_max_z - patch_min_z;
+        if m[10] < -0.05
+            && counts[1] == 0
+            && counts[3] == 0
+            && counts[4] == 0
+            && counts[0] > 0
+            && counts[2] > 0
+            && counts[2] * 4 >= (counts[0] + counts[2]) * 3
+            && surf_min_delta > 0.015
+            && z_span >= 0.015
+            && surf_max_z <= patch_min_z + 0.35 * z_span
+        {
+            counts[2] += counts[0];
+            counts[0] = 0;
+            min_delta = min_through_delta;
         }
         let delta = min_delta.is_finite().then_some((min_delta, max_delta));
         (counts, delta, (rect[2] > 0).then_some(rect))
@@ -1120,34 +1152,50 @@ pub fn sample_surface_patches_core<D: Fn(usize) -> f64>(
         let top = ((y as f64) + (bh as f64) / 3.0).round_ties_even() as isize;
         let end = ((y as f64) + (2.0 * bh as f64) / 3.0).round_ties_even() as isize;
 
-        let Some(points) = backproject_rect_5x5(
+        let Some(mut points) = backproject_rect_5x5(
             depth_at, h, w, [left, top, right_c, end], fx, fy, cx, cy, mat, scale,
         ) else {
             out.push(None);
             continue;
         };
-        if points.is_empty() {
+        let raw_len = points.len();
+        if raw_len == 0 {
             out.push(None);
             continue;
         }
-        let mut zs = Vec::with_capacity(points.len());
-        let mut z_min = f64::INFINITY;
-        let mut z_max = f64::NEG_INFINITY;
+        let mut zs = Vec::with_capacity(raw_len);
         for pt in &points {
             let zv = (pt[0] - cam_t[0]) * cam_fwd[0]
                 + (pt[1] - cam_t[1]) * cam_fwd[1]
                 + (pt[2] - cam_t[2]) * cam_fwd[2];
-            z_min = z_min.min(zv);
-            z_max = z_max.max(zv);
             zs.push(zv);
         }
+        let mut z_sorted = zs.clone();
+        z_sorted.sort_by(f64::total_cmp);
+        let z_fg = z_sorted[raw_len / 4];
+        let bg_cutoff = z_fg + (2.0 * (0.05 + 0.02 * z_fg)).max(0.10);
+        let fg_count = zs.iter().filter(|&&zv| zv <= bg_cutoff).count();
+        if fg_count >= 12 && fg_count < raw_len {
+            let mut fg_pts = Vec::with_capacity(fg_count);
+            let mut fg_zs = Vec::with_capacity(fg_count);
+            for (pt, zv) in points.into_iter().zip(zs.into_iter()) {
+                if zv <= bg_cutoff {
+                    fg_pts.push(pt);
+                    fg_zs.push(zv);
+                }
+            }
+            points = fg_pts;
+            zs = fg_zs;
+        }
+        let z_min = zs.iter().copied().fold(f64::INFINITY, f64::min);
+        let z_max = zs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         if z_min < lo || z_max > hi {
             out.push(None);
             continue;
         }
 
         let mut nearby = Vec::new();
-        if points.len() == 25 {
+        if raw_len == 25 {
             let candidates = [
                 [
                     left,
@@ -1380,5 +1428,107 @@ mod tests {
         assert_eq!(nearby.len(), 25);
         assert!((margin - (0.05 + 0.02 * 2.0)).abs() < 1e-9);
         assert_eq!(res.len(), 2);
+    }
+
+    #[test]
+    fn surface_downward_support_grazing_clears() {
+        // Clean orthonormal frame: right=(1,0,0), down=(0,-0.35,-cos_a), fwd=(0,cos_a,-0.35)
+        let cos_a = (1.0 - 0.35_f64 * 0.35).sqrt();
+        let pose = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, -0.35, cos_a, 0.0,
+            0.0, -cos_a, -0.35, 1.20,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let (h, w) = (10usize, 10usize);
+        let fx = 100.0;
+        let fy = 100.0;
+        let cx = 5.0;
+        let cy = 5.0;
+        let view = SurfaceView {
+            size: (h, w),
+            intrinsics: [fx, fy, cx, cy],
+            map_from_camera: pose,
+            bounds: (0.2, 8.0),
+            scale: 1.0,
+        };
+        // Construct 25 points (5 columns x 5 heights z in [0.76..0.88]) at fixed camera depth z_cam = 1.50.
+        let mut pts = Vec::with_capacity(25 * 3);
+        let mut depth_through = vec![1.90_f64; h * w];
+        for r in 0..5 {
+            let v_c = (r as f64) - 2.0; // offsets in optical Y
+            for c in 0..5 {
+                let u_c = (c as f64) - 2.0;
+                let xc = u_c * 1.50 / fx;
+                let yc = v_c * 1.50 / fy;
+                let zc = 1.50;
+                let wx = pose[0] * xc + pose[1] * yc + pose[2] * zc + pose[3];
+                let wy = pose[4] * xc + pose[5] * yc + pose[6] * zc + pose[7];
+                let wz = pose[8] * xc + pose[9] * yc + pose[10] * zc + pose[11];
+                pts.extend_from_slice(&[wx, wy, wz]);
+                if r == 4 {
+                    // Bottom row hits receding desk surface at delta = +0.05 (< margin 0.08, > 0.015).
+                    let iu = ((fx * xc + cx * zc) / zc).round_ties_even() as usize;
+                    let iv = ((fy * yc + cy * zc) / zc).round_ties_even() as usize;
+                    depth_through[iv * w + iu] = 1.55;
+                }
+            }
+        }
+        let (counts, delta, _) = view.measure(&pts, 0.08, &|i| depth_through[i]);
+        assert_eq!(counts, [0, 0, 25, 0, 0]);
+        assert!((delta.unwrap().0 - 0.40).abs() < 1e-6);
+
+        // Shorter replacement object touching same front face (delta = 0.0 in bottom row) must NOT clear.
+        let mut depth_short = depth_through.clone();
+        for c in 0..5 {
+            let xc = ((c as f64) - 2.0) * 1.50 / fx;
+            let yc = 2.0 * 1.50 / fy;
+            let zc = 1.50;
+            let iu = ((fx * xc + cx * zc) / zc).round_ties_even() as usize;
+            let iv = ((fy * yc + cy * zc) / zc).round_ties_even() as usize;
+            depth_short[iv * w + iu] = 1.50;
+        }
+        let (counts_short, _, _) = view.measure(&pts, 0.08, &|i| depth_short[i]);
+        assert_eq!(counts_short, [5, 0, 20, 0, 0]);
+
+        // Partial foreground occlusion must NOT clear.
+        let mut depth_blk = depth_through;
+        depth_blk[5 * w + 5] = 0.90;
+        let (counts_blk, _, _) = view.measure(&pts, 0.08, &|i| depth_blk[i]);
+        assert_eq!(counts_blk[1], 1);
+        assert_eq!(counts_blk[0], 5);
+    }
+
+    #[test]
+    fn sample_surface_strips_background_bleed() {
+        let (h, w) = (240usize, 320usize);
+        let mut depth = vec![1.45_f64; h * w];
+        // Box (90, 90, 180, 180) has center-third rect [120, 120, 150, 150]; set 4 columns to 1.10m
+        // and leave rightmost edge column (u=150) at 1.45m desk background.
+        for y in 90..180 {
+            for x in 90..149 {
+                depth[y * w + x] = 1.10;
+            }
+        }
+        let mat = [
+            0.0, 0.0, 1.0, 0.0,
+            -1.0, 0.0, 0.0, 0.0,
+            0.0, -1.0, 0.0, 0.87,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let res = sample_surface_patches_core(
+            &|i| depth[i],
+            h,
+            w,
+            1.0,
+            [260.0, 260.0, 160.0, 120.0],
+            &mat,
+            (0.25, 5.0),
+            &[[90, 90, 180, 180]],
+        );
+        let (pts, nearby, margin) = res[0].as_ref().expect("sampled surface");
+        assert_eq!(pts.len(), 20);
+        assert_eq!(nearby.len(), 25);
+        assert!((margin - (0.05 + 0.02 * 1.10)).abs() < 1e-9);
     }
 }

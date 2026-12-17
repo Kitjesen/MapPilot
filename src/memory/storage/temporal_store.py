@@ -92,6 +92,68 @@ CREATE TABLE IF NOT EXISTS visual_frame_labels (
     PRIMARY KEY(map_id, epoch, label, frame_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_vfl_frame ON visual_frame_labels(frame_id);
+CREATE TABLE IF NOT EXISTS semantic_places (
+    map_id          TEXT    NOT NULL,
+    epoch           INTEGER NOT NULL,
+    place_id        TEXT    NOT NULL,
+    parent_place_id TEXT    NOT NULL DEFAULT '',
+    level           INTEGER NOT NULL DEFAULT 1,
+    room_label      TEXT    NOT NULL DEFAULT 'unknown',
+    name            TEXT    NOT NULL DEFAULT '',
+    center_x        REAL    NOT NULL,
+    center_y        REAL    NOT NULL,
+    radius_m        REAL    NOT NULL DEFAULT 2.5,
+    summary_text    TEXT    NOT NULL DEFAULT '',
+    labels_json     TEXT    NOT NULL DEFAULT '[]',
+    neighbors_json  TEXT    NOT NULL DEFAULT '[]',
+    source          TEXT    NOT NULL DEFAULT 'camera',
+    visits          INTEGER NOT NULL DEFAULT 1,
+    updated_ts      REAL    NOT NULL,
+    snapshot_id     TEXT    NOT NULL DEFAULT '',
+    PRIMARY KEY(map_id, epoch, place_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_sp_room ON semantic_places(map_id, epoch, room_label);
+CREATE TABLE IF NOT EXISTS spatial_relations (
+    map_id            TEXT    NOT NULL,
+    epoch             INTEGER NOT NULL,
+    edge_key          TEXT    NOT NULL,
+    first_ts          REAL    NOT NULL,
+    subject_site      TEXT    NOT NULL,
+    subject_label     TEXT    NOT NULL,
+    predicate         TEXT    NOT NULL,
+    object_site       TEXT    NOT NULL,
+    object_label      TEXT    NOT NULL,
+    last_ts           REAL    NOT NULL,
+    distance_m        REAL    NOT NULL DEFAULT 0.0,
+    viewpoint_yaw     REAL,
+    status            TEXT    NOT NULL DEFAULT 'active',
+    ended_ts          REAL,
+    ended_by_snapshot TEXT    NOT NULL DEFAULT '',
+    end_reason        TEXT    NOT NULL DEFAULT '',
+    support_snapshots TEXT    NOT NULL DEFAULT '[]',
+    support_ts_json   TEXT    NOT NULL DEFAULT '[]',
+    PRIMARY KEY(map_id, epoch, edge_key, first_ts)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_sr_site ON spatial_relations(map_id, epoch, subject_site, object_site);
+CREATE INDEX IF NOT EXISTS idx_sr_time ON spatial_relations(map_id, epoch, first_ts);
+CREATE TABLE IF NOT EXISTS site_prototypes (
+    map_id       TEXT    NOT NULL,
+    epoch        INTEGER NOT NULL,
+    site         TEXT    NOT NULL,
+    az_bin       INTEGER NOT NULL,
+    label        TEXT    NOT NULL DEFAULT '',
+    colour       TEXT    NOT NULL DEFAULT '',
+    observer_az  REAL    NOT NULL DEFAULT 0.0,
+    extent_json  TEXT    NOT NULL DEFAULT 'null',
+    lab_hist     BLOB,
+    patches      BLOB,
+    patch_rows   INTEGER NOT NULL DEFAULT 0,
+    patch_cols   INTEGER NOT NULL DEFAULT 0,
+    snapshot_id  TEXT    NOT NULL DEFAULT '',
+    updated_ts   REAL    NOT NULL DEFAULT 0.0,
+    PRIMARY KEY(map_id, epoch, site, az_bin)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_sp_site ON site_prototypes(map_id, epoch, site);
 """
 
 from kernels.perception.vision_core.loader import is_vision_core_disabled, load_vision_fn
@@ -475,6 +537,281 @@ class TemporalStore:
             (json.loads(metadata), cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR))
             for metadata, jpeg in reversed(rows)
         ]
+
+    def save_places(self, map_id: str, epoch: int, places: list[dict[str, Any]]) -> None:
+        """Persist or update hierarchical place forest nodes scoped to one map/epoch."""
+        if not places or not map_id or int(epoch) <= 0:
+            return
+        rows = [
+            (
+                map_id,
+                int(epoch),
+                str(p["place_id"]),
+                str(p.get("parent_place_id") or ""),
+                int(p.get("level", 1)),
+                str(p.get("room_label") or "unknown"),
+                str(p.get("name") or ""),
+                float(p["center_x"]),
+                float(p["center_y"]),
+                float(p.get("radius_m", 2.5)),
+                str(p.get("summary_text") or ""),
+                json.dumps(list(p.get("labels", ())), ensure_ascii=False),
+                json.dumps(list(p.get("neighbors", ())), ensure_ascii=False),
+                str(p.get("source") or "camera"),
+                max(1, int(p.get("visits", 1))),
+                float(p.get("updated_ts", 0.0)),
+                str(p.get("snapshot_id") or ""),
+            )
+            for p in places
+        ]
+        with self._lock, self._get_conn() as conn:
+            conn.executemany(
+                """INSERT INTO semantic_places (
+                       map_id, epoch, place_id, parent_place_id, level, room_label,
+                       name, center_x, center_y, radius_m, summary_text,
+                       labels_json, neighbors_json, source, visits, updated_ts, snapshot_id
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(map_id, epoch, place_id) DO UPDATE SET
+                       parent_place_id=excluded.parent_place_id,
+                       level=excluded.level,
+                       room_label=excluded.room_label,
+                       name=excluded.name,
+                       center_x=excluded.center_x,
+                       center_y=excluded.center_y,
+                       radius_m=excluded.radius_m,
+                       summary_text=excluded.summary_text,
+                       labels_json=excluded.labels_json,
+                       neighbors_json=excluded.neighbors_json,
+                       source=excluded.source,
+                       visits=excluded.visits,
+                       updated_ts=excluded.updated_ts,
+                       snapshot_id=excluded.snapshot_id""",
+                rows,
+            )
+
+    def load_places(
+        self, map_id: str, epoch: int, *, room_label: str = "", limit: int = 256,
+    ) -> list[dict[str, Any]]:
+        """Load persisted semantic place nodes for one map/epoch."""
+        sql = (
+            "SELECT place_id, parent_place_id, level, room_label, name, center_x, center_y, "
+            "radius_m, summary_text, labels_json, neighbors_json, source, visits, updated_ts, snapshot_id "
+            "FROM semantic_places WHERE map_id=? AND epoch=?"
+        )
+        params: list[Any] = [map_id, int(epoch)]
+        if room_label:
+            sql += " AND room_label=?"
+            params.append(room_label.strip().lower())
+        sql += " ORDER BY updated_ts DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._get_conn().execute(sql, params).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            out.append({
+                "place_id": row[0],
+                "parent_place_id": row[1],
+                "level": row[2],
+                "room_label": row[3],
+                "name": row[4],
+                "center_x": row[5],
+                "center_y": row[6],
+                "radius_m": row[7],
+                "summary_text": row[8],
+                "labels": json.loads(row[9]),
+                "neighbors": json.loads(row[10]),
+                "source": row[11],
+                "visits": row[12],
+                "updated_ts": row[13],
+                "snapshot_id": row[14],
+            })
+        return out
+
+    def save_relations(self, map_id: str, epoch: int, relations: list[dict[str, Any]]) -> None:
+        """Persist or update temporal spatial relation intervals scoped to one map/epoch."""
+        if not relations or not map_id or int(epoch) <= 0:
+            return
+        rows = [
+            (
+                map_id,
+                int(epoch),
+                str(r["edge_key"]),
+                float(r["first_ts"]),
+                str(r["subject_site"]),
+                str(r["subject_label"]),
+                str(r["predicate"]),
+                str(r["object_site"]),
+                str(r["object_label"]),
+                float(r["last_ts"]),
+                float(r.get("distance_m", 0.0)),
+                (None if r.get("viewpoint_yaw") is None else float(r["viewpoint_yaw"])),
+                str(r.get("status") or "active"),
+                (None if r.get("ended_ts") is None else float(r["ended_ts"])),
+                str(r.get("ended_by_snapshot") or ""),
+                str(r.get("end_reason") or ""),
+                json.dumps(list(r.get("support_snapshots", ())), ensure_ascii=False),
+                json.dumps([float(t) for t in r.get("support_ts", ())], ensure_ascii=False),
+            )
+            for r in relations
+        ]
+        with self._lock, self._get_conn() as conn:
+            conn.executemany(
+                """INSERT INTO spatial_relations (
+                       map_id, epoch, edge_key, first_ts, subject_site, subject_label,
+                       predicate, object_site, object_label, last_ts, distance_m, viewpoint_yaw,
+                       status, ended_ts, ended_by_snapshot, end_reason, support_snapshots, support_ts_json
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(map_id, epoch, edge_key, first_ts) DO UPDATE SET
+                       last_ts=excluded.last_ts,
+                       distance_m=excluded.distance_m,
+                       viewpoint_yaw=excluded.viewpoint_yaw,
+                       status=excluded.status,
+                       ended_ts=excluded.ended_ts,
+                       ended_by_snapshot=excluded.ended_by_snapshot,
+                       end_reason=excluded.end_reason,
+                       support_snapshots=excluded.support_snapshots,
+                       support_ts_json=excluded.support_ts_json""",
+                rows,
+            )
+
+    def load_relations(
+        self,
+        map_id: str,
+        epoch: int,
+        *,
+        site: str = "",
+        as_of: float | None = None,
+        active_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Load persisted temporal spatial relations for one map/epoch."""
+        sql = (
+            "SELECT edge_key, first_ts, subject_site, subject_label, predicate, object_site, "
+            "object_label, last_ts, distance_m, viewpoint_yaw, status, ended_ts, "
+            "ended_by_snapshot, end_reason, support_snapshots, support_ts_json "
+            "FROM spatial_relations WHERE map_id=? AND epoch=?"
+        )
+        params: list[Any] = [map_id, int(epoch)]
+        if site:
+            sql += " AND (subject_site=? OR object_site=?)"
+            params.extend((site, site))
+        if as_of is not None:
+            cutoff = float(as_of)
+            sql += " AND first_ts<=?"
+            params.append(cutoff)
+            if active_only:
+                sql += " AND (ended_ts IS NULL OR ended_ts>?)"
+                params.append(cutoff)
+        elif active_only:
+            sql += " AND status='active'"
+        sql += " ORDER BY first_ts ASC"
+        with self._lock:
+            rows = self._get_conn().execute(sql, params).fetchall()
+        return [
+            {
+                "edge_key": row[0],
+                "first_ts": row[1],
+                "subject_site": row[2],
+                "subject_label": row[3],
+                "predicate": row[4],
+                "object_site": row[5],
+                "object_label": row[6],
+                "last_ts": row[7],
+                "distance_m": row[8],
+                "viewpoint_yaw": row[9],
+                "status": row[10],
+                "ended_ts": row[11],
+                "ended_by_snapshot": row[12],
+                "end_reason": row[13],
+                "support_snapshots": json.loads(row[14]),
+                "support_ts": json.loads(row[15]),
+            }
+            for row in rows
+        ]
+
+    def save_prototypes(self, map_id: str, epoch: int, prototypes: list[dict[str, Any]]) -> None:
+        """Persist azimuth-bucketed multi-view object appearance prototypes per map/epoch."""
+        if not prototypes or not map_id or int(epoch) <= 0:
+            return
+        rows = [
+            (
+                map_id,
+                int(epoch),
+                str(p["site"]),
+                int(p["az_bin"]),
+                str(p.get("label") or ""),
+                str(p.get("colour") or ""),
+                float(p.get("observer_az", 0.0)),
+                json.dumps(list(p["extent_m"])) if p.get("extent_m") is not None else "null",
+                p.get("lab_hist"),
+                p.get("patches"),
+                int(p.get("patch_rows", 0)),
+                int(p.get("patch_cols", 0)),
+                str(p.get("snapshot_id") or ""),
+                float(p.get("updated_ts", 0.0)),
+            )
+            for p in prototypes
+            if p.get("site")
+        ]
+        if not rows:
+            return
+        with self._lock, self._get_conn() as conn:
+            conn.executemany(
+                """INSERT INTO site_prototypes (
+                       map_id, epoch, site, az_bin, label, colour, observer_az, extent_json,
+                       lab_hist, patches, patch_rows, patch_cols, snapshot_id, updated_ts
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(map_id, epoch, site, az_bin) DO UPDATE SET
+                       label=excluded.label,
+                       colour=excluded.colour,
+                       observer_az=excluded.observer_az,
+                       extent_json=excluded.extent_json,
+                       lab_hist=excluded.lab_hist,
+                       patches=excluded.patches,
+                       patch_rows=excluded.patch_rows,
+                       patch_cols=excluded.patch_cols,
+                       snapshot_id=excluded.snapshot_id,
+                       updated_ts=excluded.updated_ts""",
+                rows,
+            )
+
+    def load_prototypes(
+        self,
+        map_id: str,
+        epoch: int,
+        *,
+        site: str = "",
+    ) -> list[dict[str, Any]]:
+        """Load persisted azimuth-bucketed multi-view prototypes for one map/epoch."""
+        sql = (
+            "SELECT site, az_bin, label, colour, observer_az, extent_json, lab_hist, "
+            "patches, patch_rows, patch_cols, snapshot_id, updated_ts "
+            "FROM site_prototypes WHERE map_id=? AND epoch=?"
+        )
+        params: list[Any] = [map_id, int(epoch)]
+        if site:
+            sql += " AND site=?"
+            params.append(site)
+        sql += " ORDER BY site ASC, az_bin ASC"
+        with self._lock:
+            rows = self._get_conn().execute(sql, params).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            ext = json.loads(row[5]) if row[5] else None
+            out.append({
+                "site": row[0],
+                "az_bin": int(row[1]),
+                "label": row[2],
+                "colour": row[3],
+                "observer_az": float(row[4]),
+                "extent_m": tuple(float(v) for v in ext) if isinstance(ext, list) and len(ext) == 3 else None,
+                "lab_hist": row[6],
+                "patches": row[7],
+                "patch_rows": int(row[8]),
+                "patch_cols": int(row[9]),
+                "snapshot_id": row[10],
+                "updated_ts": float(row[11]),
+            })
+        return out
 
     def insert(
         self,

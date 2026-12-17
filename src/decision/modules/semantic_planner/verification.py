@@ -37,7 +37,11 @@ from decision.semantic_navigation.route_review import (
     parse_route_review,
     route_review_messages,
 )
-from decision.semantic_navigation.scene_memory import _label_matches_query
+from decision.semantic_navigation.scene_memory import (
+    _label_matches_query,
+    _region_crop_bgr,
+    _region_extent,
+)
 from decision.semantic_navigation.search import SearchHistory, camera_view
 from decision.semantic_navigation.verification import (
     TargetVerification,
@@ -47,6 +51,13 @@ from decision.semantic_navigation.verification import (
     verification_messages,
 )
 from decision.semantic_navigation.visual_grounding import project_target_to_bbox
+from memory.spatial.identity import (
+    bhattacharyya_sim,
+    extent_compatibility,
+    extract_crop_patches,
+    extract_lab_hist,
+    patch_mnn_score,
+)
 from memory.spatial.places import PlaceCatalog, PlaceCatalogError, PlaceRef
 from runtime.module import skill
 from runtime.msgs.geometry import Pose, PoseStamped, Quaternion, Vector3
@@ -528,11 +539,69 @@ class _VerificationMixin(_GroundingMixin):
             return f"background_subbox_depth(expected={expected_d:.1f}m,sub={p25:.1f}m)"
         return None
 
+    def _verification_memory_context(
+        self,
+        state: TargetVerification,
+        sample: VerificationSample,
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        appearance_ev: dict[str, Any] | None = None
+        spatial_rels: list[dict[str, Any]] = []
+        mem = self._scene_memory
+        ref = self._target_reference
+        if ref is not None:
+            ref_snap = mem.get_snapshot(ref.snapshot_id)
+            ref_obj = next((r for r in ref_snap.regions if r.site == ref.site), None) if ref_snap else None
+            x0, y0, x1, y1 = sample.bbox
+            crop_bgr = sample.bgr[y0:y1, x0:x1]
+            if ref_obj is not None and crop_bgr is not None and crop_bgr.size:
+                if ref_obj.lab_hist is None or ref_obj.patches is None:
+                    ref_crop = _region_crop_bgr(ref_snap, ref_obj)
+                    if ref_crop is not None and ref_crop.size:
+                        if ref_obj.lab_hist is None:
+                            ref_obj.lab_hist = extract_lab_hist(ref_crop)
+                        if ref_obj.patches is None:
+                            ref_obj.patches = extract_crop_patches(ref_crop)
+                live_hist = extract_lab_hist(crop_bgr)
+                live_patches = extract_crop_patches(crop_bgr)
+                ev: dict[str, Any] = {}
+                if ref_obj.colour:
+                    ev["ref_colour"] = ref_obj.colour
+                if ref_obj.lab_hist is not None and live_hist is not None:
+                    ev["color_sim"] = round(float(bhattacharyya_sim(ref_obj.lab_hist, live_hist)), 3)
+                if ref_obj.patches is not None and live_patches is not None:
+                    frac, sim, _ = patch_mnn_score(ref_obj.patches, live_patches)
+                    ev["patch_mnn_frac"] = round(float(frac), 3)
+                    ev["patch_mnn_sim"] = round(float(sim), 3)
+                if sample.site:
+                    live_snap = mem.get_snapshot(sample.snapshot_id) if sample.snapshot_id else None
+                    live_obj = (
+                        next((r for r in live_snap.regions if r.site == sample.site), None) if live_snap else None
+                    )
+                    if live_obj is not None:
+                        if live_obj.colour:
+                            ev["live_colour"] = live_obj.colour
+                        if ref_obj.surface is not None and live_obj.surface is not None:
+                            ev["extent_compat"] = round(
+                                float(extent_compatibility(_region_extent(ref_obj), _region_extent(live_obj))), 3
+                            )
+                if ev:
+                    appearance_ev = ev
+        if sample.site:
+            rels = mem.query_relations(site=sample.site, active_only=True)
+            spatial_rels = [
+                {"predicate": r["predicate"], "subject": r["subject_label"], "object": r["object_label"]}
+                for r in rels[:6]
+            ]
+        return appearance_ev, spatial_rels
+
     @staticmethod
     def _augment_verification_messages(
         messages: list[dict[str, Any]],
         state: TargetVerification,
         sample: VerificationSample,
+        *,
+        appearance_evidence: dict[str, Any] | None = None,
+        spatial_relations: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         if len(messages) < 2:
             return messages
@@ -605,6 +674,10 @@ class _VerificationMixin(_GroundingMixin):
             notes.append(
                 f"Metric hint: candidate center z={z_m:.2f}m is waist-high; inspect closely for low drawer-cart distractors before returning match."
             )
+        if appearance_evidence or spatial_relations:
+            notes.append(
+                "Quantitative appearance_evidence and spatial_relations are auxiliary cues; base your final verdict on visible pixels."
+            )
         if notes:
             sys_msg = messages[0]
             sys_msg["content"] = str(sys_msg.get("content") or "") + " " + " ".join(notes)
@@ -621,6 +694,10 @@ class _VerificationMixin(_GroundingMixin):
                             round(max(0, y1 - y0) / max(1, h), 2),
                         ],
                     }
+                    if appearance_evidence:
+                        meta["appearance_evidence"] = appearance_evidence
+                    if spatial_relations:
+                        meta["spatial_relations"] = spatial_relations
                     user_content[0]["text"] = _json.dumps(meta, ensure_ascii=False)
             except (TypeError, ValueError):
                 pass
@@ -687,12 +764,22 @@ class _VerificationMixin(_GroundingMixin):
                     )
                     return
         try:
+            appearance_ev, spatial_rels = self._verification_memory_context(state, sample)
+            sh, sw = sample.bgr.shape[:2]
+            use_clarity = sh >= 64 and sw >= 64
             messages = self._augment_verification_messages(
                 verification_messages(
-                    state.instruction, state.target, sample, reference_url=reference.image_url if reference else "",
+                    state.instruction,
+                    state.target,
+                    sample,
+                    reference_url=reference.image_url if reference else "",
+                    pad_ratio=0.18 if use_clarity else 0.0,
+                    min_crop_dim=224 if use_clarity else 0,
                 ),
                 state,
                 sample,
+                appearance_evidence=appearance_ev,
+                spatial_relations=spatial_rels,
             )
         except Exception:
             logger.exception("Target verification image preparation failed")

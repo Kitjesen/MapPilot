@@ -56,6 +56,8 @@ def prior_failures(
 def search_plan(
     memory: OnlineSceneMemory, target: str, *, run_id: str, sightings: list[dict[str, Any]],
     feedback: list[dict[str, Any]], companions: list[dict[str, Any]],
+    occupancy: tuple[Any, float, float, float] | None = None,
+    robot_pose: tuple[float, float, float] | None = None,
 ) -> dict[str, Any]:
     target = target.strip()
     if not target:
@@ -201,7 +203,7 @@ def search_plan(
             photo = memory.get_snapshot(other["snapshot_id"])
             if photo and (photo.ts, photo.sequence, photo.session_id) == (other["ts"], other["sequence"], other["session_id"]):
                 extra.append((photo, other["site"]))
-        matches = memory.rank_regions(snapshot_id, site, companions=extra)
+        matches = memory.rank_regions(snapshot_id, site, companions=extra, allow_local_fallback=True)
         if "indexing" in matches:
             report["indexing"] = matches["indexing"]
             return recommend(
@@ -211,6 +213,12 @@ def search_plan(
         if "candidates" in matches:
             candidates = matches["candidates"]
             report.update(candidates=candidates, image_model=matches["image_model"])
+            if matches.get("ambiguous_margin") and len(companions) < 2:
+                report["disambiguation_hint"] = {
+                    "reason": "low_score_margin",
+                    "score_margin": matches.get("score_margin", 0.0),
+                    "suggested_action": "compare_top_candidates_or_add_reference",
+                }
             eligible = {p["site"] for p in available}
             if multi := matches.get("multi_view"):
                 report["multi_view"] = multi
@@ -244,6 +252,19 @@ def search_plan(
                 "inspect_alternate_view", current["state"], "find_object", target=target,
                 snapshot_id=viewpoint["snapshot_id"],
             )
+        if occupancy is not None and robot_pose is not None:
+            grid, origin_x, _origin_y, res = occupancy
+            nbv = memory.propose_memory_views(
+                site,
+                grid,
+                float(origin_x),
+                float(res),
+                (float(robot_pose[0]), float(robot_pose[1])),
+                robot_z=float(robot_pose[2]),
+                max_views=3,
+            )
+            if nbv:
+                report["proposed_views"] = nbv
         return recommend("inspect_alternate_view", current["state"], "find_object", target=target)
     if snapshot_id in failed:
         return recommend("inspect_alternate_view", "previous_view_failed", "find_object", target=target)

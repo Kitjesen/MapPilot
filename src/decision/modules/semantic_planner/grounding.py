@@ -11,6 +11,7 @@ import sys
 import threading
 import uuid
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 import cv2
@@ -18,6 +19,7 @@ import cv2
 from decision.backends import BackendManager
 from decision.goals.fast import FastPathMixin
 from decision.modules.llm import LLMRequest, LLMResponse
+from decision.semantic_navigation.active_viewpoints import MemorySiteHint, propose_inspection_views
 from decision.semantic_navigation.execution import GoalExecution
 from decision.semantic_navigation.intent import (
     HybridSemanticIntentParser,
@@ -271,7 +273,7 @@ class _GroundingMixin:
             grounding_scene = self._grounding_scene(source)
             query = parse_object_query(instruction)
             resolver_instruction = instruction
-            if query is not None and not any(
+            if query is not None and not query.relation and not any(
                 token in instruction.lower() for token in ("旁边", "附近", "near", "next to", "close by")
             ):
                 # Resolve known object phrases through the same canonical label
@@ -309,7 +311,10 @@ class _GroundingMixin:
 
     def _recall_landmark(self, instruction: str, *, after_verification: TargetVerification | None = None) -> bool:
         query_obj = parse_object_query(instruction)
-        query_text = query_obj.label.replace("_", " ") if query_obj is not None else instruction
+        if query_obj is not None:
+            query_text = query_obj.phrase if query_obj.anchor else query_obj.label.replace("_", " ")
+        else:
+            query_text = instruction
         mem_hits = self._scene_memory.matching_sites(query_text)
         tried_positions = [
             t.position
@@ -469,6 +474,89 @@ class _GroundingMixin:
             and self._current_instruction == request.instruction
         )
 
+    def _prioritize_observation_candidates(
+        self,
+        request: ObservationRequest,
+        candidates: list[tuple[float, PoseStamped]],
+        standoffs: Sequence[float],
+        changing_view: TargetVerification | None,
+    ) -> list[tuple[float, PoseStamped]]:
+        blocked_poses: list[tuple[float, float]] = []
+        if request.target.site:
+            for ev in self._scene_memory._site_events(sites={request.target.site}).get(request.target.site, ()):
+                if ev.state in {"blocked", "partial"} and ev.observer is not None:
+                    blocked_poses.append((float(ev.observer[0]), float(ev.observer[1])))
+        if changing_view is not None:
+            blocked_poses.extend((float(vp[0]), float(vp[1])) for vp in changing_view.viewpoints)
+        if not blocked_poses:
+            return candidates
+        blocked_poses = list(dict.fromkeys(blocked_poses))
+        tx, ty, _ = request.target.position
+        rx, ry, rz = float(request.robot_pose.x), float(request.robot_pose.y), float(request.robot_pose.z)
+
+        commands = self._backends.get("nav.commands") if self._backends else None
+        dmap = getattr(commands, "depth_map", None) if commands is not None else None
+        if dmap is not None and hasattr(dmap, "grid"):
+            lock = getattr(dmap, "_lock", None)
+            with lock if lock is not None else nullcontext():
+                grid = np.asarray(dmap.grid, dtype=np.uint8).copy()
+                origin = float(getattr(dmap, "origin", 0.0))
+                res = float(getattr(dmap, "res", 0.20))
+            if grid.ndim == 2 and grid.size > 0 and res > 0.0:
+                hint = MemorySiteHint(
+                    site=request.target.site or request.target.object_id,
+                    label=request.target.label,
+                    position=request.target.position,
+                    state="blocked",
+                    age_s=0.0,
+                    blocked_observer_poses=tuple(blocked_poses),
+                )
+                nbv = propose_inspection_views(
+                    grid,
+                    origin,
+                    res,
+                    hint,
+                    (rx, ry),
+                    robot_z=rz,
+                    radii=tuple(float(d) for d in standoffs) or (float(self._approach_dist),),
+                    n_angles=16,
+                    max_views=6,
+                )
+                if nbv:
+                    nbv_cands = [
+                        (
+                            round(math.hypot(c.x - tx, c.y - ty), 3),
+                            PoseStamped(
+                                Pose(Vector3(float(c.x), float(c.y), rz), Quaternion.from_yaw(float(c.yaw))),
+                                frame_id=request.robot_pose.frame_id,
+                            ),
+                        )
+                        for c in nbv
+                    ]
+                    deduped = [
+                        pair
+                        for pair in candidates
+                        if not any(math.hypot(pair[1].x - np_p.x, pair[1].y - np_p.y) < 0.25 for _, np_p in nbv_cands)
+                    ]
+                    return nbv_cands + deduped
+
+        blocked_az = [
+            math.atan2(oy - ty, ox - tx)
+            for ox, oy in blocked_poses
+            if math.hypot(ox - tx, oy - ty) > 1e-4
+        ]
+        if not blocked_az:
+            return candidates
+
+        def _escape_score(pair: tuple[float, PoseStamped]) -> float:
+            _, pose = pair
+            az = math.atan2(float(pose.y) - ty, float(pose.x) - tx)
+            occ_esc = min(0.5 * (1.0 - math.cos(az - b)) for b in blocked_az)
+            travel_m = math.hypot(float(pose.x) - rx, float(pose.y) - ry)
+            return occ_esc / (1.0 + 0.25 * travel_m)
+
+        return sorted(candidates, key=_escape_score, reverse=True)
+
     def _select_observation_goal(self, request: ObservationRequest, preview: Any) -> None:
         """Check bounded hypotheses through the registered native read-only RPC."""
         try:
@@ -536,6 +624,7 @@ class _GroundingMixin:
                             ),
                             *candidates,
                         ]
+            candidates = self._prioritize_observation_candidates(request, candidates, standoffs, changing_view)
             failed_xy = tuple(self._failed_approach_poses.get(request.target.object_id, ()))
             for dist_m, pose in candidates:
                 if not self._observation_request_is_current(request):
@@ -2212,7 +2301,13 @@ class _GroundingMixin:
             if raw_candidates:
                 parsed = parse_object_query(search.instruction)
                 if parsed is not None and parsed.label:
-                    ranked = self._scene_memory.rank_frontiers_with_memory(raw_candidates, parsed.label)
+                    ranked = self._scene_memory.rank_frontiers_with_memory(
+                        raw_candidates,
+                        parsed.label,
+                        anchor_label=parsed.anchor,
+                        anchor_predicate=parsed.relation,
+                        search_since_ts=search.started_ts,
+                    )
                     if any(float(row.get("memory_delta", 0.0)) != 0.0 for row in ranked):
                         raw_candidates = ranked
             if self._visual_search and self._visual_llm_available():

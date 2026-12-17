@@ -405,6 +405,9 @@ class SemanticPlannerModule(
                 fast_path_threshold=self._fast_threshold,
                 save_dir=self._save_dir,
             )
+            prior_engine = getattr(self._goal_resolver, "_semantic_prior_engine", None)
+            if prior_engine is not None:
+                self._scene_memory.set_semantic_prior(prior_engine)
             logger.info("GoalResolver initialized (threshold=%.2f)", self._fast_threshold)
         except Exception as e:
             self._record_backend_error("goal_resolver", e)
@@ -414,6 +417,7 @@ class SemanticPlannerModule(
             from decision.frontiers.scorer import FrontierScorer
 
             self._frontier_scorer = FrontierScorer()
+            self._frontier_scorer.set_scene_memory(self._scene_memory)
             logger.info("FrontierScorer initialized")
         except Exception as e:
             self._record_backend_error("frontier_scorer", e)

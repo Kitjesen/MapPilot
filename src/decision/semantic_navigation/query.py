@@ -23,6 +23,9 @@ class ObjectQuery:
     action: str = "find"
     source: str = "rules"
     phrase: str = ""
+    relation: str = ""
+    anchor: str = ""
+    anchor_aliases: tuple[str, ...] = ()
 
 
 _CHINESE_QUANTITY = re.compile(r"^(?P<quantity>[一二两三四五六七八九十百\d]+)(?P<unit>瓶|罐|杯|个|只|件|台|本|张|把)?")
@@ -65,6 +68,51 @@ def _number(token: str) -> int:
     return 1
 
 
+_ZH_RELATIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^(.+?)(?:上面|上方|顶上|上)的(.+)$"), "on"),
+    (re.compile(r"^(.+?)(?:下面|下方|底下|下)的(.+)$"), "under"),
+    (re.compile(r"^(.+?)(?:旁边|边上|附近|周围|旁)的(.+)$"), "next_to"),
+    (re.compile(r"^(.+?)(?:左侧|左边)的(.+)$"), "left_of"),
+    (re.compile(r"^(.+?)(?:右侧|右边)的(.+)$"), "right_of"),
+)
+
+_EN_RELATIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^(.+?)\s+(?:on\s+top\s+of|on)\s+(?:the\s+|a\s+|an\s+)?(.+)$", re.I), "on"),
+    (re.compile(r"^(.+?)\s+(?:underneath|under|below)\s+(?:the\s+|a\s+|an\s+)?(.+)$", re.I), "under"),
+    (re.compile(r"^(.+?)\s+(?:next\s+to|beside|near|by)\s+(?:the\s+|a\s+|an\s+)?(.+)$", re.I), "next_to"),
+    (re.compile(r"^(.+?)\s+(?:to\s+the\s+left\s+of|left\s+of)\s+(?:the\s+|a\s+|an\s+)?(.+)$", re.I), "left_of"),
+    (re.compile(r"^(.+?)\s+(?:to\s+the\s+right\s+of|right\s+of)\s+(?:the\s+|a\s+|an\s+)?(.+)$", re.I), "right_of"),
+)
+
+_ZH_ANCHOR_ALIASES = {"桌": "桌子", "桌面": "桌子", "架": "架子"}
+
+
+def parse_relation_filter(text: str) -> tuple[str, str, str]:
+    """Split an optional spatial-relation constraint into `(subject, predicate, anchor)`."""
+    clean = unicodedata.normalize("NFKC", str(text or "")).strip(" \t，。！？、,.!?;；:：")
+    if not clean:
+        return "", "", ""
+    for pattern, pred in _ZH_RELATIONS:
+        m = pattern.match(clean)
+        if m:
+            anchor = m.group(1).strip(" \t，。！？、,.!?;；:：")
+            anchor = re.sub(r"^在(?=\S)", "", anchor)
+            anchor = _ZH_ANCHOR_ALIASES.get(anchor, anchor)
+            subject = m.group(2).strip(" \t，。！？、,.!?;；:：")
+            stripped_sub = re.sub(r"^(?:那|这|一)(?:只|个|件|台|把|瓶|张|本|款|辆)?", "", subject).strip()
+            subject = stripped_sub or subject
+            if subject and anchor:
+                return subject, pred, anchor
+    for pattern, pred in _EN_RELATIONS:
+        m = pattern.match(clean)
+        if m:
+            subject = re.sub(r"^(?:the|a|an)\s+", "", m.group(1).strip(), flags=re.I).strip()
+            anchor = re.sub(r"^(?:the|a|an)\s+", "", m.group(2).strip(), flags=re.I).strip()
+            if subject and anchor:
+                return subject, pred, anchor
+    return clean, "", ""
+
+
 def _canonicalize(value: str) -> tuple[str, tuple[str, ...]]:
     normalized = _compact(value).lower()
     for label, aliases in _ALIASES.items():
@@ -101,8 +149,19 @@ def parse_object_query(text: str) -> ObjectQuery | None:
     remainder = remainder.strip(" \t，。！？、,.!?;；:：")
     if not remainder:
         return None
-    label, aliases = _canonicalize(remainder)
-    return ObjectQuery(raw_text=raw, label=label, aliases=aliases, quantity=quantity, phrase=remainder)
+    subject, relation, anchor = parse_relation_filter(remainder)
+    label, aliases = _canonicalize(subject or remainder)
+    anchor_label, anchor_aliases = _canonicalize(anchor) if anchor else ("", ())
+    return ObjectQuery(
+        raw_text=raw,
+        label=label,
+        aliases=aliases,
+        quantity=quantity,
+        phrase=remainder,
+        relation=relation,
+        anchor=anchor_label if anchor else "",
+        anchor_aliases=anchor_aliases,
+    )
 
 
-__all__ = ["ObjectQuery", "parse_object_query"]
+__all__ = ["ObjectQuery", "parse_object_query", "parse_relation_filter"]

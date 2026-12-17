@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -393,6 +393,78 @@ class TemporalRelationGraph:
         return {
             "edges": [rel.to_dict() for bucket in self._edges.values() for rel in bucket],
         }
+
+    def export_rows(self) -> list[dict[str, Any]]:
+        """Serialize edges as flat rows suitable for SQLite persistence."""
+        rows: list[dict[str, Any]] = []
+        for (subj, pred, obj, yaw_bucket), bucket in self._edges.items():
+            yb = "*" if yaw_bucket is None else str(yaw_bucket)
+            ekey = f"{subj}|{pred}|{obj}|{yb}"
+            for rel in bucket:
+                rows.append({
+                    "edge_key": ekey,
+                    "subject_site": rel.subject_site,
+                    "subject_label": rel.subject_label,
+                    "predicate": rel.predicate,
+                    "object_site": rel.object_site,
+                    "object_label": rel.object_label,
+                    "first_ts": float(rel.first_ts),
+                    "last_ts": float(rel.last_ts),
+                    "distance_m": float(rel.distance_m),
+                    "viewpoint_yaw": rel.viewpoint_yaw,
+                    "status": rel.status,
+                    "ended_ts": rel.ended_ts,
+                    "ended_by_snapshot": rel.ended_by_snapshot,
+                    "end_reason": rel.end_reason,
+                    "support_snapshots": list(rel.support_snapshots),
+                    "support_ts": list(rel._support_ts),
+                })
+        return rows
+
+    def load_rows(self, rows: Iterable[Mapping[str, Any]]) -> None:
+        """Load persisted relation rows into the graph while preserving historical slices."""
+        import json
+
+        for raw in rows:
+            snaps = raw.get("support_snapshots", raw.get("support_snapshots_json", ()))
+            if isinstance(snaps, str):
+                snaps = json.loads(snaps)
+            sup_ts = raw.get("support_ts", raw.get("support_ts_json", ()))
+            if isinstance(sup_ts, str):
+                sup_ts = json.loads(sup_ts)
+            rel = TemporalRelation(
+                subject_site=str(raw["subject_site"]),
+                subject_label=str(raw["subject_label"]),
+                predicate=str(raw["predicate"]),
+                object_site=str(raw["object_site"]),
+                object_label=str(raw["object_label"]),
+                first_ts=float(raw["first_ts"]),
+                last_ts=float(raw["last_ts"]),
+                support_snapshots=[str(s) for s in (snaps or ())],
+                distance_m=float(raw.get("distance_m", 0.0)),
+                viewpoint_yaw=(None if raw.get("viewpoint_yaw") is None else float(raw["viewpoint_yaw"])),
+                status=str(raw.get("status", "active")),
+                ended_ts=(None if raw.get("ended_ts") is None else float(raw["ended_ts"])),
+                ended_by_snapshot=str(raw.get("ended_by_snapshot") or ""),
+                end_reason=str(raw.get("end_reason") or ""),
+                _support_ts=[float(t) for t in (sup_ts or ())],
+            )
+            key = _edge_key(rel)
+            bucket = self._edges.setdefault(key, [])
+            existing = next((r for r in bucket if abs(r.first_ts - rel.first_ts) < 1e-6), None)
+            if existing is None:
+                bucket.append(rel)
+                self._index_relation(rel)
+            else:
+                existing.last_ts = max(existing.last_ts, rel.last_ts)
+                existing.status = rel.status
+                existing.ended_ts = rel.ended_ts
+                existing.ended_by_snapshot = rel.ended_by_snapshot
+                existing.end_reason = rel.end_reason
+                for sid, sts in zip(rel.support_snapshots, rel._support_ts or [rel.last_ts] * len(rel.support_snapshots)):
+                    if sid not in existing.support_snapshots:
+                        existing.support_snapshots.append(sid)
+                        existing._support_ts.append(sts)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TemporalRelationGraph:

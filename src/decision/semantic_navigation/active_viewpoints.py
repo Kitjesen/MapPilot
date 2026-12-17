@@ -27,6 +27,10 @@ _FRONTIER_REASON_LABELS = (
     "uncertain_partial_site",
     "uncertain_stale_site",
     "uncertain_unknown_site",
+    "anchor_proximity",
+    "checked_absent_support",
+    "room_semantic_prior",
+    "low_prior_room",
 )
 
 
@@ -305,11 +309,21 @@ def score_frontiers_with_memory(
     relocation_bonus: float = 0.35,
     stale_bonus: float = 0.25,
     support_positions: Sequence[tuple[float, float]] = (),
+    anchor_positions: Sequence[tuple[float, float]] = (),
+    absent_support_positions: Sequence[tuple[float, float]] = (),
+    room_priors: Sequence[float] = (),
+    anchor_r: float = 3.0,
+    anchor_bonus: float = 0.32,
+    absent_suppress_r: float = 1.35,
+    absent_penalty: float = 0.25,
 ) -> list[dict[str, Any]]:
-    """Re-rank frontier candidates using site refutation, relocation halos, and uncertainty."""
+    """Re-rank frontier candidates using site refutation, relocation halos, anchors, and room priors."""
     if not frontiers:
         return []
     matching_hints = [h for h in hints if _label_matches(h.label, target_label)]
+    anchor_xy = [(float(ax), float(ay)) for ax, ay in anchor_positions]
+    absent_xy = [(float(ex), float(ey)) for ex, ey in absent_support_positions]
+    r_priors = [max(-0.25, min(0.35, float(p))) if math.isfinite(float(p)) else 0.0 for p in room_priors]
     if not is_vision_core_disabled() and _rust_score_frontiers_memory is not None:
         f_arr = np.array(
             [[float(f.get("x", 0.0)), float(f.get("y", 0.0)), float(f.get("score", 0.0))] for f in frontiers],
@@ -342,6 +356,8 @@ def score_frontiers_with_memory(
             if support_positions
             else np.empty((0, 2), dtype=np.float64)
         )
+        a_arr = np.array(anchor_xy, dtype=np.float64) if anchor_xy else None
+        e_arr = np.array(absent_xy, dtype=np.float64) if absent_xy else None
         scored = _rust_score_frontiers_memory(
             f_arr,
             h_arr,
@@ -353,6 +369,13 @@ def score_frontiers_with_memory(
             float(relocation_r),
             float(relocation_bonus),
             float(stale_bonus),
+            a_arr,
+            e_arr,
+            r_priors or None,
+            float(anchor_r),
+            float(anchor_bonus),
+            float(absent_suppress_r),
+            float(absent_penalty),
         )
         ranked: list[dict[str, Any]] = []
         for frontier, (score_val, delta_val, codes) in zip(frontiers, scored):
@@ -366,8 +389,11 @@ def score_frontiers_with_memory(
         return ranked
 
     ranked = []
+    has_anchors = bool(anchor_xy) and anchor_r > 1e-6 and anchor_bonus > 0.0
+    has_absent = bool(absent_xy) and absent_suppress_r > 1e-6 and absent_penalty > 0.0
+    ar_den = max(1e-6, float(anchor_r))
 
-    for frontier in frontiers:
+    for idx_f, frontier in enumerate(frontiers):
         item = dict(frontier)
         base = float(item.get("score", 0.0))
         fx = float(item.get("x", 0.0))
@@ -376,6 +402,7 @@ def score_frontiers_with_memory(
         suppress_pen = 0.0
         reloc_boost = 0.0
         stale_boost = 0.0
+        anchor_boost = 0.0
         reasons: list[str] = []
 
         near_support = any(math.hypot(fx - sx, fy - sy) <= 1.5 for sx, sy in support_positions)
@@ -430,8 +457,27 @@ def score_frontiers_with_memory(
                         stale_boost = max(stale_boost, stale_bonus * decay)
                         reasons.append(f"uncertain_{state}_site")
 
+        if has_anchors:
+            for ax, ay in anchor_xy:
+                dist = math.hypot(fx - ax, fy - ay)
+                if dist <= anchor_r:
+                    decay = max(0.0, 1.0 - dist / ar_den)
+                    anchor_boost = max(anchor_boost, float(anchor_bonus) * (0.40 + 0.60 * decay))
+                    reasons.append("anchor_proximity")
+        if has_absent:
+            for ex, ey in absent_xy:
+                if math.hypot(fx - ex, fy - ey) <= absent_suppress_r:
+                    suppress_pen = max(suppress_pen, float(absent_penalty))
+                    reasons.append("checked_absent_support")
+        room_prior = r_priors[idx_f] if idx_f < len(r_priors) else 0.0
+        if room_prior > 1e-6:
+            reasons.append("room_semantic_prior")
+        elif room_prior < -1e-6:
+            reasons.append("low_prior_room")
+
         # Keep refuted-site penalty dominant if a frontier sits directly on an invalidated clear site.
-        delta = (-suppress_pen + stale_boost) if suppress_pen > 0.0 else (reloc_boost + stale_boost)
+        base_delta = (-suppress_pen + stale_boost + anchor_boost) if suppress_pen > 0.0 else (reloc_boost + stale_boost + anchor_boost)
+        delta = base_delta + room_prior
         item["score"] = round(base + delta, 5)
         item["memory_delta"] = round(delta, 5)
         if reasons:

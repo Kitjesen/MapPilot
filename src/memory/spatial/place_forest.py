@@ -1,0 +1,386 @@
+"""Hierarchical place forest (Embodied-RAG style) persisted per map and epoch."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+_ROOM_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "kitchen": ("kitchen", "厨房", "茶水间"),
+    "office": ("office", "办公室", "工位", "办公区"),
+    "living_room": ("living_room", "living room", "客厅", "休息室", "会客厅"),
+    "bedroom": ("bedroom", "卧室", "睡房"),
+    "bathroom": ("bathroom", "restroom", "toilet", "卫生间", "洗手间", "厕所"),
+    "dining": ("dining", "dining_room", "dining room", "餐厅", "饭厅", "食堂"),
+    "charging_bay": ("charging_bay", "charging bay", "charging", "充电区", "充电桩"),
+    "loading_dock": ("loading_dock", "loading dock", "装卸区", "装货区"),
+    "qc_lab": ("qc_lab", "lab", "质检室", "实验室"),
+    "electrical_room": ("electrical_room", "server_room", "配电室", "机房"),
+    "warehouse_racks": ("warehouse_racks", "storage", "仓库", "货架区"),
+    "corridor": ("corridor", "hallway", "走廊", "过道"),
+}
+
+_ALIAS_TO_ROOM: dict[str, str] = {
+    alias.lower(): room for room, aliases in _ROOM_SYNONYMS.items() for alias in aliases
+}
+
+
+def _canonical_room(raw: str) -> str:
+    text = str(raw or "").strip().lower()
+    if not text:
+        return "unknown"
+    return _ALIAS_TO_ROOM.get(text, text)
+
+
+def _room_terms(raw_text: str) -> tuple[set[str], set[str]]:
+    """Extract matched canonical room labels and plain search tokens."""
+    low = str(raw_text or "").strip().lower()
+    rooms: set[str] = set()
+    for alias, canon in _ALIAS_TO_ROOM.items():
+        if alias and alias in low:
+            rooms.add(canon)
+    tokens = {tok for tok in re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]{2,}", low) if tok}
+    return rooms, tokens
+
+
+@dataclass(slots=True)
+class PlaceNode:
+    """One hierarchical place node in the Embodied-RAG spatial semantic forest."""
+
+    place_id: str
+    parent_place_id: str = ""
+    level: int = 1
+    room_label: str = "unknown"
+    name: str = ""
+    center_xy: tuple[float, float] = (0.0, 0.0)
+    radius_m: float = 2.5
+    summary_text: str = ""
+    labels: tuple[str, ...] = ()
+    source: str = "camera"
+    visits: int = 1
+    updated_ts: float = 0.0
+    snapshot_id: str = ""
+    neighbors: tuple[str, ...] = ()
+
+    def to_row(self) -> dict[str, Any]:
+        return {
+            "place_id": self.place_id,
+            "parent_place_id": self.parent_place_id,
+            "level": int(self.level),
+            "room_label": self.room_label,
+            "name": self.name,
+            "center_x": float(self.center_xy[0]),
+            "center_y": float(self.center_xy[1]),
+            "radius_m": float(self.radius_m),
+            "summary_text": self.summary_text,
+            "labels": list(self.labels),
+            "neighbors": list(self.neighbors),
+            "source": self.source,
+            "visits": int(self.visits),
+            "updated_ts": float(self.updated_ts),
+            "snapshot_id": self.snapshot_id,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "place_id": self.place_id,
+            "parent_place_id": self.parent_place_id,
+            "level": int(self.level),
+            "room_label": self.room_label,
+            "name": self.name,
+            "x": round(float(self.center_xy[0]), 3),
+            "y": round(float(self.center_xy[1]), 3),
+            "radius_m": round(float(self.radius_m), 2),
+            "summary_text": self.summary_text,
+            "labels": list(self.labels),
+            "neighbors": list(self.neighbors),
+            "source": self.source,
+            "visits": int(self.visits),
+            "updated_ts": float(self.updated_ts),
+            "snapshot_id": self.snapshot_id,
+        }
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> PlaceNode:
+        raw_labels = row.get("labels", row.get("labels_json", ()))
+        if isinstance(raw_labels, str):
+            try:
+                raw_labels = json.loads(raw_labels)
+            except Exception:
+                raw_labels = ()
+        raw_neighbors = row.get("neighbors", row.get("neighbors_json", ()))
+        if isinstance(raw_neighbors, str):
+            try:
+                raw_neighbors = json.loads(raw_neighbors)
+            except Exception:
+                raw_neighbors = ()
+        return cls(
+            place_id=str(row["place_id"]),
+            parent_place_id=str(row.get("parent_place_id") or ""),
+            level=int(row.get("level", 1)),
+            room_label=str(row.get("room_label") or "unknown"),
+            name=str(row.get("name") or ""),
+            center_xy=(float(row.get("center_x", row.get("x", 0.0))), float(row.get("center_y", row.get("y", 0.0)))),
+            radius_m=float(row.get("radius_m", 2.5)),
+            summary_text=str(row.get("summary_text") or ""),
+            labels=tuple(str(x) for x in (raw_labels or ())),
+            source=str(row.get("source") or "camera"),
+            visits=max(1, int(row.get("visits", 1))),
+            updated_ts=float(row.get("updated_ts", 0.0)),
+            snapshot_id=str(row.get("snapshot_id") or ""),
+            neighbors=tuple(str(x) for x in (raw_neighbors or ())),
+        )
+
+
+def _merge_labels(existing: tuple[str, ...], incoming: Sequence[str], limit: int = 8) -> tuple[str, ...]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for raw in (*incoming, *existing):
+        lbl = str(raw or "").strip().lower()
+        if not lbl or lbl in seen:
+            continue
+        seen.add(lbl)
+        merged.append(lbl)
+        if len(merged) >= limit:
+            break
+    return tuple(merged)
+
+
+class SemanticPlaceForest:
+    """Two-level persistent semantic place hierarchy (level 1 room zone -> level 2 named spot)."""
+
+    def __init__(self) -> None:
+        self._nodes: dict[str, PlaceNode] = {}
+        self._last_zone_id: str = ""
+        self._counters: dict[str, int] = {}
+
+    def clear(self) -> None:
+        self._nodes.clear()
+        self._last_zone_id = ""
+        self._counters.clear()
+
+    def _next_id(self, prefix: str) -> str:
+        nxt = self._counters.get(prefix, 0) + 1
+        while f"{prefix}:{nxt}" in self._nodes:
+            nxt += 1
+        self._counters[prefix] = nxt
+        return f"{prefix}:{nxt}"
+
+    def _link_neighbor(self, a: PlaceNode, b_id: str) -> None:
+        if not b_id or b_id == a.place_id:
+            return
+        if b_id not in a.neighbors:
+            a.neighbors = (*a.neighbors, b_id)
+        other = self._nodes.get(b_id)
+        if other is not None and a.place_id not in other.neighbors:
+            other.neighbors = (*other.neighbors, a.place_id)
+
+    def upsert_zone(
+        self,
+        room_label: str,
+        center_xy: tuple[float, float],
+        labels: Sequence[str],
+        *,
+        ts: float,
+        snapshot_id: str = "",
+        radius_m: float = 2.5,
+        summary: str = "",
+    ) -> PlaceNode:
+        room = _canonical_room(room_label)
+        x, y = float(center_xy[0]), float(center_xy[1])
+        clean_labels = tuple(dict.fromkeys(str(lbl).strip().lower() for lbl in labels if str(lbl).strip()))
+
+        best: PlaceNode | None = None
+        best_dist = float("inf")
+        for node in self._nodes.values():
+            if node.level != 1 or node.room_label != room:
+                continue
+            d = math.hypot(node.center_xy[0] - x, node.center_xy[1] - y)
+            if d <= radius_m and d < best_dist:
+                best = node
+                best_dist = d
+
+        if best is None:
+            pid = self._next_id(f"room:{room}")
+            lbls = clean_labels[:8]
+            desc = summary.strip() or (f"{room}: {', '.join(lbls[:4])}" if lbls else room)
+            best = PlaceNode(
+                place_id=pid,
+                parent_place_id="",
+                level=1,
+                room_label=room,
+                name=room,
+                center_xy=(x, y),
+                radius_m=float(radius_m),
+                summary_text=desc,
+                labels=lbls,
+                source="camera",
+                visits=1,
+                updated_ts=float(ts),
+                snapshot_id=str(snapshot_id or ""),
+            )
+            self._nodes[pid] = best
+        else:
+            v = best.visits
+            best.center_xy = ((best.center_xy[0] * v + x) / (v + 1), (best.center_xy[1] * v + y) / (v + 1))
+            best.visits = v + 1
+            best.labels = _merge_labels(best.labels, clean_labels, limit=8)
+            best.updated_ts = max(best.updated_ts, float(ts))
+            if snapshot_id:
+                best.snapshot_id = snapshot_id
+            if summary.strip():
+                best.summary_text = summary.strip()
+            elif best.labels:
+                best.summary_text = f"{room}: {', '.join(best.labels[:4])}"
+
+        if self._last_zone_id and self._last_zone_id != best.place_id:
+            self._link_neighbor(best, self._last_zone_id)
+        self._last_zone_id = best.place_id
+        return best
+
+    def remember_spot(
+        self,
+        name: str,
+        center_xy: tuple[float, float],
+        *,
+        room_label: str = "unknown",
+        summary: str = "",
+        ts: float = 0.0,
+        snapshot_id: str = "",
+    ) -> PlaceNode:
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            raise ValueError("place name must not be empty")
+        x, y = float(center_xy[0]), float(center_xy[1])
+        parent = self._nearest_room(x, y, max_dist=4.0)
+        eff_room = _canonical_room(room_label)
+        if eff_room == "unknown" and parent is not None:
+            eff_room = parent.room_label
+
+        existing = next(
+            (n for n in self._nodes.values() if n.level == 2 and n.name.lower() == clean_name.lower()),
+            None,
+        )
+        if existing is None:
+            slug = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "_", clean_name.lower()).strip("_") or "spot"
+            pid = self._next_id(f"spot:{slug}")
+            existing = PlaceNode(
+                place_id=pid,
+                parent_place_id=parent.place_id if parent is not None else "",
+                level=2,
+                room_label=eff_room,
+                name=clean_name,
+                center_xy=(x, y),
+                radius_m=1.2,
+                summary_text=summary.strip() or clean_name,
+                labels=(),
+                source="user_note",
+                visits=1,
+                updated_ts=float(ts),
+                snapshot_id=str(snapshot_id or ""),
+            )
+            self._nodes[pid] = existing
+        else:
+            existing.parent_place_id = parent.place_id if parent is not None else existing.parent_place_id
+            existing.room_label = eff_room if eff_room != "unknown" else existing.room_label
+            existing.center_xy = (x, y)
+            existing.summary_text = summary.strip() or existing.summary_text
+            existing.source = "user_note"
+            existing.visits += 1
+            existing.updated_ts = max(existing.updated_ts, float(ts))
+            if snapshot_id:
+                existing.snapshot_id = snapshot_id
+        return existing
+
+    def _nearest_room(self, x: float, y: float, *, max_dist: float) -> PlaceNode | None:
+        best: PlaceNode | None = None
+        best_d = float(max_dist)
+        for node in self._nodes.values():
+            if node.level != 1:
+                continue
+            d = math.hypot(node.center_xy[0] - x, node.center_xy[1] - y)
+            if d <= best_d:
+                best = node
+                best_d = d
+        return best
+
+    def place_at(self, x: float, y: float) -> PlaceNode | None:
+        spots: list[tuple[float, PlaceNode]] = []
+        rooms: list[tuple[float, PlaceNode]] = []
+        for node in self._nodes.values():
+            d = math.hypot(node.center_xy[0] - float(x), node.center_xy[1] - float(y))
+            if node.level == 2 and d <= min(node.radius_m, 1.5):
+                spots.append((d, node))
+            elif node.level == 1 and d <= node.radius_m:
+                rooms.append((d, node))
+        if spots:
+            return min(spots, key=lambda pair: pair[0])[1]
+        if rooms:
+            return min(rooms, key=lambda pair: pair[0])[1]
+        return None
+
+    def query(
+        self,
+        text: str = "",
+        *,
+        room_label: str = "",
+        near_xy: tuple[float, float] | None = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        q_raw = str(text or "").strip().lower()
+        room_f = _canonical_room(room_label) if room_label else ""
+        q_rooms, q_tokens = _room_terms(q_raw)
+        if room_f and room_f != "unknown":
+            q_rooms.add(room_f)
+
+        scored: list[tuple[float, PlaceNode]] = []
+        for node in self._nodes.values():
+            if room_f and room_f != "unknown" and node.room_label != room_f:
+                continue
+            if not q_raw and not q_rooms:
+                base = float(node.visits) + (0.5 if node.level == 2 else 0.0)
+                if near_xy is not None:
+                    base -= 0.05 * math.hypot(node.center_xy[0] - near_xy[0], node.center_xy[1] - near_xy[1])
+                scored.append((base, node))
+                continue
+
+            score = 0.0
+            name_low = node.name.lower()
+            room_low = node.room_label.lower()
+            if q_raw and name_low == q_raw:
+                score += 5.0
+            elif q_raw and (q_raw in name_low or (name_low and name_low in q_raw)):
+                score += 3.0
+            if node.room_label in q_rooms or (room_low and any(tok in room_low for tok in q_tokens)):
+                score += 2.5
+            summary_low = node.summary_text.lower()
+            label_blob = " ".join(node.labels)
+            for tok in q_tokens:
+                if tok in label_blob:
+                    score += 1.5
+                elif tok in summary_low:
+                    score += 1.0
+            if score <= 0.0:
+                continue
+            score += min(0.5, 0.05 * node.visits)
+            if near_xy is not None:
+                score -= 0.02 * math.hypot(node.center_xy[0] - near_xy[0], node.center_xy[1] - near_xy[1])
+            scored.append((score, node))
+
+        scored.sort(key=lambda pair: (pair[0], pair[1].updated_ts), reverse=True)
+        return [node.to_dict() for _, node in scored[: max(1, int(limit))]]
+
+    def to_rows(self) -> list[dict[str, Any]]:
+        return [node.to_row() for node in self._nodes.values()]
+
+    def load_rows(self, rows: Iterable[Mapping[str, Any]]) -> None:
+        for row in rows:
+            node = PlaceNode.from_row(row)
+            self._nodes[node.place_id] = node
+            prefix, _, tail = node.place_id.rpartition(":")
+            if prefix and tail.isdigit():
+                self._counters[prefix] = max(self._counters.get(prefix, 0), int(tail))

@@ -65,9 +65,10 @@ class Frontier:
     direction_label: str = ""  # "north" / "east" / etc.
     nearby_labels: list[str] = field(default_factory=list)
     description: str = ""
+    memory_reason: str = ""
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "frontier_id": self.frontier_id,
             "center_world": {
                 "x": round(sanitize_float(float(self.center_world[0])), 2),
@@ -79,6 +80,9 @@ class Frontier:
             "direction": self.direction_label,
             "nearby_objects": self.nearby_labels,
         }
+        if self.memory_reason:
+            out["memory_reason"] = self.memory_reason
+        return out
 
 
 def angle_to_label(angle: float) -> str:

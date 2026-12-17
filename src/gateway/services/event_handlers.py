@@ -233,7 +233,9 @@ def handle_gnss_fusion_health(gw: Any, state: Any) -> None:
     gw.push_event({"type": "gnss_fusion", "data": data})
 
 
-_AGENT_SSE_EVENT_TYPES = frozenset({"agent_message", "agent_turn", "agent_approval", "agent_thought"})
+_AGENT_SSE_EVENT_TYPES = frozenset(
+    {"agent_message", "agent_turn", "agent_approval", "agent_thought", "agent_narration"}
+)
 
 
 def handle_agent_message(gw: Any, msg: Any) -> None:
@@ -241,6 +243,31 @@ def handle_agent_message(gw: Any, msg: Any) -> None:
         payload = msg if isinstance(msg, dict) else {"text": str(msg)}
         raw_type = payload.get("event_type") or payload.get("type")
         event_type = raw_type if raw_type in _AGENT_SSE_EVENT_TYPES else "agent_message"
+        if event_type == "agent_narration":
+            text = str(payload.get("text") or "")
+            cue = dict(payload["cue"]) if isinstance(payload.get("cue"), dict) else None
+            gw.push_event(
+                {
+                    "type": "agent_narration",
+                    "conversation_id": str(payload.get("conversation_id") or ""),
+                    "run_id": str(payload.get("run_id") or ""),
+                    "trip_id": str(payload.get("trip_id") or ""),
+                    "text": text,
+                    "cue": cue,
+                    "ts": float(payload.get("ts", time.time())),
+                }
+            )
+            voice_bridge = getattr(gw, "_voice_cue_bridge", None)
+            if voice_bridge is not None and text:
+                notify = getattr(voice_bridge, "notify_narration", None)
+                if not callable(notify):
+                    notify = getattr(voice_bridge, "speak", None)
+                if callable(notify):
+                    try:
+                        notify(text)
+                    except Exception:
+                        logger.debug("handle_agent_message: voice narration skipped", exc_info=True)
+            return
         if event_type == "agent_turn":
             gw.push_event(
                 {

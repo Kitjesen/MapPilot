@@ -120,8 +120,27 @@ def review_surface(
     samples = np.full(len(z), "unknown", dtype=object)
     samples[~inside] = "outside"
     samples[valid & (delta < -margin_m)] = "blocked"
-    samples[valid & (delta > margin_m)] = "through"
-    samples[valid & (np.abs(delta) <= margin_m)] = "surface"
+    through_mask = valid & (delta > margin_m)
+    surf_mask = valid & (np.abs(delta) <= margin_m)
+    samples[through_mask] = "through"
+    samples[surf_mask] = "surface"
+
+    delta_lo = float(delta[valid].min()) if valid.any() else None
+    # Reclassify trailing bottom-band grazing hits on horizontal support planes when pitched down.
+    if float(map_from_camera[2, 2]) < -0.05 and len(points) > 0 and valid.all():
+        n_surf = int(surf_mask.sum())
+        n_through = int(through_mask.sum())
+        if n_surf > 0 and n_through > 0 and n_through * 4 >= (n_surf + n_through) * 3:
+            z_vals = points[:, 2]
+            z_min = float(z_vals.min())
+            z_span = float(z_vals.max()) - z_min
+            if (
+                z_span >= 0.015
+                and float(delta[surf_mask].min()) > 0.015
+                and float(z_vals[surf_mask].max()) <= z_min + 0.35 * z_span
+            ):
+                samples[surf_mask] = "through"
+                delta_lo = float(delta[through_mask].min())
 
     counts = dict(Counter(samples.tolist()))
     rect = None
@@ -134,7 +153,7 @@ def review_surface(
         "counts": counts,
         "samples": samples.tolist(),
         "uv": uv.tolist(),
-        "delta_m": [float(delta[valid].min()), float(delta[valid].max())] if valid.any() else None,
+        "delta_m": [delta_lo, float(delta[valid].max())] if valid.any() else None,
     }
 
 
@@ -204,15 +223,24 @@ class DepthView:
         points = reference_points(
             self.depth, self.intrinsics, self.map_from_camera, (left, top, right, end), scale=self.scale
         )
-        if not len(points):
+        raw_len = len(points)
+        if not raw_len:
             return None
         z = (points - self.map_from_camera[:3, 3]) @ self.map_from_camera[:3, 2]
+        z_sorted = np.sort(z)
+        z_fg = float(z_sorted[raw_len // 4])
+        bg_cutoff = z_fg + max(0.10, 2.0 * (BELIEF_SIGMA_BASE + BELIEF_SIGMA_DEPTH_COEFF * z_fg))
+        fg_mask = z <= bg_cutoff
+        fg_count = int(fg_mask.sum())
+        if 12 <= fg_count < raw_len:
+            points = points[fg_mask]
+            z = z[fg_mask]
         if z.min() < lo or z.max() > hi:
             return None
         # The registered depth often ends above the bottom of the RGB image.
         # Never infer clearance from a few surviving pixels at that edge.
         nearby = np.empty((0, 3))
-        if len(points) == 25:
+        if raw_len == 25:
             for rect in (
                 (left, round(bottom + height * 0.15), right, round(bottom + height * 0.45)),
                 (left - width, top, right - width, end),

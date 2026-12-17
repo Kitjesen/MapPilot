@@ -31,7 +31,7 @@ def activity_type(name: str, *, role: str = "tool") -> str:
         return "inspection"
     if name.startswith("navigate_") or name in {
         "preview_navigation", "start_navigation", "get_navigation_status", "cancel_navigation",
-        "pause_navigation", "resume_navigation", "set_navigation_speed", "find_object",
+        "pause_navigation", "resume_navigation", "set_navigation_speed", "find_object", "guide_to",
     }:
         return "navigation"
     return "tool"
