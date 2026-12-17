@@ -6,7 +6,7 @@ import { buildSessionIntent } from "../src/sessionIntent.ts";
 test("the composer emits a canonical multi-robot SessionIntent", () => {
   const intent = buildSessionIntent({
     sessionId: "factory_validation",
-    mujocoVersion: "3.10.0",
+    mujocoVersion: "4.1.0",
     seed: 20260809,
     worldRef: "factory_park_hf@1.0.0",
     scenarioRef: "",
@@ -34,7 +34,7 @@ test("the composer emits a canonical multi-robot SessionIntent", () => {
     schema: "lingtu.sim.session-intent.v1",
     session: {
       session_id: "factory_validation",
-      mujoco_version: "3.10.0",
+      mujoco_version: "4.1.0",
       seed: 20260809,
       world: "factory_park_hf@1.0.0",
       robots: [
@@ -106,7 +106,7 @@ function minimalRobot() {
 function minimalInput() {
   return {
     sessionId: "safe_session",
-    mujocoVersion: "3.10.0",
+    mujocoVersion: "4.1.0",
     seed: 1,
     worldRef: "open_field@1.0.0",
     scenarioRef: "",

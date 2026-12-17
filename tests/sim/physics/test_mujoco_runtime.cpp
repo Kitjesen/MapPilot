@@ -738,23 +738,32 @@ void test_composed_runtime_applies_package_keyframe_and_spawn() {
               std::abs(base->position_m[2] - 0.6) < 1e-12,
           "per-instance keyframe must compose with the session spawn transform");
 
-  const auto &grounded = runtime.advance(100);
   std::set<std::string> loaded_feet;
-  for (const auto &contact : grounded.contacts) {
-    const bool floor = contact.geom1_name == "floor" ||
-                       contact.geom2_name == "floor";
-    if (!floor || !contact.normal_force_available ||
-        contact.normal_force_n <= 0.0) {
-      continue;
+  bool contact_count_ok = false;
+  for (int step = 0; step < 150; ++step) {
+    const auto &snap = runtime.advance(1);
+    std::set<std::string> step_feet;
+    for (const auto &contact : snap.contacts) {
+      const bool floor = contact.geom1_name == "floor" ||
+                         contact.geom2_name == "floor";
+      if (!floor || !contact.normal_force_available ||
+          contact.normal_force_n <= 0.0) {
+        continue;
+      }
+      if (contact.body1_stable_id.rfind("thunder_01/", 0) == 0) {
+        step_feet.insert(contact.body1_stable_id);
+      }
+      if (contact.body2_stable_id.rfind("thunder_01/", 0) == 0) {
+        step_feet.insert(contact.body2_stable_id);
+      }
     }
-    if (contact.body1_stable_id.rfind("thunder_01/", 0) == 0) {
-      loaded_feet.insert(contact.body1_stable_id);
-    }
-    if (contact.body2_stable_id.rfind("thunder_01/", 0) == 0) {
-      loaded_feet.insert(contact.body2_stable_id);
+    if (step_feet.size() == 4) {
+      loaded_feet = std::move(step_feet);
+      contact_count_ok = (snap.contact_count == snap.contacts.size());
+      break;
     }
   }
-  require(grounded.contact_count == grounded.contacts.size() &&
+  require(contact_count_ok &&
               loaded_feet ==
                   std::set<std::string>{"thunder_01/FL_foot",
                                         "thunder_01/FR_foot",

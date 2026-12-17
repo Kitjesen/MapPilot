@@ -20,6 +20,7 @@ RECORD_SIMULATION_CLOCK = 6
 RECORD_REGISTERED_CLOUD_WITH_ORIGIN = 7
 RECORD_GNSS = 8
 RECORD_MEASUREMENT = 9
+RECORD_JOINT_STATE = 10
 MID360_ACCEL_MPS2_PER_G = 9.80665
 
 HEADER = struct.Struct("<4sB3xQIII")
@@ -96,6 +97,7 @@ def encode_record(
         RECORD_REGISTERED_CLOUD_WITH_ORIGIN,
         RECORD_GNSS,
         RECORD_MEASUREMENT,
+        RECORD_JOINT_STATE,
     }:
         raise ValueError(f"unsupported LTU1 record_type: {encoded_type}")
     encoded_timestamp = _unsigned_int("timestamp_ns", timestamp_ns, _UINT64_MAX)
@@ -115,6 +117,36 @@ def encode_record(
         len(encoded_payload),
     )
     return EncodedSensorRecord(encoded_type, header, encoded_payload)
+
+
+def encode_joint_state(
+    robot_model: str,
+    names: list[str] | tuple[str, ...],
+    position: Any,
+    velocity: Any,
+    effort: Any,
+    *,
+    timestamp_ns: int,
+    sequence: int,
+) -> EncodedSensorRecord:
+    """Encode one LTU1 JointState record matching Rust `decode_joint_state_payload`."""
+    count = len(names)
+    if count == 0 or count > 256:
+        raise ValueError("joint_state requires 1..=256 joints")
+    model_bytes = str(robot_model).encode("utf-8")
+    parts = [struct.pack("<H", len(model_bytes)), model_bytes]
+    for i, name in enumerate(names):
+        nb = str(name).encode("utf-8")
+        parts.append(struct.pack("<H", len(nb)))
+        parts.append(nb)
+        parts.append(struct.pack("<3d", float(position[i]), float(velocity[i]), float(effort[i])))
+    return encode_record(
+        RECORD_JOINT_STATE,
+        timestamp_ns=timestamp_ns,
+        sequence=sequence,
+        count=count,
+        payload=b"".join(parts),
+    )
 
 
 def encode_gnss(sample: Any) -> EncodedSensorRecord:

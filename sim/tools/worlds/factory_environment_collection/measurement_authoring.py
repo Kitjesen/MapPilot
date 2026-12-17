@@ -169,7 +169,7 @@ def write_measurement_candidate(repo_root: Path, candidate_dir: Path, output_dir
     session = {
         "schema": "lingtu.sim.session.v1",
         "session_id": WORLD_ID,
-        "mujoco_version": "3.10.0",
+        "mujoco_version": "4.1.0",
         "seed": 20261023,
         "world": f"{WORLD_ID}@{VERSION}",
         "robots": [

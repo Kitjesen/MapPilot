@@ -173,23 +173,23 @@ def test_development_containers_reuse_the_native_build_seam() -> None:
 
 
 def test_python_ci_installs_locked_extras_and_runs_the_synced_environment() -> None:
-    """Keep required extras and Python 3.10 when CI consumes the lockfile."""
+    """Keep required extras and per-job Python versions when CI consumes the lockfile."""
 
     workflow = yaml.safe_load((ROOT / ".github/workflows/test-python.yml").read_text(encoding="utf-8"))
     triggers = workflow.get("on", workflow.get(True))
     assert "uv.lock" in triggers["push"]["paths"]
     assert "docker/**" in triggers["push"]["paths"]
-    for job_name, expected_extras in {
-        "test-shard": {"dev", "sim-recording", "nlp", "agent", "llm"},
-        "windows-toolchain": {"dev"},
+    for job_name, (expected_python, expected_extras) in {
+        "test-shard": ("3.11", {"dev", "sim-recording", "nlp", "agent", "llm"}),
+        "windows-toolchain": ("3.10", {"dev"}),
     }.items():
         steps = workflow["jobs"][job_name]["steps"]
         setup = next(step for step in steps if step.get("uses", "").startswith("actions/setup-python@"))
-        assert setup["with"]["python-version"] == "3.10"
+        assert setup["with"]["python-version"] == expected_python
         commands = [shlex.split(step["run"]) for step in steps if "run" in step]
         sync = next(command for command in commands if command[:2] == ["uv", "sync"])
         assert "--locked" in sync
-        assert sync[sync.index("--python") + 1] == "3.10"
+        assert sync[sync.index("--python") + 1] == expected_python
         extras = {sync[index + 1] for index, token in enumerate(sync) if token == "--extra"}
         assert extras == expected_extras
         test = next(command for command in commands if "pytest" in command)

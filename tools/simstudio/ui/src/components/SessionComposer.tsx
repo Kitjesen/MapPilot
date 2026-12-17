@@ -96,7 +96,7 @@ export function SessionComposer({
   const scenarios = useMemo(() => packagesOfKind(packages, "scenario"), [packages]);
 
   const [sessionId, setSessionId] = useState("");
-  const [mujocoVersion, setMujocoVersion] = useState("3.10.0");
+  const [mujocoVersion, setMujocoVersion] = useState("4.1.0");
   const [seed, setSeed] = useState(1);
   const [worldRef, setWorldRef] = useState("");
   const [scenarioRef, setScenarioRef] = useState("");

@@ -1048,7 +1048,7 @@ def test_create_recording_launch_assembles_production_runtime_and_ue_capture(
     session.write_text(
         """schema: lingtu.sim.session.v1
 session_id: thunderv4_factory_park_hf_motion_recording_test
-mujoco_version: 3.10.0
+mujoco_version: 4.1.0
 seed: 20260808
 world: factory_park_hf@1.0.0
 robots:
@@ -1128,7 +1128,7 @@ def test_create_recording_launch_accepts_one_required_truth_odometry_stream(
     session.write_text(
         """schema: lingtu.sim.session.v1
 session_id: thunderv4_factory_park_truth_recording_test
-mujoco_version: 3.10.0
+mujoco_version: 4.1.0
 seed: 20260809
 world: factory_park_hf@1.0.0
 robots:

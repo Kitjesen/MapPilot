@@ -35,6 +35,7 @@ pub enum SensorRecordType {
     RegisteredCloudWithOrigin = 7,
     Gnss = 8,
     Measurement = 9,
+    JointState = 10,
 }
 
 impl SensorRecordType {
@@ -49,6 +50,7 @@ impl SensorRecordType {
             7 => Some(Self::RegisteredCloudWithOrigin),
             8 => Some(Self::Gnss),
             9 => Some(Self::Measurement),
+            10 => Some(Self::JointState),
             _ => None,
         }
     }
@@ -64,6 +66,7 @@ impl SensorRecordType {
             Self::SimulationClock => "simulation_clock",
             Self::Gnss => "gnss",
             Self::Measurement => "measurement",
+            Self::JointState => "joint_state",
         }
     }
 
@@ -108,6 +111,15 @@ pub struct CameraRecord {
     pub payload: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct JointStateRecord {
+    pub robot_model: String,
+    pub names: Vec<String>,
+    pub position: Vec<f64>,
+    pub velocity: Vec<f64>,
+    pub effort: Vec<f64>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SensorRecordStats {
     pub clouds: u64,
@@ -118,6 +130,7 @@ pub struct SensorRecordStats {
     pub simulation_clocks: u64,
     pub gnss: u64,
     pub measurements: u64,
+    pub joint_states: u64,
     pub bytes: u64,
 }
 
@@ -225,6 +238,12 @@ pub fn validate_sensor_record_header(header: &SensorRecordHeader) -> Result<(), 
                 return Err(
                     "LTU1 simulation clock timestamp exceeds int32 seconds range".to_owned()
                 );
+            }
+            Ok(())
+        }
+        SensorRecordType::JointState => {
+            if header.count == 0 || header.count > 256 || header.payload_bytes < 2 {
+                return Err("LTU1 joint_state requires 1..=256 joints".to_owned());
             }
             Ok(())
         }
@@ -475,6 +494,69 @@ pub fn decode_measurement_record(record: &SensorRecord) -> Result<MeasurementRec
     Ok(measurement)
 }
 
+pub fn decode_joint_state_payload(record: &SensorRecord) -> Result<JointStateRecord, String> {
+    require_record_type(record, SensorRecordType::JointState)?;
+    let buf = &record.payload;
+    let mut off = 0usize;
+    let read_str = |off: &mut usize| -> Result<String, String> {
+        if *off + 2 > buf.len() {
+            return Err("LTU1 joint_state truncated string length".to_owned());
+        }
+        let len = u16::from_le_bytes([buf[*off], buf[*off + 1]]) as usize;
+        *off += 2;
+        if *off + len > buf.len() {
+            return Err("LTU1 joint_state truncated string bytes".to_owned());
+        }
+        let s = std::str::from_utf8(&buf[*off..*off + len])
+            .map_err(|_| "LTU1 joint_state invalid UTF-8".to_owned())?
+            .to_owned();
+        *off += len;
+        Ok(s)
+    };
+    let read_f64 = |off: &mut usize| -> Result<f64, String> {
+        if *off + 8 > buf.len() {
+            return Err("LTU1 joint_state truncated float64".to_owned());
+        }
+        let v = f64::from_le_bytes([
+            buf[*off],
+            buf[*off + 1],
+            buf[*off + 2],
+            buf[*off + 3],
+            buf[*off + 4],
+            buf[*off + 5],
+            buf[*off + 6],
+            buf[*off + 7],
+        ]);
+        *off += 8;
+        if !v.is_finite() {
+            return Err("LTU1 joint_state contains non-finite float".to_owned());
+        }
+        Ok(v)
+    };
+    let robot_model = read_str(&mut off)?;
+    let count = record.header.count as usize;
+    let mut names = Vec::with_capacity(count);
+    let mut position = Vec::with_capacity(count);
+    let mut velocity = Vec::with_capacity(count);
+    let mut effort = Vec::with_capacity(count);
+    for _ in 0..count {
+        names.push(read_str(&mut off)?);
+        position.push(read_f64(&mut off)?);
+        velocity.push(read_f64(&mut off)?);
+        effort.push(read_f64(&mut off)?);
+    }
+    if off != buf.len() {
+        return Err("LTU1 joint_state has trailing payload bytes".to_owned());
+    }
+    Ok(JointStateRecord {
+        robot_model,
+        names,
+        position,
+        velocity,
+        effort,
+    })
+}
+
 pub fn accumulate_sensor_record_stats(record: &SensorRecord, stats: &mut SensorRecordStats) {
     stats.bytes += (SENSOR_RECORD_HEADER_BYTES + record.payload.len()) as u64;
     match record.header.record_type {
@@ -488,6 +570,7 @@ pub fn accumulate_sensor_record_stats(record: &SensorRecord, stats: &mut SensorR
         SensorRecordType::SimulationClock => stats.simulation_clocks += 1,
         SensorRecordType::Gnss => stats.gnss += 1,
         SensorRecordType::Measurement => stats.measurements += 1,
+        SensorRecordType::JointState => stats.joint_states += 1,
     }
 }
 

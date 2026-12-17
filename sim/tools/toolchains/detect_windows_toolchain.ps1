@@ -78,7 +78,7 @@ function Find-MuJoCoRoot {
             if (Test-Path -LiteralPath $Base -PathType Container) { $Candidates += @(Get-ChildItem -LiteralPath $Base -Directory | Sort-Object Name -Descending | ForEach-Object FullName) }
         }
     }
-    $Candidates | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ "include\mujoco\mujoco.h") -PathType Leaf) } | Sort-Object -Unique | Select-Object -First 1
+    $Candidates | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ "include\mujoco\mujoco.h") -PathType Leaf) } | Select-Object -Unique | Select-Object -First 1
 }
 function Detect-MuJoCo {
     $C = New-Component "mujoco_sdk"; $Root = Find-MuJoCoRoot

@@ -1095,7 +1095,7 @@ def test_multi_robot_control_inputs_have_distinct_instance_routes(
     session.write_text(
         """schema: lingtu.sim.session.v1
 session_id: two_thunder_control
-mujoco_version: 3.10.0
+mujoco_version: 4.1.0
 seed: 11
 world: open_field@1.0.0
 robots:
@@ -1370,19 +1370,19 @@ def test_package_path_that_escapes_repo_root_is_rejected(tmp_path: Path) -> None
 
 
 def test_mujoco_compatibility_is_checked(tmp_path: Path) -> None:
-    source = SESSION.read_text(encoding="utf-8").replace("mujoco_version: 3.10.0", "mujoco_version: 3.9.0")
+    source = SESSION.read_text(encoding="utf-8").replace("mujoco_version: 4.1.0", "mujoco_version: 3.9.0")
     session = tmp_path / "incompatible.yaml"
     session.write_text(source, encoding="utf-8")
 
-    with pytest.raises(CatalogError, match=r"requires MuJoCo 3\.10\.x"):
+    with pytest.raises(CatalogError, match=r"requires MuJoCo 4\.1\.x"):
         _resolver().resolve(session)
 
 
 def test_mujoco_4_compatibility_is_accepted(tmp_path: Path) -> None:
-    source = SESSION.read_text(encoding="utf-8").replace("mujoco_version: 3.10.0", "mujoco_version: 4.0.1")
+    source = SESSION.read_text(encoding="utf-8").replace("mujoco_version: 4.1.0", "mujoco_version: 4.1.1")
     session = tmp_path / "mujoco4.yaml"
     session.write_text(source, encoding="utf-8")
 
     resolved = _resolver().resolve(session)
 
-    assert resolved.session["mujoco_version"] == "4.0.1"
+    assert resolved.session["mujoco_version"] == "4.1.1"

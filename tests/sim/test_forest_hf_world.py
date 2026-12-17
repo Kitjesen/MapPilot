@@ -184,7 +184,7 @@ def test_session_resolution_uses_the_declared_world_mjcf(
             {
                 "schema": "lingtu.sim.session.v1",
                 "session_id": "forest_hf_missing_terrain",
-                "mujoco_version": "3.10.0",
+                "mujoco_version": "4.1.0",
                 "seed": 20260819,
                 "world": "forest_hf@2.0.0",
                 "robots": [

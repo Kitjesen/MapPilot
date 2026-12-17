@@ -31,9 +31,9 @@ use lingtu_sim_adapters::run_plan_process_environment::{
 use lingtu_sim_adapters::runtime_os::{install_stop_signal_handlers, stop_requested};
 use lingtu_sim_adapters::sensor_record_protocol::{
     accumulate_sensor_record_stats, decode_camera_payload, decode_gnss_payload, decode_imu_payload,
-    decode_measurement_record, decode_odom_prior_payload, decode_point_payload,
-    decode_sensor_origin, read_sensor_record, CameraRecord, SensorRecordReadStatus,
-    SensorRecordStats, SensorRecordType,
+    decode_joint_state_payload, decode_measurement_record, decode_odom_prior_payload,
+    decode_point_payload, decode_sensor_origin, read_sensor_record, CameraRecord,
+    SensorRecordReadStatus, SensorRecordStats, SensorRecordType,
 };
 use lingtu_sim_adapters::snapshot_file::replace_snapshot_file;
 use lingtu_sim_adapters::truth_status_snapshot::truth_status_snapshot;
@@ -784,6 +784,7 @@ fn run_records<R: Read>(
 
     let mut all_camera_dds: Option<CameraDdsPublisher> = None;
     let mut gnss_dds: Option<GnssDdsWriter> = None;
+    let mut joint_state_pub: Option<TypedPublisher<msg::JointState>> = None;
     let mut gnss_validator: Option<GnssStreamValidator> = None;
     let mut measurement_dds: Option<MeasurementDdsWriter> = None;
     let mut measurement_validator = MeasurementStreamValidator::new(
@@ -865,6 +866,39 @@ fn run_records<R: Read>(
                     measurement_dds = Some(MeasurementDdsWriter::with_session(sess)?);
                 }
                 measurement_dds.as_ref().unwrap().write(&measurement)?;
+            }
+            continue;
+        }
+
+        if record.header.record_type == SensorRecordType::JointState {
+            let js = decode_joint_state_payload(&record)?;
+            if !config.validate_records {
+                if joint_state_pub.is_none() {
+                    let sess = match shared_session {
+                        Some(s) => Arc::clone(s),
+                        None => Arc::new(BusSession::open(config.domain_id, None)?),
+                    };
+                    joint_state_pub = Some(sess.declare_typed_publisher::<msg::JointState>(
+                        topics::ROBOT_JOINT_STATES.wire_key,
+                        topics::ROBOT_JOINT_STATES.qos,
+                    )?);
+                }
+                let ts_ns = record.header.timestamp_ns;
+                let wire = msg::JointState {
+                    header: msg::Header {
+                        stamp: msg::Time {
+                            sec: (ts_ns / 1_000_000_000) as i32,
+                            nanosec: (ts_ns % 1_000_000_000) as u32,
+                        },
+                        frame_id: "body".to_owned(),
+                    },
+                    robot_model: js.robot_model,
+                    names: js.names,
+                    position: js.position,
+                    velocity: js.velocity,
+                    effort: js.effort,
+                };
+                joint_state_pub.as_ref().unwrap().publish(&wire)?;
             }
             continue;
         }
@@ -1038,7 +1072,8 @@ fn run_records<R: Read>(
             }
             SensorRecordType::SimulationClock
             | SensorRecordType::Gnss
-            | SensorRecordType::Measurement => {}
+            | SensorRecordType::Measurement
+            | SensorRecordType::JointState => {}
         }
     }
     finish_records(config, dds, &mut scans, &stats, 0)

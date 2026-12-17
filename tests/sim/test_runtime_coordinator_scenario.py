@@ -387,7 +387,7 @@ def _physics_only_scenario_bundle(
     session.write_text(
         f"""schema: lingtu.sim.session.v1
 session_id: scenario_builtin_dispatch
-mujoco_version: 3.10.0
+mujoco_version: 4.1.0
 seed: 20260805
 world: open_field@1.0.0
 scenario: open_field_pedestrian_crossing@1.0.0

@@ -331,7 +331,7 @@ def test_published_world_is_immediately_composable_with_integrity_bound_projecti
         "schema": "lingtu.sim.session-intent.v1",
         "session": {
             "session_id": "published_world_compose",
-            "mujoco_version": "3.10.0",
+            "mujoco_version": "4.1.0",
             "seed": 7,
             "world": world_ref,
             "robots": [

@@ -159,7 +159,7 @@ def _write_bundle(
             {
                 "schema": "lingtu.sim.session.v1",
                 "session_id": session_id,
-                "mujoco_version": "3.10.0",
+                "mujoco_version": "4.1.0",
                 "seed": 7,
                 "world": "test.world@1.0.0",
                 "robots": [],
