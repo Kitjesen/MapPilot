@@ -34,7 +34,11 @@ if str(SRC) not in sys.path:
 import numpy as np
 from sim.catalog import resolve_robot_default_policy
 
-from decision.semantic_navigation.agentic_harness import LocalNavigationScout, camera_pose_from_robot
+from decision.semantic_navigation.agentic_harness import (
+    LocalNavigationScout,
+    bbox_to_map_coords,
+    camera_pose_from_robot,
+)
 from decision.semantic_navigation.guide_controller import GuideController
 from decision.semantic_navigation.narration import NarrationRouter
 from decision.semantic_navigation.scene_memory import OnlineSceneMemory
@@ -195,73 +199,185 @@ def _motion_metrics(motion_log_path: Path) -> dict[str, Any]:
     }
 
 
+def _camera_intrinsics(model: Any, width: int = 640, height: int = 480) -> np.ndarray:
+    fovy = float(getattr(model.vis.global_, "fovy", 45.0) or 45.0)
+    fy = (0.5 * height) / math.tan(math.radians(fovy * 0.5))
+    return np.array(
+        [[fy, 0.0, 0.5 * (width - 1)], [0.0, fy, 0.5 * (height - 1)], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+
+
+def _render_rgbd_pose(
+    renderer: Any,
+    data: Any,
+    pose: tuple[float, float, float, float],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Render one offscreen MuJoCo 4.1 RGB-D frame and OpenCV cam_to_world matrix."""
+    import cv2
+
+    import mujoco
+
+    x, y, z, yaw = (float(v) for v in pose[:4])
+    cam = mujoco.MjvCamera()
+    cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+    look_dist = 3.2
+    cam.lookat[:] = [x + look_dist * math.cos(yaw), y + look_dist * math.sin(yaw), max(0.55, z + 0.15)]
+    cam.distance = look_dist
+    cam.azimuth = math.degrees(yaw)
+    cam.elevation = -8.0
+
+    renderer.disable_depth_rendering()
+    renderer.update_scene(data, camera=cam)
+    bgr = cv2.cvtColor(renderer.render().copy(), cv2.COLOR_RGB2BGR)
+
+    renderer.enable_depth_rendering()
+    renderer.update_scene(data, camera=cam)
+    depth = renderer.render().copy()
+    renderer.disable_depth_rendering()
+
+    cam_T = camera_pose_from_robot(
+        (x, y, z, yaw),
+        cam_offset=(0.0, 0.0, max(0.25, 0.55 - z)),
+        pitch_rad=math.radians(-8.0),
+    )
+    if hasattr(renderer.scene, "camera") and len(renderer.scene.camera) > 0:
+        gl_cam = renderer.scene.camera[0]
+        fwd = np.asarray(gl_cam.forward, dtype=np.float64)
+        up_w = np.asarray(gl_cam.up, dtype=np.float64)
+        fn = float(np.linalg.norm(fwd))
+        if fn > 1e-6:
+            fwd /= fn
+            right = np.cross(fwd, up_w)
+            rn = float(np.linalg.norm(right))
+            if rn > 1e-6:
+                right /= rn
+                cam_down = np.cross(fwd, right)
+                cam_down /= max(1e-8, float(np.linalg.norm(cam_down)))
+                cam_T = np.eye(4, dtype=np.float64)
+                cam_T[:3, :3] = np.stack([right, cam_down, fwd], axis=1)
+                cam_T[:3, 3] = np.asarray(gl_cam.pos, dtype=np.float64)
+    return bgr, depth, cam_T
+
+
+def _find_stop_bbox(depth: np.ndarray) -> tuple[list[int], float]:
+    """Select a 2D foreground object/structure bbox from a rendered stop depth map."""
+    h, w = depth.shape[:2]
+    x0, x1 = int(0.15 * w), int(0.85 * w)
+    for y_lo, y_hi in ((0.15, 0.55), (0.22, 0.75)):
+        y0, y1 = int(y_lo * h), int(y_hi * h)
+        band = depth[y0:y1, x0:x1]
+        fg_mask = np.isfinite(band) & (band >= 0.65) & (band <= 8.0)
+        if int(np.count_nonzero(fg_mask)) >= 16:
+            vals = band[fg_mask]
+            d_p10 = float(np.percentile(vals, 10.0))
+            ys, xs = np.nonzero(fg_mask)
+            best_i = int(np.argmin(np.abs(vals - d_p10)))
+            cu = x0 + int(xs[best_i])
+            cv = y0 + int(ys[best_i])
+            half = 60
+            bx0 = max(0, min(w - 2 * half, cu - half))
+            by0 = max(0, min(h - 2 * half, cv - half))
+            return [bx0, by0, bx0 + 2 * half, by0 + 2 * half], d_p10
+    return [w // 3, h // 3, (2 * w) // 3, (2 * h) // 3], float(np.nanmedian(depth[np.isfinite(depth)]))
+
+
+def _verify_stop_bbox(frames: list[dict[str, Any]], K: np.ndarray) -> dict[str, Any]:
+    """Verify bbox_to_map_coords projection on a rendered stop frame."""
+    if not frames:
+        return {"ok": False, "error": "no_stop_frames"}
+    chosen = frames[0]
+    for item in frames:
+        d = item["depth"]
+        h, w = d.shape[:2]
+        band = d[int(0.15 * h) : int(0.55 * h), int(0.15 * w) : int(0.85 * w)]
+        if int(np.count_nonzero(np.isfinite(band) & (band >= 0.65) & (band <= 8.0))) >= 16:
+            chosen = item
+            break
+
+    depth = chosen["depth"]
+    cam_T = chosen["cam_T"]
+    pose = chosen["pose"]
+    label = str(chosen["label"])
+    bbox_px, _ = _find_stop_bbox(depth)
+    res = bbox_to_map_coords(
+        bbox_px,
+        depth,
+        K,
+        cam_T,
+        label=f"stop_{label}",
+        standoff_m=0.85,
+        robot_xy=(float(pose[0]), float(pose[1])),
+    )
+    if not res.get("ok"):
+        return {"ok": False, "stop_label": label, "error": res.get("error", "projection_failed")}
+
+    mx, my, mz = (float(v) for v in res["map_xyz"])
+    gx, gy = (float(v) for v in res["goal_xy"])
+    in_bounds = -2.0 <= mx <= 62.0 and -2.0 <= my <= 52.0 and -0.5 <= mz <= 4.0
+    ray_d = math.dist((mx, my, mz), tuple(float(v) for v in cam_T[:3, 3]))
+    fg_d = float(res["depth_m"])
+    ray_ok = abs(ray_d - fg_d) <= max(0.35, 0.25 * fg_d)
+    planar = math.hypot(mx - float(pose[0]), my - float(pose[1]))
+    standoff_ok = (abs(math.hypot(mx - gx, my - gy) - 0.85) <= 0.05) if planar >= 0.85 else True
+    return {
+        "ok": bool(res.get("frame_id") == "map" and in_bounds and ray_ok and standoff_ok),
+        "stop_label": label,
+        "frame_id": res.get("frame_id"),
+        "bbox_px": res.get("bbox_px"),
+        "map_xyz": res.get("map_xyz"),
+        "depth_m": res.get("depth_m"),
+        "extent_m": res.get("extent_m"),
+        "confidence": res.get("confidence"),
+        "foreground_pixels": res.get("foreground_pixels"),
+        "valid_pixels": res.get("valid_pixels"),
+        "goal_xy": res.get("goal_xy"),
+        "goal_yaw": res.get("goal_yaw"),
+        "in_office_bounds": in_bounds,
+        "ray_consistent": ray_ok,
+        "standoff_ok": standoff_ok,
+    }
+
+
 def _render_snapshot(
     scene_xml: Path,
     poses: list[tuple[str, tuple[float, float, float, float]]],
     mem: OnlineSceneMemory,
     out_dir: Path,
+    *,
+    renderer: Any | None = None,
+    data: Any | None = None,
+    K: np.ndarray | None = None,
+    ts_start: float = 1797480250.0,
+    seq_start: int = 1,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Render MuJoCo 4.1 offscreen RGB-D office snapshots, surfels, and scout packets."""
+    """Render MuJoCo 4.1 offscreen RGB-D office snapshots, surfels, and bbox/recollect checks."""
     saved: list[dict[str, Any]] = []
     if not poses:
-        return saved, {"scout": {}, "novel_recollection": {"ok": False}}
+        return saved, {"scout": {}, "bbox_to_map_check": {"ok": False}, "novel_recollection": {"ok": False}}
     import cv2
 
     import mujoco
 
-    model = mujoco.MjModel.from_xml_path(str(scene_xml))
-    data = mujoco.MjData(model)
-    mujoco.mj_forward(model, data)
-    width, height = 640, 480
-    fovy = float(getattr(model.vis.global_, "fovy", 45.0) or 45.0)
-    fy = (0.5 * height) / math.tan(math.radians(fovy * 0.5))
-    K = np.array(
-        [[fy, 0.0, 0.5 * (width - 1)], [0.0, fy, 0.5 * (height - 1)], [0.0, 0.0, 1.0]],
-        dtype=np.float64,
-    )
+    owns_renderer = renderer is None or data is None or K is None
+    if owns_renderer:
+        model = mujoco.MjModel.from_xml_path(str(scene_xml))
+        data = mujoco.MjData(model)
+        mujoco.mj_forward(model, data)
+        K = _camera_intrinsics(model, width=640, height=480)
+        renderer = mujoco.Renderer(model, height=480, width=640)
+
     scout = LocalNavigationScout(min_think_interval_s=0.5, max_think_interval_s=30.0)
-    renderer = mujoco.Renderer(model, height=height, width=width)
+    stop_frames: list[dict[str, Any]] = []
     try:
-        for idx, (label, (x, y, z, yaw)) in enumerate(poses):
-            cam = mujoco.MjvCamera()
-            cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-            look_dist = 3.2
-            cam.lookat[:] = [x + look_dist * math.cos(yaw), y + look_dist * math.sin(yaw), max(0.55, z + 0.15)]
-            cam.distance = look_dist
-            cam.azimuth = math.degrees(yaw)
-            cam.elevation = -8.0
-            renderer.disable_depth_rendering()
-            renderer.update_scene(data, camera=cam)
-            rgb = renderer.render()
-            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-            renderer.enable_depth_rendering()
-            renderer.update_scene(data, camera=cam)
-            depth = renderer.render()
-            renderer.disable_depth_rendering()
-
-            cam_T = camera_pose_from_robot((x, y, z, yaw), cam_offset=(0.0, 0.0, max(0.25, 0.55 - z)), pitch_rad=math.radians(-8.0))
-            if hasattr(renderer.scene, "camera") and len(renderer.scene.camera) > 0:
-                gl_cam = renderer.scene.camera[0]
-                fwd = np.asarray(gl_cam.forward, dtype=np.float64)
-                up_w = np.asarray(gl_cam.up, dtype=np.float64)
-                fn = float(np.linalg.norm(fwd))
-                if fn > 1e-6:
-                    fwd /= fn
-                    right = np.cross(fwd, up_w)
-                    rn = float(np.linalg.norm(right))
-                    if rn > 1e-6:
-                        right /= rn
-                        cam_down = np.cross(fwd, right)
-                        cam_down /= max(1e-8, float(np.linalg.norm(cam_down)))
-                        cam_T = np.eye(4, dtype=np.float64)
-                        cam_T[:3, :3] = np.stack([right, cam_down, fwd], axis=1)
-                        cam_T[:3, 3] = np.asarray(gl_cam.pos, dtype=np.float64)
-
+        for idx, (label, pose) in enumerate(poses):
+            x, y, z, yaw = (float(v) for v in pose[:4])
+            bgr, depth, cam_T = _render_rgbd_pose(renderer, data, (x, y, z, yaw))
             img_path = out_dir / f"stop_{idx + 1}.png"
             ok, buf = cv2.imencode(".png", bgr)
             if ok:
                 img_path.write_bytes(buf.tobytes())
-            ts_val = 1797480000.0 + idx * 12.0
+            ts_val = float(ts_start) + idx * 2.0
             snap = mem.record_snapshot(
                 bgr,
                 x,
@@ -270,7 +386,7 @@ def _render_snapshot(
                 yaw,
                 labels=(label,),
                 ts=ts_val,
-                sequence=idx + 1,
+                sequence=int(seq_start) + idx,
                 changed=True,
                 keep_full=True,
                 depth=depth,
@@ -286,6 +402,7 @@ def _render_snapshot(
                 robot_z=z,
                 ts=ts_val,
             )
+            stop_frames.append({"label": label, "pose": (x, y, z, yaw), "depth": depth, "cam_T": cam_T})
             saved.append(
                 {
                     "label": label,
@@ -297,8 +414,10 @@ def _render_snapshot(
                 }
             )
     finally:
-        renderer.close()
+        if owns_renderer:
+            renderer.close()
 
+    bbox_check = _verify_stop_bbox(stop_frames, K)
     recollect_meta: dict[str, Any] = {"ok": False}
     target_site = mem._last_zone_id
     if target_site:
@@ -313,7 +432,11 @@ def _render_snapshot(
             ok, buf = cv2.imencode(".png", novel_bgr)
             if ok:
                 (out_dir / "recollect_novel_view.png").write_bytes(buf.tobytes())
-    return saved, {"scout": scout.stats(), "novel_recollection": recollect_meta}
+    return saved, {
+        "scout": scout.stats(),
+        "bbox_to_map_check": bbox_check,
+        "novel_recollection": recollect_meta,
+    }
 
 
 def _scenario_config(scenario: str) -> dict[str, Any]:
@@ -444,6 +567,14 @@ def run_eval(
     router = NarrationRouter(min_interval_s=0.0, min_move_m=0.0)
     guide = GuideController(narration_router=router, waypoints_client=client.navigation)
 
+    import mujoco
+
+    mj_model = mujoco.MjModel.from_xml_path(str(scene_xml))
+    mj_data = mujoco.MjData(mj_model)
+    mujoco.mj_forward(mj_model, mj_data)
+    mj_K = _camera_intrinsics(mj_model, width=640, height=480)
+    mj_renderer = mujoco.Renderer(mj_model, height=480, width=640)
+
     procs: list[tuple[str, subprocess.Popen[Any], Any]] = []
     captured_stop_poses: list[tuple[str, tuple[float, float, float, float]]] = []
     escort_results: dict[str, Any] = {
@@ -457,6 +588,11 @@ def run_eval(
     final_mission: dict[str, Any] = {}
     dispatch_receipt: dict[str, Any] = {}
     snapshot_info: list[dict[str, Any]] = []
+    online_rgbd_frames = 0
+    online_snapshots_kept = 0
+    online_scout_stats: dict[str, Any] = {}
+    base_ts = 1797480005.0
+    last_live_ts = base_ts
 
     def spawn(label: str, cmd: list[str], log_name: str) -> subprocess.Popen[Any]:
         fh = (out_dir / log_name).open("w", encoding="utf-8")
@@ -593,11 +729,15 @@ def run_eval(
         did_append = not bool(cfg["append_stop"])
         prev_completed = 0
         last_log_t = 0.0
+        last_rgbd_t = -10.0
+        rgbd_interval_s = 3.0
         t_start = time.monotonic()
 
         while sensor_proc.poll() is None:
             time.sleep(0.4)
             elapsed = time.monotonic() - t_start
+            now_ts = max(last_live_ts + 0.05, base_ts + elapsed)
+            last_live_ts = now_ts
             try:
                 status_resp = client.navigation.waypoints_status()
             except Exception:
@@ -607,15 +747,64 @@ def run_eval(
                 continue
             final_mission = mission
             live_pose = _latest_pose(motion_log_path, start_pose)
-            guide.sync_waypoint_status(mission, robot_pose=live_pose, ts=1797480005.0 + elapsed)
-            guide.step_escort(live_pose, ts=1797480005.0 + elapsed, memory=mem)
+            prev_wp = (
+                gstate.waypoints[gstate.waypoint_idx]
+                if (gstate.waypoints and 0 <= gstate.waypoint_idx < len(gstate.waypoints))
+                else None
+            )
+            guide.sync_waypoint_status(mission, robot_pose=live_pose, ts=now_ts)
+
+            bgr = depth = cam_T = None
+            cur_K = None
+            if (elapsed - last_rgbd_t) >= rgbd_interval_s:
+                last_rgbd_t = elapsed
+                bgr, depth, cam_T = _render_rgbd_pose(mj_renderer, mj_data, live_pose)
+                cur_K = mj_K
+                online_rgbd_frames += 1
+                active_wp = (
+                    gstate.waypoints[gstate.waypoint_idx]
+                    if (gstate.waypoints and 0 <= gstate.waypoint_idx < len(gstate.waypoints))
+                    else None
+                )
+                active_lbl = (active_wp.label,) if active_wp is not None else ()
+                snap = mem.record_snapshot(
+                    bgr,
+                    live_pose[0],
+                    live_pose[1],
+                    live_pose[2],
+                    live_pose[3],
+                    labels=active_lbl,
+                    ts=now_ts,
+                    sequence=online_rgbd_frames,
+                    changed=False,
+                    keep_full=False,
+                    depth=depth,
+                    K=mj_K,
+                    cam_to_world=cam_T,
+                )
+                if snap is not None:
+                    online_snapshots_kept += 1
+
+            guide.step_escort(
+                live_pose,
+                ts=now_ts,
+                memory=mem,
+                bgr=bgr,
+                depth=depth,
+                K=cur_K,
+                cam_to_world=cam_T,
+            )
 
             m_state = str(mission.get("state") or "").upper()
             comp = int(mission.get("completed_waypoints") or 0)
             skip = int(mission.get("skipped_waypoints") or 0)
             if comp > prev_completed:
-                stop_idx = min(len(gstate.waypoints) - 1, max(0, comp - 1))
-                stop_lbl = gstate.waypoints[stop_idx].label if gstate.waypoints else f"stop_{comp}"
+                stop_idx = min(len(gstate.waypoints) - 1, max(0, comp + skip - 1))
+                stop_lbl = (
+                    prev_wp.label
+                    if prev_wp is not None
+                    else (gstate.waypoints[stop_idx].label if gstate.waypoints else f"stop_{comp}")
+                )
                 captured_stop_poses.append((stop_lbl, live_pose))
                 prev_completed = comp
 
@@ -632,7 +821,7 @@ def run_eval(
                 did_pause_qa_resume = True
                 r_pause = guide.step_escort(
                     live_pose,
-                    ts=1797480005.0 + elapsed,
+                    ts=now_ts + 0.1,
                     memory=mem,
                     companion_distance_m=3.8,
                 )
@@ -651,10 +840,11 @@ def run_eval(
                 )
                 r_resume = guide.step_escort(
                     live_pose,
-                    ts=1797480005.0 + elapsed + 2.2,
+                    ts=now_ts + 2.2,
                     memory=mem,
                     companion_distance_m=1.2,
                 )
+                last_live_ts = now_ts + 2.2
                 escort_results["resume_accepted"] = r_resume.get("pacing_action") == "resume_navigation"
                 print(
                     f"[{scenario}] Escort pause={escort_results['pause_accepted']} paused_state={paused_state} "
@@ -690,18 +880,34 @@ def run_eval(
                 print(f"[{scenario}] Wall timeout reached ({elapsed:.1f}s)", flush=True)
                 break
 
+        online_scout_stats = guide.scout.stats()
+
         try:
             sensor_proc.wait(timeout=15.0)
         except subprocess.TimeoutExpired:
             sensor_proc.terminate()
             sensor_proc.wait(timeout=5.0)
 
-        # Capture real MuJoCo 4.1 RGB-D snapshots at visited guide stops.
+        # Capture real MuJoCo 4.1 RGB-D snapshots and bbox_to_map check at visited guide stops.
         if not captured_stop_poses:
             captured_stop_poses.append(("前台广场", start_pose))
-        snapshot_info, visual_2026 = _render_snapshot(scene_xml, captured_stop_poses[:4], mem, out_dir)
+        snapshot_info, visual_2026 = _render_snapshot(
+            scene_xml,
+            captured_stop_poses[:4],
+            mem,
+            out_dir,
+            renderer=mj_renderer,
+            data=mj_data,
+            K=mj_K,
+            ts_start=last_live_ts + 2.0,
+            seq_start=online_rgbd_frames + 1,
+        )
+        visual_2026["online_rgbd_frames"] = online_rgbd_frames
+        visual_2026["online_snapshots_kept"] = online_snapshots_kept
+        visual_2026["online_scout"] = online_scout_stats
         mem.finish_visit()
     finally:
+        mj_renderer.close()
         for _, proc, fh in reversed(procs):
             if proc.poll() is None:
                 try:
@@ -769,7 +975,8 @@ def run_eval(
     )
     append_gate = escort_results["append_accepted"] if cfg["append_stop"] else True
     false_receding_alerts = sum(1 for a in gstate.critic_alerts if a.kind == "target_receding")
-    receding_gate = (false_receding_alerts == 0) if scenario == "quick_guide" else True
+    receding_gate = false_receding_alerts == 0
+    bbox_check = visual_2026.get("bbox_to_map_check") or {}
     passed = (
         m_state == "SUCCEEDED"
         and comp >= int(cfg["min_completed"])
@@ -780,6 +987,9 @@ def run_eval(
         and receding_gate
         and len(narration_cues) >= 2
         and len(snapshot_info) >= 1
+        and online_rgbd_frames >= 1
+        and int(online_scout_stats.get("steps", 0)) >= 1
+        and bool(bbox_check.get("ok"))
         and bool((visual_2026.get("novel_recollection") or {}).get("ok"))
         and bool(restart_check["ok"])
     )
@@ -790,10 +1000,14 @@ def run_eval(
         "completed_waypoints": comp,
         "skipped_waypoints": skip,
         "false_receding_alerts": false_receding_alerts,
+        "online_rgbd_frames": online_rgbd_frames,
+        "online_snapshots_kept": online_snapshots_kept,
+        "online_scout": online_scout_stats,
+        "bbox_to_map_check": bbox_check,
         "seed_stats": seed_stats,
         "dispatch_preview_feasible": (dispatch_receipt.get("preview") or {}).get("feasible"),
         "escort": escort_results,
-        "metacognition_stats": guide.metacognition.stats(now_ts=1797480200.0),
+        "metacognition_stats": guide.metacognition.stats(now_ts=max(last_live_ts + 20.0, 1797480200.0)),
         "frontier_2026": visual_2026,
         "narration_count": len(narration_cues),
         "narration_cues": narration_cues,

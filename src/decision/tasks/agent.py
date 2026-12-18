@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from decision.semantic_navigation.agentic_harness import camera_pose_from_robot
 from decision.tasks.world_tools import WORLD_INTERFACE_TOOLS, ToolVisualOutput
 from decision.vision.vlm_scene import encode_image_b64
+from runtime.msgs.numpy_compat import np
 
 logger = logging.getLogger(__name__)
 
@@ -391,6 +394,8 @@ class AgentState:
     summary: str = ""
     start_time: float = 0.0
     last_world_sig: Any = None
+    scout_skipped: int = 0
+    scout_triggers: list[str] = field(default_factory=list)
 
 
 class AgentLoop:
@@ -410,6 +415,8 @@ class AgentLoop:
         cancelled: Callable[[], bool] | None = None,
         completion_check: Callable[[], str | None] | None = None,
         audit_sink: list[dict[str, Any]] | None = None,
+        scout: Any | None = None,
+        scout_poll_s: float = 0.05,
     ):
         """Init."""
         self._llm = llm_client
@@ -435,6 +442,8 @@ class AgentLoop:
         self._timeout = timeout
         self._llm_timeout = llm_timeout if llm_timeout is not None else timeout
         self._vlm_agent = None  # lazy-initialized on first VLM tool call
+        self._scout = scout
+        self._scout_poll_s = max(0.0, float(scout_poll_s))
 
         # W2-12: tool-call audit log + required-argument schemas for the 7
         # canonical agent tools. Each `run()` step that reaches `_execute_tool`
@@ -488,8 +497,12 @@ class AgentLoop:
             ctx.get("nav_status"),
             str(ctx.get("visible_objects", ""))[:60],
             str(ctx.get("clause_summary", "")),
+            str(ctx.get("taboo_summary", "")),
         )
         deadline = time.monotonic() + self._timeout
+        pending_ctx: dict[str, Any] | None = ctx
+        max_cruise_skips = max(self._max_steps * 12, 48)
+        consecutive_skips = 0
 
         while state.step < state.max_steps and not state.completed:
             if self._cancelled():
@@ -499,6 +512,30 @@ class AgentLoop:
                 state.failure_reason = "timeout"
                 state.completed = True
                 break
+
+            if self._scout is not None:
+                tick_ctx = pending_ctx if pending_ctx is not None else self._context_fn()
+                pending_ctx = None
+                should_think, scout_pkt = self._scout_gate(tick_ctx)
+                if not should_think:
+                    state.scout_skipped += 1
+                    consecutive_skips += 1
+                    if consecutive_skips <= max_cruise_skips:
+                        if self._scout_poll_s > 0.0:
+                            await asyncio.sleep(min(self._scout_poll_s, max(0.0, deadline - time.monotonic())))
+                        continue
+                consecutive_skips = 0
+                if scout_pkt is not None:
+                    state.scout_triggers.append(scout_pkt.reason)
+                    if scout_pkt.reason in {"critic_alert", "progress_stall", "tight_clearance", "junction_branch"}:
+                        state.messages[:] = [
+                            m for m in state.messages
+                            if not (m.get("role") == "system" and str(m.get("content", "")).startswith("[SCOUT "))
+                        ]
+                        state.messages.append({
+                            "role": "system",
+                            "content": f"[SCOUT reason={scout_pkt.reason} markers={len(scout_pkt.markers)}]",
+                        })
 
             state.step += 1
 
@@ -574,6 +611,49 @@ class AgentLoop:
 
         logger.info("AgentLoop: '%s' -> %d steps, summary: %s", instruction, state.step, state.summary)
         return state
+
+    def _scout_gate(self, ctx: dict[str, Any]) -> tuple[bool, Any | None]:
+        """Gate redundant LLM steps via LocalNavigationScout when frames are attached."""
+        if self._scout is None:
+            return True, None
+        bgr = ctx.get("camera_image")
+        depth = ctx.get("depth_image")
+        if depth is None:
+            depth = ctx.get("depth")
+        if depth is None and bgr is None:
+            return True, None
+        k_arr = ctx.get("camera_intrinsics")
+        if k_arr is None:
+            k_arr = ctx.get("K")
+        if depth is not None and k_arr is None and getattr(depth, "ndim", 0) >= 2 and depth.shape[0] > 0 and depth.shape[1] > 0:
+            h, w = depth.shape[:2]
+            f = (0.5 * float(w)) / math.tan(math.radians(30.0))
+            k_arr = np.array(
+                [[f, 0.0, 0.5 * float(w - 1)], [0.0, f, 0.5 * float(h - 1)], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+        rx = float(ctx.get("robot_x", 0.0))
+        ry = float(ctx.get("robot_y", 0.0))
+        rz = float(ctx.get("robot_z", 0.0))
+        cam_to_world = ctx.get("cam_to_world")
+        if cam_to_world is None:
+            cam_to_world = ctx.get("map_from_camera")
+        if depth is not None and cam_to_world is None:
+            cam_to_world = camera_pose_from_robot((rx, ry, rz, float(ctx.get("robot_yaw", 0.0))))
+        ts_raw = ctx.get("ts")
+        ts = float(ts_raw) if ts_raw is not None else time.monotonic()
+        alerts = ctx.get("critic_alerts") or ()
+        pkt = self._scout.observe(
+            bgr,
+            depth,
+            k_arr,
+            cam_to_world,
+            robot_xy=(rx, ry),
+            robot_z=rz,
+            ts=ts,
+            critic_alerts=alerts,
+        )
+        return bool(pkt.should_think), pkt
 
     async def _llm_call(self, messages: list[dict]) -> dict:
         """Call LLM with tool definitions. Returns parsed response."""
@@ -796,6 +876,7 @@ class AgentLoop:
             ctx.get("nav_status"),
             str(ctx.get("visible_objects", ""))[:60],
             str(ctx.get("clause_summary", "")),
+            str(ctx.get("taboo_summary", "")),
         )
         state_indices = [
             idx for idx, msg in enumerate(state.messages)

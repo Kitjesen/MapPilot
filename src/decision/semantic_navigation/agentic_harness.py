@@ -66,6 +66,75 @@ def camera_pose_from_robot(
     return T
 
 
+def _parse_distortion(D: Sequence[float] | np.ndarray | None) -> np.ndarray | None:
+    if D is None:
+        return None
+    arr = np.asarray(D, dtype=np.float64).reshape(-1)
+    if arr.size == 0:
+        return None
+    if not np.isfinite(arr).all():
+        raise ValueError("non_finite_distortion")
+    if float(np.max(np.abs(arr))) <= 1e-12:
+        return None
+    return arr
+
+
+def _unproject_pixels(
+    us: np.ndarray,
+    vs: np.ndarray,
+    ds: np.ndarray,
+    k_arr: np.ndarray,
+    T: np.ndarray,
+    d_arr: np.ndarray | None = None,
+) -> np.ndarray:
+    """Unproject image pixels (us, vs) at depths ds into Nx3 map-frame points."""
+    if d_arr is not None:
+        pts = np.stack([us, vs], axis=1).reshape(-1, 1, 2).astype(np.float64)
+        rays = cv2.undistortPoints(pts, k_arr, d_arr).reshape(-1, 2)
+        xn, yn = rays[:, 0], rays[:, 1]
+    else:
+        fx, fy = float(k_arr[0, 0]), float(k_arr[1, 1])
+        cx, cy = float(k_arr[0, 2]), float(k_arr[1, 2])
+        xn = (us - cx) / fx
+        yn = (vs - cy) / fy
+    pts_c = np.column_stack((xn * ds, yn * ds, ds))
+    return pts_c @ T[:3, :3].T + T[:3, 3]
+
+
+def _foreground_cluster_mask(ds: np.ndarray) -> np.ndarray:
+    """Select the foreground depth cluster while rejecting far rear wall pixels."""
+    if ds.size < 5:
+        return np.ones(ds.size, dtype=bool)
+    q12, q25, q75 = (float(v) for v in np.percentile(ds, [12.0, 25.0, 75.0]))
+    iqr = q75 - q25
+    fg_anchor: float | None = None
+    band_q25 = min(1.2, max(0.35, 0.22 * q25))
+    if iqr > band_q25:
+        fg_anchor = q12 if (q25 - q12) > band_q25 else q25
+    else:
+        band_q12 = min(1.2, max(0.55, 0.35 * q12))
+        if (q75 - q12) > band_q12:
+            fg_anchor = q12
+
+    if fg_anchor is not None:
+        anchor_band = min(1.2, max(0.35, 0.22 * fg_anchor))
+        lo = min(fg_anchor - anchor_band, q12 - 0.25)
+        fg_mask = (ds >= lo) & (ds <= fg_anchor + anchor_band)
+        min_fg = max(5, int(math.ceil(0.10 * ds.size)))
+        if int(np.count_nonzero(fg_mask)) >= min_fg:
+            fg_ds = ds[fg_mask]
+            fq25, fq75 = (float(v) for v in np.percentile(fg_ds, [25.0, 75.0]))
+            fiqr = max(0.05, fq75 - fq25)
+            refined = fg_mask & (ds >= fq25 - 1.5 * fiqr) & (ds <= fq75 + 1.5 * fiqr)
+            if int(np.count_nonzero(refined)) >= 5:
+                return refined
+            return fg_mask
+
+    step = 1.5 * max(iqr, 0.08)
+    inliers = (ds >= q25 - step) & (ds <= q75 + step)
+    return inliers if int(np.count_nonzero(inliers)) >= 5 else np.ones(ds.size, dtype=bool)
+
+
 def query_pixel_depth(
     u: int | float,
     v: int | float,
@@ -76,18 +145,22 @@ def query_pixel_depth(
     patch_radius: int = 3,
     min_depth_m: float = 0.12,
     max_depth_m: float = 12.0,
+    D: Sequence[float] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Query robust patch depth at pixel (u, v) and unproject to world XYZ."""
     if depth is None or getattr(depth, "ndim", 0) < 2:
         return {"ok": False, "error": "depth_unavailable"}
     k_arr = np.asarray(K, dtype=np.float64)
     T = np.asarray(cam_to_world, dtype=np.float64)
-    if k_arr.shape != (3, 3) or T.shape != (4, 4):
+    if k_arr.shape != (3, 3) or T.shape != (4, 4) or not np.isfinite(k_arr).all() or not np.isfinite(T).all():
         return {"ok": False, "error": "invalid_camera_calibration"}
     fx, fy = float(k_arr[0, 0]), float(k_arr[1, 1])
-    cx, cy = float(k_arr[0, 2]), float(k_arr[1, 2])
     if fx <= 1e-6 or fy <= 1e-6:
         return {"ok": False, "error": "invalid_intrinsics"}
+    try:
+        d_arr = _parse_distortion(D)
+    except (ValueError, TypeError):
+        return {"ok": False, "error": "invalid_distortion"}
 
     h, w = depth.shape[:2]
     px = max(0, min(w - 1, int(round(float(u)))))
@@ -102,8 +175,17 @@ def query_pixel_depth(
         return {"ok": False, "u": px, "v": py, "error": "no_valid_depth_at_pixel"}
 
     d_m = float(np.median(valid))
-    pt_c = np.array([((px - cx) / fx) * d_m, ((py - cy) / fy) * d_m, d_m], dtype=np.float64)
-    pt_w = T[:3, :3] @ pt_c + T[:3, 3]
+    try:
+        pt_w = _unproject_pixels(
+            np.array([float(px)]),
+            np.array([float(py)]),
+            np.array([d_m]),
+            k_arr,
+            T,
+            d_arr,
+        )[0]
+    except cv2.error:
+        return {"ok": False, "error": "invalid_distortion"}
     dx = float(pt_w[0] - T[0, 3])
     dy = float(pt_w[1] - T[1, 3])
     return {
@@ -111,8 +193,139 @@ def query_pixel_depth(
         "u": px,
         "v": py,
         "depth_m": round(d_m, 3),
-        "world_xyz": [round(float(v), 3) for v in pt_w],
+        "world_xyz": [round(float(val), 3) for val in pt_w],
         "bearing_rad": round(math.atan2(dy, dx), 4),
+    }
+
+
+def bbox_to_map_coords(
+    bbox_px: Sequence[int | float] | None,
+    depth: np.ndarray,
+    K: np.ndarray,
+    cam_to_world: np.ndarray,
+    *,
+    mask: np.ndarray | None = None,
+    label: str = "",
+    standoff_m: float = 0.85,
+    robot_xy: tuple[float, float] | None = None,
+    D: Sequence[float] | np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Convert a 2D object box or mask into LingTu map (x, y, z) and approach pose."""
+    if depth is None or getattr(depth, "ndim", 0) < 2 or getattr(depth, "size", 0) == 0:
+        return {"ok": False, "error": "depth_unavailable"}
+    k_arr = np.asarray(K, dtype=np.float64)
+    T = np.asarray(cam_to_world, dtype=np.float64)
+    if k_arr.shape != (3, 3) or T.shape != (4, 4) or not np.isfinite(k_arr).all() or not np.isfinite(T).all():
+        return {"ok": False, "error": "invalid_camera_calibration"}
+    fx, fy = float(k_arr[0, 0]), float(k_arr[1, 1])
+    if fx <= 1e-6 or fy <= 1e-6:
+        return {"ok": False, "error": "invalid_intrinsics"}
+    try:
+        d_arr = _parse_distortion(D)
+    except (ValueError, TypeError):
+        return {"ok": False, "error": "invalid_distortion"}
+
+    h, w = depth.shape[:2]
+    mask_arr = np.asarray(mask, dtype=bool) if mask is not None else None
+    if bbox_px is None:
+        if mask_arr is None or mask_arr.shape[:2] != (h, w):
+            return {"ok": False, "error": "invalid_bbox"}
+        mys, mxs = np.nonzero(mask_arr)
+        if mys.size == 0:
+            return {"ok": False, "error": "empty_mask"}
+        x0, y0, x1, y1 = int(mxs.min()), int(mys.min()), int(mxs.max()) + 1, int(mys.max()) + 1
+    else:
+        if not isinstance(bbox_px, Sequence) or len(bbox_px) != 4:
+            return {"ok": False, "error": "invalid_bbox"}
+        coords = [float(v) for v in bbox_px]
+        if not all(math.isfinite(v) for v in coords):
+            return {"ok": False, "error": "invalid_bbox"}
+        x0 = max(0, min(w, int(round(coords[0]))))
+        y0 = max(0, min(h, int(round(coords[1]))))
+        x1 = max(0, min(w, int(round(coords[2]))))
+        y1 = max(0, min(h, int(round(coords[3]))))
+        if x1 <= x0 or y1 <= y0:
+            return {"ok": False, "error": "invalid_bbox"}
+
+    roi_d = np.asarray(depth[y0:y1, x0:x1], dtype=np.float64)
+    valid_mask = np.isfinite(roi_d) & (roi_d >= 0.12) & (roi_d <= 20.0)
+    if mask_arr is not None:
+        if mask_arr.shape[:2] == (h, w):
+            roi_m = mask_arr[y0:y1, x0:x1]
+        elif mask_arr.shape[:2] == (y1 - y0, x1 - x0):
+            roi_m = mask_arr
+        else:
+            return {"ok": False, "error": "invalid_mask_shape"}
+        valid_mask &= roi_m
+
+    ys_rel, xs_rel = np.nonzero(valid_mask)
+    valid_count = int(ys_rel.size)
+    if valid_count == 0:
+        return {"ok": False, "error": "no_valid_depth_in_bbox", "bbox_px": [x0, y0, x1, y1]}
+
+    ds = roi_d[ys_rel, xs_rel]
+    if mask_arr is None:
+        inlier_mask = _foreground_cluster_mask(ds)
+    elif ds.size >= 5:
+        q25, q75 = (float(v) for v in np.percentile(ds, [25.0, 75.0]))
+        step = 1.5 * max(q75 - q25, 0.10)
+        cand = (ds >= q25 - step) & (ds <= q75 + step)
+        inlier_mask = cand if int(np.count_nonzero(cand)) >= max(3, ds.size // 2) else np.ones(ds.size, dtype=bool)
+    else:
+        inlier_mask = np.ones(ds.size, dtype=bool)
+
+    fg_us = xs_rel[inlier_mask].astype(np.float64) + float(x0)
+    fg_vs = ys_rel[inlier_mask].astype(np.float64) + float(y0)
+    fg_ds = ds[inlier_mask]
+    try:
+        fg_pts_w = _unproject_pixels(fg_us, fg_vs, fg_ds, k_arr, T, d_arr)
+    except cv2.error:
+        return {"ok": False, "error": "invalid_distortion"}
+
+    center_w = np.median(fg_pts_w, axis=0)
+    cx_w, cy_w, cz_w = (float(center_w[0]), float(center_w[1]), float(center_w[2]))
+    fg_depth_m = float(np.median(fg_ds))
+    extent_w = (np.max(fg_pts_w, axis=0) - np.min(fg_pts_w, axis=0)) if fg_pts_w.shape[0] >= 2 else np.zeros(3)
+
+    inlier_n = int(fg_pts_w.shape[0])
+    fg_iqr = float(np.percentile(fg_ds, 75.0) - np.percentile(fg_ds, 25.0)) if inlier_n >= 4 else 0.0
+    support = min(1.0, inlier_n / 25.0)
+    tightness = math.exp(-max(0.0, fg_iqr))
+    valid_frac = min(1.0, (inlier_n / max(1, valid_count)) * 2.0)
+    confidence = max(0.0, min(1.0, 0.55 * support + 0.30 * tightness + 0.15 * valid_frac))
+
+    ox, oy = (float(robot_xy[0]), float(robot_xy[1])) if robot_xy is not None else (float(T[0, 3]), float(T[1, 3]))
+    dx, dy = cx_w - ox, cy_w - oy
+    planar = math.hypot(dx, dy)
+    eff_standoff = max(0.0, float(standoff_m))
+    if planar <= 1e-6:
+        gx, gy = ox, oy
+        goal_yaw = math.atan2(float(T[1, 2]), float(T[0, 2]))
+    else:
+        ux, uy = dx / planar, dy / planar
+        travel = max(0.0, planar - eff_standoff)
+        gx = ox + ux * travel
+        gy = oy + uy * travel
+        goal_yaw = math.atan2(dy, dx)
+
+    return {
+        "ok": True,
+        "label": str(label or ""),
+        "frame_id": "map",
+        "bbox_px": [x0, y0, x1, y1],
+        "x": round(cx_w, 3),
+        "y": round(cy_w, 3),
+        "z": round(cz_w, 3),
+        "map_xyz": [round(cx_w, 3), round(cy_w, 3), round(cz_w, 3)],
+        "depth_m": round(fg_depth_m, 3),
+        "extent_m": [round(float(v), 3) for v in extent_w],
+        "confidence": round(confidence, 3),
+        "foreground_pixels": inlier_n,
+        "valid_pixels": valid_count,
+        "goal_xy": [round(gx, 3), round(gy, 3)],
+        "goal_z": round(cz_w, 3),
+        "goal_yaw": round(goal_yaw, 4),
+        "standoff_m": round(eff_standoff, 3),
     }
 
 
@@ -127,9 +340,18 @@ def pixel_to_nav_goal(
     standoff_m: float = 0.85,
     max_range_m: float = 8.0,
     min_range_m: float = 0.35,
+    D: Sequence[float] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Convert an image pixel target into a collision-buffered 3D waypoint for navd."""
-    q = query_pixel_depth(u, v, depth, K, cam_to_world, max_depth_m=max(12.0, float(max_range_m) + 2.0))
+    q = query_pixel_depth(
+        u,
+        v,
+        depth,
+        K,
+        cam_to_world,
+        max_depth_m=max(12.0, float(max_range_m) + 2.0),
+        D=D,
+    )
     if not q.get("ok"):
         return q
     T = np.asarray(cam_to_world, dtype=np.float64)
