@@ -187,6 +187,20 @@ struct DriverControlState {
   string owner;
   string owner_id;
   string reason;
+  double max_motor_temp_c;
+  double battery_voltage_v;
+  double battery_soc_pct;
+  double roll_deg;
+  double pitch_deg;
+  double body_height_m;
+  boolean body_height_active;
+  boolean hw_estop_active;
+  boolean fault_recoverable;
+  boolean motor_temp_valid;
+  boolean battery_valid;
+  boolean imu_valid;
+  boolean body_height_valid;
+  string active_profile;
 };
 @final
 struct MotionProfileRequest {

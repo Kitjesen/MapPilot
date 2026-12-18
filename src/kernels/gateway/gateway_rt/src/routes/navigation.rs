@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::http_util::{
-    caller_client_id, error_response, header_client_id, is_safe_id, json_response, unix_now_s,
+    caller_client_id, error_response, is_safe_id, json_response, unix_now_s,
     JsonBody, OptionalJsonBody,
 };
 use crate::state::{GatewayState, GoalDispatch, NavTaskRecord};
@@ -446,22 +446,106 @@ pub async fn post_exploration_stop(
 }
 
 pub async fn get_exploration_status(State(state): State<Arc<GatewayState>>) -> Response {
+    let snap_path = crate::zenoh_bridge::explore_status_file();
+    let live_snap = tokio::task::spawn_blocking(move || {
+        crate::zenoh_bridge::read_fresh_status_file(&snap_path, "stamp_s", 6.0)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let estop_latched = state.is_estop_latched();
     let tel = state.telemetry.read();
+
+    let snap_frontier_clusters = live_snap
+        .as_ref()
+        .and_then(|s| {
+            s.get("frontier_count")
+                .and_then(Value::as_u64)
+                .or_else(|| s.pointer("/planner/frontier_clusters").and_then(Value::as_u64))
+        });
+    let snap_frontier_cells = live_snap
+        .as_ref()
+        .and_then(|s| {
+            s.get("frontier_cells")
+                .and_then(Value::as_u64)
+                .or_else(|| s.pointer("/planner/frontier_cells").and_then(Value::as_u64))
+        });
+    let snap_active = live_snap
+        .as_ref()
+        .map(crate::zenoh_bridge::explore_snapshot_active);
+    let snap_ready = live_snap
+        .as_ref()
+        .and_then(|s| s.get("ready").and_then(Value::as_bool));
+    let snap_reason = live_snap
+        .as_ref()
+        .and_then(|s| s.get("reason").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let snap_state = live_snap
+        .as_ref()
+        .and_then(|s| s.get("state").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let active = tel.exploration.active || snap_active.unwrap_or(false);
+    let state_str = if tel.exploration.active || tel.exploration.state != "idle" {
+        tel.exploration.state.clone()
+    } else {
+        snap_state.unwrap_or_else(|| tel.exploration.state.clone())
+    };
+    let reason = if !tel.exploration.reason.is_empty() {
+        tel.exploration.reason.clone()
+    } else {
+        snap_reason.clone().unwrap_or_default()
+    };
+    let frontier_count = snap_frontier_clusters
+        .or(tel.exploration.frontier_count)
+        .unwrap_or(0);
+    let frontier_cells = snap_frontier_cells
+        .or(tel.exploration.frontier_cells)
+        .unwrap_or(0);
+
+    let mut blockers = tel.exploration.blockers.clone();
+    if estop_latched && !blockers.iter().any(|b| b == "estop_latched") {
+        blockers.push("estop_latched".to_owned());
+    }
+    if snap_ready == Some(false) {
+        let b = snap_reason
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| "exploration_not_ready".to_owned());
+        if !blockers.iter().any(|x| x == &b) {
+            blockers.push(b);
+        }
+    }
+    let can_start = tel
+        .exploration
+        .can_start
+        .unwrap_or(!active && blockers.is_empty());
+
     json_response(
         StatusCode::OK,
         json!({
             "available": true,
             "backend": "tare",
-            "exploring": tel.exploration.active,
-            "active": tel.exploration.active,
+            "exploring": active,
+            "active": active,
             "run_id": tel.exploration.run_id,
-            "state": tel.exploration.state,
+            "state": state_str,
             "route": tel.exploration.route,
             "map_id": tel.exploration.map_id,
-            "reason": tel.exploration.reason,
+            "reason": reason,
+            "frontier_count": frontier_count,
+            "frontier_cells": frontier_cells,
+            "can_start": can_start,
+            "blockers": blockers,
             "tare": {
                 "runtime": "native_dds",
-                "active": tel.exploration.active,
+                "active": active,
+                "frontier_count": frontier_count,
+                "frontier_cells": frontier_cells,
             },
         }),
     )
@@ -520,6 +604,8 @@ pub struct GoalCandidateRequest {
 pub struct TaskControlRequest {
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -532,6 +618,8 @@ pub struct DirectedExploreRequest {
     pub ttl_s: Option<f64>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
 }
 
 fn read_json_shm(path: &Path) -> Option<Value> {
@@ -1219,7 +1307,7 @@ pub async fn post_nav_task_resume(
             "Invalid navigation task_id",
         );
     }
-    if let Err(resp) = state.check_control_lease(header_client_id(&headers)) {
+    if let Err(resp) = state.check_control_lease(caller_client_id(req.client_id.as_deref(), &headers)) {
         return resp;
     }
     if state.is_estop_latched() {
@@ -1275,7 +1363,7 @@ pub async fn post_explore_directed(
     headers: HeaderMap,
     JsonBody(req): JsonBody<DirectedExploreRequest>,
 ) -> Response {
-    if let Err(resp) = state.check_control_lease(header_client_id(&headers)) {
+    if let Err(resp) = state.check_control_lease(caller_client_id(req.client_id.as_deref(), &headers)) {
         return resp;
     }
     if !req.x.is_finite()

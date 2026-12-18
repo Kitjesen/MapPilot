@@ -146,6 +146,23 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             post(waypoints::post_nav_waypoints_cancel),
         )
         .route(
+            "/api/v1/navigation/waypoints/checkpoint",
+            get(waypoints::get_nav_waypoints_checkpoint)
+                .delete(waypoints::delete_nav_waypoints_checkpoint),
+        )
+        .route(
+            "/api/v1/navigation/waypoints/resume-checkpoint",
+            post(waypoints::post_nav_waypoints_resume_checkpoint),
+        )
+        .route(
+            "/api/v1/navigation/waypoints/checkpoint/resume",
+            post(waypoints::post_nav_waypoints_resume_checkpoint),
+        )
+        .route(
+            "/api/v1/navigation/waypoints/heartbeat",
+            post(waypoints::post_nav_waypoints_heartbeat),
+        )
+        .route(
             "/api/v1/navigation/goal_candidate",
             post(navigation::post_nav_goal_candidate),
         )
@@ -235,6 +252,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/api/v1/maps/{name}/pcd", get(maps::get_map_pcd))
         .route("/api/v1/maps/{name}/octomap", get(maps::get_map_octomap))
         .route("/api/v1/maps/{name}/points", get(maps::get_saved_map_points))
+        .route("/api/v1/maps/{name}/preview", get(maps::get_saved_map_preview))
         .route("/api/v1/maps/{name}/chunks", get(maps::get_map_chunks))
         .route("/api/v1/maps/{name}/surface", get(maps::get_map_surface))
         .route("/api/v1/maps/{name}/minimap", get(maps::get_map_minimap))

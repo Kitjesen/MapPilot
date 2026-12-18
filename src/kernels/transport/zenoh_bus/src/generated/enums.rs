@@ -113,6 +113,7 @@ pub mod NavigationCommandKind {
     pub const SELECT_PLANNER: i32 = 19;
     pub const CONFIGURE_MODE: i32 = 20;
     pub const PREWARM_MAP: i32 = 21;
+    pub const DAMP: i32 = 22;
 }
 
 pub mod OperatorMotionAction {

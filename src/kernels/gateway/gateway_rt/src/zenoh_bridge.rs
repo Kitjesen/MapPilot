@@ -80,6 +80,8 @@ struct MockState {
     camera_jpeg: Option<(Vec<u8>, u32, u32)>,
     camera_seq: u64,
     prewarm_calls: Vec<(String, String, i64)>,
+    driver_damp_calls: Vec<String>,
+    fail_driver_damp: bool,
 }
 
 /// Deterministic zero-network backend used by `--no-zenoh` and integration tests.
@@ -149,6 +151,14 @@ impl OfflineMockBackend {
 
     pub fn recorded_prewarm_calls(&self) -> Vec<(String, String, i64)> {
         self.inner.lock().prewarm_calls.clone()
+    }
+
+    pub fn recorded_driver_damp_calls(&self) -> Vec<String> {
+        self.inner.lock().driver_damp_calls.clone()
+    }
+
+    pub fn set_fail_driver_damp(&self, fail: bool) {
+        self.inner.lock().fail_driver_damp = fail;
     }
 
     pub fn recorded_velocities(&self) -> Vec<RecordedVelocity> {
@@ -301,6 +311,26 @@ impl RuntimeBackend for OfflineMockBackend {
             request_id: make_request_id("mock-nav"),
             task_id: task_id.to_owned(),
             reason: "accepted (offline mock)".to_owned(),
+        })
+    }
+
+    fn send_driver_damp(&self, reason: &str) -> Result<CommandOutcome, String> {
+        let mut guard = self.inner.lock();
+        guard.driver_damp_calls.push(reason.to_owned());
+        guard.command_timeline.push("driver:damp".to_owned());
+        if guard.fail_driver_damp {
+            return Ok(CommandOutcome {
+                accepted: false,
+                request_id: make_request_id("mock-damp"),
+                task_id: String::new(),
+                reason: "injected driver damp rejection".to_owned(),
+            });
+        }
+        Ok(CommandOutcome {
+            accepted: true,
+            request_id: make_request_id("mock-damp"),
+            task_id: String::new(),
+            reason: "motors_damped".to_owned(),
         })
     }
 
@@ -766,7 +796,10 @@ impl RuntimeBackend for OfflineMockBackend {
                 }
                 guard.active_waypoint_task_id = Some(req.task_id.clone());
                 guard.active_waypoint_count = req.waypoints.len() as u32;
-                guard.active_waypoint_index = 0;
+                let start_idx = req
+                    .target_index
+                    .min(guard.active_waypoint_count.saturating_sub(1));
+                guard.active_waypoint_index = start_idx;
                 Ok(WaypointCommandOutcome {
                     accepted: true,
                     duplicate: false,
@@ -774,7 +807,7 @@ impl RuntimeBackend for OfflineMockBackend {
                     task_id: req.task_id.clone(),
                     reason: "started (offline mock)".to_owned(),
                     waypoint_count: guard.active_waypoint_count,
-                    current_index: 0,
+                    current_index: start_idx,
                 })
             }
             enums::WaypointCommandKind::APPEND => {
@@ -1466,6 +1499,19 @@ impl RuntimeBackend for ZenohRuntimeBackend {
         req.profile_name = profile.to_owned();
         req.reason = reason.to_owned();
         let ack = self.nav.send_nav_command(req, Duration::from_secs(4))?;
+        Ok(CommandOutcome {
+            accepted: ack.accepted,
+            request_id: ack.request_id,
+            task_id: ack.task_id,
+            reason: ack.reason,
+        })
+    }
+
+    fn send_driver_damp(&self, reason: &str) -> Result<CommandOutcome, String> {
+        let mut req = msg::NavigationCommandRequest::default();
+        req.kind = enums::NavigationCommandKind::DAMP;
+        req.reason = reason.to_owned();
+        let ack = self.nav.send_nav_command(req, Duration::from_millis(800))?;
         Ok(CommandOutcome {
             accepted: ack.accepted,
             request_id: ack.request_id,
@@ -2765,6 +2811,7 @@ fn run_subscription_loop(
         let mut global_path_emit: Option<Value> = None;
         let mut local_path_emit: Option<Value> = None;
         let mut wp_mission_emit: Option<Value> = None;
+        let mut hw_estop_latched = false;
 
         if has_tel_any {
             any_msg = true;
@@ -2834,15 +2881,10 @@ fn run_subscription_loop(
                 }
             }
             if let Some(drv) = drv_upd {
-                tel.safety.driver_connected = drv.connected;
-                tel.safety.driver_ready = drv.ready;
-                tel.safety.motors_enabled = drv.motors_enabled;
-                tel.safety.critical_fault = drv.critical_fault;
-                tel.safety.zero_output = drv.zero_output;
-                if !drv.fsm.is_empty() {
-                    tel.safety.fsm = drv.fsm;
+                let latched = apply_driver_state_to_telemetry(&mut tel, drv, now);
+                if latched {
+                    hw_estop_latched = true;
                 }
-                tel.safety.updated_at = Some(now);
             }
             if let Some((parsed, raw_state)) = loc_health_upd {
                 if let Some(v) = parsed {
@@ -2973,6 +3015,7 @@ fn run_subscription_loop(
                         pass_through: w.pass_through,
                     })
                     .collect();
+                let disconnect_policy = state.current_waypoint_disconnect_policy_name();
                 let snap = WaypointMissionSnapshot {
                     task_id: ws.task_id,
                     state: ws.state,
@@ -2991,9 +3034,14 @@ fn run_subscription_loop(
                     current_waypoint_id: ws.current_waypoint_id,
                     current_waypoint_label: ws.current_waypoint_label,
                     reason: ws.reason,
+                    disconnect_policy,
                     waypoints: items,
                     updated_at_s: unix_now_s(),
                 };
+                if !snap.is_active() {
+                    state.set_waypoint_disconnect_guard(None);
+                }
+                state.sync_waypoint_checkpoint_from_snapshot(&snap);
                 if has_event_subs {
                     wp_mission_emit = Some(snap.to_json());
                 }
@@ -3001,6 +3049,27 @@ fn run_subscription_loop(
             }
         }
 
+        if hw_estop_latched {
+            state.yunzhuo.notify_wake();
+            state.runtime_logs.record(
+                "Hardware damping latched E-stop",
+                "warn",
+                "safety",
+                "driver reported hardware damping",
+                "driver_hw_estop",
+            );
+            let safety = state.safety_json();
+            state.emit_event("safety", safety.clone());
+            state.emit_event("estop", safety);
+            let backend = Arc::clone(&state.backend);
+            std::thread::spawn(move || {
+                let _ = backend.send_nav_simple(
+                    enums::NavigationCommandKind::ESTOP,
+                    "",
+                    "hardware_damping",
+                );
+            });
+        }
         if let Some((task_id, request_id, lifecycle, reason)) = nav_task_sync {
             state.sync_nav_task_from_nav_state(&task_id, &request_id, lifecycle, &reason);
         }
@@ -3124,6 +3193,64 @@ fn run_subscription_loop(
         }
         thread::sleep(Duration::from_millis(idle_sleep_ms));
     }
+}
+
+/// Applies one `DriverControlState` sample into gateway live telemetry.
+/// Returns `true` when hardware damping / hardware E-stop newly latches `estop_latched`.
+pub fn apply_driver_state_to_telemetry(
+    tel: &mut crate::state::LiveTelemetry,
+    drv: msg::DriverControlState,
+    now: Instant,
+) -> bool {
+    let fsm_lower = drv.fsm.trim().to_ascii_lowercase();
+    let hw_estop = drv.connected && (drv.hw_estop_active || fsm_lower == "damping");
+
+    tel.safety.driver_connected = drv.connected;
+    tel.safety.driver_ready = drv.ready;
+    tel.safety.motors_enabled = drv.motors_enabled;
+    tel.safety.critical_fault = drv.critical_fault;
+    tel.safety.zero_output = drv.zero_output;
+    if !drv.fsm.is_empty() {
+        tel.safety.fsm = drv.fsm;
+    }
+    if !drv.owner.is_empty() {
+        tel.safety.driver_owner = drv.owner;
+    }
+    tel.safety.driver_reason = drv.reason.clone();
+    if !drv.active_profile.is_empty() {
+        tel.safety.active_profile = drv.active_profile;
+    }
+    tel.safety.max_motor_temp_c = (drv.motor_temp_valid && drv.max_motor_temp_c.is_finite())
+        .then_some(drv.max_motor_temp_c);
+    tel.safety.battery_voltage_v =
+        (drv.battery_valid && drv.battery_voltage_v.is_finite() && drv.battery_voltage_v > 0.0)
+            .then_some(drv.battery_voltage_v);
+    tel.safety.battery_soc_pct = (drv.battery_valid && drv.battery_soc_pct.is_finite())
+        .then_some(drv.battery_soc_pct);
+    tel.safety.roll_deg =
+        (drv.imu_valid && drv.roll_deg.is_finite()).then_some(drv.roll_deg);
+    tel.safety.pitch_deg =
+        (drv.imu_valid && drv.pitch_deg.is_finite()).then_some(drv.pitch_deg);
+    tel.safety.body_height_m =
+        (drv.body_height_valid && drv.body_height_m.is_finite() && drv.body_height_m > 0.0)
+            .then_some(drv.body_height_m);
+    tel.safety.body_height_active = drv.connected && drv.body_height_active;
+    tel.safety.hw_estop_active = hw_estop;
+    tel.safety.fault_recoverable = drv.fault_recoverable;
+    tel.safety.updated_at = Some(now);
+
+    if hw_estop && !tel.safety.estop_latched {
+        tel.safety.estop_latched = true;
+        tel.safety.estop_reason = if drv.reason.is_empty() {
+            "hardware_damping".to_owned()
+        } else {
+            format!("hardware_damping:{}", drv.reason)
+        };
+        tel.safety.estop_source = "driver_hw_estop".to_owned();
+        tel.safety.zero_output = true;
+        return true;
+    }
+    false
 }
 
 fn encode_raw_frame_png(frame: &ColorFrame) -> Option<Vec<u8>> {

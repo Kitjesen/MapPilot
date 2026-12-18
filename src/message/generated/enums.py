@@ -114,6 +114,7 @@ class NavigationCommandKind(IntEnum):
     SELECT_PLANNER = 19
     CONFIGURE_MODE = 20
     PREWARM_MAP = 21
+    DAMP = 22
 
 
 class OperatorMotionAction(IntEnum):

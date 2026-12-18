@@ -9,7 +9,7 @@ use std::time::Duration;
 use lingtu_zenoh_bus::generated::topics;
 
 use crate::common::{
-    BodyResult, MotionError, Velocity, CMD_DISABLE_MOTORS, K_DRIVER_MOTION_PRINCIPAL,
+    BodyResult, MotionError, Velocity, CMD_DAMP, CMD_DISABLE_MOTORS, K_DRIVER_MOTION_PRINCIPAL,
     K_LEASE_REFRESH_PERIOD_MS,
 };
 use crate::config::DriverConfig;
@@ -600,10 +600,16 @@ pub fn run_driver_loop(
                 )
             };
             let disable = req.action == CMD_DISABLE_MOTORS;
-            if disable && reply.result.as_ref().is_some_and(|r| r.calls > 0) {
-                state.profile_switch.cancel("operator_motor_disable");
+            let damp_cmd = req.action == CMD_DAMP;
+            if (disable || damp_cmd) && reply.result.as_ref().is_some_and(|r| r.calls > 0) {
+                state.profile_switch.cancel(if damp_cmd {
+                    "emergency_damp"
+                } else {
+                    "operator_motor_disable"
+                });
             } else if reply.new_request
                 && !disable
+                && !damp_cmd
                 && (!reply.ack.final_result || reply.ack.accepted)
             {
                 state.profile_switch.reset_blocked();

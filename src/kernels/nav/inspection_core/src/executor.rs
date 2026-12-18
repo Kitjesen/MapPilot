@@ -371,7 +371,7 @@ impl Executor {
         if !is_terminal_run_state(saved.state)
             && (saved.point_index >= route.points.len()
                 || !route.points[saved.point_index].enabled
-                || saved.loop_index >= route.loop_count)
+                || (route.loop_count > 0 && saved.loop_index >= route.loop_count))
         {
             return RestartTaskEventResult {
                 reason: "restart_route_progress_invalid".to_string(),
@@ -1057,7 +1057,7 @@ impl Executor {
             return true;
         }
         self.status.loop_index += 1;
-        if self.status.loop_index < self.route.loop_count {
+        if self.route.loop_count == 0 || self.status.loop_index < self.route.loop_count {
             self.status.point_index = 0;
             if self.select_current_point() {
                 return true;

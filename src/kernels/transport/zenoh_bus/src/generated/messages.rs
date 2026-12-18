@@ -1920,6 +1920,20 @@ pub struct DriverControlState {
     pub owner: String,
     pub owner_id: String,
     pub reason: String,
+    pub max_motor_temp_c: f64,
+    pub battery_voltage_v: f64,
+    pub battery_soc_pct: f64,
+    pub roll_deg: f64,
+    pub pitch_deg: f64,
+    pub body_height_m: f64,
+    pub body_height_active: bool,
+    pub hw_estop_active: bool,
+    pub fault_recoverable: bool,
+    pub motor_temp_valid: bool,
+    pub battery_valid: bool,
+    pub imu_valid: bool,
+    pub body_height_valid: bool,
+    pub active_profile: String,
 }
 
 impl DriverControlState {
@@ -1939,6 +1953,20 @@ impl DriverControlState {
         s.add_str(&self.owner);
         s.add_str(&self.owner_id);
         s.add_str(&self.reason);
+        s.add_prim(8, 8);
+        s.add_prim(8, 8);
+        s.add_prim(8, 8);
+        s.add_prim(8, 8);
+        s.add_prim(8, 8);
+        s.add_prim(8, 8);
+        s.add_prim(1, 1);
+        s.add_prim(1, 1);
+        s.add_prim(1, 1);
+        s.add_prim(1, 1);
+        s.add_prim(1, 1);
+        s.add_prim(1, 1);
+        s.add_prim(1, 1);
+        s.add_str(&self.active_profile);
     }
 }
 
@@ -1958,6 +1986,20 @@ impl CdrEncode for DriverControlState {
         w.write_str(&self.owner);
         w.write_str(&self.owner_id);
         w.write_str(&self.reason);
+        w.write_f64(self.max_motor_temp_c);
+        w.write_f64(self.battery_voltage_v);
+        w.write_f64(self.battery_soc_pct);
+        w.write_f64(self.roll_deg);
+        w.write_f64(self.pitch_deg);
+        w.write_f64(self.body_height_m);
+        w.write_bool(self.body_height_active);
+        w.write_bool(self.hw_estop_active);
+        w.write_bool(self.fault_recoverable);
+        w.write_bool(self.motor_temp_valid);
+        w.write_bool(self.battery_valid);
+        w.write_bool(self.imu_valid);
+        w.write_bool(self.body_height_valid);
+        w.write_str(&self.active_profile);
     }
     #[inline]
     fn cdr_size_exact(&self) -> Option<usize> {
@@ -1984,6 +2026,20 @@ impl CdrDecode for DriverControlState {
             owner: r.read_string()?,
             owner_id: r.read_string()?,
             reason: r.read_string()?,
+            max_motor_temp_c: r.read_f64()?,
+            battery_voltage_v: r.read_f64()?,
+            battery_soc_pct: r.read_f64()?,
+            roll_deg: r.read_f64()?,
+            pitch_deg: r.read_f64()?,
+            body_height_m: r.read_f64()?,
+            body_height_active: r.read_bool()?,
+            hw_estop_active: r.read_bool()?,
+            fault_recoverable: r.read_bool()?,
+            motor_temp_valid: r.read_bool()?,
+            battery_valid: r.read_bool()?,
+            imu_valid: r.read_bool()?,
+            body_height_valid: r.read_bool()?,
+            active_profile: r.read_string()?,
         })
     }
 }

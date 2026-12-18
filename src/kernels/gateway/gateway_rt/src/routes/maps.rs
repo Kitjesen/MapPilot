@@ -26,7 +26,11 @@ use crate::http_util::{
     unix_now_s, HttpErr, JsonBody, OptionalJsonBody,
 };
 use crate::mode_controller::is_safe_map_name;
-use crate::state::{GatewayState, MapActivationOp, RuntimeBackend, DEFAULT_FRESHNESS_SECS};
+use crate::state::{
+    GatewayState, MapActivationOp, MapPreviewCacheEntry, MapPreviewCacheKey, MapPreviewLruCache,
+    RuntimeBackend, DEFAULT_FRESHNESS_SECS,
+};
+use parking_lot::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoiEntry {
@@ -37,7 +41,7 @@ pub struct PoiEntry {
     #[serde(default)]
     pub z: f64,
     #[serde(default)]
-    pub yaw: f64,
+    pub yaw: Option<f64>,
     #[serde(default)]
     pub label: String,
     #[serde(default)]
@@ -82,7 +86,7 @@ pub struct CreatePoiRequest {
     #[serde(default)]
     pub z: f64,
     #[serde(default)]
-    pub yaw: f64,
+    pub yaw: Option<f64>,
     #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
@@ -148,10 +152,7 @@ fn scan_map_entry(dir: &Path, name: &str, active: Option<&str>) -> Value {
         .map(str::to_owned);
     let point_count = meta.get("point_count").and_then(Value::as_u64);
 
-    let content_epoch = meta
-        .get("content_epoch")
-        .and_then(Value::as_i64)
-        .unwrap_or(1);
+    let content_epoch = read_local_content_epoch(dir, &meta);
     let size_mb = (pcd_bytes as f64) / (1024.0 * 1024.0);
 
     json!({
@@ -229,7 +230,10 @@ pub(crate) fn load_pois_for_dir(dir: &Path) -> Vec<PoiEntry> {
             continue;
         };
         let z = cols.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0);
-        let yaw = cols.get(4).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+        let yaw = cols
+            .get(4)
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite());
         out.push(PoiEntry {
             id: format!("poi-{}", idx + 1),
             name: cols[0].to_owned(),
@@ -1367,7 +1371,12 @@ pub async fn post_map_poi(
         Err(resp) => return resp,
     };
     let poi_name = req.name.trim();
-    if poi_name.is_empty() || !req.x.is_finite() || !req.y.is_finite() || !req.z.is_finite() || !req.yaw.is_finite() {
+    if poi_name.is_empty()
+        || !req.x.is_finite()
+        || !req.y.is_finite()
+        || !req.z.is_finite()
+        || req.yaw.is_some_and(|y| !y.is_finite())
+    {
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_poi",
@@ -1515,7 +1524,11 @@ pub async fn post_location(
     State(state): State<Arc<GatewayState>>,
     JsonBody(req): JsonBody<CreatePoiRequest>,
 ) -> Response {
-    if !req.x.is_finite() || !req.y.is_finite() || !req.z.is_finite() || !req.yaw.is_finite() {
+    if !req.x.is_finite()
+        || !req.y.is_finite()
+        || !req.z.is_finite()
+        || req.yaw.is_some_and(|y| !y.is_finite())
+    {
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_location",
@@ -1604,7 +1617,7 @@ pub async fn put_location(
         }
         let yaw_val = match body.get("yaw") {
             Some(v) if !v.is_null() => match v.as_f64() {
-                Some(n) if n.is_finite() => n,
+                Some(n) if n.is_finite() => Some(n),
                 _ => {
                     return error_response(
                         StatusCode::BAD_REQUEST,
@@ -1613,7 +1626,7 @@ pub async fn put_location(
                     );
                 }
             },
-            _ => odom.yaw,
+            _ => Some(odom.yaw),
         };
         (odom.x, odom.y, odom.z, yaw_val)
     } else {
@@ -1646,7 +1659,7 @@ pub async fn put_location(
         };
         let yaw = match body.get("yaw") {
             Some(v) if !v.is_null() => match v.as_f64() {
-                Some(n) if n.is_finite() => n,
+                Some(n) if n.is_finite() => Some(n),
                 _ => {
                     return error_response(
                         StatusCode::BAD_REQUEST,
@@ -1655,7 +1668,7 @@ pub async fn put_location(
                     );
                 }
             },
-            _ => 0.0,
+            _ => None,
         };
         (x, y, z, yaw)
     };
@@ -3069,6 +3082,7 @@ fn mapd_error_status(reply: &Value) -> StatusCode {
         | "artifact_not_found"
         | "missing_artifact" => StatusCode::NOT_FOUND,
         "content_epoch_conflict"
+        | "source_epoch_mismatch"
         | "frame_id_conflict"
         | "poi_name_conflict"
         | "map_write_in_progress"
@@ -3086,16 +3100,26 @@ fn mapd_error_status(reply: &Value) -> StatusCode {
     }
 }
 
+fn read_local_content_epoch(dir: &Path, meta: &Value) -> i64 {
+    if let Ok(raw) = fs::read_to_string(dir.join(".content_epoch")) {
+        if let Ok(ep) = raw.trim().parse::<i64>() {
+            if ep > 0 {
+                return ep;
+            }
+        }
+    }
+    meta.get("content_epoch")
+        .and_then(Value::as_i64)
+        .filter(|&e| e > 0)
+        .unwrap_or(1)
+}
+
 fn read_local_map_identity(dir: &Path) -> (i64, String) {
     let meta: Value = fs::read_to_string(dir.join("metadata.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| json!({}));
-    let epoch = meta
-        .get("content_epoch")
-        .and_then(Value::as_i64)
-        .filter(|&e| e > 0)
-        .unwrap_or(1);
+    let epoch = read_local_content_epoch(dir, &meta);
     let frame = meta
         .get("frame_id")
         .and_then(Value::as_str)
@@ -3376,6 +3400,324 @@ pub async fn get_map_operation_source_pcd(
     resp
 }
 
+const DEFAULT_PREVIEW_VOXEL_M: f64 = 0.05;
+
+fn resolve_saved_map_pcd_path(maps_dir: &Path, map_name: &str) -> Result<(PathBuf, PathBuf), HttpErr> {
+    if !is_safe_map_name(map_name) || map_name == "operations" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_map_name",
+            "Invalid map name".to_owned(),
+        ));
+    }
+    let canon_root = fs::canonicalize(maps_dir).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            "map_not_found",
+            format!("Map '{map_name}' not found"),
+        )
+    })?;
+    let candidate_dir = maps_dir.join(map_name);
+    if !candidate_dir.exists() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "map_not_found",
+            format!("Map '{map_name}' not found"),
+        ));
+    }
+    let canon_dir = fs::canonicalize(&candidate_dir).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            "map_not_found",
+            format!("Map '{map_name}' not found"),
+        )
+    })?;
+    if !canon_dir.is_dir() || !canon_dir.starts_with(&canon_root) || canon_dir == canon_root {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_map_name",
+            "Map path escapes maps directory".to_owned(),
+        ));
+    }
+    let preview_candidate = canon_dir.join("preview.pcd");
+    let map_candidate = canon_dir.join("map.pcd");
+    let chosen = if fs::metadata(&preview_candidate).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        preview_candidate
+    } else if fs::metadata(&map_candidate).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        map_candidate
+    } else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "artifact_not_found",
+            format!("Saved map '{map_name}' has no point cloud file"),
+        ));
+    };
+    let canon_pcd = fs::canonicalize(&chosen).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            "artifact_not_found",
+            format!("Saved map '{map_name}' point cloud unavailable"),
+        )
+    })?;
+    if !canon_pcd.is_file() || !canon_pcd.starts_with(&canon_dir) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_map_name",
+            "Map point cloud path escapes map directory".to_owned(),
+        ));
+    }
+    Ok((canon_dir, canon_pcd))
+}
+
+fn read_disk_map_identity(map_dir: &Path) -> (i64, String) {
+    let meta: Value = fs::read_to_string(map_dir.join("metadata.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    let content_epoch = meta
+        .get("content_epoch")
+        .and_then(Value::as_i64)
+        .filter(|&e| e > 0)
+        .unwrap_or(1);
+    let frame_id = meta
+        .get("frame_id")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches('/'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("map")
+        .to_owned();
+    (content_epoch, frame_id)
+}
+
+fn load_disk_map_preview(
+    maps_dir: &Path,
+    map_name: &str,
+    max_points: usize,
+    voxel_size_m: f64,
+    cache: &Arc<Mutex<MapPreviewLruCache>>,
+) -> Result<(Arc<Vec<[f32; 3]>>, u64, i64, String, bool), HttpErr> {
+    let (canon_dir, canon_pcd) = resolve_saved_map_pcd_path(maps_dir, map_name)?;
+    let meta = fs::metadata(&canon_pcd).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "map_preview_io_error",
+            format!("Failed to stat saved map point cloud: {e}"),
+        )
+    })?;
+    let file_len = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let clamped_voxel = if voxel_size_m.is_finite() && voxel_size_m > 0.0 {
+        voxel_size_m.clamp(0.01, 2.0)
+    } else {
+        DEFAULT_PREVIEW_VOXEL_M
+    };
+    let voxel_mm = (clamped_voxel * 1000.0).round() as u32;
+    let key = MapPreviewCacheKey {
+        map_name: map_name.to_owned(),
+        max_points,
+        voxel_mm,
+        file_len,
+        mtime_ns,
+    };
+    if let Some(hit) = cache.lock().get(&key) {
+        return Ok((
+            hit.points,
+            hit.total_points,
+            hit.content_epoch,
+            hit.frame_id,
+            true,
+        ));
+    }
+
+    let load_cap = max_points.saturating_mul(4).clamp(max_points, 1_000_000) as u64;
+    let sampled = load_pcd_sampled_file(&canon_pcd, load_cap).map_err(|e| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "map_preview_parse_error",
+            format!("Failed to parse saved map point cloud: {e}"),
+        )
+    })?;
+    let total_points = sampled.total_points.max(sampled.points.len() as u64);
+
+    let mut filtered = if sampled.points.is_empty() {
+        Vec::new()
+    } else {
+        filter_pcd_points(
+            &sampled.points,
+            &LtMapPcdFilterOptions {
+                voxel_size: clamped_voxel,
+                ..Default::default()
+            },
+        )
+    };
+
+    if filtered.len() > max_points {
+        let ratio = (filtered.len() as f64 / max_points as f64).sqrt();
+        let widened_voxel = (clamped_voxel * ratio * 1.15).clamp(clamped_voxel, 5.0);
+        if widened_voxel > clamped_voxel + 1e-4 {
+            filtered = filter_pcd_points(
+                &filtered,
+                &LtMapPcdFilterOptions {
+                    voxel_size: widened_voxel,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    let rows: Vec<[f32; 3]> = if filtered.len() > max_points {
+        let step = (filtered.len() as f64) / (max_points as f64);
+        let mut out = Vec::with_capacity(max_points);
+        for i in 0..max_points {
+            let idx = ((i as f64) * step).floor() as usize;
+            if let Some(p) = filtered.get(idx) {
+                out.push([p.x, p.y, p.z]);
+            }
+        }
+        out
+    } else {
+        filtered.into_iter().map(|p| [p.x, p.y, p.z]).collect()
+    };
+
+    let (content_epoch, frame_id) = read_disk_map_identity(&canon_dir);
+    let points = Arc::new(rows);
+    cache.lock().insert(
+        key,
+        MapPreviewCacheEntry {
+            points: Arc::clone(&points),
+            total_points,
+            content_epoch,
+            frame_id: frame_id.clone(),
+        },
+    );
+    Ok((points, total_points, content_epoch, frame_id, false))
+}
+
+fn render_map_points_response(
+    map_name: &str,
+    rows: &[[f32; 3]],
+    total_points: u64,
+    content_epoch: i64,
+    frame_id: &str,
+    format: &str,
+    source: &str,
+    is_active: bool,
+    cache_hit: bool,
+    scene_epoch: u32,
+    scene_seq: u32,
+) -> Response {
+    let count = rows.len();
+    if format == "binary" {
+        let bytes = encode_pcld_v2_points(
+            rows,
+            frame_id,
+            scene_epoch,
+            scene_seq,
+            unix_now_s(),
+            1,
+        );
+        let mut resp = binary_file_response(bytes, "application/octet-stream", None);
+        set_map_identity_headers(&mut resp, map_name, content_epoch, frame_id);
+        set_header_str(&mut resp, "x-lingtu-points-source", source);
+        set_header_str(
+            &mut resp,
+            "x-lingtu-preview-cache",
+            if cache_hit { "hit" } else { "miss" },
+        );
+        return resp;
+    }
+    let now = unix_now_s();
+    json_response(
+        StatusCode::OK,
+        json!({
+            "schema_version": 1,
+            "protocol_version": 2,
+            "ok": true,
+            "name": map_name,
+            "map_id": map_name,
+            "content_epoch": content_epoch,
+            "layout": "xyz_rows",
+            "frame_id": frame_id,
+            "epoch": scene_epoch,
+            "sequence": scene_seq,
+            "stamp_s": now,
+            "stream_kind": "map",
+            "source": source,
+            "is_active": is_active,
+            "read_only": !is_active,
+            "cache_hit": cache_hit,
+            "count": count,
+            "total_points": total_points,
+            "points": rows,
+            "ts": now,
+        }),
+    )
+}
+
+pub async fn get_saved_map_preview(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(name): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let map_name = name.trim().to_owned();
+    if let Err(resp) = map_dir_checked(&state, &map_name) {
+        return resp;
+    }
+    let q = parse_query_map(req.uri());
+    let max_points = q
+        .get("max_points")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(30_000)
+        .clamp(1, 250_000);
+    let voxel_size_m = q
+        .get("voxel_size")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(DEFAULT_PREVIEW_VOXEL_M);
+    let format = q
+        .get("format")
+        .map(String::as_str)
+        .unwrap_or("json")
+        .to_owned();
+
+    let (scene_epoch, scene_seq) = {
+        let g = state.cloud.lock();
+        (g.epoch, g.map_sequence)
+    };
+    let maps_dir = state.config.maps_dir.clone();
+    let preview_cache = Arc::clone(&state.map_preview_cache);
+    let name_c = map_name.clone();
+    let (points, total_points, content_epoch, frame_id, cache_hit) = match run_blocking_result(
+        "map_preview_error",
+        "saved map preview",
+        move || load_disk_map_preview(&maps_dir, &name_c, max_points, voxel_size_m, &preview_cache),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let active_map = state.telemetry.read().map_runtime.active_map_id.clone();
+    let is_active = active_map.as_deref() == Some(map_name.as_str());
+    render_map_points_response(
+        &map_name,
+        &points,
+        total_points,
+        content_epoch,
+        &frame_id,
+        &format,
+        "disk_preview",
+        is_active,
+        cache_hit,
+        scene_epoch,
+        scene_seq,
+    )
+}
+
 pub async fn get_saved_map_points(
     State(state): State<Arc<GatewayState>>,
     AxumPath(name): AxumPath<String>,
@@ -3398,6 +3740,10 @@ pub async fn get_saved_map_points(
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(30_000)
         .clamp(1, 250_000);
+    let voxel_size_m = q
+        .get("voxel_size")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(DEFAULT_PREVIEW_VOXEL_M);
     let format = q
         .get("format")
         .map(String::as_str)
@@ -3411,23 +3757,24 @@ pub async fn get_saved_map_points(
     let cached_active = state.telemetry.read().map_runtime.active_map_id.clone();
     let maps_dir = state.config.maps_dir.clone();
     let backend = Arc::clone(&state.backend);
+    let preview_cache = Arc::clone(&state.map_preview_cache);
     let name_c = map_name.clone();
 
-    let (rows, total_points, content_epoch, frame_id) = match run_blocking_result(
+    let (rows, total_points, content_epoch, frame_id, is_active, cache_hit) = match run_blocking_result(
         "map_points_error",
         "saved map points",
         move || {
             let active_before =
                 query_authoritative_active_map(&backend, cached_active.clone(), &maps_dir)?;
             if active_before.as_deref() != Some(name_c.as_str()) {
-                return Err((
-                    StatusCode::CONFLICT,
-                    "map_not_active",
-                    format!(
-                        "Saved map is not the authoritative active map: requested {name_c}, active {}",
-                        active_before.as_deref().unwrap_or("none")
-                    ),
-                ));
+                let (pts, total, epoch, fid, hit) = load_disk_map_preview(
+                    &maps_dir,
+                    &name_c,
+                    max_points,
+                    voxel_size_m,
+                    &preview_cache,
+                )?;
+                return Ok((pts, total, epoch, fid, false, hit));
             }
 
             let reply = mapd_query_sync(
@@ -3517,7 +3864,7 @@ pub async fn get_saved_map_points(
                 ));
             }
 
-            Ok((rows, total, epoch, raw_frame.to_owned()))
+            Ok((Arc::new(rows), total, epoch, raw_frame.to_owned(), true, false))
         },
     )
     .await
@@ -3530,49 +3877,26 @@ pub async fn get_saved_map_points(
         let g = state.cloud.lock();
         (g.epoch, g.map_sequence)
     };
-    if scene_epoch_after != scene_epoch_before {
+    if is_active && scene_epoch_after != scene_epoch_before {
         return error_response(
             StatusCode::CONFLICT,
             "scene_changed",
             "Map scene changed while saved map points were loading; retry",
         );
     }
-    let count = rows.len();
-    if format == "binary" {
-        let bytes = encode_pcld_v2_points(
-            &rows,
-            &frame_id,
-            scene_epoch_after,
-            scene_seq_after.max(scene_seq_before),
-            unix_now_s(),
-            1,
-        );
-        let mut resp = binary_file_response(bytes, "application/octet-stream", None);
-        set_map_identity_headers(&mut resp, &map_name, content_epoch, &frame_id);
-        return resp;
-    }
-    let now = unix_now_s();
-    json_response(
-        StatusCode::OK,
-        json!({
-            "schema_version": 1,
-            "protocol_version": 2,
-            "ok": true,
-            "name": map_name,
-            "map_id": map_name,
-            "content_epoch": content_epoch,
-            "layout": "xyz_rows",
-            "frame_id": frame_id,
-            "epoch": scene_epoch_after,
-            "sequence": scene_seq_after.max(scene_seq_before),
-            "stamp_s": now,
-            "stream_kind": "map",
-            "source": "mapd",
-            "count": count,
-            "total_points": total_points,
-            "points": rows,
-            "ts": now,
-        }),
+    let source = if is_active { "mapd" } else { "disk_preview" };
+    render_map_points_response(
+        &map_name,
+        &rows,
+        total_points,
+        content_epoch,
+        &frame_id,
+        &format,
+        source,
+        is_active,
+        cache_hit,
+        scene_epoch_after,
+        scene_seq_after.max(scene_seq_before),
     )
 }
 
@@ -4114,6 +4438,71 @@ pub async fn get_map_no_go(
     .await
 }
 
+async fn forward_no_go_mutation(
+    state: &GatewayState,
+    map_name: &str,
+    cmd: Value,
+    op_label: &str,
+) -> Response {
+    if !state.backend.is_live_zenoh() {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "mapd_unavailable",
+            format!("Native mapd is required for {op_label}"),
+        );
+    }
+    match mapd_rpc(state, cmd, op_label).await {
+        Ok(mut reply) => {
+            let ok = reply.get("success").and_then(Value::as_bool) == Some(true);
+            if ok {
+                let mut epoch = reply
+                    .get("content_epoch")
+                    .or_else(|| reply.get("map").and_then(|m| m.get("content_epoch")))
+                    .and_then(Value::as_i64)
+                    .filter(|&e| e > 0);
+                if epoch.is_none() {
+                    let backend = Arc::clone(&state.backend);
+                    let dir = state.config.maps_dir.join(map_name);
+                    let map_c = map_name.to_owned();
+                    if let Ok(Ok((ep, _))) = tokio::task::spawn_blocking(move || {
+                        query_authoritative_map_identity(&backend, &dir, &map_c)
+                    })
+                    .await
+                    {
+                        epoch = Some(ep);
+                    }
+                }
+                if let Some(obj) = reply.as_object_mut() {
+                    obj.entry("ok".to_owned()).or_insert(Value::Bool(true));
+                    if let Some(ep) = epoch {
+                        obj.insert("content_epoch".to_owned(), json!(ep));
+                    }
+                }
+                if let Some(ep) = epoch {
+                    {
+                        let mut tel = state.telemetry.write();
+                        if tel.map_runtime.active_map_id.as_deref() == Some(map_name) {
+                            tel.map_runtime.active_map_epoch = ep;
+                        }
+                    }
+                    state.emit_event(
+                        "maps_changed",
+                        json!({
+                            "action": op_label,
+                            "name": map_name,
+                            "content_epoch": ep,
+                        }),
+                    );
+                }
+                json_response(StatusCode::OK, reply)
+            } else {
+                json_response(mapd_error_status(&reply), reply)
+            }
+        }
+        Err(resp) => resp,
+    }
+}
+
 pub async fn put_map_no_go(
     State(state): State<Arc<GatewayState>>,
     AxumPath(name): AxumPath<String>,
@@ -4127,7 +4516,7 @@ pub async fn put_map_no_go(
         Ok(c) => c,
         Err((st, code, msg)) => return error_response(st, code, msg),
     };
-    forward_mapd_query(&state, cmd, "set_no_go_region").await
+    forward_no_go_mutation(&state, &map_name, cmd, "set_no_go_region").await
 }
 
 pub async fn delete_map_no_go(
@@ -4185,8 +4574,9 @@ async fn delete_map_no_go_inner(
             "region_id is required to delete a no-go region",
         );
     };
-    forward_mapd_query(
+    forward_no_go_mutation(
         &state,
+        &map_name,
         json!({
             "action": "delete_no_go_region",
             "map_id": map_name,

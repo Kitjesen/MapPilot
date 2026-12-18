@@ -24,8 +24,8 @@ use lingtu_gateway::ws::{
     derive_accept_key, encode_frame, WsMessage, WsReader, OP_CLOSE, OP_TEXT,
 };
 use lingtu_gateway::zenoh_bridge::{
-    apply_nav_state_to_telemetry, check_recording_catalog_active, extract_active_save_map_job,
-    extract_map_observation_scan_xyz_into,
+    apply_driver_state_to_telemetry, apply_nav_state_to_telemetry, check_recording_catalog_active,
+    extract_active_save_map_job, extract_map_observation_scan_xyz_into,
 };
 use lingtu_gateway::state::{
     CommandOutcome, GoalDispatch, MapActivationOp, RuntimeBackend, SlamRelocOutcome,
@@ -2839,6 +2839,12 @@ impl RuntimeBackend for ConfigurableTestBackend {
         }
         self.inner.send_nav_simple(kind, task_id, reason)
     }
+    fn send_driver_damp(&self, reason: &str) -> Result<CommandOutcome, String> {
+        if let Some(err) = self.nav_simple_err.lock().unwrap().clone() {
+            return Err(err);
+        }
+        self.inner.send_driver_damp(reason)
+    }
     fn wait_for_stop(&self, request_id: &str) -> Result<(), String> {
         self.inner.wait_for_stop(request_id)
     }
@@ -4051,14 +4057,41 @@ async fn step3_maps_annotations_and_locations_parity() {
     assert_eq!(pts_v["count"], 2);
     assert_eq!(pts_v["points"][1].as_array().unwrap().len(), 3);
 
-    // Inactive map rejects /points with 409.
+    // P0-10: Inactive map without disk PCD returns 404 (not 409); when saved on disk,
+    // /points serves read-only voxel-downsampled preview instead of 409 map_not_active.
     *live_backend.mapd_result.lock().unwrap() = Ok(Some(json!({
         "success": true,
         "active": {"present": true, "map_id": "other_map"},
     })));
-    let (st, _) =
+    let (st, missing_err) =
         http_json(live_addr, Method::GET, "/api/v1/maps/hall/points", &[], None).await;
-    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(missing_err["error"], "map_not_found");
+
+    let live_hall = _live_ws.maps_dir.join("hall");
+    fs::create_dir_all(&live_hall).unwrap();
+    write_binary_xyz_pcd_file(
+        &live_hall.join("map.pcd"),
+        &[
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 1.0, y: 0.5, z: 0.2 },
+            LtMapPointXyz { x: 2.0, y: 1.0, z: 0.4 },
+        ],
+    )
+    .unwrap();
+    fs::write(
+        live_hall.join("metadata.json"),
+        serde_json::to_vec(&json!({"content_epoch": 4, "frame_id": "map"})).unwrap(),
+    )
+    .unwrap();
+    let (st, disk_pts) =
+        http_json(live_addr, Method::GET, "/api/v1/maps/hall/points", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(disk_pts["source"], "disk_preview");
+    assert_eq!(disk_pts["is_active"], false);
+    assert_eq!(disk_pts["read_only"], true);
+    assert_eq!(disk_pts["count"], 3);
+    assert_eq!(disk_pts["content_epoch"], 4);
 
     // 4c. Live minimap renders mapd points as PNG/JSON and rejects stale epochs.
     *live_backend.mapd_result.lock().unwrap() = Ok(Some(json!({
@@ -5459,6 +5492,7 @@ async fn estop_stop_skip_explore_block() {
         fn is_live_zenoh(&self) -> bool { false }
         fn send_nav_goal(&self, req: &GoalDispatch) -> Result<CommandOutcome, String> { self.inner.send_nav_goal(req) }
         fn send_nav_simple(&self, kind: i32, task_id: &str, reason: &str) -> Result<CommandOutcome, String> { self.inner.send_nav_simple(kind, task_id, reason) }
+        fn send_driver_damp(&self, reason: &str) -> Result<CommandOutcome, String> { self.inner.send_driver_damp(reason) }
         fn wait_for_stop(&self, request_id: &str) -> Result<(), String> { self.inner.wait_for_stop(request_id) }
         fn configure_nav_mode(&self, cm: i32, av: bool, mid: &str, mp: &str, r: &str) -> Result<CommandOutcome, String> { self.inner.configure_nav_mode(cm, av, mid, mp, r) }
         fn set_speed_limit(&self, s: f64, r: &str) -> Result<CommandOutcome, String> { self.inner.set_speed_limit(s, r) }
@@ -6475,4 +6509,1105 @@ async fn waypoint_mission_http_lifecycle_and_multi_preview() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+// Verifies P0-06: CORS exposes X-Client-Id/X-Operator-Id, and the 4 previously header-only routes
+// accept client_id in JSON body without headers (eliminating iOS WebView 403s) while still
+// enforcing lease ownership against missing or wrong client_id.
+#[tokio::test]
+async fn p0_06_client_id_body_and_cors_allow_header() {
+    let srv = spawn_server("p0_06_client_id", |_, _| {}).await;
+
+    // 1. CORS preflight must advertise X-Client-Id and X-Operator-Id.
+    let (st, hdrs, _) = http_req(
+        srv.addr,
+        Method::OPTIONS,
+        "/api/v1/navigation/tasks/t-1/resume",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let allow_headers = hdrs
+        .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(
+        allow_headers.contains("x-client-id"),
+        "CORS Access-Control-Allow-Headers missing X-Client-Id: {allow_headers}"
+    );
+    assert!(
+        allow_headers.contains("x-operator-id"),
+        "CORS Access-Control-Allow-Headers missing X-Operator-Id: {allow_headers}"
+    );
+
+    // Acquire control lease as ios-client-1.
+    let (st, lease) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/lease",
+        &[],
+        Some(json!({"action": "acquire", "client_id": "ios-client-1", "ttl": 60.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(lease["holder"], "ios-client-1");
+
+    // Route 1: POST /api/v1/navigation/tasks/{task_id}/resume (body client_id only, no header).
+    let (st, goal) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/goal",
+        &[],
+        Some(json!({"x": 2.0, "y": 1.0, "client_id": "ios-client-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let task_id = goal["task_id"].as_str().unwrap().to_owned();
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        &format!("/api/v1/navigation/tasks/{task_id}/pause"),
+        &[],
+        Some(json!({"reason": "hold"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        &format!("/api/v1/navigation/tasks/{task_id}/resume"),
+        &[],
+        Some(json!({"reason": "no_client"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, resumed) = http_json(
+        srv.addr,
+        Method::POST,
+        &format!("/api/v1/navigation/tasks/{task_id}/resume"),
+        &[],
+        Some(json!({"client_id": "ios-client-1", "reason": "ios_resume"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "nav task resume body client_id failed: {resumed}");
+    assert_eq!(resumed["accepted"], true);
+
+    // Route 2: POST /api/v1/explore/directed (body client_id only, no header).
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/exploration/start",
+        &[],
+        Some(json!({"route": "live", "client_id": "ios-client-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/explore/directed",
+        &[],
+        Some(json!({"x": 3.0, "y": 1.0, "client_id": "wrong-client"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, directed) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/explore/directed",
+        &[],
+        Some(json!({"x": 3.0, "y": 1.0, "client_id": "ios-client-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "explore directed body client_id failed: {directed}");
+    assert_eq!(directed["accepted"], true);
+
+    // Route 3 & 4: POST /api/v1/inspection/tasks and /api/v1/inspection/tasks/{task_id}/resume.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/routes",
+        &[],
+        Some(json!({
+            "id": "r_ios",
+            "map_id": "office",
+            "points": [{"id": "p1", "x": 1.0, "y": 0.0, "z": 0.35}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/tasks",
+        &[],
+        Some(json!({"route_id": "r_ios", "map_id": "office"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, insp_start) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/tasks",
+        &[],
+        Some(json!({"route_id": "r_ios", "map_id": "office", "client_id": "ios-client-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "inspection start body client_id failed: {insp_start}");
+    assert_eq!(insp_start["accepted"], true);
+    let insp_task_id = insp_start["task_id"].as_str().unwrap().to_owned();
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        &format!("/api/v1/inspection/tasks/{insp_task_id}/pause"),
+        &[],
+        Some(json!({"reason": "pause_test"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        &format!("/api/v1/inspection/tasks/{insp_task_id}/resume"),
+        &[],
+        Some(json!({"reason": "missing_client"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, insp_resume) = http_json(
+        srv.addr,
+        Method::POST,
+        &format!("/api/v1/inspection/tasks/{insp_task_id}/resume"),
+        &[],
+        Some(json!({"client_id": "ios-client-1", "reason": "ios_resume"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "inspection resume body client_id failed: {insp_resume}");
+    assert_eq!(insp_resume["accepted"], true);
+}
+
+// Verifies P0-10: non-active saved maps return read-only voxel-downsampled 3D preview point clouds
+// (JSON + binary PCLD v2) with LRU caching and strict path traversal rejection instead of 409.
+#[tokio::test]
+async fn p0_10_inactive_map_preview_voxel_lru_and_traversal() {
+    use lingtu_map_core_rs::common::LtMapPointXyz;
+    use lingtu_map_core_rs::pcd::write_binary_xyz_pcd_file;
+
+    let live_backend = ConfigurableTestBackend::new(true);
+    let (addr, state, ws, tx) = spawn_custom_server("p0_10_preview", live_backend.clone()).await;
+
+    // mapd reports "active_a" as active, while user previews saved "history_b".
+    *live_backend.mapd_result.lock().unwrap() = Ok(Some(json!({
+        "success": true,
+        "active": {"present": true, "map_id": "active_a"},
+    })));
+
+    let hist_dir = ws.maps_dir.join("history_b");
+    fs::create_dir_all(&hist_dir).unwrap();
+    let mut dense_pts = Vec::with_capacity(500);
+    for ix in 0..25 {
+        for iy in 0..20 {
+            dense_pts.push(LtMapPointXyz {
+                x: ix as f32 * 0.04,
+                y: iy as f32 * 0.04,
+                z: ((ix + iy) % 5) as f32 * 0.05,
+            });
+        }
+    }
+    write_binary_xyz_pcd_file(&hist_dir.join("map.pcd"), &dense_pts).unwrap();
+    fs::write(
+        hist_dir.join("metadata.json"),
+        serde_json::to_vec(&json!({"content_epoch": 7, "frame_id": "map"})).unwrap(),
+    )
+    .unwrap();
+
+    // 1. First request misses cache, applies voxel filter + max_points cap, returns 200 (not 409).
+    let (st, first) = http_json(
+        addr,
+        Method::GET,
+        "/api/v1/maps/history_b/points?max_points=80&voxel_size=0.10",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "expected 200 disk preview, got {first}");
+    assert_eq!(first["source"], "disk_preview");
+    assert_eq!(first["is_active"], false);
+    assert_eq!(first["read_only"], true);
+    assert_eq!(first["cache_hit"], false);
+    assert_eq!(first["content_epoch"], 7);
+    assert_eq!(first["frame_id"], "map");
+    assert_eq!(first["total_points"], 500);
+    let first_count = first["count"].as_u64().unwrap() as usize;
+    assert!(first_count > 0 && first_count <= 80, "count={first_count}");
+    assert_eq!(first["points"].as_array().unwrap().len(), first_count);
+
+    // 2. Second identical request hits LRU cache.
+    let (st, second) = http_json(
+        addr,
+        Method::GET,
+        "/api/v1/maps/history_b/points?max_points=80&voxel_size=0.10",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(second["cache_hit"], true);
+    assert_eq!(second["count"], first["count"]);
+    assert_eq!(state.map_preview_cache.lock().stats(), (1, 1));
+
+    // 3. Dedicated /preview route reuses the same LRU entry and supports binary PCLD v2 framing.
+    let (st, hdrs, raw_bin) = http_req(
+        addr,
+        Method::GET,
+        "/api/v1/maps/history_b/preview?max_points=80&voxel_size=0.10&format=binary",
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdrs.get("x-lingtu-points-source").unwrap(), "disk_preview");
+    assert_eq!(hdrs.get("x-lingtu-preview-cache").unwrap(), "hit");
+    let layout = parse_and_validate_frame(&raw_bin).expect("valid PCLD v2 frame");
+    let pt_count = layout.header.count as usize;
+    assert_eq!(pt_count, first_count);
+    let mut xyz = vec![0.0f32; pt_count * 3];
+    decode_payload(&raw_bin, &layout, &mut xyz, None);
+    assert!(xyz.iter().all(|v| v.is_finite()));
+
+    // 4. Path traversal and invalid map names are rejected and never expose outside files.
+    for bad_path in [
+        "/api/v1/maps/..%2Fsecret/points",
+        "/api/v1/maps/%2e%2e/preview",
+        "/api/v1/maps/.hidden/preview",
+        "/api/v1/maps/bad%20name/preview",
+    ] {
+        let (st, _, body) = http_req(addr, Method::GET, bad_path, &[], Bytes::new()).await;
+        assert!(
+            st.is_client_error(),
+            "traversal/reserved path {bad_path} must return 4xx, got {st}"
+        );
+        assert!(!String::from_utf8_lossy(&body).contains("TOP_SECRET_VALUE"));
+    }
+
+    let _ = tx.send(());
+}
+
+// Verifies P0-01 & P0-03: Gateway E-stop dispatches both navd ESTOP and driver Damp, hardware
+// telemetry (motor temp, battery voltage/SoC, tilt, body height, profile) flows to /safety and
+// /robot/sensors/{motors,voltages}, and hardware damping reverse-latches estop & blocks release.
+#[tokio::test]
+async fn p0_01_p0_03_bidirectional_estop_and_driver_telemetry() {
+    use lingtu_zenoh_bus::generated::enums;
+
+    let srv = spawn_server("p0_01_03", |_, _| {}).await;
+
+    // 1. Gateway E-stop dispatches navd ESTOP first AND driver Damp second.
+    let (st, estop_res) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/safety/estop",
+        &[],
+        Some(json!({"reason": "panel_estop"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(estop_res["estop_latched"], true);
+    assert_eq!(estop_res["driver_damped"], true);
+    assert_eq!(srv.mock.recorded_driver_damp_calls(), vec!["panel_estop".to_owned()]);
+    let timeline = srv.mock.recorded_command_timeline();
+    let nav_tag = format!("nav:{}", enums::NavigationCommandKind::ESTOP);
+    let nav_idx = timeline.iter().position(|e| e == &nav_tag).unwrap();
+    let damp_idx = timeline.iter().position(|e| e == "driver:damp").unwrap();
+    assert!(nav_idx < damp_idx, "expected nav ESTOP before driver:damp: {timeline:?}");
+
+    // Release software E-stop cleanly before testing reverse hardware latch.
+    let (st, rel_res) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/safety/estop/release",
+        &[],
+        Some(json!({"reason": "clear_sw"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rel_res["estop_latched"], false);
+
+    // 2. P0-03: Feed DriverControlState hardware telemetry into gateway telemetry store.
+    let now = std::time::Instant::now();
+    let normal_driver = msg::DriverControlState {
+        connected: true,
+        ready: true,
+        fsm: "standing".to_owned(),
+        motors_enabled: true,
+        owner: "navd".to_owned(),
+        reason: "ok".to_owned(),
+        max_motor_temp_c: 58.5,
+        battery_voltage_v: 50.9,
+        battery_soc_pct: 50.0,
+        roll_deg: 2.5,
+        pitch_deg: -1.5,
+        body_height_m: 0.36,
+        body_height_active: true,
+        hw_estop_active: false,
+        fault_recoverable: true,
+        motor_temp_valid: true,
+        battery_valid: true,
+        imu_valid: true,
+        body_height_valid: true,
+        active_profile: "height_th3f11".to_owned(),
+        ..Default::default()
+    };
+    let newly_latched =
+        apply_driver_state_to_telemetry(&mut srv.state.telemetry.write(), normal_driver, now);
+    assert!(!newly_latched);
+
+    let (st, safety) = http_json(srv.addr, Method::GET, "/api/v1/safety", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(safety["estop_latched"], false);
+    assert_eq!(safety["hw_estop_active"], false);
+    assert!((safety["max_motor_temp_c"].as_f64().unwrap() - 58.5).abs() < 1e-4);
+    assert!((safety["battery_voltage_v"].as_f64().unwrap() - 50.9).abs() < 1e-4);
+    assert!((safety["battery_soc_pct"].as_f64().unwrap() - 50.0).abs() < 1e-4);
+    assert!((safety["roll_deg"].as_f64().unwrap() - 2.5).abs() < 1e-4);
+    assert!((safety["pitch_deg"].as_f64().unwrap() + 1.5).abs() < 1e-4);
+    assert!((safety["body_height_m"].as_f64().unwrap() - 0.36).abs() < 1e-4);
+    assert_eq!(safety["body_height_active"], true);
+    assert_eq!(safety["active_profile"], "height_th3f11");
+
+    let (st, motors) =
+        http_json(srv.addr, Method::GET, "/api/v1/robot/sensors/motors", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!((motors["values"]["max_motor_temp_c"].as_f64().unwrap() - 58.5).abs() < 1e-4);
+    assert_eq!(motors["values"]["body_height_active"], true);
+    assert_eq!(motors["values"]["active_profile"], "height_th3f11");
+
+    let (st, voltages) =
+        http_json(srv.addr, Method::GET, "/api/v1/robot/sensors/voltages", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!((voltages["values"]["battery_voltage_v"].as_f64().unwrap() - 50.9).abs() < 1e-4);
+    assert!((voltages["values"]["battery_soc_pct"].as_f64().unwrap() - 50.0).abs() < 1e-4);
+
+    // 3. P0-01 reverse latch: hardware damping forces estop_latched=true and blocks release.
+    let hw_damped = msg::DriverControlState {
+        connected: true,
+        ready: false,
+        fsm: "damping".to_owned(),
+        motors_enabled: false,
+        hw_estop_active: true,
+        ..Default::default()
+    };
+    let newly_latched = apply_driver_state_to_telemetry(
+        &mut srv.state.telemetry.write(),
+        hw_damped,
+        std::time::Instant::now(),
+    );
+    assert!(newly_latched, "hardware damping must reverse-latch estop");
+    assert!(srv.state.is_estop_latched());
+
+    let (st, safety_hw) = http_json(srv.addr, Method::GET, "/api/v1/safety", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(safety_hw["estop_latched"], true);
+    assert_eq!(safety_hw["hw_estop_active"], true);
+    assert_eq!(safety_hw["estop_source"], "driver_hw_estop");
+
+    let (st, blocked_rel) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/safety/estop/release",
+        &[],
+        Some(json!({"reason": "premature_release"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(blocked_rel["error"], "hw_estop_active");
+
+    // Once hardware exits damping to grounded, release succeeds.
+    let hw_cleared = msg::DriverControlState {
+        connected: true,
+        ready: false,
+        fsm: "grounded".to_owned(),
+        motors_enabled: false,
+        hw_estop_active: false,
+        ..Default::default()
+    };
+    let newly_latched = apply_driver_state_to_telemetry(
+        &mut srv.state.telemetry.write(),
+        hw_cleared,
+        std::time::Instant::now(),
+    );
+    assert!(!newly_latched);
+
+    let (st, rel_ok) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/safety/estop/release",
+        &[],
+        Some(json!({"reason": "cleared_after_grounded"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rel_ok["estop_latched"], false);
+}
+
+struct LiveNoGoMockBackend {
+    inner: Arc<OfflineMockBackend>,
+    epoch: parking_lot::Mutex<i64>,
+    regions: parking_lot::Mutex<Vec<Value>>,
+}
+
+impl LiveNoGoMockBackend {
+    fn new(initial_epoch: i64) -> Arc<Self> {
+        Arc::new(Self {
+            inner: OfflineMockBackend::new(),
+            epoch: parking_lot::Mutex::new(initial_epoch),
+            regions: parking_lot::Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl RuntimeBackend for LiveNoGoMockBackend {
+    fn is_live_zenoh(&self) -> bool {
+        true
+    }
+    fn send_nav_goal(&self, req: &GoalDispatch) -> Result<CommandOutcome, String> {
+        self.inner.send_nav_goal(req)
+    }
+    fn send_nav_simple(&self, kind: i32, task_id: &str, reason: &str) -> Result<CommandOutcome, String> {
+        self.inner.send_nav_simple(kind, task_id, reason)
+    }
+    fn wait_for_stop(&self, request_id: &str) -> Result<(), String> {
+        self.inner.wait_for_stop(request_id)
+    }
+    fn configure_nav_mode(
+        &self,
+        control_mode: i32,
+        teleop_local_planner: bool,
+        map_id: &str,
+        map_path: &str,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        self.inner
+            .configure_nav_mode(control_mode, teleop_local_planner, map_id, map_path, reason)
+    }
+    fn set_speed_limit(&self, max_speed_mps: f64, reason: &str) -> Result<CommandOutcome, String> {
+        self.inner.set_speed_limit(max_speed_mps, reason)
+    }
+    fn switch_profile(&self, profile: &str, reason: &str) -> Result<CommandOutcome, String> {
+        self.inner.switch_profile(profile, reason)
+    }
+    fn send_operator_control(
+        &self,
+        source_id: &str,
+        epoch: u64,
+        seq: u64,
+        action: i32,
+        ttl_ms: u32,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        self.inner
+            .send_operator_control(source_id, epoch, seq, action, ttl_ms, reason)
+    }
+    fn send_operator_sample(
+        &self,
+        source_id: &str,
+        epoch: u64,
+        seq: u64,
+        vx: f64,
+        vy: f64,
+        wz: f64,
+        deadman: bool,
+        manual_mode: bool,
+        freshness_ms: u32,
+    ) -> Result<(), String> {
+        self.inner.send_operator_sample(
+            source_id,
+            epoch,
+            seq,
+            vx,
+            vy,
+            wz,
+            deadman,
+            manual_mode,
+            freshness_ms,
+        )
+    }
+    fn send_explore_command(
+        &self,
+        kind: i32,
+        exploration_run_id: &str,
+        product_session_id: &str,
+        route: &str,
+        map_id: &str,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        self.inner.send_explore_command(
+            kind,
+            exploration_run_id,
+            product_session_id,
+            route,
+            map_id,
+            reason,
+        )
+    }
+    fn send_slam_relocalization(
+        &self,
+        action: &str,
+        map_path: &str,
+        initial_pose: Option<[f64; 4]>,
+        timeout_s: f64,
+    ) -> Result<SlamRelocOutcome, String> {
+        self.inner
+            .send_slam_relocalization(action, map_path, initial_pose, timeout_s)
+    }
+    fn mapd_query(&self, request: Value) -> Result<Option<Value>, String> {
+        let action = request.get("action").and_then(Value::as_str).unwrap_or("");
+        let expected = request
+            .get("expected_content_epoch")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let mut ep = self.epoch.lock();
+        let mut regs = self.regions.lock();
+        match action {
+            "set_no_go_region" => {
+                if expected > 0 && expected != *ep {
+                    return Ok(Some(json!({
+                        "action": "set_no_go_region",
+                        "success": false,
+                        "reason_code": "source_epoch_mismatch",
+                        "message": "map content epoch mismatch",
+                        "content_epoch": *ep,
+                    })));
+                }
+                let rid = request
+                    .get("region_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("r1")
+                    .to_owned();
+                regs.retain(|r| r.get("id").and_then(Value::as_str) != Some(rid.as_str()));
+                regs.push(json!({"id": rid}));
+                *ep += 1;
+                Ok(Some(json!({
+                    "action": "set_no_go_region",
+                    "success": true,
+                    "map_id": request["map_id"],
+                    "content_epoch": *ep,
+                    "regions": *regs,
+                })))
+            }
+            "delete_no_go_region" => {
+                if expected > 0 && expected != *ep {
+                    return Ok(Some(json!({
+                        "action": "delete_no_go_region",
+                        "success": false,
+                        "reason_code": "source_epoch_mismatch",
+                        "message": "map content epoch mismatch",
+                        "content_epoch": *ep,
+                    })));
+                }
+                let rid = request
+                    .get("region_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let before = regs.len();
+                regs.retain(|r| r.get("id").and_then(Value::as_str) != Some(rid));
+                if regs.len() == before {
+                    return Ok(Some(json!({
+                        "action": "delete_no_go_region",
+                        "success": false,
+                        "reason_code": "region_not_found",
+                        "message": "region not found",
+                    })));
+                }
+                *ep += 1;
+                Ok(Some(json!({
+                    "action": "delete_no_go_region",
+                    "success": true,
+                    "map_id": request["map_id"],
+                    "region_id": rid,
+                    "content_epoch": *ep,
+                    "regions": *regs,
+                })))
+            }
+            _ => Ok(Some(json!({"success": true, "content_epoch": *ep}))),
+        }
+    }
+    fn map_activation(
+        &self,
+        op: MapActivationOp,
+        map_id: &str,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
+        self.inner.map_activation(op, map_id, reason)
+    }
+    fn clear_cloud(&self) -> Result<(), String> {
+        self.inner.clear_cloud()
+    }
+    fn read_camera_jpeg(&self) -> Option<(Vec<u8>, u32, u32)> {
+        self.inner.read_camera_jpeg()
+    }
+    fn active_save_map_job(&self) -> Result<Option<String>, String> {
+        self.inner.active_save_map_job()
+    }
+    fn active_recording_state(&self) -> Option<String> {
+        self.inner.active_recording_state()
+    }
+}
+
+#[tokio::test]
+async fn p1_01_poi_optional_yaw_exploration_frontiers_and_no_go_epoch() {
+    let srv = spawn_server("p1_01", |_, ws| {
+        let map_dir = ws.maps_dir.join("office");
+        fs::create_dir_all(&map_dir).unwrap();
+        fs::write(map_dir.join("metadata.json"), r#"{"name":"office","content_epoch":1}"#).unwrap();
+        fs::write(ws.maps_dir.join("active_map.txt"), "office\n").unwrap();
+    })
+    .await;
+
+    // 1. POI without yaw persists `yaw: null` (never defaults to 0.0 rad east).
+    let (st, created_no_yaw) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/office/pois",
+        &[],
+        Some(json!({"name": "lobby", "x": 3.5, "y": -1.2, "z": 0.4})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(created_no_yaw["poi"]["yaw"], Value::Null);
+
+    // POI with explicit yaw keeps numeric value.
+    let (st, created_with_yaw) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/office/pois",
+        &[],
+        Some(json!({"name": "charger", "x": 0.0, "y": 0.0, "z": 0.4, "yaw": 1.57})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!((created_with_yaw["poi"]["yaw"].as_f64().unwrap() - 1.57).abs() < 1e-6);
+
+    let (st, list) = http_json(srv.addr, Method::GET, "/api/v1/maps/office/pois", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    let pois = list["pois"].as_array().unwrap();
+    let lobby = pois.iter().find(|p| p["name"] == "lobby").unwrap();
+    let charger = pois.iter().find(|p| p["name"] == "charger").unwrap();
+    assert_eq!(lobby["yaw"], Value::Null);
+    assert!((charger["yaw"].as_f64().unwrap() - 1.57).abs() < 1e-6);
+
+    // PUT /api/v1/locations/:name without yaw also stores null.
+    let (st, put_loc) = http_json(
+        srv.addr,
+        Method::PUT,
+        "/api/v1/locations/corner",
+        &[],
+        Some(json!({"x": 2.0, "y": 4.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(put_loc["location"]["yaw"], Value::Null);
+
+    // 2. GET /api/v1/exploration/status exposes real frontier_count + frontier_cells + blockers.
+    {
+        let mut tel = srv.state.telemetry.write();
+        tel.exploration.active = true;
+        tel.exploration.state = "running".to_owned();
+        tel.exploration.frontier_count = Some(9);
+        tel.exploration.frontier_cells = Some(128);
+    }
+    let (st, exp) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/exploration/status",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(exp["frontier_count"], 9);
+    assert_eq!(exp["frontier_cells"], 128);
+    assert_eq!(exp["tare"]["frontier_count"], 9);
+    assert_eq!(exp["can_start"], false);
+
+    // 3. PUT/DELETE /api/v1/maps/:name/no_go return updated content_epoch and map mismatch to 409.
+    let ws2 = TempWorkspace::new("p1_01_nogo");
+    fs::create_dir_all(ws2.maps_dir.join("office")).unwrap();
+    let live_backend = LiveNoGoMockBackend::new(1);
+    let mut cfg = GatewayConfig::default();
+    cfg.host = "127.0.0.1".to_owned();
+    cfg.port = 0;
+    cfg.maps_dir = ws2.maps_dir.clone();
+    cfg.inspection_dir = ws2.root.join("inspection");
+    cfg.recording_root = ws2.root.join("recordings");
+    cfg.web_dist = Some(ws2.web_dist.clone());
+    cfg.api_key = None;
+    let state2 = GatewayState::new(cfg, live_backend);
+    state2.telemetry.write().map_runtime.active_map_id = Some("office".to_owned());
+    state2.telemetry.write().map_runtime.active_map_epoch = 1;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener.local_addr().unwrap();
+    let (tx2, rx2) = oneshot::channel();
+    let st2_clone = Arc::clone(&state2);
+    tokio::spawn(async move {
+        let _ = serve_listener(listener, st2_clone, async move {
+            let _ = rx2.await;
+        })
+        .await;
+    });
+
+    let (st, put1) = http_json(
+        addr2,
+        Method::PUT,
+        "/api/v1/maps/office/no_go",
+        &[],
+        Some(json!({
+            "region_id": "ng1",
+            "expected_content_epoch": 1,
+            "min_x": 1.0, "min_y": 1.0, "min_z": 0.0,
+            "max_x": 2.0, "max_y": 2.0, "max_z": 2.0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(put1["ok"], true);
+    assert_eq!(put1["content_epoch"], 2);
+    assert_eq!(state2.telemetry.read().map_runtime.active_map_epoch, 2);
+
+    // Stale epoch -> HTTP 409 Conflict (not 400).
+    let (st, conflict) = http_json(
+        addr2,
+        Method::PUT,
+        "/api/v1/maps/office/no_go",
+        &[],
+        Some(json!({
+            "region_id": "ng2",
+            "expected_content_epoch": 1,
+            "min_x": 3.0, "min_y": 3.0, "min_z": 0.0,
+            "max_x": 4.0, "max_y": 4.0, "max_z": 2.0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(conflict["reason_code"], "source_epoch_mismatch");
+
+    // Sequential edit using returned content_epoch=2 succeeds and increments to 3.
+    let (st, put2) = http_json(
+        addr2,
+        Method::PUT,
+        "/api/v1/maps/office/no_go",
+        &[],
+        Some(json!({
+            "region_id": "ng2",
+            "expected_content_epoch": 2,
+            "min_x": 3.0, "min_y": 3.0, "min_z": 0.0,
+            "max_x": 4.0, "max_y": 4.0, "max_z": 2.0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(put2["content_epoch"], 3);
+
+    // DELETE using content_epoch=3 succeeds and returns content_epoch=4.
+    let (st, del) = http_json(
+        addr2,
+        Method::DELETE,
+        "/api/v1/maps/office/no_go/ng1?expected_content_epoch=3",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del["ok"], true);
+    assert_eq!(del["content_epoch"], 4);
+    assert_eq!(state2.telemetry.read().map_runtime.active_map_epoch, 4);
+
+    let _ = tx2.send(());
+}
+
+#[tokio::test]
+async fn p1_02_inspection_route_full_persistence_roundtrip() {
+    let srv = spawn_server("p1_02_routes", |_, ws| {
+        fs::create_dir_all(ws.maps_dir.join("campus")).unwrap();
+        fs::write(ws.maps_dir.join("active_map.txt"), "campus\n").unwrap();
+    })
+    .await;
+
+    let (st, saved) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/routes",
+        &[],
+        Some(json!({
+            "id": "patrol_night",
+            "name": "Night Patrol",
+            "map_id": "campus",
+            "loop_mode": "ping_pong",
+            "loop_count": 0,
+            "default_speed_mps": 0.75,
+            "failure_policy": "skip",
+            "points": [
+                {"id": "wp1", "x": 1.0, "y": 2.0, "z": 0.4, "dwell_s": 0.0, "pass_through": true},
+                {"id": "wp2", "x": 5.0, "y": 2.0, "z": 0.4, "dwell_s": 8.0, "pass_through": false}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "save failed: {saved}");
+    assert_eq!(saved["route"]["loop_mode"], "ping_pong");
+    assert_eq!(saved["route"]["loop_count"], 0);
+    assert!((saved["route"]["default_speed_mps"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+    assert_eq!(saved["route"]["points"][0]["pass_through"], true);
+    assert_eq!(saved["route"]["points"][1]["pass_through"], false);
+
+    let (st, fetched) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/inspection/routes/patrol_night?map_id=campus",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(fetched["route"]["loop_mode"], "ping_pong");
+    assert_eq!(fetched["route"]["loop_count"], 0);
+    assert!((fetched["route"]["default_speed_mps"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+    assert_eq!(fetched["route"]["points"][0]["pass_through"], true);
+    assert_eq!(fetched["route"]["points"][1]["pass_through"], false);
+
+    // Invalid loop_mode rejected with 400.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/inspection/routes",
+        &[],
+        Some(json!({
+            "id": "bad_mode",
+            "map_id": "campus",
+            "loop_mode": "zigzag",
+            "points": [{"id": "wp1", "x": 1.0, "y": 2.0}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn p1_10_waypoint_checkpoint_resume_auth_lease_and_disconnect_policies() {
+    let srv = spawn_server("p1_10_wp", |cfg, ws| {
+        cfg.api_key = Some("p1-secret-token".to_owned());
+        fs::create_dir_all(ws.maps_dir.join("plant_a")).unwrap();
+        fs::write(ws.maps_dir.join("active_map.txt"), "plant_a\n").unwrap();
+    })
+    .await;
+
+    let auth_hdr = [("x-api-key", "p1-secret-token")];
+    let auth_client_a = [("x-api-key", "p1-secret-token"), ("x-client-id", "client-a")];
+    let auth_client_b = [("x-api-key", "p1-secret-token"), ("x-client-id", "client-b")];
+
+    // Acquire lease for client-a.
+    let (st, lease) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/lease",
+        &auth_hdr,
+        Some(json!({"action": "acquire", "client_id": "client-a", "ttl": 60})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "lease={lease}");
+
+    // Seed robot home pose.
+    {
+        let mut tel = srv.state.telemetry.write();
+        tel.odom.x = 1.5;
+        tel.odom.y = -2.0;
+        tel.odom.z = 0.4;
+        tel.odom.yaw = 0.3;
+    }
+
+    // Start 3-waypoint loop mission with disconnect_policy="pause".
+    let (st, started) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/waypoints",
+        &auth_client_a,
+        Some(json!({
+            "task_id": "patrol-cp-1",
+            "loop_mode": "loop",
+            "loop_count": 3,
+            "disconnect_policy": "pause",
+            "waypoints": [
+                {"id": "w1", "x": 2.0, "y": 0.0, "z": 0.4},
+                {"id": "w2", "x": 4.0, "y": 1.0, "z": 0.4},
+                {"id": "w3", "x": 6.0, "y": 2.0, "z": 0.4, "dwell_s": 5.0}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "started={started}");
+    assert_eq!(started["disconnect_policy"], "pause");
+
+    // Advance current_index to 1 via skip -> checkpoint on disk must reflect index=1.
+    let (st, skipped) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/waypoints/skip",
+        &auth_client_a,
+        Some(json!({"reason": "advance_test"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "skipped={skipped}");
+    assert_eq!(skipped["current_index"], 1);
+
+    // Verify GET checkpoint requires API key (401 without, 200 with).
+    let (st_unauth, _) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/navigation/waypoints/checkpoint",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    let (st, cp_res) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/navigation/waypoints/checkpoint",
+        &auth_hdr,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cp_res["available"], true);
+    assert_eq!(cp_res["resumable"], true);
+    assert_eq!(cp_res["checkpoint"]["task_id"], "patrol-cp-1");
+    assert_eq!(cp_res["checkpoint"]["map_name"], "plant_a");
+    assert_eq!(cp_res["checkpoint"]["current_index"], 1);
+    assert_eq!(cp_res["checkpoint"]["loop_mode"], "loop");
+    assert_eq!(cp_res["checkpoint"]["paused"], false);
+
+    // Simulate lease timeout -> disconnect_policy="pause" must pause mission & update checkpoint!
+    {
+        let past = std::time::Instant::now() - Duration::from_secs(1);
+        if let Some(l) = srv.state.control_lease.write().as_mut() {
+            l.expires_at = past;
+        }
+    }
+    let action = srv
+        .state
+        .evaluate_waypoint_disconnect_policy(std::time::Instant::now())
+        .expect("pause disconnect action expected");
+    assert!(matches!(
+        action,
+        lingtu_gateway::state::WaypointDisconnectAction::Pause { .. }
+    ));
+    assert!(srv.state.apply_waypoint_disconnect_action(action).unwrap());
+
+    let (st, cp_paused) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/navigation/waypoints/checkpoint",
+        &auth_hdr,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cp_paused["checkpoint"]["paused"], true);
+
+    // Re-acquire lease for client-a, then test resume-checkpoint auth & lease enforcement.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/lease",
+        &auth_hdr,
+        Some(json!({"action": "acquire", "client_id": "client-a", "ttl": 60})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Wrong client without lease -> 403.
+    let (st_forbidden, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/waypoints/resume-checkpoint",
+        &auth_client_b,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_forbidden, StatusCode::FORBIDDEN);
+
+    // Valid lease holder resumes from checkpoint at current_index=1!
+    let (st, resumed) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/waypoints/resume-checkpoint",
+        &auth_client_a,
+        Some(json!({"disconnect_policy": "return_home", "disconnect_timeout_s": 0.05})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "resumed={resumed}");
+    assert_eq!(resumed["resumed_from_checkpoint"], true);
+    assert_eq!(resumed["current_index"], 1);
+    assert_eq!(resumed["disconnect_policy"], "return_home");
+
+    // Simulate heartbeat timeout for disconnect_policy="return_home" -> triggers return-home leg!
+    let future_now = std::time::Instant::now() + Duration::from_millis(120);
+    let rth_action = srv
+        .state
+        .evaluate_waypoint_disconnect_policy(future_now)
+        .expect("return_home disconnect action expected");
+    match &rth_action {
+        lingtu_gateway::state::WaypointDisconnectAction::ReturnHome { home_xyz, .. } => {
+            assert!((home_xyz[0] - 1.5).abs() < 1e-6);
+            assert!((home_xyz[1] + 2.0).abs() < 1e-6);
+        }
+        other => panic!("expected ReturnHome, got {other:?}"),
+    }
+    assert!(srv.state.apply_waypoint_disconnect_action(rth_action).unwrap());
+    let (st, wp_now) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/navigation/waypoints",
+        &auth_hdr,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(wp_now["mission"]["returning_home"], true);
+    assert_eq!(wp_now["mission"]["reason"], "client_disconnect_return_home");
+
+    // Default disconnect_policy="continue" never triggers pause/return_home on timeout.
+    let (st, cont_start) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/waypoints",
+        &auth_client_a,
+        Some(json!({
+            "task_id": "patrol-continue",
+            "disconnect_policy": "continue",
+            "disconnect_timeout_s": 0.05,
+            "waypoints": [{"id": "w1", "x": 3.0, "y": 0.0}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "cont={cont_start}");
+    let cont_action = srv
+        .state
+        .evaluate_waypoint_disconnect_policy(std::time::Instant::now() + Duration::from_secs(5));
+    assert!(
+        cont_action.is_none(),
+        "continue policy must not interrupt mission on disconnect"
+    );
 }

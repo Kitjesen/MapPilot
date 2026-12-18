@@ -174,6 +174,23 @@ pub struct ProfileRequest {
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
+pub struct BodyHeightCapability {
+    #[prost(double, tag = "1")]
+    pub default_height_m: f64,
+    #[prost(double, tag = "2")]
+    pub min_height_m: f64,
+    #[prost(double, tag = "3")]
+    pub max_height_m: f64,
+    #[prost(double, tag = "4")]
+    pub rate_mps: f64,
+}
+
+pub const ROBOT_MODE_KIND_LOCOMOTION_PROFILE: i32 = 1;
+pub const ROBOT_MODE_KIND_RECOVERY_ACTION: i32 = 2;
+pub const ROBOT_MODE_KIND_BODY_HEIGHT_PROFILE: i32 = 3;
+pub const ROBOT_MODE_AVAILABILITY_AVAILABLE: i32 = 1;
+
+#[derive(Clone, PartialEq, prost::Message)]
 pub struct RobotModeCapability {
     #[prost(string, tag = "1")]
     pub id: String,
@@ -185,6 +202,90 @@ pub struct RobotModeCapability {
     pub profile_id: String,
     #[prost(string, tag = "5")]
     pub unavailable_reason: String,
+    #[prost(message, optional, tag = "6")]
+    pub body_height: Option<BodyHeightCapability>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Voltage {
+    #[prost(double, repeated, tag = "1")]
+    pub values: Vec<f64>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct MotorState {
+    #[prost(uint32, tag = "1")]
+    pub id: u32,
+    #[prost(bool, tag = "2")]
+    pub online: bool,
+    #[prost(uint32, tag = "3")]
+    pub status_code: u32,
+    #[prost(double, tag = "4")]
+    pub temperature: f64,
+    #[prost(double, tag = "5")]
+    pub voltage: f64,
+    #[prost(double, tag = "6")]
+    pub position: f64,
+    #[prost(double, tag = "7")]
+    pub velocity: f64,
+    #[prost(double, tag = "8")]
+    pub torque: f64,
+    #[prost(uint32, repeated, tag = "9")]
+    pub errors: Vec<u32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct MotorStatusResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub motors: Vec<MotorState>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Quaternion {
+    #[prost(double, tag = "1")]
+    pub w: f64,
+    #[prost(double, tag = "2")]
+    pub x: f64,
+    #[prost(double, tag = "3")]
+    pub y: f64,
+    #[prost(double, tag = "4")]
+    pub z: f64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ProtoDuration {
+    #[prost(int64, tag = "1")]
+    pub seconds: i64,
+    #[prost(int32, tag = "2")]
+    pub nanos: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Imu {
+    #[prost(message, optional, tag = "1")]
+    pub gyroscope: Option<Vector3>,
+    #[prost(message, optional, tag = "2")]
+    pub quaternion: Option<Quaternion>,
+    #[prost(message, optional, tag = "3")]
+    pub timestamp: Option<ProtoDuration>,
+    #[prost(message, optional, tag = "4")]
+    pub linear_acceleration: Option<Vector3>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct BodyHeightStatus {
+    #[prost(bool, tag = "1")]
+    pub supported: bool,
+    #[prost(double, tag = "2")]
+    pub current_height_m: f64,
+    #[prost(double, tag = "3")]
+    pub target_height_m: f64,
+    #[prost(double, tag = "4")]
+    pub min_height_m: f64,
+    #[prost(double, tag = "5")]
+    pub max_height_m: f64,
+    #[prost(double, tag = "6")]
+    pub rate_mps: f64,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -435,6 +536,51 @@ impl RobotControlClient {
             self.timeout,
         )
         .await
+    }
+
+    pub async fn get_voltage(&mut self) -> Result<Voltage, Status> {
+        call_unary(
+            &mut self.grpc,
+            "/brainstem.api.v1.RobotControl/GetVoltage",
+            Empty {},
+            self.timeout,
+        )
+        .await
+    }
+
+    pub async fn get_motor_status(&mut self) -> Result<MotorStatusResponse, Status> {
+        call_unary(
+            &mut self.grpc,
+            "/brainstem.api.v1.RobotControl/GetMotorStatus",
+            Empty {},
+            self.timeout,
+        )
+        .await
+    }
+
+    pub async fn get_body_height_status(&mut self) -> Result<BodyHeightStatus, Status> {
+        call_unary(
+            &mut self.grpc,
+            "/brainstem.api.v1.RobotControl/GetBodyHeightStatus",
+            Empty {},
+            self.timeout,
+        )
+        .await
+    }
+
+    pub async fn listen_imu(&mut self) -> Result<Response<Streaming<Imu>>, Status> {
+        self.grpc
+            .ready()
+            .await
+            .map_err(|e| Status::unavailable(format!("channel not ready: {e}")))?;
+        let codec: ProstCodec<Empty, Imu> = ProstCodec::default();
+        self.grpc
+            .server_streaming(
+                Request::new(Empty {}),
+                PathAndQuery::from_static("/brainstem.api.v1.RobotControl/ListenImu"),
+                codec,
+            )
+            .await
     }
 }
 

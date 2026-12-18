@@ -254,6 +254,21 @@ fn config_validation_matrix() {
     let cfg = load_config(|k| local.get(k).cloned(), &["--poll-hz", "10"]).unwrap();
     assert!(!cfg.brainstem_tls.enabled());
     close(cfg.poll_hz, 10.0);
+    assert_eq!(cfg.stairs_up_profile, DEFAULT_DOSO_STAIRS_UP_PROFILE);
+    assert_eq!(cfg.stairs_down_profile, DEFAULT_DOSO_STAIRS_DOWN_PROFILE);
+
+    let custom_stairs = load_config(
+        |k| local.get(k).cloned(),
+        &[
+            "--stairs-up-profile",
+            "stairs_cts_v39",
+            "--stairs-down-profile",
+            "stairs_down_v2",
+        ],
+    )
+    .unwrap();
+    assert_eq!(custom_stairs.stairs_up_profile, "stairs_cts_v39");
+    assert_eq!(custom_stairs.stairs_down_profile, "stairs_down_v2");
 
     assert!(load_config(|k| local.get(k).cloned(), &["--poll-hz", "9"]).is_err());
 
@@ -300,6 +315,7 @@ impl MockProfileRobot {
                 grounded: false,
                 requires_grounded: true,
                 current: "walk-custom".to_string(),
+                active_mode_id: String::new(),
                 available: vec!["walk-custom".to_string(), "stairs-v2".to_string()],
                 reason: String::new(),
                 requires_disabled: true,

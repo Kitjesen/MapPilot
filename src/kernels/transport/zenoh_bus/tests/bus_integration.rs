@@ -345,6 +345,7 @@ fn shm_large_pointcloud_and_transient_local_and_queryable() {
         owner: "navd".into(),
         owner_id: "navd-1".into(),
         reason: "ok".into(),
+        ..DriverControlState::default()
     };
     pub_state.publish(&st).unwrap();
     thread::sleep(Duration::from_millis(50));

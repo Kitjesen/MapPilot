@@ -681,6 +681,7 @@ impl DdsEndpoint {
             owner: owner.to_owned(),
             owner_id: owner_id.to_owned(),
             reason: reason.to_owned(),
+            ..Default::default()
         };
         self.state_writer
             .publish(&m)

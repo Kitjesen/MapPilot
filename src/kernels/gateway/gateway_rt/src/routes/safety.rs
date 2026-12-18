@@ -100,7 +100,8 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
     let explore_target = state.active_explore_identity();
     let backend = Arc::clone(&state.backend);
     let reason_owned = reason.to_owned();
-    // Send and await navd E-STOP first so neither Follow cancel nor Explore stop can delay braking.
+    // Send and await navd E-STOP first so neither Follow cancel nor Explore stop can delay braking,
+    // then immediately dispatch hardware Damp through the driver channel.
     let backend_res = tokio::task::spawn_blocking(move || {
         let _ = backend.send_operator_sample(
             "gateway-estop",
@@ -113,7 +114,10 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
             false,
             100,
         );
-        backend.send_nav_simple(enums::NavigationCommandKind::ESTOP, "", &reason_owned)
+        let nav_res =
+            backend.send_nav_simple(enums::NavigationCommandKind::ESTOP, "", &reason_owned);
+        let damp_res = backend.send_driver_damp(&reason_owned);
+        (nav_res, damp_res)
     })
     .await;
 
@@ -123,11 +127,44 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
     state.mode_controller.clear_follow_lease();
     spawn_async_explore_stop(state, explore_target, reason);
 
-    match backend_res {
-        Ok(Ok(outcome)) if outcome.accepted => {
+    let (nav_res, damp_res) = match backend_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "estop_dispatch_error",
+                format!("estop dispatch failed: {err}"),
+            );
+        }
+    };
+
+    let (driver_damped, driver_damp_reason) = match damp_res {
+        Ok(out) if out.accepted => (true, out.reason),
+        Ok(out) => (false, out.reason),
+        Err(err) => (false, err),
+    };
+    if !driver_damped
+        && !driver_damp_reason.is_empty()
+        && driver_damp_reason != "driver_damp_unavailable"
+    {
+        state.runtime_logs.record(
+            "Driver damp dispatch warning",
+            "warn",
+            "safety",
+            &driver_damp_reason,
+            source,
+        );
+    }
+
+    match nav_res {
+        Ok(outcome) if outcome.accepted => {
             {
                 let mut tel = state.telemetry.write();
                 tel.safety.zero_output = true;
+                if driver_damped {
+                    tel.safety.fsm = "damping".to_owned();
+                    tel.safety.motors_enabled = false;
+                }
                 tel.safety.updated_at = Some(Instant::now());
                 tel.teleop.last_vx = 0.0;
                 tel.teleop.last_vy = 0.0;
@@ -148,12 +185,14 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
                     "accepted": true,
                     "estop": true,
                     "estop_latched": true,
+                    "driver_damped": driver_damped,
+                    "driver_damp_reason": driver_damp_reason,
                     "reason": reason,
                     "safety": safety,
                 }),
             )
         }
-        Ok(Ok(outcome)) => {
+        Ok(outcome) => {
             let safety = state.safety_json();
             state.emit_event("safety", safety.clone());
             json_response(
@@ -163,6 +202,8 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
                     "accepted": false,
                     "estop": true,
                     "estop_latched": true,
+                    "driver_damped": driver_damped,
+                    "driver_damp_reason": driver_damp_reason,
                     "error": "estop_rejected",
                     "code": "estop_rejected",
                     "detail": outcome.reason,
@@ -171,7 +212,7 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
                 }),
             )
         }
-        Ok(Err(err)) => {
+        Err(err) => {
             state.runtime_logs.record(
                 "E-stop dispatch failed",
                 "error",
@@ -188,6 +229,8 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
                     "accepted": false,
                     "estop": true,
                     "estop_latched": true,
+                    "driver_damped": driver_damped,
+                    "driver_damp_reason": driver_damp_reason,
                     "error": "estop_dispatch_failed",
                     "code": "estop_dispatch_failed",
                     "detail": err,
@@ -196,15 +239,24 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
                 }),
             )
         }
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "estop_dispatch_error",
-            format!("estop dispatch failed: {err}"),
-        ),
     }
 }
 
 async fn release_estop_inner(state: &Arc<GatewayState>, reason: &str) -> Response {
+    {
+        let tel = state.telemetry.read();
+        let fresh = tel
+            .safety
+            .updated_at
+            .is_some_and(|t| t.elapsed() <= std::time::Duration::from_secs(3));
+        if fresh && tel.safety.driver_connected && tel.safety.hw_estop_active {
+            return error_response(
+                StatusCode::CONFLICT,
+                "hw_estop_active",
+                "Cannot release E-stop while hardware damping is active",
+            );
+        }
+    }
     let backend = Arc::clone(&state.backend);
     let reason_owned = reason.to_owned();
     let res = tokio::task::spawn_blocking(move || {

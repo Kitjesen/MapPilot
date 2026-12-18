@@ -261,6 +261,32 @@ where
 {
     let rt_handle = tokio::runtime::Handle::current();
     state.follow.start_watchdog(&rt_handle);
+    {
+        let wd_state = Arc::clone(&state);
+        rt_handle.spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
+            loop {
+                interval.tick().await;
+                if wd_state.is_shutting_down() {
+                    break;
+                }
+                if let Some(action) =
+                    wd_state.evaluate_waypoint_disconnect_policy(std::time::Instant::now())
+                {
+                    let exec_state = Arc::clone(&wd_state);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(err) = exec_state.apply_waypoint_disconnect_action(action) {
+                            tracing::warn!(
+                                error = %err,
+                                "waypoint disconnect policy action failed"
+                            );
+                        }
+                    })
+                    .await;
+                }
+            }
+        });
+    }
     if let Some(ref remote) = state.follow_remote_vision {
         let probe_state = Arc::clone(&state);
         let probe_remote = Arc::clone(remote);

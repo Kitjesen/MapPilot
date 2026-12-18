@@ -214,6 +214,7 @@ fn run(cfg: CliConfig) -> Result<(), String> {
         motors_enabled: true,
         control_assured: true,
         zero_output: true,
+        fsm: "standing".into(),
         reason: "motion_mock".into(),
         ..Default::default()
     };

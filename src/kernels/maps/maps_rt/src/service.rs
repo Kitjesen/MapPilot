@@ -999,11 +999,14 @@ impl MapsService {
             return failure_json("set_no_go_region", &format!("map not found: {id}"), "map_not_found");
         };
         if expected_content_epoch > 0 && expected_content_epoch != rec.content_epoch as u64 {
-            return failure_json(
-                "set_no_go_region",
-                "map content epoch mismatch; reload before saving",
-                "source_epoch_mismatch",
-            );
+            return json!({
+                "action": "set_no_go_region",
+                "success": false,
+                "message": "map content epoch mismatch; reload before saving",
+                "reason_code": "source_epoch_mismatch",
+                "content_epoch": rec.content_epoch,
+            })
+            .to_string();
         }
         let path = dir.join(NO_GO_FILENAME);
         let mut regions = fs::read_to_string(&path)
@@ -1062,11 +1065,14 @@ impl MapsService {
             );
         };
         if expected_content_epoch > 0 && expected_content_epoch != rec.content_epoch as u64 {
-            return failure_json(
-                "delete_no_go_region",
-                "map content epoch mismatch; reload before deleting",
-                "source_epoch_mismatch",
-            );
+            return json!({
+                "action": "delete_no_go_region",
+                "success": false,
+                "message": "map content epoch mismatch; reload before deleting",
+                "reason_code": "source_epoch_mismatch",
+                "content_epoch": rec.content_epoch,
+            })
+            .to_string();
         }
         let path = dir.join(NO_GO_FILENAME);
         let mut regions = fs::read_to_string(&path)

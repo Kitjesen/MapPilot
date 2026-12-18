@@ -113,6 +113,7 @@ module NavigationCommandKind {
   const long SELECT_PLANNER = 19;
   const long CONFIGURE_MODE = 20;
   const long PREWARM_MAP = 21;
+  const long DAMP = 22;
 };
 
 module OperatorMotionAction {

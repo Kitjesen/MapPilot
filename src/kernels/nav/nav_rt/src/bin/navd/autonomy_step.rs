@@ -36,11 +36,166 @@ impl NavdRuntime {
             self.authority_label = "autonomy".to_owned();
             self.last_teleop_cmd = LtNavTwist::default();
             let (gate_ready, gate_reason, _) = self.evaluate_gate(mono_s);
-            if !gate_ready {
+            let task_running_for_lost = self
+                .active_goal
+                .as_ref()
+                .is_some_and(|g| !g.paused && !g.planning)
+                || self.active_segment.is_some();
+            let loc_lost_or_degraded = (!gate_ready
+                && matches!(
+                    gate_reason,
+                    "localization_unhealthy"
+                        | "localization_not_tracking"
+                        | "tf_missing"
+                        | "tf_stale"
+                        | "localization_health_stale"
+                ))
+                || (self.loc_gate.seen && self.loc_gate.state == "LOST");
+            let run_lost_recovery = self.lost_recovery.config().enabled
+                && task_running_for_lost
+                && (self.has_configured_static_map() || self.loc_gate.seen)
+                && (loc_lost_or_degraded
+                    || self.lost_recovery.is_active()
+                    || self.lost_recovery.is_suspended());
+
+            let lost_override: Option<(LtNavTwist, bool, bool)> = if run_lost_recovery {
+                let yaw_opt = self
+                    .pose
+                    .map(|(_, y)| y)
+                    .or_else(|| self.last_odom_body.map(|tf| tf.to_pose6d().yaw));
+                let on_stair = self.pose.is_some_and(|(pos, _)| {
+                    self.active_goal
+                        .as_ref()
+                        .is_some_and(|g| ref_route_on_stair(pos, &g.reference_path_flat))
+                });
+                let near_field_clear = if let Some((pos, yaw)) = self.pose {
+                    self.scene
+                        .with_predicted_grid_view(pos, yaw, &self.geofence, true, mono_s, |view| {
+                            view.is_none_or(|g| {
+                                (0..8).all(|k| {
+                                    let ang = yaw + (k as f64) * std::f64::consts::FRAC_PI_4;
+                                    g.pose_clear(pos, ang)
+                                })
+                            })
+                        })
+                } else {
+                    true
+                };
+                let loc_tracking =
+                    gate_ready && (!self.loc_gate.seen || self.loc_gate.state == "TRACKING");
+                let meas_lin = self.measured_twist.vx.hypot(self.measured_twist.vy);
+                let meas_ang = self.measured_twist.wz.abs();
+                let act = self.lost_recovery.step(&LostRecoveryInput {
+                    mono_s,
+                    task_active: true,
+                    localization_lost_or_degraded: loc_lost_or_degraded,
+                    localization_tracking: loc_tracking,
+                    localization_quality: self.loc_gate.quality,
+                    measured_linear_mps: meas_lin,
+                    measured_angular_rad_s: meas_ang,
+                    yaw_rad: yaw_opt,
+                    near_field_clear,
+                    near_field_min_clearance_m: None,
+                    on_stair,
+                    max_yaw_rate_rad_s: self.cfg.max_yaw_rate_rad_s,
+                });
+                match act {
+                    LostRecoveryAction::Idle => None,
+                    LostRecoveryAction::HoldZero { reason, .. } => {
+                        self.lifecycle_state = enums::NavigationLifecycle::RECOVERING;
+                        self.recovery_state = enums::NavigationRecoveryState::ACTIVE;
+                        self.execution_state = enums::NavigationExecutionState::BLOCKED;
+                        self.hold_reason = reason.to_owned();
+                        gate_blocked = true;
+                        self.smoother.reset();
+                        Some((LtNavTwist::default(), false, false))
+                    }
+                    LostRecoveryAction::RotateScan { wz_rad_s, .. } => {
+                        recovery_active = true;
+                        self.lifecycle_state = enums::NavigationLifecycle::RECOVERING;
+                        self.recovery_state = enums::NavigationRecoveryState::ACTIVE;
+                        self.execution_state = enums::NavigationExecutionState::BLOCKED;
+                        self.hold_reason = "lost_recovery_scanning_360".to_owned();
+                        Some((
+                            LtNavTwist {
+                                vx: 0.0,
+                                vy: 0.0,
+                                wz: wz_rad_s,
+                            },
+                            false,
+                            false,
+                        ))
+                    }
+                    LostRecoveryAction::RequestGlobalRelocalize { request_id } => {
+                        self.pending_relocalize_request_id = Some(request_id);
+                        self.lifecycle_state = enums::NavigationLifecycle::RECOVERING;
+                        self.recovery_state = enums::NavigationRecoveryState::ACTIVE;
+                        self.execution_state = enums::NavigationExecutionState::BLOCKED;
+                        self.hold_reason = "lost_recovery_relocalizing".to_owned();
+                        gate_blocked = true;
+                        self.smoother.reset();
+                        Some((LtNavTwist::default(), false, false))
+                    }
+                    LostRecoveryAction::Recovered => {
+                        self.recovery_state = enums::NavigationRecoveryState::SUCCEEDED;
+                        self.hold_reason.clear();
+                        self.mppi_local.reset();
+                        self.smoother.reset();
+                        self.blockage_gate.reset();
+                        self.proactive_replan.reset();
+                        if let Some((pos, yaw)) = self.pose {
+                            if self.has_valid_static_map()
+                                && self
+                                    .active_goal
+                                    .as_ref()
+                                    .is_some_and(|g| !g.paused && !g.planning)
+                            {
+                                self.submit_goal_replan(pos, yaw, mono_s, goal_pub, local_path_pub);
+                            }
+                        }
+                        self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
+                        None
+                    }
+                    LostRecoveryAction::Suspended { reason } => {
+                        self.hold_reason = reason.clone();
+                        self.recovery_state = enums::NavigationRecoveryState::FAILED;
+                        self.lifecycle_state = enums::NavigationLifecycle::PAUSED;
+                        self.execution_state = enums::NavigationExecutionState::IDLE;
+                        gate_blocked = true;
+                        self.smoother.reset();
+                        if let Some(g) = self.active_goal.as_mut() {
+                            g.paused = true;
+                        }
+                        if let Some(m) = self.waypoint_mission.as_mut() {
+                            let _ = m.pause(&reason);
+                            self.waypoint_status_dirty = true;
+                        }
+                        Some((LtNavTwist::default(), false, false))
+                    }
+                }
+            } else {
+                if !task_running_for_lost && self.lost_recovery.is_active() {
+                    self.lost_recovery.reset();
+                }
+                None
+            };
+
+            if let Some(cmd_tuple) = lost_override {
+                cmd_tuple
+            } else if !gate_ready {
                 if self.active_goal.is_some() || self.active_segment.is_some() {
                     self.hold_reason = gate_reason.to_owned();
                     gate_blocked = true;
                 }
+                self.smoother.reset();
+                (LtNavTwist::default(), false, false)
+            } else if self.stair_profile_holding {
+                self.hold_reason = if self.stair_profile_requirement.as_deref() == Some("restore") {
+                    "stair_profile_restoring".to_owned()
+                } else {
+                    "stair_profile_switching".to_owned()
+                };
+                gate_blocked = true;
                 self.smoother.reset();
                 (LtNavTwist::default(), false, false)
             } else if let Some((pos, yaw)) = self.pose {

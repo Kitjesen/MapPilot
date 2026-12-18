@@ -4,6 +4,31 @@ pub const MAX_POINTS_PER_ROUTE: usize = 256;
 pub const MAX_POSITION_TOLERANCE_M: f64 = 5.0;
 pub const MAX_YAW_TOLERANCE_RAD: f64 = std::f64::consts::PI;
 pub const MAX_DWELL_S: f64 = 3600.0;
+pub const MAX_DEFAULT_SPEED_MPS: f64 = 5.0;
+
+pub fn normalize_loop_mode(value: &[u8]) -> Option<&'static [u8]> {
+    if value.is_empty() || value.eq_ignore_ascii_case(b"once") {
+        Some(b"once")
+    } else if value.eq_ignore_ascii_case(b"loop")
+        || value.eq_ignore_ascii_case(b"repeat")
+        || value.eq_ignore_ascii_case(b"patrol")
+    {
+        Some(b"loop")
+    } else if value.eq_ignore_ascii_case(b"ping_pong")
+        || value.eq_ignore_ascii_case(b"pingpong")
+        || value.eq_ignore_ascii_case(b"shuttle")
+        || value.eq_ignore_ascii_case(b"round_trip")
+    {
+        Some(b"ping_pong")
+    } else if value.eq_ignore_ascii_case(b"return_home")
+        || value.eq_ignore_ascii_case(b"return")
+        || value.eq_ignore_ascii_case(b"home")
+    {
+        Some(b"return_home")
+    } else {
+        None
+    }
+}
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,6 +284,7 @@ pub struct Point {
     pub dwell_s: f64,
     pub action: Vec<u8>,
     pub enabled: bool,
+    pub pass_through: bool,
 }
 
 impl Default for Point {
@@ -276,6 +302,7 @@ impl Default for Point {
             dwell_s: 0.0,
             action: Vec::new(),
             enabled: true,
+            pass_through: false,
         }
     }
 }
@@ -287,8 +314,10 @@ pub struct Route {
     pub map_id: Vec<u8>,
     pub map_content_epoch: i64,
     pub revision: u64,
+    pub loop_mode: Vec<u8>,
     pub loop_count: u32,
     pub loop_interval_s: f64,
+    pub default_speed_mps: f64,
     pub failure_policy: i32,
     pub max_retries: u32,
     pub points: Vec<Point>,
@@ -302,8 +331,10 @@ impl Default for Route {
             map_id: Vec::new(),
             map_content_epoch: 0,
             revision: 1,
+            loop_mode: b"once".to_vec(),
             loop_count: 1,
             loop_interval_s: 0.0,
+            default_speed_mps: 0.0,
             failure_policy: FailurePolicy::Stop as i32,
             max_retries: 0,
             points: Vec::new(),
@@ -518,11 +549,17 @@ pub fn validate_route(route: &Route) -> ValidationResult {
     if route.points.len() > MAX_POINTS_PER_ROUTE {
         return fail("route_point_limit_exceeded", 0);
     }
-    if route.loop_count == 0 {
-        return fail("loop_count_zero", 0);
+    if normalize_loop_mode(&route.loop_mode).is_none() {
+        return fail("invalid_loop_mode", 0);
     }
     if !route.loop_interval_s.is_finite() || route.loop_interval_s < 0.0 {
         return fail("invalid_loop_interval", 0);
+    }
+    if !route.default_speed_mps.is_finite()
+        || route.default_speed_mps < 0.0
+        || route.default_speed_mps > MAX_DEFAULT_SPEED_MPS
+    {
+        return fail("invalid_default_speed", 0);
     }
 
     let mut ids: HashSet<&[u8]> = HashSet::with_capacity(route.points.len());

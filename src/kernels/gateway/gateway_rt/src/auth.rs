@@ -131,7 +131,9 @@ fn apply_cors_headers(origin: Option<&HeaderValue>, headers: &mut HeaderMap) {
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Authorization, Content-Type, X-API-Key, Accept"),
+        HeaderValue::from_static(
+            "Authorization, Content-Type, X-API-Key, Accept, X-Client-Id, X-Operator-Id",
+        ),
     );
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,

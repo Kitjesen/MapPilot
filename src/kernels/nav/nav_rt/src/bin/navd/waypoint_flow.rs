@@ -4,7 +4,8 @@
 use super::*;
 use lingtu_nav_rt::navd::ChainPlanOutcome;
 use lingtu_nav_rt::waypoints::{
-    optimize_waypoint_order, ChunkStep, MissionAction, WaypointMission,
+    optimize_waypoint_order, save_waypoint_checkpoint_atomic, waypoint_checkpoint_path, ChunkStep,
+    MissionAction, WaypointMission,
 };
 
 #[derive(Clone, Debug)]
@@ -16,12 +17,27 @@ pub(super) struct ViaMilestone {
 }
 
 impl NavdRuntime {
+    pub(super) fn persist_waypoint_checkpoint(&self) {
+        let Some(ref dir) = self.cfg.inspection_dir else {
+            return;
+        };
+        let Some(ref m) = self.waypoint_mission else {
+            return;
+        };
+        let cp = m.to_checkpoint(&self.map_id, "continue", now_seconds());
+        let path = waypoint_checkpoint_path(dir);
+        if let Err(err) = save_waypoint_checkpoint_atomic(&path, &cp) {
+            eprintln!("lingtu_navd: failed to persist waypoint checkpoint: {err}");
+        }
+    }
+
     pub(super) fn cancel_active_waypoint_mission(&mut self, reason: &str) {
         if let Some(m) = self.waypoint_mission.as_mut() {
             if m.is_active() {
                 m.cancel(reason);
                 self.waypoint_pending_dispatch = None;
                 self.waypoint_status_dirty = true;
+                self.persist_waypoint_checkpoint();
             }
         }
     }
@@ -76,6 +92,8 @@ impl NavdRuntime {
                         ),
                         req.task_id.clone(),
                     )
+                } else if let Err(driver_reason) = self.check_driver_motion_ready(mono_s) {
+                    (false, driver_reason.to_owned(), req.task_id.clone())
                 } else {
                     let (gate_ready, gate_reason, _) = self.evaluate_gate(mono_s);
                     if !gate_ready {
@@ -108,6 +126,7 @@ impl NavdRuntime {
                                         seg_status_pub,
                                     );
                                     self.cancel_active_inspection("preempted_by_waypoints", now_s);
+                                    self.lost_recovery.reset();
                                     self.waypoint_mission = Some(mission);
                                     self.waypoint_pending_dispatch = None;
                                     self.waypoint_status_dirty = true;
@@ -118,12 +137,16 @@ impl NavdRuntime {
                                         path_pub,
                                         seg_status_pub,
                                     ) {
-                                        Ok(()) => (true, "started".to_owned(), tid),
+                                        Ok(()) => {
+                                            self.persist_waypoint_checkpoint();
+                                            (true, "started".to_owned(), tid)
+                                        }
                                         Err(e) => {
                                             if let Some(m) = self.waypoint_mission.as_mut() {
                                                 m.state = enums::WaypointMissionState::FAILED;
                                                 m.reason = e.clone();
                                             }
+                                            self.persist_waypoint_checkpoint();
                                             (false, e, tid)
                                         }
                                     }
@@ -161,6 +184,7 @@ impl NavdRuntime {
                                 path_pub,
                                 seg_status_pub,
                             );
+                            self.persist_waypoint_checkpoint();
                             (true, "appended".to_owned(), tid)
                         }
                         Err(e) => (false, e, tid),
@@ -191,6 +215,7 @@ impl NavdRuntime {
                                 path_pub,
                                 seg_status_pub,
                             );
+                            self.persist_waypoint_checkpoint();
                             (true, "skipped".to_owned(), tid)
                         }
                         Err(e) => (false, e, tid),
@@ -216,6 +241,7 @@ impl NavdRuntime {
                                 path_pub,
                                 seg_status_pub,
                             );
+                            self.persist_waypoint_checkpoint();
                             (true, "jumped".to_owned(), tid)
                         }
                         Err(e) => (false, e, tid),
@@ -238,6 +264,7 @@ impl NavdRuntime {
                             self.cancel_active_goal("waypoint_paused", goal_pub);
                             self.smoother.reset();
                             self.lifecycle_state = enums::NavigationLifecycle::PAUSED;
+                            self.persist_waypoint_checkpoint();
                             (true, "paused".to_owned(), tid)
                         }
                         Err(e) => (false, e, tid),
@@ -264,10 +291,13 @@ impl NavdRuntime {
                         ),
                         req.task_id.clone(),
                     )
+                } else if let Err(driver_reason) = self.check_driver_motion_ready(mono_s) {
+                    (false, driver_reason.to_owned(), req.task_id.clone())
                 } else if let Some(m) = self.waypoint_mission.as_mut() {
                     let tid = m.task_id.clone();
                     match m.resume(&req.reason) {
                         Ok(action) => {
+                            self.lost_recovery.reset();
                             self.waypoint_status_dirty = true;
                             self.apply_waypoint_action(
                                 action,
@@ -276,6 +306,7 @@ impl NavdRuntime {
                                 path_pub,
                                 seg_status_pub,
                             );
+                            self.persist_waypoint_checkpoint();
                             (true, "resumed".to_owned(), tid)
                         }
                         Err(e) => (false, e, tid),
@@ -297,6 +328,7 @@ impl NavdRuntime {
                         self.waypoint_status_dirty = true;
                         self.cancel_active_goal("waypoint_cancelled", goal_pub);
                         self.smoother.reset();
+                        self.persist_waypoint_checkpoint();
                         (true, "cancelled".to_owned(), tid)
                     } else {
                         (false, "waypoint_mission_not_active".to_owned(), tid)
@@ -375,12 +407,14 @@ impl NavdRuntime {
                 self.waypoint_status_dirty = true;
                 self.lifecycle_state = enums::NavigationLifecycle::SUCCESS;
                 self.execution_state = enums::NavigationExecutionState::REACHED;
+                self.persist_waypoint_checkpoint();
             }
             MissionAction::Failed(reason) => {
                 self.waypoint_pending_dispatch = None;
                 self.waypoint_status_dirty = true;
                 self.lifecycle_state = enums::NavigationLifecycle::FAILED;
                 self.failure_code = reason;
+                self.persist_waypoint_checkpoint();
             }
         }
     }
@@ -532,6 +566,7 @@ impl NavdRuntime {
                 }
             }
             self.waypoint_status_dirty = true;
+            self.persist_waypoint_checkpoint();
         }
     }
 
@@ -555,6 +590,7 @@ impl NavdRuntime {
                 mission.on_via_passed(&step, next_step.as_ref());
             }
             self.waypoint_status_dirty = true;
+            self.persist_waypoint_checkpoint();
         }
     }
 

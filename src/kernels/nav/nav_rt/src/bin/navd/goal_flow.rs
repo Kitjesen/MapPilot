@@ -474,6 +474,9 @@ impl NavdRuntime {
         }
         let now_s = now_seconds();
         let mono_s = self.start_instant.elapsed().as_secs_f64();
+        if let Err(driver_reason) = self.check_driver_motion_ready(mono_s) {
+            return Err(driver_reason.to_owned());
+        }
         let (gate_ready, gate_reason, _) = self.evaluate_gate(mono_s);
         if !gate_ready {
             return Err(gate_reason.to_owned());

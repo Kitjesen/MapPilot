@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 use crate::common::{
     BodyAction, BodyResult, BodyState, Capabilities, ExternalState, Posture, ProfileState,
-    CMD_DISABLE_MOTORS, CMD_ENABLE_EXTERNAL, CMD_ENABLE_MOTORS, CMD_ENTER_EXTERNAL,
+    CMD_DAMP, CMD_DISABLE_MOTORS, CMD_ENABLE_EXTERNAL, CMD_ENABLE_MOTORS, CMD_ENTER_EXTERNAL,
     CMD_EXIT_EXTERNAL, CMD_SIT, CMD_STAND, CMD_SWITCH_PROFILE, K_DRIVER_MOTION_PRINCIPAL,
 };
 
@@ -31,7 +31,7 @@ pub struct PostureAck {
     pub reason: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PostureReply {
     pub ack: PostureAck,
     pub result: Option<BodyResult>,
@@ -196,6 +196,7 @@ impl PostureControl {
 
         let enable = request.action == CMD_ENABLE_MOTORS;
         let disable = request.action == CMD_DISABLE_MOTORS;
+        let damp_cmd = request.action == CMD_DAMP;
         let profile = request.action == CMD_SWITCH_PROFILE;
         let enter_external = request.action == CMD_ENTER_EXTERNAL;
         let enable_external = request.action == CMD_ENABLE_EXTERNAL;
@@ -205,6 +206,7 @@ impl PostureControl {
             && request.action != CMD_SIT
             && !enable
             && !disable
+            && !damp_cmd
             && !profile
             && !enter_external
             && !enable_external
@@ -218,8 +220,30 @@ impl PostureControl {
         if request.phase != 0 && request.phase != 1 {
             return self.finish(reply, false, 0, "invalid_posture_phase", false);
         }
-        if profile_busy && !disable {
+        if profile_busy && !disable && !damp_cmd {
             return self.finish(reply, false, 0, "profile_transition_active", false);
+        }
+
+        if damp_cmd {
+            if !body.capabilities().damp {
+                return self.finish(reply, false, 0, "damp_unsupported", false);
+            }
+            let res = body.act(BodyAction::Damp);
+            if body.aborted() {
+                return reply;
+            }
+            let transport_ok = res.transport_ok;
+            let ok_accepted = res.ok && res.accepted;
+            let reason = res.state.reason.clone();
+            reply.result = Some(res);
+            let now = body.now_ns();
+            if !transport_ok {
+                return self.finish(reply, true, now, "posture_action_ack_unknown", false);
+            }
+            if !ok_accepted {
+                return self.finish(reply, true, now, reason, false);
+            }
+            return self.finish(reply, true, now, "motors_damped", true);
         }
 
         if enter_external || enable_external || exit_external {
@@ -439,13 +463,38 @@ impl PostureControl {
                 return reply;
             }
             let prerequisite_calls = inspection.calls;
-            let err = if !inspection.ok || !inspection.transport_ok {
-                Some(inspection.state.reason.clone())
-            } else if inspection.state.fsm != "grounded" {
+            if !inspection.ok || !inspection.transport_ok {
+                let reason = inspection.state.reason.clone();
+                reply.result = Some(inspection);
+                return self.finish(reply, false, 0, reason, false);
+            }
+            let observed = body.read_profile();
+            if body.aborted() {
+                return reply;
+            }
+            let owner_busy = if observed.requires_disabled {
+                inspection.state.lease_valid || inspection.state.owner != "none"
+            } else {
+                inspection.state.owner != "none"
+                    && !(inspection.state.owner == "grpc"
+                        && inspection.state.owner_id == K_DRIVER_MOTION_PRINCIPAL)
+            };
+            let err = if !observed.supported {
+                Some("profile_unsupported".to_string())
+            } else if !observed.fresh {
+                Some("profile_readback_missing".to_string())
+            } else if observed.requires_grounded && inspection.state.fsm != "grounded" {
                 Some("profile_requires_grounded".to_string())
-            } else if inspection.state.motors_enabled {
+            } else if !observed.requires_grounded
+                && !matches!(
+                    inspection.state.fsm.as_str(),
+                    "grounded" | "standing" | "walking"
+                )
+            {
+                Some("profile_fsm_not_ready".to_string())
+            } else if observed.requires_disabled && inspection.state.motors_enabled {
                 Some("profile_requires_disabled".to_string())
-            } else if inspection.state.lease_valid || inspection.state.owner != "none" {
+            } else if owner_busy {
                 Some("profile_control_busy".to_string())
             } else if inspection.state.critical_fault {
                 Some("critical_motor_fault".to_string())
@@ -456,17 +505,7 @@ impl PostureControl {
             if let Some(reason) = err {
                 return self.finish(reply, false, 0, reason, false);
             }
-            let observed = body.read_profile();
-            if body.aborted() {
-                return reply;
-            }
-            if !observed.supported {
-                return self.finish(reply, false, 0, "profile_unsupported", false);
-            }
-            if !observed.fresh {
-                return self.finish(reply, false, 0, "profile_readback_missing", false);
-            }
-            if observed.current == request.profile_name {
+            if observed.matches_profile(&request.profile_name) {
                 return self.finish(reply, false, 0, "profile_already_active", true);
             }
             if !observed.available.iter().any(|p| p == &request.profile_name) {
@@ -494,7 +533,7 @@ impl PostureControl {
                 return reply;
             }
             let now = body.now_ns();
-            if !confirmed.fresh || confirmed.current != request.profile_name {
+            if !confirmed.fresh || !confirmed.matches_profile(&request.profile_name) {
                 return self.finish(reply, true, now, "posture_action_ack_unknown", false);
             }
             return self.finish(reply, true, now, "profile_switch_confirmed", true);

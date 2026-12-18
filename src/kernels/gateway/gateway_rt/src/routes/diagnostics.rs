@@ -492,8 +492,17 @@ pub async fn get_robot_sensor(
                         "motors_enabled": tel.safety.motors_enabled,
                         "driver_connected": tel.safety.driver_connected,
                         "driver_ready": tel.safety.driver_ready,
+                        "critical_fault": tel.safety.critical_fault,
+                        "fault_recoverable": tel.safety.fault_recoverable,
+                        "hw_estop_active": tel.safety.hw_estop_active,
                         "zero_output": tel.safety.zero_output,
                         "fsm": tel.safety.fsm,
+                        "active_profile": tel.safety.active_profile,
+                        "max_motor_temp_c": tel.safety.max_motor_temp_c,
+                        "roll_deg": tel.safety.roll_deg,
+                        "pitch_deg": tel.safety.pitch_deg,
+                        "body_height_m": tel.safety.body_height_m,
+                        "body_height_active": tel.safety.body_height_active,
                     },
                 }),
             )
@@ -515,7 +524,11 @@ pub async fn get_robot_sensor(
                     "provider": "driver_control_state",
                     "received_at_s": now,
                     "source_clock": "unix",
-                    "values": {"driver_connected": true},
+                    "values": {
+                        "driver_connected": true,
+                        "battery_voltage_v": tel.safety.battery_voltage_v,
+                        "battery_soc_pct": tel.safety.battery_soc_pct,
+                    },
                 }),
             )
         }

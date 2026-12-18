@@ -8,6 +8,7 @@ pub mod depth_supplement;
 pub mod explore;
 pub mod geofence;
 pub mod glass_guard;
+pub mod lost_recovery;
 pub mod navd;
 pub mod specular_glass;
 pub mod teleop_avoid;

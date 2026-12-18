@@ -428,6 +428,161 @@ pub struct MultiPlanPreviewOutcome {
     pub path: Vec<[f64; 3]>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaypointDisconnectPolicy {
+    Continue,
+    Pause,
+    ReturnHome,
+}
+
+impl WaypointDisconnectPolicy {
+    pub fn parse_name(raw: &str) -> Result<Self, &'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "continue" => Ok(Self::Continue),
+            "pause" | "hold" => Ok(Self::Pause),
+            "return_home" | "return" | "home" | "rtl" => Ok(Self::ReturnHome),
+            _ => Err("disconnect_policy must be one of continue, pause, return_home"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Continue => "continue",
+            Self::Pause => "pause",
+            Self::ReturnHome => "return_home",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WaypointDisconnectGuard {
+    pub task_id: String,
+    pub policy: WaypointDisconnectPolicy,
+    pub holder: Option<String>,
+    pub home_xyz: [f64; 3],
+    pub home_yaw: Option<f64>,
+    pub started_at: Instant,
+    pub last_heartbeat_at: Instant,
+    pub heartbeat_timeout: Option<Duration>,
+    pub lease_was_active: bool,
+    pub triggered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WaypointDisconnectAction {
+    Pause {
+        task_id: String,
+    },
+    ReturnHome {
+        task_id: String,
+        home_xyz: [f64; 3],
+        home_yaw: Option<f64>,
+    },
+}
+
+pub const WAYPOINT_CHECKPOINT_FILENAME: &str = "waypoint_checkpoint.json";
+pub const WAYPOINT_CHECKPOINT_SCHEMA_VERSION: &str = "lingtu.waypoint_checkpoint.v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaypointCheckpointRecord {
+    #[serde(default = "default_wp_cp_schema")]
+    pub schema_version: String,
+    pub task_id: String,
+    #[serde(default)]
+    pub map_name: String,
+    pub waypoints: Vec<WaypointDispatchItem>,
+    #[serde(default)]
+    pub current_index: u32,
+    #[serde(default)]
+    pub current_loop: u32,
+    #[serde(default = "default_wp_cp_loop_mode")]
+    pub loop_mode: String,
+    #[serde(default = "default_wp_cp_loop_count")]
+    pub loop_count: u32,
+    #[serde(default)]
+    pub loop_interval_s: f64,
+    #[serde(default = "default_wp_cp_failure_policy")]
+    pub failure_policy: String,
+    #[serde(default)]
+    pub max_retries: u32,
+    #[serde(default)]
+    pub default_speed_mps: Option<f64>,
+    #[serde(default)]
+    pub default_radius_m: f64,
+    #[serde(default)]
+    pub reverse_leg: bool,
+    #[serde(default)]
+    pub returning_home: bool,
+    #[serde(default)]
+    pub home_xyz: [f64; 3],
+    #[serde(default)]
+    pub home_yaw: Option<f64>,
+    #[serde(default)]
+    pub completed_waypoints: u32,
+    #[serde(default)]
+    pub skipped_waypoints: u32,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub resumable: bool,
+    #[serde(default = "default_wp_cp_disconnect_policy")]
+    pub disconnect_policy: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub updated_at: f64,
+}
+
+fn default_wp_cp_schema() -> String {
+    WAYPOINT_CHECKPOINT_SCHEMA_VERSION.to_owned()
+}
+fn default_wp_cp_loop_mode() -> String {
+    "once".to_owned()
+}
+fn default_wp_cp_loop_count() -> u32 {
+    1
+}
+fn default_wp_cp_failure_policy() -> String {
+    "stop".to_owned()
+}
+fn default_wp_cp_disconnect_policy() -> String {
+    "continue".to_owned()
+}
+
+pub fn save_waypoint_checkpoint_file(
+    path: &Path,
+    cp: &WaypointCheckpointRecord,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create waypoint checkpoint dir: {e}"))?;
+    }
+    let tmp = path.with_file_name(format!(
+        "{}.tmp.{}",
+        WAYPOINT_CHECKPOINT_FILENAME,
+        uuid::Uuid::new_v4().simple()
+    ));
+    let bytes = serde_json::to_vec_pretty(cp)
+        .map_err(|e| format!("failed to serialize waypoint checkpoint: {e}"))?;
+    std::fs::write(&tmp, &bytes)
+        .map_err(|e| format!("failed to write temp waypoint checkpoint: {e}"))?;
+    lingtu_inspection_core_rs::atomic_publish_file(&tmp, path)
+}
+
+pub fn load_waypoint_checkpoint_file(
+    path: &Path,
+) -> Result<Option<WaypointCheckpointRecord>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str::<WaypointCheckpointRecord>(&raw)
+            .map(Some)
+            .map_err(|e| format!("corrupt waypoint checkpoint: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("failed to read waypoint checkpoint: {e}")),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaypointMissionSnapshot {
     pub task_id: String,
@@ -447,6 +602,8 @@ pub struct WaypointMissionSnapshot {
     pub current_waypoint_id: String,
     pub current_waypoint_label: String,
     pub reason: String,
+    #[serde(default = "default_wp_cp_disconnect_policy")]
+    pub disconnect_policy: String,
     pub waypoints: Vec<WaypointDispatchItem>,
     pub updated_at_s: f64,
 }
@@ -483,6 +640,7 @@ impl WaypointMissionSnapshot {
             "current_waypoint_id": self.current_waypoint_id,
             "current_waypoint_label": self.current_waypoint_label,
             "reason": self.reason,
+            "disconnect_policy": self.disconnect_policy,
             "waypoints": self.waypoints,
             "updated_at": self.updated_at_s,
         })
@@ -532,6 +690,17 @@ pub trait RuntimeBackend: Send + Sync {
         task_id: &str,
         reason: &str,
     ) -> Result<CommandOutcome, String>;
+
+    /// Dispatch hardware emergency `Damp` through the driver channel (`NavigationCommandKind::DAMP`).
+    fn send_driver_damp(&self, reason: &str) -> Result<CommandOutcome, String> {
+        let _ = reason;
+        Ok(CommandOutcome {
+            accepted: false,
+            request_id: String::new(),
+            task_id: String::new(),
+            reason: "driver_damp_unavailable".to_owned(),
+        })
+    }
 
     fn wait_for_stop(&self, request_id: &str) -> Result<(), String>;
 
@@ -1251,6 +1420,18 @@ pub struct SafetySnapshot {
     pub critical_fault: bool,
     pub zero_output: bool,
     pub fsm: String,
+    pub driver_owner: String,
+    pub driver_reason: String,
+    pub active_profile: String,
+    pub max_motor_temp_c: Option<f64>,
+    pub battery_voltage_v: Option<f64>,
+    pub battery_soc_pct: Option<f64>,
+    pub roll_deg: Option<f64>,
+    pub pitch_deg: Option<f64>,
+    pub body_height_m: Option<f64>,
+    pub body_height_active: bool,
+    pub hw_estop_active: bool,
+    pub fault_recoverable: bool,
     pub posture: String,
     pub gait: String,
     pub speed_scale: f64,
@@ -1270,6 +1451,18 @@ impl Default for SafetySnapshot {
             critical_fault: false,
             zero_output: true,
             fsm: "stand".to_owned(),
+            driver_owner: "none".to_owned(),
+            driver_reason: String::new(),
+            active_profile: String::new(),
+            max_motor_temp_c: None,
+            battery_voltage_v: None,
+            battery_soc_pct: None,
+            roll_deg: None,
+            pitch_deg: None,
+            body_height_m: None,
+            body_height_active: false,
+            hw_estop_active: false,
+            fault_recoverable: true,
             posture: "stand".to_owned(),
             gait: "trot".to_owned(),
             speed_scale: 1.0,
@@ -1288,6 +1481,10 @@ pub struct ExplorationSnapshot {
     pub route: String,
     pub map_id: String,
     pub reason: String,
+    pub frontier_count: Option<u64>,
+    pub frontier_cells: Option<u64>,
+    pub can_start: Option<bool>,
+    pub blockers: Vec<String>,
     pub updated_at: Option<Instant>,
 }
 
@@ -1301,6 +1498,10 @@ impl Default for ExplorationSnapshot {
             route: "live".to_owned(),
             map_id: String::new(),
             reason: String::new(),
+            frontier_count: None,
+            frontier_cells: None,
+            can_start: None,
+            blockers: Vec::new(),
             updated_at: None,
         }
     }
@@ -1605,6 +1806,83 @@ pub struct ActiveTeleopSession {
     pub takeover_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MapPreviewCacheKey {
+    pub map_name: String,
+    pub max_points: usize,
+    pub voxel_mm: u32,
+    pub file_len: u64,
+    pub mtime_ns: u128,
+}
+
+#[derive(Debug, Clone)]
+pub struct MapPreviewCacheEntry {
+    pub points: Arc<Vec<[f32; 3]>>,
+    pub total_points: u64,
+    pub content_epoch: i64,
+    pub frame_id: String,
+}
+
+#[derive(Debug)]
+pub struct MapPreviewLruCache {
+    order: VecDeque<(MapPreviewCacheKey, MapPreviewCacheEntry)>,
+    max_entries: usize,
+    hits: u64,
+    misses: u64,
+}
+
+impl Default for MapPreviewLruCache {
+    fn default() -> Self {
+        Self::new(8)
+    }
+}
+
+impl MapPreviewLruCache {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            order: VecDeque::with_capacity(max_entries.max(1)),
+            max_entries: max_entries.max(1),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub fn get(&mut self, key: &MapPreviewCacheKey) -> Option<MapPreviewCacheEntry> {
+        if let Some(pos) = self.order.iter().position(|(k, _)| k == key) {
+            let item = self.order.remove(pos)?;
+            let entry = item.1.clone();
+            self.order.push_back(item);
+            self.hits = self.hits.saturating_add(1);
+            Some(entry)
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            None
+        }
+    }
+
+    pub fn insert(&mut self, key: MapPreviewCacheKey, entry: MapPreviewCacheEntry) {
+        if let Some(pos) = self.order.iter().position(|(k, _)| k == &key) {
+            self.order.remove(pos);
+        }
+        while self.order.len() >= self.max_entries {
+            self.order.pop_front();
+        }
+        self.order.push_back((key, entry));
+    }
+
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    pub fn stats(&self) -> (u64, u64) {
+        (self.hits, self.misses)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BlackboxLocalState {
     pub active: bool,
@@ -1633,8 +1911,11 @@ pub struct GatewayState {
     pub runtime_logs: RuntimeLogBuffer,
     pub nav_tasks: RwLock<Vec<NavTaskRecord>>,
     pub map_operations: RwLock<Vec<Value>>,
+    pub map_preview_cache: Arc<Mutex<MapPreviewLruCache>>,
     pub blackbox_local: Mutex<BlackboxLocalState>,
     pub control_lease: RwLock<Option<ControlLease>>,
+    pub last_lease_expired_at: Mutex<Option<Instant>>,
+    pub waypoint_disconnect: Mutex<Option<WaypointDisconnectGuard>>,
     pub active_teleop: Mutex<Option<ActiveTeleopSession>>,
     pub http_motion_epoch: u64,
     pub http_motion_seq: AtomicU64,
@@ -1721,8 +2002,11 @@ impl GatewayState {
             runtime_logs,
             nav_tasks: RwLock::new(Vec::new()),
             map_operations: RwLock::new(Vec::new()),
+            map_preview_cache: Arc::new(Mutex::new(MapPreviewLruCache::default())),
             blackbox_local: Mutex::new(BlackboxLocalState::default()),
             control_lease: RwLock::new(None),
+            last_lease_expired_at: Mutex::new(None),
+            waypoint_disconnect: Mutex::new(None),
             active_teleop: Mutex::new(None),
             http_motion_epoch: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1828,6 +2112,7 @@ impl GatewayState {
             let mut guard = self.control_lease.write();
             if guard.as_ref().is_some_and(|l| l.expires_at <= now) {
                 *guard = None;
+                *self.last_lease_expired_at.lock() = Some(now);
             } else if let Some(lease) = guard.as_ref() {
                 let remaining_s = lease
                     .expires_at
@@ -1879,6 +2164,7 @@ impl GatewayState {
             let mut guard = self.control_lease.write();
             if guard.as_ref().is_some_and(|l| l.expires_at <= now) {
                 *guard = None;
+                *self.last_lease_expired_at.lock() = Some(now);
             } else if let Some(lease) = guard.as_ref() {
                 if caller != Some(lease.holder.as_str()) {
                     return Err(crate::http_util::error_response(
@@ -1890,6 +2176,359 @@ impl GatewayState {
             }
         }
         Ok(())
+    }
+
+    pub fn waypoint_checkpoint_path(&self) -> PathBuf {
+        self.config.inspection_dir.join(WAYPOINT_CHECKPOINT_FILENAME)
+    }
+
+    pub fn active_map_name_for_checkpoint(&self) -> String {
+        {
+            let tel = self.telemetry.read();
+            let nav_map = tel.nav.map_id.trim();
+            if !nav_map.is_empty() {
+                return nav_map.to_owned();
+            }
+            if let Some(ref m) = tel.map_runtime.active_map_id {
+                let t = m.trim();
+                if !t.is_empty() {
+                    return t.to_owned();
+                }
+            }
+        }
+        crate::routes::maps::read_active_map_file(&self.config.maps_dir).unwrap_or_default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_waypoint_checkpoint_full(
+        &self,
+        snap: &WaypointMissionSnapshot,
+        failure_policy: &str,
+        max_retries: u32,
+        loop_interval_s: f64,
+        default_speed_mps: Option<f64>,
+        default_radius_m: f64,
+        home_xyz: [f64; 3],
+        home_yaw: Option<f64>,
+    ) {
+        let cp = WaypointCheckpointRecord {
+            schema_version: WAYPOINT_CHECKPOINT_SCHEMA_VERSION.to_owned(),
+            task_id: snap.task_id.clone(),
+            map_name: self.active_map_name_for_checkpoint(),
+            waypoints: snap.waypoints.clone(),
+            current_index: snap.current_index,
+            current_loop: snap.current_loop,
+            loop_mode: snap.loop_mode.clone(),
+            loop_count: snap.loop_count,
+            loop_interval_s,
+            failure_policy: failure_policy.to_owned(),
+            max_retries,
+            default_speed_mps,
+            default_radius_m,
+            reverse_leg: snap.reverse_leg,
+            returning_home: snap.returning_home,
+            home_xyz,
+            home_yaw,
+            completed_waypoints: snap.completed_waypoints,
+            skipped_waypoints: snap.skipped_waypoints,
+            state: snap.state_name.clone(),
+            paused: snap.state == enums::WaypointMissionState::PAUSED,
+            resumable: snap.is_active(),
+            disconnect_policy: snap.disconnect_policy.clone(),
+            reason: snap.reason.clone(),
+            updated_at: snap.updated_at_s,
+        };
+        let path = self.waypoint_checkpoint_path();
+        if let Err(err) = save_waypoint_checkpoint_file(&path, &cp) {
+            tracing::warn!(error = %err, "failed to persist waypoint checkpoint");
+        }
+    }
+
+    pub fn sync_waypoint_checkpoint_from_snapshot(&self, snap: &WaypointMissionSnapshot) {
+        let path = self.waypoint_checkpoint_path();
+        let existing = load_waypoint_checkpoint_file(&path).ok().flatten();
+        let same_task = existing
+            .as_ref()
+            .filter(|c| c.task_id == snap.task_id);
+        let cp = WaypointCheckpointRecord {
+            schema_version: WAYPOINT_CHECKPOINT_SCHEMA_VERSION.to_owned(),
+            task_id: snap.task_id.clone(),
+            map_name: same_task
+                .map(|c| c.map_name.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.active_map_name_for_checkpoint()),
+            waypoints: if snap.waypoints.is_empty() {
+                same_task.map(|c| c.waypoints.clone()).unwrap_or_default()
+            } else {
+                snap.waypoints.clone()
+            },
+            current_index: snap.current_index,
+            current_loop: snap.current_loop,
+            loop_mode: snap.loop_mode.clone(),
+            loop_count: snap.loop_count,
+            loop_interval_s: same_task.map(|c| c.loop_interval_s).unwrap_or(0.0),
+            failure_policy: same_task
+                .map(|c| c.failure_policy.clone())
+                .unwrap_or_else(|| "stop".to_owned()),
+            max_retries: same_task.map(|c| c.max_retries).unwrap_or(0),
+            default_speed_mps: same_task.and_then(|c| c.default_speed_mps),
+            default_radius_m: same_task.map(|c| c.default_radius_m).unwrap_or(0.0),
+            reverse_leg: snap.reverse_leg,
+            returning_home: snap.returning_home,
+            home_xyz: same_task.map(|c| c.home_xyz).unwrap_or([0.0; 3]),
+            home_yaw: same_task.and_then(|c| c.home_yaw),
+            completed_waypoints: snap.completed_waypoints,
+            skipped_waypoints: snap.skipped_waypoints,
+            state: snap.state_name.clone(),
+            paused: snap.state == enums::WaypointMissionState::PAUSED,
+            resumable: snap.is_active(),
+            disconnect_policy: if !snap.disconnect_policy.is_empty() {
+                snap.disconnect_policy.clone()
+            } else {
+                same_task
+                    .map(|c| c.disconnect_policy.clone())
+                    .unwrap_or_else(|| "continue".to_owned())
+            },
+            reason: snap.reason.clone(),
+            updated_at: snap.updated_at_s,
+        };
+        if let Err(err) = save_waypoint_checkpoint_file(&path, &cp) {
+            tracing::warn!(error = %err, "failed to sync waypoint checkpoint");
+        }
+    }
+
+    pub fn set_waypoint_disconnect_guard(&self, guard: Option<WaypointDisconnectGuard>) {
+        *self.waypoint_disconnect.lock() = guard;
+    }
+
+    pub fn current_waypoint_disconnect_policy_name(&self) -> String {
+        self.waypoint_disconnect
+            .lock()
+            .as_ref()
+            .map(|g| g.policy.as_str().to_owned())
+            .unwrap_or_else(|| "continue".to_owned())
+    }
+
+    pub fn touch_waypoint_heartbeat(&self, caller: Option<&str>) {
+        let now = Instant::now();
+        let mut guard = self.waypoint_disconnect.lock();
+        if let Some(ref mut g) = *guard {
+            let matches = match (g.holder.as_deref(), caller.map(str::trim).filter(|s| !s.is_empty())) {
+                (Some(h), Some(c)) => h == c,
+                _ => true,
+            };
+            if matches {
+                g.last_heartbeat_at = now;
+                if self.control_lease.read().as_ref().is_some_and(|l| l.expires_at > now) {
+                    g.lease_was_active = true;
+                }
+            }
+        }
+    }
+
+    pub fn note_lease_released(&self, holder: &str) {
+        let mut guard = self.waypoint_disconnect.lock();
+        if let Some(ref mut g) = *guard {
+            if g.holder.as_deref() == Some(holder) {
+                g.lease_was_active = false;
+            }
+        }
+    }
+
+    /// Evaluates whether the active waypoint mission has experienced a client/lease
+    /// disconnect timeout and should trigger `pause` or `return_home`.
+    pub fn evaluate_waypoint_disconnect_policy(
+        &self,
+        now: Instant,
+    ) -> Option<WaypointDisconnectAction> {
+        // Expire any stale lease first and record its expiration timestamp.
+        let lease_live = {
+            let mut lease_guard = self.control_lease.write();
+            match lease_guard.as_ref() {
+                Some(l) if l.expires_at > now => true,
+                Some(_) => {
+                    *lease_guard = None;
+                    *self.last_lease_expired_at.lock() = Some(now);
+                    false
+                }
+                None => false,
+            }
+        };
+        let lease_expired_at = *self.last_lease_expired_at.lock();
+
+        let mission_running = {
+            let tel = self.telemetry.read();
+            tel.nav.waypoint_mission.as_ref().is_some_and(|m| {
+                matches!(
+                    m.state,
+                    enums::WaypointMissionState::PLANNING
+                        | enums::WaypointMissionState::EXECUTING
+                        | enums::WaypointMissionState::DWELLING
+                        | enums::WaypointMissionState::WAITING_NEXT_LOOP
+                )
+            })
+        };
+
+        let mut guard = self.waypoint_disconnect.lock();
+        let g = guard.as_mut()?;
+        if g.triggered || g.policy == WaypointDisconnectPolicy::Continue || !mission_running {
+            return None;
+        }
+        let lease_timed_out = g.lease_was_active
+            && !lease_live
+            && lease_expired_at.is_some_and(|exp| exp >= g.started_at);
+        let heartbeat_timed_out = g
+            .heartbeat_timeout
+            .is_some_and(|timeout| now.saturating_duration_since(g.last_heartbeat_at) >= timeout);
+        if !(lease_timed_out || heartbeat_timed_out) {
+            return None;
+        }
+        g.triggered = true;
+        match g.policy {
+            WaypointDisconnectPolicy::Continue => None,
+            WaypointDisconnectPolicy::Pause => Some(WaypointDisconnectAction::Pause {
+                task_id: g.task_id.clone(),
+            }),
+            WaypointDisconnectPolicy::ReturnHome => Some(WaypointDisconnectAction::ReturnHome {
+                task_id: g.task_id.clone(),
+                home_xyz: g.home_xyz,
+                home_yaw: g.home_yaw,
+            }),
+        }
+    }
+
+    pub fn apply_waypoint_disconnect_action(
+        &self,
+        action: WaypointDisconnectAction,
+    ) -> Result<bool, String> {
+        match action {
+            WaypointDisconnectAction::Pause { task_id } => {
+                let cmd = WaypointMissionCommand {
+                    client_id: "gateway_disconnect_watchdog".to_owned(),
+                    task_id: task_id.clone(),
+                    request_id: format!("wp-disc-pause-{}", uuid::Uuid::new_v4().simple()),
+                    kind: enums::WaypointCommandKind::PAUSE,
+                    loop_mode: 0,
+                    loop_count: 0,
+                    loop_interval_s: 0.0,
+                    failure_policy: 0,
+                    max_retries: 0,
+                    default_speed_mps: 0.0,
+                    default_radius_m: 0.0,
+                    optimize_order: false,
+                    target_index: 0,
+                    reason: "client_disconnect_pause".to_owned(),
+                    waypoints: Vec::new(),
+                };
+                let outcome = self.backend.send_waypoint_command(&cmd)?;
+                if outcome.accepted {
+                    let updated_snap = {
+                        let mut tel = self.telemetry.write();
+                        if let Some(m) = tel.nav.waypoint_mission.as_mut() {
+                            m.state = enums::WaypointMissionState::PAUSED;
+                            m.state_name = "PAUSED".to_owned();
+                            m.reason = "client_disconnect_pause".to_owned();
+                            m.updated_at_s = unix_now_s();
+                            Some(m.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(ref snap) = updated_snap {
+                        self.sync_waypoint_checkpoint_from_snapshot(snap);
+                        self.emit_event("waypoint_mission", snap.to_json());
+                    }
+                    self.runtime_logs.record(
+                        &format!("Waypoint mission {task_id} paused on client disconnect"),
+                        "warn",
+                        "nav",
+                        "client_disconnect_pause",
+                        "navigation",
+                    );
+                }
+                Ok(outcome.accepted)
+            }
+            WaypointDisconnectAction::ReturnHome {
+                task_id,
+                home_xyz,
+                home_yaw,
+            } => {
+                let home_wp = WaypointDispatchItem {
+                    id: "home".to_owned(),
+                    label: "断联返航".to_owned(),
+                    x: home_xyz[0],
+                    y: home_xyz[1],
+                    z: home_xyz[2],
+                    yaw: home_yaw,
+                    acceptance_radius_m: 0.4,
+                    max_speed_mps: 0.0,
+                    dwell_s: 0.0,
+                    pass_through: false,
+                };
+                let rtl_task_id = format!("{task_id}-rth");
+                let cmd = WaypointMissionCommand {
+                    client_id: "gateway_disconnect_watchdog".to_owned(),
+                    task_id: rtl_task_id.clone(),
+                    request_id: format!("wp-disc-rth-{}", uuid::Uuid::new_v4().simple()),
+                    kind: enums::WaypointCommandKind::START,
+                    loop_mode: enums::WaypointLoopMode::ONCE,
+                    loop_count: 1,
+                    loop_interval_s: 0.0,
+                    failure_policy: enums::WaypointFailurePolicy::STOP,
+                    max_retries: 1,
+                    default_speed_mps: 0.0,
+                    default_radius_m: 0.4,
+                    optimize_order: false,
+                    target_index: 0,
+                    reason: "client_disconnect_return_home".to_owned(),
+                    waypoints: vec![home_wp.clone()],
+                };
+                let outcome = self.backend.send_waypoint_command(&cmd)?;
+                if outcome.accepted {
+                    let snap = WaypointMissionSnapshot {
+                        task_id: outcome.task_id.clone(),
+                        state: enums::WaypointMissionState::PLANNING,
+                        state_name: "PLANNING".to_owned(),
+                        loop_mode: "return_home".to_owned(),
+                        current_index: 0,
+                        waypoint_count: 1,
+                        completed_waypoints: 0,
+                        skipped_waypoints: 0,
+                        current_loop: 0,
+                        loop_count: 1,
+                        reverse_leg: false,
+                        returning_home: true,
+                        remaining_distance_m: 0.0,
+                        dwell_remaining_s: 0.0,
+                        current_waypoint_id: "home".to_owned(),
+                        current_waypoint_label: "断联返航".to_owned(),
+                        reason: "client_disconnect_return_home".to_owned(),
+                        disconnect_policy: "return_home".to_owned(),
+                        waypoints: vec![home_wp],
+                        updated_at_s: unix_now_s(),
+                    };
+                    let snap_json = snap.to_json();
+                    {
+                        let mut tel = self.telemetry.write();
+                        tel.nav.lifecycle_state = enums::NavigationLifecycle::PLANNING;
+                        tel.nav.active_task_id = outcome.task_id.clone();
+                        tel.nav.waypoint_mission = Some(snap);
+                        tel.nav.updated_at = Some(Instant::now());
+                    }
+                    self.emit_event("waypoint_mission", snap_json);
+                    self.runtime_logs.record(
+                        &format!(
+                            "Waypoint mission {task_id} triggered return_home ({rtl_task_id}) on client disconnect"
+                        ),
+                        "warn",
+                        "nav",
+                        "client_disconnect_return_home",
+                        "navigation",
+                    );
+                }
+                Ok(outcome.accepted)
+            }
+        }
     }
 
     pub fn sync_nav_task_from_nav_state(
@@ -3187,6 +3826,29 @@ impl GatewayState {
             "critical_fault": s.critical_fault,
             "zero_output": s.zero_output,
             "fsm": s.fsm,
+            "driver_owner": s.driver_owner,
+            "driver_reason": s.driver_reason,
+            "active_profile": s.active_profile,
+            "hw_estop_active": s.hw_estop_active,
+            "fault_recoverable": s.fault_recoverable,
+            "max_motor_temp_c": s.max_motor_temp_c,
+            "battery_voltage_v": s.battery_voltage_v,
+            "battery_soc_pct": s.battery_soc_pct,
+            "roll_deg": s.roll_deg,
+            "pitch_deg": s.pitch_deg,
+            "body_height_active": s.body_height_active,
+            "body_height_m": s.body_height_m,
+            "telemetry": {
+                "max_motor_temp_c": s.max_motor_temp_c,
+                "battery_voltage_v": s.battery_voltage_v,
+                "battery_soc_pct": s.battery_soc_pct,
+                "roll_deg": s.roll_deg,
+                "pitch_deg": s.pitch_deg,
+                "body_height_m": s.body_height_m,
+                "body_height_active": s.body_height_active,
+                "hw_estop_active": s.hw_estop_active,
+                "fault_recoverable": s.fault_recoverable,
+            },
             "posture": s.posture,
             "gait": s.gait,
             "speed_scale": s.speed_scale,

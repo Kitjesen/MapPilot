@@ -528,6 +528,37 @@ impl RuntimeModeController {
             };
             let status = self.build_recovered_status("explore", recovered_map.clone(), true, recovered_slam);
             let exp_state = str_field(Some(exp), "state").to_ascii_lowercase();
+            let exp_planner = exp.get("planner");
+            let exp_frontier_count = exp
+                .get("frontier_count")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    exp_planner
+                        .and_then(|p| p.get("frontier_clusters"))
+                        .and_then(Value::as_u64)
+                });
+            let exp_frontier_cells = exp
+                .get("frontier_cells")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    exp_planner
+                        .and_then(|p| p.get("frontier_cells"))
+                        .and_then(Value::as_u64)
+                });
+            let exp_can_start = exp
+                .get("can_start")
+                .and_then(Value::as_bool)
+                .or_else(|| exp.get("ready").and_then(Value::as_bool));
+            let exp_blockers = exp
+                .get("blockers")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
             let exp_snap = ExplorationSnapshot {
                 active: exp.get("active").and_then(Value::as_bool).unwrap_or(true)
                     && exp_state != "paused",
@@ -541,6 +572,10 @@ impl RuntimeModeController {
                 route: if is_map_route { "map" } else { "live" }.to_owned(),
                 map_id: recovered_map.unwrap_or_default(),
                 reason: str_field(Some(exp), "reason"),
+                frontier_count: exp_frontier_count,
+                frontier_cells: exp_frontier_cells,
+                can_start: exp_can_start,
+                blockers: exp_blockers,
                 updated_at: Some(Instant::now()),
             };
             return Some((status, Some(exp_snap)));

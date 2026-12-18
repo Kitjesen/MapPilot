@@ -190,7 +190,7 @@ impl RobotToolExecutor for GatewayToolExecutor {
                     query, active_map, names
                 ));
             };
-            let mut res = Self::dispatch_pose(state, poi.x, poi.y, Some(poi.z), Some(poi.yaw))
+            let mut res = Self::dispatch_pose(state, poi.x, poi.y, Some(poi.z), poi.yaw)
                 .await?;
             if let Some(obj) = res.as_object_mut() {
                 obj.insert("poi_name".to_owned(), json!(poi.name));
@@ -362,10 +362,12 @@ impl RobotToolExecutor for GatewayToolExecutor {
                 current_waypoint_id: items.first().map(|w| w.id.clone()).unwrap_or_default(),
                 current_waypoint_label: items.first().map(|w| w.label.clone()).unwrap_or_default(),
                 reason: outcome.reason.clone(),
+                disconnect_policy: "continue".to_owned(),
                 waypoints: items,
                 updated_at_s: now,
             };
             let snap_json = snap.to_json();
+            state.sync_waypoint_checkpoint_from_snapshot(&snap);
             {
                 let mut tel = state.telemetry.write();
                 tel.nav.active_task_id = outcome.task_id.clone();
