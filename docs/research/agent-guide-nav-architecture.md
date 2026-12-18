@@ -145,3 +145,38 @@ flowchart TB
 
 - **本文档属性**：记录目标架构设计及 Phase 1–3 当前已落地的软件实现与 MuJoCo 4.1.0 验证结果；Phase 4 真机验证尚未执行。
 - **验证边界**：`build/dynamic_memory_guide_benchmark.json` 报告的是离线 MuJoCo 4.1.0 + `yolov8n.onnx` + SQLite 重启 + Rust `vision_core` 结果（其中 `S09`–`S10` 为前沿打分几何路程计算，`S11` 为 `GuideController` 步进与 YOLOv8n 到达核验，`S12` 为 `640px` 桌面截图跨重启像素留存，`S13`–`S15` 为复合目标定位、歧义澄清及包含子区域保真回看/核验准星放大），不代表实机运动或现场感知表现。
+
+---
+
+## 七、2026.12 前沿 AgentNav 与长期空间记忆升级
+
+在前三阶段闭环之上，围绕 2025–2026 最新具身导航与长期空间记忆论文（离线综述与本地论文/参考代码索引见 `D:/inovxio/brain/lingtu-paper/20261218_frontier_nav_memory/CATALOG.md`）完成了七项机制升级并保留现有 Rust `navd` / `lingtu-driver` 运动安全边界：
+
+### 7.1 落地模块与机制映射
+
+| 参考工作 | 落地模块 | 解决的旧启发式缺陷 |
+| --- | --- | --- |
+| **ECROM** (`arXiv:2610.00330`) | [retrospective_prior.py](../../src/memory/spatial/retrospective_prior.py) + [scene_memory.py](../../src/decision/semantic_navigation/scene_memory.py) | 静态房间先验忽略“已反复搜空却未找到”的删失负观测；现按区域 Beta 观测机会后验融合抑制空搜区 |
+| **Worth Remembering** (`arXiv:2606.03787`) | [surprise_memory.py](../../src/memory/spatial/surprise_memory.py) + [narration.py](../../src/decision/semantic_navigation/narration.py) | 固定节奏存图在静止段产生冗余、跨区事件无结构化索引；现基于在线 KL/余弦+语义惊奇度门控记录 `EpisodicEvent` 并支持“刚才有什么异常变化”只读追问 |
+| **DejaVenu** (`arXiv:2612.06469`) | [place_forest.py](../../src/memory/spatial/place_forest.py) + [temporal_store.py](../../src/memory/storage/temporal_store.py) | 地点标签随时间僵化、SQLite 缺长期统计；现支持指数新鲜度衰减、`reconcile_visit` 清理旧标签及 SQLite Schema v4（`zone_observations`、`episodic_events`）异步落盘与重启恢复 |
+| **AgenticNav / Embodied-Navigator** (`2606.10577` / `2608.17512`) | [agentic_harness.py](../../src/decision/semantic_navigation/agentic_harness.py) + [world_tools.py](../../src/decision/tasks/world_tools.py) | 规划器缺乏像素级三维测距与可通行点锚定；新增 `query_pixel_depth` 与 `point_to_navigate` 工具，保留退让缓冲且统一经 `navigate_fn` 下发 `navd` |
+| **ScoutNav** (`arXiv:2611.41535`) | [agentic_harness.py](../../src/decision/semantic_navigation/agentic_harness.py) (`LocalNavigationScout`) + [guide_controller.py](../../src/decision/semantic_navigation/guide_controller.py) | 高频步进与慢思考耦合；基于通道净空、卡顿与岔口发散按需触发思考，巡航帧零重复调用 |
+| **MetaNav** (`arXiv:2604.02318`) | [metacognition.py](../../src/decision/semantic_navigation/metacognition.py) + [guide_controller.py](../../src/decision/semantic_navigation/guide_controller.py) | 原 `GuideController` 仅在开局绑定终点导致多站转向时误报 `target_receding`，且受阻缺少空间禁忌蒸馏；现按当前航点动态重绑并生成带 TTL 禁忌区 |
+| **GSMem** (`arXiv:2603.19137`) | [spatial_recollection.py](../../src/memory/spatial/spatial_recollection.py) + [world_interface.py](../../src/decision/semantic_navigation/world_interface.py) | 历史回忆只能看原机位 2D 缩略图；现可在 CPU 上从 RGB-D 融合轻量彩色 3D 面元并在 `recollect_view` 按新方位角渲染回看视图 |
+
+### 7.2 2026.12 验证证据摘要（严格区分验证层级）
+
+1. **单元测试与契约检查（本机无实机硬件）**：
+   - `tests/decision/test_frontier_2026_upgrades.py` 及 6 组核心回归测试共 **37 项通过**；`validate_architecture_boundaries.py` 扫描 439 个生产文件零越界；Ruff 校验全通。
+2. **MuJoCo 4.1.0 + SQLite v4 对照消融基准**：[frontier_2026_ablation_benchmark.py](../../sim/evaluation/frontier_2026_ablation_benchmark.py) **6/6 全部通过**：
+   - `A1_ECROM_censored_search`：双厨房初始先验均为 `+0.1625`；对 Kitchen A 连续空搜 8 次并重启 SQLite 后，`exhausted_prior=-0.1625`，与未搜区 Kitchen B 形成 **`+0.325`** 先验差。
+   - `A2_WorthRemembering_surprise_gate`：10 帧静止大厅 + 2 帧跨区进入将记录事件由 `12` 条收敛至 **`2`** 条，静止误报 `0`。
+   - `A3_ScoutNav_look_act_decoupling`：MuJoCo 走廊 18 步内思考调用由 `18` 次降至 **`4`** 次（`think_skip_ratio=0.778`），并捕获紧净空触发。
+   - `A4_MetaNav_taboo_and_critic_rebind`：多站转向误报 `target_receding` 由 `1` 降至 **`0`**，受阻后蒸馏空间禁忌惩罚 **`-0.42`** 并自动跳过受阻站点。
+   - `A5_AgenticNav_pixel_grounding`：基于 MuJoCo 深度提取 `5` 枚可通行像素锚点，最高通道净空 `4.62 m`。
+   - `A6_GSMem_novel_view_recollection`：融合 3 帧 MuJoCo 大厅 RGB-D（`6,000` 面元），在 `215°` 新视角渲染覆写率 **`0.6822`**、耗时 **`15.59 ms`**。
+   - 同步重跑 [dynamic_memory_guide_benchmark.py](../../sim/evaluation/dynamic_memory_guide_benchmark.py) 保持 **15/15 全部通过**。
+3. **全栈 MuJoCo 4.1 `office_floor_3000m2` 连续导览仿真**（[office_guide_memory_eval.py](../../sim/scripts/mujoco/office_guide_memory_eval.py)，ThunderV4 RL + Mid-360 射线雷达 + `navd` + `lingtu_gateway` + `GuideController` + SQLite v4）：
+   - `quick_guide`：`SUCCEEDED`，`4/4` 站点完成（含动态追加 `研发办公区`、伴随暂停-问答-恢复）、`acceptance_contacts=0`、`false_receding_alerts=0`、6000 面元新视角渲染覆写率 `0.5095`、SQLite 重启恢复 `4` 快照 + `8` 条区域观测 + `3` 条惊奇事件。
+   - `blocked_skip_guide`：`SUCCEEDED`，`3/4` 完成且平稳跳过受阻站点 `新星会议室`（`skipped_waypoints=1`）、`acceptance_contacts=0`、SQLite 重启恢复 `3` 快照 + `6` 条区域观测 + `2` 条惊奇事件。
+   - 所有上述仿真结果均不能替代物理实机在动态人群、玻璃反光或传感器丢帧环境下的现场测试。

@@ -11,7 +11,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from decision.semantic_navigation.agentic_harness import LocalNavigationScout
 from decision.semantic_navigation.execution_critic import CriticAlert, ExecutionCritic
+from decision.semantic_navigation.metacognition import MetacognitiveMonitor
 from decision.semantic_navigation.narration import NarrationCue, NarrationRouter
 from decision.semantic_navigation.query import parse_object_query, parse_relation_filter
 
@@ -233,6 +235,8 @@ class GuideController:
         *,
         narration_router: NarrationRouter | None = None,
         critic: ExecutionCritic | None = None,
+        metacognition: MetacognitiveMonitor | None = None,
+        scout: LocalNavigationScout | None = None,
         pause_fn: Callable[[str, str], Any] | None = None,
         resume_fn: Callable[[str, str], Any] | None = None,
         speed_fn: Callable[[str, float, str], Any] | None = None,
@@ -246,6 +250,9 @@ class GuideController:
     ) -> None:
         self.narration = narration_router or NarrationRouter()
         self.critic = critic or ExecutionCritic()
+        self.metacognition = metacognition or MetacognitiveMonitor()
+        self.scout = scout or LocalNavigationScout()
+        self._critic_bound_idx = -1
         self._pause_fn = pause_fn
         self._resume_fn = resume_fn
         self._speed_fn = speed_fn
@@ -269,6 +276,34 @@ class GuideController:
     def bind_task_id(self, task_id: str) -> None:
         if self.state is not None:
             self.state.task_id = str(task_id or "").strip()
+
+    def _bind_critic_to_waypoint(
+        self,
+        state: GuideState,
+        robot_pose: tuple[float, float, float, float],
+    ) -> None:
+        if state.waypoints:
+            idx = max(0, min(len(state.waypoints) - 1, int(state.waypoint_idx)))
+            if idx == self._critic_bound_idx:
+                return
+            wp = state.waypoints[idx]
+            self._critic_bound_idx = idx
+            self.critic.bind_target(
+                f"wp:{idx}:{wp.label}",
+                wp.label,
+                (float(wp.x), float(wp.y), float(wp.z)),
+                robot_pose,
+            )
+            return
+        if self._critic_bound_idx == -2 or state.anchor.target_xyz is None:
+            return
+        self._critic_bound_idx = -2
+        self.critic.bind_target(
+            state.anchor.site or state.anchor.place_id or "destination",
+            state.anchor.label,
+            state.anchor.target_xyz,
+            robot_pose,
+        )
 
     @staticmethod
     def compute_arrival_pose(
@@ -532,13 +567,9 @@ class GuideController:
         waypoints = self.plan_waypoints((robot_pose[0], robot_pose[1]), anchor, memory, z=robot_pose[2])
         stage = "searching" if anchor.kind == "search_fallback" else "escorting"
         self.critic.reset()
-        if anchor.target_xyz is not None:
-            self.critic.bind_target(
-                anchor.site or anchor.place_id or "destination",
-                anchor.label,
-                anchor.target_xyz,
-                robot_pose,
-            )
+        self.metacognition.reset()
+        self.scout.reset()
+        self._critic_bound_idx = -1
         self.narration.start_trip(trip_id, destination, now_ts)
         self.state = GuideState(
             trip_id=trip_id,
@@ -551,6 +582,7 @@ class GuideController:
             task_id=str(task_id or "").strip(),
             speed_limit_mps=self._normal_speed_mps,
         )
+        self._bind_critic_to_waypoint(self.state, robot_pose)
         return self.state
 
     def build_waypoint_payloads(
@@ -681,13 +713,9 @@ class GuideController:
             )
         stage = "escorting" if stitched else "searching"
         self.critic.reset()
-        if last_anchor.target_xyz is not None:
-            self.critic.bind_target(
-                last_anchor.site or last_anchor.place_id or "destination",
-                last_anchor.label,
-                last_anchor.target_xyz,
-                robot_pose,
-            )
+        self.metacognition.reset()
+        self.scout.reset()
+        self._critic_bound_idx = -1
         self.narration.start_trip(trip_id, summary_dest or "tour", now_ts)
         self.state = GuideState(
             trip_id=trip_id,
@@ -703,6 +731,7 @@ class GuideController:
             failure_policy=str(failure_policy or "skip"),
             optimize_order=bool(optimize_order),
         )
+        self._bind_critic_to_waypoint(self.state, robot_pose)
         return self.state
 
     def dispatch_waypoints(
@@ -875,6 +904,8 @@ class GuideController:
         state.skipped_waypoints = skip
         if mission.get("current_index") is not None and state.waypoints:
             state.waypoint_idx = max(0, min(len(state.waypoints) - 1, int(mission["current_index"])))
+            if robot_pose is not None:
+                self._bind_critic_to_waypoint(state, robot_pose)
 
         now_ts = float(ts if ts is not None else time.time())
         rx_xy = (float(robot_pose[0]), float(robot_pose[1])) if robot_pose is not None else (0.0, 0.0)
@@ -1010,19 +1041,54 @@ class GuideController:
         companion_distance_m: float | None = None,
         doorways: Sequence[tuple[str, tuple[float, float, float], bool]] = (),
         recent_reviews: Sequence[dict[str, Any]] = (),
+        bgr: Any | None = None,
+        depth: Any | None = None,
+        K: Any | None = None,
+        cam_to_world: Any | None = None,
     ) -> dict[str, Any]:
-        """Advance critic, escort pacing, waypoint progress, and narration for one pose sample."""
+        """Advance critic, metacognition, escort pacing, waypoint progress, and narration."""
         state = self.state
         if state is None:
-            return {"stage": "idle", "cues": [], "alerts": [], "pacing_action": "", "arrival_pose": None}
+            return {
+                "stage": "idle",
+                "cues": [],
+                "alerts": [],
+                "pacing_action": "",
+                "arrival_pose": None,
+                "metacognition": None,
+                "scout": None,
+            }
         rx, ry, rz, ryaw = (float(v) for v in robot_pose[:4])
         cues: list[NarrationCue] = []
         pacing_action = ""
 
-        # 1. Advisory GeometryExecutionCritic monitoring.
+        # 1. Advisory GeometryExecutionCritic monitoring bound to the active waypoint.
+        self._bind_critic_to_waypoint(state, (rx, ry, rz, ryaw))
+        active_wp = (
+            state.waypoints[state.waypoint_idx]
+            if (state.waypoints and 0 <= state.waypoint_idx < len(state.waypoints))
+            else None
+        )
+        active_goal_xy = (
+            (float(active_wp.x), float(active_wp.y))
+            if active_wp is not None
+            else (
+                (float(state.anchor.target_xyz[0]), float(state.anchor.target_xyz[1]))
+                if state.anchor.target_xyz is not None
+                else None
+            )
+        )
+        active_site = (
+            (active_wp.place_id or active_wp.label)
+            if active_wp is not None
+            else (state.anchor.site or state.anchor.place_id or state.anchor.label)
+        )
         if doorways:
             self.critic.update_entrances(doorways, (rx, ry, rz, ryaw))
-        alerts = self.critic.step((rx, ry, rz, ryaw), instruction=state.destination)
+        alerts = self.critic.step(
+            (rx, ry, rz, ryaw),
+            instruction=active_wp.label if active_wp is not None else state.destination,
+        )
         if alerts:
             state.critic_alerts.extend(alerts)
             if state.narration:
@@ -1030,6 +1096,42 @@ class GuideController:
                     cue = self.narration.emit_critic(alert, robot_xy=(rx, ry), ts=ts)
                     if cue is not None:
                         cues.append(cue)
+
+        scout_pkt = None
+        min_clear_m = None
+        if depth is not None or bgr is not None:
+            scout_pkt = self.scout.observe(
+                bgr,
+                depth,
+                K,
+                cam_to_world,
+                robot_xy=(rx, ry),
+                robot_z=rz,
+                ts=ts,
+                critic_alerts=alerts,
+            )
+            if scout_pkt.markers:
+                min_clear_m = min(float(m["clearance_m"]) for m in scout_pkt.markers)
+
+        diag = self.metacognition.step(
+            robot_xy=(rx, ry),
+            goal_xy=active_goal_xy,
+            ts=ts,
+            critic_alerts=alerts,
+            clearance_m=min_clear_m,
+            scout_markers=scout_pkt.markers if scout_pkt is not None else (),
+            site=active_site,
+            failure_policy=state.failure_policy,
+        )
+        if (
+            diag.should_intervene
+            and diag.action == "skip_waypoint"
+            and state.waypoint_mission_active
+            and state.failure_policy == "skip"
+            and self._waypoints_client is not None
+            and callable(getattr(self._waypoints_client, "skip_waypoint", None))
+        ):
+            self.skip_current_stop(reason=diag.reason)
 
         # 2. Companion escort pacing strictly via owned pause/resume/speed callbacks.
         eff_dist = companion_distance_m
@@ -1111,6 +1213,7 @@ class GuideController:
                 state.waypoint_idx += 1
             else:
                 break
+        self._bind_critic_to_waypoint(state, (rx, ry, rz, ryaw))
 
         # 4. Proactive tour narration (suppressed while waiting for companion).
         if state.narration and not state.paused_for_companion:
@@ -1139,6 +1242,8 @@ class GuideController:
             ],
             "pacing_action": pacing_action,
             "arrival_pose": arrival_pose,
+            "metacognition": diag.to_dict(),
+            "scout": scout_pkt.to_dict() if scout_pkt is not None else None,
         }
 
     def mark_arrived(

@@ -155,6 +155,41 @@ CREATE TABLE IF NOT EXISTS site_prototypes (
     PRIMARY KEY(map_id, epoch, site, az_bin)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_sp_site ON site_prototypes(map_id, epoch, site);
+
+CREATE TABLE IF NOT EXISTS zone_observations (
+    map_id       TEXT    NOT NULL,
+    epoch        INTEGER NOT NULL,
+    zone_id      TEXT    NOT NULL,
+    concept      TEXT    NOT NULL,
+    room_label   TEXT    NOT NULL DEFAULT 'unknown',
+    obs_weight   REAL    NOT NULL DEFAULT 0.0,
+    pos_weight   REAL    NOT NULL DEFAULT 0.0,
+    clear_weight REAL    NOT NULL DEFAULT 0.0,
+    last_obs_ts  REAL    NOT NULL DEFAULT 0.0,
+    last_pos_ts  REAL    NOT NULL DEFAULT 0.0,
+    PRIMARY KEY(map_id, epoch, zone_id, concept)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_zo_zone ON zone_observations(map_id, epoch, zone_id);
+
+CREATE TABLE IF NOT EXISTS episodic_events (
+    map_id              TEXT    NOT NULL,
+    epoch               INTEGER NOT NULL,
+    event_id            TEXT    NOT NULL,
+    place_id            TEXT    NOT NULL DEFAULT '',
+    room_label          TEXT    NOT NULL DEFAULT 'unknown',
+    kind                TEXT    NOT NULL DEFAULT 'scene_shift',
+    surprise_score      REAL    NOT NULL DEFAULT 0.0,
+    summary             TEXT    NOT NULL DEFAULT '',
+    x                   REAL    NOT NULL DEFAULT 0.0,
+    y                   REAL    NOT NULL DEFAULT 0.0,
+    z                   REAL    NOT NULL DEFAULT 0.0,
+    ts                  REAL    NOT NULL DEFAULT 0.0,
+    snapshot_id         TEXT    NOT NULL DEFAULT '',
+    labels_added_json   TEXT    NOT NULL DEFAULT '[]',
+    labels_removed_json TEXT    NOT NULL DEFAULT '[]',
+    PRIMARY KEY(map_id, epoch, event_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_ee_time ON episodic_events(map_id, epoch, ts DESC);
 """
 
 from kernels.perception.vision_core.loader import is_vision_core_disabled, load_vision_fn
@@ -296,6 +331,45 @@ class TemporalStore:
                     if "center_z" not in cols:
                         conn.execute("ALTER TABLE semantic_places ADD COLUMN center_z REAL NOT NULL DEFAULT 0.0")
                     conn.execute("PRAGMA user_version = 3")
+                if ver < 4:
+                    conn.executescript(
+                        """
+                        CREATE TABLE IF NOT EXISTS zone_observations (
+                            map_id       TEXT    NOT NULL,
+                            epoch        INTEGER NOT NULL,
+                            zone_id      TEXT    NOT NULL,
+                            concept      TEXT    NOT NULL,
+                            room_label   TEXT    NOT NULL DEFAULT 'unknown',
+                            obs_weight   REAL    NOT NULL DEFAULT 0.0,
+                            pos_weight   REAL    NOT NULL DEFAULT 0.0,
+                            clear_weight REAL    NOT NULL DEFAULT 0.0,
+                            last_obs_ts  REAL    NOT NULL DEFAULT 0.0,
+                            last_pos_ts  REAL    NOT NULL DEFAULT 0.0,
+                            PRIMARY KEY(map_id, epoch, zone_id, concept)
+                        ) WITHOUT ROWID;
+                        CREATE INDEX IF NOT EXISTS idx_zo_zone ON zone_observations(map_id, epoch, zone_id);
+                        CREATE TABLE IF NOT EXISTS episodic_events (
+                            map_id              TEXT    NOT NULL,
+                            epoch               INTEGER NOT NULL,
+                            event_id            TEXT    NOT NULL,
+                            place_id            TEXT    NOT NULL DEFAULT '',
+                            room_label          TEXT    NOT NULL DEFAULT 'unknown',
+                            kind                TEXT    NOT NULL DEFAULT 'scene_shift',
+                            surprise_score      REAL    NOT NULL DEFAULT 0.0,
+                            summary             TEXT    NOT NULL DEFAULT '',
+                            x                   REAL    NOT NULL DEFAULT 0.0,
+                            y                   REAL    NOT NULL DEFAULT 0.0,
+                            z                   REAL    NOT NULL DEFAULT 0.0,
+                            ts                  REAL    NOT NULL DEFAULT 0.0,
+                            snapshot_id         TEXT    NOT NULL DEFAULT '',
+                            labels_added_json   TEXT    NOT NULL DEFAULT '[]',
+                            labels_removed_json TEXT    NOT NULL DEFAULT '[]',
+                            PRIMARY KEY(map_id, epoch, event_id)
+                        ) WITHOUT ROWID;
+                        CREATE INDEX IF NOT EXISTS idx_ee_time ON episodic_events(map_id, epoch, ts DESC);
+                        """
+                    )
+                    conn.execute("PRAGMA user_version = 4")
                 conn.commit()
                 self._conn = conn
             return self._conn
@@ -821,6 +895,197 @@ class TemporalStore:
                 "updated_ts": float(row[11]),
             })
         return out
+
+    def save_zone_observations(
+        self,
+        map_id: str,
+        epoch: int,
+        rows: list[dict[str, Any]],
+    ) -> None:
+        """Persist ECROM zone-concept observation stats for one map/epoch."""
+        if not map_id or epoch <= 0 or not rows:
+            return
+        params = [
+            (
+                map_id,
+                int(epoch),
+                str(r["zone_id"]),
+                str(r["concept"]),
+                str(r.get("room_label") or "unknown"),
+                float(r.get("obs_weight", 0.0)),
+                float(r.get("pos_weight", 0.0)),
+                float(r.get("clear_weight", 0.0)),
+                float(r.get("last_obs_ts", 0.0)),
+                float(r.get("last_pos_ts", 0.0)),
+            )
+            for r in rows
+            if r.get("zone_id") and r.get("concept")
+        ]
+        if not params:
+            return
+        with self._lock:
+            conn = self._get_conn()
+            with conn:
+                conn.executemany(
+                    """
+                    INSERT INTO zone_observations(
+                        map_id, epoch, zone_id, concept, room_label,
+                        obs_weight, pos_weight, clear_weight, last_obs_ts, last_pos_ts
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(map_id, epoch, zone_id, concept) DO UPDATE SET
+                        room_label=excluded.room_label,
+                        obs_weight=excluded.obs_weight,
+                        pos_weight=excluded.pos_weight,
+                        clear_weight=excluded.clear_weight,
+                        last_obs_ts=excluded.last_obs_ts,
+                        last_pos_ts=excluded.last_pos_ts
+                    """,
+                    params,
+                )
+
+    def load_zone_observations(
+        self,
+        map_id: str,
+        epoch: int,
+        *,
+        zone_id: str = "",
+    ) -> list[dict[str, Any]]:
+        """Load persisted ECROM zone-concept observation rows for one map/epoch."""
+        sql = (
+            "SELECT zone_id, concept, room_label, obs_weight, pos_weight, clear_weight, "
+            "last_obs_ts, last_pos_ts FROM zone_observations WHERE map_id=? AND epoch=?"
+        )
+        params: list[Any] = [map_id, int(epoch)]
+        if zone_id:
+            sql += " AND zone_id=?"
+            params.append(zone_id)
+        sql += " ORDER BY zone_id ASC, concept ASC"
+        with self._lock:
+            rows = self._get_conn().execute(sql, params).fetchall()
+        return [
+            {
+                "zone_id": r[0],
+                "concept": r[1],
+                "room_label": r[2],
+                "obs_weight": float(r[3]),
+                "pos_weight": float(r[4]),
+                "clear_weight": float(r[5]),
+                "last_obs_ts": float(r[6]),
+                "last_pos_ts": float(r[7]),
+            }
+            for r in rows
+        ]
+
+    def save_episodic_events(
+        self,
+        map_id: str,
+        epoch: int,
+        events: list[dict[str, Any]],
+    ) -> None:
+        """Persist surprise-gated episodic events for one map/epoch."""
+        if not map_id or epoch <= 0 or not events:
+            return
+        params: list[tuple[Any, ...]] = []
+        for ev in events:
+            eid = str(ev.get("event_id") or "")
+            if not eid:
+                continue
+            added = ev.get("labels_added_json")
+            if added is None:
+                added = json.dumps(list(ev.get("labels_added") or ()), ensure_ascii=False)
+            removed = ev.get("labels_removed_json")
+            if removed is None:
+                removed = json.dumps(list(ev.get("labels_removed") or ()), ensure_ascii=False)
+            params.append((
+                map_id,
+                int(epoch),
+                eid,
+                str(ev.get("place_id") or ""),
+                str(ev.get("room_label") or "unknown"),
+                str(ev.get("kind") or "scene_shift"),
+                float(ev.get("surprise_score", 0.0)),
+                str(ev.get("summary") or ""),
+                float(ev.get("x", 0.0)),
+                float(ev.get("y", 0.0)),
+                float(ev.get("z", 0.0)),
+                float(ev.get("ts", 0.0)),
+                str(ev.get("snapshot_id") or ""),
+                str(added),
+                str(removed),
+            ))
+        if not params:
+            return
+        with self._lock:
+            conn = self._get_conn()
+            with conn:
+                conn.executemany(
+                    """
+                    INSERT INTO episodic_events(
+                        map_id, epoch, event_id, place_id, room_label, kind,
+                        surprise_score, summary, x, y, z, ts, snapshot_id,
+                        labels_added_json, labels_removed_json
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(map_id, epoch, event_id) DO UPDATE SET
+                        place_id=excluded.place_id,
+                        room_label=excluded.room_label,
+                        kind=excluded.kind,
+                        surprise_score=excluded.surprise_score,
+                        summary=excluded.summary,
+                        x=excluded.x,
+                        y=excluded.y,
+                        z=excluded.z,
+                        ts=excluded.ts,
+                        snapshot_id=excluded.snapshot_id,
+                        labels_added_json=excluded.labels_added_json,
+                        labels_removed_json=excluded.labels_removed_json
+                    """,
+                    params,
+                )
+
+    def load_episodic_events(
+        self,
+        map_id: str,
+        epoch: int,
+        *,
+        place_id: str = "",
+        since: float | None = None,
+        limit: int = 256,
+    ) -> list[dict[str, Any]]:
+        """Load persisted surprise-gated episodic events for one map/epoch."""
+        sql = (
+            "SELECT event_id, place_id, room_label, kind, surprise_score, summary, "
+            "x, y, z, ts, snapshot_id, labels_added_json, labels_removed_json "
+            "FROM episodic_events WHERE map_id=? AND epoch=?"
+        )
+        params: list[Any] = [map_id, int(epoch)]
+        if place_id:
+            sql += " AND place_id=?"
+            params.append(place_id)
+        if since is not None:
+            sql += " AND ts>=?"
+            params.append(float(since))
+        sql += " ORDER BY ts DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._get_conn().execute(sql, params).fetchall()
+        return [
+            {
+                "event_id": r[0],
+                "place_id": r[1],
+                "room_label": r[2],
+                "kind": r[3],
+                "surprise_score": float(r[4]),
+                "summary": r[5],
+                "x": float(r[6]),
+                "y": float(r[7]),
+                "z": float(r[8]),
+                "ts": float(r[9]),
+                "snapshot_id": r[10],
+                "labels_added": json.loads(r[11] or "[]"),
+                "labels_removed": json.loads(r[12] or "[]"),
+            }
+            for r in reversed(rows)
+        ]
 
     def insert(
         self,

@@ -409,6 +409,50 @@ class SemanticPlaceForest:
         scored.sort(key=lambda pair: (pair[0], pair[1].updated_ts), reverse=True)
         return [node.to_dict() for _, node in scored[: max(1, int(limit))]]
 
+    def freshness_at(self, place_id: str, now_ts: float, *, half_life_s: float = 3600.0) -> float:
+        """Compute exponential DejaVenu freshness decay [0, 1] for a remembered place."""
+        node = self._nodes.get(place_id)
+        if node is None:
+            return 0.0
+        updated = float(getattr(node, "updated_ts", 0.0) or 0.0)
+        if updated <= 0.0:
+            return 0.25 if getattr(node, "source", "") == "map_poi" else 0.0
+        age_s = max(0.0, float(now_ts) - updated)
+        return float(0.5 ** (age_s / max(1.0, float(half_life_s))))
+
+    def reconcile_visit(
+        self,
+        place_id: str,
+        observed_labels: Iterable[str],
+        *,
+        ts: float,
+        cleared_labels: Iterable[str] = (),
+    ) -> list[str]:
+        """Reconcile a revisit observation into a place node and refresh its timestamp."""
+        node = self._nodes.get(place_id)
+        if node is None:
+            return []
+        cleared = {str(lbl).strip().lower() for lbl in cleared_labels if str(lbl).strip()}
+        existing = [str(lbl).strip().lower() for lbl in getattr(node, "labels", ()) if str(lbl).strip()]
+        merged: list[str] = []
+        seen: set[str] = set()
+        for lbl in existing:
+            if lbl in cleared or lbl in seen:
+                continue
+            seen.add(lbl)
+            merged.append(lbl)
+        for raw in observed_labels:
+            lbl = str(raw).strip().lower()
+            if not lbl or lbl in cleared or lbl in seen:
+                continue
+            seen.add(lbl)
+            merged.append(lbl)
+        row = node.to_row()
+        row["labels"] = merged
+        row["updated_ts"] = max(float(row.get("updated_ts", 0.0) or 0.0), float(ts))
+        self._nodes[place_id] = PlaceNode.from_row(row)
+        return merged
+
     def to_rows(self) -> list[dict[str, Any]]:
         return [node.to_row() for node in self._nodes.values()]
 

@@ -415,6 +415,28 @@ class WorldInterface:
         self._rejected_getter = rejected_getter
         self._last_topdown_meta: WorldTopdownMeta | None = None
 
+    def recollect_view(
+        self,
+        site: str,
+        *,
+        azimuth_rad: float = 0.0,
+        elevation_rad: float = 0.32,
+        distance_m: float = 1.4,
+        size: tuple[int, int] = (320, 240),
+    ) -> tuple[np.ndarray | None, dict[str, Any]]:
+        """Render a novel-view spatial recollection for a remembered site."""
+        mem = self._memory_getter()
+        recollect_fn = getattr(mem, "recollect_site_view", None)
+        if not callable(recollect_fn):
+            return None, {"ok": False, "error": "splat_recollection_unavailable", "site": site}
+        return recollect_fn(
+            site,
+            azimuth_rad=azimuth_rad,
+            elevation_rad=elevation_rad,
+            distance_m=distance_m,
+            size=size,
+        )
+
     def clear_viewport(self) -> None:
         self._last_topdown_meta = None
 

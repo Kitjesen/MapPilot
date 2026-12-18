@@ -34,6 +34,7 @@ if str(SRC) not in sys.path:
 import numpy as np
 from sim.catalog import resolve_robot_default_policy
 
+from decision.semantic_navigation.agentic_harness import LocalNavigationScout, camera_pose_from_robot
 from decision.semantic_navigation.guide_controller import GuideController
 from decision.semantic_navigation.narration import NarrationRouter
 from decision.semantic_navigation.scene_memory import OnlineSceneMemory
@@ -199,11 +200,11 @@ def _render_snapshot(
     poses: list[tuple[str, tuple[float, float, float, float]]],
     mem: OnlineSceneMemory,
     out_dir: Path,
-) -> list[dict[str, Any]]:
-    """Render MuJoCo 4.1 offscreen RGB-D office snapshots at visited guide stops."""
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Render MuJoCo 4.1 offscreen RGB-D office snapshots, surfels, and scout packets."""
     saved: list[dict[str, Any]] = []
     if not poses:
-        return saved
+        return saved, {"scout": {}, "novel_recollection": {"ok": False}}
     import cv2
 
     import mujoco
@@ -211,7 +212,15 @@ def _render_snapshot(
     model = mujoco.MjModel.from_xml_path(str(scene_xml))
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
-    renderer = mujoco.Renderer(model, height=480, width=640)
+    width, height = 640, 480
+    fovy = float(getattr(model.vis.global_, "fovy", 45.0) or 45.0)
+    fy = (0.5 * height) / math.tan(math.radians(fovy * 0.5))
+    K = np.array(
+        [[fy, 0.0, 0.5 * (width - 1)], [0.0, fy, 0.5 * (height - 1)], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    scout = LocalNavigationScout(min_think_interval_s=0.5, max_think_interval_s=30.0)
+    renderer = mujoco.Renderer(model, height=height, width=width)
     try:
         for idx, (label, (x, y, z, yaw)) in enumerate(poses):
             cam = mujoco.MjvCamera()
@@ -230,10 +239,29 @@ def _render_snapshot(
             depth = renderer.render()
             renderer.disable_depth_rendering()
 
+            cam_T = camera_pose_from_robot((x, y, z, yaw), cam_offset=(0.0, 0.0, max(0.25, 0.55 - z)), pitch_rad=math.radians(-8.0))
+            if hasattr(renderer.scene, "camera") and len(renderer.scene.camera) > 0:
+                gl_cam = renderer.scene.camera[0]
+                fwd = np.asarray(gl_cam.forward, dtype=np.float64)
+                up_w = np.asarray(gl_cam.up, dtype=np.float64)
+                fn = float(np.linalg.norm(fwd))
+                if fn > 1e-6:
+                    fwd /= fn
+                    right = np.cross(fwd, up_w)
+                    rn = float(np.linalg.norm(right))
+                    if rn > 1e-6:
+                        right /= rn
+                        cam_down = np.cross(fwd, right)
+                        cam_down /= max(1e-8, float(np.linalg.norm(cam_down)))
+                        cam_T = np.eye(4, dtype=np.float64)
+                        cam_T[:3, :3] = np.stack([right, cam_down, fwd], axis=1)
+                        cam_T[:3, 3] = np.asarray(gl_cam.pos, dtype=np.float64)
+
             img_path = out_dir / f"stop_{idx + 1}.png"
             ok, buf = cv2.imencode(".png", bgr)
             if ok:
                 img_path.write_bytes(buf.tobytes())
+            ts_val = 1797480000.0 + idx * 12.0
             snap = mem.record_snapshot(
                 bgr,
                 x,
@@ -241,10 +269,22 @@ def _render_snapshot(
                 z,
                 yaw,
                 labels=(label,),
-                ts=1797480000.0 + idx * 12.0,
+                ts=ts_val,
                 sequence=idx + 1,
                 changed=True,
                 keep_full=True,
+                depth=depth,
+                K=K,
+                cam_to_world=cam_T,
+            )
+            pkt = scout.observe(
+                bgr,
+                depth,
+                K,
+                cam_T,
+                robot_xy=(x, y),
+                robot_z=z,
+                ts=ts_val,
             )
             saved.append(
                 {
@@ -252,11 +292,28 @@ def _render_snapshot(
                     "snapshot_id": snap.snapshot_id if snap is not None else "",
                     "image": str(img_path),
                     "depth_median_m": round(float(np.nanmedian(depth[np.isfinite(depth)])), 3),
+                    "scout_should_think": pkt.should_think,
+                    "scout_markers": len(pkt.markers),
                 }
             )
     finally:
         renderer.close()
-    return saved
+
+    recollect_meta: dict[str, Any] = {"ok": False}
+    target_site = mem._last_zone_id
+    if target_site:
+        novel_bgr, recollect_meta = mem.recollect_site_view(
+            target_site,
+            azimuth_rad=0.45,
+            elevation_rad=0.35,
+            distance_m=2.0,
+            size=(320, 240),
+        )
+        if novel_bgr is not None:
+            ok, buf = cv2.imencode(".png", novel_bgr)
+            if ok:
+                (out_dir / "recollect_novel_view.png").write_bytes(buf.tobytes())
+    return saved, {"scout": scout.stats(), "novel_recollection": recollect_meta}
 
 
 def _scenario_config(scenario: str) -> dict[str, Any]:
@@ -642,7 +699,7 @@ def run_eval(
         # Capture real MuJoCo 4.1 RGB-D snapshots at visited guide stops.
         if not captured_stop_poses:
             captured_stop_poses.append(("前台广场", start_pose))
-        snapshot_info = _render_snapshot(scene_xml, captured_stop_poses[:4], mem, out_dir)
+        snapshot_info, visual_2026 = _render_snapshot(scene_xml, captured_stop_poses[:4], mem, out_dir)
         mem.finish_visit()
     finally:
         for _, proc, fh in reversed(procs):
@@ -672,12 +729,16 @@ def run_eval(
         q_cafe = mem2.query_places("咖啡茶水间", limit=1)
         q_srv = mem2.query_places("机房巡检道", limit=1)
         saved_views = temporal2.store.load_views(map_id, content_epoch, limit=16)
+        saved_zone_obs = temporal2.store.load_zone_observations(map_id, content_epoch)
+        saved_events = temporal2.store.load_episodic_events(map_id, content_epoch)
         recall_cafe = mem2.recall("咖啡茶水间")
         restart_ok = (
             bool(q_board and q_board[0]["name"] == "天际会议室")
             and bool(q_cafe and q_cafe[0]["name"] == "咖啡茶水间")
             and bool(q_srv and abs(float(q_srv[0].get("z", 0.0)) - 0.12) < 1e-3)
             and len(saved_views) >= 1
+            and len(saved_zone_obs) >= 1
+            and len(saved_events) >= 1
         )
         restart_check = {
             "ok": restart_ok,
@@ -685,6 +746,8 @@ def run_eval(
             "cafe_hit": bool(q_cafe),
             "server_aisle_z": float(q_srv[0].get("z", -1.0)) if q_srv else None,
             "persisted_snapshots": len(saved_views),
+            "persisted_zone_observations": len(saved_zone_obs),
+            "persisted_episodic_events": len(saved_events),
             "recall_cafe_views": len(recall_cafe.get("views") or ()),
         }
     finally:
@@ -705,6 +768,8 @@ def run_eval(
         else True
     )
     append_gate = escort_results["append_accepted"] if cfg["append_stop"] else True
+    false_receding_alerts = sum(1 for a in gstate.critic_alerts if a.kind == "target_receding")
+    receding_gate = (false_receding_alerts == 0) if scenario == "quick_guide" else True
     passed = (
         m_state == "SUCCEEDED"
         and comp >= int(cfg["min_completed"])
@@ -712,8 +777,10 @@ def run_eval(
         and int(motion.get("acceptance_contacts", 999)) == 0
         and escort_gate
         and append_gate
+        and receding_gate
         and len(narration_cues) >= 2
         and len(snapshot_info) >= 1
+        and bool((visual_2026.get("novel_recollection") or {}).get("ok"))
         and bool(restart_check["ok"])
     )
     report = {
@@ -722,9 +789,12 @@ def run_eval(
         "mission_state": m_state,
         "completed_waypoints": comp,
         "skipped_waypoints": skip,
+        "false_receding_alerts": false_receding_alerts,
         "seed_stats": seed_stats,
         "dispatch_preview_feasible": (dispatch_receipt.get("preview") or {}).get("feasible"),
         "escort": escort_results,
+        "metacognition_stats": guide.metacognition.stats(now_ts=1797480200.0),
+        "frontier_2026": visual_2026,
         "narration_count": len(narration_cues),
         "narration_cues": narration_cues,
         "rgb_snapshots_ingested": len(snapshot_info),
