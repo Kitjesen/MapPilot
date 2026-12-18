@@ -28,13 +28,16 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
 
 from decision.backends import BackendManager
+from decision.semantic_navigation.agentic_harness import LocalNavigationScout, camera_pose_from_robot
 from decision.semantic_navigation.clause_ledger import ClauseLedger
 from decision.semantic_navigation.guide_controller import GuideController
+from decision.semantic_navigation.metacognition import MetacognitiveMonitor
 from decision.semantic_navigation.narration import NarrationCue, NarrationRouter
 from decision.semantic_navigation.query import parse_object_query
 from decision.semantic_navigation.search_memory import search_brief, search_plan
@@ -45,7 +48,7 @@ from runtime.msgs.geometry import Pose, PoseStamped, Quaternion, Vector3
 from runtime.msgs.nav import InspectionTaskEvent, NavigationGoalStatus, NavigationState
 from runtime.msgs.numpy_compat import np
 from runtime.msgs.semantic import SceneGraph
-from runtime.msgs.sensor import Image
+from runtime.msgs.sensor import Image, ImageFormat
 from runtime.registry import register
 from runtime.skills import discover_skills
 from runtime.stream import In, Out
@@ -149,6 +152,9 @@ class AgentPlannerModule(Module, layer=4):
         approach_distance: float = 0.5,
         conversation_db_path: str = "",
         waypoints_client: Any | None = None,
+        scout_enabled: bool = False,
+        scout: LocalNavigationScout | None = None,
+        metacognition: MetacognitiveMonitor | None = None,
         **kw,
     ):
         super().__init__(**kw)
@@ -186,8 +192,13 @@ class AgentPlannerModule(Module, layer=4):
         self._navigation_goal_status_by_request: dict[str, dict[str, Any]] = {}
         self._inspection_task_status_by_task: dict[str, dict[str, Any]] = {}
 
-        # Latest camera frame for VLM tools in the agent loop
+        # Latest camera / optional RGB-D frame for VLM tools and ScoutNav gating
         self._observation_image: Image | None = None
+        self._observation_depth: np.ndarray | None = None
+        self._camera_intrinsics: np.ndarray | None = None
+        self._observation_map_from_camera: np.ndarray | None = None
+        self._observation_ts: float | None = None
+        self._latest_critic_alerts: list[Any] = []
 
         # Backend manager + agent tool discovery
         self._backends: BackendManager | None = None
@@ -200,9 +211,14 @@ class AgentPlannerModule(Module, layer=4):
         self._active_run: AgentRun | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
+        self._metacognition = metacognition or MetacognitiveMonitor()
+        self._scout = scout or LocalNavigationScout()
+        self._scout_enabled = bool(scout_enabled or scout is not None)
         self._world_tools = AgentWorldToolAdapter(self)
         self._guide = GuideController(
             narration_router=NarrationRouter(emit_fn=self._emit_narration),
+            metacognition=self._metacognition,
+            scout=self._scout,
             pause_fn=lambda tid, reason: self._guide_control("pause", tid, reason),
             resume_fn=lambda tid, reason: self._guide_control("resume", tid, reason),
             speed_fn=lambda tid, speed, reason: self._guide_speed(tid, speed, reason),
@@ -303,8 +319,7 @@ class AgentPlannerModule(Module, layer=4):
             if self._active_run is not None and self._active_run.clause_ledger is not None:
                 self._active_run.clause_ledger.seed_pose((float(pose.x), float(pose.y), float(pose.z)))
             if self._guide.active:
-                q = pose.pose.orientation
-                yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+                yaw = self._pose_yaw(pose)
                 companion_dist: float | None = None
                 scene = self._fresh_scene()
                 if scene is not None:
@@ -316,15 +331,122 @@ class AgentPlannerModule(Module, layer=4):
                     if dists:
                         companion_dist = min(dists)
                 memory = self._world_tools.get_memory() if self._backends is not None else None
-                self._guide.step_escort(
+                bgr = None
+                if self._scout_enabled and self._observation_image is not None and self._observation_image.ts == pose.ts:
+                    try:
+                        bgr = self._observation_image.to_bgr().data
+                    except (ValueError, TypeError):
+                        bgr = None
+                depth = self._observation_depth if self._scout_enabled else None
+                k_arr = self._camera_intrinsics if self._scout_enabled else None
+                cam_t = self._observation_map_from_camera if self._scout_enabled else None
+                if depth is not None and cam_t is None:
+                    cam_t = camera_pose_from_robot((float(pose.x), float(pose.y), float(pose.z), yaw))
+                escort_res = self._guide.step_escort(
                     (float(pose.x), float(pose.y), float(pose.z), yaw),
                     ts=float(pose.ts or time.time()),
                     memory=memory,
                     companion_distance_m=companion_dist,
+                    bgr=bgr,
+                    depth=depth,
+                    K=k_arr,
+                    cam_to_world=cam_t,
                 )
+                self._latest_critic_alerts = list(escort_res.get("alerts") or ())
+
+    @staticmethod
+    def _pose_yaw(pose: Any | None) -> float:
+        if pose is None:
+            return 0.0
+        if hasattr(pose, "pose") and hasattr(pose.pose, "orientation"):
+            q = pose.pose.orientation
+            return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        return float(getattr(pose, "yaw", 0.0) or 0.0)
 
     def _on_observation_image(self, image: Image) -> None:
         self._observation_image = image
+
+    def update_rgbd_observation(
+        self,
+        bgr: Any | None = None,
+        depth: Any | None = None,
+        K: Any | None = None,
+        cam_to_world: Any | None = None,
+        *,
+        ts: float | None = None,
+    ) -> None:
+        """Cache aligned RGB-D inputs for WorldTools and optional ScoutNav gating."""
+        eff_ts = float(ts if ts is not None else time.time())
+        if bgr is not None:
+            if isinstance(bgr, Image):
+                self._observation_image = bgr
+            else:
+                self._observation_image = Image(np.asarray(bgr), format=ImageFormat.BGR, ts=eff_ts)
+        if depth is not None:
+            self._observation_depth = np.asarray(depth, dtype=np.float32)
+        if K is not None:
+            self._camera_intrinsics = np.asarray(K, dtype=np.float64)
+        if cam_to_world is not None:
+            self._observation_map_from_camera = np.asarray(cam_to_world, dtype=np.float64)
+        if any(x is not None for x in (bgr, depth, K, cam_to_world)):
+            self._observation_ts = eff_ts
+
+    def step_scout(
+        self,
+        bgr: Any | None = None,
+        depth: Any | None = None,
+        K: Any | None = None,
+        cam_to_world: Any | None = None,
+        *,
+        ts: float | None = None,
+        critic_alerts: Sequence[Any] = (),
+    ) -> Any | None:
+        """Update RGB-D state and run one Look/Act ScoutNav step if scout is enabled."""
+        self.update_rgbd_observation(bgr, depth, K, cam_to_world, ts=ts)
+        if not self._scout_enabled:
+            return None
+        eff_depth = self._observation_depth
+        eff_bgr = None
+        if isinstance(bgr, np.ndarray):
+            eff_bgr = bgr
+        elif self._observation_image is not None:
+            try:
+                eff_bgr = self._observation_image.to_bgr().data
+            except (ValueError, TypeError):
+                eff_bgr = None
+        if eff_depth is None and eff_bgr is None:
+            return None
+        pose = self._current_robot_pose
+        if self._valid_map_pose(pose):
+            rx, ry, rz = float(pose.x), float(pose.y), float(pose.z)
+            yaw = self._pose_yaw(pose)
+        else:
+            rx = float(self._robot_pos[0])
+            ry = float(self._robot_pos[1])
+            rz = float(self._robot_pos[2]) if len(self._robot_pos) >= 3 else 0.0
+            yaw = 0.0
+        k_arr = self._camera_intrinsics if self._camera_intrinsics is not None else getattr(self, "_K", None)
+        if eff_depth is not None and k_arr is None and getattr(eff_depth, "ndim", 0) >= 2 and eff_depth.shape[0] > 0 and eff_depth.shape[1] > 0:
+            h, w = eff_depth.shape[:2]
+            f = (0.5 * float(w)) / math.tan(math.radians(30.0))
+            k_arr = np.array(
+                [[f, 0.0, 0.5 * float(w - 1)], [0.0, f, 0.5 * float(h - 1)], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+        cam_t = self._observation_map_from_camera if self._observation_map_from_camera is not None else getattr(self, "_map_from_camera", None)
+        if eff_depth is not None and cam_t is None:
+            cam_t = camera_pose_from_robot((rx, ry, rz, yaw))
+        eff_ts = float(ts if ts is not None else (self._observation_ts if self._observation_ts is not None else time.monotonic()))
+        return self._scout.observe(
+            eff_bgr,
+            eff_depth,
+            k_arr,
+            cam_t,
+            robot_xy=(rx, ry),
+            robot_z=rz,
+            ts=eff_ts,
+            critic_alerts=critic_alerts or self._latest_critic_alerts,
+        )
 
     def _fresh_scene(self) -> dict | None:
         scene = self._current_scene_graph
@@ -367,6 +489,13 @@ class AgentPlannerModule(Module, layer=4):
             self._current_scene_graph = None
             self._latest_sg = None
             self._observation_image = None
+            self._observation_depth = None
+            self._camera_intrinsics = None
+            self._observation_map_from_camera = None
+            self._observation_ts = None
+            self._latest_critic_alerts.clear()
+            self._metacognition.reset()
+            self._scout.reset()
         self._navigation_context = context
         self._navigation_sequence = int(state.sequence)
         self._last_nav_state = state.to_dict()["lifecycle_state_name"]
@@ -500,6 +629,8 @@ class AgentPlannerModule(Module, layer=4):
             if planner is not None:
                 self._active_run.planner = planner
                 self._active_run.planner_revision = planner.instruction_revision()
+            if self._scout_enabled:
+                self._scout.reset()
             self._agent_count += 1
             return self._active_run
 
@@ -1120,6 +1251,7 @@ class AgentPlannerModule(Module, layer=4):
             cancelled=lambda: not self._run_is_current(run) or self._motion_was_superseded(run),
             completion_check=lambda: self._completion_refusal(run),
             audit_sink=run.tool_audit,
+            scout=self._scout if self._scout_enabled else None,
         )
         try:
             return await agent.run(instruction)
@@ -1536,23 +1668,39 @@ class AgentPlannerModule(Module, layer=4):
             memory_context += " | Prior search evidence (historical only) " + search_hint
         camera_image = None
         image, pose = self._observation_image, self._current_robot_pose
-        if (image is not None and scene_graph is not None and self._valid_map_pose(pose)
+        valid_pose = self._valid_map_pose(pose)
+        if (image is not None and scene_graph is not None and valid_pose
                 and image.ts == self._current_scene_graph.ts == pose.ts):
             try:
                 camera_image = image.to_bgr().data.copy()
             except (ValueError, TypeError):
                 pass
+        yaw = self._pose_yaw(pose) if valid_pose else 0.0
+        taboos = self._metacognition.active_taboo_zones()
+        taboo_summary = "; ".join(f"{t.kind}@({t.center_xy[0]:.1f},{t.center_xy[1]:.1f})" for t in taboos[:3])
+        k_arr = self._camera_intrinsics if self._camera_intrinsics is not None else getattr(self, "_K", None)
+        cam_t = self._observation_map_from_camera if self._observation_map_from_camera is not None else getattr(self, "_map_from_camera", None)
         return {
             "robot_x": float(self._robot_pos[0]),
             "robot_y": float(self._robot_pos[1]),
+            "robot_z": float(self._robot_pos[2]) if len(self._robot_pos) >= 3 else 0.0,
+            "robot_yaw": yaw,
             "visible_objects": visible or "none",
             "nav_status": self._last_nav_state or "IDLE",
             "memory_context": memory_context,
             "map_revision": int(world_info.get("map_revision", 0)),
             "world_state_block": str(world_info.get("block", "")),
             "clause_summary": clause_note,
+            "taboo_summary": taboo_summary,
             "camera_image": camera_image,
             "camera_available": camera_image is not None,
+            "depth_image": self._observation_depth,
+            "camera_intrinsics": k_arr,
+            "cam_to_world": cam_t,
+            "ts": self._observation_ts if self._observation_ts is not None else (
+                float(pose.ts) if (valid_pose and pose is not None and pose.ts) else time.monotonic()
+            ),
+            "critic_alerts": list(self._latest_critic_alerts),
             "scene_graph": scene_graph,
         }
 
@@ -2143,5 +2291,8 @@ class AgentPlannerModule(Module, layer=4):
             "agent_runs": self._agent_count,
             "tools": len(self._agent_tool_list),
             "backends": self._backends.summary() if self._backends else {},
+            "scout_enabled": self._scout_enabled,
+            "scout": self._scout.stats(),
+            "metacognition": self._metacognition.stats(),
         }
         return info

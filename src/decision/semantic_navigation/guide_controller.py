@@ -19,6 +19,10 @@ from decision.semantic_navigation.query import parse_object_query, parse_relatio
 
 _FIND_SPLIT_RE = re.compile(r"(?:去找|去拿|去看看|帮我找|找一下|find\s+)", re.IGNORECASE)
 _ROOM_PREFIX_RE = re.compile(r"^(?:请|麻烦|带我去|带我到|领我去|去|到|前往|go\s+to\s+|take\s+me\s+to\s+)", re.IGNORECASE)
+_CRITIC_BIND_RADIUS_M = 4.0
+_AUTO_SKIP_NEAR_M = 5.0
+_AUTO_SKIP_CASCADE_MOVE_M = 1.5
+_AUTO_SKIP_CASCADE_S = 15.0
 
 
 def _facing_yaw(from_xy: tuple[float, float], to_xy: tuple[float, float]) -> float:
@@ -146,6 +150,11 @@ class GuideWaypoint:
         return payload
 
 
+def _wp_id(wp: GuideWaypoint) -> str:
+    """Return the canonical waypoint identifier sent to gateway/navd."""
+    return str(wp.waypoint_id or wp.place_id or wp.label or "wp")
+
+
 def _extract_cmd_receipt(res: Any) -> dict[str, Any]:
     """Normalize either a CommandResult object or plain dict into a uniform receipt dict."""
     if isinstance(res, dict):
@@ -253,6 +262,20 @@ class GuideController:
         self.metacognition = metacognition or MetacognitiveMonitor()
         self.scout = scout or LocalNavigationScout()
         self._critic_bound_idx = -1
+        self._critic_key: tuple[Any, ...] | None = None
+        self._critic_pending = False
+        self._stop_anchors: dict[str, GuideAnchor] = {}
+        self._input_wps: list[GuideWaypoint] = []
+        self._home_pose: tuple[float, float, float, float] | None = None
+        self._last_pose: tuple[float, float, float, float] | None = None
+        self._mission_synced = False
+        self._returning_home = False
+        self._preview_ordered = False
+        self._is_tour = False
+        self._skip_key: tuple[int, str] | None = None
+        self._skip_hits = 0
+        self._last_skip_xy: tuple[float, float] | None = None
+        self._last_skip_ts = -1e18
         self._pause_fn = pause_fn
         self._resume_fn = resume_fn
         self._speed_fn = speed_fn
@@ -277,28 +300,248 @@ class GuideController:
         if self.state is not None:
             self.state.task_id = str(task_id or "").strip()
 
+    def _reset_trip_sync(
+        self,
+        *,
+        is_tour: bool,
+        robot_pose: tuple[float, float, float, float],
+    ) -> None:
+        pose = (float(robot_pose[0]), float(robot_pose[1]), float(robot_pose[2]), float(robot_pose[3]))
+        self._critic_bound_idx = -1
+        self._critic_key = None
+        self._critic_pending = False
+        self._stop_anchors.clear()
+        self._input_wps.clear()
+        self._home_pose = pose
+        self._last_pose = pose
+        self._mission_synced = False
+        self._returning_home = False
+        self._preview_ordered = False
+        self._is_tour = is_tour
+        self._skip_key = None
+        self._skip_hits = 0
+        self._last_skip_xy = None
+        self._last_skip_ts = -1e18
+
+    def _anchor_for_wp(self, wp: GuideWaypoint, fallback: GuideAnchor) -> GuideAnchor:
+        cached = self._stop_anchors.get(_wp_id(wp))
+        if cached is not None:
+            return cached
+        same_lbl = wp.label == fallback.label
+        return GuideAnchor(
+            kind="place" if wp.place_id else fallback.kind,
+            label=wp.label or fallback.label,
+            target_xyz=(float(wp.x), float(wp.y), float(wp.z)),
+            arrival_yaw=float(wp.yaw),
+            room=fallback.room if same_lbl else "",
+            site=fallback.site if same_lbl else "",
+            snapshot_id=fallback.snapshot_id if same_lbl else "",
+            needs_verification=fallback.needs_verification if same_lbl else False,
+            source=fallback.source,
+            place_id=wp.place_id,
+        )
+
+    def _is_input_echo(self, payload: Any) -> bool:
+        if not isinstance(payload, dict) or str(payload.get("state") or "").upper() != "PLANNING":
+            return False
+        raw_seq = payload.get("waypoints")
+        if not isinstance(raw_seq, Sequence) or isinstance(raw_seq, (str, bytes)):
+            return False
+        ids = [
+            str(w.get("id") or w.get("waypoint_id") or "").strip() if isinstance(w, dict) else str(w or "").strip()
+            for w in raw_seq
+        ]
+        return ids == [_wp_id(w) for w in self._input_wps]
+
+    def _commit_wp_order(self, state: GuideState, reordered: list[GuideWaypoint]) -> bool:
+        if [_wp_id(w) for w in reordered] == [_wp_id(w) for w in state.waypoints]:
+            return False
+        state.waypoints = reordered
+        state.anchor = self._anchor_for_wp(reordered[-1], state.anchor)
+        if self._is_tour:
+            state.destination = " -> ".join(wp.label for wp in reordered)
+        self._critic_key = None
+        self._critic_pending = False
+        return True
+
+    def _apply_order(self, state: GuideState, indices: Any) -> bool:
+        if not isinstance(indices, Sequence) or isinstance(indices, (str, bytes)):
+            return False
+        base = self._input_wps or state.waypoints
+        n = len(base)
+        if n == 0 or len(indices) != n:
+            return False
+        try:
+            order = [int(i) for i in indices]
+        except (TypeError, ValueError):
+            return False
+        if set(order) != set(range(n)):
+            return False
+        return self._commit_wp_order(state, [base[i] for i in order])
+
+    def _align_waypoints(self, state: GuideState, payload: Any) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        if self._apply_order(state, payload.get("ordered_indices")):
+            return True
+        raw_seq = payload.get("waypoints") or payload.get("waypoint_ids") or payload.get("ordered_waypoint_ids")
+        if not isinstance(raw_seq, Sequence) or isinstance(raw_seq, (str, bytes)) or not raw_seq:
+            return False
+        target_ids: list[str] = []
+        for item in raw_seq:
+            if isinstance(item, dict):
+                wid = str(item.get("id") or item.get("waypoint_id") or "").strip()
+            else:
+                wid = str(item or "").strip()
+            if not wid:
+                return False
+            target_ids.append(wid)
+        if target_ids == [_wp_id(w) for w in state.waypoints] or len(target_ids) != len(state.waypoints):
+            return False
+        pool: dict[str, deque[GuideWaypoint]] = {}
+        for wp in state.waypoints:
+            pool.setdefault(_wp_id(wp), deque()).append(wp)
+        reordered: list[GuideWaypoint] = []
+        for wid in target_ids:
+            q = pool.get(wid)
+            if not q:
+                return False
+            reordered.append(q.popleft())
+        return self._commit_wp_order(state, reordered)
+
+    def _resolve_wp_idx(self, state: GuideState, mission: dict[str, Any]) -> None:
+        self._returning_home = bool(mission.get("returning_home"))
+        cur_id = str(mission.get("current_waypoint_id") or "").strip()
+        if not self._returning_home and cur_id == "home" and not any(_wp_id(w) == "home" for w in state.waypoints):
+            self._returning_home = True
+        if self._returning_home or not state.waypoints:
+            return
+
+        raw_idx = mission.get("current_index")
+        idx_cand: int | None = None
+        if raw_idx is not None:
+            try:
+                idx_cand = max(0, min(len(state.waypoints) - 1, int(raw_idx)))
+            except (TypeError, ValueError):
+                idx_cand = None
+
+        if cur_id:
+            if idx_cand is not None and _wp_id(state.waypoints[idx_cand]) == cur_id:
+                state.waypoint_idx = idx_cand
+                return
+            for i, wp in enumerate(state.waypoints):
+                if _wp_id(wp) == cur_id or wp.waypoint_id == cur_id or wp.place_id == cur_id:
+                    state.waypoint_idx = i
+                    return
+            cur_label = str(mission.get("current_waypoint_label") or "").strip()
+            if cur_label:
+                for i, wp in enumerate(state.waypoints):
+                    if wp.label == cur_label:
+                        state.waypoint_idx = i
+                        return
+
+        if idx_cand is not None:
+            state.waypoint_idx = idx_cand
+        elif str(mission.get("state") or "").upper() == "SUCCEEDED":
+            state.waypoint_idx = len(state.waypoints) - 1
+
+    def _sync_arrival_anchor(self, state: GuideState) -> None:
+        if self._returning_home and self._home_pose is not None:
+            state.anchor = GuideAnchor(
+                kind="place",
+                label="起点返航",
+                target_xyz=self._home_pose[:3],
+                arrival_yaw=self._home_pose[3],
+                source="odometry",
+            )
+            return
+        if not state.waypoints:
+            return
+        if self._mission_synced:
+            idx = max(0, min(len(state.waypoints) - 1, int(state.waypoint_idx)))
+            target_wp = state.waypoints[idx]
+        else:
+            target_wp = state.waypoints[-1]
+        state.anchor = self._anchor_for_wp(target_wp, state.anchor)
+
+    def _allow_auto_skip(
+        self,
+        state: GuideState,
+        active_site: str,
+        rx: float,
+        ry: float,
+        goal_xy: tuple[float, float] | None,
+        ts: float,
+    ) -> bool:
+        if self._last_skip_xy is not None:
+            moved = math.hypot(rx - self._last_skip_xy[0], ry - self._last_skip_xy[1])
+            if moved < _AUTO_SKIP_CASCADE_MOVE_M and (float(ts) - self._last_skip_ts) < _AUTO_SKIP_CASCADE_S:
+                return False
+        dist_to_goal = math.hypot(float(goal_xy[0]) - rx, float(goal_xy[1]) - ry) if goal_xy is not None else 999.0
+        if dist_to_goal > _AUTO_SKIP_NEAR_M:
+            key = (int(state.waypoint_idx), active_site)
+            self._skip_hits = (self._skip_hits + 1) if key == self._skip_key else 1
+            self._skip_key = key
+            if self._skip_hits < 2:
+                return False
+        self._skip_key = None
+        self._skip_hits = 0
+        return True
+
+    def _bind_target_horizon(
+        self,
+        bound_idx: int,
+        key: tuple[Any, ...],
+        entity_id: str,
+        label: str,
+        xyz: tuple[float, float, float],
+        robot_pose: tuple[float, float, float, float],
+    ) -> None:
+        dist_xy = math.hypot(float(xyz[0]) - float(robot_pose[0]), float(xyz[1]) - float(robot_pose[1]))
+        if key == self._critic_key:
+            if not self._critic_pending or dist_xy > _CRITIC_BIND_RADIUS_M:
+                return
+            self._critic_pending = False
+            self.critic.bind_target(entity_id, label, xyz, robot_pose)
+            return
+        self._critic_bound_idx = bound_idx
+        self._critic_key = key
+        if dist_xy > _CRITIC_BIND_RADIUS_M:
+            # Defer critic tracking across distant walled rooms until within local approach horizon.
+            self._critic_pending = True
+            self.critic.clear_target()
+            return
+        self._critic_pending = False
+        self.critic.bind_target(entity_id, label, xyz, robot_pose)
+
     def _bind_critic_to_waypoint(
         self,
         state: GuideState,
         robot_pose: tuple[float, float, float, float],
     ) -> None:
+        if self._returning_home and self._home_pose is not None:
+            key: tuple[Any, ...] = ("home", round(self._home_pose[0], 3), round(self._home_pose[1], 3))
+            self._bind_target_horizon(-3, key, "home", "起点返航", self._home_pose[:3], robot_pose)
+            return
         if state.waypoints:
             idx = max(0, min(len(state.waypoints) - 1, int(state.waypoint_idx)))
-            if idx == self._critic_bound_idx:
-                return
             wp = state.waypoints[idx]
-            self._critic_bound_idx = idx
-            self.critic.bind_target(
+            key = ("wp", idx, _wp_id(wp), round(float(wp.x), 3), round(float(wp.y), 3))
+            self._bind_target_horizon(
+                idx,
+                key,
                 f"wp:{idx}:{wp.label}",
                 wp.label,
                 (float(wp.x), float(wp.y), float(wp.z)),
                 robot_pose,
             )
             return
-        if self._critic_bound_idx == -2 or state.anchor.target_xyz is None:
+        if state.anchor.target_xyz is None:
             return
-        self._critic_bound_idx = -2
-        self.critic.bind_target(
+        key = ("anchor", state.anchor.label)
+        self._bind_target_horizon(
+            -2,
+            key,
             state.anchor.site or state.anchor.place_id or "destination",
             state.anchor.label,
             state.anchor.target_xyz,
@@ -569,7 +812,10 @@ class GuideController:
         self.critic.reset()
         self.metacognition.reset()
         self.scout.reset()
-        self._critic_bound_idx = -1
+        self._reset_trip_sync(is_tour=False, robot_pose=robot_pose)
+        self._input_wps = list(waypoints)
+        if waypoints:
+            self._stop_anchors[_wp_id(waypoints[-1])] = anchor
         self.narration.start_trip(trip_id, destination, now_ts)
         self.state = GuideState(
             trip_id=trip_id,
@@ -624,7 +870,9 @@ class GuideController:
         now_ts = float(ts if ts is not None else time.time())
         trip_id = f"guide-{uuid.uuid4().hex[:8]}"
         cur_pose = (float(robot_pose[0]), float(robot_pose[1]), float(robot_pose[2]), float(robot_pose[3]))
+        self._reset_trip_sync(is_tour=True, robot_pose=cur_pose)
         stitched: list[GuideWaypoint] = []
+        stop_anchors: dict[str, GuideAnchor] = {}
         last_anchor: GuideAnchor | None = None
 
         for idx, raw in enumerate(destinations):
@@ -684,6 +932,7 @@ class GuideController:
                         max_speed_mps=max_spd,
                     )
                 )
+            stop_anchors[_wp_id(stitched[-1])] = anchor
             cur_pose = (tx, ty, tz, yaw)
 
         if stitched and stitched[-1].pass_through:
@@ -715,7 +964,8 @@ class GuideController:
         self.critic.reset()
         self.metacognition.reset()
         self.scout.reset()
-        self._critic_bound_idx = -1
+        self._input_wps = list(stitched)
+        self._stop_anchors = stop_anchors
         self.narration.start_trip(trip_id, summary_dest or "tour", now_ts)
         self.state = GuideState(
             trip_id=trip_id,
@@ -782,6 +1032,26 @@ class GuideController:
         if receipt["task_id"]:
             state.task_id = receipt["task_id"]
         state.waypoint_mission_active = receipt["accepted"]
+        if receipt["accepted"]:
+            raw_ack = receipt["raw"] if isinstance(receipt["raw"], dict) else {}
+            raw_mission = raw_ack.get("mission") if isinstance(raw_ack.get("mission"), dict) else {}
+            self._preview_ordered = isinstance(preview_res, dict) and self._apply_order(
+                state, preview_res.get("ordered_indices")
+            )
+            ack_order = raw_ack.get("ordered_indices") or raw_mission.get("ordered_indices")
+            if self._apply_order(state, ack_order):
+                self._preview_ordered = True
+            elif not (self._preview_ordered and self._is_input_echo(raw_mission)):
+                if not self._align_waypoints(state, raw_ack):
+                    self._align_waypoints(state, raw_mission)
+            if raw_ack.get("current_waypoint_id"):
+                self._resolve_wp_idx(state, raw_ack)
+            elif raw_mission.get("current_waypoint_id") and not (
+                self._preview_ordered and self._is_input_echo(raw_mission)
+            ):
+                self._resolve_wp_idx(state, raw_mission)
+            if self._last_pose is not None:
+                self._bind_critic_to_waypoint(state, self._last_pose)
         state.control_log.append(
             {
                 "action": "go_waypoints",
@@ -843,12 +1113,16 @@ class GuideController:
             receipt = _extract_cmd_receipt(res)
             if receipt["accepted"]:
                 state.waypoints.append(wp)
+                self._input_wps.append(wp)
+                self._stop_anchors[_wp_id(wp)] = anchor
                 state.anchor = anchor
             state.control_log.append(
                 {"action": "append_waypoints", "label": wp.label, "accepted": receipt["accepted"]}
             )
             return receipt
         state.waypoints.append(wp)
+        self._input_wps.append(wp)
+        self._stop_anchors[_wp_id(wp)] = anchor
         state.anchor = anchor
         return {"accepted": True, "task_id": state.task_id, "reason": "queued_local", "raw": payload}
 
@@ -902,10 +1176,13 @@ class GuideController:
         prev_skip = state.skipped_waypoints
         state.completed_waypoints = comp
         state.skipped_waypoints = skip
-        if mission.get("current_index") is not None and state.waypoints:
-            state.waypoint_idx = max(0, min(len(state.waypoints) - 1, int(mission["current_index"])))
-            if robot_pose is not None:
-                self._bind_critic_to_waypoint(state, robot_pose)
+        self._mission_synced = True
+        if not (self._preview_ordered and self._is_input_echo(mission)):
+            self._align_waypoints(state, mission)
+            self._resolve_wp_idx(state, mission)
+        if robot_pose is not None:
+            self._last_pose = (float(robot_pose[0]), float(robot_pose[1]), float(robot_pose[2]), float(robot_pose[3]))
+            self._bind_critic_to_waypoint(state, self._last_pose)
 
         now_ts = float(ts if ts is not None else time.time())
         rx_xy = (float(robot_pose[0]), float(robot_pose[1])) if robot_pose is not None else (0.0, 0.0)
@@ -924,12 +1201,15 @@ class GuideController:
         if m_state == "SUCCEEDED":
             state.waypoint_mission_active = False
             if state.stage != "arrived":
-                eff_pose = robot_pose or (
-                    state.waypoints[-1].x if state.waypoints else 0.0,
-                    state.waypoints[-1].y if state.waypoints else 0.0,
-                    state.waypoints[-1].z if state.waypoints else 0.0,
-                    state.waypoints[-1].yaw if state.waypoints else 0.0,
-                )
+                if self._returning_home and self._home_pose is not None:
+                    fallback_pose = self._home_pose
+                elif state.waypoints:
+                    wp = state.waypoints[max(0, min(len(state.waypoints) - 1, int(state.waypoint_idx)))]
+                    fallback_pose = (wp.x, wp.y, wp.z, wp.yaw)
+                else:
+                    fallback_pose = (0.0, 0.0, 0.0, 0.0)
+                eff_pose = robot_pose or fallback_pose
+                self._sync_arrival_anchor(state)
                 cue = self.mark_arrived(
                     eff_pose,
                     confirmed=(state.anchor.kind == "place"),
@@ -945,6 +1225,7 @@ class GuideController:
         return {
             "stage": state.stage,
             "state": m_state,
+            "waypoint_idx": state.waypoint_idx,
             "completed_waypoints": comp,
             "skipped_waypoints": skip,
             "cues": [c.to_dict() for c in emitted],
@@ -1010,6 +1291,9 @@ class GuideController:
             needs_verification=True,
             source="camera",
         )
+        self._reset_trip_sync(is_tour=True, robot_pose=robot_pose)
+        self._input_wps = list(waypoints)
+        self._stop_anchors[_wp_id(waypoints[-1])] = anchor
         self.narration.start_trip(trip_id, site, now_ts)
         self.state = GuideState(
             trip_id=trip_id,
@@ -1059,6 +1343,7 @@ class GuideController:
                 "scout": None,
             }
         rx, ry, rz, ryaw = (float(v) for v in robot_pose[:4])
+        self._last_pose = (rx, ry, rz, ryaw)
         cues: list[NarrationCue] = []
         pacing_action = ""
 
@@ -1130,8 +1415,12 @@ class GuideController:
             and state.failure_policy == "skip"
             and self._waypoints_client is not None
             and callable(getattr(self._waypoints_client, "skip_waypoint", None))
+            and self._allow_auto_skip(state, active_site, rx, ry, active_goal_xy, ts)
         ):
-            self.skip_current_stop(reason=diag.reason)
+            receipt = self.skip_current_stop(reason=diag.reason)
+            if receipt.get("accepted"):
+                self._last_skip_xy = (rx, ry)
+                self._last_skip_ts = float(ts)
 
         # 2. Companion escort pacing strictly via owned pause/resume/speed callbacks.
         eff_dist = companion_distance_m
@@ -1206,13 +1495,19 @@ class GuideController:
                     state.speed_limit_mps = self._normal_speed_mps
                     pacing_action = "set_navigation_speed"
 
-        # 3. Advance intermediate waypoints when reached.
-        while state.waypoint_idx < len(state.waypoints) - 1:
-            wp = state.waypoints[state.waypoint_idx]
-            if math.hypot(wp.x - rx, wp.y - ry) <= self._arrival_radius_m:
-                state.waypoint_idx += 1
-            else:
-                break
+        # Let sync_waypoint_status own index progression whenever navd status is available;
+        # offline doubles without waypoints_status fall back to local radius advance.
+        navd_owns_idx = state.waypoint_mission_active and (
+            self._mission_synced
+            or callable(getattr(self._waypoints_client, "waypoints_status", None))
+        )
+        if not navd_owns_idx:
+            while state.waypoint_idx < len(state.waypoints) - 1:
+                wp = state.waypoints[state.waypoint_idx]
+                if math.hypot(wp.x - rx, wp.y - ry) <= self._arrival_radius_m:
+                    state.waypoint_idx += 1
+                else:
+                    break
         self._bind_critic_to_waypoint(state, (rx, ry, rz, ryaw))
 
         # 4. Proactive tour narration (suppressed while waiting for companion).
@@ -1259,6 +1554,7 @@ class GuideController:
         if state is None:
             return None
         now_ts = float(ts if ts is not None else time.time())
+        self._sync_arrival_anchor(state)
         state.stage = "arrived"
         state.arrival_framed = True
         state.paused_for_companion = False
@@ -1269,7 +1565,7 @@ class GuideController:
             confirmed=confirmed,
             robot_xy=(robot_pose[0], robot_pose[1]),
             ts=now_ts,
-            snapshot_id=snapshot_id,
+            snapshot_id=snapshot_id or state.anchor.snapshot_id,
         )
         if cue is not None:
             state.cues.append(cue)

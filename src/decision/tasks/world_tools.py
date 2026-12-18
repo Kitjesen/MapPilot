@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from decision.semantic_navigation.agentic_harness import (
+    bbox_to_map_coords,
     camera_pose_from_robot,
     pixel_to_nav_goal,
 )
@@ -243,6 +244,35 @@ WORLD_INTERFACE_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "localize_object_to_map",
+            "description": (
+                "Localize a 2D bounding box [x0, y0, x1, y1] or image pixel (u, v) from the latest "
+                "calibrated RGB-D frame into LingTu map coordinates (x, y, z) and return a "
+                "collision-buffered approach pose (goal_xy, goal_yaw)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "bbox_px": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "description": "Optional 2D bounding box [x0, y0, x1, y1] in image pixels.",
+                    },
+                    "u": {"type": "number", "description": "Optional horizontal pixel coordinate when bbox_px is omitted."},
+                    "v": {"type": "number", "description": "Optional vertical pixel coordinate when bbox_px is omitted."},
+                    "label": {"type": "string", "description": "Optional object label for context."},
+                    "standoff_m": {
+                        "type": "number",
+                        "description": "Approach standoff distance in meters before the object (default 0.85).",
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
 ]
 
 
@@ -419,24 +449,75 @@ class AgentWorldToolAdapter:
             logger.debug("inspect_view vision sub-query failed: %s", exc)
             return ""
 
+    def _backend_get(self, name: str) -> Any:
+        backends = getattr(self._agent, "_backends", None)
+        if backends is None:
+            return None
+        getter = getattr(backends, "get", None)
+        if callable(getter):
+            try:
+                return getter(name)
+            except Exception:
+                return None
+        return getattr(backends, name, None)
+
+    def _latest_obs(self) -> Any:
+        planner = self._backend_get("SemanticPlannerModule")
+        return getattr(planner, "_latest_observation", None) if planner is not None else None
+
+    @staticmethod
+    def _first_valid_obj(*candidates: Any) -> Any:
+        for cand in candidates:
+            if cand is not None:
+                return cand
+        return None
+
+    def _raw_intrinsics_obj(self) -> Any:
+        backends = getattr(self._agent, "_backends", None)
+        obs = self._latest_obs()
+        return self._first_valid_obj(
+            getattr(self._agent, "_camera_intrinsics", None),
+            getattr(self._agent, "_K", None),
+            getattr(backends, "camera_intrinsics", None) if backends is not None else None,
+            getattr(backends, "K", None) if backends is not None else None,
+            getattr(obs, "camera_info", None) if obs is not None else None,
+        )
+
     def _current_depth_and_k(self) -> tuple[np.ndarray | None, np.ndarray | None]:
-        depth = getattr(self._agent, "_observation_depth", None)
-        if depth is None:
-            backends = getattr(self._agent, "_backends", None)
-            if backends is not None:
-                depth = getattr(backends, "depth", None) or getattr(backends, "latest_depth", None)
+        backends = getattr(self._agent, "_backends", None)
+        obs = self._latest_obs()
+        depth = self._first_valid_obj(
+            getattr(self._agent, "_observation_depth", None),
+            getattr(backends, "depth", None) if backends is not None else None,
+            getattr(backends, "latest_depth", None) if backends is not None else None,
+            getattr(obs, "depth", None) if obs is not None else None,
+        )
         if depth is None:
             return None, None
-        d_arr = np.asarray(depth, dtype=np.float32)
-        if d_arr.ndim < 2 or d_arr.size == 0:
+        raw = getattr(depth, "data", depth)
+        d_raw = np.asarray(raw)
+        if d_raw.ndim < 2 or d_raw.size == 0:
             return None, None
-        k = getattr(self._agent, "_camera_intrinsics", None)
-        if k is None:
-            k = getattr(self._agent, "_K", None)
-        if k is not None:
-            k_arr = np.asarray(k, dtype=np.float64)
-            if k_arr.shape == (3, 3):
+
+        k_obj = self._raw_intrinsics_obj()
+        if d_raw.dtype.kind in "ui":
+            scale_cand = self._first_valid_obj(
+                getattr(obs, "depth_scale_m", None) if obs is not None else None,
+                getattr(k_obj, "depth_scale", None) if k_obj is not None else None,
+            )
+            scale = float(scale_cand) if scale_cand is not None else 1.0
+            if not math.isfinite(scale) or scale <= 0.0:
+                return None, None
+            d_arr = d_raw.astype(np.float32) * scale
+        else:
+            d_arr = np.asarray(d_raw, dtype=np.float32)
+
+        if k_obj is not None:
+            k_mat = getattr(k_obj, "K_matrix", k_obj)
+            k_arr = np.asarray(k_mat, dtype=np.float64)
+            if k_arr.shape == (3, 3) and np.isfinite(k_arr).all() and k_arr[0, 0] > 1e-6 and k_arr[1, 1] > 1e-6:
                 return d_arr, k_arr
+
         h, w = d_arr.shape[:2]
         f = (0.5 * float(w)) / math.tan(math.radians(30.0))
         k_default = np.array(
@@ -444,6 +525,52 @@ class AgentWorldToolAdapter:
             dtype=np.float64,
         )
         return d_arr, k_default
+
+    def _current_camera_pose(self) -> np.ndarray:
+        backends = getattr(self._agent, "_backends", None)
+        obs = self._latest_obs()
+        for cand in (
+            getattr(self._agent, "_observation_map_from_camera", None),
+            getattr(self._agent, "_map_from_camera", None),
+            getattr(backends, "map_from_camera", None) if backends is not None else None,
+            getattr(obs, "map_from_camera", None) if obs is not None else None,
+        ):
+            if cand is None:
+                continue
+            mat = np.asarray(cand, dtype=np.float64)
+            if mat.shape == (4, 4) and np.isfinite(mat).all():
+                return mat.copy()
+        return camera_pose_from_robot(self._current_pose())
+
+    def _current_distortion(self) -> np.ndarray | None:
+        backends = getattr(self._agent, "_backends", None)
+        for cand in (
+            getattr(self._agent, "_camera_distortion", None),
+            getattr(self._agent, "_D", None),
+            getattr(backends, "camera_distortion", None) if backends is not None else None,
+            getattr(backends, "D", None) if backends is not None else None,
+        ):
+            if cand is None:
+                continue
+            arr = np.asarray(cand, dtype=np.float64).reshape(-1)
+            if arr.size > 0 and np.isfinite(arr).all():
+                return arr if float(np.max(np.abs(arr))) > 1e-12 else None
+        k_obj = self._raw_intrinsics_obj()
+        d_vec = getattr(k_obj, "D_vector", None) if k_obj is not None else None
+        if d_vec is not None:
+            arr = np.asarray(d_vec, dtype=np.float64).reshape(-1)
+            if arr.size > 0 and np.isfinite(arr).all() and float(np.max(np.abs(arr))) > 1e-12:
+                return arr
+        return None
+
+    def _current_robot_xy(self) -> tuple[float, float] | None:
+        pose = getattr(self._agent, "_current_robot_pose", None)
+        if pose is not None and hasattr(pose, "x") and hasattr(pose, "y"):
+            return (float(pose.x), float(pose.y))
+        pos = getattr(self._agent, "_robot_pos", None)
+        if pos is not None and len(pos) >= 2:
+            return (float(pos[0]), float(pos[1]))
+        return None
 
     def handlers(
         self,
@@ -597,8 +724,9 @@ class AgentWorldToolAdapter:
             depth_arr, k_arr = self._current_depth_and_k()
             if depth_arr is None or k_arr is None:
                 return _json.dumps({"ok": False, "error": "depth_unavailable"}, ensure_ascii=False)
-            cam_T = camera_pose_from_robot(self._current_pose())
-            res = _query_pixel_depth(u, v, depth_arr, k_arr, cam_T)
+            cam_T = self._current_camera_pose()
+            dist = self._current_distortion()
+            res = _query_pixel_depth(u, v, depth_arr, k_arr, cam_T, D=dist)
             return _json.dumps(res, ensure_ascii=False)
 
         async def point_to_navigate(
@@ -612,20 +740,21 @@ class AgentWorldToolAdapter:
                 return _json.dumps({"ok": False, "error": "depth_unavailable"}, ensure_ascii=False)
             pose = self._current_pose()
             if hasattr(pose, "x") and hasattr(pose, "y"):
-                rx, ry = float(pose.x), float(pose.y)
                 rz = float(getattr(pose, "z", 0.0) or 0.0)
             else:
-                rx, ry = float(pose[0]), float(pose[1])
                 rz = float(pose[2]) if len(pose) > 2 else 0.0
-            cam_T = camera_pose_from_robot(pose)
+            cam_T = self._current_camera_pose()
+            dist = self._current_distortion()
+            robot_xy = self._current_robot_xy()
             res = pixel_to_nav_goal(
                 u,
                 v,
                 depth_arr,
                 k_arr,
                 cam_T,
-                robot_xy=(rx, ry),
+                robot_xy=robot_xy,
                 standoff_m=float(standoff_m or 0.85),
+                D=dist,
             )
             if not res.get("ok"):
                 return _json.dumps(res, ensure_ascii=False)
@@ -648,6 +777,57 @@ class AgentWorldToolAdapter:
                 res["reason"] = reason.strip()
             return _json.dumps(res, ensure_ascii=False)
 
+        async def localize_object_to_map(
+            bbox_px: Sequence[float] | None = None,
+            u: float | None = None,
+            v: float | None = None,
+            label: str = "",
+            standoff_m: float = 0.85,
+        ) -> str:
+            depth_arr, k_arr = self._current_depth_and_k()
+            if depth_arr is None or k_arr is None:
+                return _json.dumps({"ok": False, "error": "depth_unavailable"}, ensure_ascii=False)
+            cam_T = self._current_camera_pose()
+            dist = self._current_distortion()
+            robot_xy = self._current_robot_xy()
+            eff_standoff = 0.85 if standoff_m is None else float(standoff_m)
+            if bbox_px is not None:
+                res = bbox_to_map_coords(
+                    bbox_px,
+                    depth_arr,
+                    k_arr,
+                    cam_T,
+                    label=str(label or ""),
+                    standoff_m=eff_standoff,
+                    robot_xy=robot_xy,
+                    D=dist,
+                )
+                return _json.dumps(res, ensure_ascii=False)
+            if u is not None and v is not None:
+                res = pixel_to_nav_goal(
+                    u,
+                    v,
+                    depth_arr,
+                    k_arr,
+                    cam_T,
+                    robot_xy=robot_xy,
+                    standoff_m=eff_standoff,
+                    D=dist,
+                )
+                if res.get("ok"):
+                    hx, hy, hz = (float(val) for val in res["hit_xyz"])
+                    res = {
+                        **res,
+                        "frame_id": "map",
+                        "label": str(label or ""),
+                        "x": round(hx, 3),
+                        "y": round(hy, 3),
+                        "z": round(hz, 3),
+                        "map_xyz": [round(hx, 3), round(hy, 3), round(hz, 3)],
+                    }
+                return _json.dumps(res, ensure_ascii=False)
+            return _json.dumps({"ok": False, "error": "missing_bbox_or_pixel"}, ensure_ascii=False)
+
         return {
             "query_world_map": query_world_map,
             "render_topdown_map": render_topdown_map,
@@ -657,4 +837,5 @@ class AgentWorldToolAdapter:
             "update_clause_state": update_clause_state,
             "query_pixel_depth": query_pixel_depth,
             "point_to_navigate": point_to_navigate,
+            "localize_object_to_map": localize_object_to_map,
         }

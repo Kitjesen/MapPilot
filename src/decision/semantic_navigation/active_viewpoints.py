@@ -299,6 +299,54 @@ def _label_matches(hint_label: str, target_label: str) -> bool:
     return hl == q or q in hl or hl in q
 
 
+def _norm_taboo(val: Any) -> float:
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(v) or abs(v) <= 1e-6:
+        return 0.0
+    # MetacognitiveMonitor.penalty_at returns [-0.60, 0.0]; positive magnitudes also suppress.
+    return -min(0.60, abs(v))
+
+
+def _norm_freshness(val: Any) -> float:
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(v) or v <= 1e-6:
+        return 0.0
+    # Scale DejaVenu staleness (1 - freshness_at in [0, 1]) to [0.0, 0.25] so taboo dominates.
+    return 0.25 * min(1.0, v)
+
+
+def _apply_frontier_modifiers(
+    ranked: list[dict[str, Any]],
+    taboo_penalties: Sequence[float] | None,
+    freshness_bonuses: Sequence[float] | None,
+) -> None:
+    n_taboo = len(taboo_penalties) if taboo_penalties is not None else 0
+    n_fresh = len(freshness_bonuses) if freshness_bonuses is not None else 0
+    if n_taboo == 0 and n_fresh == 0:
+        return
+    for idx, item in enumerate(ranked):
+        taboo_adj = _norm_taboo(taboo_penalties[idx]) if idx < n_taboo else 0.0
+        fresh_adj = _norm_freshness(freshness_bonuses[idx]) if idx < n_fresh else 0.0
+        extra = taboo_adj + fresh_adj
+        if taboo_adj == 0.0 and fresh_adj == 0.0:
+            continue
+        item["score"] = round(float(item.get("score", 0.0)) + extra, 5)
+        item["memory_delta"] = round(float(item.get("memory_delta", 0.0)) + extra, 5)
+        reasons = [r for r in str(item.get("memory_reason", "")).split(",") if r]
+        if taboo_adj < -1e-6:
+            reasons.append("taboo_zone")
+        if fresh_adj > 1e-6:
+            reasons.append("stale_zone_revisit")
+        if reasons:
+            item["memory_reason"] = ",".join(dict.fromkeys(reasons))
+
+
 def score_frontiers_with_memory(
     frontiers: Sequence[dict[str, Any]],
     hints: Sequence[MemorySiteHint],
@@ -316,10 +364,14 @@ def score_frontiers_with_memory(
     anchor_bonus: float = 0.32,
     absent_suppress_r: float = 1.35,
     absent_penalty: float = 0.25,
+    taboo_penalties: Sequence[float] = (),
+    freshness_bonuses: Sequence[float] = (),
 ) -> list[dict[str, Any]]:
     """Re-rank frontier candidates using site refutation, relocation halos, anchors, and room priors."""
     if not frontiers:
         return []
+    has_taboo = taboo_penalties is not None and len(taboo_penalties) > 0
+    has_fresh = freshness_bonuses is not None and len(freshness_bonuses) > 0
     matching_hints = [h for h in hints if _label_matches(h.label, target_label)]
     anchor_xy = [(float(ax), float(ay)) for ax, ay in anchor_positions]
     absent_xy = [(float(ex), float(ey)) for ex, ey in absent_support_positions]
@@ -385,6 +437,8 @@ def score_frontiers_with_memory(
             if codes:
                 item["memory_reason"] = ",".join(_FRONTIER_REASON_LABELS[c] for c in codes)
             ranked.append(item)
+        if has_taboo or has_fresh:
+            _apply_frontier_modifiers(ranked, taboo_penalties, freshness_bonuses)
         ranked.sort(key=lambda row: float(row.get("score", 0.0)), reverse=True)
         return ranked
 
@@ -484,5 +538,7 @@ def score_frontiers_with_memory(
             item["memory_reason"] = ",".join(dict.fromkeys(reasons))
         ranked.append(item)
 
+    if has_taboo or has_fresh:
+        _apply_frontier_modifiers(ranked, taboo_penalties, freshness_bonuses)
     ranked.sort(key=lambda row: float(row.get("score", 0.0)), reverse=True)
     return ranked

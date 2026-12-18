@@ -28,9 +28,11 @@ for p in (str(ROOT), str(SRC)):
 
 from decision.semantic_navigation.agentic_harness import (
     LocalNavigationScout,
+    bbox_to_map_coords,
     camera_pose_from_robot,
     extract_navigable_points,
     pixel_to_nav_goal,
+    query_pixel_depth,
 )
 from decision.semantic_navigation.execution_critic import ExecutionCritic
 from decision.semantic_navigation.guide_controller import GuideController
@@ -282,6 +284,83 @@ def _ablation_gsmem(renderer: mujoco.Renderer, model: mujoco.MjModel, data: mujo
     }
 
 
+def _ablation_object_grounding() -> dict[str, Any]:
+    """Compare bbox_to_map_coords foreground clustering against naive center/median depth."""
+    w, h, fovy = 640, 480, 46.0
+    xml = """<mujoco>
+      <visual><global offwidth="640" offheight="480" fovy="46"/></visual>
+      <worldbody>
+        <camera name="cam" pos="0 0 0.72" xyaxes="0 -1 0 0 0 1" fovy="46"/>
+        <geom type="plane" size="12 12 0.05" rgba=".4 .4 .4 1"/>
+        <geom name="rear_wall" type="box" pos="7.5 0 1.4" size="0.1 6 2" rgba=".8 .8 .8 1"/>
+        <geom name="post_l" type="box" pos="1.85 0.30 0.72" size="0.03 0.025 0.34" rgba=".8 .2 .2 1"/>
+        <geom name="post_r" type="box" pos="1.85 -0.30 0.72" size="0.03 0.025 0.34" rgba=".8 .2 .2 1"/>
+        <geom name="rail_t" type="box" pos="1.85 0.0 1.035" size="0.03 0.325 0.025" rgba=".8 .2 .2 1"/>
+        <geom name="rail_b" type="box" pos="1.85 0.0 0.405" size="0.03 0.325 0.025" rgba=".8 .2 .2 1"/>
+      </worldbody>
+    </mujoco>"""
+    model = mujoco.MjModel.from_xml_string(xml)
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    renderer = mujoco.Renderer(model, height=h, width=w)
+    try:
+        renderer.enable_depth_rendering()
+        renderer.update_scene(data, camera="cam")
+        depth = renderer.render().copy()
+        renderer.disable_depth_rendering()
+    finally:
+        renderer.close()
+
+    fy = (0.5 * h) / math.tan(math.radians(fovy * 0.5))
+    K = np.array([[fy, 0.0, 0.5 * (w - 1)], [0.0, fy, 0.5 * (h - 1)], [0.0, 0.0, 1.0]], dtype=np.float64)
+    cam_T = np.eye(4, dtype=np.float64)
+    cam_T[:3, :3] = data.cam_xmat[0].reshape(3, 3) @ np.diag([1.0, -1.0, -1.0])
+    cam_T[:3, 3] = data.cam_xpos[0]
+
+    # Project the hollow frame's front face at x=1.82m into 2D bbox pixels.
+    corners = np.array([[1.82, dy, dz] for dy in (-0.325, 0.325) for dz in (0.38, 1.06)], dtype=np.float64)
+    cam_pts = (corners - cam_T[:3, 3]) @ cam_T[:3, :3]
+    uv = (cam_pts @ K.T)[:, :2] / cam_pts[:, 2:3]
+    bbox = [int(uv[:, 0].min()), int(uv[:, 1].min()), int(uv[:, 0].max()), int(uv[:, 1].max())]
+
+    true_xyz = (1.82, 0.0, 0.72)
+    naive_center = query_pixel_depth(0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3]), depth, K, cam_T)
+    roi_med_m = float(np.median(depth[bbox[1] : bbox[3], bbox[0] : bbox[2]]))
+    naive_xyz = naive_center.get("world_xyz") or [0.0, 0.0, 0.0]
+    naive_err_m = math.dist(naive_xyz, true_xyz) if naive_center.get("ok") else 99.0
+
+    grounded = bbox_to_map_coords(bbox, depth, K, cam_T, label="hollow_frame", standoff_m=0.85, robot_xy=(0.0, 0.0))
+    fg_xyz = grounded.get("map_xyz") or [0.0, 0.0, 0.0]
+    fg_err_m = math.dist(fg_xyz, true_xyz) if grounded.get("ok") else 99.0
+    standoff_dist = math.hypot(fg_xyz[0] - grounded["goal_xy"][0], fg_xyz[1] - grounded["goal_xy"][1]) if grounded.get("ok") else 0.0
+
+    passed = (
+        bool(grounded.get("ok"))
+        and naive_err_m >= 4.0
+        and roi_med_m >= 6.0
+        and fg_err_m <= 0.25
+        and abs(standoff_dist - 0.85) <= 0.05
+    )
+    return {
+        "name": "A7_ObjectToMap_foreground_grounding",
+        "before": {
+            "naive_center_depth_m": naive_center.get("depth_m"),
+            "naive_median_depth_m": round(roi_med_m, 3),
+            "naive_error_m": round(naive_err_m, 3),
+        },
+        "after": {
+            "grounded_map_xyz": grounded.get("map_xyz"),
+            "fg_depth_m": grounded.get("depth_m"),
+            "fg_error_m": round(fg_err_m, 3),
+            "foreground_pixels": grounded.get("foreground_pixels"),
+            "valid_pixels": grounded.get("valid_pixels"),
+            "goal_xy": grounded.get("goal_xy"),
+            "confidence": grounded.get("confidence"),
+        },
+        "passed": bool(passed),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=ROOT / "build" / "frontier_2026_ablation.json")
@@ -307,6 +386,7 @@ def main() -> int:
             _ablation_metacognition(),
             _ablation_agentic_pixel(renderer, model, data),
             _ablation_gsmem(renderer, model, data),
+            _ablation_object_grounding(),
         ]
     finally:
         renderer.close()

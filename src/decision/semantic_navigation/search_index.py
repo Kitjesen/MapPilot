@@ -684,6 +684,8 @@ def rank_memory_frontiers(
     anchors: Sequence[tuple[float, float]] = (),
     room_priors: Sequence[float] = (),
     search_since_ts: float | None = None,
+    taboo_penalties: Sequence[float] = (),
+    freshness_bonuses: Sequence[float] = (),
 ) -> list[dict[str, Any]]:
     """Build memory hints, support priors, and score candidate frontiers uniformly."""
     hints: list[MemorySiteHint] = []
@@ -743,4 +745,6 @@ def rank_memory_frontiers(
         anchor_positions=anchors,
         absent_support_positions=absent_supports,
         room_priors=room_priors,
+        taboo_penalties=taboo_penalties,
+        freshness_bonuses=freshness_bonuses,
     )
