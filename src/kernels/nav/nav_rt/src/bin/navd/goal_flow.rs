@@ -22,31 +22,71 @@ impl NavdRuntime {
         true
     }
 
+    fn resolve_snapped_grid_start(
+        &mut self,
+        pos: [f64; 3],
+        yaw: f64,
+        snapped: Option<[f64; 3]>,
+    ) -> [f64; 3] {
+        match snapped {
+            Some(s) if s != pos => {
+                let clear_3d = self.scene.with_grid_view(pos, yaw, &self.geofence, false, |v| {
+                    v.is_none_or(|g| g.pose_clear(pos, yaw))
+                });
+                if clear_3d {
+                    s
+                } else {
+                    pos
+                }
+            }
+            Some(s) => s,
+            None => pos,
+        }
+    }
+
     // The direct 3D mode has no execution-grid producer. A rejected grid plan
     // must not silently switch either a preview or an actual goal to that mode.
     pub(super) fn live_grid_path(
-        &self,
+        &mut self,
         mono_s: f64,
         start: [f64; 3],
         target: [f64; 3],
     ) -> Option<Result<Vec<[f64; 3]>, String>> {
-        let (grid, at) = self.exec_grid.as_ref()?;
-        if mono_s - at > self.cfg.segment_map_max_age_s {
-            return Some(Err("execution_grid_stale".into()));
-        }
-        // Let long-range mapless goals outside the rolling 12 m window fall through to 3D local detour.
-        if let Ok(view) = ExecutionGrid::new(grid, self.cfg.segment_risk_resume) {
-            if !view.contains(target[0], target[1]) {
-                return None;
+        let (target_in_grid, snapped) = {
+            let (grid, at) = self.exec_grid.as_ref()?;
+            if mono_s - at > self.cfg.segment_map_max_age_s {
+                return Some(Err("execution_grid_stale".into()));
             }
+            // Let long-range mapless goals outside the rolling 12 m window fall through to 3D local detour.
+            match ExecutionGrid::new(grid, self.cfg.segment_risk_resume) {
+                Ok(view) => (
+                    view.contains(target[0], target[1]),
+                    view.snap_free_near(start, 4),
+                ),
+                Err(_) => (true, None),
+            }
+        };
+        if !target_in_grid {
+            return None;
         }
-        Some(plan_execution_segment(
+        let yaw = self.pose.map(|(_, y)| y).unwrap_or(0.0);
+        let eff_start = self.resolve_snapped_grid_start(start, yaw, snapped);
+        let (grid, _) = self.exec_grid.as_ref()?;
+        let mut res = plan_execution_segment(
             grid,
-            start,
+            eff_start,
             [target[0], target[1]],
             self.cfg.segment_risk_resume,
             45.0,
-        ))
+        );
+        if let Ok(ref mut pts) = res {
+            if let Some(first) = pts.first() {
+                if (first[0] - start[0]).hypot(first[1] - start[1]) > 0.05 {
+                    pts.insert(0, start);
+                }
+            }
+        }
+        Some(res)
     }
 
     // Only goals admitted on a rolling grid are bound to its lifetime.
@@ -100,7 +140,7 @@ impl NavdRuntime {
                 0
             };
             if path.is_empty() || !view.path_clear(pos, &path[next..]) {
-                let snapped = view.snap_free_near(pos, 2);
+                let snapped = view.snap_free_near(pos, 4);
                 let goal_xyz = self.active_goal.as_ref().map(|g| g.goal_xyz);
                 (true, snapped, goal_xyz)
             } else {
@@ -110,20 +150,7 @@ impl NavdRuntime {
         if !need_reroute {
             return Ok(None);
         }
-        let eff_start = match snapped {
-            Some(s) if s != pos => {
-                let clear_3d = self.scene.with_grid_view(pos, yaw, &self.geofence, false, |v| {
-                    v.is_none_or(|g| g.pose_clear(pos, yaw))
-                });
-                if clear_3d {
-                    s
-                } else {
-                    pos
-                }
-            }
-            Some(s) => s,
-            None => pos,
-        };
+        let eff_start = self.resolve_snapped_grid_start(pos, yaw, snapped);
         if let (Some((grid, _)), Some(goal_xyz)) = (self.exec_grid.as_ref(), goal_xyz) {
             for limit in [self.cfg.segment_risk_resume, self.cfg.segment_risk_stop] {
                 if let Ok(rerouted) = plan_execution_segment(
@@ -882,23 +909,10 @@ impl NavdRuntime {
                 .last()
                 .copied()
                 .ok_or_else(|| stale("segment_path_missing"))?;
-            let snapped = view.snap_free_near(pos, 2);
+            let snapped = view.snap_free_near(pos, 4);
             (target, snapped)
         };
-        let eff_start = match snapped {
-            Some(s) if s != pos => {
-                let clear_3d = self.scene.with_grid_view(pos, yaw, &self.geofence, false, |v| {
-                    v.is_none_or(|g| g.pose_clear(pos, yaw))
-                });
-                if clear_3d {
-                    s
-                } else {
-                    pos
-                }
-            }
-            Some(s) => s,
-            None => pos,
-        };
+        let eff_start = self.resolve_snapped_grid_start(pos, yaw, snapped);
         let Some((grid, _)) = self.exec_grid.as_ref() else {
             return Err(stale("execution_grid_missing"));
         };

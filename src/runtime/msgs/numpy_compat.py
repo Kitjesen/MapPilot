@@ -53,18 +53,14 @@ def numpy_import_is_safe() -> bool:
 
 @lru_cache(maxsize=1)
 def _probe_numpy() -> bool:
-    # Only Windows needs crash isolation (CPython 3.13 wheel / broken DLLs).
+    # Only Windows needs crash isolation for broken NumPy wheels or DLLs.
     # On POSIX/Linux, avoid spawning a child interpreter during module import.
     if sys.platform != "win32":
         return importlib.util.find_spec("numpy") is not None
-    # NumPy's Windows CPython 3.13 wheel can pass a child-process probe and
-    # still crash the parent while initializing its dtype registry.
-    if sys.version_info >= (3, 13):
-        return False
 
     try:
         completed = subprocess.run(
-            [sys.executable, "-c", "import numpy"],
+            [sys.executable, "-c", "import numpy; numpy.dtype([('x', '<f4')])"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=10,

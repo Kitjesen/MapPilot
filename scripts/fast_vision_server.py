@@ -7,6 +7,7 @@ import base64
 import json
 import logging
 import math
+import os
 import re
 import socket
 import sys
@@ -135,6 +136,21 @@ _CATEGORY_TERMS: tuple[tuple[tuple[str, ...], str, tuple[str, ...]], ...] = (
     (("卡车", "货车", "delivery truck", "truck"), "delivery truck", ("delivery truck", "truck")),
     (("汽车", "轿车", "parked car", "car"), "parked car", ("car", "vehicle")),
     (("机器", "设备", "machine", "equipment"), "industrial machine", ("machine", "cabinet")),
+    (("急救箱", "医药箱", "医疗箱", "first aid", "first aid kit", "medical kit"), "first aid kit", ("first aid kit", "medical box", "white box")),
+    (("安全锥", "路锥", "交通锥", "锥桶", "traffic cone", "safety cone", "cone"), "traffic cone", ("traffic cone", "orange cone", "cone")),
+    (("双肩包", "背包", "书包", "backpack", "rucksack"), "backpack", ("backpack", "bag")),
+    (("安全帽", "头盔", "hard hat", "safety helmet", "helmet"), "hard hat", ("hard hat", "yellow helmet", "helmet")),
+    (("绕线盘", "电缆盘", "接线盘", "cable reel", "cable drum", "extension reel"), "cable reel", ("cable reel", "cable spool", "reel")),
+    (("小心地滑", "警示牌", "地滑牌", "wet floor sign", "warning sign"), "wet floor sign", ("wet floor sign", "yellow sign", "warning sign")),
+    (("咖啡车", "咖啡机", "coffee cart", "coffee machine", "espresso machine"), "coffee cart", ("coffee cart", "coffee machine", "cart")),
+    (("工具箱", "金属工具箱", "tool chest", "toolbox"), "tool chest", ("tool chest", "toolbox", "cabinet")),
+    (("工具车", "utility cart", "tool cart", "trolley"), "utility cart", ("utility cart", "cart", "trolley")),
+    (("手推车", "拉车", "hand truck", "dolly"), "hand truck", ("hand truck", "dolly", "cart")),
+    (("塑料箱", "周转箱", "整理箱", "plastic crate", "storage crate", "crate"), "plastic crate", ("plastic crate", "crate", "storage box")),
+    (("热水壶", "电热水壶", "electric kettle", "kettle"), "electric kettle", ("electric kettle", "kettle")),
+    (("笔记本", "笔记本电脑", "laptop", "notebook computer"), "laptop", ("laptop", "computer")),
+    (("垃圾桶", "废纸篓", "waste bin", "trash can", "garbage bin"), "waste bin", ("trash can", "waste bin", "bin")),
+    (("挂钟", "时钟", "wall clock", "clock"), "wall clock", ("wall clock", "clock")),
 )
 
 _HUE_BUCKETS: tuple[tuple[str, tuple[tuple[int, int], ...]], ...] = (
@@ -277,6 +293,15 @@ _DISTRACTOR_NEGATIVES: dict[str, tuple[str, ...]] = {
     "toaster": ("a microwave oven", "a coffee maker", "a tissue box"),
     "shelving unit": ("a closed wooden wardrobe", "a bedroom dresser", "a dining table"),
     "mirror": ("a wall television screen", "a framed landscape painting", "a window"),
+    "first aid kit": ("an empty white wall", "a cardboard parcel box", "a desk monitor"),
+    "traffic cone": ("an orange chair", "a brown wooden table leg", "a potted plant"),
+    "backpack": ("an office chair", "a cardboard box", "a black sofa cushion"),
+    "hard hat": ("a yellow traffic cone", "a yellow safety sign", "a ceiling light"),
+    "cable reel": ("a round chair base", "a trash can", "a metal cabinet"),
+    "wet floor sign": ("an orange traffic cone", "a chair leg", "a bright floor reflection"),
+    "coffee cart": ("an office desk", "a tool chest", "a bookshelf"),
+    "tool chest": ("a kitchen counter", "an office pedestal cabinet", "a cardboard box"),
+    "hand truck": ("an office chair", "a glass door frame", "a potted plant"),
 }
 
 _ROOM_DESCRIPTIONS: tuple[tuple[str, str], ...] = (
@@ -295,6 +320,9 @@ _ROOM_DESCRIPTIONS: tuple[tuple[str, str], ...] = (
     ("machining_bay", "a photo of a CNC machining workshop"),
     ("workbench_area", "a photo of a factory workbench area"),
     ("exterior_yard", "a photo of an outdoor industrial yard"),
+    ("showroom", "a photo of a robotics showroom with displays and robot exhibits"),
+    ("lobby", "a photo of a corporate office lobby reception with sofas and turnstiles"),
+    ("corridor", "a photo of a wide glass-walled office corridor"),
 )
 
 _RESIDENTIAL_ROOMS: frozenset[str] = frozenset({
@@ -376,6 +404,27 @@ _CAMPUS_LANDMARK_CLASSES: tuple[str, ...] = (
     "refrigerator",
     "vending machine",
     "fire extinguisher",
+    "doorway",
+)
+
+_OFFICE_3000M2_LANDMARK_CLASSES: tuple[str, ...] = (
+    "reception desk",
+    "sofa",
+    "armchair",
+    "desk",
+    "office chair",
+    "conference table",
+    "glass door",
+    "turnstile",
+    "potted plant",
+    "bookshelf",
+    "coffee machine",
+    "server rack",
+    "printer",
+    "fire extinguisher",
+    "traffic cone",
+    "tool cart",
+    "trash can",
     "doorway",
 )
 
@@ -679,6 +728,19 @@ def _siglip_verify_match(score: float, rel_prob: float, margin: float, sig_prob:
     )
 
 
+def _clip_subbox_match(mode: str, score: float, rel_prob: float, margin: float) -> bool:
+    """Apply mode-specific CLIP ViT-B-32 thresholds for close-up sub-box verification."""
+    if mode == "center_zoom":
+        return score >= 0.290 and rel_prob >= 0.90 and margin >= 0.030
+    if mode == "small_center_low_yw":
+        return score >= 0.285 and rel_prob >= 0.88 and margin >= 0.025
+    if mode == "low_yw_large":
+        return score >= 0.282 and rel_prob >= 0.85 and margin >= 0.022
+    if mode == "small_center":
+        return score >= 0.278 and rel_prob >= 0.82 and margin >= 0.018
+    return score >= 0.278 and rel_prob >= 0.65 and margin >= 0.015
+
+
 def _is_centered_small_subbox(
     bx0: int,
     by0: int,
@@ -765,8 +827,13 @@ class FastVisionEngine:
         t0 = time.monotonic()
         mode = str(clip_model or "auto").strip().lower()
         self._is_siglip = False
+        offline = os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in {"1", "true", "yes"}
+        siglip_snap_dir = Path.home() / ".cache" / "huggingface" / "hub" / "models--timm--ViT-B-16-SigLIP2" / "snapshots"
+        has_siglip_local = any(siglip_snap_dir.glob("*/open_clip_pytorch_model.bin")) if siglip_snap_dir.is_dir() else False
         if mode in ("auto", "siglip2"):
             try:
+                if mode == "auto" and offline and not has_siglip_local:
+                    raise RuntimeError("SigLIP2 weights not cached locally under HF_HUB_OFFLINE")
                 self._clip, _, self._preprocess = open_clip.create_model_and_transforms(
                     "ViT-B-16-SigLIP2",
                     pretrained="webli",
@@ -779,11 +846,27 @@ class FastVisionEngine:
                     raise
                 logger.warning("ViT-B-16-SigLIP2 unavailable offline (%s); falling back to ViT-B-32-quickgelu", exc)
         if not self._is_siglip:
-            self._clip, _, self._preprocess = open_clip.create_model_and_transforms(
-                "ViT-B-32-quickgelu",
-                pretrained="openai",
-                device=self._device,
-            )
+            cached_clip = Path.home() / ".cache" / "clip" / "ViT-B-32.pt"
+            use_cached_clip = cached_clip.is_file() and offline
+            try:
+                if use_cached_clip:
+                    raise RuntimeError("HF_HUB_OFFLINE enabled")
+                self._clip, _, self._preprocess = open_clip.create_model_and_transforms(
+                    "ViT-B-32-quickgelu",
+                    pretrained="openai",
+                    device=self._device,
+                )
+            except Exception as exc:
+                if not cached_clip.is_file():
+                    raise
+                if not use_cached_clip:
+                    logger.warning("OpenAI CLIP HF lookup unavailable (%s); loading cached %s", exc, cached_clip)
+                self._clip, _, self._preprocess = open_clip.create_model_and_transforms(
+                    "ViT-B-32-quickgelu",
+                    pretrained=str(cached_clip),
+                    device=self._device,
+                    weights_only=False,
+                )
             self._tokenizer = open_clip.get_tokenizer("ViT-B-32-quickgelu")
         self._clip.eval()
 
@@ -1819,7 +1902,7 @@ class FastVisionEngine:
         h, w = crop_bgr.shape[:2]
         color = _extract_color(instruction)
         col_ok, col_ratio = _verify_box_color(crop_bgr, (0, 0, w, h), color)
-        can_refine = self._is_siglip and min(w, h) >= 96
+        can_refine = min(w, h) >= 96
         if not col_ok:
             color_rejection = {
                 "verdict": "mismatch",
@@ -1836,6 +1919,7 @@ class FastVisionEngine:
                 return color_rejection
         sub_note = ""
         matched_sub_box: tuple[int, int, int, int] | None = None
+        score, rel_prob, margin, best_neg_idx, sig_prob = 0.0, 0.0, -1.0, 0, 0.0
         with self._lock:
             pos_prompts, neg_prompts, yw_classes, det_feats, _ = self._get_prompts_and_features(instruction)
             # A wide context crop can dilute the requested color. Only an independently
@@ -1864,87 +1948,99 @@ class FastVisionEngine:
                     feats, det_feats, len(pos_prompts)
                 )[0]
 
-            if self._is_siglip:
-                if not col_ok:
-                    verdict = "mismatch"
-                elif _siglip_verify_match(score, rel_prob, margin, sig_prob):
+            if not col_ok:
+                verdict = "mismatch"
+            elif self._is_siglip:
+                if _siglip_verify_match(score, rel_prob, margin, sig_prob):
                     verdict = "match"
                 elif rel_prob <= 0.25 and margin <= -0.015:
                     verdict = "mismatch"
                 else:
                     verdict = "uncertain"
+            elif score >= 0.278 and rel_prob >= 0.60 and margin >= 0.010:
+                verdict = "match"
+            elif rel_prob <= 0.25 and margin <= -0.02:
+                verdict = "mismatch"
+            else:
+                verdict = "uncertain"
 
-                if verdict != "match" and can_refine:
-                    orig_gpu = self._upload_bgr_gpu(crop_bgr) if (self._yw_graph is not None or self._clip_graphs) else None
-                    if self._yw_graph is not None and orig_gpu is not None:
-                        props, _lm = self._propose_regions_gpu(crop_bgr, orig_gpu, yw_classes, color=color)
-                    else:
-                        props, _lm = self._propose_regions(crop_bgr, yw_classes, color=color)
-                    area = float(max(1, w * h))
-                    fg_boxes: list[tuple[int, int, int, int, float, str]] = []
-                    for bx0, by0, bx1, by1, yw_conf, src in props:
-                        if src != "yw" or yw_conf < 0.04:
-                            continue
-                        if _is_border_clipped_sofa(pos_prompts, (bx0, by0, bx1, by1), w):
-                            continue
-                        bw_s, bh_s = bx1 - bx0, by1 - by0
-                        is_small = (bw_s * bh_s) / area < 0.04 and max(bw_s / max(1, w), bh_s / max(1, h)) < 0.22
-                        if is_small:
-                            if _is_centered_small_subbox(bx0, by0, bx1, by1, yw_conf, w, h):
-                                mode = "small_center"
-                            elif _is_centered_small_subbox(bx0, by0, bx1, by1, yw_conf, w, h, min_yw=0.04):
-                                mode = "small_center_low_yw"
-                            else:
-                                continue
-                        elif yw_conf < 0.18:
-                            mode = "low_yw_large"
+            if verdict != "match" and can_refine:
+                orig_gpu = self._upload_bgr_gpu(crop_bgr) if (self._yw_graph is not None or self._clip_graphs) else None
+                if self._yw_graph is not None and orig_gpu is not None:
+                    props, _lm = self._propose_regions_gpu(crop_bgr, orig_gpu, yw_classes, color=color)
+                else:
+                    props, _lm = self._propose_regions(crop_bgr, yw_classes, color=color)
+                area = float(max(1, w * h))
+                fg_boxes: list[tuple[int, int, int, int, float, str]] = []
+                for bx0, by0, bx1, by1, yw_conf, src in props:
+                    if src != "yw" or yw_conf < 0.04:
+                        continue
+                    if _is_border_clipped_sofa(pos_prompts, (bx0, by0, bx1, by1), w):
+                        continue
+                    bw_s, bh_s = bx1 - bx0, by1 - by0
+                    is_small = (bw_s * bh_s) / area < 0.04 and max(bw_s / max(1, w), bh_s / max(1, h)) < 0.22
+                    if is_small:
+                        if _is_centered_small_subbox(bx0, by0, bx1, by1, yw_conf, w, h):
+                            mode = "small_center"
+                        elif _is_centered_small_subbox(bx0, by0, bx1, by1, yw_conf, w, h, min_yw=0.04):
+                            mode = "small_center_low_yw"
                         else:
-                            mode = "regular"
-                        if not _verify_box_color(crop_bgr, (bx0, by0, bx1, by1), color)[0]:
                             continue
-                        fg_boxes.append((bx0, by0, bx1, by1, yw_conf, mode))
-                    fg_boxes = fg_boxes[:7]
-                    if col_ok and min(w, h) >= 160 and not any(b[4] >= 0.35 for b in fg_boxes):
-                        zoom_scales = (0.55, 0.38) if min(w, h) >= 260 else (0.55,)
-                        for z_frac in zoom_scales:
-                            zw = max(64, int(round(w * z_frac)))
-                            zh = max(64, int(round(h * z_frac)))
-                            zx0 = (w - zw) // 2
-                            zy0 = (h - zh) // 2
-                            zx1 = zx0 + zw
-                            zy1 = zy0 + zh
-                            if _verify_box_color(crop_bgr, (zx0, zy0, zx1, zy1), color)[0]:
-                                fg_boxes.append((zx0, zy0, zx1, zy1, 0.0, "center_zoom"))
-                    if fg_boxes:
-                        sub_coords = [b[:4] for b in fg_boxes]
-                        if self._clip_graphs and orig_gpu is not None:
+                    elif yw_conf < 0.18:
+                        mode = "low_yw_large"
+                    else:
+                        mode = "regular"
+                    if not _verify_box_color(crop_bgr, (bx0, by0, bx1, by1), color)[0]:
+                        continue
+                    fg_boxes.append((bx0, by0, bx1, by1, yw_conf, mode))
+                fg_boxes = fg_boxes[:7]
+                if col_ok and min(w, h) >= 160 and not any(b[4] >= 0.35 for b in fg_boxes):
+                    zoom_scales = (0.55, 0.38) if min(w, h) >= 260 else (0.55,)
+                    for z_frac in zoom_scales:
+                        zw = max(64, int(round(w * z_frac)))
+                        zh = max(64, int(round(h * z_frac)))
+                        zx0 = (w - zw) // 2
+                        zy0 = (h - zh) // 2
+                        zx1 = zx0 + zw
+                        zy1 = zy0 + zh
+                        if _verify_box_color(crop_bgr, (zx0, zy0, zx1, zy1), color)[0]:
+                            fg_boxes.append((zx0, zy0, zx1, zy1, 0.0, "center_zoom"))
+                if fg_boxes:
+                    sub_coords = [b[:4] for b in fg_boxes]
+                    if self._clip_graphs and orig_gpu is not None:
+                        if self._is_siglip:
                             sub_feats = self._encode_gpu_crops(self._gpu_padded_crops(orig_gpu, sub_coords, scale=1.18))
                         else:
-                            sub_feats = self._encode_padded_cpu(crop_bgr, sub_coords, scale=1.18)
-                        sub_scored = self._score_features(sub_feats, det_feats, len(pos_prompts))
-                        best_sub: tuple[float, tuple[float, float, float, int, float], tuple[int, int, int, int]] | None = None
-                        for (x0, y0, x1, y1, yw_conf, mode), sc in zip(fg_boxes, sub_scored):
-                            s_sc, s_prob, s_mar, _s_neg, s_sig = sc
-                            if not _siglip_subbox_match(mode, s_sc, s_prob, s_mar, s_sig):
-                                continue
-                            rank = s_sig + 0.5 * s_prob + 4.0 * s_mar + 0.3 * yw_conf
-                            if best_sub is None or rank > best_sub[0]:
-                                best_sub = (rank, sc, (x0, y0, x1, y1))
-                        if best_sub is not None:
-                            score, rel_prob, margin, best_neg_idx, sig_prob = best_sub[1]
-                            matched_sub_box = best_sub[2]
-                            verdict = "match"
-                            sub_note = "(sub)"
-                    if not col_ok and matched_sub_box is None:
-                        color_rejection["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
-                        return color_rejection
-            else:
-                if score >= 0.278 and rel_prob >= 0.60 and margin >= 0.010:
-                    verdict = "match"
-                elif rel_prob <= 0.25 and margin <= -0.02:
-                    verdict = "mismatch"
-                else:
-                    verdict = "uncertain"
+                            sub_feats = self._fuse_multiscale_feats(
+                                self._encode_gpu_crops(self._gpu_multiscale_crops(orig_gpu, sub_coords))
+                            )
+                    elif self._is_siglip:
+                        sub_feats = self._encode_padded_cpu(crop_bgr, sub_coords, scale=1.18)
+                    else:
+                        sub_feats = self._encode_multiscale_cpu(crop_bgr, sub_coords)
+                    sub_scored = self._score_features(sub_feats, det_feats, len(pos_prompts))
+                    best_sub: tuple[float, tuple[float, float, float, int, float], tuple[int, int, int, int]] | None = None
+                    for (x0, y0, x1, y1, yw_conf, mode), sc in zip(fg_boxes, sub_scored):
+                        s_sc, s_prob, s_mar, _s_neg, s_sig = sc
+                        matched = (
+                            _siglip_subbox_match(mode, s_sc, s_prob, s_mar, s_sig)
+                            if self._is_siglip
+                            else _clip_subbox_match(mode, s_sc, s_prob, s_mar)
+                        )
+                        if not matched:
+                            continue
+                        base_rank = s_sig if self._is_siglip else s_sc
+                        rank = base_rank + 0.5 * s_prob + 4.0 * s_mar + 0.3 * yw_conf
+                        if best_sub is None or rank > best_sub[0]:
+                            best_sub = (rank, sc, (x0, y0, x1, y1))
+                    if best_sub is not None:
+                        score, rel_prob, margin, best_neg_idx, sig_prob = best_sub[1]
+                        matched_sub_box = best_sub[2]
+                        verdict = "match"
+                        sub_note = "(sub)"
+                if not col_ok and matched_sub_box is None:
+                    color_rejection["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+                    return color_rejection
         sig_note = f" sig={sig_prob:.3f}" if self._is_siglip else ""
         return {
             "verdict": verdict,
@@ -2099,7 +2195,7 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18765)
     parser.add_argument("--weights", type=Path, default=None)
-    parser.add_argument("--landmark-profile", choices=("indoor", "industrial", "campus"), default="indoor")
+    parser.add_argument("--landmark-profile", choices=("indoor", "industrial", "campus", "office_floor"), default="indoor")
     parser.add_argument("--clip-model", choices=("auto", "siglip2", "clip"), default="auto")
     args = parser.parse_args()
 
@@ -2108,6 +2204,7 @@ def main() -> None:
         "indoor": _LANDMARK_CLASSES,
         "industrial": _INDUSTRIAL_LANDMARK_CLASSES,
         "campus": _CAMPUS_LANDMARK_CLASSES,
+        "office_floor": _OFFICE_3000M2_LANDMARK_CLASSES,
     }
     landmark_classes = profile_map[args.landmark_profile]
     engine = FastVisionEngine(

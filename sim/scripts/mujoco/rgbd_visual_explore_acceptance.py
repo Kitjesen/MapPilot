@@ -89,12 +89,64 @@ _TARGET_PRESETS: dict[str, tuple[tuple[str, tuple[float, float], tuple[float, fl
     ),
 }
 
+_OFFICE_3000M2_LAYOUT_PATH = (
+    native.ROOT / "sim/packages/worlds/office_floor_3000m2/layout_metadata.json"
+)
+_OFFICE_CAT_HALF_EXTENTS: dict[str, float] = {
+    "traffic_cone": 0.30,
+    "wet_floor_sign": 0.32,
+    "first_aid_kit": 0.28,
+    "backpack": 0.32,
+    "hard_hat": 0.28,
+    "cable_reel": 0.30,
+    "fire_extinguisher": 0.28,
+    "coffee_cart": 0.65,
+    "tool_chest": 0.50,
+    "tool_cart": 0.55,
+    "hand_truck": 0.45,
+    "plastic_crate": 0.35,
+    "kettle": 0.28,
+    "laptop": 0.30,
+    "waste_bin": 0.30,
+}
+
+
+def _load_office_3000m2_metadata() -> dict[str, Any]:
+    if not _OFFICE_3000M2_LAYOUT_PATH.is_file():
+        return {}
+    return json.loads(_OFFICE_3000M2_LAYOUT_PATH.read_text(encoding="utf-8"))
+
+
+def _office_3000m2_target_presets() -> dict[str, tuple[tuple[str, tuple[float, float], tuple[float, float]], ...]]:
+    meta = _load_office_3000m2_metadata()
+    by_cat: dict[str, list[tuple[str, tuple[float, float], tuple[float, float]]]] = {}
+    for obj in meta.get("searchable_objects") or []:
+        cat = str(obj.get("category") or "").strip()
+        if cat not in _OFFICE_CAT_HALF_EXTENTS:
+            continue
+        xyz = obj.get("xyz") or [0.0, 0.0, 0.0]
+        half = _OFFICE_CAT_HALF_EXTENTS[cat]
+        cx, cy = float(xyz[0]), float(xyz[1])
+        by_cat.setdefault(f"office_{cat}", []).append(
+            (str(obj.get("id") or cat), (cx - half, cy - half), (cx + half, cy + half))
+        )
+    return {k: tuple(v) for k, v in by_cat.items()}
+
+
+_TARGET_PRESETS.update(_office_3000m2_target_presets())
+
 _COMPOUND_PRESETS: dict[str, tuple[str, ...]] = {
     "compound_cart_rack": ("red_tool_cart", "storage_rack"),
     "compound_office_lab": ("blue_sofa", "cmm_machine"),
     "compound_cart_forklift": ("red_tool_cart", "forklift"),
     "compound_server_charger": ("server_rack", "charging_station"),
     "compound_vending_sofa_rack": ("vending_machine", "blue_sofa", "storage_rack"),
+    "office_cone_sign": ("office_traffic_cone", "office_wet_floor_sign"),
+    "office_backpack_fire_ext": ("office_backpack", "office_fire_extinguisher"),
+    "office_cone_backpack": ("office_traffic_cone", "office_backpack"),
+    "office_cone_firstaid": ("office_traffic_cone", "office_first_aid_kit"),
+    "office_hardhat_toolchest": ("office_hard_hat", "office_tool_chest"),
+    "office_cone_backpack_firstaid": ("office_traffic_cone", "office_backpack", "office_first_aid_kit"),
 }
 
 ALL_TARGET_PRESETS = (*_TARGET_PRESETS, *_COMPOUND_PRESETS)
@@ -158,7 +210,31 @@ def _nearest_surface_dist(
     return best_d, best_name
 
 
-def assess(phase_dir: Path, *, target_preset: str = "orange_container") -> dict:
+def _office_room_metrics(eval_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    meta = _load_office_3000m2_metadata()
+    rooms = dict(meta.get("rooms") or {})
+    visited: list[str] = []
+    for r in eval_rows:
+        rx, ry = float(r["x"]), float(r["y"])
+        for room_id, spec in rooms.items():
+            x0, y0, x1, y1 = spec["bounds_xy"]
+            if x0 <= rx <= x1 and y0 <= ry <= y1 and room_id not in visited:
+                visited.append(room_id)
+    path_m = sum(
+        math.hypot(float(b["x"]) - float(a["x"]), float(b["y"]) - float(a["y"]))
+        for a, b in zip(eval_rows, eval_rows[1:])
+    )
+    return {
+        "rooms_visited": visited,
+        "rooms_visited_zh": [str(rooms[rid].get("label_zh") or rid) for rid in visited],
+        "rooms_visited_count": len(visited),
+        "rooms_total": len(rooms),
+        "room_coverage_ratio": round(len(visited) / float(max(1, len(rooms))), 3),
+        "path_length_m": round(path_m, 2),
+    }
+
+
+def assess(phase_dir: Path, *, target_preset: str = "orange_container", world_preset: str = "") -> dict:
     report = json.loads((phase_dir / "rgbd-explore-report.json").read_text(encoding="utf-8"))
     rows = [json.loads(line) for line in (phase_dir / "motion.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     driving = [r for r in rows if r.get("driving")]
@@ -243,6 +319,8 @@ def assess(phase_dir: Path, *, target_preset: str = "orange_container") -> dict:
     }
     if subgoal_results:
         out["subgoals"] = subgoal_results
+    if world_preset == "office_floor_3000m2":
+        out["office_exploration"] = _office_room_metrics(eval_rows)
     return out
 
 
@@ -251,11 +329,14 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument(
         "--world-preset",
-        choices=("industrial_park", "factory_workshop", "factory_workshop_v3"),
+        choices=("industrial_park", "factory_workshop", "factory_workshop_v3", "office_floor_3000m2"),
         default="industrial_park",
     )
     parser.add_argument("--instruction", default="找到橙色集装箱")
     parser.add_argument("--target-preset", choices=ALL_TARGET_PRESETS, default="orange_container")
+    parser.add_argument("--map-dir", default="")
+    parser.add_argument("--use-saved-map", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--preflight-only", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--vlm-backend", default="kimi")
     parser.add_argument("--vlm-model", default="")
     parser.add_argument("--depth-noise", choices=DEPTH_NOISE_PROFILES, default="none")
@@ -275,7 +356,13 @@ def main() -> int:
     args = parser.parse_args()
 
     is_campus = args.world_preset in {"factory_workshop", "factory_workshop_v3"}
-    default_start = "61.0,20.0,0.60,1.5708" if is_campus else "3.0,4.0,0.6,0.0"
+    is_office = args.world_preset == "office_floor_3000m2"
+    if is_campus:
+        default_start = "61.0,20.0,0.60,1.5708"
+    elif is_office:
+        default_start = "4.0,4.5,0.48,0.7854"
+    else:
+        default_start = "3.0,4.0,0.6,0.0"
     start_raw = str(args.start or "").strip() or default_start
     start_vals = [float(v.strip()) for v in start_raw.split(",") if v.strip()]
     if len(start_vals) != 4:
@@ -287,24 +374,42 @@ def main() -> int:
 
     manifest = native._load_manifest(native.ROOT / "config/acceptance/mujoco/rgbd_goal.json")
     manifest.pop("asset_builder", None)
-    if is_campus:
-        if args.world_preset == "factory_workshop_v3":
+    if is_campus or is_office:
+        if args.world_preset == "office_floor_3000m2":
+            manifest["world"] = "sim/packages/worlds/office_floor_3000m2/physics/office_floor_3000m2.xml"
+            default_map = native.ROOT / "artifacts/mujoco_saved_map_plan_gate/20261218_v3/same_source_map"
+        elif args.world_preset == "factory_workshop_v3":
             manifest["world"] = "sim/packages/worlds/factory_workshop/3.0.0/physics/campus.xml"
-            manifest["map_dir"] = str(Path.home() / "data/lingtu/maps/factory_workshop_v3")
+            default_map = Path.home() / "data/lingtu/maps/factory_workshop_v3"
         else:
             manifest["world"] = "sim/packages/worlds/factory_workshop/2.0.0/physics/campus.xml"
-            manifest["map_dir"] = str(Path.home() / "data/lingtu/maps/factory_workshop_v2")
+            default_map = Path.home() / "data/lingtu/maps/factory_workshop_v2"
+        manifest["map_dir"] = str(Path(args.map_dir).expanduser().resolve()) if args.map_dir else str(default_map)
         manifest.setdefault("sensor_runtime", {})["mid360_samples_per_frame"] = 1200
         manifest.setdefault("thresholds", {})["startup_timeout_s"] = 120.0
-        manifest.setdefault("runtime_tolerances", {})["sim_hardware_realtime_factor"] = 0.25
-        manifest.setdefault("planner_constraints", {}).update({
+        manifest.setdefault("runtime_tolerances", {}).update({
+            "sim_hardware_realtime_factor": 0.25,
+            "segment_map_max_age_s": 1.5,
+        })
+        planner_updates: dict[str, Any] = {
             "obstacle_clearance_radius_cells": 3,
             "obstacle_clearance_weight": 3.0,
-        })
+        }
+        if is_office:
+            planner_updates.update({
+                "support_height_m": 0.45,
+                "support_height_tolerance_m": 0.14,
+                "lowest_traversable_only": False,
+            })
+        manifest.setdefault("planner_constraints", {}).update(planner_updates)
         manifest.setdefault("video", {})["camera_preset"] = "follow"
     else:
-        manifest["map_dir"] = str(Path.home() / "data/lingtu/maps/industrial_park_tracking")
-    manifest["mapless"] = True
+        manifest["map_dir"] = (
+            str(Path(args.map_dir).expanduser().resolve())
+            if args.map_dir
+            else str(Path.home() / "data/lingtu/maps/industrial_park_tracking")
+        )
+    manifest["mapless"] = not bool(args.use_saved_map)
     manifest["traversability_runtime"] = {"radius": 12.0}
     manifest["start"] = [sx, sy, sz, syaw]
     manifest["goal"] = [sx, sy, max(0.45, sz - 0.05), syaw]
@@ -360,7 +465,9 @@ def main() -> int:
             }
             fv_env["PYTHONPATH"] = str(native.ROOT)
             fv_env.setdefault("HF_HUB_OFFLINE", "1")
-            if args.world_preset == "factory_workshop_v3":
+            if args.world_preset == "office_floor_3000m2":
+                landmark_profile = "office_floor"
+            elif args.world_preset == "factory_workshop_v3":
                 landmark_profile = "campus"
             elif args.world_preset == "factory_workshop":
                 landmark_profile = "industrial"
@@ -403,7 +510,8 @@ def main() -> int:
                 "nav", "sim", robot="doso/thunder_v4", local_planner="scan", env_config={"backend": "mujoco"}
             )
         except ValueError as exc:
-            if "direct process artifact does not exist" not in str(exc):
+            err_msg = str(exc)
+            if "direct process artifact does not exist" not in err_msg and "invalid route contract" not in err_msg:
                 raise
             robot_cfg = yaml.safe_load(
                 (native.ROOT / "config/robots/doso/thunder_v4/robot.yaml").read_text(encoding="utf-8")
@@ -427,14 +535,14 @@ def main() -> int:
                 mode="motion",
                 build_helper=False,
                 prepare_assets=False,
-                preflight_only=False,
+                preflight_only=bool(args.preflight_only),
                 domain_id=227,
                 validated_run_plan=plan,
                 run_plan_verified=False,
                 record_video=bool(args.record_video),
                 video_width=1280,
                 video_height=720,
-                video_fps=4 if is_campus else 8,
+                video_fps=4 if (is_campus or is_office) else 8,
                 video_lidar_points=480,
             )
         )
@@ -447,9 +555,12 @@ def main() -> int:
                 fast_proc.kill()
         if fast_log_fh is not None:
             fast_log_fh.close()
+    if args.preflight_only:
+        print(json.dumps({"ok": bool(report["ok"]), "preflight": report.get("preflight"), "blockers": report.get("blockers", [])}, indent=2, ensure_ascii=False))
+        return 0 if report["ok"] else 1
     phase_dir = out / "native" / "motion"
     phase = report.get("phases", {}).get("motion", {})
-    explore_eval = assess(phase_dir, target_preset=args.target_preset)
+    explore_eval = assess(phase_dir, target_preset=args.target_preset, world_preset=args.world_preset)
     storyboard = _build_storyboard(phase_dir, out / "visual-explore-storyboard.png")
     result = {
         "ok": bool(report["ok"] and explore_eval["ok"]),

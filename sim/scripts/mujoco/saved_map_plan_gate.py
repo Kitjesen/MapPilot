@@ -2405,7 +2405,7 @@ def planner_constraint_overrides(args: argparse.Namespace) -> dict[str, Any]:
         overrides["body_clearance_below_m"] = 0.18
         overrides["body_clearance_above_m"] = 0.30
         overrides["lowest_traversable_only"] = False
-    elif getattr(args, "scene_preset", "") == "nav_3d_course":
+    elif getattr(args, "scene_preset", "") in {"nav_3d_course", "office_floor_3000m2"}:
         # The course has a ramp and a raised landing. Keep it on the surface
         # graph so the gate does not silently fall back to XYZ A*.
         overrides["ground_support"] = True

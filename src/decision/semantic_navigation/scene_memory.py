@@ -148,6 +148,17 @@ _TARGET_ROOM_AFFINITY: dict[str, dict[str, float]] = {
     "shipping container": {"exterior_yard": 0.25, "warehouse_racks": 0.06, "workbench_area": -0.18, "machining_bay": -0.20},
     "truck": {"exterior_yard": 0.25, "loading_dock": 0.12, "warehouse_racks": -0.20, "machining_bay": -0.22, "workbench_area": -0.22},
     "car": {"exterior_yard": 0.25, "warehouse_racks": -0.20, "machining_bay": -0.22, "workbench_area": -0.22},
+    "first aid kit": {"kitchen": 0.18, "workbench_area": 0.18, "office": 0.14},
+    "traffic cone": {"kitchen": 0.14, "workbench_area": 0.16, "office": 0.10, "loading_dock": 0.16},
+    "backpack": {"office": 0.20, "living_room": 0.16, "kitchen": 0.10},
+    "hard hat": {"workbench_area": 0.22, "machining_bay": 0.14, "loading_dock": 0.12},
+    "cable reel": {"electrical_room": 0.22, "workbench_area": 0.20, "loading_dock": 0.10},
+    "wet floor sign": {"kitchen": 0.18, "office": 0.12, "loading_dock": 0.10},
+    "coffee cart": {"kitchen": 0.24, "office": 0.12},
+    "tool chest": {"workbench_area": 0.24, "machining_bay": 0.16, "electrical_room": 0.10},
+    "hand truck": {"loading_dock": 0.24, "office": 0.10, "workbench_area": 0.12},
+    "plastic crate": {"loading_dock": 0.20, "workbench_area": 0.18, "warehouse_racks": 0.16},
+    "electric kettle": {"kitchen": 0.24, "office": 0.12},
 }
 
 _TARGET_SYNONYMS: tuple[tuple[tuple[str, ...], str], ...] = (
@@ -196,6 +207,21 @@ _TARGET_SYNONYMS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("delivery truck", "truck", "卡车", "货车"), "truck"),
     (("cardboard box", "box", "箱子", "纸箱"), "box"),
     (("parked car", "car", "汽车", "轿车"), "car"),
+    (("first aid kit", "first aid", "medical kit", "急救箱", "医药箱", "医疗箱"), "first aid kit"),
+    (("traffic cone", "safety cone", "安全锥", "路锥", "交通锥", "锥桶"), "traffic cone"),
+    (("backpack", "rucksack", "双肩包", "背包", "书包"), "backpack"),
+    (("hard hat", "safety helmet", "安全帽", "头盔"), "hard hat"),
+    (("cable reel", "cable drum", "extension reel", "绕线盘", "电缆盘", "接线盘"), "cable reel"),
+    (("wet floor sign", "warning sign", "小心地滑", "地滑牌", "警示牌"), "wet floor sign"),
+    (("coffee cart", "coffee machine", "espresso machine", "咖啡车", "咖啡机"), "coffee cart"),
+    (("tool chest", "toolbox", "金属工具箱", "工具箱"), "tool chest"),
+    (("utility cart", "tool cart", "工具车", "推车"), "tool cart"),
+    (("hand truck", "dolly", "手推车", "拉车"), "hand truck"),
+    (("plastic crate", "storage crate", "塑料箱", "周转箱", "整理箱"), "plastic crate"),
+    (("electric kettle", "kettle", "电热水壶", "热水壶"), "electric kettle"),
+    (("laptop", "notebook computer", "笔记本电脑", "笔记本"), "laptop"),
+    (("waste bin", "trash can", "garbage bin", "垃圾桶", "废纸篓"), "waste bin"),
+    (("wall clock", "挂钟", "时钟"), "wall clock"),
 )
 
 

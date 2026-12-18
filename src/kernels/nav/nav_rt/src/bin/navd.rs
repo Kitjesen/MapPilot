@@ -4714,13 +4714,6 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             last_global_path_repub = Instant::now();
         }
 
-        if let Some(ref writer) = status_writer {
-            if status_dirty || last_status.elapsed() >= status_period {
-                writer.publish(rt.build_status_json());
-                last_status = Instant::now();
-            }
-        }
-
         let elapsed = loop_start.elapsed();
         let overrun_ms = elapsed
             .checked_sub(tick_period)
@@ -4747,6 +4740,13 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                     rt.loop_period_history.pop_front();
                 }
                 rt.loop_period_history.push_back(period_s * 1000.0);
+            }
+        }
+
+        if let Some(ref writer) = status_writer {
+            if status_dirty || last_status.elapsed() >= status_period {
+                writer.publish(rt.build_status_json());
+                last_status = Instant::now();
             }
         }
 
@@ -7897,5 +7897,86 @@ mod tests {
         assert!(res.is_ok(), "single goal start failed: {res:?}");
         assert_eq!(rt.waypoint_mission.as_ref().unwrap().state, enums::WaypointMissionState::CANCELLED);
         assert_eq!(rt.waypoint_mission.as_ref().unwrap().reason, "superseded_by_new_goal");
+    }
+
+    #[test]
+    fn live_grid_path_snaps_blindspot_only_when_3d_clear() {
+        let mut cfg = NavdConfig::default();
+        cfg.obstacle_voxel_size_m = 0.05;
+        cfg.collision_cylinder_radius_m = 0.25;
+        cfg.collision_cylinder_offset_m = 0.19;
+        cfg.collision_clearance_below_m = 0.10;
+        cfg.collision_clearance_above_m = 0.24;
+        cfg.octo_options.support_height_m = 0.45;
+        let mut rt = NavdRuntime::new(cfg);
+
+        // Floor cloud with clean clearance around origin (0, 0, 0.45).
+        let mut pts = Vec::new();
+        for ix in -40..=60 {
+            for iy in -20..=20 {
+                pts.push([ix as f32 * 0.05, iy as f32 * 0.05, 0.0]);
+            }
+        }
+        let now_mono = rt.start_instant.elapsed().as_secs_f64();
+        push_test_cloud(&mut rt.scene, [0.0, 0.0, 0.45], &pts, now_mono);
+        rt.pose = Some(([0.0, 0.0, 0.45], 0.0));
+
+        // 24x24 rolling ExecutionGrid centered at (-2.4, -2.4), res=0.20m, with unknown (-1)
+        // in the 0.6m blind circle directly around (0, 0) and free (0) outside it.
+        let w = 24u32;
+        let h = 24u32;
+        let res = 0.20f32;
+        let mut occ = vec![0u8; (w * h) as usize];
+        for r in 0..h {
+            for c in 0..w {
+                let wx = -2.4 + (c as f64 + 0.5) * f64::from(res);
+                let wy = -2.4 + (r as f64 + 0.5) * f64::from(res);
+                if wx.hypot(wy) <= 0.6 {
+                    occ[(r * w + c) as usize] = u8::MAX;
+                }
+            }
+        }
+        rt.exec_grid = Some((
+            msg::ExplorationExecutionGrid {
+                header: msg::Header { frame_id: "map".into(), ..Default::default() },
+                info: msg::MapMetaData {
+                    width: w,
+                    height: h,
+                    resolution: res,
+                    origin: msg::Pose {
+                        position: msg::Point { x: -2.4, y: -2.4, z: 0.0 },
+                        orientation: msg::Quaternion { w: 1.0, ..Default::default() },
+                    },
+                    ..Default::default()
+                },
+                occupancy: occ,
+                terrain_cost: vec![0; (w * h) as usize],
+                terrain_risk_ready: true,
+                live: true,
+                ..Default::default()
+            },
+            now_mono,
+        ));
+
+        let ok_pts = rt
+            .live_grid_path(now_mono + 0.05, [0.0, 0.0, 0.45], [1.8, 0.0, 0.45])
+            .expect("target inside grid")
+            .expect("3D-clear start in blind spot must snap to surrounding free cell");
+        assert!(ok_pts.len() >= 2);
+        assert!((ok_pts[0][0] - 0.0).abs() < 1e-6);
+
+        // Inject a solid 3D obstacle cluster directly inside the start collision cylinder -> must reject.
+        for xi in 3..=5 {
+            for yi in -2..=2 {
+                for zi in 6..=12 {
+                    pts.push([xi as f32 * 0.05, yi as f32 * 0.05, zi as f32 * 0.05]);
+                }
+            }
+        }
+        push_test_cloud(&mut rt.scene, [0.0, 0.0, 0.45], &pts, now_mono + 0.06);
+        let blocked = rt
+            .live_grid_path(now_mono + 0.07, [0.0, 0.0, 0.45], [1.8, 0.0, 0.45])
+            .expect("target inside grid");
+        assert_eq!(blocked.unwrap_err(), "segment_start_not_traversable");
     }
 }

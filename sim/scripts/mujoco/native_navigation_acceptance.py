@@ -3560,6 +3560,11 @@ def _run_phase(
         str(float(runtime_tolerances.get("localization_health_max_age_s") or 0.5)),
         "--terrain-map-max-age-s",
         str(float(runtime_tolerances.get("terrain_map_max_age_s") or 0.5)),
+        *(
+            ["--segment-map-max-age-s", str(float(runtime_tolerances["segment_map_max_age_s"]))]
+            if "segment_map_max_age_s" in runtime_tolerances
+            else []
+        ),
         "--cloud-pose-max-gap-s",
         str(float(runtime_tolerances.get("cloud_pose_max_gap_s") or 0.2)),
         "--input-future-tolerance-s",
