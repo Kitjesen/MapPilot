@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json as _json
 import logging
 import math
@@ -10,6 +11,13 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
+from decision.semantic_navigation.agentic_harness import (
+    camera_pose_from_robot,
+    pixel_to_nav_goal,
+)
+from decision.semantic_navigation.agentic_harness import (
+    query_pixel_depth as _query_pixel_depth,
+)
 from decision.semantic_navigation.scene_memory import OnlineSceneMemory
 from decision.semantic_navigation.world_interface import WorldInterface
 from decision.vision.vlm_scene import encode_image_b64
@@ -194,6 +202,47 @@ WORLD_INTERFACE_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_pixel_depth",
+            "description": (
+                "Query calibrated metric depth and world 3D coordinates at image pixel (u, v) "
+                "from the latest live RGB-D frame."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "u": {"type": "number", "description": "Horizontal pixel coordinate in live image."},
+                    "v": {"type": "number", "description": "Vertical pixel coordinate in live image."},
+                },
+                "required": ["u", "v"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "point_to_navigate",
+            "description": (
+                "Unproject live RGB-D pixel (u, v) into a collision-buffered 3D waypoint and "
+                "dispatch it to the owned navd navigator."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "u": {"type": "number", "description": "Target horizontal pixel coordinate."},
+                    "v": {"type": "number", "description": "Target vertical pixel coordinate."},
+                    "standoff_m": {
+                        "type": "number",
+                        "description": "Stop standoff distance in meters before the pointed surface (default 0.85).",
+                    },
+                    "reason": {"type": "string", "description": "Optional short reason for choosing this anchor."},
+                },
+                "required": ["u", "v"],
+            },
+        },
+    },
 ]
 
 
@@ -294,12 +343,22 @@ class AgentWorldToolAdapter:
                 rej = f" rej={','.join(vn.rejected_branches[-2:])}" if vn.rejected_branches else ""
                 v_parts.append(f"N{vn.node_id}@{vn.room}({vn.x:.1f},{vn.y:.1f})v{vn.visits}{rej}")
             lines.append("[VISITED_NODES] " + "; ".join(v_parts))
+        events = mem.query_events(limit=2) if hasattr(mem, "query_events") else []
+        if events:
+            ev_s = "; ".join(f"{e['kind']}@{e['place_id']}({e['surprise_score']:.1f})" for e in events)
+            lines.append(f"[SURPRISE_EVENTS] {ev_s}")
+        meta = getattr(self._agent, "_metacognition", None)
+        if meta is not None and callable(getattr(meta, "active_taboo_zones", None)):
+            taboos = meta.active_taboo_zones()
+            if taboos:
+                t_s = "; ".join(f"{t.kind}@({t.center_xy[0]:.1f},{t.center_xy[1]:.1f})" for t in taboos[:3])
+                lines.append(f"[TABOO_ZONES] {t_s}")
         ledger = getattr(run, "clause_ledger", None)
         if ledger is not None:
             lines.append("[CLAUSE_LEDGER] " + ledger.compact_block(max_chars=200))
         return {
             "map_revision": mem.revision,
-            "block": "\n".join(lines)[:560],
+            "block": "\n".join(lines)[:680],
         }
 
     def drain_visual_artifacts(self) -> list[dict[str, Any]]:
@@ -359,6 +418,32 @@ class AgentWorldToolAdapter:
         except Exception as exc:
             logger.debug("inspect_view vision sub-query failed: %s", exc)
             return ""
+
+    def _current_depth_and_k(self) -> tuple[np.ndarray | None, np.ndarray | None]:
+        depth = getattr(self._agent, "_observation_depth", None)
+        if depth is None:
+            backends = getattr(self._agent, "_backends", None)
+            if backends is not None:
+                depth = getattr(backends, "depth", None) or getattr(backends, "latest_depth", None)
+        if depth is None:
+            return None, None
+        d_arr = np.asarray(depth, dtype=np.float32)
+        if d_arr.ndim < 2 or d_arr.size == 0:
+            return None, None
+        k = getattr(self._agent, "_camera_intrinsics", None)
+        if k is None:
+            k = getattr(self._agent, "_K", None)
+        if k is not None:
+            k_arr = np.asarray(k, dtype=np.float64)
+            if k_arr.shape == (3, 3):
+                return d_arr, k_arr
+        h, w = d_arr.shape[:2]
+        f = (0.5 * float(w)) / math.tan(math.radians(30.0))
+        k_default = np.array(
+            [[f, 0.0, 0.5 * float(w - 1)], [0.0, f, 0.5 * float(h - 1)], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        return d_arr, k_default
 
     def handlers(
         self,
@@ -508,6 +593,61 @@ class AgentWorldToolAdapter:
             )
             return _json.dumps(res, ensure_ascii=False)
 
+        async def query_pixel_depth(u: float, v: float) -> str:
+            depth_arr, k_arr = self._current_depth_and_k()
+            if depth_arr is None or k_arr is None:
+                return _json.dumps({"ok": False, "error": "depth_unavailable"}, ensure_ascii=False)
+            cam_T = camera_pose_from_robot(self._current_pose())
+            res = _query_pixel_depth(u, v, depth_arr, k_arr, cam_T)
+            return _json.dumps(res, ensure_ascii=False)
+
+        async def point_to_navigate(
+            u: float,
+            v: float,
+            standoff_m: float = 0.85,
+            reason: str = "",
+        ) -> str:
+            depth_arr, k_arr = self._current_depth_and_k()
+            if depth_arr is None or k_arr is None:
+                return _json.dumps({"ok": False, "error": "depth_unavailable"}, ensure_ascii=False)
+            pose = self._current_pose()
+            if hasattr(pose, "x") and hasattr(pose, "y"):
+                rx, ry = float(pose.x), float(pose.y)
+                rz = float(getattr(pose, "z", 0.0) or 0.0)
+            else:
+                rx, ry = float(pose[0]), float(pose[1])
+                rz = float(pose[2]) if len(pose) > 2 else 0.0
+            cam_T = camera_pose_from_robot(pose)
+            res = pixel_to_nav_goal(
+                u,
+                v,
+                depth_arr,
+                k_arr,
+                cam_T,
+                robot_xy=(rx, ry),
+                standoff_m=float(standoff_m or 0.85),
+            )
+            if not res.get("ok"):
+                return _json.dumps(res, ensure_ascii=False)
+            gx, gy = float(res["goal_xy"][0]), float(res["goal_xy"][1])
+            gz = float(res.get("goal_z", rz))
+            maybe = navigate_fn(
+                x=gx,
+                y=gy,
+                z=gz,
+                yaw_deg=math.degrees(float(res.get("goal_yaw", 0.0))),
+            )
+            nav_res = await maybe if inspect.isawaitable(maybe) else maybe
+            if isinstance(nav_res, str):
+                try:
+                    nav_res = _json.loads(nav_res)
+                except ValueError:
+                    pass
+            res["navigation"] = nav_res
+            if reason.strip():
+                res["reason"] = reason.strip()
+            return _json.dumps(res, ensure_ascii=False)
+
         return {
             "query_world_map": query_world_map,
             "render_topdown_map": render_topdown_map,
@@ -515,4 +655,6 @@ class AgentWorldToolAdapter:
             "select_topdown_point": select_topdown_point,
             "backtrack_to_node": backtrack_to_node,
             "update_clause_state": update_clause_state,
+            "query_pixel_depth": query_pixel_depth,
+            "point_to_navigate": point_to_navigate,
         }

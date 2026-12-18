@@ -85,6 +85,9 @@ from memory.spatial.identity import (
 )
 from memory.spatial.place_forest import SemanticPlaceForest, _canonical_room, _room_terms
 from memory.spatial.relations import LocatedEntity, TemporalRelationGraph
+from memory.spatial.retrospective_prior import RetrospectivePrevalenceField
+from memory.spatial.spatial_recollection import LocalSplatMemory
+from memory.spatial.surprise_memory import SurpriseEventGate
 from memory.spatial.visibility import DepthView, Surface
 from memory.storage.temporal_store import encode_jpeg, thumbnail_crop
 from runtime.msgs.geometry import PoseStamped
@@ -130,6 +133,10 @@ class OnlineSceneMemory:
         self._persisted_relations: list[dict[str, Any]] = []
         self._places = SemanticPlaceForest()
         self._prototypes = SitePrototypeBank()
+        self._prevalence = RetrospectivePrevalenceField()
+        self._surprise = SurpriseEventGate()
+        self._splats = LocalSplatMemory()
+        self._last_zone_id = ""
         self._site_events_cache: tuple[tuple[int, int, str], dict[str, list[SiteEvent]]] | None = None
         self._current_node_id: int | None = None
         self._left_path_index: int = 0
@@ -205,6 +212,10 @@ class OnlineSceneMemory:
         self._persisted_relations.clear()
         self._places.clear()
         self._prototypes.clear()
+        self._prevalence.clear()
+        self._surprise.clear()
+        self._splats.clear()
+        self._last_zone_id = ""
         self._site_events_cache = None
         self._current_node_id = None
         self._left_path_index = 0
@@ -674,16 +685,22 @@ class OnlineSceneMemory:
                 self._places.clear()
                 self._persisted_relations.clear()
                 self._prototypes.clear()
+                self._prevalence.clear()
+                self._surprise.clear()
+                self._splats.clear()
+                self._last_zone_id = ""
                 if map_id and epoch > 0:
                     self._places.load_rows(self._history.store.load_places(map_id, epoch))
                     self._persisted_relations = self._history.store.load_relations(map_id, epoch)
                     self._prototypes.load_rows(self._history.store.load_prototypes(map_id, epoch))
+                    self._prevalence.load_rows(self._history.store.load_zone_observations(map_id, epoch))
+                    self._surprise.load_rows(self._history.store.load_episodic_events(map_id, epoch))
                 self._restore_history(self._history.store.site_history(map_id, epoch))
                 if getattr(self._vectors, "image_model", ""):
                     self._history.index_history(map_id, epoch, self._vectors)
                 for view in self._snapshots:
                     self._store_view(view)
-                    self._persist_snapshot_derived(view)
+                    self._persist_snapshot_derived(view, record_2026=False)
         return cleared
 
     def observe_landmark(self, label: str, xyz: tuple[float, float, float], conf: float = 0.5) -> None:
@@ -897,6 +914,9 @@ class OnlineSceneMemory:
         source_generation: int = 0,
         changed: bool = False,
         keep_full: bool = True,
+        depth: np.ndarray | None = None,
+        K: np.ndarray | None = None,
+        cam_to_world: np.ndarray | None = None,
     ) -> ViewSnapshot | None:
         """Retain a pose-anchored view thumbnail (plus high-res copy for newest views)."""
         if bgr is None:
@@ -940,7 +960,14 @@ class OnlineSceneMemory:
                         self._relations_tail_clock = None
                         self._relations_tail_id = ""
                     self._store_view(last)
-                    self._persist_snapshot_derived(last)
+                    merged_frame = bgr.to_bgr().data if isinstance(bgr, Image) else bgr
+                    self._persist_snapshot_derived(
+                        last,
+                        bgr=merged_frame,
+                        depth=depth,
+                        K=K,
+                        cam_to_world=cam_to_world,
+                    )
                     self._revision += 1
                 return last
             ang_delta = abs(math.atan2(math.sin(ryaw - last.yaw), math.cos(ryaw - last.yaw)))
@@ -981,7 +1008,7 @@ class OnlineSceneMemory:
             snap.visit = self._snapshots[-1].visit
             self._support_tail = snap
             return None
-        self._retain_view(snap, index)
+        self._retain_view(snap, index, bgr=frame, depth=depth, K=K, cam_to_world=cam_to_world)
         return snap
 
     def finish_visit(self) -> None:
@@ -995,7 +1022,16 @@ class OnlineSceneMemory:
             self._snapshot_seq += 1
             snap.snapshot_id = f"snap_{self._snapshot_seq:02d}"
 
-    def _retain_view(self, snap: ViewSnapshot, index: int) -> None:
+    def _retain_view(
+        self,
+        snap: ViewSnapshot,
+        index: int,
+        *,
+        bgr: np.ndarray | None = None,
+        depth: np.ndarray | None = None,
+        K: np.ndarray | None = None,
+        cam_to_world: np.ndarray | None = None,
+    ) -> None:
         self._name_view(snap)
         appending_tail = index == len(self._snapshots)
         self._snapshots.insert(index, snap)
@@ -1047,7 +1083,7 @@ class OnlineSceneMemory:
             self._relations_tail_clock = (snap.ts, snap.sequence)
         else:
             self._relations_dirty = True
-        self._persist_snapshot_derived(snap)
+        self._persist_snapshot_derived(snap, bgr=bgr, depth=depth, K=K, cam_to_world=cam_to_world)
 
     def _update_prototypes(self, snap: ViewSnapshot) -> list[dict[str, Any]]:
         updated: list[dict[str, Any]] = []
@@ -1075,17 +1111,62 @@ class OnlineSceneMemory:
                 updated.append(proto.to_row())
         return updated
 
-    def _persist_snapshot_derived(self, snap: ViewSnapshot) -> None:
-        """Persist updated place forest nodes, relations, and multi-view prototypes asynchronously."""
+    def _zone_key_for_pose(self, x: float, y: float, room_lbl: str) -> str:
+        """Find nearest existing zone around (x, y) or construct a stable zone bucket key."""
+        best_id = ""
+        best_d = 5.0
+        px, py = float(x), float(y)
+        for node in self._places._nodes.values():
+            d = math.hypot(node.center_xy[0] - px, node.center_xy[1] - py)
+            if d <= best_d:
+                best_d = d
+                best_id = node.place_id
+        if best_id:
+            return best_id
+        if room_lbl and room_lbl != "unknown":
+            return f"zone:{room_lbl}"
+        return f"zone:grid:{int(round(px / 4.0))}_{int(round(py / 4.0))}"
+
+    def _nearest_observed_zone(self, x: float, y: float, *, max_dist_m: float = 6.0) -> str:
+        best_id = ""
+        best_d = float(max_dist_m)
+        px, py = float(x), float(y)
+        for node in self._places._nodes.values():
+            d = math.hypot(node.center_xy[0] - px, node.center_xy[1] - py)
+            if d <= best_d and self._prevalence.has_zone_observations(node.place_id):
+                best_d = d
+                best_id = node.place_id
+        if best_id:
+            return best_id
+        room, _ = self.infer_zone_room(px, py, radius_m=3.0)
+        for zid in (f"zone:{room}", f"zone:grid:{int(round(px / 4.0))}_{int(round(py / 4.0))}"):
+            if self._prevalence.has_zone_observations(zid):
+                return zid
+        return ""
+
+    def _persist_snapshot_derived(
+        self,
+        snap: ViewSnapshot,
+        *,
+        bgr: np.ndarray | None = None,
+        depth: np.ndarray | None = None,
+        K: np.ndarray | None = None,
+        cam_to_world: np.ndarray | None = None,
+        record_2026: bool = True,
+    ) -> None:
+        """Update place forest, ECROM prevalence, surprise gate, surfels, and persist asynchronously."""
         updated_protos = self._update_prototypes(snap)
-        if not self._map_context:
-            return
-        _, map_id, epoch = self._map_context
-        if not map_id or epoch <= 0:
-            return
-        if updated_protos and self._history is not None:
-            self._history.save_prototypes(map_id, epoch, updated_protos)
         room_lbl = snap.room if snap.room != "unknown" else self.infer_zone_room(snap.x, snap.y, radius_m=3.0)[0]
+        cleared_labels = tuple(
+            dict.fromkeys(
+                str(r.get("label") or str(r.get("site") or "").rpartition(":")[0].replace("_", " ")).strip().lower()
+                for r in snap.reviews
+                if r.get("state") in {"clear", "appearance_changed"} and (r.get("label") or r.get("site"))
+            )
+        )
+
+        place = None
+        pids: list[str] = []
         if room_lbl != "unknown" or snap.labels:
             prev_zone_id = self._places._last_zone_id
             place = self._places.upsert_zone(
@@ -1095,11 +1176,67 @@ class OnlineSceneMemory:
                 ts=snap.ts,
                 snapshot_id=snap.snapshot_id,
             )
-            if self._history is not None:
-                pids = [place.place_id]
-                if prev_zone_id and prev_zone_id != place.place_id and prev_zone_id in self._places._nodes:
-                    pids.append(prev_zone_id)
+            if cleared_labels:
+                self._places.reconcile_visit(place.place_id, snap.labels, ts=snap.ts, cleared_labels=cleared_labels)
+            pids = [place.place_id]
+            if prev_zone_id and prev_zone_id != place.place_id and prev_zone_id in self._places._nodes:
+                pids.append(prev_zone_id)
+
+        zone_id = place.place_id if place is not None else self._zone_key_for_pose(snap.x, snap.y, room_lbl)
+        self._last_zone_id = zone_id
+        zone_rows: list[dict[str, Any]] = []
+        new_event = None
+        if record_2026:
+            eff_ts = float(snap.ts or time.time())
+            zone_rows = self._prevalence.record_observation(
+                zone_id,
+                room_lbl,
+                snap.labels,
+                ts=eff_ts,
+                coverage=1.0,
+                cleared_labels=cleared_labels,
+            )
+            eff_bgr = bgr if bgr is not None else (snap.full_bgr if snap.full_bgr is not None else snap.bgr)
+            _, new_event = self._surprise.evaluate(
+                zone_id,
+                room_lbl,
+                bgr=eff_bgr,
+                depth=depth,
+                labels=snap.labels,
+                xyz=(snap.x, snap.y, snap.z),
+                ts=eff_ts,
+                snapshot_id=snap.snapshot_id,
+            )
+            if eff_bgr is not None and depth is not None and K is not None and cam_to_world is not None:
+                ingested = 0
+                for region in snap.regions:
+                    if region.site:
+                        self._splats.ingest_rgbd(
+                            region.site,
+                            eff_bgr,
+                            depth,
+                            K,
+                            cam_to_world,
+                            bbox_px=getattr(region, "bbox_px", None),
+                        )
+                        ingested += 1
+                if ingested == 0 and zone_id:
+                    self._splats.ingest_rgbd(zone_id, eff_bgr, depth, K, cam_to_world)
+
+        if not self._map_context:
+            return
+        _, map_id, epoch = self._map_context
+        if not map_id or epoch <= 0:
+            return
+        if self._history is not None:
+            if updated_protos:
+                self._history.save_prototypes(map_id, epoch, updated_protos)
+            if pids:
                 self._history.save_places(map_id, epoch, [self._places._nodes[p].to_row() for p in pids])
+            if zone_rows:
+                self._history.save_zone_observations(map_id, epoch, zone_rows)
+            if new_event is not None:
+                self._history.save_episodic_events(map_id, epoch, [new_event.to_row()])
         has_retract = any(r["state"] in {"clear", "appearance_changed"} for r in snap.reviews)
         if has_retract or len(snap.regions) >= 2:
             graph = self._relation_graph()
@@ -2705,33 +2842,140 @@ class OnlineSceneMemory:
             self._room_affinity_overrides.clear()
         self._room_affinity_overrides[key] = cleaned
 
+    def query_events(
+        self,
+        *,
+        place_id: str = "",
+        room_label: str = "",
+        since: float | None = None,
+        as_of: float | None = None,
+        min_surprise: float = 0.0,
+        limit: int = 12,
+    ) -> list[dict[str, Any]]:
+        """Query surprise-gated episodic events accumulated in memory."""
+        return [
+            ev.to_dict()
+            for ev in self._surprise.query_events(
+                place_id=place_id,
+                room_label=room_label,
+                since=since,
+                as_of=as_of,
+                min_surprise=min_surprise,
+                limit=limit,
+            )
+        ]
+
+    def zone_prevalence(
+        self,
+        zone_id: str,
+        query_concept: str,
+        *,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Inspect ECROM censored prevalence posterior for one zone and concept."""
+        eff_ts = float(now_ts if now_ts is not None else (self._snapshots[-1].ts if self._snapshots else time.time()))
+        return self._prevalence.predict_prevalence(zone_id, query_concept, now_ts=eff_ts)
+
+    def ingest_region_splats(
+        self,
+        site: str,
+        bgr: np.ndarray,
+        depth: np.ndarray,
+        K: np.ndarray,
+        cam_to_world: np.ndarray,
+        *,
+        bbox_px: tuple[int, int, int, int] | None = None,
+    ) -> int:
+        """Ingest RGB-D colored surfels for a site or zone into LocalSplatMemory."""
+        return self._splats.ingest_rgbd(site, bgr, depth, K, cam_to_world, bbox_px=bbox_px)
+
+    def recollect_site_view(
+        self,
+        site: str,
+        *,
+        target_xyz: tuple[float, float, float] | None = None,
+        azimuth_rad: float = 0.0,
+        elevation_rad: float = 0.32,
+        distance_m: float = 1.4,
+        size: tuple[int, int] = (320, 240),
+    ) -> tuple[np.ndarray | None, dict[str, Any]]:
+        """Render a novel-view recollection from stored colored surfels for a site."""
+        return self._splats.render_novel_view(
+            site,
+            target_xyz=target_xyz,
+            azimuth_rad=azimuth_rad,
+            elevation_rad=elevation_rad,
+            distance_m=distance_m,
+            size=size,
+        )
+
+    def _fuse_frontier_prior(
+        self,
+        x: float,
+        y: float,
+        instruction: str,
+        static_adj: float,
+        *,
+        now_ts: float | None = None,
+    ) -> float:
+        zone_id = self._nearest_observed_zone(x, y, max_dist_m=6.0)
+        if not zone_id:
+            return float(max(-0.25, min(0.35, static_adj)))
+        if now_ts is not None:
+            eff_ts = float(now_ts)
+        elif self._snapshots:
+            eff_ts = float(self._snapshots[-1].ts)
+        else:
+            eff_ts = max(
+                (float(z.get("last_obs_ts", 0.0)) for z in self._prevalence._zone_obs.values()),
+                default=0.0,
+            ) or time.time()
+        fused = self._prevalence.score_zone_delta(
+            zone_id,
+            instruction,
+            now_ts=eff_ts,
+            static_prior_delta=static_adj,
+        )
+        return float(max(-0.28, min(0.35, fused)))
+
     def frontier_room_prior(self, x: float, y: float, instruction: str) -> float:
         key = str(instruction or "").strip().lower()
         override = self._room_affinity_overrides.get(key)
         target_key = _match_target_key(key)
-        if override is None and target_key in _TARGET_ROOM_AFFINITY:
+        if override is None and target_key in _TARGET_ROOM_AFFINITY and self._nodes:
             core = self._active_rust_core()
             if core is not None:
-                return float(core.frontier_room_prior(float(x), float(y), str(instruction or "")))
+                static_adj = float(core.frontier_room_prior(float(x), float(y), str(instruction or "")))
+                return self._fuse_frontier_prior(x, y, instruction, static_adj)
         room, _ = self.infer_zone_room(x, y, radius_m=3.0)
+        if room == "unknown":
+            place = self._places.place_at(x, y)
+            if place is not None and place.room_label not in {"", "unknown"}:
+                room = place.room_label
         if override is not None:
             adj = float(override.get(room, 0.0)) if room != "unknown" else 0.0
         else:
             adj = self._room_prior_delta(room, instruction)
         if any(node.label == "doorway" and math.hypot(node.x - x, node.y - y) <= 2.4 for node in self._nodes):
             adj += 0.10
-        return float(max(-0.25, min(0.35, adj)))
+        return self._fuse_frontier_prior(x, y, instruction, adj)
 
     def frontier_room_priors(self, points_xy: Sequence[tuple[float, float]], instruction: str) -> list[float]:
         """Batch-evaluate frontier room priors for candidate XY coordinates."""
         pts = [(float(x), float(y)) for x, y in points_xy]
         key = str(instruction or "").strip().lower()
         target_key = _match_target_key(key)
-        if key not in self._room_affinity_overrides and target_key in _TARGET_ROOM_AFFINITY:
+        if key not in self._room_affinity_overrides and target_key in _TARGET_ROOM_AFFINITY and self._nodes:
             core = self._active_rust_core()
             if core is not None:
-                return [float(v) for v in core.frontier_room_priors_batch(pts, str(instruction or ""))]
-        if not self._nodes:
+                base = [float(v) for v in core.frontier_room_priors_batch(pts, str(instruction or ""))]
+                if not self._prevalence._zone_obs:
+                    return base
+                return [
+                    self._fuse_frontier_prior(px, py, instruction, val)
+                    for (px, py), val in zip(pts, base, strict=False)
+                ]
+        if not self._nodes and not self._prevalence._zone_obs and not self._places._nodes:
             return [0.0 for _ in pts]
         return [self.frontier_room_prior(x, y, instruction) for x, y in pts]
 

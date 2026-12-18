@@ -233,6 +233,24 @@ class TemporalMemoryModule(OdomTrackingMixin, Module, layer=3):
         except queue.Full:
             logger.warning("TemporalStore queue full, dropping prototype updates")
 
+    def save_zone_observations(self, map_id: str, epoch: int, rows: list[dict[str, Any]]) -> None:
+        """Queue persisted ECROM zone-concept observation updates asynchronously."""
+        if self.store is None or not rows:
+            return
+        try:
+            self._write_queue.put_nowait({"zone_obs": {"map_id": map_id, "epoch": epoch, "rows": rows}})
+        except queue.Full:
+            logger.warning("TemporalStore queue full, dropping zone observation updates")
+
+    def save_episodic_events(self, map_id: str, epoch: int, events: list[dict[str, Any]]) -> None:
+        """Queue persisted surprise-gated episodic event updates asynchronously."""
+        if self.store is None or not events:
+            return
+        try:
+            self._write_queue.put_nowait({"episodic_events": {"map_id": map_id, "epoch": epoch, "events": events}})
+        except queue.Full:
+            logger.warning("TemporalStore queue full, dropping episodic event updates")
+
     def _write_worker(self) -> None:
         """Background thread: drain the write queue into SQLite."""
         if self.store is None:
@@ -260,6 +278,10 @@ class TemporalMemoryModule(OdomTrackingMixin, Module, layer=3):
                             self.store.save_relations(**item["relations"])
                         elif "prototypes" in item:
                             self.store.save_prototypes(**item["prototypes"])
+                        elif "zone_obs" in item:
+                            self.store.save_zone_observations(**item["zone_obs"])
+                        elif "episodic_events" in item:
+                            self.store.save_episodic_events(**item["episodic_events"])
                         elif photos:
                             self.store.save_view(**item)
                             self._index_ready.set()

@@ -54,6 +54,20 @@ _TIMELINE_TERMS = (
     "when",
 )
 
+_ANOMALY_TERMS = (
+    "变化",
+    "异常",
+    "异动",
+    "发生",
+    "刚才",
+    "惊奇",
+    "change",
+    "anomaly",
+    "event",
+    "surprise",
+    "happened",
+)
+
 _OBJ_LABELS_ZH: dict[str, str] = {
     "cup": "杯子",
     "mug": "杯子",
@@ -464,9 +478,11 @@ class NarrationRouter:
             q = str(question or "").strip()
             q_low = q.lower()
             is_timeline = any(term in q_low for term in _TIMELINE_TERMS)
+            is_anomaly = any(term in q_low for term in _ANOMALY_TERMS)
             recall: dict[str, Any] = {"views": [], "evidence": []}
             places: list[dict[str, Any]] = []
             relations: list[dict[str, Any]] = []
+            events: list[dict[str, Any]] = []
             if memory is not None:
                 if callable(getattr(memory, "recall", None)):
                     try:
@@ -483,9 +499,26 @@ class NarrationRouter:
                         relations = list(recall.get("relations") or memory.query_relations(label=""))
                     except Exception:
                         relations = []
+                if callable(getattr(memory, "query_events", None)):
+                    try:
+                        events = list(memory.query_events(min_surprise=0.0, limit=3))
+                    except Exception:
+                        events = []
 
             evidence = list(recall.get("evidence") or ())
-            if evidence:
+            if is_anomaly and events:
+                top_ev = events[0]
+                loc = room_name_zh(str(top_ev.get("room_label") or "")) or str(top_ev.get("place_id") or "当前区域")
+                added = [str(x) for x in (top_ev.get("labels_added") or ())]
+                removed = [str(x) for x in (top_ev.get("labels_removed") or ())]
+                bits: list[str] = []
+                if added:
+                    bits.append("新增 " + "、".join(_object_name_zh(x) for x in added[:3]))
+                if removed:
+                    bits.append("消失 " + "、".join(_object_name_zh(x) for x in removed[:3]))
+                detail = "；".join(bits) if bits else str(top_ev.get("summary") or "画面分布发生明显变化")
+                answer = f"刚才在{loc}记录到一次场景变化（{detail}）。"
+            elif evidence:
                 row = evidence[0]
                 state = str(row.get("state") or "unknown")
                 lbl_zh = _object_name_zh(str(row.get("label") or ""))
@@ -515,6 +548,7 @@ class NarrationRouter:
             return {
                 "answer": answer,
                 "evidence": evidence,
+                "events": events,
                 "views": list(recall.get("views") or ()),
                 "places": places,
                 "relations": relations,
