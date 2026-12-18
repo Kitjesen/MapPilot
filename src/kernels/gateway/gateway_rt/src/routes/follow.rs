@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::response::Response;
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::http_util::{
-    json_response, parse_query_map, JsonBody, OptionalJsonBody,
+    caller_client_id, header_client_id, json_response, parse_query_map, JsonBody, OptionalJsonBody,
 };
 use crate::state::GatewayState;
 
@@ -43,6 +43,8 @@ pub struct FollowStopActiveRequest {
     pub reason: Option<String>,
     #[serde(default)]
     pub request_id: Option<String>,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -57,6 +59,8 @@ pub struct FollowTargetConfirmRequest {
     pub observation_sequence: u64,
     #[serde(default)]
     pub request_id: Option<String>,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -67,6 +71,8 @@ pub struct FollowTaskCancelRequest {
     pub reason: Option<String>,
     #[serde(default)]
     pub request_id: Option<String>,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
 }
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -118,9 +124,18 @@ pub async fn get_visual_servo_target(State(state): State<Arc<GatewayState>>) -> 
 
 pub async fn post_visual_servo(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     JsonBody(req): JsonBody<VisualServoRequest>,
 ) -> Response {
     let raw_mode = req.mode.as_deref().unwrap_or("status").trim().to_ascii_lowercase();
+    if raw_mode != "status" {
+        let body_client = Some(req.client_id.as_str())
+            .filter(|s| !s.trim().is_empty() && s.trim() != "unknown");
+        let caller = caller_client_id(body_client, &headers);
+        if let Err(resp) = state.check_control_lease(caller) {
+            return resp;
+        }
+    }
     match raw_mode.as_str() {
         "status" => json_response(StatusCode::OK, state.follow.status_json()),
         "find" => {
@@ -309,8 +324,14 @@ async fn handle_stop_servo(state: &Arc<GatewayState>, req: VisualServoRequest) -
 
 pub async fn post_follow_stop_active(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     OptionalJsonBody(req): OptionalJsonBody<FollowStopActiveRequest>,
 ) -> Response {
+    let caller = caller_client_id(req.client_id.as_deref(), &headers)
+        .or_else(|| header_client_id(&headers));
+    if let Err(resp) = state.check_control_lease(caller) {
+        return resp;
+    }
     let reason = req.reason.as_deref().unwrap_or("operator_cancel");
     let request_id = req.request_id.as_deref().unwrap_or("");
     stop_active_inner(&state, reason, request_id).await
@@ -391,9 +412,14 @@ pub async fn get_follow_selection(
 
 pub async fn post_follow_confirm(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     AxumPath(follow_task_id): AxumPath<String>,
     JsonBody(body): JsonBody<FollowTargetConfirmRequest>,
 ) -> Response {
+    let caller = caller_client_id(body.client_id.as_deref(), &headers);
+    if let Err(resp) = state.check_control_lease(caller) {
+        return resp;
+    }
     if let Some(ref body_id) = body.follow_task_id {
         if body_id != &follow_task_id {
             return json_response(
@@ -481,9 +507,14 @@ pub async fn post_follow_confirm(
 
 pub async fn post_follow_cancel(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     AxumPath(follow_task_id): AxumPath<String>,
     OptionalJsonBody(body): OptionalJsonBody<FollowTaskCancelRequest>,
 ) -> Response {
+    let caller = caller_client_id(body.client_id.as_deref(), &headers);
+    if let Err(resp) = state.check_control_lease(caller) {
+        return resp;
+    }
     let sess = body
         .product_session_id
         .as_deref()

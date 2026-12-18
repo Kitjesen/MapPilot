@@ -14,7 +14,54 @@ use serde::{Deserialize, Serialize};
 
 pub const WAYPOINT_CHECKPOINT_FILENAME: &str = "waypoint_checkpoint.json";
 pub const WAYPOINT_CHECKPOINT_SCHEMA_VERSION: &str = "lingtu.waypoint_checkpoint.v1";
+pub const WAYPOINT_RESUME_META_MARKER: &str = "|cp=";
 static CHECKPOINT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WaypointResumeMeta {
+    pub home_xyz: [f64; 3],
+    #[serde(default)]
+    pub home_yaw: Option<f64>,
+    #[serde(default)]
+    pub reverse_leg: bool,
+    #[serde(default)]
+    pub returning_home: bool,
+}
+
+pub fn encode_resume_checkpoint_reason(
+    base_reason: &str,
+    home_xyz: [f64; 3],
+    home_yaw: Option<f64>,
+    reverse_leg: bool,
+    returning_home: bool,
+) -> String {
+    let clean_base = base_reason
+        .split_once(WAYPOINT_RESUME_META_MARKER)
+        .map_or(base_reason, |(b, _)| b)
+        .trim();
+    let meta = WaypointResumeMeta {
+        home_xyz,
+        home_yaw: home_yaw.filter(|y| y.is_finite()),
+        reverse_leg,
+        returning_home,
+    };
+    let encoded = serde_json::to_string(&meta).unwrap_or_default();
+    if encoded.is_empty() {
+        clean_base.to_owned()
+    } else if clean_base.is_empty() {
+        format!("{WAYPOINT_RESUME_META_MARKER}{encoded}")
+    } else {
+        format!("{clean_base}{WAYPOINT_RESUME_META_MARKER}{encoded}")
+    }
+}
+
+pub fn parse_resume_checkpoint_reason(reason: &str) -> (String, Option<WaypointResumeMeta>) {
+    let Some((base, raw_meta)) = reason.split_once(WAYPOINT_RESUME_META_MARKER) else {
+        return (reason.trim().to_owned(), None);
+    };
+    let meta = serde_json::from_str::<WaypointResumeMeta>(raw_meta.trim()).ok();
+    (base.trim().to_owned(), meta)
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WaypointCheckpointItem {
@@ -503,6 +550,23 @@ impl WaypointMission {
             _ => req.loop_count, // 0 = infinite patrol
         };
 
+        let (clean_reason, resume_meta) = parse_resume_checkpoint_reason(&req.reason);
+        let (home_xyz, home_yaw, reverse_leg, returning_home) = match resume_meta {
+            Some(meta) => {
+                let h_xyz = if meta.home_xyz.iter().all(|v| v.is_finite()) {
+                    meta.home_xyz
+                } else {
+                    start_pose.0
+                };
+                let h_yaw = meta
+                    .home_yaw
+                    .filter(|y| y.is_finite())
+                    .or(Some(start_pose.1));
+                (h_xyz, h_yaw, meta.reverse_leg, meta.returning_home)
+            }
+            None => (start_pose.0, Some(start_pose.1), false, false),
+        };
+
         Ok(Self {
             task_id,
             state: enums::WaypointMissionState::PLANNING,
@@ -514,11 +578,11 @@ impl WaypointMission {
             default_radius_m,
             default_speed_mps,
             waypoints,
-            home_xyz: start_pose.0,
-            home_yaw: Some(start_pose.1),
+            home_xyz,
+            home_yaw,
             current_index: start_index,
-            reverse_leg: false,
-            returning_home: false,
+            reverse_leg,
+            returning_home,
             current_loop: 0,
             completed_waypoints: 0,
             skipped_waypoints: 0,
@@ -526,12 +590,31 @@ impl WaypointMission {
             reached_in_cycle: false,
             dwell_deadline_s: None,
             loop_wait_deadline_s: None,
-            reason: if start_index > 0 {
+            reason: if !clean_reason.is_empty() {
+                clean_reason
+            } else if start_index > 0 {
                 format!("resumed_from_checkpoint_{start_index}")
             } else {
                 "mission_started".to_owned()
             },
         })
+    }
+
+    pub fn restore_checkpoint_nav_state(
+        &mut self,
+        home_xyz: [f64; 3],
+        home_yaw: Option<f64>,
+        reverse_leg: bool,
+        returning_home: bool,
+    ) {
+        if home_xyz.iter().all(|v| v.is_finite()) {
+            self.home_xyz = home_xyz;
+        }
+        if let Some(y) = home_yaw.filter(|v| v.is_finite()) {
+            self.home_yaw = Some(y);
+        }
+        self.reverse_leg = reverse_leg;
+        self.returning_home = returning_home;
     }
 
     pub fn to_checkpoint(
@@ -1707,5 +1790,33 @@ mod tests {
         assert_eq!(resumed_start.build_next_chunk()[0].id, "c");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_checkpoint_preserves_home_and_leg_direction() {
+        let mut req = mk_req(
+            enums::WaypointLoopMode::PING_PONG,
+            2,
+            vec![
+                mk_wp("a", 1.0, 0.0, 3.5, false, 0.0),
+                mk_wp("b", 4.0, 0.0, 3.5, false, 0.0),
+                mk_wp("c", 7.0, 0.0, 3.5, false, 0.0),
+            ],
+        );
+        req.target_index = 1;
+        req.reason = encode_resume_checkpoint_reason(
+            "operator_resume_checkpoint",
+            [1.5, -2.0, 3.5],
+            Some(0.75),
+            true,
+            true,
+        );
+        let m =
+            WaypointMission::start_from_request(&req, ([9.0, 9.0, 0.0], -1.0), 0.35).unwrap();
+        assert_eq!(m.home_xyz, [1.5, -2.0, 3.5]);
+        assert_eq!(m.home_yaw, Some(0.75));
+        assert!(m.reverse_leg);
+        assert!(m.returning_home);
+        assert_eq!(m.reason, "operator_resume_checkpoint");
     }
 }

@@ -940,7 +940,20 @@ async fn maps_and_pois_crud_and_localization_rpc() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(reset["state"], "ODOMETRY");
 
-    // Delete map.
+    // Deleting the active map must be refused with 409; once deactivated, delete succeeds.
+    let (st, del_active) = http_json(
+        srv.addr,
+        Method::DELETE,
+        "/api/v1/maps/floor1_v2",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "del_active={del_active}");
+    assert_eq!(del_active["error"], "map_active");
+
+    let _ = fs::remove_file(srv._workspace.maps_dir.join("active_map.txt"));
+    srv.state.telemetry.write().map_runtime.active_map_id = None;
     let (st, del) = http_json(
         srv.addr,
         Method::DELETE,
@@ -7610,4 +7623,139 @@ async fn p1_10_waypoint_checkpoint_resume_auth_lease_and_disconnect_policies() {
         cont_action.is_none(),
         "continue policy must not interrupt mission on disconnect"
     );
+}
+
+#[tokio::test]
+async fn safety_bleeding_fixes_p1_05_p1_10_p1_11() {
+    // 1. P1-11 offline delete_map fallback must reject deleting active_map with 409 map_active.
+    let srv = spawn_server("safety_p1_offline", |_, ws| {
+        let dir_a = ws.maps_dir.join("active_site");
+        let dir_b = ws.maps_dir.join("other_site");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(dir_a.join("map.pcd"), "VERSION 0.7\n").unwrap();
+        fs::write(dir_b.join("map.pcd"), "VERSION 0.7\n").unwrap();
+        fs::write(ws.maps_dir.join("active_map.txt"), "active_site\n").unwrap();
+    })
+    .await;
+
+    let (st, del_active) = http_json(
+        srv.addr,
+        Method::DELETE,
+        "/api/v1/maps/active_site",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "body={del_active}");
+    assert_eq!(del_active["error"], "map_active");
+    assert!(srv._workspace.maps_dir.join("active_site").is_dir());
+
+    // 2. P1-10 resolved_odom_pose transforms odom-frame pose with map_odom_tf for
+    //    put_location(use_current_pose=true), resolve_goal_z, and agent robot_status.
+    {
+        let mut tel = srv.state.telemetry.write();
+        tel.odom.x = 1.0;
+        tel.odom.y = 2.0;
+        tel.odom.z = 0.25;
+        tel.odom.yaw = 0.0;
+        tel.odom.frame_id = "odom".to_owned();
+        tel.odom.updated_at = Some(std::time::Instant::now());
+        tel.localization.map_odom_tf = Some(json!({
+            "tx": 10.0,
+            "ty": 20.0,
+            "tz": 3.5,
+            "qx": 0.0,
+            "qy": 0.0,
+            "qz": 0.0,
+            "qw": 1.0,
+        }));
+    }
+    let (st, loc_resp) = http_json(
+        srv.addr,
+        Method::PUT,
+        "/api/v1/locations/lobby",
+        &[],
+        Some(json!({"use_current_pose": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "loc={loc_resp}");
+    assert!((loc_resp["location"]["x"].as_f64().unwrap() - 11.0).abs() < 1e-6);
+    assert!((loc_resp["location"]["y"].as_f64().unwrap() - 22.0).abs() < 1e-6);
+    assert!((loc_resp["location"]["z"].as_f64().unwrap() - 3.75).abs() < 1e-6);
+
+    let (st, goal_resp) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/goal",
+        &[],
+        Some(json!({"x": 12.0, "y": 23.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "goal={goal_resp}");
+    assert!((goal_resp["goal"]["z"].as_f64().unwrap() - 3.75).abs() < 1e-6);
+
+    // 3. P1-11 follow, localization write, and maps write/delete routes enforce control lease.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/lease",
+        &[],
+        Some(json!({"action": "acquire", "client_id": "owner-a", "ttl": 60})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let intruder = [("x-client-id", "intruder-b")];
+
+    for (method, path, body) in [
+        (Method::POST, "/api/v1/visual_servo", Some(json!({"mode": "find", "target": "person"}))),
+        (Method::POST, "/api/v1/follow/stop_active", Some(json!({}))),
+        (Method::POST, "/api/v1/follow/ft-1/confirm", Some(json!({"target_id": "t1"}))),
+        (Method::POST, "/api/v1/follow/ft-1/cancel", Some(json!({}))),
+        (Method::POST, "/api/v1/localization/relocalize", Some(json!({"mode": "global"}))),
+        (Method::POST, "/api/v1/localization/initial-pose", Some(json!({"x": 0.0, "y": 0.0}))),
+        (Method::POST, "/api/v1/localization/reset", Some(json!({}))),
+        (Method::POST, "/api/v1/localization/map-tracking", Some(json!({"enabled": true}))),
+        (Method::POST, "/api/v1/maps/other_site/rename", Some(json!({"new_name": "renamed"}))),
+        (Method::DELETE, "/api/v1/maps/other_site", None),
+        (Method::PUT, "/api/v1/maps/other_site/no_go", Some(json!({"region_id": "r1", "min": [0,0,0], "max": [1,1,1]}))),
+        (Method::DELETE, "/api/v1/maps/other_site/no_go/r1", None),
+    ] {
+        let (st, resp) = http_json(srv.addr, method.clone(), path, &intruder, body).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{method} {path} must reject non-lease holder: {resp}");
+        assert_eq!(resp["error"], "control_lease");
+    }
+
+    // 4. P1-05 live PUT /no_go forwards polygon and derived AABB + finite Z bounds.
+    let live_backend = ConfigurableTestBackend::new(true);
+    let (live_addr, _live_state, _live_ws, live_tx) =
+        spawn_custom_server("safety_p1_nogo_poly", live_backend.clone()).await;
+    *live_backend.mapd_result.lock().unwrap() = Ok(Some(json!({
+        "success": true,
+        "map_id": "hall",
+        "content_epoch": 5,
+    })));
+    let (st, poly_resp) = http_json(
+        live_addr,
+        Method::PUT,
+        "/api/v1/maps/hall/no_go",
+        &[],
+        Some(json!({
+            "expected_content_epoch": 4,
+            "region_id": "l-poly",
+            "min_z": 2.5,
+            "max_z": 5.0,
+            "polygon": [[0.0, 0.0], [4.0, 0.0], [4.0, 1.0], [1.0, 1.0], [1.0, 4.0], [0.0, 4.0]]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "poly={poly_resp}");
+    let queries = live_backend.mapd_queries.lock().unwrap();
+    assert_eq!(queries[0]["action"], "set_no_go_region");
+    assert_eq!(queries[0]["min_x"], 0.0);
+    assert_eq!(queries[0]["max_x"], 4.0);
+    assert_eq!(queries[0]["min_z"], 2.5);
+    assert_eq!(queries[0]["max_z"], 5.0);
+    assert_eq!(queries[0]["polygon"].as_array().unwrap().len(), 6);
+    let _ = live_tx.send(());
 }

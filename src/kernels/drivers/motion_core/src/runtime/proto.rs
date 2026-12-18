@@ -11,6 +11,7 @@ use std::time::Duration;
 use http::uri::PathAndQuery;
 use tokio_stream::Stream;
 use tonic::client::Grpc;
+use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status, Streaming};
 use tonic_prost::ProstCodec;
@@ -384,11 +385,36 @@ where
     Req: prost::Message + 'static,
     Resp: prost::Message + Default + 'static,
 {
+    call_unary_authed(grpc, path, msg, timeout, None, None).await
+}
+
+async fn call_unary_authed<Req, Resp>(
+    grpc: &mut Grpc<Channel>,
+    path: &'static str,
+    msg: Req,
+    timeout: Duration,
+    client_id: Option<&str>,
+    control_token: Option<&str>,
+) -> Result<Resp, Status>
+where
+    Req: prost::Message + 'static,
+    Resp: prost::Message + Default + 'static,
+{
     grpc.ready()
         .await
         .map_err(|e| Status::unavailable(format!("channel not ready: {e}")))?;
     let mut req = Request::new(msg);
     req.set_timeout(timeout);
+    if let Some(cid) = client_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(val) = MetadataValue::try_from(cid) {
+            req.metadata_mut().insert("x-client-id", val);
+        }
+    }
+    if let Some(tok) = control_token.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(val) = MetadataValue::try_from(tok) {
+            req.metadata_mut().insert("x-control-token", val);
+        }
+    }
     let codec: ProstCodec<Req, Resp> = ProstCodec::default();
     let resp = grpc
         .unary(req, PathAndQuery::from_static(path), codec)
@@ -399,6 +425,8 @@ where
 pub struct RobotControlClient {
     grpc: Grpc<Channel>,
     timeout: Duration,
+    client_id: String,
+    control_token: String,
 }
 
 impl RobotControlClient {
@@ -406,25 +434,45 @@ impl RobotControlClient {
         Self {
             grpc: Grpc::new(channel),
             timeout,
+            client_id: String::new(),
+            control_token: String::new(),
         }
     }
 
+    pub fn set_control_auth(&mut self, client_id: Option<&str>, control_token: Option<&str>) {
+        self.client_id = client_id.unwrap_or_default().trim().to_string();
+        self.control_token = control_token.unwrap_or_default().trim().to_string();
+    }
+
+    pub fn clear_control_auth(&mut self) {
+        self.client_id.clear();
+        self.control_token.clear();
+    }
+
     pub async fn enable(&mut self) -> Result<Empty, Status> {
-        call_unary(
+        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
+        let tok = (!self.control_token.is_empty()).then_some(self.control_token.as_str());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/Enable",
             Empty {},
             self.timeout,
+            cid,
+            tok,
         )
         .await
     }
 
     pub async fn disable(&mut self) -> Result<Empty, Status> {
-        call_unary(
+        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
+        let tok = (!self.control_token.is_empty()).then_some(self.control_token.as_str());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/Disable",
             Empty {},
             self.timeout,
+            cid,
+            tok,
         )
         .await
     }
@@ -433,11 +481,14 @@ impl RobotControlClient {
         &mut self,
         req: AcquireControlRequest,
     ) -> Result<ControlLease, Status> {
-        call_unary(
+        let cid = (!req.client_id.trim().is_empty()).then_some(req.client_id.clone());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/AcquireControl",
             req,
             self.timeout,
+            cid.as_deref(),
+            None,
         )
         .await
     }
@@ -446,11 +497,19 @@ impl RobotControlClient {
         &mut self,
         req: ControlLeaseRequest,
     ) -> Result<ControlLease, Status> {
-        call_unary(
+        let tok = if !req.token.trim().is_empty() {
+            Some(req.token.clone())
+        } else {
+            (!self.control_token.is_empty()).then(|| self.control_token.clone())
+        };
+        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/RenewControlLease",
             req,
             self.timeout,
+            cid,
+            tok.as_deref(),
         )
         .await
     }
@@ -459,51 +518,79 @@ impl RobotControlClient {
         &mut self,
         req: ControlLeaseRequest,
     ) -> Result<ControlStatus, Status> {
-        call_unary(
+        let tok = if !req.token.trim().is_empty() {
+            Some(req.token.clone())
+        } else {
+            (!self.control_token.is_empty()).then(|| self.control_token.clone())
+        };
+        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/ReleaseControl",
             req,
             self.timeout,
+            cid,
+            tok.as_deref(),
         )
         .await
     }
 
     pub async fn walk_checked(&mut self, req: WalkRequest) -> Result<CommandAck, Status> {
-        call_unary(
+        let tok = if !req.token.trim().is_empty() {
+            Some(req.token.clone())
+        } else {
+            (!self.control_token.is_empty()).then(|| self.control_token.clone())
+        };
+        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/WalkChecked",
             req,
             self.timeout,
+            cid,
+            tok.as_deref(),
         )
         .await
     }
 
     pub async fn stand_up(&mut self) -> Result<Empty, Status> {
-        call_unary(
+        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
+        let tok = (!self.control_token.is_empty()).then_some(self.control_token.as_str());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/StandUp",
             Empty {},
             self.timeout,
+            cid,
+            tok,
         )
         .await
     }
 
     pub async fn sit_down(&mut self) -> Result<Empty, Status> {
-        call_unary(
+        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
+        let tok = (!self.control_token.is_empty()).then_some(self.control_token.as_str());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/SitDown",
             Empty {},
             self.timeout,
+            cid,
+            tok,
         )
         .await
     }
 
     pub async fn damp(&mut self) -> Result<Empty, Status> {
-        call_unary(
+        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
+        let tok = (!self.control_token.is_empty()).then_some(self.control_token.as_str());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/Damp",
             Empty {},
             self.timeout,
+            cid,
+            tok,
         )
         .await
     }
@@ -529,11 +616,15 @@ impl RobotControlClient {
     }
 
     pub async fn switch_profile(&mut self, req: ProfileRequest) -> Result<ProfileInfo, Status> {
-        call_unary(
+        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
+        let tok = (!self.control_token.is_empty()).then_some(self.control_token.as_str());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/SwitchProfile",
             req,
             self.timeout,
+            cid,
+            tok,
         )
         .await
     }

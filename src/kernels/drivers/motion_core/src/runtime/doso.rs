@@ -730,9 +730,16 @@ impl DosoBody {
         }
     }
 
+    fn set_lease(&mut self, token: String) {
+        self.lease_token = token;
+        self.client
+            .set_control_auth(Some(K_DRIVER_MOTION_PRINCIPAL), Some(&self.lease_token));
+    }
+
     fn clear_lease(&mut self) {
         self.lease_token.clear();
         self.initial_zero_acknowledged = false;
+        self.client.clear_control_auth();
     }
 
     fn apply_control_status(&mut self, status: &ControlStatus, stamp_body: bool) -> bool {
@@ -1026,7 +1033,7 @@ impl Body for DosoBody {
                     stop_confirmed: false,
                 };
             }
-            self.lease_token = lease.token;
+            self.set_lease(lease.token);
             self.initial_zero_acknowledged = false;
             if let Some(st) = lease.status.as_ref() {
                 self.apply_control_status(st, false);
@@ -1074,7 +1081,7 @@ impl Body for DosoBody {
         }
 
         if !lease.token.is_empty() {
-            self.lease_token = lease.token;
+            self.set_lease(lease.token);
         }
         let server_ready = lease
             .status
@@ -1375,11 +1382,24 @@ impl Body for DosoBody {
             };
         }
 
+        let mut extra_calls = 0u32;
         let (rpc, resp) = if enabled {
             ("Enable", self.rt.block_on(self.client.enable()))
         } else {
-            self.clear_lease();
-            ("Disable", self.rt.block_on(self.client.disable()))
+            // Send Disable while carrying the active lease token headers so Brainstem
+            // authorizes our own lease; release the lease cleanly right after success.
+            let res = self.rt.block_on(self.client.disable());
+            if res.is_ok() && !self.lease_token.is_empty() {
+                let token = self.lease_token.clone();
+                let _ = self
+                    .rt
+                    .block_on(self.client.release_control(ControlLeaseRequest { token }));
+                extra_calls = 1;
+                self.clear_lease();
+            } else if res.is_ok() {
+                self.clear_lease();
+            }
+            ("Disable", res)
         };
 
         match resp {
@@ -1404,7 +1424,7 @@ impl Body for DosoBody {
                     accepted: true,
                     state: self.last_control.clone(),
                     error: String::new(),
-                    calls: 1,
+                    calls: 1u32.saturating_add(extra_calls),
                     stop_confirmed: !enabled,
                 }
             }

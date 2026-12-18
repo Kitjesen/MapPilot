@@ -981,6 +981,25 @@ impl GlassGuardDetector {
         self.planes.iter().filter(|p| p.confirmed).count()
     }
 
+    pub fn active_segments(&self) -> Vec<[f64; 6]> {
+        self.planes
+            .iter()
+            .filter(|p| p.confirmed)
+            .map(|p| {
+                let (mut z_lo, mut z_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                for pt in &p.points {
+                    z_lo = z_lo.min(pt[2]);
+                    z_hi = z_hi.max(pt[2]);
+                }
+                if !z_lo.is_finite() || !z_hi.is_finite() {
+                    z_lo = p.ground_z;
+                    z_hi = p.ground_z + 1.5;
+                }
+                [p.p0[0], p.p0[1], z_lo, p.p1[0], p.p1[1], z_hi]
+            })
+            .collect()
+    }
+
     #[inline]
     pub fn confirmed_total(&self) -> u64 {
         self.confirmed_total

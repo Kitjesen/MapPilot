@@ -354,6 +354,24 @@ impl SpecularGlassDetector {
         self.planes.iter().filter(|p| p.is_confirmed()).count()
     }
 
+    pub fn active_segments(&self) -> Vec<[f64; 6]> {
+        self.planes
+            .iter()
+            .filter(|p| p.is_confirmed())
+            .map(|p| {
+                let t = p.tangent();
+                [
+                    p.anchor[0] + p.t_min_ext * t[0],
+                    p.anchor[1] + p.t_min_ext * t[1],
+                    p.z_lo,
+                    p.anchor[0] + p.t_max_ext * t[0],
+                    p.anchor[1] + p.t_max_ext * t[1],
+                    p.z_hi,
+                ]
+            })
+            .collect()
+    }
+
     #[inline]
     pub fn confirmed_planes_total(&self) -> u64 {
         self.confirmed_planes_total

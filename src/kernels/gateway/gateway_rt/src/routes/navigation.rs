@@ -67,11 +67,13 @@ pub(crate) fn resolve_goal_z(state: &GatewayState, z: Option<f64>) -> f64 {
         return v;
     }
     let tel = state.telemetry.read();
-    if tel.odom.updated_at.is_some() && tel.odom.z.is_finite() {
-        tel.odom.z
-    } else {
-        0.0
+    if tel.odom.updated_at.is_some() {
+        let (_, _, rz, _, _, _) = GatewayState::resolved_odom_pose(&tel);
+        if rz.is_finite() {
+            return rz;
+        }
     }
+    0.0
 }
 
 pub async fn post_nav_goal(

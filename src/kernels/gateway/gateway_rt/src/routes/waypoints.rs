@@ -983,6 +983,23 @@ pub async fn post_nav_waypoints_resume_checkpoint(
         .request_id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("wpresume-{}", uuid::Uuid::new_v4().simple()));
+    let base_reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("operator_resume_checkpoint");
+    let clean_base = base_reason
+        .split_once("|cp=")
+        .map_or(base_reason, |(b, _)| b)
+        .trim();
+    let resume_meta = json!({
+        "home_xyz": loaded.home_xyz,
+        "home_yaw": loaded.home_yaw.filter(|y| y.is_finite()),
+        "reverse_leg": loaded.reverse_leg,
+        "returning_home": loaded.returning_home,
+    });
+    let reason = format!("{clean_base}|cp={resume_meta}");
     let cmd = WaypointMissionCommand {
         client_id: caller.unwrap_or("gateway").to_owned(),
         task_id: loaded.task_id.clone(),
@@ -997,9 +1014,7 @@ pub async fn post_nav_waypoints_resume_checkpoint(
         default_radius_m: loaded.default_radius_m,
         optimize_order: false,
         target_index: start_index,
-        reason: req
-            .reason
-            .unwrap_or_else(|| "operator_resume_checkpoint".to_owned()),
+        reason,
         waypoints: loaded.waypoints.clone(),
     };
 

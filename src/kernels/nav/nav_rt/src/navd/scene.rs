@@ -117,6 +117,17 @@ fn estimate_cmd_stair_pitch(
     combine_stair_pitch(pose_pitch, ahead)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlassWallSegment {
+    pub x1: f64,
+    pub y1: f64,
+    pub z1: f64,
+    pub x2: f64,
+    pub y2: f64,
+    pub z2: f64,
+    pub source: &'static str,
+}
+
 struct VirtualBarrierPatch {
     points: Vec<[f64; 3]>,
     center_xy: [f64; 2],
@@ -203,9 +214,14 @@ impl ProprioceptiveBarrierGuard {
         self.rev
     }
 
-    #[inline]
+        #[inline]
     pub fn inject_count(&self) -> u64 {
         self.inject_count
+    }
+
+    #[inline]
+    pub fn active_count(&self) -> usize {
+        self.patches.len()
     }
 
     fn reset_window(&mut self) {
@@ -1008,6 +1024,37 @@ impl ObstacleScene3D {
 
     pub fn virtual_barrier_inject_count(&self) -> u64 {
         self.proprio_guard.inject_count()
+    }
+
+    pub fn active_virtual_barrier_count(&self) -> usize {
+        self.proprio_guard.active_count()
+    }
+
+    pub fn active_glass_segments(&self) -> Vec<GlassWallSegment> {
+        let mut out = Vec::new();
+        for seg in self.glass_detector.active_segments() {
+            out.push(GlassWallSegment {
+                x1: seg[0],
+                y1: seg[1],
+                z1: seg[2],
+                x2: seg[3],
+                y2: seg[4],
+                z2: seg[5],
+                source: "specular",
+            });
+        }
+        for seg in self.glass_guard.active_segments() {
+            out.push(GlassWallSegment {
+                x1: seg[0],
+                y1: seg[1],
+                z1: seg[2],
+                x2: seg[3],
+                y2: seg[4],
+                z2: seg[5],
+                source: "glass_guard",
+            });
+        }
+        out
     }
 
     pub fn virtual_barrier_points(&self) -> &[[f64; 3]] {
@@ -3465,6 +3512,8 @@ struct LiveSceneSnapshot {
     specular_glass_planes: usize,
     lidar_peak_points: Option<usize>,
     glass_guard_planes: usize,
+    glass_segments: Vec<GlassWallSegment>,
+    active_proprio_barriers: usize,
     proprio_barrier_injects: u64,
     predictions: Vec<LtScanPrediction>,
     conformal_pad_m: f64,
@@ -3511,6 +3560,8 @@ pub struct AsyncObstacleScene {
     dynamic_cluster_count: usize,
     specular_glass_planes: usize,
     glass_guard_planes: usize,
+    glass_segments: Vec<GlassWallSegment>,
+    active_proprio_barriers: usize,
     proprio_barrier_injects: u64,
     live_obstacle_cols: Vec<[f64; 4]>,
     pending_clear_cols: Vec<ObservedClearColumn>,
@@ -3625,11 +3676,13 @@ fn run_scene_worker(
                 job.mono_s,
             );
         }
+        let mut proprio_changed = false;
         if let Some(p_mono) = prune_depth_mono_s {
             depth_touched = true;
             depth_changed |= worker_scene.prune_depth(p_mono);
+            proprio_changed |= worker_scene.proprio_guard.prune(p_mono);
         }
-        let proprio_changed = proprio_job.is_some_and(|job| {
+        proprio_changed |= proprio_job.is_some_and(|job| {
             worker_scene.record_proprioceptive_feedback(
                 job.pos,
                 job.yaw,
@@ -3803,6 +3856,8 @@ fn run_scene_worker(
                 specular_glass_planes: worker_scene.glass_detector.active_plane_count(),
                 lidar_peak_points: worker_scene.lidar_peak_points,
                 glass_guard_planes: worker_scene.glass_guard.active_plane_count(),
+                glass_segments: worker_scene.active_glass_segments(),
+                active_proprio_barriers: worker_scene.active_virtual_barrier_count(),
                 proprio_barrier_injects: worker_scene.proprio_guard.inject_count(),
                 predictions: worker_scene.grid.predictions.clone(),
                 conformal_pad_m: worker_scene.grid.conformal_pad_m,
@@ -3971,6 +4026,8 @@ impl AsyncObstacleScene {
             dynamic_cluster_count: 0,
             specular_glass_planes: 0,
             glass_guard_planes: 0,
+            glass_segments: Vec::new(),
+            active_proprio_barriers: 0,
             proprio_barrier_injects: 0,
             live_obstacle_cols: Vec::new(),
             pending_clear_cols: Vec::new(),
@@ -4040,6 +4097,8 @@ impl AsyncObstacleScene {
         self.dynamic_cluster_count = 0;
         self.specular_glass_planes = 0;
         self.glass_guard_planes = 0;
+        self.glass_segments.clear();
+        self.active_proprio_barriers = 0;
         self.proprio_barrier_injects = 0;
         self.meta.occupied_cells = 0;
         self.snapshot_gen = self.snapshot_gen.wrapping_add(1).max(1);
@@ -4375,6 +4434,8 @@ impl AsyncObstacleScene {
         self.specular_glass_planes = snap.specular_glass_planes;
         self.lidar_peak_points = snap.lidar_peak_points;
         self.glass_guard_planes = snap.glass_guard_planes;
+        self.glass_segments = snap.glass_segments;
+        self.active_proprio_barriers = snap.active_proprio_barriers;
         self.proprio_barrier_injects = snap.proprio_barrier_injects;
         let old_inf = std::mem::replace(&mut self.grid.inflated_bits, snap.inflated_bits);
         let old_meas = std::mem::replace(&mut self.grid.measured_bits, snap.measured_bits);
@@ -4520,6 +4581,14 @@ impl AsyncObstacleScene {
 
     pub fn virtual_barrier_inject_count(&self) -> u64 {
         self.proprio_barrier_injects
+    }
+
+    pub fn active_virtual_barrier_count(&self) -> usize {
+        self.active_proprio_barriers
+    }
+
+    pub fn active_glass_segments(&self) -> &[GlassWallSegment] {
+        &self.glass_segments
     }
 
     pub fn conformal_quantile_m(&self) -> f64 {
@@ -4916,6 +4985,24 @@ mod tests {
             max_abs_y > 0.30,
             "stair detour walked through pitched-front dynamic obstacle (max_abs_y={max_abs_y:.3}, path={path:?})"
         );
+    }
+
+    #[test]
+    fn proprio_active_count_drops_to_zero_after_ttl_prune() {
+        let mut guard = ProprioceptiveBarrierGuard::default();
+        assert_eq!(guard.active_count(), 0);
+        assert_eq!(guard.inject_count(), 0);
+        assert!(guard.inject_patch([0.0, 0.0, 0.35], [1.0, 0.0], 0.0, 0.45, 10.0));
+        assert_eq!(guard.active_count(), 1);
+        assert_eq!(guard.inject_count(), 1);
+        // Before TTL (25s) expires, barrier stays active.
+        assert!(!guard.prune(34.0));
+        assert_eq!(guard.active_count(), 1);
+        // After TTL expires, active_count drops back to 0 while cumulative inject_count stays 1.
+        assert!(guard.prune(36.0));
+        assert_eq!(guard.active_count(), 0);
+        assert_eq!(guard.inject_count(), 1);
+        assert!(guard.points().is_empty());
     }
 }
 

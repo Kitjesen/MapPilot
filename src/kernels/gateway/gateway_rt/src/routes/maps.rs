@@ -9,7 +9,7 @@ use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::response::Response;
 use base64::Engine as _;
-use http::{header, HeaderName, HeaderValue, StatusCode};
+use http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use lingtu_map_core_rs::common::{LtMapBounds, LtMapPointXyz};
 use lingtu_map_core_rs::pcd::{
     filter_pcd_points, load_pcd_sampled_file, write_binary_xyz_pcd_file, LtMapPcdFilterOptions,
@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::http_util::{
-    error_response, is_safe_id, iso_now_utc, json_response, parse_query_map, run_blocking_result,
-    unix_now_s, HttpErr, JsonBody, OptionalJsonBody,
+    caller_client_id, error_response, header_client_id, is_safe_id, iso_now_utc, json_response,
+    parse_query_map, run_blocking_result, unix_now_s, HttpErr, JsonBody, OptionalJsonBody,
 };
 use crate::mode_controller::is_safe_map_name;
 use crate::state::{
@@ -74,6 +74,8 @@ pub struct RenameMapRequest {
     pub from: Option<String>,
     #[serde(default, alias = "to", alias = "target_name")]
     pub new_name: String,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1200,16 +1202,26 @@ pub async fn post_load_map(
 
 pub async fn post_rename_map(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     AxumPath(name): AxumPath<String>,
     JsonBody(req): JsonBody<RenameMapRequest>,
 ) -> Response {
+    let caller = caller_client_id(req.client_id.as_deref(), &headers);
+    if let Err(resp) = state.check_control_lease(caller) {
+        return resp;
+    }
     rename_map_inner(&state, name.trim(), req.new_name.trim()).await
 }
 
 pub async fn post_rename_map_legacy(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     JsonBody(req): JsonBody<RenameMapRequest>,
 ) -> Response {
+    let caller = caller_client_id(req.client_id.as_deref(), &headers);
+    if let Err(resp) = state.check_control_lease(caller) {
+        return resp;
+    }
     let old = req.from.as_deref().unwrap_or("").trim();
     rename_map_inner(&state, old, req.new_name.trim()).await
 }
@@ -1280,8 +1292,12 @@ async fn rename_map_inner(state: &Arc<GatewayState>, old_name: &str, new_name: &
 
 pub async fn delete_map(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
+    if let Err(resp) = state.check_control_lease(header_client_id(&headers)) {
+        return resp;
+    }
     let name = name.trim();
     if let Err(resp) = map_dir_checked(&state, name) {
         return resp;
@@ -1327,6 +1343,15 @@ pub async fn delete_map(
         };
     }
 
+    let active_disk = read_active_map_file(&state.config.maps_dir);
+    let active_tel = state.telemetry.read().map_runtime.active_map_id.clone();
+    if active_disk.as_deref() == Some(name) || active_tel.as_deref() == Some(name) {
+        return error_response(
+            StatusCode::CONFLICT,
+            "map_active",
+            format!("Cannot delete active map '{name}'"),
+        );
+    }
     if let Err(err) = fs::remove_dir_all(&dir) {
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1599,15 +1624,16 @@ pub async fn put_location(
         .unwrap_or(false);
 
     let (x, y, z, yaw) = if use_current_pose {
-        let odom = state.telemetry.read().odom.clone();
-        let frame_ok = odom.frame_id.trim().trim_start_matches('/') == "map";
-        let fresh_ok = odom.is_fresh(Duration::from_secs(DEFAULT_FRESHNESS_SECS));
+        let tel = state.telemetry.read();
+        let (rx, ry, rz, ryaw, _, frame_id) = GatewayState::resolved_odom_pose(&tel);
+        let frame_ok = frame_id.trim().trim_start_matches('/') == "map";
+        let fresh_ok = tel.odom.is_fresh(Duration::from_secs(DEFAULT_FRESHNESS_SECS));
         if !fresh_ok
             || !frame_ok
-            || !odom.x.is_finite()
-            || !odom.y.is_finite()
-            || !odom.z.is_finite()
-            || !odom.yaw.is_finite()
+            || !rx.is_finite()
+            || !ry.is_finite()
+            || !rz.is_finite()
+            || !ryaw.is_finite()
         {
             return error_response(
                 StatusCode::CONFLICT,
@@ -1626,9 +1652,9 @@ pub async fn put_location(
                     );
                 }
             },
-            _ => Some(odom.yaw),
+            _ => Some(ryaw),
         };
-        (odom.x, odom.y, odom.z, yaw_val)
+        (rx, ry, rz, yaw_val)
     } else {
         let Some(x) = body.get("x").and_then(Value::as_f64).filter(|v| v.is_finite()) else {
             return error_response(
@@ -4367,6 +4393,84 @@ fn translate_no_go_set_command(
         .and_then(Value::as_u64)
         .unwrap_or(0);
 
+    let raw_polygon = body
+        .get("polygon")
+        .or_else(|| body.get("points"))
+        .or_else(|| region.get("polygon"))
+        .or_else(|| region.get("points"));
+    let mut polygon: Vec<[f64; 2]> = Vec::new();
+    let mut poly_min_z = f64::INFINITY;
+    let mut poly_max_z = f64::NEG_INFINITY;
+    let mut poly_has_z = false;
+    if let Some(poly_val) = raw_polygon {
+        let Some(items) = poly_val.as_array() else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_no_go",
+                "No-go polygon must be an array of vertices".to_owned(),
+            ));
+        };
+        if items.len() < 3 || items.len() > 128 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_no_go",
+                "No-go polygon requires 3 to 128 finite vertices".to_owned(),
+            ));
+        }
+        for item in items {
+            let (x, y, z_opt) = if let Some(arr) = item.as_array() {
+                if arr.len() < 2 {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "invalid_no_go",
+                        "No-go polygon vertex requires at least x and y".to_owned(),
+                    ));
+                }
+                let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) else {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "invalid_no_go",
+                        "No-go polygon vertices must be numeric".to_owned(),
+                    ));
+                };
+                let z = arr.get(2).and_then(Value::as_f64);
+                (x, y, z)
+            } else if let Some(obj) = item.as_object() {
+                let (Some(x), Some(y)) = (
+                    obj.get("x").and_then(Value::as_f64),
+                    obj.get("y").and_then(Value::as_f64),
+                ) else {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "invalid_no_go",
+                        "No-go polygon vertex requires x and y".to_owned(),
+                    ));
+                };
+                let z = obj.get("z").and_then(Value::as_f64);
+                (x, y, z)
+            } else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_no_go",
+                    "No-go polygon vertex must be [x, y] or {x, y}".to_owned(),
+                ));
+            };
+            if !x.is_finite() || !y.is_finite() || z_opt.is_some_and(|z| !z.is_finite()) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_no_go",
+                    "No-go polygon vertices must be finite".to_owned(),
+                ));
+            }
+            if let Some(z) = z_opt {
+                poly_has_z = true;
+                poly_min_z = poly_min_z.min(z);
+                poly_max_z = poly_max_z.max(z);
+            }
+            polygon.push([x, y]);
+        }
+    }
+
     let extract_axis = |flat_key: &str, arr_key: &str, idx: usize| -> Option<f64> {
         body.get(flat_key)
             .or_else(|| region.get(flat_key))
@@ -4380,20 +4484,66 @@ fn translate_no_go_set_command(
             })
             .filter(|v| v.is_finite())
     };
-    let (Some(min_x), Some(min_y), Some(min_z), Some(max_x), Some(max_y), Some(max_z)) = (
-        extract_axis("min_x", "min", 0),
-        extract_axis("min_y", "min", 1),
-        extract_axis("min_z", "min", 2),
-        extract_axis("max_x", "max", 0),
-        extract_axis("max_y", "max", 1),
-        extract_axis("max_z", "max", 2),
-    ) else {
+    let (min_x, min_y, max_x, max_y) = if !polygon.is_empty() {
+        let mut lo_x = f64::INFINITY;
+        let mut lo_y = f64::INFINITY;
+        let mut hi_x = f64::NEG_INFINITY;
+        let mut hi_y = f64::NEG_INFINITY;
+        for &[px, py] in &polygon {
+            lo_x = lo_x.min(px);
+            lo_y = lo_y.min(py);
+            hi_x = hi_x.max(px);
+            hi_y = hi_y.max(py);
+        }
+        (lo_x, lo_y, hi_x, hi_y)
+    } else {
+        let (Some(min_x), Some(min_y), Some(max_x), Some(max_y)) = (
+            extract_axis("min_x", "min", 0),
+            extract_axis("min_y", "min", 1),
+            extract_axis("max_x", "max", 0),
+            extract_axis("max_y", "max", 1),
+        ) else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_no_go",
+                "No-go region requires finite min/max 3D bounds or polygon".to_owned(),
+            ));
+        };
+        (min_x, min_y, max_x, max_y)
+    };
+    let (min_z, max_z) = match (extract_axis("min_z", "min", 2), extract_axis("max_z", "max", 2)) {
+        (Some(lo), Some(hi)) => (lo, hi),
+        _ if poly_has_z && poly_min_z.is_finite() && poly_max_z.is_finite() => {
+            if poly_max_z > poly_min_z {
+                (poly_min_z, poly_max_z)
+            } else {
+                (poly_min_z - 0.5, poly_max_z + 2.0)
+            }
+        }
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_no_go",
+                "No-go region requires finite min_z/max_z bounds".to_owned(),
+            ));
+        }
+    };
+    if !(min_x.is_finite()
+        && min_y.is_finite()
+        && min_z.is_finite()
+        && max_x.is_finite()
+        && max_y.is_finite()
+        && max_z.is_finite()
+        && min_x < max_x
+        && min_y < max_y
+        && min_z < max_z)
+    {
         return Err((
             StatusCode::BAD_REQUEST,
             "invalid_no_go",
-            "No-go region requires finite min/max 3D bounds".to_owned(),
+            "No-go region bounds must be finite with min < max on all axes".to_owned(),
         ));
-    };
+    }
     let mut cmd = serde_json::Map::new();
     cmd.insert("action".to_owned(), json!("set_no_go_region"));
     cmd.insert("map_id".to_owned(), json!(map_name));
@@ -4405,6 +4555,9 @@ fn translate_no_go_set_command(
     cmd.insert("max_x".to_owned(), json!(max_x));
     cmd.insert("max_y".to_owned(), json!(max_y));
     cmd.insert("max_z".to_owned(), json!(max_z));
+    if !polygon.is_empty() {
+        cmd.insert("polygon".to_owned(), json!(polygon));
+    }
     if let Some(label) = body
         .get("region_label")
         .or_else(|| region.get("label"))
@@ -4505,9 +4658,14 @@ async fn forward_no_go_mutation(
 
 pub async fn put_map_no_go(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     AxumPath(name): AxumPath<String>,
     JsonBody(body): JsonBody<Value>,
 ) -> Response {
+    let caller = caller_client_id(body.get("client_id").and_then(Value::as_str), &headers);
+    if let Err(resp) = state.check_control_lease(caller) {
+        return resp;
+    }
     let map_name = name.trim().to_owned();
     if let Err(resp) = map_dir_checked(&state, &map_name) {
         return resp;
@@ -4524,6 +4682,9 @@ pub async fn delete_map_no_go(
     AxumPath(name): AxumPath<String>,
     req: Request,
 ) -> Response {
+    if let Err(resp) = state.check_control_lease(header_client_id(req.headers())) {
+        return resp;
+    }
     let q = parse_query_map(req.uri());
     let region_id = q.get("region_id").or_else(|| q.get("id")).cloned();
     delete_map_no_go_inner(
@@ -4541,6 +4702,9 @@ pub async fn delete_map_no_go_by_id(
     AxumPath((name, region_id)): AxumPath<(String, String)>,
     req: Request,
 ) -> Response {
+    if let Err(resp) = state.check_control_lease(header_client_id(req.headers())) {
+        return resp;
+    }
     let q = parse_query_map(req.uri());
     delete_map_no_go_inner(
         state,

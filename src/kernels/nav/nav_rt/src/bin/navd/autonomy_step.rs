@@ -79,7 +79,9 @@ impl NavdRuntime {
                             })
                         })
                 } else {
-                    true
+                    // Fail closed when pose is missing: never blind-spin 360 without knowing
+                    // stair-edge proximity or near-field obstacle clearance.
+                    false
                 };
                 let loc_tracking =
                     gate_ready && (!self.loc_gate.seen || self.loc_gate.state == "TRACKING");

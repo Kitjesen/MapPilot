@@ -1134,11 +1134,11 @@ impl NavdRuntime {
             self.geofence.set_map_no_go(Vec::new());
             return;
         }
-        match lingtu_nav_rt::geofence::load_map_no_go_regions(Path::new(&self.map_path)) {
-            Ok(regions) => self.geofence.set_map_no_go(regions),
+        match lingtu_nav_rt::geofence::load_map_no_go_zones(Path::new(&self.map_path)) {
+            Ok(zones) => self.geofence.set_map_no_go_zones(zones),
             Err(err) => {
                 eprintln!("[navd] warning: failed to load map no_go.json for {}: {err}", self.map_path);
-                self.geofence.set_map_no_go(Vec::new());
+                self.geofence.set_map_no_go_zones(Vec::new());
             }
         }
     }
@@ -1735,6 +1735,8 @@ impl NavdRuntime {
                         }
                         self.waypoint_status_dirty = true;
                     }
+                    self.lost_recovery.reset();
+                    self.pending_relocalize_request_id = None;
                     let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
                     self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
                     self.emit_goal_status(
@@ -1825,6 +1827,8 @@ impl NavdRuntime {
                 } else {
                     // Release operator takeover and transient holds without overriding control_mode.
                     self.operator.clear("resume_autonomy");
+                    self.lost_recovery.reset();
+                    self.pending_relocalize_request_id = None;
                     if self.hold_reason != "estop_latched" {
                         self.hold_reason.clear();
                     }
@@ -2142,6 +2146,8 @@ impl NavdRuntime {
                         req.request_id.as_bytes(),
                     );
                     if ok {
+                        self.lost_recovery.reset();
+                        self.pending_relocalize_request_id = None;
                         self.inspection_goal_dispatched = false;
                         (true, "resumed".to_owned())
                     } else {
@@ -2761,7 +2767,7 @@ impl NavdRuntime {
         // Check geofence breach on robot's current pose.
         let breached_zone = self
             .pose
-            .and_then(|(p, _)| self.geofence.violated_zone(p[0], p[1]))
+            .and_then(|(p, _)| self.geofence.violated_zone_3d(p[0], p[1], p[2]))
             .map(str::to_owned);
         let alert_active = breached_zone.is_some();
         let alert_zone = breached_zone.clone().unwrap_or_default();
@@ -3593,7 +3599,22 @@ impl NavdRuntime {
                 "specular_planes": self.scene.specular_glass_plane_count(),
                 "glass_guard_planes": self.scene.glass_guard_plane_count(),
                 "caution_zones": self.scene.glass_caution_zone_count(mono_s),
-                "proprio_barriers": self.scene.virtual_barrier_inject_count(),
+                "proprio_barriers": self.scene.active_virtual_barrier_count(),
+                "proprio_barriers_total": self.scene.virtual_barrier_inject_count(),
+                "segments": self
+                    .scene
+                    .active_glass_segments()
+                    .iter()
+                    .map(|s| json!({
+                        "x1": s.x1,
+                        "y1": s.y1,
+                        "z1": s.z1,
+                        "x2": s.x2,
+                        "y2": s.y2,
+                        "z2": s.z2,
+                        "source": s.source,
+                    }))
+                    .collect::<Vec<_>>(),
                 "conformal_pad_m": self.scene.conformal_quantile_m(),
             },
             "estop": self.estop,
@@ -4230,6 +4251,9 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                         &seg_status_pub,
                     );
                     rt.cancel_active_inspection("map_frame_jump", now_s);
+                    rt.cancel_active_waypoint_mission("map_frame_jump");
+                    rt.lost_recovery.reset();
+                    rt.pending_relocalize_request_id = None;
                     rt.teleop_avoid.reset();
                     rt.operator.clear("map_frame_jump");
                     rt.smoother.reset();
@@ -5139,8 +5163,8 @@ fn evaluate_mapless_plan_preview(
     }
     if let Some(zone) = rt
         .geofence
-        .segment_violates([start_pos[0], start_pos[1]], [goal_xyz[0], goal_xyz[1]])
-        .or_else(|| rt.geofence.violated_zone(goal_xyz[0], goal_xyz[1]))
+        .segment_violates_3d(start_pos, goal_xyz)
+        .or_else(|| rt.geofence.violated_zone_3d(goal_xyz[0], goal_xyz[1], goal_xyz[2]))
     {
         return (
             false,
@@ -8939,5 +8963,186 @@ mod tests {
         assert!(cp.resumable);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn p0_08_no_pose_skips_blind_spin_and_p0_09_resume_resets_lost_recovery() {
+        let mut cfg = NavdConfig::default();
+        cfg.control_mode = enums::NavigationControlMode::AUTONOMY;
+        cfg.require_localization_health = Some(false);
+        let mut rt = NavdRuntime::new(cfg);
+        rt.lost_recovery = LostRecovery::new(LostRecoveryConfig {
+            enabled: true,
+            settle_hold_s: 0.05,
+            scan_yaw_rate_rad_s: 0.35,
+            scan_target_rad: 1.0,
+            ..Default::default()
+        });
+        let pubs = TestNavPubs::new(260);
+        let insp_ack = pubs
+            ._session
+            .declare_typed_publisher::<msg::InspectionTaskAck>(
+                topics::INSPECTION_TASK_ACK.wire_key,
+                topics::INSPECTION_TASK_ACK.qos,
+            )
+            .expect("insp ack pub");
+        let base_mono = rt.start_instant.elapsed().as_secs_f64();
+
+        // P0-08: When pose is None and localization is LOST, LostRecovery must NOT blind-spin.
+        rt.pose = None;
+        rt.loc_gate
+            .on_health_json(r#"{"state":"LOST","reason":"tf_missing"}"#, base_mono);
+        rt.loc_gate.on_quality(0.05, base_mono);
+        let mut g = make_test_goal("goal-no-pose", None);
+        g.planning = false;
+        rt.active_goal = Some(g);
+
+        let r0 = rt.step_autonomy_motion(
+            10.0,
+            base_mono + 0.05,
+            false,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.local_path,
+            &pubs.seg_status,
+        );
+        assert_eq!(r0.raw_cmd.wz, 0.0);
+        let r1 = rt.step_autonomy_motion(
+            10.3,
+            base_mono + 0.30,
+            false,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.local_path,
+            &pubs.seg_status,
+        );
+        assert_eq!(r1.raw_cmd.wz, 0.0, "must never spin 360 without pose");
+        assert!(rt.lost_recovery.is_suspended());
+        assert_eq!(rt.hold_reason, "lost_recovery_near_field_blocked");
+
+        // P0-09a: RESUME_TASK clears LostRecovery::Suspended.
+        rt.last_driver_state_mono_s = base_mono + 0.35;
+        rt.driver_state_seen = true;
+        rt.last_driver_connected = true;
+        rt.last_driver_motors_enabled = Some(true);
+        rt.last_driver_fsm = "standing".to_owned();
+        rt.last_driver_critical_fault = false;
+        rt.last_driver_hw_estop = false;
+        rt.handle_nav_command(
+            &msg::NavigationCommandRequest {
+                request_id: "res-task-1".into(),
+                kind: enums::NavigationCommandKind::RESUME_TASK,
+                ..Default::default()
+            },
+            10.4,
+            &pubs.ack,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.seg_status,
+            &pubs.posture_req,
+        );
+        assert!(!rt.lost_recovery.is_suspended(), "RESUME_TASK must reset LostRecovery");
+
+        // P0-09b: RESUME_AUTONOMY clears LostRecovery::Suspended.
+        let r_re_sus = rt.step_autonomy_motion(
+            10.6,
+            base_mono + 0.60,
+            false,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.local_path,
+            &pubs.seg_status,
+        );
+        assert_eq!(r_re_sus.raw_cmd.wz, 0.0);
+        let _ = rt.step_autonomy_motion(
+            10.8,
+            base_mono + 0.80,
+            false,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.local_path,
+            &pubs.seg_status,
+        );
+        assert!(rt.lost_recovery.is_suspended());
+        rt.handle_nav_command(
+            &msg::NavigationCommandRequest {
+                request_id: "res-auto-1".into(),
+                kind: enums::NavigationCommandKind::RESUME_AUTONOMY,
+                ..Default::default()
+            },
+            10.9,
+            &pubs.ack,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.seg_status,
+            &pubs.posture_req,
+        );
+        assert!(!rt.lost_recovery.is_suspended(), "RESUME_AUTONOMY must reset LostRecovery");
+
+        // P0-09c: InspectionCommandKind::RESUME clears LostRecovery::Suspended.
+        rt.lost_recovery.step(&lingtu_nav_rt::lost_recovery::LostRecoveryInput {
+            mono_s: base_mono + 1.0,
+            task_active: true,
+            localization_lost_or_degraded: true,
+            localization_tracking: false,
+            localization_quality: Some(0.05),
+            measured_linear_mps: 0.0,
+            measured_angular_rad_s: 0.0,
+            yaw_rad: None,
+            near_field_clear: false,
+            near_field_min_clearance_m: None,
+            on_stair: false,
+            max_yaw_rate_rad_s: 0.5,
+        });
+        rt.lost_recovery.step(&lingtu_nav_rt::lost_recovery::LostRecoveryInput {
+            mono_s: base_mono + 1.2,
+            task_active: true,
+            localization_lost_or_degraded: true,
+            localization_tracking: false,
+            localization_quality: Some(0.05),
+            measured_linear_mps: 0.0,
+            measured_angular_rad_s: 0.0,
+            yaw_rad: None,
+            near_field_clear: false,
+            near_field_min_clearance_m: None,
+            on_stair: false,
+            max_yaw_rate_rad_s: 0.5,
+        });
+        assert!(rt.lost_recovery.is_suspended());
+        let route = lingtu_inspection_core_rs::types::Route {
+            id: b"route-1".to_vec(),
+            name: b"Route 1".to_vec(),
+            map_id: b"m1".to_vec(),
+            map_content_epoch: 1,
+            points: vec![lingtu_inspection_core_rs::types::Point {
+                id: b"pt-1".to_vec(),
+                x_m: 1.0,
+                y_m: 0.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        rt.inspection_exec
+            .start(route, b"insp-1".to_vec(), b"req-insp-start".to_vec(), b"m1", 1, 11.0)
+            .expect("inspection start");
+        assert!(rt.inspection_exec.request_pause(b"lost", b"req-insp-pause", 11.1));
+        assert!(rt.inspection_exec.commit_pause(11.1));
+        rt.map_id = "m1".to_owned();
+        rt.map_content_epoch = 1;
+        rt.handle_inspection_request(
+            &msg::InspectionTaskRequest {
+                task_id: "insp-1".into(),
+                request_id: "req-insp-resume".into(),
+                kind: enums::InspectionCommandKind::RESUME,
+                ..Default::default()
+            },
+            11.2,
+            &insp_ack,
+            &pubs.goal,
+        );
+        assert!(
+            !rt.lost_recovery.is_suspended(),
+            "InspectionCommandKind::RESUME must reset LostRecovery"
+        );
     }
 }

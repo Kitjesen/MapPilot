@@ -3413,8 +3413,8 @@ impl GatewayState {
     }
 
     /// Resolve odometry into `map` frame using `map_odom_tf` when incoming odometry is in `odom`.
-    fn resolved_odom_pose(tel: &LiveTelemetry) -> (f64, f64, f64, f64, [f64; 4], &str) {
-        let raw_fid = tel.odom.frame_id.trim();
+    pub(crate) fn resolved_odom_pose(tel: &LiveTelemetry) -> (f64, f64, f64, f64, [f64; 4], &str) {
+        let raw_fid = tel.odom.frame_id.trim().trim_start_matches('/');
         let raw_q = tel.odom.orientation;
         if raw_fid.is_empty() || raw_fid == "map" {
             return (tel.odom.x, tel.odom.y, tel.odom.z, tel.odom.yaw, raw_q, "map");

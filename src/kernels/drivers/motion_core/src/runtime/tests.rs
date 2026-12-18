@@ -699,6 +699,9 @@ struct MockBrainstemState {
     mode_capabilities: Vec<RobotModeCapability>,
     active_mode_id: String,
     allow_standing_profile_switch: bool,
+    require_control_auth_on_disable: bool,
+    last_disable_token: Option<String>,
+    last_disable_client_id: Option<String>,
 }
 
 impl Default for MockBrainstemState {
@@ -746,6 +749,9 @@ impl Default for MockBrainstemState {
             mode_capabilities: Vec::new(),
             active_mode_id: String::new(),
             allow_standing_profile_switch: false,
+            require_control_auth_on_disable: false,
+            last_disable_token: None,
+            last_disable_client_id: None,
         }
     }
 }
@@ -1034,8 +1040,29 @@ impl Service<http::Request<TonicBody>> for MockRobotControlSvc {
                 "/brainstem.api.v1.RobotControl/Disable" => {
                     let mut grpc = tonic::server::Grpc::new(ProstCodec::<Empty, Empty>::default());
                     grpc.unary(
-                        UnaryFn(move |_: Request<Empty>| {
+                        UnaryFn(move |r: Request<Empty>| {
+                            let tok = r
+                                .metadata()
+                                .get("x-control-token")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let cid = r
+                                .metadata()
+                                .get("x-client-id")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
                             let mut st = state.lock().unwrap();
+                            if st.require_control_auth_on_disable
+                                && st.query_owner == CONTROL_OWNER_GRPC
+                                && (tok.as_deref() != Some("test-token")
+                                    || cid.as_deref() != Some(K_DRIVER_MOTION_PRINCIPAL))
+                            {
+                                return Err(Status::failed_precondition(
+                                    "Disable rejected: active gRPC lease owned by another caller",
+                                ));
+                            }
+                            st.last_disable_token = tok;
+                            st.last_disable_client_id = cid;
                             st.disable_calls += 1;
                             st.motors_enabled = false;
                             st.query_owner = CONTROL_OWNER_NONE;
@@ -2622,4 +2649,26 @@ fn doso_standing_online_profile_switch_and_cmd_damp() {
     assert_eq!(srv.state.lock().unwrap().damp_calls, 1);
     assert_eq!(client.state().posture, Posture::Damping);
     assert_eq!(client.state().telemetry.hw_estop_active, Some(true));
+}
+
+#[test]
+fn doso_motor_power_off_sends_lease_auth_headers_without_self_lockout() {
+    let mut init = MockBrainstemState::default();
+    init.query_owner = CONTROL_OWNER_GRPC;
+    init.query_grpc_lease_active = true;
+    init.require_control_auth_on_disable = true;
+    let srv = TestBrainstemServer::start(init);
+    let mut client = srv.client();
+
+    let acquired = client.refresh();
+    assert!(acquired.ok, "acquire failed: {:?}", acquired.error);
+
+    let disabled = client.motor_power(false);
+    assert!(disabled.ok && disabled.accepted && disabled.stop_confirmed, "disable failed: {:?}", disabled.error);
+    let st = srv.state.lock().unwrap();
+    assert_eq!(st.disable_calls, 1);
+    assert_eq!(st.release_calls, 1);
+    assert_eq!(st.last_disable_token.as_deref(), Some("test-token"));
+    assert_eq!(st.last_disable_client_id.as_deref(), Some(K_DRIVER_MOTION_PRINCIPAL));
+    assert!(!st.motors_enabled);
 }

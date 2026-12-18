@@ -125,11 +125,12 @@ impl RobotToolExecutor for GatewayToolExecutor {
             return json!({"available": false});
         };
         let tel = state.telemetry.read();
+        let (rx, ry, rz, ryaw, _, _) = GatewayState::resolved_odom_pose(&tel);
         json!({
             "robot_name": state.config.robot_name,
             "estop_latched": tel.safety.estop_latched,
             "posture": tel.safety.posture,
-            "pose": [tel.odom.x, tel.odom.y, tel.odom.z, tel.odom.yaw],
+            "pose": [rx, ry, rz, ryaw],
             "nav_state": format!("{:?}", tel.nav.lifecycle_state),
             "active_nav_task_id": tel.nav.active_task_id,
             "active_map": read_active_map_file(&state.config.maps_dir),

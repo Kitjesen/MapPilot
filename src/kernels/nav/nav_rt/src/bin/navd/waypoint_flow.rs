@@ -4,8 +4,9 @@
 use super::*;
 use lingtu_nav_rt::navd::ChainPlanOutcome;
 use lingtu_nav_rt::waypoints::{
-    optimize_waypoint_order, save_waypoint_checkpoint_atomic, waypoint_checkpoint_path, ChunkStep,
-    MissionAction, WaypointMission,
+    load_waypoint_checkpoint, optimize_waypoint_order, parse_resume_checkpoint_reason,
+    save_waypoint_checkpoint_atomic, waypoint_checkpoint_path, ChunkStep, MissionAction,
+    WaypointMission,
 };
 
 #[derive(Clone, Debug)]
@@ -103,7 +104,11 @@ impl NavdRuntime {
                         for (i, item) in req.waypoints.iter().enumerate() {
                             if let Some(zone) = self
                                 .geofence
-                                .violated_zone(item.pose.position.x, item.pose.position.y)
+                                .violated_zone_3d(
+                                    item.pose.position.x,
+                                    item.pose.position.y,
+                                    item.pose.position.z,
+                                )
                             {
                                 gf_err = Some(format!("waypoint_{i}_in_geofence:{zone}"));
                                 break;
@@ -117,7 +122,27 @@ impl NavdRuntime {
                                 pose,
                                 self.cfg.goal_reached_m,
                             ) {
-                                Ok(mission) => {
+                                Ok(mut mission) => {
+                                    // Fallback: restore home_xyz/reverse_leg/returning_home from local
+                                    // checkpoint when resuming without inline |cp= metadata.
+                                    if req.target_index > 0
+                                        && parse_resume_checkpoint_reason(&req.reason).1.is_none()
+                                    {
+                                        if let Some(ref dir) = self.cfg.inspection_dir {
+                                            let cp_path = waypoint_checkpoint_path(dir);
+                                            if let Ok(Some(cp)) = load_waypoint_checkpoint(&cp_path)
+                                            {
+                                                if cp.resumable && cp.task_id == mission.task_id {
+                                                    mission.restore_checkpoint_nav_state(
+                                                        cp.home_xyz,
+                                                        cp.home_yaw,
+                                                        cp.reverse_leg,
+                                                        cp.returning_home,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
                                     let tid = mission.task_id.clone();
                                     self.cancel_active_goal("preempted_by_waypoints", goal_pub);
                                     self.cancel_active_segment(
@@ -164,7 +189,11 @@ impl NavdRuntime {
                 for (i, item) in req.waypoints.iter().enumerate() {
                     if let Some(zone) = self
                         .geofence
-                        .violated_zone(item.pose.position.x, item.pose.position.y)
+                        .violated_zone_3d(
+                            item.pose.position.x,
+                            item.pose.position.y,
+                            item.pose.position.z,
+                        )
                     {
                         gf_err = Some(format!("waypoint_{i}_in_geofence:{zone}"));
                         break;
@@ -899,11 +928,11 @@ impl NavdRuntime {
 
         for (idx, step) in chunk.iter().enumerate() {
             let mut leg_err: Option<String> = None;
-            if let Some(zone) = self.geofence.violated_zone(step.xyz[0], step.xyz[1]) {
+            if let Some(zone) = self.geofence.violated_zone_3d(step.xyz[0], step.xyz[1], step.xyz[2]) {
                 leg_err = Some(format!("goal_in_geofence:{zone}"));
             } else if let Some(zone) = self
                 .geofence
-                .segment_violates([cur_pos[0], cur_pos[1]], [step.xyz[0], step.xyz[1]])
+                .segment_violates_3d(cur_pos, step.xyz)
             {
                 leg_err = Some(format!("path_crosses_geofence:{zone}"));
             } else if !mapless_vertical_walkable(cur_pos, step.xyz) {
@@ -1399,11 +1428,11 @@ impl NavdRuntime {
         let mut total_dist = 0.0;
 
         for (leg_idx, tgt) in targets.iter().enumerate() {
-            let fail = if let Some(z) = self.geofence.violated_zone(tgt[0], tgt[1]) {
+            let fail = if let Some(z) = self.geofence.violated_zone_3d(tgt[0], tgt[1], tgt[2]) {
                 Some(format!("goal_in_geofence:{z}"))
             } else if let Some(z) = self
                 .geofence
-                .segment_violates([cur[0], cur[1]], [tgt[0], tgt[1]])
+                .segment_violates_3d(cur, *tgt)
             {
                 Some(format!("path_crosses_geofence:{z}"))
             } else if !mapless_vertical_walkable(cur, *tgt) {
