@@ -22,6 +22,7 @@ from decision.semantic_navigation.intent import (
 from decision.semantic_navigation.intent import (
     normalize_floor_id as normalize_semantic_floor_id,
 )
+from decision.semantic_navigation.metacognition import is_spatial_failure
 from decision.semantic_navigation.observation import (
     ObjectTarget,
     ObservationRequest,
@@ -119,13 +120,16 @@ class _ObservationMixin(_GroundingMixin):
         # and capture-time pose first, never values from another publication.
         self._observation_image = image
         self._latest_observation = observation
+        self._latest_observation_rx_mono = float(_pkg().time.monotonic())
         self._on_robot_pose(pose)
         self._on_scene_graph(scene)
 
     def _clear_observation(self) -> None:
         self._latest_observation = None
+        self._latest_observation_rx_mono = 0.0
         self._observation_image = None
         self._current_robot_pose = None
+        self._robot_pos = None
         self._current_scene_graph = None
         self._latest_sg = None
 
@@ -182,6 +186,7 @@ class _ObservationMixin(_GroundingMixin):
     def _on_robot_pose(self, pose: PoseStamped) -> None:
         if self._map_sample_is_stale(pose) or not all(math.isfinite(float(v)) for v in (pose.x, pose.y, pose.z)):
             self._current_robot_pose = None
+            self._robot_pos = None
             return
         self._current_robot_pose = pose
         self._robot_pos = (pose.x, pose.y, pose.z)
@@ -381,6 +386,14 @@ class _ObservationMixin(_GroundingMixin):
             self._current_goal_pose = None
             self.planner_status.publish("CANCELLED")
         elif int(status.state) == int(NavigationGoalState.FAILED):
+            fail_reason = str(status.reason or "nav_failed")
+            if is_spatial_failure(fail_reason):
+                self.metacognition.record_failure(
+                    (float(task.pose.x), float(task.pose.y)),
+                    ts=float(status.ts) if float(status.ts or 0.0) > 0.0 else self._active_clock_ts(),
+                    reason=fail_reason,
+                    site=task.target.site if task.target is not None else "",
+                )
             self.planner_status.publish("NAVIGATION_FAILED")
             if task.verification is not None:
                 self._finish_target_verification(task.verification, "uncertain", "observation_navigation_failed")

@@ -254,6 +254,7 @@ class _InstructionMixin:
         self._object_candidates.clear()
         self._object_verifications.clear()
         self._latest_observation = None
+        self._latest_observation_rx_mono = 0.0
         self._search = None
         self._memory_view = None
         self._target_reference = None

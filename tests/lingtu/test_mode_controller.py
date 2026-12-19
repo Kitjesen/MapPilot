@@ -1419,8 +1419,19 @@ def test_fallback_stops_active_explore(tmp_path: Path) -> None:
     assert ctrl.current_mode().mode == "teleop_avoid"
 
 
-
-
-
+# RuntimeModeController invokes on_map_cleared when mapd clear resets a mapless session.
+def test_mode_map_clear_callback() -> None:
+    cleared: list[str] = []
+    nav = _FakeNavCommands()
+    maps = _FakeMapActivator()
+    ctrl = RuntimeModeController(
+        nav_commands=nav,
+        map_activator=maps,
+        on_map_cleared=lambda reason: cleared.append(reason),
+        environment={"LINGTU_RECORDING_BIN": ""},
+    )
+    ctrl.switch_mode("explore", allow_mapless=True)
+    ctrl.switch_mode("nav", allow_mapless=True)
+    assert cleared == ["map_cleared", "map_cleared"]
 
 

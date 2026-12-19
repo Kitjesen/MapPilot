@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 import time
@@ -316,6 +317,47 @@ class PerceptionModule(Module, layer=3):
 
     def _on_navigation_state(self, state: NavigationState) -> None:
         self._accept_sync_results(self._synchronizer.push_navigation_state(state))
+
+    def reset_for_map_clear(self, reason: str = "map_cleared") -> None:
+        """Clear map-relative synchronization buffers and tracker state on online map clear."""
+
+        reason_str = str(reason or "map_cleared")
+        with self._synchronizer._lock:
+            self._synchronizer._context_revision += 1
+            watermarks = [
+                float(w)
+                for w in (
+                    self._synchronizer._color_watermark,
+                    self._synchronizer._depth_watermark,
+                    self._synchronizer._odometry_watermark,
+                    self._synchronizer._map_odom_watermark,
+                )
+                if math.isfinite(w)
+            ]
+            max_sensor_ts = max(watermarks) if watermarks else 0.0
+            if watermarks:
+                self._synchronizer._context_min_timestamp = max(
+                    self._synchronizer._context_min_timestamp,
+                    math.nextafter(max_sensor_ts, math.inf),
+                )
+            self._synchronizer._clear_context_buffers(
+                clear_intrinsics=False,
+                clear_odometry=True,
+            )
+            revision = self._synchronizer.context_revision()
+        with self._condition:
+            prev_ts = self._latest_accepted_ts if self._latest_accepted_ts is not None else self._latest_published_ts
+            self._context_revision = revision
+            self._pending = None
+            self._latest_accepted_ts = None
+            self._latest_published_ts = None
+            self._spatial_reset_pending = True
+            self._last_outcome_reason = reason_str
+            worker = self._worker
+        if worker is None:
+            self._pipeline.reset_spatial_context()
+        source_ts = max_sensor_ts if watermarks else float(prev_ts if prev_ts is not None else self._synchronizer._context_min_timestamp)
+        self._publish_unavailable(reason_str, source_ts=source_ts)
 
     def _accept_sync_results(self, results: tuple[FrameResult, ...]) -> None:
         revision = self._synchronizer.context_revision()

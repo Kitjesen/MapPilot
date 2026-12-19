@@ -47,6 +47,7 @@ def semantic_command_specs(ctx: WiringContext) -> tuple[WireSpec, ...]:
         WireSpec("PerceptionModule", "observation", "EpisodicMemoryModule", "observation"),
         WireSpec("PerceptionModule", "observation", "TemporalMemoryModule", "observation"),
         WireSpec("PerceptionModule", "observation", "VectorMemoryModule", "observation"),
+        WireSpec("PerceptionModule", "observation", "AgentPlannerModule", "observation"),
         WireSpec("PerceptionModule", "robot_pose", "AgentPlannerModule", "robot_pose"),
         WireSpec("PerceptionModule", "observation_image", "AgentPlannerModule", "observation_image"),
         WireSpec("PerceptionModule", "detections_3d", "InspectionEvidenceModule", "detections_3d"),

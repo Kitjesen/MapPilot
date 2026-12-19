@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
+import pytest
 
 from decision.semantic_navigation.observation import ObjectTarget
 from decision.semantic_navigation.scene_memory import FrameObject, OnlineSceneMemory
@@ -945,6 +946,103 @@ def test_rust_py_kernels_and_incremental_as_of_parity(monkeypatch: pytest.Monkey
     assert at_105["status"] == "active" and at_105["support_snapshots"] == ["snap_01"] and at_105["last_ts"] == 100.0
     at_120 = mem.query_relations(label="cup", as_of=120.0)[0]
     assert at_120["status"] == "ended" and len(at_120["support_snapshots"]) == 2
+
+
+# Persist scene baselines across restart so revisiting unchanged room suppresses false transition events and removing objects still triggers object_missing.
+def test_surprise_restart_warmup(tmp_path, monkeypatch):
+    import numpy as np
+
+    from memory.modules.temporal import TemporalMemoryModule
+
+    db_dir = tmp_path / "mem_warmup"
+    img_desk = _solid_frame((60, 120, 180))
+    t1 = TemporalMemoryModule(save_dir=str(db_dir))
+    t1.start()
+    try:
+        mem1 = OnlineSceneMemory()
+        mem1.use_history(t1, "s1")
+        mem1.bind_context(("b1", "map-w", 1))
+        mem1.record_snapshot(img_desk, 1.0, 2.0, 0.3, 0.0, labels=("desk", "mug", "lamp"), ts=100.0, sequence=1, changed=True)
+        # Reconcile clearing "mug" via review so PlaceNode.labels only has ("desk", "lamp").
+        mem1.record_snapshot(
+            img_desk, 1.0, 2.0, 0.3, 0.0, labels=("desk", "lamp"), ts=120.0, sequence=2,
+            reviews=({"label": "mug", "object_position": [1.2, 2.0, 0.8], "observed_ts": 100.0, "observed_sequence": 1, "state": "clear", "samples": {"through": 25}, "site": "site_mug_w"},),
+            changed=True,
+        )
+        mem1.finish_visit()
+    finally:
+        t1.stop()
+
+    t2 = TemporalMemoryModule(save_dir=str(db_dir))
+    t2.start()
+    try:
+        mem2 = OnlineSceneMemory()
+        mem2.use_history(t2, "s2")
+        mem2.bind_context(("b2", "map-w", 1))
+        assert len(mem2._surprise._baselines) >= 1
+
+        # Cleared "mug" must not be resurrected from snap_01 into baseline label_probs.
+        pid_w = next(iter(mem2._places._nodes))
+        assert "mug" not in mem2._surprise._baselines[pid_w].label_probs
+
+        # Revisit same room unchanged: no spurious scene_transition or object_missing.
+        ev_count_before = len(mem2.query_events())
+        mem2.record_snapshot(img_desk, 1.0, 2.0, 0.3, 0.0, labels=("desk", "lamp"), ts=200.0, sequence=3, changed=True)
+        assert len(mem2.query_events()) == ev_count_before
+
+        # Revisit same room with both desk and lamp missing + changed visual frame.
+        changed_bgr = np.full((240, 320, 3), 230, dtype=np.uint8)
+        mem2.record_snapshot(changed_bgr, 1.0, 2.0, 0.3, 0.0, labels=(), ts=210.0, sequence=4, changed=True)
+        events = mem2.query_events()
+        assert len(events) > ev_count_before
+        assert events[0]["kind"] == "object_missing"
+
+        # Verify query_landmarks attaches site consistently across Rust and Python paths.
+        obj = _obj("site_desk_w", "desk", (1.5, 2.0, 0.7))
+        mem2.observe_landmark("desk", (1.5, 2.0, 0.7), conf=0.95)
+        mem2.observe_landmark("desk", (1.5, 2.0, 0.7), conf=0.95)
+        mem2._nodes[-1].site = obj.site
+        monkeypatch.delenv("LINGTU_VISION_CORE_DISABLE", raising=False)
+        rs_lm = mem2.query_landmarks("desk")
+        monkeypatch.setenv("LINGTU_VISION_CORE_DISABLE", "1")
+        py_lm = mem2.query_landmarks("desk")
+        assert rs_lm and py_lm
+        assert rs_lm[0]["site"] == obj.site == py_lm[0]["site"]
+    finally:
+        t2.stop()
+
+
+# Enforce LRU site bounding and radial distortion compensation in LocalSplatMemory.
+def test_splat_lru_and_distortion():
+    import numpy as np
+
+    from memory.spatial.spatial_recollection import LocalSplatMemory
+
+    splats = LocalSplatMemory(max_sites=3)
+    bgr = np.full((60, 80, 3), 150, dtype=np.uint8)
+    depth = np.full((60, 80), 2.0, dtype=np.float32)
+    k = np.array([[60.0, 0.0, 40.0], [0.0, 60.0, 30.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    cam_t = np.eye(4, dtype=np.float64)
+
+    for idx in range(5):
+        splats.ingest_rgbd(f"site_{idx}", bgr, depth, k, cam_t)
+    assert len(splats._sites) == 3
+    assert list(splats._sites.keys()) == ["site_2", "site_3", "site_4"]
+
+    # Non-finite matrix rejects safely.
+    bad_k = k.copy()
+    bad_k[0, 0] = float("nan")
+    assert splats.ingest_rgbd("bad", bgr, depth, bad_k, cam_t) == 0
+
+    # Non-zero radial distortion shifts peripheral unprojected world surfels.
+    s_pinhole = LocalSplatMemory()
+    s_dist = LocalSplatMemory()
+    s_pinhole.ingest_rgbd("p", bgr, depth, k, cam_t, stride=4)
+    s_dist.ingest_rgbd("d", bgr, depth, k, cam_t, stride=4, D=np.array([-0.28, 0.09, 0.0, 0.0, 0.0]))
+    span_pin = float(np.ptp(s_pinhole._sites["p"].xyz[:, 0]))
+    span_dist = float(np.ptp(s_dist._sites["d"].xyz[:, 0]))
+    assert abs(span_dist - span_pin) > 0.05
+
 
 
 

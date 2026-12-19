@@ -181,3 +181,42 @@ def test_semantic_wires_visual_search_config(
     assert planner.config["streaming_visual_search"] is True
     assert planner.config["visual_search_prefetch_m"] == pytest.approx(2.2)
     assert agent.config["timeout"] == pytest.approx(240.0)
+    assert agent.config["scout_enabled"] is True
+
+
+# Semantic planner enables ScoutNav by default while explicit overrides and standalone conversation remain configurable.
+def test_semantic_wires_scout_enabled() -> None:
+    from lingtu.assembly.config.product import resolve_product_host_config
+    from lingtu.assembly.host.build import host_builder
+    from lingtu.assembly.host.stacks.conversation import conversation
+
+    default_cfg = resolve_product_host_config(
+        "nav",
+        "real",
+        robot="unitree/go2",
+        product_variant="semantic",
+    )
+    default_agent = next(
+        entry for entry in host_builder(default_cfg, product="nav")._entries
+        if entry.name == "AgentPlannerModule"
+    )
+    assert default_agent.config["scout_enabled"] is True
+
+    overridden_cfg = resolve_product_host_config(
+        "nav",
+        "real",
+        robot="unitree/go2",
+        product_variant="semantic",
+        overrides={"scout_enabled": False},
+    )
+    agent = next(
+        entry for entry in host_builder(overridden_cfg, product="nav")._entries
+        if entry.name == "AgentPlannerModule"
+    )
+    assert agent.config["scout_enabled"] is False
+
+    standalone = next(
+        entry for entry in conversation("kimi")._entries
+        if entry.name == "AgentPlannerModule"
+    )
+    assert standalone.config["scout_enabled"] is False

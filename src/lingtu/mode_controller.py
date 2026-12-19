@@ -521,6 +521,7 @@ class RuntimeModeController:
         explore_stop: Callable[[str], None] | None = None,
         visual_servo_stop: Callable[[str], None] | None = None,
         on_mode_changed: Callable[[ModeState], None] | None = None,
+        on_map_cleared: Callable[[str], None] | None = None,
         environment: Mapping[str, str] | None = None,
         runner: Callable[..., Any] = subprocess.run,
         wall_clock: Callable[[], float] = time.time,
@@ -555,6 +556,7 @@ class RuntimeModeController:
         self._explore_stop = explore_stop
         self._visual_servo_stop = visual_servo_stop
         self._on_mode_changed = on_mode_changed
+        self._on_map_cleared = on_map_cleared
         self._binary_cache: dict[tuple[str, str | None], Path | None] = {}
         self._controller_boot_id = f"mode-ctrl-{os.getpid()}-{self._boottime_clock()}"
         self._desired_state_path: Path | None = (
@@ -1945,6 +1947,11 @@ class RuntimeModeController:
             detail = str((payload or {}).get("message") if isinstance(payload, Mapping) else "rejected").strip() or "rejected"
             status = 404 if "not found" in detail.lower() or "missing" in detail.lower() else 409
             raise ModeSwitchError(f"mapctl_{operation}_rejected", f"mapd {operation} rejected: {detail}", status_code=status)
+        if operation == "clear" and self._on_map_cleared is not None:
+            try:
+                self._on_map_cleared("map_cleared")
+            except Exception as exc:
+                logger.warning("Map-clear observer hook failed: %s", exc)
         return payload
 
     def _slamctl(

@@ -60,6 +60,14 @@ _CLAUSE_SPLIT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_ACTION_VERB_SPLIT_RE = re.compile(
+    r"(?:[，,]\s*(?:and\s+)?|\s+and\s+)(?=(?:"
+    r"(?:walk|go|turn|enter|exit|cross|pass|follow|head|move|proceed|continue|stop|find|locate|look|check|wait|climb|descend|take)\b"
+    r"|穿过|走过|经过|左转|右转|转弯|直走|进入|走出|沿着|前往|走到|上楼|下楼|停在|找到|寻找|查看"
+    r"))",
+    re.IGNORECASE,
+)
+
 
 def _valid_pose3(pose: Sequence[float] | None) -> tuple[float, float, float] | None:
     if pose is None or len(pose) < 3:
@@ -85,18 +93,19 @@ def _contains_term(text: str, terms: tuple[str, ...]) -> bool:
 
 
 def split_route_clauses(instruction: str) -> list[str]:
-    """Split a navigation instruction on explicit sequential connectors."""
+    """Split a navigation instruction on explicit sequential and VLN action-verb connectors."""
     text = str(instruction or "").strip()
     if not text:
         return []
     chunks = _CLAUSE_SPLIT_RE.split(text)
     cleaned: list[str] = []
     for raw in chunks:
-        part = raw.strip(" \t\r\n,，。.!！;；:：")
-        if len(part) >= 2:
-            cleaned.append(part)
-        if len(cleaned) >= _MAX_CLAUSES:
-            break
+        for sub in _ACTION_VERB_SPLIT_RE.split(raw):
+            part = sub.strip(" \t\r\n,，。.!！;；:：")
+            if len(part) >= 2:
+                cleaned.append(part)
+            if len(cleaned) >= _MAX_CLAUSES:
+                return cleaned
     if not cleaned and len(text) >= 2:
         return [text]
     return cleaned

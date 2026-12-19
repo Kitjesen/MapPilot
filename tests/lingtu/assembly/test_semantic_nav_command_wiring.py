@@ -32,6 +32,7 @@ def test_semantic_nav_command_wires_to_goal_service_when_present() -> None:
     assert ("SemanticPlannerModule", "goal_pose", "nav.goals", "goal_request") not in keys
     assert ("PerceptionModule", "observation", "SemanticPlannerModule", "observation") in keys
     assert ("PerceptionModule", "robot_pose", "SemanticPlannerModule", "robot_pose") not in keys
+    assert ("PerceptionModule", "observation", "AgentPlannerModule", "observation") in keys
     assert ("PerceptionModule", "robot_pose", "AgentPlannerModule", "robot_pose") in keys
     assert ("PerceptionModule", "observation_image", "SemanticPlannerModule", "observation_image") not in keys
     assert ("AgentPlannerModule", "goal_pose", "nav.goals", "goal_request") not in keys

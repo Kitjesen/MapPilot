@@ -363,6 +363,12 @@ class _OwnershipMixin:
             state = "OBSERVATION_PLANNER_WAITING"
         if self._pending_observation is not None:
             state = "CHECKING_OBSERVATION_PATH"
+        pose = self._current_robot_pose
+        pose_valid = (
+            pose is not None
+            and self._robot_pos is not None
+            and not self._map_sample_is_stale(pose)
+        )
         return _json.dumps(
             {
                 "state": state,
@@ -389,11 +395,16 @@ class _OwnershipMixin:
                     "fast_vision_triggers": int(self._fast_vision_triggers),
                     "fast_vision_verify_hits": int(self._fast_vision_verify_hits),
                 },
-                "position": [
-                    round(float(self._robot_pos[0]), 3),
-                    round(float(self._robot_pos[1]), 3),
-                    round(float(self._robot_pos[2]), 3),
-                ],
+                "position_available": pose_valid,
+                "position": (
+                    [
+                        round(float(self._robot_pos[0]), 3),
+                        round(float(self._robot_pos[1]), 3),
+                        round(float(self._robot_pos[2]), 3),
+                    ]
+                    if pose_valid and self._robot_pos is not None
+                    else None
+                ),
             }
         )
 
@@ -607,10 +618,23 @@ class _OwnershipMixin:
             reload_kg = getattr(self._goal_resolver, "maybe_reload_kg", None)
             if callable(reload_kg):
                 reload_kg()
+            robot_pos = (
+                self._robot_pos
+                if (
+                    self._current_robot_pose is not None
+                    and self._robot_pos is not None
+                    and not self._map_sample_is_stale(self._current_robot_pose)
+                )
+                else None
+            )
             result = self._goal_resolver.fast_resolve(
                 query,
                 _json.dumps(grounding, ensure_ascii=False),
-                robot_position=dict(zip(("x", "y", "z"), map(float, self._robot_pos))),
+                robot_position=(
+                    dict(zip(("x", "y", "z"), map(float, robot_pos)))
+                    if robot_pos is not None
+                    else None
+                ),
             )
         except Exception as exc:
             logger.exception("Task-step semantic grounding failed")

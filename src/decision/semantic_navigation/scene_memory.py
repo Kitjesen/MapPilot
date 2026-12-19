@@ -50,6 +50,7 @@ from decision.semantic_navigation.evidence_store import (
     _region_crop_bgr,
     _region_extent,
 )
+from decision.semantic_navigation.metacognition import MetacognitiveMonitor
 from decision.semantic_navigation.object_memory import (
     appearance_cue_from_event,
     apply_view_to_relations,
@@ -136,6 +137,7 @@ class OnlineSceneMemory:
         self._prevalence = RetrospectivePrevalenceField()
         self._surprise = SurpriseEventGate()
         self._splats = LocalSplatMemory()
+        self._metacognition = MetacognitiveMonitor()
         self._last_zone_id = ""
         self._site_events_cache: tuple[tuple[int, int, str], dict[str, list[SiteEvent]]] | None = None
         self._current_node_id: int | None = None
@@ -170,6 +172,13 @@ class OnlineSceneMemory:
     @property
     def revision(self) -> int:
         return self._revision
+
+    @property
+    def metacognition(self) -> MetacognitiveMonitor:
+        return self._metacognition
+
+    def set_metacognition(self, monitor: MetacognitiveMonitor) -> None:
+        self._metacognition = monitor
 
     @property
     def nodes(self) -> list[LandmarkNode]:
@@ -215,6 +224,7 @@ class OnlineSceneMemory:
         self._prevalence.clear()
         self._surprise.clear()
         self._splats.clear()
+        self._metacognition.reset()
         self._last_zone_id = ""
         self._site_events_cache = None
         self._current_node_id = None
@@ -696,12 +706,30 @@ class OnlineSceneMemory:
                     self._prevalence.load_rows(self._history.store.load_zone_observations(map_id, epoch))
                     self._surprise.load_rows(self._history.store.load_episodic_events(map_id, epoch))
                 self._restore_history(self._history.store.site_history(map_id, epoch))
+                self._warm_surprise_baselines()
                 if getattr(self._vectors, "image_model", ""):
                     self._history.index_history(map_id, epoch, self._vectors)
                 for view in self._snapshots:
                     self._store_view(view)
                     self._persist_snapshot_derived(view, record_2026=False)
         return cleared
+
+    def _warm_surprise_baselines(self) -> None:
+        """Seed visual baselines from snapshots and semantic priors from reconciled PlaceNode.labels."""
+        for snap in (*self._archive, *self._snapshots):
+            place = self._places.place_at(snap.x, snap.y)
+            pid = place.place_id if place is not None else self._zone_key_for_pose(snap.x, snap.y, snap.room)
+            bgr = snap.full_bgr if snap.full_bgr is not None else snap.bgr
+            # Avoid reviving cleared labels from older frames when a reconciled PlaceNode exists.
+            snap_labels = () if place is not None else snap.labels
+            self._surprise.warm_baseline(pid, snap.room, bgr=bgr, labels=snap_labels, visits=1)
+        for node in self._places._nodes.values():
+            self._surprise.warm_baseline(
+                node.place_id,
+                node.room_label,
+                labels=node.labels,
+                visits=max(1, node.visits),
+            )
 
     def observe_landmark(self, label: str, xyz: tuple[float, float, float], conf: float = 0.5) -> None:
         lbl = str(label or "").strip().lower()
@@ -917,6 +945,7 @@ class OnlineSceneMemory:
         depth: np.ndarray | None = None,
         K: np.ndarray | None = None,
         cam_to_world: np.ndarray | None = None,
+        D: np.ndarray | Sequence[float] | None = None,
     ) -> ViewSnapshot | None:
         """Retain a pose-anchored view thumbnail (plus high-res copy for newest views)."""
         if bgr is None:
@@ -947,27 +976,47 @@ class OnlineSceneMemory:
             if ts and (ts, sequence) == (last.ts, last.sequence):
                 merged = tuple(dict.fromkeys((*last.labels, *clean_labels)))
                 targets = tuple(dict.fromkeys((*last.objects, *objects)))
-                if merged != last.labels or targets != last.objects or verification or reviews:
+                merged_regions = (
+                    tuple({obj.site: obj for obj in (*last.regions, *regions) if obj.site}.values())
+                    if regions
+                    else last.regions
+                )
+                def _reg_sig(seq: tuple[FrameObject, ...]) -> list[tuple[Any, ...]]:
+                    return [(r.site, r.target.label, r.target.position, r.box, r.colour) for r in seq]
+                regions_changed = bool(regions) and _reg_sig(merged_regions) != _reg_sig(last.regions)
+                reviews_changed = bool(reviews) and reviews != last.reviews
+                content_changed = (
+                    merged != last.labels
+                    or targets != last.objects
+                    or regions_changed
+                    or reviews_changed
+                )
+                if content_changed or verification:
                     last.reviews = reviews or last.reviews
-                    if regions:
-                        merged_regions = {obj.site: obj for obj in (*last.regions, *regions) if obj.site}
-                        last.regions = tuple(merged_regions.values())
+                    last.regions = merged_regions
                     last.labels, last.objects = merged, targets
                     last.verification = verification or last.verification
-                    if regions or reviews:
+                    if regions_changed or reviews_changed:
                         self._relations = None
                         self._relations_dirty = True
                         self._relations_tail_clock = None
                         self._relations_tail_id = ""
                     self._store_view(last)
                     merged_frame = bgr.to_bgr().data if isinstance(bgr, Image) else bgr
-                    self._persist_snapshot_derived(
-                        last,
-                        bgr=merged_frame,
-                        depth=depth,
-                        K=K,
-                        cam_to_world=cam_to_world,
-                    )
+                    if content_changed:
+                        self._persist_snapshot_derived(
+                            last,
+                            bgr=merged_frame,
+                            depth=depth,
+                            K=K,
+                            cam_to_world=cam_to_world,
+                            D=D,
+                        )
+                    elif depth is not None and K is not None and cam_to_world is not None:
+                        room_lbl = last.room if last.room != "unknown" else self.infer_zone_room(last.x, last.y, radius_m=3.0)[0]
+                        place = self._places.place_at(last.x, last.y)
+                        zone_id = place.place_id if place is not None else self._zone_key_for_pose(last.x, last.y, room_lbl)
+                        self._ingest_snapshot_splats(last, zone_id, merged_frame, depth, K, cam_to_world, D=D)
                     self._revision += 1
                 return last
             ang_delta = abs(math.atan2(math.sin(ryaw - last.yaw), math.cos(ryaw - last.yaw)))
@@ -1008,7 +1057,7 @@ class OnlineSceneMemory:
             snap.visit = self._snapshots[-1].visit
             self._support_tail = snap
             return None
-        self._retain_view(snap, index, bgr=frame, depth=depth, K=K, cam_to_world=cam_to_world)
+        self._retain_view(snap, index, bgr=frame, depth=depth, K=K, cam_to_world=cam_to_world, D=D)
         return snap
 
     def finish_visit(self) -> None:
@@ -1031,6 +1080,7 @@ class OnlineSceneMemory:
         depth: np.ndarray | None = None,
         K: np.ndarray | None = None,
         cam_to_world: np.ndarray | None = None,
+        D: np.ndarray | Sequence[float] | None = None,
     ) -> None:
         self._name_view(snap)
         appending_tail = index == len(self._snapshots)
@@ -1083,7 +1133,37 @@ class OnlineSceneMemory:
             self._relations_tail_clock = (snap.ts, snap.sequence)
         else:
             self._relations_dirty = True
-        self._persist_snapshot_derived(snap, bgr=bgr, depth=depth, K=K, cam_to_world=cam_to_world)
+        self._persist_snapshot_derived(snap, bgr=bgr, depth=depth, K=K, cam_to_world=cam_to_world, D=D)
+
+    def _ingest_snapshot_splats(
+        self,
+        snap: ViewSnapshot,
+        zone_id: str,
+        bgr: np.ndarray | None,
+        depth: np.ndarray,
+        K: np.ndarray,
+        cam_to_world: np.ndarray,
+        *,
+        D: np.ndarray | Sequence[float] | None = None,
+    ) -> None:
+        eff_bgr = bgr if bgr is not None else (snap.full_bgr if snap.full_bgr is not None else snap.bgr)
+        if eff_bgr is None:
+            return
+        ingested = 0
+        for region in snap.regions:
+            if region.site:
+                self._splats.ingest_rgbd(
+                    region.site,
+                    eff_bgr,
+                    depth,
+                    K,
+                    cam_to_world,
+                    bbox_px=getattr(region, "box", None) or getattr(region, "bbox_px", None),
+                    D=D,
+                )
+                ingested += 1
+        if ingested == 0 and zone_id:
+            self._splats.ingest_rgbd(zone_id, eff_bgr, depth, K, cam_to_world, D=D)
 
     def _update_prototypes(self, snap: ViewSnapshot) -> list[dict[str, Any]]:
         updated: list[dict[str, Any]] = []
@@ -1152,6 +1232,7 @@ class OnlineSceneMemory:
         depth: np.ndarray | None = None,
         K: np.ndarray | None = None,
         cam_to_world: np.ndarray | None = None,
+        D: np.ndarray | Sequence[float] | None = None,
         record_2026: bool = True,
     ) -> None:
         """Update place forest, ECROM prevalence, surprise gate, surfels, and persist asynchronously."""
@@ -1208,20 +1289,7 @@ class OnlineSceneMemory:
                 snapshot_id=snap.snapshot_id,
             )
             if eff_bgr is not None and depth is not None and K is not None and cam_to_world is not None:
-                ingested = 0
-                for region in snap.regions:
-                    if region.site:
-                        self._splats.ingest_rgbd(
-                            region.site,
-                            eff_bgr,
-                            depth,
-                            K,
-                            cam_to_world,
-                            bbox_px=getattr(region, "bbox_px", None),
-                        )
-                        ingested += 1
-                if ingested == 0 and zone_id:
-                    self._splats.ingest_rgbd(zone_id, eff_bgr, depth, K, cam_to_world)
+                self._ingest_snapshot_splats(snap, zone_id, eff_bgr, depth, K, cam_to_world, D=D)
 
         if not self._map_context:
             return
@@ -2585,13 +2653,25 @@ class OnlineSceneMemory:
         anchor_label: str = "",
         anchor_predicate: str = "",
         search_since_ts: float | None = None,
+        taboo_penalties: Sequence[float] | None = None,
+        freshness_bonuses: Sequence[float] | None = None,
     ) -> list[dict[str, Any]]:
-        """Re-rank frontiers using site clearance, uncertainty, anchors, absent supports, and room priors."""
+        """Re-rank frontiers using site clearance, uncertainty, anchors, absent supports, priors, taboo, and freshness."""
         del anchor_predicate
         subject, _, parsed_anchor = parse_relation_filter(target_label)
         eff_anchor = str(anchor_label or parsed_anchor or "").strip()
         grouped = self._site_events(subject)
         anchors = self.anchor_positions(eff_anchor) if eff_anchor else ()
+        if now_ts is not None:
+            eff_ts = float(now_ts)
+        elif self._snapshots:
+            eff_ts = max(float(s.ts) for s in self._snapshots)
+        else:
+            eff_ts = max(
+                max((float(n.updated_ts) for n in self._places._nodes.values()), default=0.0),
+                max((float(z.get("last_obs_ts", 0.0)) for z in self._prevalence._zone_obs.values()), default=0.0),
+            ) or time.time()
+
         room_priors = (
             self.frontier_room_priors(
                 [(float(f.get("x", 0.0)), float(f.get("y", 0.0))) for f in frontiers],
@@ -2600,6 +2680,26 @@ class OnlineSceneMemory:
             if frontiers
             else ()
         )
+        eff_taboo: Sequence[float]
+        if taboo_penalties is not None:
+            eff_taboo = taboo_penalties
+        else:
+            eff_taboo = [
+                self._metacognition.penalty_at(float(f.get("x", 0.0)), float(f.get("y", 0.0)), now_ts=eff_ts)
+                for f in frontiers
+            ]
+        eff_fresh: Sequence[float]
+        if freshness_bonuses is not None:
+            eff_fresh = freshness_bonuses
+        else:
+            fresh_vals: list[float] = []
+            for f in frontiers:
+                place = self._places.nearest_place(float(f.get("x", 0.0)), float(f.get("y", 0.0)), max_dist_m=5.0)
+                if place is not None and (place.updated_ts > 0.0 or place.source == "map_poi"):
+                    fresh_vals.append(1.0 - self._places.freshness_at(place.place_id, eff_ts))
+                else:
+                    fresh_vals.append(0.0)
+            eff_fresh = fresh_vals
         return rank_memory_frontiers(
             frontiers,
             subject,
@@ -2611,6 +2711,8 @@ class OnlineSceneMemory:
             anchors=anchors,
             room_priors=room_priors,
             search_since_ts=search_since_ts,
+            taboo_penalties=eff_taboo,
+            freshness_bonuses=eff_fresh,
         )
 
     def list_snapshots(
@@ -2751,8 +2853,20 @@ class OnlineSceneMemory:
         """Query persisted 3D landmarks by target alias/substring or inferred room."""
         core = self._active_rust_core()
         if core is not None:
-            return [
-                {
+            rows = []
+            for lbl, x, y, z, n_room, conf, hits, confirmed in core.query_landmarks(
+                str(query or ""), str(room or ""), int(limit)
+            ):
+                site = next(
+                    (
+                        n.site
+                        for n in self._nodes
+                        if n.site and n.label == lbl and math.hypot(n.x - x, n.y - y) <= 0.02 and abs(n.z - z) <= 0.02
+                    ),
+                    "",
+                )
+                rows.append({
+                    "site": site,
                     "label": lbl,
                     "x": round(float(x), 3),
                     "y": round(float(y), 3),
@@ -2762,11 +2876,8 @@ class OnlineSceneMemory:
                     "hits": int(hits),
                     "confirmed": bool(confirmed),
                     "provisional": not bool(confirmed),
-                }
-                for lbl, x, y, z, n_room, conf, hits, confirmed in core.query_landmarks(
-                    str(query or ""), str(room or ""), int(limit)
-                )
-            ]
+                })
+            return rows
         room_f = str(room or "").strip().lower()
         hits: list[dict[str, Any]] = []
         for node in self.matching_sites(query):
@@ -2774,6 +2885,7 @@ class OnlineSceneMemory:
             if room_f and n_room.lower() != room_f:
                 continue
             hits.append({
+                "site": node.site,
                 "label": node.label,
                 "x": round(node.x, 3),
                 "y": round(node.y, 3),
@@ -2885,9 +2997,10 @@ class OnlineSceneMemory:
         cam_to_world: np.ndarray,
         *,
         bbox_px: tuple[int, int, int, int] | None = None,
+        D: np.ndarray | Sequence[float] | None = None,
     ) -> int:
         """Ingest RGB-D colored surfels for a site or zone into LocalSplatMemory."""
-        return self._splats.ingest_rgbd(site, bgr, depth, K, cam_to_world, bbox_px=bbox_px)
+        return self._splats.ingest_rgbd(site, bgr, depth, K, cam_to_world, bbox_px=bbox_px, D=D)
 
     def recollect_site_view(
         self,

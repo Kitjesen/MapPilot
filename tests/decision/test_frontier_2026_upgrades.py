@@ -368,3 +368,268 @@ def test_splat_memory_novel_recollection() -> None:
     assert meta["surfel_count"] > 100
     assert meta["coverage_ratio"] > 0.02
     assert novel_bgr is not None and novel_bgr.shape == (240, 320, 3)
+
+
+# World tools expose recollect_memory_view and query_place_freshness, reject unscaled uint16 depth, and record failed navigation.
+def test_tools_recollect_freshness() -> None:
+    k = _pinhole_k(320, 240, 60.0)
+    mem = OnlineSceneMemory()
+    depth_f = np.full((240, 320), 2.0, dtype=np.float32)
+    depth_f[60:180, 100:220] = 1.4
+    pose = (0.0, 0.0, 0.0, 0.0)
+    mem.record_snapshot(
+        _textured_bgr(33, (320, 240)),
+        *pose,
+        labels=("desk", "monitor"),
+        ts=100.0,
+        sequence=1,
+        changed=True,
+        depth=depth_f,
+        K=k,
+        cam_to_world=camera_pose_from_robot(pose),
+    )
+
+    # Unscaled uint16 depth must be rejected cleanly instead of assuming scale=1.0.
+    unscaled_u16 = np.full((240, 320), 2000, dtype=np.uint16)
+    obs_stub = SimpleNamespace(depth=unscaled_u16, depth_scale_m=None)
+    agent_u16 = SimpleNamespace(
+        _robot_pos=(0.0, 0.0, 0.0),
+        _observation_depth=unscaled_u16,
+        _camera_intrinsics=k,
+        _latest_observation=obs_stub,
+        _backends=SimpleNamespace(scene_memory=mem),
+    )
+    adapter_u16 = AgentWorldToolAdapter(agent_u16)
+    h_u16 = adapter_u16.handlers(None, navigate_fn=lambda **kw: {"accepted": True})
+    err_depth = json.loads(asyncio.run(h_u16["query_pixel_depth"](160, 120)))
+    assert err_depth["ok"] is False and err_depth["error"] == "depth_unavailable"
+
+    # Scaled uint16 works, recollect_memory_view renders novel image, query_place_freshness returns freshness/prevalence, and nav failure feeds metacognition.
+    obs_scaled = SimpleNamespace(depth=unscaled_u16, depth_scale_m=0.001)
+    agent_ok = SimpleNamespace(
+        _robot_pos=(0.0, 0.0, 0.0),
+        _observation_depth=unscaled_u16,
+        _camera_intrinsics=k,
+        _latest_observation=obs_scaled,
+        _backends=SimpleNamespace(scene_memory=mem),
+    )
+    adapter = AgentWorldToolAdapter(agent_ok)
+
+    async def fail_nav(**kwargs):
+        del kwargs
+        return {"accepted": False, "status": "FAILED"}
+
+    handlers = adapter.handlers(None, navigate_fn=fail_nav)
+    ok_depth = json.loads(asyncio.run(handlers["query_pixel_depth"](160, 120)))
+    assert ok_depth["ok"] is True and ok_depth["depth_m"] == pytest.approx(2.0, abs=0.05)
+
+    recol = handlers["recollect_memory_view"](site=mem._last_zone_id, azimuth_deg=170.0)
+    recol_meta = json.loads(recol.text)
+    assert recol_meta["ok"] is True and len(recol.images) == 1
+
+    fresh = json.loads(handlers["query_place_freshness"](place_or_room=mem._last_zone_id, query_concept="cup"))
+    assert fresh["ok"] is True and "freshness" in fresh and "prevalence" in fresh
+
+    nav_fail = json.loads(asyncio.run(handlers["point_to_navigate"](160, 120, 0.85, "check")))
+    assert nav_fail["ok"] is False
+    assert mem.metacognition.active_taboo_zones()
+
+    # Stale >0.75s _depth_rx_mono rejects even when _observation_rx_mono was refreshed by RGB-only frame.
+    import time as _t
+    now_mono = _t.monotonic()
+    stale_mono = now_mono - 2.0
+    agent_stale = SimpleNamespace(
+        _robot_pos=(0.0, 0.0, 0.0),
+        _observation_depth=unscaled_u16,
+        _observation_depth_scale_m=0.001,
+        _observation_rx_mono=now_mono,
+        _depth_rx_mono=stale_mono,
+        _latest_observation=obs_scaled,
+        _backends=SimpleNamespace(
+            scene_memory=mem,
+            SemanticPlannerModule=SimpleNamespace(
+                _latest_observation=obs_scaled,
+                _latest_observation_rx_mono=stale_mono,
+                world_memory=mem,
+            ),
+        ),
+    )
+    h_stale = AgentWorldToolAdapter(agent_stale).handlers(None, navigate_fn=fail_nav)
+    res_stale = json.loads(asyncio.run(h_stale["query_pixel_depth"](160, 120)))
+    assert res_stale["ok"] is False and res_stale["error"] == "depth_unavailable"
+
+    # Owned planner CANCELLED/REJECTED/admission-refusal results do not record spatial taboo; FAILED result does.
+    from decision.tasks.world_tools import parse_nav_failure
+
+    assert parse_nav_failure({"accepted": False, "status": "REJECTED"}) == (True, False)
+    assert parse_nav_failure({"accepted": False, "reason": "task_active"}) == (True, False)
+    assert parse_nav_failure({"ok": False, "error": "depth_unavailable"}) == (True, False)
+
+    mem_nav = OnlineSceneMemory()
+    agent_nav = SimpleNamespace(
+        _robot_pos=(0.0, 0.0, 0.0),
+        _observation_depth=depth_f,
+        _camera_intrinsics=k,
+        _backends=SimpleNamespace(scene_memory=mem_nav),
+    )
+
+    async def cancel_nav(**kwargs):
+        del kwargs
+        return {"terminal": True, "success": False, "state": "CANCELLED"}
+
+    h_cancel = AgentWorldToolAdapter(agent_nav).handlers(None, navigate_fn=cancel_nav)
+    res_cancel = json.loads(asyncio.run(h_cancel["point_to_navigate"](160, 120, 0.85, "preempt")))
+    assert res_cancel["ok"] is False and mem_nav.metacognition.active_taboo_zones() == []
+
+    async def busy_nav(**kwargs):
+        del kwargs
+        return {"accepted": False, "reason": "task_active"}
+
+    h_busy = AgentWorldToolAdapter(agent_nav).handlers(None, navigate_fn=busy_nav)
+    res_busy = json.loads(asyncio.run(h_busy["point_to_navigate"](160, 120, 0.85, "busy")))
+    assert res_busy["ok"] is False and mem_nav.metacognition.active_taboo_zones() == []
+
+    async def rejected_nav(**kwargs):
+        del kwargs
+        return {"accepted": False, "state": "TARGET_UNCONFIRMED"}
+
+    h_rej = AgentWorldToolAdapter(agent_nav).handlers(None, navigate_fn=rejected_nav)
+    res_rej = json.loads(asyncio.run(h_rej["point_to_navigate"](160, 120, 0.85, "reject")))
+    assert res_rej["ok"] is False and mem_nav.metacognition.active_taboo_zones() == []
+
+    async def owned_fail_nav(**kwargs):
+        del kwargs
+        return {"terminal": True, "success": False, "state": "FAILED"}
+
+    h_fail = AgentWorldToolAdapter(agent_nav).handlers(None, navigate_fn=owned_fail_nav)
+    res_fail = json.loads(asyncio.run(h_fail["point_to_navigate"](160, 120, 0.85, "blocked")))
+    assert res_fail["ok"] is False and len(mem_nav.metacognition.active_taboo_zones()) == 1
+
+    assert parse_nav_failure({"state": "FAILED", "reason": "static_map_missing"}) == (True, False)
+    assert parse_nav_failure({"state": "FAILED", "reason": "pose_unavailable"}) == (True, False)
+
+    agent_unavail = SimpleNamespace(
+        _robot_pos=(12.0, 8.0, 0.0),
+        _current_robot_pose=None,
+        _valid_map_pose=lambda p: p is not None,
+        _backends=SimpleNamespace(scene_memory=mem),
+    )
+    blk = AgentWorldToolAdapter(agent_unavail).world_state_block()
+    assert "(pose unavailable)" in blk["block"]
+
+    # Plain unavailable strings fail cleanly without taboo, and point_to_navigate uses sensor clock without double-recording.
+    assert parse_nav_failure("Navigation unavailable: navd offline") == (True, False)
+    assert parse_nav_failure("Semantic navigation unavailable: no map") == (True, False)
+
+    mem_clk = OnlineSceneMemory()
+    agent_clk = SimpleNamespace(
+        _robot_pos=(0.0, 0.0, 0.0),
+        _observation_depth=depth_f,
+        _camera_intrinsics=k,
+        _observation_ts=42.0,
+        _backends=SimpleNamespace(scene_memory=mem_clk),
+    )
+    h_unavail = AgentWorldToolAdapter(agent_clk).handlers(
+        None, navigate_fn=lambda **kw: "Navigation unavailable: navd offline"
+    )
+    res_unavail = json.loads(asyncio.run(h_unavail["point_to_navigate"](160, 120, 0.85, "check")))
+    assert res_unavail["ok"] is False and mem_clk.metacognition.active_taboo_zones() == []
+
+    h_clk = AgentWorldToolAdapter(agent_clk).handlers(
+        None, navigate_fn=lambda **kw: {"terminal": True, "success": False, "state": "FAILED"}
+    )
+    res_clk = json.loads(asyncio.run(h_clk["point_to_navigate"](160, 120, 0.85, "check")))
+    rules_clk = mem_clk.metacognition.active_taboo_zones(now_ts=42.0)
+    assert res_clk["ok"] is False and len(rules_clk) == 1 and rules_clk[0].created_ts == 42.0
+
+    # When an owned planner already recorded (gx, gy), point_to_navigate does not double-record or overwrite expires_ts.
+    mem_dup = OnlineSceneMemory()
+    agent_dup = SimpleNamespace(
+        _robot_pos=(0.0, 0.0, 0.0),
+        _observation_depth=depth_f,
+        _camera_intrinsics=k,
+        _observation_ts=999.0,
+        _backends=SimpleNamespace(scene_memory=mem_dup),
+    )
+
+    async def owned_pre_recorded(**kw):
+        mem_dup.metacognition.record_failure((kw["x"], kw["y"]), ts=44.0, reason="stuck")
+        return {"owned": True, "terminal": True, "success": False, "state": "FAILED", "ts": 44.0}
+
+    h_dup = AgentWorldToolAdapter(agent_dup).handlers(None, navigate_fn=owned_pre_recorded)
+    asyncio.run(h_dup["point_to_navigate"](160, 120, 0.85, "check"))
+    rules_after = mem_dup.metacognition.active_taboo_zones(now_ts=44.0)
+    assert len(rules_after) == 1 and rules_after[0].reason == "stuck" and rules_after[0].expires_ts == 224.0
+
+
+# Restored _archive + _places with empty _snapshots derives sim clock across archive/places without wall-clock jump.
+def test_freshness_archive_sim_clock() -> None:
+    mem = OnlineSceneMemory()
+    p_a = mem._places.upsert_zone("office", (0.0, 0.0), ("desk",), ts=10.0)
+    mem._places.upsert_zone("kitchen", (8.0, 0.0), ("sofa",), ts=400.0)
+    mem._archive.append(SimpleNamespace(ts=450.0))
+    assert len(mem._snapshots) == 0
+
+    world = WorldInterface(lambda: mem)
+    res_w = world.query_place_freshness(p_a.place_id)
+    assert res_w["ok"] is True and res_w["age_s"] == 440.0 and res_w["freshness"] < 1.0
+
+    agent_idle = SimpleNamespace(_robot_pos=(0.0, 0.0, 0.0), _backends=SimpleNamespace(scene_memory=mem))
+    h_idle = AgentWorldToolAdapter(agent_idle).handlers(None, navigate_fn=lambda **kw: {"accepted": True})
+    res_idle = json.loads(h_idle["query_place_freshness"](place_or_room=p_a.place_id))
+    assert res_idle["ok"] is True and res_idle["age_s"] == 440.0 and res_idle["freshness"] < 1.0
+
+    agent_live = SimpleNamespace(
+        _robot_pos=(0.0, 0.0, 0.0),
+        _current_robot_pose=SimpleNamespace(x=0.0, y=0.0, z=0.0, ts=510.0),
+        _backends=SimpleNamespace(scene_memory=mem),
+    )
+    h_live = AgentWorldToolAdapter(agent_live).handlers(None, navigate_fn=lambda **kw: {"accepted": True})
+    res_live = json.loads(h_live["query_place_freshness"](place_or_room=p_a.place_id))
+    assert res_live["ok"] is True and res_live["age_s"] == 500.0 and res_live["freshness"] < res_idle["freshness"]
+
+
+# Live clock anchor advances monotonically once perception stops, while offline unreceived agents still use archive clocks.
+def test_freshness_clock_mono_advance(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time as _t
+
+    mono = {"t": 1000.0}
+    monkeypatch.setattr(_t, "monotonic", lambda: mono["t"])
+
+    mem = OnlineSceneMemory()
+    p_a = mem._places.upsert_zone("office", (0.0, 0.0), ("desk",), ts=10.0)
+    mem._archive.append(SimpleNamespace(ts=450.0))
+
+    # Offline agent with zero rx_mono falls back to archive clock (450.0 -> age 440.0).
+    agent_off = SimpleNamespace(
+        _robot_pos=(0.0, 0.0, 0.0),
+        _observation_ts=None,
+        _observation_rx_mono=0.0,
+        _pose_rx_mono=0.0,
+        _backends=SimpleNamespace(scene_memory=mem),
+    )
+    h_off = AgentWorldToolAdapter(agent_off).handlers(None, navigate_fn=lambda **kw: {"accepted": True})
+    res_off = json.loads(h_off["query_place_freshness"](place_or_room=p_a.place_id))
+    assert res_off["age_s"] == 440.0
+
+    # Live observation advances via monotonic clock once expired instead of freezing at 500.0.
+    agent_live = SimpleNamespace(
+        _robot_pos=(0.0, 0.0, 0.0),
+        _observation_ts=500.0,
+        _observation_rx_mono=1000.0,
+        _pose_rx_mono=0.0,
+        _backends=SimpleNamespace(scene_memory=mem),
+    )
+    h_live = AgentWorldToolAdapter(agent_live).handlers(None, navigate_fn=lambda **kw: {"accepted": True})
+    mono["t"] = 1000.2
+    res_fresh = json.loads(h_live["query_place_freshness"](place_or_room=p_a.place_id))
+    assert res_fresh["age_s"] == 490.0
+
+    mono["t"] = 1040.0
+    res_exp1 = json.loads(h_live["query_place_freshness"](place_or_room=p_a.place_id))
+    assert res_exp1["age_s"] == 530.0
+
+    mono["t"] = 1060.0
+    res_exp2 = json.loads(h_live["query_place_freshness"](place_or_room=p_a.place_id))
+    assert res_exp2["age_s"] == 550.0
+

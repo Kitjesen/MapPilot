@@ -321,6 +321,11 @@ def _norm_freshness(val: Any) -> float:
     return 0.25 * min(1.0, v)
 
 
+_HARD_SUPPRESS_REASONS = frozenset(
+    {"refuted_clear_site", "blocked_view_direction", "checked_absent_support"}
+)
+
+
 def _apply_frontier_modifiers(
     ranked: list[dict[str, Any]],
     taboo_penalties: Sequence[float] | None,
@@ -328,17 +333,32 @@ def _apply_frontier_modifiers(
 ) -> None:
     n_taboo = len(taboo_penalties) if taboo_penalties is not None else 0
     n_fresh = len(freshness_bonuses) if freshness_bonuses is not None else 0
-    if n_taboo == 0 and n_fresh == 0:
-        return
     for idx, item in enumerate(ranked):
         taboo_adj = _norm_taboo(taboo_penalties[idx]) if idx < n_taboo else 0.0
-        fresh_adj = _norm_freshness(freshness_bonuses[idx]) if idx < n_fresh else 0.0
-        extra = taboo_adj + fresh_adj
-        if taboo_adj == 0.0 and fresh_adj == 0.0:
-            continue
-        item["score"] = round(float(item.get("score", 0.0)) + extra, 5)
-        item["memory_delta"] = round(float(item.get("memory_delta", 0.0)) + extra, 5)
+        raw_fresh = _norm_freshness(freshness_bonuses[idx]) if idx < n_fresh else 0.0
+        fresh_adj = raw_fresh if raw_fresh >= 0.005 else 0.0
         reasons = [r for r in str(item.get("memory_reason", "")).split(",") if r]
+        hard_suppressed = any(r in _HARD_SUPPRESS_REASONS for r in reasons)
+        if taboo_adj == 0.0 and fresh_adj == 0.0 and not hard_suppressed:
+            continue
+
+        prev_score = float(item.get("score", 0.0))
+        prev_delta = float(item.get("memory_delta", 0.0))
+        base_score = prev_score - prev_delta
+
+        if taboo_adj < -1e-6 or hard_suppressed:
+            # Keep hard blockages and active taboo strictly dominant over stale/prior bonuses.
+            fresh_adj = 0.0
+            capped_prev = min(prev_delta, -0.10) if hard_suppressed else min(prev_delta, 0.0)
+            new_delta = capped_prev + taboo_adj
+        else:
+            new_delta = prev_delta + fresh_adj
+
+        if new_delta == prev_delta and taboo_adj >= -1e-6 and fresh_adj <= 1e-6:
+            continue
+
+        item["score"] = round(base_score + new_delta, 5)
+        item["memory_delta"] = round(new_delta, 5)
         if taboo_adj < -1e-6:
             reasons.append("taboo_zone")
         if fresh_adj > 1e-6:
@@ -437,8 +457,7 @@ def score_frontiers_with_memory(
             if codes:
                 item["memory_reason"] = ",".join(_FRONTIER_REASON_LABELS[c] for c in codes)
             ranked.append(item)
-        if has_taboo or has_fresh:
-            _apply_frontier_modifiers(ranked, taboo_penalties, freshness_bonuses)
+        _apply_frontier_modifiers(ranked, taboo_penalties if has_taboo else None, freshness_bonuses if has_fresh else None)
         ranked.sort(key=lambda row: float(row.get("score", 0.0)), reverse=True)
         return ranked
 
@@ -538,7 +557,6 @@ def score_frontiers_with_memory(
             item["memory_reason"] = ",".join(dict.fromkeys(reasons))
         ranked.append(item)
 
-    if has_taboo or has_fresh:
-        _apply_frontier_modifiers(ranked, taboo_penalties, freshness_bonuses)
+    _apply_frontier_modifiers(ranked, taboo_penalties if has_taboo else None, freshness_bonuses if has_fresh else None)
     ranked.sort(key=lambda row: float(row.get("score", 0.0)), reverse=True)
     return ranked
