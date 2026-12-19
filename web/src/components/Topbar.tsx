@@ -262,7 +262,9 @@ export function Topbar(props: TopbarProps) {
             <span className={styles.compactTitleRow} aria-hidden="true">
               <span className={styles.compactLocDot} data-state={sseState.connected ? (relocalizing ? 'relocalizing' : localizationState) : 'offline'} />
               <span className={styles.compactMapName}>{compactTitle}</span>
-              {!observe && activeMap && <span className={styles.compactLocMeta}>{localizationLabel}</span>}
+              {!observe && activeMap && (relocalizing || localizationState !== 'tracking') && (
+                <span className={styles.compactLocMeta}>{localizationLabel}</span>
+              )}
               {controlBadge && (
                 <span className={styles.controlBadge} data-owner={controlBadge.owner}>{controlBadge.label}</span>
               )}
@@ -319,6 +321,7 @@ export function Topbar(props: TopbarProps) {
                     }}><X size={17} aria-hidden="true" /></button>
                 </div>
                 <strong className={styles.mapName} title={activeMap ?? undefined}>{mapLabel}</strong>
+                {sseState.connected && <span className={styles.contextLabel}>{localizationLabel}</span>}
                 {!observe && <button className={styles.mapAction} onClick={() => {
                   onTabChange('map')
                   setCollapsed(true)

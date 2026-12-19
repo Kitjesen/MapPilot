@@ -823,6 +823,7 @@ export interface SendGoalOptions {
 export const DIRECTED_EXPLORATION_TTL_S = 30
 
 export interface DirectedExplorationTargetOptions {
+  z?: number
   ttl_s?: number
   reason?: string
   request_id?: string | null
@@ -855,6 +856,7 @@ export async function setDirectedExplorationTarget(
   const body: DirectedExplorationTargetRequest = {
     x,
     y,
+    ...(typeof options.z === 'number' && Number.isFinite(options.z) ? { z: options.z } : {}),
     ttl_s: options.ttl_s ?? DIRECTED_EXPLORATION_TTL_S,
     reason: options.reason ?? 'web_scene_directed_explore',
     request_id: options.request_id ?? makeRequestId('directed-explore'),

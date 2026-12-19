@@ -82,6 +82,7 @@ def build_gateway_app(gw: Any, *, profile: str | None = None):
     from gateway.routes.body import register_body_routes
     from gateway.routes.commands import register_command_routes
     from gateway.routes.health import register_health_routes
+    from gateway.routes.mode import register_mode_routes
     from gateway.routes.sensor_control import register_sensor_control_routes
     from gateway.routes.status import register_status_routes
     from gateway.routes.video import register_video_routes
@@ -152,6 +153,7 @@ def build_gateway_app(gw: Any, *, profile: str | None = None):
     # owns primary maps, navigation, inspection, recordings, realtime, and teleop routes.
     register_status_routes(app, gw)
     register_health_routes(app, gw)
+    register_mode_routes(app, gw)
     register_command_routes(app, gw, profile=active_profile)
     if active_profile != "compact":
         register_agent_workspace_routes(app, gw)

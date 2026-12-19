@@ -370,7 +370,7 @@ pub async fn get_robot_capabilities(State(state): State<Arc<GatewayState>>) -> R
                 "datum": gnss.get("datum").and_then(Value::as_str).unwrap_or("WGS84"),
             },
             "navigation": {
-                "configured": nav_status_present || state.backend.is_live_zenoh() || tel.nav.updated_at.is_some(),
+                "configured": nav_status_present || state.backend.is_live_zenoh() || tel.nav.nav_state_updated_at.is_some(),
             },
             "note": "Configured means an adapter exists, not proof of a live measurement. Read a sample to verify.",
         }),
@@ -1188,7 +1188,7 @@ fn topic_observed_fresh(state: &GatewayState, topic: &str) -> (bool, Option<u64>
     let stamp = match topic {
         "/slam/odometry" | "/driver/odometry" => tel.odom.updated_at,
         "/slam/localization/health" | "/slam/localization/quality" => tel.localization.updated_at,
-        "/nav/state" | "/nav/global_path" | "/nav/local_path" => tel.nav.updated_at,
+        "/nav/state" | "/nav/global_path" | "/nav/local_path" => tel.nav.nav_state_updated_at,
         "/driver/control_state" => tel.safety.updated_at,
         "/maps/state" | "/maps/scene" => tel.map_runtime.updated_at,
         "/imu/data" | "/imu/body" => tel.imu.updated_at,

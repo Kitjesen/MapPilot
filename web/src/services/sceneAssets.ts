@@ -41,15 +41,24 @@ export function parseMapSceneAssets(raw: unknown): MapSceneAssets | null {
   }
 }
 
+let sceneAssetsRouteUnavailable = false
+
 export async function fetchMapSceneAssets(
   mapName: string,
   signal?: AbortSignal,
 ): Promise<MapSceneAssets | null> {
+  if (sceneAssetsRouteUnavailable) return null
   const res = await dashboardFetch(
     `/api/v1/maps/${encodeURIComponent(mapName)}/scene-assets`,
     { signal },
   )
-  if (!res.ok) return null
+  if (!res.ok) {
+    if (res.status === 404) {
+      const text = await res.text().catch(() => '')
+      if (/route not found/i.test(text)) sceneAssetsRouteUnavailable = true
+    }
+    return null
+  }
   return parseMapSceneAssets(await res.json())
 }
 

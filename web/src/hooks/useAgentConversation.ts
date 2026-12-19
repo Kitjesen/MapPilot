@@ -172,6 +172,7 @@ export function useAgentConversation(
   const [options, setOptions] = useState<ConversationOptions | null>(null)
   const optionsRef = useRef<ConversationOptions | null>(null)
   const [optionsError, setOptionsError] = useState('')
+  const [optionsUnavailable, setOptionsUnavailable] = useState(false)
   const [optionsLoading, setOptionsLoading] = useState(false)
   const optionsRequest = useRef<Promise<void> | null>(null)
   const optionsAttempted = useRef(false)
@@ -233,9 +234,17 @@ export function useAgentConversation(
       try {
         const next = await fetchConversationOptions()
         if (!mounted.current) return
+        if (!next) {
+          optionsRef.current = null
+          setOptions(null)
+          setOptionsError('')
+          setOptionsUnavailable(true)
+          return
+        }
         optionsRef.current = next
         setOptions(next)
         setOptionsError('')
+        setOptionsUnavailable(false)
         const current = storedRef.current
         const persisted = readStoredConversation(conversationStorageKey(botId))
         const permissionMode = next.permission_modes.includes(persisted.permissionMode)
@@ -247,6 +256,7 @@ export function useAgentConversation(
         optionsRef.current = null
         if (mounted.current) {
           setOptions(null)
+          setOptionsUnavailable(false)
           setOptionsError(failure instanceof Error ? failure.message : String(failure))
         }
       } finally { if (mounted.current) setOptionsLoading(false) }
@@ -1128,7 +1138,7 @@ export function useAgentConversation(
     shareUrl, shareBusy, shareCurrentConversation, revokeShare,
     model: stored.model, reasoning: stored.reasoning, setModel, setReasoning, attachments: stored.attachments,
     permissionMode: stored.permissionMode, setPermissionMode, decideApproval, approvalBusy,
-    addAttachments, removeAttachment, uploading, options, optionsLoading, optionsError,
+    addAttachments, removeAttachment, uploading, options, optionsLoading, optionsError, optionsUnavailable,
     answerQuestion: (messageId: string, text: string) => send(undefined, { messageId, text }),
     queuedEdit: stored.queuedEdit ?? null, setQueuedEdit, loadHistory, historyLoading,
     changeQueuedMessage, sending, loading, active, cancelTurn, cancelForEstop, cancelling, error: error || refreshError, notice, send, refresh, reconnect, liveThoughts }

@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import { runInNewContext } from 'node:vm'
 import * as THREE from 'three'
+import ts from 'typescript'
 import { lingtuToThree, lingtuQuaternionToThree } from '../src/services/coordinateFrame.ts'
 import { createGo2Model, GO2_STANDING_JOINTS } from '../src/components/scene3d/robot/go2Model.ts'
 import { GO2_URDF } from '../src/components/scene3d/robot/go2UrdfSpec.ts'
 import { PoseInterpolation } from '../src/components/scene3d/robot/poseInterpolation.ts'
 import { createPathDisplay, PATH_COLORS } from '../src/components/scene3d/layers/pathDisplay.ts'
+import { createPoseMarker, removeFrom } from '../src/components/scene3d/sceneLayers.ts'
 
 // Three.js instance matrices are stored as float32.
 const near = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-7, `${a} != ${b}`)
@@ -171,4 +175,64 @@ test('measured body tilt interpolates on the shortest quaternion arc and resets 
   const reset = { ...pose(0, 1.2, 0, 'run-b'), orientation: b.toArray() }
   display.update(reset, 160)
   assert.deepEqual(display.sample(160), reset)
+})
+
+// P2-F1: Go2 GLB load error keeps fallback placeholder attached while success removes and disposes it.
+test('Go2 failure keeps placeholder', async t => {
+  t.mock.method(console, 'warn', () => {})
+  const src = readFileSync(new URL('../src/components/Scene3D.tsx', import.meta.url), 'utf8')
+  const ast = ts.createSourceFile('Scene3D.tsx', src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  let effectBody: ts.Expression | undefined
+  const visit = (node: ts.Node) => {
+    if (!effectBody && ts.isCallExpression(node) && node.expression.getText(ast) === 'useEffect'
+      && node.arguments[0]?.getText(ast).includes("go2:loading-placeholder")) {
+      effectBody = node.arguments[0]
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(ast)
+  assert.ok(effectBody, 'robot model selection effect not found')
+
+  const runEffect = async (loadGo2Glb: (path: string) => Promise<THREE.Object3D>) => {
+    const scene = new THREE.Scene()
+    const status = { textContent: '' }
+    const go2Ref: { current: ReturnType<typeof createGo2Model> | null } = { current: null }
+    const robotRef: { current: THREE.Object3D | null } = { current: null }
+    const articulatedRobotRef: { current: unknown } = { current: null }
+    const code = ts.transpileModule(`(${effectBody!.getText(ast)})`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+    }).outputText
+    const fn = runInNewContext(code, {
+      THREE, sceneRef: { current: scene }, robotModel: 'go2',
+      createGo2Model, loadGo2Glb, createThunderV4Model: () => null, createPoseMarker, removeFrom,
+      go2Ref, robotRef, articulatedRobotRef, robotLoadStatusRef: { current: status },
+      markActivity: () => {},
+    }) as () => () => void
+    const cleanup = fn()
+    assert.ok(go2Ref.current)
+    await go2Ref.current.ready
+    await Promise.resolve()
+    const placeholder = go2Ref.current.getObjectByName('go2:loading-placeholder')
+    const state = {
+      loadState: go2Ref.current.userData.loadState,
+      hasPlaceholder: Boolean(placeholder),
+      statusText: status.textContent,
+    }
+    cleanup()
+    return state
+  }
+
+  const failed = await runEffect(async () => { throw new Error('network error') })
+  assert.equal(failed.loadState, 'error')
+  assert.equal(failed.hasPlaceholder, true, 'placeholder must stay attached when Go2 GLB fails')
+  assert.equal(failed.statusText, 'Go2 模型加载失败')
+
+  const loaded = await runEffect(async () => {
+    const g = new THREE.Group()
+    g.add(new THREE.Mesh(new THREE.BoxGeometry(0.01, 0.01, 0.01)))
+    return g
+  })
+  assert.equal(loaded.loadState, 'ready')
+  assert.equal(loaded.hasPlaceholder, false, 'placeholder must be removed after Go2 GLB loads')
+  assert.equal(loaded.statusText, '')
 })

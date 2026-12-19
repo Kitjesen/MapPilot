@@ -856,18 +856,20 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
   } else if (writingReply) workingLabel = text('Replying', '回复中')
   else if (currentTool) workingLabel = text('Summarizing', '整理结果')
   const latestTurn = turns.at(-1)
+  const unconfigured = Boolean(conversation.optionsUnavailable && !conversation.options && !conversation.optionsError)
   const workStatus = approvals.length ? text('Waiting for confirmation', '等待确认')
     : conversation.optionsLoading ? text('Connecting', '连接中')
-      : !conversation.options || conversation.optionsError ? text('Model unavailable', '模型未连接')
-        : conversation.error ? text('Connection error', '连接异常')
-          : conversation.uploading ? text('Uploading', '上传中')
-            : conversation.sending ? text('Sending', '发送中')
-              : initialLoading ? text('Loading conversation', '读取会话')
-                : conversation.sessionBusy ? text('Updating conversation', '更新会话')
-                  : activeTurn ? workingLabel
-                    : latestTurn?.state === 'failed' ? text('Incomplete', '未完成')
-                      : latestTurn?.state === 'interrupted' ? text('Interrupted', '已中断')
-                        : latestTurn?.state === 'cancelled' ? text('Cancelled', '已取消') : ''
+      : unconfigured ? text('Model not set', '未配置模型')
+        : !conversation.options || conversation.optionsError ? text('Model unavailable', '模型未连接')
+          : conversation.error ? text('Connection error', '连接异常')
+            : conversation.uploading ? text('Uploading', '上传中')
+              : conversation.sending ? text('Sending', '发送中')
+                : initialLoading ? text('Loading conversation', '读取会话')
+                  : conversation.sessionBusy ? text('Updating conversation', '更新会话')
+                    : activeTurn ? workingLabel
+                      : latestTurn?.state === 'failed' ? text('Incomplete', '未完成')
+                        : latestTurn?.state === 'interrupted' ? text('Interrupted', '已中断')
+                          : latestTurn?.state === 'cancelled' ? text('Cancelled', '已取消') : ''
   const botState: BotState = approvals.length ? 'waiting' : conversation.optionsLoading ? 'processing'
     : !conversation.options ? 'unavailable' : conversation.error || conversation.optionsError ? 'error'
       : conversation.uploading || conversation.sending || initialLoading || conversation.sessionBusy ? 'processing'
@@ -881,7 +883,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
   const botLabel = workStatus || (botState === 'processing' ? text('Thinking', '思考中')
     : botState === 'working' ? text('Working', '工作中') : botState === 'writing' ? text('Replying', '回复中')
       : botState === 'waiting' ? text('Waiting for you', '等待你的确认')
-        : botState === 'unavailable' ? text('Model unavailable', '模型未连接')
+        : botState === 'unavailable' ? (unconfigured ? text('Model not set', '未配置模型') : text('Model unavailable', '模型未连接'))
           : botState === 'error' ? text('Connection error', '连接异常')
             : botState === 'done' ? text('Reply complete', '回复完成') : botProfile.name)
   const botHeaderDetails = [botProfile.role ?? text('General assistant', '通用助手'), botState === 'idle' ? text('Ready', '就绪') : botLabel,
@@ -1407,7 +1409,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
         && !(recipeOverlayActive && !showHistory && approvals.length > 0)
         && (conversation.open || Boolean(conversation.options) || Boolean(conversation.optionsError) || Boolean(conversation.active) || approvals.length > 0 || conversation.sending || conversation.uploading)
         && <div className={styles.botStatus} role="status"
-        data-tone={botState === 'waiting' ? 'waiting' : botState === 'error' || botState === 'unavailable' ? 'error' : 'working'}>
+        data-tone={botState === 'waiting' ? 'waiting' : (botState === 'error' || (botState === 'unavailable' && !unconfigured)) ? 'error' : unconfigured ? 'idle' : 'working'}>
         <div className={styles.botCaption}>
           <span className={styles.botStatusLead}>
             {['processing', 'working', 'writing'].includes(botState) && <span className={styles.livePulseDot} aria-hidden="true" />}
@@ -1532,7 +1534,7 @@ export function AgentConversation({ locale, controller: conversation, onBotChang
             <ComposerMenu label={text('Model', '模型')} value={conversation.model} options={availableModels}
               disabled={!conversation.options || conversation.sending || conversation.uploading || Boolean(conversation.sessionBusy) || archived}
               allowOpenWhenDisabled={!conversation.options && !conversation.sending && !conversation.uploading && !conversation.sessionBusy}
-              placeholder={conversation.optionsLoading ? text('Connecting…', '连接中…') : text('Disconnected', '未连接')}
+              placeholder={conversation.optionsLoading ? text('Connecting…', '连接中…') : unconfigured ? text('Not set', '未配置') : text('Disconnected', '未连接')}
               onChange={conversation.setModel} onManage={openConnections} />
           </div>
           {conversation.pending && <button type="button" className={styles.discardPendingButton}

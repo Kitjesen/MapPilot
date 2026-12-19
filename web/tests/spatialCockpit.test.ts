@@ -230,3 +230,24 @@ test('EDL color, floor initialization, and double-click direct-go', async () => 
   assert.match(pointersSrc, /directGo\?\.\(wx, wy, wz, mode\)/)
   assert.equal((sceneViewSrc.match(/<CommandPalette\b/g) ?? []).length, 1, 'CommandPalette must be mounted only once')
 })
+
+// P2-D: Robot explode shift must use foot surface height (pose.z - footOffset) so stair step #11 stays grounded.
+test('stair robot keeps foot explode', async () => {
+  const { readFileSync } = await import('node:fs')
+  const floors: MapFloorLevel[] = [
+    { index: 0, label: '1F', z: 0.0, minZ: -0.35, maxZ: 1.45 },
+    { index: 1, label: '2F', z: 1.8, minZ: 1.45, maxZ: 4.2 },
+  ]
+  const surfaceZ = 1.2375
+  const bodyZ = 1.6775
+  const footOffset = bodyZ - surfaceZ
+  assert.equal(computeFloorExplodeOffset(bodyZ - footOffset, floors, 3.4), 0)
+  assert.ok(computeFloorExplodeOffset(bodyZ, floors, 3.4) > 3.0, 'using bodyZ would detach robot on step #11')
+
+  const sceneSrc = readFileSync(new URL('../src/components/Scene3D.tsx', import.meta.url), 'utf8')
+  const poseIdx = sceneSrc.indexOf('if (pose) {')
+  const poseSlice = sceneSrc.slice(poseIdx, poseIdx + 400)
+  const footIdx = poseSlice.indexOf('const footOffset =')
+  const shiftIdx = poseSlice.indexOf('computeFloorExplodeOffset(pose.z - footOffset,')
+  assert.ok(footIdx > 0 && shiftIdx > footIdx, 'Scene3D must compute footOffset before pose explode shift')
+})

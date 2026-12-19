@@ -73,6 +73,7 @@ class PerceptionStage:
     status: CompleteStatus
     reason: str
     outcome: PerceptionOutcome | None = None
+    glass_observations: tuple[Any, ...] = ()
 
 
 class PerceptionPipeline:
@@ -234,6 +235,7 @@ class PerceptionPipeline:
             )
 
         unprojected_people = tuple(getattr(batch, "unprojected_people", ()) or ())
+        glass_observations = tuple(getattr(batch, "glass_observations", ()) or ())
         if batch.observed_count > 0 and not batch.detections and not unprojected_people:
             return PerceptionStage(
                 frame=frame,
@@ -246,6 +248,7 @@ class PerceptionPipeline:
                 status="negative",
                 reason="projection_empty",
                 outcome=self._discard("dropped", "projection_empty", frame.timestamp),
+                glass_observations=glass_observations,
             )
 
         detections = tuple(batch.detections)
@@ -271,6 +274,7 @@ class PerceptionPipeline:
             runtime_all=runtime_all,
             status=status,
             reason=reason,
+            glass_observations=glass_observations,
         )
 
     def finalize_scene_graph(self, stage: PerceptionStage) -> PerceptionOutcome:

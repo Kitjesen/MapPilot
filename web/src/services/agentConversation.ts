@@ -405,8 +405,9 @@ export function isConversationAttachment(value: unknown): value is ConversationA
     && typeof attachment.mime_type === 'string' && Number.isFinite(attachment.size) && attachment.size >= 0
 }
 
-export async function fetchConversationOptions(): Promise<ConversationOptions> {
+export async function fetchConversationOptions(): Promise<ConversationOptions | null> {
   const data = await request('/api/v1/agent/options')
+  if (data.available === false) return null
   const options = data as unknown as ConversationOptions
   if (options.available !== true || typeof options.provider !== 'string'
     || !isConversationPermission(options.default_permission_mode) || !Array.isArray(options.permission_modes)

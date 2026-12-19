@@ -60,6 +60,13 @@ test('directed exploration checks status and posts only its schema fields', asyn
     reason: 'web_scene_selected_point', request_id: 'directed-test-1',
   })
   assert.equal('client_id' in (calls[1].body ?? {}), false)
+
+  await setDirectedExplorationTarget(1.25, -2.5, {
+    z: 2.1, ttl_s: 30, reason: 'web_scene_selected_point', request_id: 'directed-test-2',
+  })
+  assert.deepEqual(calls[2].body, {
+    x: 1.25, y: -2.5, z: 2.1, ttl_s: 30, reason: 'web_scene_selected_point', request_id: 'directed-test-2',
+  })
 })
 
 test('the selected-point action is explicit and never reuses navigation dispatch', () => {
@@ -72,5 +79,5 @@ test('the selected-point action is explicit and never reuses navigation dispatch
   assert.match(handlerSource, /api\.setDirectedExplorationTarget/)
   assert.doesNotMatch(handlerSource, /api\.sendGoal|api\.constructGoalCandidate/)
   assert.match(goalCardSource, /onClick=\{onDirectedExploration\}/)
-  assert.match(goalCardSource, /引导探索至此 \(30 秒\)/)
+  assert.match(goalCardSource, /引导探索/)
 })

@@ -72,7 +72,7 @@ def _simulation_snapshot() -> dict[str, Any]:
     session = {
         "schema": "lingtu.sim.session.v1",
         "session_id": "test-session",
-        "mujoco_version": "3.2.0",
+        "mujoco_version": "4.1.0",
         "seed": 0,
         "world": "test_world@1.0.0",
         "robots": ["test_robot@1.0.0"],

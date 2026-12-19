@@ -1324,6 +1324,101 @@ def test_reconcile_skips_during_estop(tmp_path: Path) -> None:
     assert nav.calls == []
 
 
+# Real env uses /dev/shm explore status even when session root is set; sim uses session root.
+def test_explore_status_path_by_env(tmp_path: Path) -> None:
+    from lingtu.mode_controller import resolve_explore_status_path
+
+    env_map = {"LINGTU_SESSION_ROOT": str(tmp_path)}
+    assert resolve_explore_status_path(env_map, env="real") == Path("/dev/shm/lingtu/explore_status.json")
+    assert resolve_explore_status_path(env_map, env="sim") == tmp_path / "explore.status.json"
+
+
+# Reconciler detects lingtu_explore_dds restart/route drift and re-applies saved-map route.
+def test_reconcile_explore_route_drift(tmp_path: Path) -> None:
+    explore_status = tmp_path / "explore_status.json"
+    bt_ns = 900_000_000_000
+    explore_status.write_text(
+        json.dumps({
+            "boot_id": "exp-1",
+            "route": "map",
+            "map": {"map_id": "office"},
+            "boottime_ns": bt_ns,
+        }),
+        encoding="utf-8",
+    )
+    nav = _FakeNavCommands()
+    ctrl = RuntimeModeController(
+        nav_commands=nav,
+        map_activator=_FakeMapActivator(),
+        environment={
+            "NAV_MAP_DIR": "/var/lib/lingtu/maps",
+            "LINGTU_EXPLORE_STATUS_FILE": str(explore_status),
+            "LINGTU_RECORDING_BIN": "",
+        },
+        boottime_clock=lambda: bt_ns,
+    )
+    ctrl.switch_mode("explore", map_name="office")
+    nav.calls.clear()
+
+    # Simulate lt-explore restart defaulting back to live route.
+    explore_status.write_text(
+        json.dumps({
+            "boot_id": "exp-2",
+            "route": "live",
+            "map": {"map_id": ""},
+            "boottime_ns": bt_ns,
+        }),
+        encoding="utf-8",
+    )
+    rec = ctrl.reconcile_once()
+    assert rec["reconcile_count"] == 1
+    assert "explore_restarted" in (rec["last_reconcile_reason"] or "")
+    assert "explore_route_drift" in (rec["last_reconcile_reason"] or "")
+    route_calls = [args for name, args in nav.calls if name == "configure_exploration_route"]
+    assert len(route_calls) == 1
+    assert route_calls[0]["route"] == "map"
+    assert route_calls[0]["map_id"] == "office"
+
+
+# Standby fallback stops active native exploration before confirming motion stop.
+def test_fallback_stops_active_explore(tmp_path: Path) -> None:
+    explore_status = tmp_path / "explore_status.json"
+
+    class _ExploreNav(_FakeNavCommands):
+        def stop_exploration(self, run_id: str, session_id: str, *, reason: str = "stop") -> dict[str, Any]:
+            self.calls.append(("stop_exploration", {"run_id": run_id, "session_id": session_id, "reason": reason}))
+            return {"accepted": True, "reason": "ok"}
+
+    nav = _ExploreNav(reject_explore_route="route_busy")
+    ctrl = RuntimeModeController(
+        env="sim",
+        nav_commands=nav,
+        map_activator=_FakeMapActivator(),
+        environment={
+            "NAV_MAP_DIR": "/var/lib/lingtu/maps",
+            "LINGTU_EXPLORE_STATUS_FILE": str(explore_status),
+            "LINGTU_RECORDING_BIN": "",
+        },
+    )
+    explore_status.write_text(
+        json.dumps({
+            "active": True,
+            "state": "segment_executing",
+            "exploration_run_id": "run-9",
+            "product_session_id": "persistent",
+            "stamp_s": time.time(),
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ModeSwitchError, match="route_busy"):
+        ctrl.switch_mode("explore")
+
+    stop_calls = [args for name, args in nav.calls if name == "stop_exploration"]
+    assert len(stop_calls) == 2
+    assert stop_calls[-1] == {"run_id": "run-9", "session_id": "persistent", "reason": "mode_switch_fallback"}
+    assert ctrl.current_mode().mode == "teleop_avoid"
+
+
 
 
 

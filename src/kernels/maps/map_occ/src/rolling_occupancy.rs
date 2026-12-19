@@ -3278,6 +3278,167 @@ impl RollingOccupancyGrid {
         })
     }
 
+    /// Returns `true` if logical voxel `(lx, ly, lz)` is inside the rolling grid
+    /// and has been observed (either occupied or known-free).
+    #[inline]
+    pub fn is_logical_observed(&self, lx: i32, ly: i32, lz: i32) -> bool {
+        if lx < 0
+            || ly < 0
+            || lz < 0
+            || lx >= self.config.size_x
+            || ly >= self.config.size_y
+            || lz >= self.config.size_z
+        {
+            return false;
+        }
+        let mut px = lx + self.ring_x;
+        if px >= self.config.size_x {
+            px -= self.config.size_x;
+        }
+        let mut py = ly + self.ring_y;
+        if py >= self.config.size_y {
+            py -= self.config.size_y;
+        }
+        let mut pz = lz + self.ring_z;
+        if pz >= self.config.size_z {
+            pz -= self.config.size_z;
+        }
+        let sx = self.config.size_x as usize;
+        let sy = self.config.size_y as usize;
+        let bit_idx = (pz as usize) * sx * sy + (py as usize) * sx + (px as usize);
+        let word = bit_idx / BITS_PER_WORD;
+        let mask = 1u64 << (bit_idx % BITS_PER_WORD);
+        ((self.measured_occupied_bits[word] | self.known_free_bits[word]) & mask) != 0
+    }
+
+    /// Returns `true` if logical voxel `(lx, ly, lz)` is inside the rolling grid and occupied.
+    #[inline]
+    pub fn is_logical_occupied(&self, lx: i32, ly: i32, lz: i32) -> bool {
+        if lx < 0
+            || ly < 0
+            || lz < 0
+            || lx >= self.config.size_x
+            || ly >= self.config.size_y
+            || lz >= self.config.size_z
+        {
+            return false;
+        }
+        let mut px = lx + self.ring_x;
+        if px >= self.config.size_x {
+            px -= self.config.size_x;
+        }
+        let mut py = ly + self.ring_y;
+        if py >= self.config.size_y {
+            py -= self.config.size_y;
+        }
+        let mut pz = lz + self.ring_z;
+        if pz >= self.config.size_z {
+            pz -= self.config.size_z;
+        }
+        let sx = self.config.size_x as usize;
+        let sy = self.config.size_y as usize;
+        let bit_idx = (pz as usize) * sx * sy + (py as usize) * sx + (px as usize);
+        let word = bit_idx / BITS_PER_WORD;
+        let mask = 1u64 << (bit_idx % BITS_PER_WORD);
+        (self.measured_occupied_bits[word] & mask) != 0
+    }
+
+    /// Returns measured `(min_z, max_z)` in world metres for an occupied logical voxel.
+    #[inline]
+    pub fn logical_hit_z_bounds(&self, lx: i32, ly: i32, lz: i32) -> Option<(f64, f64)> {
+        if lx < 0
+            || ly < 0
+            || lz < 0
+            || lx >= self.config.size_x
+            || ly >= self.config.size_y
+            || lz >= self.config.size_z
+        {
+            return None;
+        }
+        let mut px = lx + self.ring_x;
+        if px >= self.config.size_x {
+            px -= self.config.size_x;
+        }
+        let mut py = ly + self.ring_y;
+        if py >= self.config.size_y {
+            py -= self.config.size_y;
+        }
+        let mut pz = lz + self.ring_z;
+        if pz >= self.config.size_z {
+            pz -= self.config.size_z;
+        }
+        let sx = self.config.size_x as usize;
+        let sy = self.config.size_y as usize;
+        let physical = (pz as usize) * sx * sy + (py as usize) * sx + (px as usize);
+        self.hit_bounds.get(&(physical as u32)).map(|b| (b[2], b[5]))
+    }
+
+    /// Extracts logical `(lx, ly, lz)` coordinates of occupied and known-free voxels
+    /// directly from the packed bitmaps, plus world origin `[origin_x, origin_y, origin_z]`.
+    pub fn extract_observed_voxels(&self) -> (Vec<[i32; 3]>, Vec<[i32; 3]>, [f64; 3]) {
+        let sx = self.config.size_x as usize;
+        let sy = self.config.size_y as usize;
+        let plane = sx * sy;
+        let ring_x = self.ring_x as usize;
+        let first_len = sx - ring_x;
+        let mut occupied = Vec::new();
+        let mut known_free = Vec::new();
+
+        let scan_span = |mut phys_bit: usize,
+                         mut lx: usize,
+                         mut count: usize,
+                         ly: i32,
+                         lz: i32,
+                         occ_out: &mut Vec<[i32; 3]>,
+                         free_out: &mut Vec<[i32; 3]>| {
+            while count > 0 {
+                let word_idx = phys_bit / BITS_PER_WORD;
+                let bit_off = phys_bit % BITS_PER_WORD;
+                let chunk = count.min(BITS_PER_WORD - bit_off);
+                let mask = if chunk == BITS_PER_WORD {
+                    !0u64
+                } else {
+                    (1u64 << chunk) - 1
+                };
+                let mut occ = (self.measured_occupied_bits[word_idx] >> bit_off) & mask;
+                let mut free = (self.known_free_bits[word_idx] >> bit_off) & mask;
+                while occ != 0 {
+                    let b = occ.trailing_zeros() as usize;
+                    occ_out.push([(lx + b) as i32, ly, lz]);
+                    occ &= occ - 1;
+                }
+                while free != 0 {
+                    let b = free.trailing_zeros() as usize;
+                    free_out.push([(lx + b) as i32, ly, lz]);
+                    free &= free - 1;
+                }
+                phys_bit += chunk;
+                lx += chunk;
+                count -= chunk;
+            }
+        };
+
+        for lz in 0..self.config.size_z {
+            let mut pz = lz + self.ring_z;
+            if pz >= self.config.size_z {
+                pz -= self.config.size_z;
+            }
+            let phys_plane = (pz as usize) * plane;
+            for ly in 0..self.config.size_y {
+                let mut py = ly + self.ring_y;
+                if py >= self.config.size_y {
+                    py -= self.config.size_y;
+                }
+                let phys_row = phys_plane + (py as usize) * sx;
+                scan_span(phys_row + ring_x, 0, first_len, ly, lz, &mut occupied, &mut known_free);
+                if ring_x > 0 {
+                    scan_span(phys_row, first_len, ring_x, ly, lz, &mut occupied, &mut known_free);
+                }
+            }
+        }
+        (occupied, known_free, [self.origin_x_m, self.origin_y_m, self.origin_z_m])
+    }
+
     /// Direct 3D packed-bitmap -> 2D exploration grid projection with circular inflation,
     /// avoiding a multi-megabyte full 3D `snapshot()` allocation every frame.
     pub fn project_exploration_2d_into(

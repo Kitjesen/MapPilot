@@ -56,12 +56,14 @@ use lingtu_nav_rt::client::{now_header, now_unix_ns};
 use lingtu_nav_rt::depth_shm::DepthShmReader;
 use lingtu_nav_rt::depth_supplement::{DepthFrame, DepthIntrinsics};
 use lingtu_nav_rt::geofence::GeofenceStore;
-use lingtu_nav_rt::glass_guard::CameraModel2d;
+use lingtu_nav_rt::glass_guard::{CameraModel2d, GLASS_OBSERVATION_TOPIC};
 use lingtu_nav_rt::navd::{
     build_final_eval_input, build_path_msg, control_mode_name, fsm_overlay_to_mls,
     is_tf_jump_at_body, ExecutionGrid,
-    load_estop_latch, mls_pose, normalize_angle, now_boottime_ns, plan_execution_segment,
-    read_host_boot_id, save_estop_latch, twist_to_msg, yaw_from_quat, AsyncObstacleScene,
+    load_estop_latch, mls_pose, normalize_angle, now_boottime_ns, optional_yaw_from_quat,
+    plan_execution_segment_3d, read_host_boot_id, save_estop_latch,
+    twist_to_msg, yaw_from_quat,
+    AsyncObstacleScene,
     GlobalPlanWorker, LocalizationGate, NavdConfig, OperatorAuthority, PathTracker, PlanWorkerJob,
     PlanWorkerReply, RequestIdCache, StopEvidence, SEGMENT_CMD_CANCEL,
     SEGMENT_CMD_EXECUTE, SEGMENT_STATE_ACCEPTED, SEGMENT_STATE_CANCELLED,
@@ -132,9 +134,11 @@ struct ActiveGoal {
     goal_epoch: u64,
     plan_job_id: u64,
     goal_xyz: [f64; 3],
+    requested_goal_xyz: [f64; 3],
     goal_yaw: f64,
     align_terminal_yaw: bool,
     acceptance_radius_m: f64,
+    requested_acceptance_radius_m: f64,
     max_speed_mps: Option<f64>,
     paused: bool,
     planning: bool,
@@ -633,6 +637,7 @@ struct NavdRuntime {
     last_local_reason: String,
     last_near_field_stop: bool,
     last_safety_stopped: bool,
+    last_physical_settled: bool,
     safety_stop_latched: bool,
     last_safety_reason: String,
     loop_overrun_history: VecDeque<f64>,
@@ -643,6 +648,7 @@ struct NavdRuntime {
     last_geofence_alert_zone: String,
     static_terrain: Option<Arc<TerrainSemanticsGrid>>,
     static_terrain_map_path: String,
+    map_no_go_key: (String, i64),
     live_terrain: Option<Arc<TerrainSemanticsGrid>>,
     live_terrain_gen: u64,
     combined_terrain: Arc<CombinedTerrainSemantics>,
@@ -827,6 +833,7 @@ impl NavdRuntime {
             last_local_reason: String::new(),
             last_near_field_stop: false,
             last_safety_stopped: false,
+            last_physical_settled: false,
             safety_stop_latched: false,
             last_safety_reason: String::new(),
             loop_overrun_history: VecDeque::with_capacity(512),
@@ -837,6 +844,7 @@ impl NavdRuntime {
             last_geofence_alert_zone: String::new(),
             static_terrain: None,
             static_terrain_map_path: String::new(),
+            map_no_go_key: (String::new(), 0),
             live_terrain: None,
             live_terrain_gen: 0,
             combined_terrain: Arc::new(CombinedTerrainSemantics::default()),
@@ -854,7 +862,48 @@ impl NavdRuntime {
         });
     }
 
+    fn octo_options_for_radius(
+        &self,
+        requested_radius_m: f64,
+    ) -> lingtu_mls_core::planner::LtMlsPlannerConfig {
+        let mut opts = self.cfg.octo_options;
+        if requested_radius_m.is_finite() && requested_radius_m > 0.01 {
+            let max_snap = (requested_radius_m - 0.05).max(0.05);
+            let base_xy = if opts.terminal_goal_xy_tolerance_m > 0.0 {
+                opts.terminal_goal_xy_tolerance_m
+            } else {
+                opts.terminal_goal_tolerance_m
+            };
+            opts.terminal_goal_xy_tolerance_m = if base_xy > 0.0 {
+                base_xy.min(max_snap)
+            } else {
+                max_snap
+            };
+        }
+        opts
+    }
+
+    fn refresh_map_no_go(&mut self) {
+        let key = (self.map_path.clone(), self.map_content_epoch);
+        if self.map_no_go_key == key {
+            return;
+        }
+        self.map_no_go_key = key;
+        if self.map_path.is_empty() {
+            self.geofence.set_map_no_go(Vec::new());
+            return;
+        }
+        match lingtu_nav_rt::geofence::load_map_no_go_regions(Path::new(&self.map_path)) {
+            Ok(regions) => self.geofence.set_map_no_go(regions),
+            Err(err) => {
+                eprintln!("[navd] warning: failed to load map no_go.json for {}: {err}", self.map_path);
+                self.geofence.set_map_no_go(Vec::new());
+            }
+        }
+    }
+
     fn refresh_static_terrain(&mut self) {
+        self.refresh_map_no_go();
         if !self.cfg.terrain_semantics_enabled || self.map_path.is_empty() {
             if self.static_terrain.is_some() || !self.static_terrain_map_path.is_empty() {
                 self.static_terrain = None;
@@ -1039,6 +1088,29 @@ impl NavdRuntime {
         }
     }
 
+    fn glass_caution_limit(&self, mono_s: f64) -> Option<f64> {
+        let (pos, yaw) = self.pose?;
+        self.scene.glass_caution_speed_cap_mps(pos, yaw, mono_s)
+    }
+
+    fn teleop_speed_limit_at(&self, mono_s: f64) -> Option<f64> {
+        match (self.teleop_speed_limit(), self.glass_caution_limit(mono_s)) {
+            (Some(g), Some(c)) => Some(g.min(c)),
+            (Some(g), None) => Some(g),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        }
+    }
+
+    fn autonomy_speed_limit_at(&self, mono_s: f64) -> Option<f64> {
+        match (self.autonomy_speed_limit(), self.glass_caution_limit(mono_s)) {
+            (Some(b), Some(c)) => Some(b.min(c)),
+            (Some(b), None) => Some(b),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        }
+    }
+
     fn apply_task_speed_limit(&mut self, task_id: &str, max_speed_mps: f64) -> (bool, String) {
         let new_limit = if max_speed_mps.is_finite() && max_speed_mps > 0.0 {
             Some(max_speed_mps)
@@ -1149,20 +1221,9 @@ impl NavdRuntime {
                         self.map_content_epoch = req.map_content_epoch;
                     }
                     self.refresh_static_terrain();
-                    let yaw = yaw_from_quat(&req.goal.orientation);
-                    let radius = if req.acceptance_radius_m.is_finite()
-                        && req.acceptance_radius_m > 0.01
-                    {
-                        req.acceptance_radius_m
-                    } else {
-                        self.cfg.goal_reached_m
-                    };
-                    // Untagged single-click goals carry a default yaw=0; only align terminal yaw
-                    // on continue_motion or pure in-place rotation goals.
-                    let align_terminal_yaw = req.continue_motion
-                        || self.pose.is_some_and(|(p, _)| {
-                            (goal_xyz[0] - p[0]).hypot(goal_xyz[1] - p[1]) <= radius
-                        });
+                    let explicit_yaw = optional_yaw_from_quat(&req.goal.orientation);
+                    let yaw = explicit_yaw.unwrap_or(0.0);
+                    let align_terminal_yaw = explicit_yaw.is_some();
                     match self.start_goal(
                         effective_task_id,
                         req.request_id.clone(),
@@ -2088,7 +2149,7 @@ impl NavdRuntime {
             cmd_speed
         };
         let speed_limit_mps = self
-            .autonomy_speed_limit()
+            .autonomy_speed_limit_at(mono_s)
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|v| v.min(self.cfg.max_speed_mps))
             .unwrap_or(self.cfg.max_speed_mps);
@@ -2493,7 +2554,7 @@ impl NavdRuntime {
                         } else if let Some((pos, yaw)) = self.pose {
                             let measured_valid = self.odom_fresh(mono_s);
                             let pose_pitch = self.pose_tf.map_or(0.0, |tf| tf.nose_up_pitch());
-                            let teleop_lim = self.teleop_speed_limit();
+                            let teleop_lim = self.teleop_speed_limit_at(mono_s);
                             let assist = self.teleop_avoid.assist_pitched(
                                 twist,
                                 pos,
@@ -2666,9 +2727,9 @@ impl NavdRuntime {
             measured_valid,
             self.pose,
             if is_autonomy_path {
-                self.autonomy_speed_limit()
+                self.autonomy_speed_limit_at(mono_s)
             } else {
-                self.teleop_speed_limit()
+                self.teleop_speed_limit_at(mono_s)
             },
             recovery_escaping,
         );
@@ -2863,6 +2924,9 @@ impl NavdRuntime {
                 self.mppi_local.reset_shaper();
                 LtNavTwist::default()
             } else {
+                if is_autonomy_path && decision.slowed != 0 {
+                    self.mppi_local.record_applied(decision.cmd);
+                }
                 if smoother_active {
                     if (!unassisted_teleop_smoothed || decision.slowed != 0)
                         && self.smoother.commit_applied(decision.cmd, mono_s) != LT_SMOOTHER_ERR_OK
@@ -2926,6 +2990,7 @@ impl NavdRuntime {
             authority: self.authority_label.clone(),
             hold_reason: self.hold_reason.clone(),
             failure_code: self.failure_code.clone(),
+            physical_settled: self.last_physical_settled,
         }
     }
 
@@ -3190,11 +3255,13 @@ impl NavdRuntime {
             "glass_shield": {
                 "glass_guard_enabled": self.cfg.glass_guard_enabled,
                 "glass_guard_class_id": self.cfg.glass_guard_class_id,
+                "spec_intensity_min": self.cfg.glass_spec_intensity_min,
                 "lidar_peak_points": self.scene.lidar_peak_points(),
                 "semantic_age_s": self.scene.semantic_input().map(|(t, _)| (mono_s - t).max(0.0)),
                 "semantic_masks": self.scene.semantic_input().map(|(_, count)| count),
                 "specular_planes": self.scene.specular_glass_plane_count(),
                 "glass_guard_planes": self.scene.glass_guard_plane_count(),
+                "caution_zones": self.scene.glass_caution_zone_count(mono_s),
                 "proprio_barriers": self.scene.virtual_barrier_inject_count(),
                 "conformal_pad_m": self.scene.conformal_quantile_m(),
             },
@@ -3405,7 +3472,7 @@ fn sample_camera_body_pose(
             .or_else(|| {
                 // Depth/semantic publishers may use OS wall clock while pose_buf uses SLAM sensor
                 // clock; map wall-clock frame age onto the SLAM timeline before sampling.
-                if (now_s - stamp_s).abs() <= 0.50 {
+                if (now_s - stamp_s).abs() <= 0.35 {
                     let frame_age_s = (now_s - stamp_s).clamp(0.0, 0.35);
                     let odom_age_s = if rt.last_odom_mono_s >= 0.0 {
                         (mono_s - rt.last_odom_mono_s).clamp(0.0, 0.35)
@@ -3427,6 +3494,39 @@ fn sample_camera_body_pose(
     } else {
         rt.pose_tf
     }
+}
+
+fn peek_json_number_after<'a>(bytes: &'a [u8], key: &[u8]) -> Option<&'a str> {
+    let pos = bytes.windows(key.len()).position(|w| w == key)?;
+    let mut i = pos + key.len();
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b':' {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    while i < bytes.len()
+        && matches!(bytes[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+    {
+        i += 1;
+    }
+    std::str::from_utf8(&bytes[start..i]).ok()
+}
+
+fn peek_glass_obs_header(bytes: &[u8]) -> Option<(f64, i64)> {
+    let stamp_s = peek_json_number_after(bytes, b"\"stamp_s\"")?.parse::<f64>().ok()?;
+    if !stamp_s.is_finite() || stamp_s <= 0.0 {
+        return None;
+    }
+    let gen = peek_json_number_after(bytes, b"\"source_generation\"")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    Some((stamp_s, gen))
 }
 
 fn sample_straight_line(start: [f64; 3], goal: [f64; 3], step_m: f64) -> Vec<[f64; 3]> {
@@ -3461,12 +3561,13 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
     )?;
     let depth_enabled = cfg.depth_supplement.enabled;
     let glass_guard_enabled = cfg.glass_guard_enabled;
+    let want_depth_intake = depth_enabled || glass_guard_enabled;
     if depth_enabled && !cfg.depth_supplement.extrinsic_set {
         eprintln!(
             "lingtu_navd: depth supplement enabled without LINGTU_NAV_CAMERA_TO_BODY; using default optical extrinsics"
         );
     }
-    let depth_sub = depth_enabled
+    let depth_sub = want_depth_intake
         .then(|| {
             session.declare_typed_subscriber::<msg::Image>(
                 topics::CAMERA_DEPTH.wire_key,
@@ -3474,7 +3575,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             )
         })
         .transpose()?;
-    let cam_info_sub = (depth_enabled || glass_guard_enabled)
+    let cam_info_sub = want_depth_intake
         .then(|| {
             session.declare_typed_subscriber::<msg::CameraInfo>(
                 topics::CAMERA_INFO.wire_key,
@@ -3490,8 +3591,12 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             )
         })
         .transpose()?;
+    let glass_obs_sub = glass_guard_enabled
+        .then(|| session.declare_subscriber(GLASS_OBSERVATION_TOPIC, QosProfile::SensorStream))
+        .transpose()?;
     let mut last_glass_ingest_s = f64::NEG_INFINITY;
-    let mut depth_shm = if depth_enabled {
+    let mut last_glass_obs_ingest_s = f64::NEG_INFINITY;
+    let mut depth_shm = if want_depth_intake {
         let shm_name = cfg
             .depth_supplement
             .shm_name
@@ -3954,7 +4059,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                 }
             }
         }
-        if rt.cfg.depth_supplement.enabled {
+        if rt.cfg.depth_supplement.enabled || rt.cfg.glass_guard_enabled {
             let min_depth_period_s = 1.0 / rt.cfg.depth_supplement.max_hz.clamp(1.0, 30.0);
             let due = (mono_s - last_depth_ingest_s) >= min_depth_period_s;
             let mut pending_depth: Option<DepthFrame> = None;
@@ -3975,24 +4080,80 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                 }
             }
             if let Some(frame) = pending_depth {
-                if !(rt.requires_map_tf() && rt.pose_tf.is_none()) {
-                    let intr = frame.inline_intrinsics.or(cached_cam_info);
+                let depth_mono_s = rt.start_instant.elapsed().as_secs_f64();
+                let intr = frame.inline_intrinsics.or(cached_cam_info);
+                if rt.cfg.depth_supplement.enabled
+                    && !(rt.requires_map_tf() && rt.pose_tf.is_none())
+                {
                     let map_body = sample_camera_body_pose(&rt, frame.stamp_s, now_s, mono_s);
-                    if let (Some(intr), Some(map_body)) = (intr, map_body) {
-                        let depth_mono_s = rt.start_instant.elapsed().as_secs_f64();
-                        rt.scene
-                            .submit_depth_frame(frame, intr, map_body, depth_mono_s);
+                    if let (Some(intr_val), Some(map_body)) = (intr, map_body) {
+                        rt.scene.submit_depth_frame_ex(
+                            frame,
+                            Some(intr_val),
+                            Some(map_body),
+                            true,
+                            depth_mono_s,
+                        );
                         last_depth_ingest_s = mono_s;
+                    } else if rt.cfg.glass_guard_enabled {
+                        rt.scene
+                            .submit_depth_frame_ex(frame, intr, None, false, depth_mono_s);
+                        last_depth_ingest_s = mono_s;
+                    }
+                } else if rt.cfg.glass_guard_enabled {
+                    rt.scene
+                        .submit_depth_frame_ex(frame, intr, None, false, depth_mono_s);
+                    last_depth_ingest_s = mono_s;
+                }
+            }
+            if rt.cfg.depth_supplement.enabled {
+                rt.scene.maybe_prune_depth(mono_s);
+            }
+        }
+        if rt.cfg.glass_guard_enabled {
+            if let Some(ref sub) = glass_obs_sub {
+                let mut latest_obs: Option<Vec<u8>> = None;
+                while let Some(sample) = sub.take() {
+                    rt.counters.semantic_rx += 1;
+                    latest_obs = Some(sample.as_bytes().to_vec());
+                }
+                if let Some(bytes) = latest_obs {
+                    if !(rt.requires_map_tf() && rt.pose_tf.is_none())
+                        && (mono_s - last_glass_obs_ingest_s) >= 0.08
+                    {
+                        if let Some((obs_stamp_s, source_gen)) = peek_glass_obs_header(&bytes) {
+                            if let Some(map_body) =
+                                sample_camera_body_pose(&rt, obs_stamp_s, now_s, mono_s)
+                            {
+                                let pos = [map_body.tx, map_body.ty, map_body.tz];
+                                let yaw = map_body.to_pose6d().yaw;
+                                let glass_mono_s = rt.start_instant.elapsed().as_secs_f64();
+                                if rt.scene.submit_glass_observation(
+                                    obs_stamp_s,
+                                    source_gen,
+                                    pos,
+                                    yaw,
+                                    rt.cfg.depth_supplement.camera_to_body,
+                                    rt.cfg.depth_supplement.extrinsic_set,
+                                    cached_cam_info,
+                                    map_body,
+                                    bytes,
+                                    now_s,
+                                    glass_mono_s,
+                                ) {
+                                    last_glass_obs_ingest_s = mono_s;
+                                }
+                            }
+                        }
                     }
                 }
             }
-            rt.scene.maybe_prune_depth(mono_s);
-        }
-        if rt.cfg.glass_guard_enabled {
             if let Some(ref sub) = semantic_sub {
                 if let Ok(Some((sem, _, drained))) = sub.take_latest() {
                     rt.counters.semantic_rx += drained as u64;
-                    if (mono_s - last_glass_ingest_s) >= 0.08 {
+                    if !(rt.requires_map_tf() && rt.pose_tf.is_none())
+                        && (mono_s - last_glass_ingest_s) >= 0.08
+                    {
                         let sem_stamp_s = (sem.header.stamp.sec as f64)
                             + (sem.header.stamp.nanosec as f64) * 1e-9;
                         let map_body = sample_camera_body_pose(&rt, sem_stamp_s, now_s, mono_s);
@@ -4032,7 +4193,13 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                             }
                             let glass_mono_s = rt.start_instant.elapsed().as_secs_f64();
                             if rt.scene.submit_glass_frame(
-                                pos, yaw, cam, &sem, rt.cfg.glass_guard_class_id, glass_mono_s,
+                                pos,
+                                yaw,
+                                cam,
+                                &sem,
+                                rt.cfg.glass_guard_class_id,
+                                now_s,
+                                glass_mono_s,
                             ) {
                                 last_glass_ingest_s = mono_s;
                             }
@@ -4101,6 +4268,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                 if !ms.active_map.frame_id.is_empty() {
                     rt.map_frame = ms.active_map.frame_id.clone();
                 }
+                rt.refresh_map_no_go();
                 rt.inspection_exec
                     .on_map_changed(rt.map_id.as_bytes(), rt.map_content_epoch);
                 rt.semantic_view_frame_epoch =
@@ -4178,7 +4346,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                         identity: rt.map_identity(),
                         start: mls_pose(start_pos, start_yaw),
                         goal: mls_pose([req.goal.x, req.goal.y, req.goal.z], 0.0),
-                        options: rt.cfg.octo_options,
+                        options: rt.octo_options_for_radius(req.acceptance_radius_m),
                         no_go: rt.geofence.mls_no_go_regions(),
                         live_obstacles: rt.live_obstacle_columns_for_plan(),
                         terrain_semantics: rt.current_terrain_for_plan(),
@@ -4314,6 +4482,17 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         }
 
         // 5. Publish periodic NavigationState & OperatorMotionStatus (10 Hz or immediately on control change).
+        let zero_output =
+            linear_speed(rt.last_final_cmd) < 1e-4 && rt.last_final_cmd.wz.abs() < 1e-4;
+        let (physical_settled, _, _) = rt.stop_evidence.physical_settled(
+            zero_output,
+            rt.cfg.publish_cmd_vel,
+            mono_s,
+            rt.cfg.driver_control_max_age_s,
+            rt.cfg.odom_max_age_s,
+        );
+        status_dirty |= physical_settled != rt.last_physical_settled;
+        rt.last_physical_settled = physical_settled;
         if status_dirty || last_nav_state.elapsed() >= Duration::from_millis(100) {
             let nav_state = rt.build_nav_state();
             let _ = nav_state_pub.publish(&nav_state);
@@ -4719,7 +4898,7 @@ mod tests {
             ..Default::default()
         });
         let sem = msg::SemanticImage { width: 64, height: 48, ..Default::default() };
-        rt.scene.submit_glass_frame([0.0; 3], 0.0, CameraModel2d::default(), &sem, 7, 0.0);
+        rt.scene.submit_glass_frame([0.0; 3], 0.0, CameraModel2d::default(), &sem, 7, 0.0, 0.0);
         let path = std::env::temp_dir().join(format!("nav-glass-{}.json", std::process::id()));
         rt.write_status_file(&path);
         let data = fs::read(&path).unwrap();
@@ -4806,6 +4985,8 @@ mod tests {
     fn live_grid_rejection_is_authoritative() {
         let mut rt = NavdRuntime::new(NavdConfig {
             segment_map_max_age_s: 0.35,
+            segment_risk_stop: 50.0,
+            segment_risk_resume: 40.0,
             ..Default::default()
         });
         let start = [0.0625, 0.0625, 0.3];
@@ -4873,6 +5054,8 @@ mod tests {
     fn active_segment_reroutes_or_stops() {
         let mut rt = NavdRuntime::new(NavdConfig {
             segment_map_max_age_s: 0.35,
+            segment_risk_stop: 50.0,
+            segment_risk_resume: 40.0,
             ..Default::default()
         });
         let start = [0.0625, 0.1875, 0.3];
@@ -4942,9 +5125,11 @@ mod tests {
             goal_epoch: 1,
             plan_job_id: 1,
             goal_xyz: [0.0, 5.0, 0.0],
+            requested_goal_xyz: [0.0, 5.0, 0.0],
             goal_yaw: 0.0,
             align_terminal_yaw: false,
             acceptance_radius_m: 0.25,
+            requested_acceptance_radius_m: 0.25,
             max_speed_mps: None,
             paused: false,
             planning: false,
@@ -4961,7 +5146,11 @@ mod tests {
 
     #[test]
     fn grid_goal_keeps_binding() {
-        let mut rt = NavdRuntime::new(NavdConfig::default());
+        let mut rt = NavdRuntime::new(NavdConfig {
+            segment_risk_stop: 50.0,
+            segment_risk_resume: 40.0,
+            ..Default::default()
+        });
         let pos = [0.3125, 0.0625, 0.3];
         let target = [0.5625, 0.0625, 0.3];
         rt.pose = Some((pos, 0.0));
@@ -5041,6 +5230,105 @@ mod tests {
         assert!((rt.tracker.acceptance_radius_m - 0.42).abs() < 1e-6);
         assert_eq!(rt.tracker.goal_yaw, Some(1.25));
         assert!(rt.tracker.align_terminal_yaw);
+    }
+
+    // 3D multi-level segment A* routes up an overlapping U-turn staircase from 1F to 2F
+    // directly above the start column without vertical shortcuts or 1F wall interference.
+    #[test]
+    fn segment_3d_uturn_stairs() {
+        let (w, h) = (16usize, 12usize);
+        let res = 0.5_f64;
+        let mut surfaces = Vec::new();
+        // Floor 1 (z = 0.0) across rows 2..9, cols 2..12.
+        for r in 2..9 {
+            for c in 2..12 {
+                surfaces.push(msg::SurfaceNode3D {
+                    row: r,
+                    col: c,
+                    z_m: 0.0,
+                    terrain_cost: 0,
+                    flags: 0,
+                });
+            }
+        }
+        // U-turn stairs: Flight 1 (row 3..5, cols 6..12, z 0.2->1.2), landing (row 3..8, col 12, z 1.2),
+        // Flight 2 (row 6..8, cols 11..6, z 1.4->2.4).
+        for step in 0..6 {
+            let z = 0.2 * (step as f32 + 1.0);
+            for r in 3..5 {
+                surfaces.push(msg::SurfaceNode3D {
+                    row: r,
+                    col: 6 + step,
+                    z_m: z,
+                    terrain_cost: 15,
+                    flags: 2,
+                });
+            }
+        }
+        for r in 3..8 {
+            surfaces.push(msg::SurfaceNode3D {
+                row: r,
+                col: 12,
+                z_m: 1.2,
+                terrain_cost: 10,
+                flags: 2,
+            });
+        }
+        for step in 0..6 {
+            let z = 1.4 + 0.2 * (step as f32);
+            for r in 6..8 {
+                surfaces.push(msg::SurfaceNode3D {
+                    row: r,
+                    col: 11 - step,
+                    z_m: z,
+                    terrain_cost: 15,
+                    flags: 2,
+                });
+            }
+        }
+        // Floor 2 (z = 2.4) directly overlapping Floor 1 at rows 2..9, cols 2..7.
+        for r in 2..9 {
+            for c in 2..7 {
+                surfaces.push(msg::SurfaceNode3D {
+                    row: r,
+                    col: c,
+                    z_m: 2.4,
+                    terrain_cost: 0,
+                    flags: 0,
+                });
+            }
+        }
+        let grid = msg::ExplorationExecutionGrid {
+            header: now_header("map"),
+            info: msg::MapMetaData {
+                width: w as u32,
+                height: h as u32,
+                resolution: res as f32,
+                ..Default::default()
+            },
+            // Deliberately block 2D occupancy under 2F to verify 3D surface A* is independent.
+            occupancy: vec![100u8; w * h],
+            terrain_cost: vec![100u8; w * h],
+            terrain_risk_ready: true,
+            live: true,
+            surfaces,
+            ..Default::default()
+        };
+        let start = [1.75, 2.25, 0.40]; // Robot body on 1F (ground z=0.0, lift=0.40)
+        let goal = [1.75, 2.25, 2.40]; // Directly above start on 2F (ground z=2.4)
+        let path = plan_execution_segment_3d(&grid, start, goal, 68.0, 20.0)
+            .expect("3D U-turn stair path");
+        assert!(path.len() >= 6, "path must traverse U-turn stairs, got len={}", path.len());
+        assert!(
+            path.iter().any(|p| p[0] > 5.5 && p[2] > 1.2 && p[2] < 2.0),
+            "path must pass through mid-landing around x=6.25, z=1.6; got {path:?}"
+        );
+        let end = *path.last().unwrap();
+        assert!((end[2] - 2.80).abs() < 0.05, "expected lifted 2F z~2.80, got {}", end[2]);
+        for seg in path.windows(2) {
+            let dz = (seg[1][2] - seg[0][2]).abs();
+            assert!(dz <= 0.35, "no vertical jump allowed, got dz={dz} between {seg:?}");
+        }
     }
 
     #[test]
@@ -5382,9 +5670,11 @@ mod tests {
             goal_epoch: 1,
             plan_job_id: 1,
             goal_xyz: [2.0, 0.0, 0.0],
+            requested_goal_xyz: [2.0, 0.0, 0.0],
             goal_yaw: 0.0,
             align_terminal_yaw: false,
             acceptance_radius_m: 0.3,
+            requested_acceptance_radius_m: 0.3,
             max_speed_mps: None,
             paused: false,
             planning: false,
@@ -5459,6 +5749,7 @@ mod tests {
             live: true,
             terrain_risk_stamp: msg::Time { sec: 0, nanosec: 0 },
             terrain_risk_ready: true,
+            surfaces: Vec::new(),
         };
 
         let cfg = NavdConfig::default();
@@ -5552,6 +5843,7 @@ mod tests {
             live: true,
             terrain_risk_stamp: msg::Time { sec: 0, nanosec: 0 },
             terrain_risk_ready: false,
+            surfaces: Vec::new(),
         };
 
         let cfg = NavdConfig::default();
@@ -5733,9 +6025,11 @@ mod tests {
             goal_epoch: 1,
             plan_job_id: 1,
             goal_xyz: [2.0, 0.0, 0.35],
+            requested_goal_xyz: [2.0, 0.0, 0.35],
             goal_yaw: 0.0,
             align_terminal_yaw: false,
             acceptance_radius_m: 0.3,
+            requested_acceptance_radius_m: 0.3,
             max_speed_mps,
             paused: false,
             planning: false,
@@ -6746,5 +7040,43 @@ mod tests {
         thread::sleep(Duration::from_millis(30));
         let _ = rt.scene.poll_snapshot();
         assert_eq!(rt.scene.virtual_barrier_inject_count(), 0);
+    }
+
+    // Header peek parses valid glass_observation_v1 stamps/generations and rejects zero stamps;
+    // real observation channel enforces monotonic stamps and off-thread decoding.
+    #[test]
+    fn glass_obs_header_and_monotonic_gate() {
+        let ok_json = br#"{"schema":"glass_observation_v1","stamp_s":14.25,"source_generation":2,"image_w":640,"image_h":480,"instances":[]}"#;
+        assert_eq!(peek_glass_obs_header(ok_json), Some((14.25, 2)));
+        let zero_json = br#"{"schema":"glass_observation_v1","stamp_s":0.0,"source_generation":2,"image_w":640,"image_h":480,"instances":[]}"#;
+        assert_eq!(peek_glass_obs_header(zero_json), None);
+
+        let mut cfg = NavdConfig::default();
+        cfg.glass_guard_enabled = true;
+        let mut scene = AsyncObstacleScene::new(&cfg);
+        let tf = RigidTransform {
+            tx: 0.0,
+            ty: 0.0,
+            tz: 0.45,
+            qx: 0.0,
+            qy: 0.0,
+            qz: 0.0,
+            qw: 1.0,
+            stamp_s: 14.25,
+        };
+        assert!(scene.submit_glass_observation(
+            14.25, 2, [0.0, 0.0, 0.45], 0.0, [0.0; 6], false, None, tf, ok_json.to_vec(), 14.25, 1.0,
+        ));
+        // Same or older timestamp in the same generation must be rejected.
+        assert!(!scene.submit_glass_observation(
+            14.25, 2, [0.0, 0.0, 0.45], 0.0, [0.0; 6], false, None, tf, ok_json.to_vec(), 14.35, 1.1,
+        ));
+        assert!(!scene.submit_glass_observation(
+            14.10, 2, [0.0, 0.0, 0.45], 0.0, [0.0; 6], false, None, tf, ok_json.to_vec(), 14.45, 1.2,
+        ));
+        // New camera generation resets monotonic watermark cleanly.
+        assert!(scene.submit_glass_observation(
+            1.00, 3, [0.0, 0.0, 0.45], 0.0, [0.0; 6], false, None, tf, ok_json.to_vec(), 14.55, 1.3,
+        ));
     }
 }

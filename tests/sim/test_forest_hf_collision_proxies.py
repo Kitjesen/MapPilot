@@ -589,7 +589,7 @@ def test_full_resolution_materialization_promotes_manifest_and_resolves_session_
     session_path.write_text(
         """schema: lingtu.sim.session.v1
 session_id: forest_hf_collision_promotion
-mujoco_version: 3.10.0
+mujoco_version: 4.1.0
 seed: 20260813
 world: forest_hf@2.0.0
 robots:

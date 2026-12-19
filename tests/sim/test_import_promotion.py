@@ -326,7 +326,7 @@ def test_catalog_and_session_composer_cannot_see_package_before_final_commit(
             "schema": "lingtu.sim.session-intent.v1",
             "session": {
                 "session_id": "promotion_visibility",
-                "mujoco_version": "3.3.7",
+                "mujoco_version": "4.1.0",
                 "seed": 1,
                 "world": "field@1.0.0",
                 "robots": [],

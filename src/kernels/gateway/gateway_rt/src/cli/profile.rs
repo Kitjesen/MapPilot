@@ -136,6 +136,19 @@ const SLAM_RUNTIME_FIELDS: &[(&str, &str)] = &[
     ("track_against_map_period_s", "LINGTU_SLAM_TRACK_AGAINST_MAP_PERIOD_S"),
 ];
 
+const EXPLORE_PARAM_FLOATS: &[(&str, &str, f64, f64)] = &[
+    ("segment.max_distance_m", "LINGTU_NAV_SEGMENT_MAX_DISTANCE_M", 0.25, 50.0),
+    ("risk.stop_threshold", "LINGTU_NAV_SEGMENT_RISK_STOP", 0.0, 100.0),
+    ("risk.resume_threshold", "LINGTU_NAV_SEGMENT_RISK_RESUME", 0.0, 100.0),
+    ("map_input.max_age_s", "LINGTU_NAV_SEGMENT_MAP_MAX_AGE_S", 0.02, 10.0),
+    ("map_input.future_tolerance_s", "LINGTU_NAV_SEGMENT_FUTURE_TOLERANCE_S", 0.0, 2.0),
+];
+
+const EXPLORE_PARAM_INTS: &[(&str, &str, i64, i64)] = &[
+    ("segment.max_waypoints", "LINGTU_NAV_SEGMENT_MAX_WAYPOINTS", 2, 4096),
+    ("map_input.max_cells", "LINGTU_NAV_SEGMENT_MAX_GRID_CELLS", 64, 1_048_576),
+];
+
 fn read_yaml(path: &Path) -> Result<Value> {
     let raw = fs::read_to_string(path).with_context(|| path.display().to_string())?;
     serde_yaml::from_str(&raw).with_context(|| path.display().to_string())
@@ -174,6 +187,18 @@ fn fmt_num(v: f64) -> String {
     } else {
         format!("{v}")
     }
+}
+
+// Match Python float formatting (`12.0`, `0.0`) for RunPlan env parity.
+fn fmt_float(v: f64) -> String {
+    if v == 0.0 {
+        return "0.0".to_owned();
+    }
+    let mut s = format!("{v}");
+    if !s.contains(['.', 'e', 'E']) {
+        s.push_str(".0");
+    }
+    s
 }
 
 fn get_f64(map: Option<&Value>, key: &str, default: Option<f64>) -> Result<f64> {
@@ -448,7 +473,7 @@ fn add_maps_env(
         env.insert((*key).into(), scalar_text(val)?);
     }
     env.insert("LINGTU_MAPD_EXTENDED_LAYERS".into(), "0".into());
-    env.insert("LINGTU_EXPLORE_ROUTE".into(), "live".into());
+    // Leave LINGTU_EXPLORE_ROUTE unset at persistent boot so online mode switches reconfigure route.
     // Expanding obstacles into body-centre coordinates reverses vertical clearances.
     env.insert("LINGTU_MAPD_INFLATION_RADIUS_M".into(), fmt_num(cyl_radius));
     env.insert("LINGTU_MAPD_INFLATION_Z_UP_M".into(), fmt_num(clear_below));
@@ -464,7 +489,69 @@ fn add_explore_env(repo: &Path, env: &mut BTreeMap<String, String>) -> Result<()
         .context("explore.yaml missing explore mapping")?;
     for (k, v) in explore {
         let name = k.as_str().context("explore key must be string")?;
-        env.insert(format!("LINGTU_EXPLORE_{}", name.to_ascii_uppercase()), scalar_text(v)?);
+        let text = match v {
+            Value::Number(n) if n.as_i64().is_none() && n.as_u64().is_none() => {
+                let f = n
+                    .as_f64()
+                    .filter(|f| f.is_finite())
+                    .with_context(|| format!("non-finite explore.{name}"))?;
+                fmt_float(f)
+            }
+            _ => scalar_text(v)?,
+        };
+        env.insert(format!("LINGTU_EXPLORE_{}", name.to_ascii_uppercase()), text);
+    }
+    explore
+        .get("replan_period_s")
+        .and_then(Value::as_f64)
+        .filter(|f| f.is_finite())
+        .context("explore.yaml missing finite explore.replan_period_s")?;
+
+    let find_param = |key: &str| -> Option<&Value> {
+        for section in [
+            doc.get("parameters"),
+            doc.get("standalone").and_then(|s| s.get("parameters")),
+        ] {
+            let Some(m) = section else { continue };
+            if let Some(v) = m.get(key) {
+                return Some(v);
+            }
+            if let Some((group, field)) = key.split_once('.') {
+                if let Some(v) = m.get(group).and_then(|g| g.get(field)) {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    };
+
+    let mut risk_stop = None;
+    let mut risk_resume = None;
+    for &(field, env_key, min, max) in EXPLORE_PARAM_FLOATS {
+        let v = find_param(field)
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite())
+            .with_context(|| format!("explore.yaml missing finite parameter '{field}'"))?;
+        ensure!((min..=max).contains(&v), "explore.yaml {field}={v} outside [{min}, {max}]");
+        if field == "risk.stop_threshold" {
+            risk_stop = Some(v);
+        } else if field == "risk.resume_threshold" {
+            risk_resume = Some(v);
+        }
+        env.insert(env_key.into(), fmt_float(v));
+    }
+    if let (Some(stop), Some(resume)) = (risk_stop, risk_resume) {
+        ensure!(
+            resume <= stop,
+            "explore.yaml risk.resume_threshold ({resume}) exceeds risk.stop_threshold ({stop})"
+        );
+    }
+    for &(field, env_key, min, max) in EXPLORE_PARAM_INTS {
+        let v = find_param(field)
+            .and_then(Value::as_i64)
+            .with_context(|| format!("explore.yaml missing integer parameter '{field}'"))?;
+        ensure!((min..=max).contains(&v), "explore.yaml {field}={v} outside [{min}, {max}]");
+        env.insert(env_key.into(), v.to_string());
     }
     Ok(())
 }
@@ -912,6 +999,77 @@ mod tests {
         let bundle: JsonValue = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
         assert_eq!(bundle["plan"]["identity"]["robot"], "unitree/go2");
         assert_eq!(bundle["environment"]["NAV_GLOBAL_PLANNER"], "octoplanner3d");
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    // Verify explore.yaml segment, risk, map_input, and replan env parity with Python RunPlan.
+    #[test]
+    fn explore_env_matches_run_plan() {
+        let (_, env) = compile_profile(&repo(), "go2", "standard").expect("compile go2 standard");
+        assert_eq!(env["LINGTU_NAV_SEGMENT_MAX_DISTANCE_M"], "12.0");
+        assert_eq!(env["LINGTU_NAV_SEGMENT_MAX_WAYPOINTS"], "128");
+        assert_eq!(env["LINGTU_NAV_SEGMENT_RISK_STOP"], "75.0");
+        assert_eq!(env["LINGTU_NAV_SEGMENT_RISK_RESUME"], "68.0");
+        assert_eq!(env["LINGTU_NAV_SEGMENT_MAX_GRID_CELLS"], "262144");
+        assert_eq!(env["LINGTU_NAV_SEGMENT_MAP_MAX_AGE_S"], "1.5");
+        assert_eq!(env["LINGTU_NAV_SEGMENT_FUTURE_TOLERANCE_S"], "0.25");
+        assert_eq!(env["LINGTU_EXPLORE_REPLAN_PERIOD_S"], "1.5");
+        assert_eq!(env["LINGTU_EXPLORE_TICK_HZ"], "2.0");
+        assert_eq!(env["LINGTU_EXPLORE_RETURN_HOME"], "1");
+        assert!(
+            !env.contains_key("LINGTU_EXPLORE_ROUTE"),
+            "persistent boot must not lock LINGTU_EXPLORE_ROUTE"
+        );
+    }
+
+    // Verify add_maps_env keeps mapd inflation/layers while leaving LINGTU_EXPLORE_ROUTE unset.
+    #[test]
+    fn maps_env_omits_explore_route() {
+        let mut env = BTreeMap::new();
+        add_maps_env(&repo(), 0.35, 0.2, 0.4, &mut env).expect("add_maps_env");
+        assert!(!env.contains_key("LINGTU_EXPLORE_ROUTE"));
+        assert_eq!(env["LINGTU_MAPD_EXTENDED_LAYERS"], "0");
+        assert_eq!(env["LINGTU_MAPD_INFLATION_RADIUS_M"], "0.35");
+    }
+
+    // Verify custom explore.yaml overrides plus hysteresis and missing-replan validation.
+    #[test]
+    fn explore_env_custom_yaml() {
+        let tmp = std::env::temp_dir().join(format!("lt_exp_{}", uuid::Uuid::new_v4()));
+        let cfg_dir = tmp.join("config/system/settings");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let path = cfg_dir.join("explore.yaml");
+
+        fs::write(
+            &path,
+            "parameters:\n  segment:\n    max_distance_m: 8\n    max_waypoints: 64\n  risk.stop_threshold: 70.0\n  risk.resume_threshold: 60.0\n  map_input.max_cells: 131072\n  map_input.max_age_s: 2.0\n  map_input.future_tolerance_s: 0.5\nexplore:\n  replan_period_s: 2.5\n",
+        )
+        .unwrap();
+        let mut env = BTreeMap::new();
+        add_explore_env(&tmp, &mut env).unwrap();
+        assert_eq!(env["LINGTU_NAV_SEGMENT_MAX_DISTANCE_M"], "8.0");
+        assert_eq!(env["LINGTU_NAV_SEGMENT_MAX_WAYPOINTS"], "64");
+        assert_eq!(env["LINGTU_NAV_SEGMENT_RISK_STOP"], "70.0");
+        assert_eq!(env["LINGTU_NAV_SEGMENT_RISK_RESUME"], "60.0");
+        assert_eq!(env["LINGTU_NAV_SEGMENT_MAX_GRID_CELLS"], "131072");
+        assert_eq!(env["LINGTU_NAV_SEGMENT_MAP_MAX_AGE_S"], "2.0");
+        assert_eq!(env["LINGTU_NAV_SEGMENT_FUTURE_TOLERANCE_S"], "0.5");
+        assert_eq!(env["LINGTU_EXPLORE_REPLAN_PERIOD_S"], "2.5");
+
+        fs::write(
+            &path,
+            "parameters:\n  segment.max_distance_m: 12.0\n  segment.max_waypoints: 128\n  risk.stop_threshold: 60.0\n  risk.resume_threshold: 70.0\nstandalone:\n  parameters:\n    map_input.max_cells: 262144\n    map_input.max_age_s: 1.5\n    map_input.future_tolerance_s: 0.25\nexplore:\n  replan_period_s: 1.5\n",
+        )
+        .unwrap();
+        assert!(add_explore_env(&tmp, &mut BTreeMap::new()).is_err());
+
+        fs::write(
+            &path,
+            "parameters:\n  segment.max_distance_m: 12.0\n  segment.max_waypoints: 128\n  risk.stop_threshold: 75.0\n  risk.resume_threshold: 68.0\nstandalone:\n  parameters:\n    map_input.max_cells: 262144\n    map_input.max_age_s: 1.5\n    map_input.future_tolerance_s: 0.25\nexplore:\n  tick_hz: 2.0\n",
+        )
+        .unwrap();
+        assert!(add_explore_env(&tmp, &mut BTreeMap::new()).is_err());
+
         fs::remove_dir_all(tmp).unwrap();
     }
 }

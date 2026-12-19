@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path as AxumPath, State};
 use axum::response::Response;
@@ -13,11 +13,17 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::http_util::{
-    caller_client_id, error_response, header_client_id, is_safe_id, json_response, unix_now_s,
+    caller_client_id, error_response, is_safe_id, json_response, unix_now_s,
     JsonBody, OptionalJsonBody,
 };
-use crate::state::{GatewayState, GoalDispatch, NavTaskRecord};
-use crate::zenoh_bridge::{nav_status_file, traversability_status_file};
+use crate::mode_controller::ModeStatus;
+use crate::state::{
+    ExplorationSnapshot, GatewayState, GoalDispatch, NavTaskRecord, DEFAULT_FRESHNESS_SECS,
+};
+use crate::zenoh_bridge::{
+    explore_snapshot_active, explore_status_file, nav_status_file, read_fresh_status_file,
+    traversability_status_file,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct GoalRequest {
@@ -61,17 +67,25 @@ pub struct ExplorationRequest {
     pub client_id: Option<String>,
 }
 
-// Resolve omitted 2D goal/preview/waypoint Z to live robot elevation instead of forcing 0.0 underground.
-pub(crate) fn resolve_goal_z(state: &GatewayState, z: Option<f64>) -> f64 {
+// Resolve omitted 2D goal/preview/waypoint Z into map frame using map<-odom TF when live.
+pub(crate) fn resolve_goal_z(state: &GatewayState, z: Option<f64>) -> Result<f64, &'static str> {
     if let Some(v) = z {
-        return v;
+        return Ok(v);
     }
     let tel = state.telemetry.read();
-    if tel.odom.updated_at.is_some() && tel.odom.z.is_finite() {
-        tel.odom.z
-    } else {
-        0.0
+    if tel.odom.updated_at.is_none() {
+        return Ok(0.0);
     }
+    let (_, _, mz, _, _, fid) = GatewayState::resolved_odom_pose(&tel);
+    if fid == "map" && mz.is_finite() {
+        return Ok(mz);
+    }
+    let in_static_nav = state.mode_controller.current_status().mode == "nav"
+        && (tel.localization.map_loaded || tel.localization.map_name.is_some());
+    if in_static_nav {
+        return Err("map_odom_tf_unavailable");
+    }
+    Ok(if mz.is_finite() { mz } else { 0.0 })
 }
 
 pub async fn post_nav_goal(
@@ -94,7 +108,16 @@ pub async fn post_nav_goal(
             "goal coordinates must be finite",
         );
     }
-    let goal_z = resolve_goal_z(&state, req.z);
+    let goal_z = match resolve_goal_z(&state, req.z) {
+        Ok(v) => v,
+        Err(code) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                code,
+                "Map localization transform is not ready for 2D goal",
+            );
+        }
+    };
     if state.is_estop_latched() {
         return error_response(
             StatusCode::CONFLICT,
@@ -142,6 +165,7 @@ pub async fn post_nav_goal(
                 tel.nav.active_request_id = outcome.request_id.clone();
                 tel.nav.progress = 0.0;
                 tel.nav.failure_code.clear();
+                tel.nav.physical_settled = false;
                 tel.nav.goal = Some([req.x, req.y, goal_z, req.yaw.unwrap_or(0.0)]);
                 tel.nav.updated_at = Some(Instant::now());
             }
@@ -217,7 +241,7 @@ pub async fn post_nav_cancel(
     .await;
 
     match res {
-        Ok(Ok(outcome)) => {
+        Ok(Ok(outcome)) if outcome.accepted => {
             {
                 let mut tel = state.telemetry.write();
                 tel.nav.lifecycle_state = enums::NavigationLifecycle::CANCELLED;
@@ -234,6 +258,7 @@ pub async fn post_nav_cancel(
             state.emit_event("navigation_cancelled", payload.clone());
             json_response(StatusCode::OK, payload)
         }
+        Ok(Ok(outcome)) => error_response(StatusCode::CONFLICT, "cancel_rejected", outcome.reason),
         Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "cancel_failed", err),
         Err(err) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -299,6 +324,71 @@ pub async fn get_nav_status(State(state): State<Arc<GatewayState>>) -> Response 
     )
 }
 
+fn resolve_explore_target(
+    mode: &ModeStatus,
+    tel_exp: &ExplorationSnapshot,
+    req_route: Option<&str>,
+    req_map_id: Option<&str>,
+) -> Result<(String, String), String> {
+    let cfg_route = GatewayState::resolved_explore_route(mode, tel_exp)
+        .map(str::to_owned)
+        .or_else(|| {
+            let r = tel_exp.route.trim();
+            let m = tel_exp.map_id.trim();
+            // Treat non-default route/map_id or prior daemon/start update as configured.
+            let configured =
+                tel_exp.updated_at.is_some() || !m.is_empty() || (!r.is_empty() && r != "live");
+            configured.then(|| {
+                if !r.is_empty() {
+                    r.to_ascii_lowercase()
+                } else if !m.is_empty() {
+                    "map".to_owned()
+                } else {
+                    "live".to_owned()
+                }
+            })
+        });
+    let cfg_map_id = if !tel_exp.map_id.trim().is_empty() {
+        tel_exp.map_id.trim().to_owned()
+    } else if mode.mode == "explore" {
+        mode.map_name.as_deref().unwrap_or("").trim().to_owned()
+    } else {
+        String::new()
+    };
+
+    let explicit_route = req_route
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let explicit_map_id = req_map_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if let Some(ref active_route) = cfg_route {
+        if let Some(ref r) = explicit_route {
+            if r != active_route {
+                return Err(format!(
+                    "Configured exploration route is '{active_route}', requested '{r}'; use /api/v1/mode/switch to change route or map"
+                ));
+            }
+        }
+        if let Some(ref m) = explicit_map_id {
+            if m != &cfg_map_id {
+                return Err(format!(
+                    "Configured exploration map_id is '{cfg_map_id}', requested '{m}'; use /api/v1/mode/switch to change route or map"
+                ));
+            }
+        }
+        return Ok((active_route.clone(), cfg_map_id));
+    }
+
+    Ok((
+        explicit_route.unwrap_or_else(|| "live".to_owned()),
+        explicit_map_id.unwrap_or_default(),
+    ))
+}
+
 pub async fn post_exploration_start(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -315,8 +405,21 @@ pub async fn post_exploration_start(
             "Cannot start exploration while E-stop is latched",
         );
     }
-    let route = req.route.unwrap_or_else(|| "live".to_owned());
-    let map_id = req.map_id.unwrap_or_default();
+    let mode = state.mode_controller.current_status();
+    let (route, map_id) = {
+        let tel = state.telemetry.read();
+        match resolve_explore_target(
+            &mode,
+            &tel.exploration,
+            req.route.as_deref(),
+            req.map_id.as_deref(),
+        ) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                return error_response(StatusCode::CONFLICT, "explore_route_mismatch", msg);
+            }
+        }
+    };
     let reason = req
         .reason
         .unwrap_or_else(|| "operator start exploration".to_owned());
@@ -376,6 +479,115 @@ pub async fn post_exploration_start(
             format!("exploration start failed: {err}"),
         ),
     }
+}
+
+async fn set_exploration_paused(
+    state: Arc<GatewayState>,
+    headers: HeaderMap,
+    req: ExplorationRequest,
+    pause: bool,
+) -> Response {
+    let caller = caller_client_id(req.client_id.as_deref(), &headers);
+    if let Err(resp) = state.check_control_lease(caller) {
+        return resp;
+    }
+    if !pause && state.is_estop_latched() {
+        return error_response(
+            StatusCode::CONFLICT,
+            "estop_latched",
+            "Cannot resume exploration while E-stop is latched",
+        );
+    }
+    let (action, kind, next_state, default_reason, rej_code, fail_code, err_code) = if pause {
+        (
+            "pause",
+            enums::ExplorationCommandKind::PAUSE,
+            "paused",
+            "operator pause exploration",
+            "exploration_pause_rejected",
+            "exploration_pause_failed",
+            "exploration_pause_error",
+        )
+    } else {
+        (
+            "resume",
+            enums::ExplorationCommandKind::RESUME,
+            "running",
+            "operator resume exploration",
+            "exploration_resume_rejected",
+            "exploration_resume_failed",
+            "exploration_resume_error",
+        )
+    };
+    let Some((run_id, product_session_id)) = state.active_explore_identity() else {
+        return error_response(
+            StatusCode::CONFLICT,
+            "exploration_not_active",
+            format!("No active exploration run to {action}"),
+        );
+    };
+    let reason = req.reason.unwrap_or_else(|| default_reason.to_owned());
+    let backend = Arc::clone(&state.backend);
+    let run_c = run_id.clone();
+    let sess_c = product_session_id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        backend.send_explore_command(kind, &run_c, &sess_c, "", "", &reason)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(outcome)) if outcome.accepted => {
+            let (route, map_id) = {
+                let mut tel = state.telemetry.write();
+                tel.exploration.active = true;
+                tel.exploration.run_id = run_id.clone();
+                tel.exploration.product_session_id = product_session_id.clone();
+                tel.exploration.state = next_state.to_owned();
+                tel.exploration.reason = outcome.reason.clone();
+                tel.exploration.updated_at = Some(Instant::now());
+                (tel.exploration.route.clone(), tel.exploration.map_id.clone())
+            };
+            let payload = json!({
+                "ok": true,
+                "accepted": true,
+                "active": true,
+                "exploring": true,
+                "paused": pause,
+                "run_id": run_id,
+                "product_session_id": product_session_id,
+                "state": next_state,
+                "route": route,
+                "map_id": map_id,
+                "request_id": outcome.request_id,
+                "reason": outcome.reason,
+            });
+            state.emit_event("exploration", payload.clone());
+            json_response(StatusCode::OK, payload)
+        }
+        Ok(Ok(outcome)) => error_response(StatusCode::CONFLICT, rej_code, outcome.reason),
+        Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, fail_code, err),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            err_code,
+            format!("exploration {action} failed: {err}"),
+        ),
+    }
+}
+
+pub async fn post_exploration_pause(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    OptionalJsonBody(req): OptionalJsonBody<ExplorationRequest>,
+) -> Response {
+    set_exploration_paused(state, headers, req, true).await
+}
+
+pub async fn post_exploration_resume(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    OptionalJsonBody(req): OptionalJsonBody<ExplorationRequest>,
+) -> Response {
+    set_exploration_paused(state, headers, req, false).await
 }
 
 pub async fn post_exploration_stop(
@@ -445,25 +657,133 @@ pub async fn post_exploration_stop(
     }
 }
 
+// Project GET /api/v1/explore/status with parity to Python `explore_status_payload`,
+// preferring fresh `explore_status.json` from `lingtu_explore_dds` when available.
+pub(crate) fn build_explore_status_payload(
+    snapshot: Option<&Value>,
+    tel_exp: &ExplorationSnapshot,
+    mode: &ModeStatus,
+) -> Value {
+    let mode_route = GatewayState::resolved_explore_route(mode, tel_exp);
+    if let Some(snap) = snapshot {
+        let active = explore_snapshot_active(snap);
+        let map_obj = snap
+            .get("map")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let map_id = map_obj
+            .get("map_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let run_id = snap
+            .get("exploration_run_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let route = snap
+            .get("route")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(mode_route)
+            .unwrap_or("live");
+        let state_name = snap
+            .get("state")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if active { "running" } else { "idle" });
+        let reason = snap.get("reason").and_then(Value::as_str).unwrap_or("");
+        return json!({
+            "available": true,
+            "backend": "tare",
+            "exploring": active,
+            "active": active,
+            "paused": snap.get("paused").and_then(Value::as_bool).unwrap_or(false),
+            "ready": snap.get("ready").and_then(Value::as_bool).unwrap_or(false),
+            "run_id": run_id,
+            "exploration_run_id": run_id,
+            "state": state_name,
+            "route": route,
+            "map_id": map_id,
+            "map": map_obj,
+            "reason": reason,
+            "pending_goal": snap.get("pending_goal").cloned().unwrap_or(Value::Null),
+            "pending_segment": snap.get("pending_segment").cloned().unwrap_or(Value::Null),
+            "planner": snap.get("planner").cloned().unwrap_or(Value::Null),
+            "counters": snap.get("counters").cloned().unwrap_or(Value::Null),
+            "run_event_outbox": snap.get("run_event_outbox").cloned().unwrap_or(Value::Null),
+            "tare": {
+                "runtime": "native_dds",
+                "active": active,
+            },
+        });
+    }
+
+    let route = if !tel_exp.route.trim().is_empty() {
+        tel_exp.route.as_str()
+    } else if let Some(r) = mode_route {
+        r
+    } else if mode.map_name.as_deref().is_some_and(|s| !s.is_empty()) {
+        "map"
+    } else {
+        "live"
+    };
+    let map_id = if !tel_exp.map_id.trim().is_empty() {
+        tel_exp.map_id.as_str()
+    } else {
+        mode.map_name.as_deref().unwrap_or("")
+    };
+    json!({
+        "available": true,
+        "backend": "tare",
+        "exploring": tel_exp.active,
+        "active": tel_exp.active,
+        "paused": tel_exp.state == "paused",
+        "ready": false,
+        "run_id": tel_exp.run_id,
+        "exploration_run_id": tel_exp.run_id,
+        "state": tel_exp.state,
+        "route": route,
+        "map_id": map_id,
+        "map": Value::Null,
+        "reason": tel_exp.reason,
+        "pending_goal": Value::Null,
+        "pending_segment": Value::Null,
+        "planner": Value::Null,
+        "counters": Value::Null,
+        "run_event_outbox": Value::Null,
+        "tare": {
+            "runtime": "native_dds",
+            "active": tel_exp.active,
+        },
+    })
+}
+
 pub async fn get_exploration_status(State(state): State<Arc<GatewayState>>) -> Response {
+    let explicit_file = std::env::var("LINGTU_EXPLORE_STATUS_FILE")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let snapshot = if state.backend.is_live_zenoh() || explicit_file {
+        let max_age_s = std::env::var("LINGTU_EXPLORE_STATUS_MAX_AGE_S")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(6.0);
+        tokio::task::spawn_blocking(move || {
+            read_fresh_status_file(&explore_status_file(), "stamp_s", max_age_s)
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let mode = state.mode_controller.current_status();
     let tel = state.telemetry.read();
     json_response(
         StatusCode::OK,
-        json!({
-            "available": true,
-            "backend": "tare",
-            "exploring": tel.exploration.active,
-            "active": tel.exploration.active,
-            "run_id": tel.exploration.run_id,
-            "state": tel.exploration.state,
-            "route": tel.exploration.route,
-            "map_id": tel.exploration.map_id,
-            "reason": tel.exploration.reason,
-            "tare": {
-                "runtime": "native_dds",
-                "active": tel.exploration.active,
-            },
-        }),
+        build_explore_status_payload(snapshot.as_ref(), &tel.exploration, &mode),
     )
 }
 
@@ -520,6 +840,8 @@ pub struct GoalCandidateRequest {
 pub struct TaskControlRequest {
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -532,6 +854,8 @@ pub struct DirectedExploreRequest {
     pub ttl_s: Option<f64>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
 }
 
 fn read_json_shm(path: &Path) -> Option<Value> {
@@ -578,6 +902,11 @@ pub async fn get_nav_dds_snapshot(State(state): State<Arc<GatewayState>>) -> Res
         .iter()
         .map(|p| json!({"x": p[0], "y": p[1], "z": p[2], "frame_id": "map"}))
         .collect();
+    let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
+    let nav_fresh = tel
+        .nav
+        .nav_state_updated_at
+        .is_some_and(|t| t.elapsed() <= freshness);
     let nav_state = json!({
         "state": GatewayState::nav_lifecycle_name(tel.nav.lifecycle_state),
         "lifecycle_state": tel.nav.lifecycle_state,
@@ -589,6 +918,7 @@ pub async fn get_nav_dds_snapshot(State(state): State<Arc<GatewayState>>) -> Res
         "authority": tel.nav.authority,
         "hold_reason": tel.nav.hold_reason,
         "failure_code": tel.nav.failure_code,
+        "physical_settled": nav_fresh && tel.nav.physical_settled,
     });
     let cmd_vel = nav_endpoint
         .as_ref()
@@ -697,7 +1027,17 @@ pub async fn post_nav_plan(
     let backend = Arc::clone(&state.backend);
     let radius = req.acceptance_radius_m.unwrap_or(0.5);
     let timeout_s = req.timeout_s.unwrap_or(3.0).clamp(0.2, 15.0);
-    let (x, y, z) = (req.x, req.y, resolve_goal_z(&state, req.z));
+    let z = match resolve_goal_z(&state, req.z) {
+        Ok(v) => v,
+        Err(code) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                code,
+                "Map localization transform is not ready for 2D plan preview",
+            );
+        }
+    };
+    let (x, y, z) = (req.x, req.y, z);
     let res = tokio::task::spawn_blocking(move || {
         backend.send_plan_preview(x, y, z, radius, timeout_s)
     })
@@ -742,7 +1082,25 @@ pub async fn post_nav_goal_candidate(
             }),
         );
     }
-    let goal_z = resolve_goal_z(&state, req.z);
+    let goal_z = match resolve_goal_z(&state, req.z) {
+        Ok(v) => v,
+        Err(code) => {
+            return json_response(
+                StatusCode::OK,
+                json!({
+                    "schema_version": 1,
+                    "ok": false,
+                    "status": "blocked",
+                    "motion_published": false,
+                    "target": Value::Null,
+                    "preview": Value::Null,
+                    "reasons": [code],
+                    "error": code,
+                    "ts": ts,
+                }),
+            );
+        }
+    };
 
     let target = json!({
         "x": req.x,
@@ -1219,7 +1577,7 @@ pub async fn post_nav_task_resume(
             "Invalid navigation task_id",
         );
     }
-    if let Err(resp) = state.check_control_lease(header_client_id(&headers)) {
+    if let Err(resp) = state.check_control_lease(caller_client_id(req.client_id.as_deref(), &headers)) {
         return resp;
     }
     if state.is_estop_latched() {
@@ -1245,6 +1603,7 @@ pub async fn post_nav_task_resume(
                 let mut tel = state.telemetry.write();
                 if tel.nav.active_task_id == task_id {
                     tel.nav.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
+                    tel.nav.physical_settled = false;
                     tel.nav.updated_at = Some(Instant::now());
                 }
             }
@@ -1275,7 +1634,7 @@ pub async fn post_explore_directed(
     headers: HeaderMap,
     JsonBody(req): JsonBody<DirectedExploreRequest>,
 ) -> Response {
-    if let Err(resp) = state.check_control_lease(header_client_id(&headers)) {
+    if let Err(resp) = state.check_control_lease(caller_client_id(req.client_id.as_deref(), &headers)) {
         return resp;
     }
     if !req.x.is_finite()
@@ -1411,5 +1770,58 @@ mod tests {
         assert_eq!(out["path"].as_array().map(Vec::len), Some(2));
         assert_eq!(out["count"], 2);
         assert!((out["distance_m"].as_f64().unwrap() - 5.0).abs() < 1e-6);
+    }
+
+    // Verify /api/v1/explore/status projects live daemon snapshot fields and falls back cleanly.
+    #[test]
+    fn explore_status_snapshot_parity() {
+        let ctrl = crate::mode_controller::RuntimeModeController::load(Path::new("no-modes"));
+        let mode = ctrl.current_status();
+        let mut tel_exp = ExplorationSnapshot::default();
+        tel_exp.active = true;
+        tel_exp.run_id = "run-fallback".to_owned();
+        tel_exp.state = "running".to_owned();
+
+        let fallback = build_explore_status_payload(None, &tel_exp, &mode);
+        assert_eq!(fallback["active"], true);
+        assert_eq!(fallback["exploring"], true);
+        assert_eq!(fallback["paused"], false);
+        assert_eq!(fallback["ready"], false);
+        assert_eq!(fallback["run_id"], "run-fallback");
+        assert_eq!(fallback["exploration_run_id"], "run-fallback");
+        assert_eq!(fallback["state"], "running");
+        assert_eq!(fallback["pending_segment"], Value::Null);
+
+        let snap = json!({
+            "active": true,
+            "paused": false,
+            "ready": true,
+            "state": "running",
+            "route": "map",
+            "exploration_run_id": "run-live-7",
+            "map": {"map_id": "office", "content_epoch": 3},
+            "reason": "tracking_segment",
+            "pending_goal": null,
+            "pending_segment": {"request_id": "seg-4", "distance_m": 4.2},
+            "planner": {"frontier_count": 9},
+            "counters": {"segments_dispatched": 4},
+            "run_event_outbox": {"pending": 0}
+        });
+        let live = build_explore_status_payload(Some(&snap), &tel_exp, &mode);
+        assert_eq!(live["available"], true);
+        assert_eq!(live["active"], true);
+        assert_eq!(live["exploring"], true);
+        assert_eq!(live["paused"], false);
+        assert_eq!(live["ready"], true);
+        assert_eq!(live["run_id"], "run-live-7");
+        assert_eq!(live["exploration_run_id"], "run-live-7");
+        assert_eq!(live["route"], "map");
+        assert_eq!(live["map_id"], "office");
+        assert_eq!(live["map"]["content_epoch"], 3);
+        assert_eq!(live["pending_segment"]["request_id"], "seg-4");
+        assert_eq!(live["planner"]["frontier_count"], 9);
+        assert_eq!(live["counters"]["segments_dispatched"], 4);
+        assert_eq!(live["run_event_outbox"]["pending"], 0);
+        assert_eq!(live["tare"]["active"], true);
     }
 }

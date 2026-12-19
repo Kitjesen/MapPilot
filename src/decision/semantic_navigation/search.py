@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass, field
 
 from runtime.msgs.numpy_compat import np
@@ -73,6 +74,7 @@ class SearchHistory:
     interrupting: bool = False
     retry_after: float = 0.0
     revisit_id: str = ""
+    started_ts: float = field(default_factory=time.time)
 
     def observe(self, view: dict[str, float]) -> None:
         if self.views:

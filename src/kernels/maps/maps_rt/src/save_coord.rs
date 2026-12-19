@@ -1662,15 +1662,19 @@ where
     } else {
         "no_patch_bundle"
     };
+    let mut dufo_kept_xyz: Option<Vec<LtMapPointXyz>> = None;
     if has_patch_bundle {
         let mut opts = CleanStaticOptions::default();
         opts.map_dir = processed_dir.to_path_buf();
         opts.apply_to_map = true;
         opts.overwrite = true;
+        opts.collect_kept_xyz = true;
+        opts.skip_clean_pcd_write = true;
         let clean_res = clean_static_map(&opts);
         if clean_res.stats.success != 0 && clean_res.stats.applied != 0 {
             dufo_applied = true;
             dufo_removed = clean_res.stats.removed_points;
+            dufo_kept_xyz = clean_res.kept_points_xyz;
             under_floor_removed = clean_res.under_floor.removed;
             under_floor_evaluated = clean_res.under_floor.evaluated;
             if !clean_res.under_floor.skip_reason.is_empty() {
@@ -1697,9 +1701,14 @@ where
         return Err("cancelled".into());
     }
     on_phase("BUILD_ARTIFACTS", 0.72, "building navigation maps");
-    let processed_pcd = processed_dir.join("map.pcd");
-    let pts = load_pcd_file(&processed_pcd)
-        .map_err(|e| format!("failed to read processed map.pcd: {}", e.message))?;
+    let pts = match dufo_kept_xyz {
+        Some(kept) => kept,
+        None => {
+            let processed_pcd = processed_dir.join("map.pcd");
+            load_pcd_file(&processed_pcd)
+                .map_err(|e| format!("failed to read processed map.pcd: {}", e.message))?
+        }
+    };
     let point_count = pts.len() as u64;
     if point_count == 0 {
         return Err("committed map.pcd has zero finite points".into());
@@ -1709,17 +1718,28 @@ where
     let staging = create_staging_dir(store.root_dir(), "save_staging", &id)?;
     let staging_dir = staging.path().to_path_buf();
 
-    write_map_pcd_with_preview(&staging_dir, &pts)?;
-    on_phase("BUILD_ARTIFACTS", 0.82, "generating chunks and 2D navigation grids");
+    on_phase("BUILD_ARTIFACTS", 0.82, "writing map, chunks, and 2D navigation grids");
     let map_pcd_staged = staging_dir.join("map.pcd");
-    let occ_ok = std::thread::scope(|s| {
-        let chunk_h = s.spawn(|| {
-            let _ = prewarm_spatial_chunks(&map_pcd_staged, &pts);
+    let (write_res, occ_ok) = std::thread::scope(|s| {
+        let io_h = s.spawn(|| -> Result<(), String> {
+            write_binary_xyz_pcd_file(&map_pcd_staged, &pts)
+                .map_err(|e| format!("failed to write binary map.pcd: {}", e.message))?;
+            std::thread::scope(|inner| {
+                let chunk_h = inner.spawn(|| {
+                    let _ = prewarm_spatial_chunks(&map_pcd_staged, &pts);
+                });
+                let prev = write_preview_pcd(&staging_dir, &pts);
+                let _ = chunk_h.join();
+                prev
+            })
         });
         let occ = build_2d_artifacts(&staging_dir, &pts).is_ok();
-        let _ = chunk_h.join();
-        occ
+        let io_res = io_h
+            .join()
+            .unwrap_or_else(|_| Err("map.pcd staging writer panicked".into()));
+        (io_res, occ)
     });
+    write_res?;
     copy_saved_aux_artifacts(processed_dir, &source_work, &staging_dir, pgo_outcome.performed)?;
     copy_preserved_annotations(&target_dir, &staging_dir)?;
     if let Some(grid) = terrain_semantics {
@@ -1829,19 +1849,56 @@ pub fn build_2d_artifacts(
         return Err("cannot build 2D grids from empty point cloud".into());
     }
     let resolution = 0.1_f64;
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for p in pts {
-        let (x, y) = (p.x as f64, p.y as f64);
-        if x.is_finite() && y.is_finite() {
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x);
-            max_y = max_y.max(y);
+    let (min_x, min_y, max_x, max_y) = if pts.len() >= 262_144 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 8);
+        let chunk_sz = pts.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = pts
+                .chunks(chunk_sz)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let (mut lx0, mut ly0) = (f64::INFINITY, f64::INFINITY);
+                        let (mut lx1, mut ly1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+                        for p in chunk {
+                            let (x, y) = (p.x as f64, p.y as f64);
+                            if x.is_finite() && y.is_finite() {
+                                lx0 = lx0.min(x);
+                                ly0 = ly0.min(y);
+                                lx1 = lx1.max(x);
+                                ly1 = ly1.max(y);
+                            }
+                        }
+                        (lx0, ly0, lx1, ly1)
+                    })
+                })
+                .collect();
+            let mut acc = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for h in handles {
+                let (lx0, ly0, lx1, ly1) = h.join().unwrap();
+                acc.0 = acc.0.min(lx0);
+                acc.1 = acc.1.min(ly0);
+                acc.2 = acc.2.max(lx1);
+                acc.3 = acc.3.max(ly1);
+            }
+            acc
+        })
+    } else {
+        let (mut lx0, mut ly0) = (f64::INFINITY, f64::INFINITY);
+        let (mut lx1, mut ly1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for p in pts {
+            let (x, y) = (p.x as f64, p.y as f64);
+            if x.is_finite() && y.is_finite() {
+                lx0 = lx0.min(x);
+                ly0 = ly0.min(y);
+                lx1 = lx1.max(x);
+                ly1 = ly1.max(y);
+            }
         }
-    }
+        (lx0, ly0, lx1, ly1)
+    };
     if !min_x.is_finite() {
         return Err("no finite XY points".into());
     }
@@ -1857,32 +1914,96 @@ pub fn build_2d_artifacts(
     const TILE_CELLS: i32 = 10;
     let tile_cols = ((cols + TILE_CELLS - 1) / TILE_CELLS).max(1) as usize;
     let tile_rows = ((rows + TILE_CELLS - 1) / TILE_CELLS).max(1) as usize;
-    let mut tile_min_z = vec![f32::INFINITY; tile_rows * tile_cols];
-    let mut cell_min_z = vec![f32::INFINITY; n];
-    let mut global_min_z = f32::INFINITY;
-    for p in pts {
-        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
-            continue;
-        }
-        let col = (((p.x as f64) - origin_x) / resolution).floor() as i32;
-        let row = (((p.y as f64) - origin_y) / resolution).floor() as i32;
-        if col < 0 || col >= cols || row < 0 || row >= rows {
-            continue;
-        }
-        let idx = (row as usize) * (cols as usize) + (col as usize);
-        if p.z < cell_min_z[idx] {
-            cell_min_z[idx] = p.z;
-        }
-        let tc = (col / TILE_CELLS) as usize;
-        let tr = (row / TILE_CELLS) as usize;
-        let tidx = tr * tile_cols + tc;
-        if p.z < tile_min_z[tidx] {
-            tile_min_z[tidx] = p.z;
-        }
-        if p.z < global_min_z {
-            global_min_z = p.z;
-        }
-    }
+    let (tile_min_z, cell_min_z, global_min_z) =
+        if pts.len() >= 262_144 && n <= 1_048_576 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .clamp(2, 4);
+            let chunk_sz = pts.len().div_ceil(workers);
+            let parts: Vec<_> = std::thread::scope(|s| {
+                let handles: Vec<_> = pts
+                    .chunks(chunk_sz)
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            let mut tmin = vec![f32::INFINITY; tile_rows * tile_cols];
+                            let mut cmin = vec![f32::INFINITY; n];
+                            let mut gmin = f32::INFINITY;
+                            for p in chunk {
+                                if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                                    continue;
+                                }
+                                let col = (((p.x as f64) - origin_x) / resolution).floor() as i32;
+                                let row = (((p.y as f64) - origin_y) / resolution).floor() as i32;
+                                if col < 0 || col >= cols || row < 0 || row >= rows {
+                                    continue;
+                                }
+                                let idx = (row as usize) * (cols as usize) + (col as usize);
+                                if p.z < cmin[idx] {
+                                    cmin[idx] = p.z;
+                                }
+                                let tidx = (row / TILE_CELLS) as usize * tile_cols
+                                    + (col / TILE_CELLS) as usize;
+                                if p.z < tmin[tidx] {
+                                    tmin[tidx] = p.z;
+                                }
+                                if p.z < gmin {
+                                    gmin = p.z;
+                                }
+                            }
+                            (tmin, cmin, gmin)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut iter = parts.into_iter();
+            let (mut tmin, mut cmin, mut gmin) = iter.next().unwrap();
+            for (ptmin, pcmin, pgmin) in iter {
+                for (a, b) in tmin.iter_mut().zip(ptmin.iter()) {
+                    if *b < *a {
+                        *a = *b;
+                    }
+                }
+                for (a, b) in cmin.iter_mut().zip(pcmin.iter()) {
+                    if *b < *a {
+                        *a = *b;
+                    }
+                }
+                if pgmin < gmin {
+                    gmin = pgmin;
+                }
+            }
+            (tmin, cmin, gmin)
+        } else {
+            let mut tmin = vec![f32::INFINITY; tile_rows * tile_cols];
+            let mut cmin = vec![f32::INFINITY; n];
+            let mut gmin = f32::INFINITY;
+            for p in pts {
+                if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                    continue;
+                }
+                let col = (((p.x as f64) - origin_x) / resolution).floor() as i32;
+                let row = (((p.y as f64) - origin_y) / resolution).floor() as i32;
+                if col < 0 || col >= cols || row < 0 || row >= rows {
+                    continue;
+                }
+                let idx = (row as usize) * (cols as usize) + (col as usize);
+                if p.z < cmin[idx] {
+                    cmin[idx] = p.z;
+                }
+                let tc = (col / TILE_CELLS) as usize;
+                let tr = (row / TILE_CELLS) as usize;
+                let tidx = tr * tile_cols + tc;
+                if p.z < tmin[tidx] {
+                    tmin[tidx] = p.z;
+                }
+                if p.z < gmin {
+                    gmin = p.z;
+                }
+            }
+            (tmin, cmin, gmin)
+        };
 
     // Detect obstacle-only tiles (e.g. a flat tabletop occluding the floor): check
     // 4-connected neighbors for a sharp vertical step (0.55..1.80 m) WITHOUT
@@ -1997,35 +2118,98 @@ pub fn build_2d_artifacts(
         }
     }
 
-    let mut grid = vec![-1i8; n];
-    for p in pts {
-        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
-            continue;
+    let grid = if pts.len() >= 262_144 && n <= 1_048_576 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 4);
+        let chunk_sz = pts.len().div_ceil(workers);
+        let ground_ref = &cell_is_ground;
+        let cmin_ref = &cell_min_z;
+        let tgz_ref = &tile_ground_z;
+        let parts: Vec<Vec<i8>> = std::thread::scope(|s| {
+            let handles: Vec<_> = pts
+                .chunks(chunk_sz)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let mut lg = vec![-1i8; n];
+                        for p in chunk {
+                            if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                                continue;
+                            }
+                            let col = (((p.x as f64) - origin_x) / resolution).floor() as i32;
+                            let row = (((p.y as f64) - origin_y) / resolution).floor() as i32;
+                            if col < 0 || col >= cols || row < 0 || row >= rows {
+                                continue;
+                            }
+                            let tidx = (row / TILE_CELLS) as usize * tile_cols
+                                + (col / TILE_CELLS) as usize;
+                            let idx = (row as usize) * cols_u + (col as usize);
+                            let ground_z = if ground_ref[idx] {
+                                cmin_ref[idx]
+                            } else {
+                                tgz_ref[tidx]
+                            };
+                            if !ground_z.is_finite() {
+                                continue;
+                            }
+                            let dz = p.z - ground_z;
+                            if dz > 0.25 && dz < 1.8 {
+                                lg[idx] = 100;
+                            } else if ground_ref[idx] && dz <= 0.25 && lg[idx] < 0 {
+                                lg[idx] = 0;
+                            }
+                        }
+                        lg
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut iter = parts.into_iter();
+        let mut merged = iter.next().unwrap();
+        for part in iter {
+            for (dst, w) in merged.iter_mut().zip(part.iter()) {
+                if *w == 100 {
+                    *dst = 100;
+                } else if *w == 0 && *dst < 0 {
+                    *dst = 0;
+                }
+            }
         }
-        let col = (((p.x as f64) - origin_x) / resolution).floor() as i32;
-        let row = (((p.y as f64) - origin_y) / resolution).floor() as i32;
-        if col < 0 || col >= cols || row < 0 || row >= rows {
-            continue;
+        merged
+    } else {
+        let mut lg = vec![-1i8; n];
+        for p in pts {
+            if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                continue;
+            }
+            let col = (((p.x as f64) - origin_x) / resolution).floor() as i32;
+            let row = (((p.y as f64) - origin_y) / resolution).floor() as i32;
+            if col < 0 || col >= cols || row < 0 || row >= rows {
+                continue;
+            }
+            let tc = (col / TILE_CELLS) as usize;
+            let tr = (row / TILE_CELLS) as usize;
+            let tidx = tr * tile_cols + tc;
+            let idx = (row as usize) * cols_u + (col as usize);
+            let ground_z = if cell_is_ground[idx] {
+                cell_min_z[idx]
+            } else {
+                tile_ground_z[tidx]
+            };
+            if !ground_z.is_finite() {
+                continue;
+            }
+            let dz = p.z - ground_z;
+            if dz > 0.25 && dz < 1.8 {
+                lg[idx] = 100;
+            } else if cell_is_ground[idx] && dz <= 0.25 && lg[idx] < 0 {
+                lg[idx] = 0;
+            }
         }
-        let tc = (col / TILE_CELLS) as usize;
-        let tr = (row / TILE_CELLS) as usize;
-        let tidx = tr * tile_cols + tc;
-        let idx = (row as usize) * cols_u + (col as usize);
-        let ground_z = if cell_is_ground[idx] {
-            cell_min_z[idx]
-        } else {
-            tile_ground_z[tidx]
-        };
-        if !ground_z.is_finite() {
-            continue;
-        }
-        let dz = p.z - ground_z;
-        if dz > 0.25 && dz < 1.8 {
-            grid[idx] = 100;
-        } else if cell_is_ground[idx] && dz <= 0.25 && grid[idx] < 0 {
-            grid[idx] = 0;
-        }
-    }
+        lg
+    };
     let meta = LtMapGridMeta {
         rows,
         cols,
@@ -2061,14 +2245,7 @@ pub fn build_2d_artifacts(
     Ok(meta)
 }
 
-/// Writes `map.pcd` as binary XYZ and maintains `preview.pcd` (uniformly sampled to
-/// `PREVIEW_MAX_POINTS` when larger, removed when <= threshold).
-pub fn write_map_pcd_with_preview(
-    map_dir: &Path,
-    points: &[LtMapPointXyz],
-) -> Result<(), String> {
-    write_binary_xyz_pcd_file(&map_dir.join("map.pcd"), points)
-        .map_err(|e| format!("failed to write binary map.pcd: {}", e.message))?;
+fn write_preview_pcd(map_dir: &Path, points: &[LtMapPointXyz]) -> Result<(), String> {
     let preview_path = map_dir.join("preview.pcd");
     if points.len() <= PREVIEW_MAX_POINTS {
         let _ = fs::remove_file(&preview_path);
@@ -2082,6 +2259,17 @@ pub fn write_map_pcd_with_preview(
     }
     write_binary_xyz_pcd_file(&preview_path, &preview)
         .map_err(|e| format!("failed to write preview.pcd: {}", e.message))
+}
+
+/// Writes `map.pcd` as binary XYZ and maintains `preview.pcd` (uniformly sampled to
+/// `PREVIEW_MAX_POINTS` when larger, removed when <= threshold).
+pub fn write_map_pcd_with_preview(
+    map_dir: &Path,
+    points: &[LtMapPointXyz],
+) -> Result<(), String> {
+    write_binary_xyz_pcd_file(&map_dir.join("map.pcd"), points)
+        .map_err(|e| format!("failed to write binary map.pcd: {}", e.message))?;
+    write_preview_pcd(map_dir, points)
 }
 
 /// Ensures legacy or copied large maps have a downsampled `preview.pcd` beside
@@ -3222,6 +3410,54 @@ mod tests {
         assert_eq!(pixel_at(0.5, 0.5), 0, "mid-tile tabletop interior must be occupied");
         assert_eq!(pixel_at(0.05, 0.05), 254, "floor bordering mid-tile tabletop stays free");
         assert_eq!(pixel_at(5.5, 0.5), 254, "stair tread must stay free, not wall");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_2d_parallel_matches_scalar() {
+        let tmp = temp_root("build_2d_parallel");
+        fs::create_dir_all(&tmp).unwrap();
+        let mut pts = Vec::with_capacity(262_200);
+        // Floor tile (0..4, 0..4), tabletop obstacle at (1..2, 1..2, z=1.0), plus non-finite noise.
+        for i in 0..262_144usize {
+            let x = (i % 40) as f32 * 0.1;
+            let y = ((i / 40) % 40) as f32 * 0.1;
+            let z = if x >= 2.0 && x < 3.0 && y >= 2.0 && y < 3.0 {
+                1.0
+            } else {
+                0.0
+            };
+            pts.push(LtMapPointXyz { x, y, z });
+        }
+        pts.push(LtMapPointXyz { x: f32::NAN, y: 0.0, z: 0.0 });
+        pts.push(LtMapPointXyz { x: 0.5, y: 0.5, z: f32::INFINITY });
+        pts.push(LtMapPointXyz { x: 1.5, y: 1.5, z: 0.8 });
+
+        let meta = build_2d_artifacts(&tmp, &pts).expect("parallel build 2d artifacts");
+        let pgm = fs::read(tmp.join("map.pgm")).unwrap();
+        let mut nl = 0;
+        let mut hdr_end = 0;
+        for (i, &b) in pgm.iter().enumerate() {
+            if b == b'\n' {
+                nl += 1;
+                if nl == 3 {
+                    hdr_end = i + 1;
+                    break;
+                }
+            }
+        }
+        let pixels = &pgm[hdr_end..];
+        let pixel_at = |x: f64, y: f64| -> u8 {
+            let col = ((x - meta.origin_x) / meta.resolution).floor() as usize;
+            let row = ((y - meta.origin_y) / meta.resolution).floor() as usize;
+            let pgm_row = (meta.rows as usize - 1) - row;
+            pixels[pgm_row * (meta.cols as usize) + col]
+        };
+        assert_eq!(pixel_at(0.55, 0.55), 254, "floor cell stays free");
+        assert_eq!(pixel_at(1.55, 1.55), 0, "obstacle above floor must be occupied");
+        assert_eq!(pixel_at(2.55, 2.55), 0, "tile-aligned tabletop must be occupied");
+        let occ_npz = fs::read(tmp.join("occupancy.npz")).unwrap();
+        assert!(!occ_npz.is_empty());
         let _ = fs::remove_dir_all(&tmp);
     }
 

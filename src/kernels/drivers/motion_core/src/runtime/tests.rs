@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tokio_stream::StreamExt;
 use tonic::body::Body as TonicBody;
-use tonic::server::{NamedService, StreamingService, UnaryService};
+use tonic::server::{NamedService, ServerStreamingService, StreamingService, UnaryService};
 use tonic::transport::Server;
 use tonic::{Request, Response, Status, Streaming};
 use tonic_prost::ProstCodec;
@@ -34,7 +34,9 @@ use crate::common::{
 use crate::config::DriverConfig;
 use crate::core::Limits;
 use crate::posture::{PostureAck, PostureControl, PostureRequest};
-use crate::profile_switch::{ProfileRequest, ProfileStatus};
+use crate::profile_switch::{
+    ProfileBody, ProfileRequest, ProfileStage, ProfileStatus, ProfileSwitch,
+};
 use crate::runtime::body::{
     steady_now_ns, wall_epoch_s, Body, BodyBridge, ExternalFrame, ExternalJointTarget, JointState,
 };
@@ -46,8 +48,9 @@ use crate::runtime::go2::{
 };
 use crate::runtime::proto::{
     AcquireControlRequest, CmsState, CommandAck, ControlLease, ControlLeaseRequest, ControlStatus,
-    Empty, ExternalEnterRequest, ExternalFrameMsg, ExternalSession, ExternalStatus, ProfileInfo,
-    ProfileRequest as ProtoProfileRequest, WalkRequest, CMS_STATE_DAMPING, CMS_STATE_GROUNDED,
+    Empty, ExternalEnterRequest, ExternalFrameMsg, ExternalSession, ExternalStatus,
+    Imu as ProtoImu, ProfileInfo, ProfileRequest as ProtoProfileRequest,
+    Quaternion as ProtoQuaternion, WalkRequest, CMS_STATE_DAMPING, CMS_STATE_GROUNDED,
     CMS_STATE_STANDING, CONTROL_OWNER_GRPC, CONTROL_OWNER_NONE, CONTROL_OWNER_YUNZHUO, REJECT_NONE,
     REJECT_PREEMPTED,
 };
@@ -75,7 +78,10 @@ struct LoopShared {
 
 impl LoopShared {
     fn new(scenario: &'static str) -> Self {
-        let initial_vx = if matches!(scenario, "replace" | "stale" | "rejection" | "lease_idle") {
+        let initial_vx = if matches!(
+            scenario,
+            "replace" | "stale" | "rejection" | "lease_idle" | "lease_orphan"
+        ) {
             0.0
         } else {
             0.1
@@ -126,6 +132,32 @@ impl Body for MockLoopBody {
     fn inspect_control(&mut self) -> BodyResult {
         let mut s = self.shared.lock().unwrap();
         s.inspect_calls += 1;
+        if s.scenario == "lease_orphan" {
+            let orphaned = s.inspect_calls <= 2;
+            let mut r = BodyResult {
+                ok: true,
+                transport_ok: true,
+                accepted: false,
+                ..BodyResult::default()
+            };
+            r.state.connected = true;
+            r.state.motors_enabled = true;
+            r.state.fsm = "standing".to_string();
+            r.state.owner = if orphaned {
+                "grpc".to_string()
+            } else {
+                "none".to_string()
+            };
+            r.state.owner_id = if orphaned {
+                K_DRIVER_MOTION_PRINCIPAL.to_string()
+            } else {
+                String::new()
+            };
+            r.state.lease_valid = orphaned;
+            r.state.control_assured = false;
+            r.state.ready = false;
+            return r;
+        }
         let lease = s.simulated_lease && !s.remote_preempted;
         let mut r = BodyResult {
             ok: true,
@@ -331,7 +363,12 @@ impl Body for MockLoopBody {
         Capabilities {
             control_lease: matches!(
                 sc,
-                "lease_idle" | "lease_preempt" | "lease_release" | "lease_expired" | "lease_superseded"
+                "lease_idle"
+                    | "lease_orphan"
+                    | "lease_preempt"
+                    | "lease_release"
+                    | "lease_expired"
+                    | "lease_superseded"
             ),
             ..Capabilities::default()
         }
@@ -378,6 +415,15 @@ impl DriverBus for MockLoopBus {
         let sc = s.scenario;
         if sc == "lease_idle" {
             if s.reads >= 5 {
+                s.running.store(false, Ordering::SeqCst);
+            }
+            return ReadResult {
+                latest: Some(make_sample(sc, &s.host, 0.0)),
+                valid_samples: 1,
+            };
+        }
+        if sc == "lease_orphan" {
+            if (s.inspect_calls >= 3 && s.zero_outputs.last() == Some(&true)) || s.reads >= 60 {
                 s.running.store(false, Ordering::SeqCst);
             }
             return ReadResult {
@@ -650,6 +696,24 @@ fn lease_superseded_before_send() {
     assert!(s.sent.iter().all(|v| v.is_zero()));
 }
 
+// Orphaned Brainstem lease (lease_valid=true, control_assured=false) must never report
+// zero_output=true or trigger idle re-acquire until Brainstem confirms release.
+#[test]
+fn loop_orphaned_lease_truth() {
+    let s = run_loop_scenario("lease_orphan");
+    assert_eq!(s.refresh_calls, 0);
+    assert!(s.sent.is_empty());
+    assert!(s.inspect_calls >= 3);
+    assert!(s.control_states.iter().any(|c| c.lease_valid));
+    for (ctrl, zero) in s.control_states.iter().zip(s.zero_outputs.iter()) {
+        if ctrl.lease_valid {
+            assert!(!zero, "zero_output must remain false while server lease is active");
+        }
+    }
+    assert!(!s.control_states.last().expect("control state").lease_valid);
+    assert_eq!(s.zero_outputs.last(), Some(&true));
+}
+
 // ============================================================================
 // Part 2: In-process mock Tonic gRPC Brainstem server + DosoBody tests
 // ============================================================================
@@ -663,6 +727,8 @@ struct MockBrainstemState {
     query_grpc_lease_active: bool,
     profile: String,
     reject_next: bool,
+    reject_acquire_no_status: bool,
+    reject_renew_no_status: bool,
     preempt_by_grpc_client: Option<String>,
     mismatch_next_ack: bool,
     fail_next_release: bool,
@@ -689,6 +755,9 @@ struct MockBrainstemState {
     ext_input_window: u64,
     ext_heartbeats: u32,
     ext_frames: u32,
+    imu_stream_enabled: bool,
+    imu_quat: Option<[f64; 4]>,
+    imu_stream_period_ms: u64,
 }
 
 impl Default for MockBrainstemState {
@@ -702,6 +771,8 @@ impl Default for MockBrainstemState {
             query_grpc_lease_active: false,
             profile: "ordinary".to_string(),
             reject_next: false,
+            reject_acquire_no_status: false,
+            reject_renew_no_status: false,
             preempt_by_grpc_client: None,
             mismatch_next_ack: false,
             fail_next_release: false,
@@ -728,8 +799,24 @@ impl Default for MockBrainstemState {
             ext_input_window: 0,
             ext_heartbeats: 0,
             ext_frames: 0,
+            imu_stream_enabled: false,
+            imu_quat: None,
+            imu_stream_period_ms: 15,
         }
     }
+}
+
+fn quat_from_rpy_deg(roll_deg: f64, pitch_deg: f64, yaw_deg: f64) -> [f64; 4] {
+    let (sr, cr) = (roll_deg.to_radians() * 0.5).sin_cos();
+    let (sp, cp) = (pitch_deg.to_radians() * 0.5).sin_cos();
+    let (sy, cy) = (yaw_deg.to_radians() * 0.5).sin_cos();
+    // Brainstem cms.proto quaternion is world -> body (conjugate of body -> world ZYX).
+    [
+        cr * cp * cy + sr * sp * sy,
+        -(sr * cp * cy - cr * sp * sy),
+        -(cr * sp * cy + sr * cp * sy),
+        -(cr * cp * sy - sr * sp * cy),
+    ]
 }
 
 impl MockBrainstemState {
@@ -782,6 +869,47 @@ where
 
     fn call(&mut self, req: Request<Req>) -> Self::Future {
         std::future::ready((self.0)(req))
+    }
+}
+
+struct ImuStreamSvc {
+    state: Arc<Mutex<MockBrainstemState>>,
+}
+
+impl ServerStreamingService<Empty> for ImuStreamSvc {
+    type Response = ProtoImu;
+    type ResponseStream = BoxStream<ProtoImu>;
+    type Future = BoxFuture<Response<Self::ResponseStream>, Status>;
+
+    fn call(&mut self, _req: Request<Empty>) -> Self::Future {
+        let state = Arc::clone(&self.state);
+        Box::pin(async move {
+            if !state.lock().unwrap().imu_stream_enabled {
+                return Err(Status::unimplemented("imu disabled"));
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            tokio::spawn(async move {
+                loop {
+                    let (enabled, quat, period_ms) = {
+                        let st = state.lock().unwrap();
+                        (st.imu_stream_enabled, st.imu_quat, st.imu_stream_period_ms)
+                    };
+                    if !enabled {
+                        break;
+                    }
+                    let sample = ProtoImu {
+                        gyroscope: None,
+                        quaternion: quat.map(|[w, x, y, z]| ProtoQuaternion { w, x, y, z }),
+                    };
+                    if tx.send(Ok(sample)).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(period_ms.max(5))).await;
+                }
+            });
+            let out: BoxStream<ProtoImu> = Box::pin(ReceiverStream::new(rx));
+            Ok(Response::new(out))
+        })
     }
 }
 
@@ -945,7 +1073,17 @@ impl Service<http::Request<TonicBody>> for MockRobotControlSvc {
                             if r.into_inner().client_id != K_DRIVER_MOTION_PRINCIPAL {
                                 return Err(Status::invalid_argument("bad client_id"));
                             }
-                            let st = state.lock().unwrap();
+                            let mut st = state.lock().unwrap();
+                            if st.reject_acquire_no_status {
+                                st.reject_acquire_no_status = false;
+                                return Ok(Response::new(ControlLease {
+                                    accepted: false,
+                                    token: String::new(),
+                                    lease_duration_ms: 0,
+                                    reason: REJECT_PREEMPTED,
+                                    status: None,
+                                }));
+                            }
                             let mut ctrl = st.fill_ready();
                             ctrl.ready_for_walk = false;
                             Ok(Response::new(ControlLease {
@@ -964,7 +1102,17 @@ impl Service<http::Request<TonicBody>> for MockRobotControlSvc {
                     let mut grpc = tonic::server::Grpc::new(ProstCodec::<ControlLease, ControlLeaseRequest>::default());
                     grpc.unary(
                         UnaryFn(move |r: Request<ControlLeaseRequest>| {
-                            let st = state.lock().unwrap();
+                            let mut st = state.lock().unwrap();
+                            if st.reject_renew_no_status {
+                                st.reject_renew_no_status = false;
+                                return Ok(Response::new(ControlLease {
+                                    accepted: false,
+                                    token: String::new(),
+                                    lease_duration_ms: 0,
+                                    reason: REJECT_PREEMPTED,
+                                    status: None,
+                                }));
+                            }
                             let accepted = r.into_inner().token == "test-token";
                             Ok(Response::new(ControlLease {
                                 accepted,
@@ -1093,6 +1241,10 @@ impl Service<http::Request<TonicBody>> for MockRobotControlSvc {
                         req,
                     )
                     .await
+                }
+                "/brainstem.api.v1.RobotControl/ListenImu" => {
+                    let mut grpc = tonic::server::Grpc::new(ProstCodec::<ProtoImu, Empty>::default());
+                    grpc.server_streaming(ImuStreamSvc { state }, req).await
                 }
                 _ => Status::unimplemented(format!("unimplemented {path}")).into_http(),
             };
@@ -1714,6 +1866,327 @@ fn doso_external_grpc_owner_unleased_and_preempt() {
     assert_eq!(after.state.reason, "lease_missing");
 }
 
+// Lost local lease token after ReleaseControl transport error must still report server lease
+// occupancy via inspect_control() until Brainstem confirms release.
+#[test]
+fn doso_lost_token_lease_truth() {
+    let srv = TestBrainstemServer::start(MockBrainstemState {
+        query_owner: CONTROL_OWNER_GRPC,
+        query_owner_id: Some(K_DRIVER_MOTION_PRINCIPAL.to_string()),
+        query_grpc_lease_active: true,
+        ..MockBrainstemState::default()
+    });
+    let mut client = srv.client();
+
+    assert!(client.refresh().ok);
+    srv.state.lock().unwrap().fail_next_release = true;
+
+    let failed = client.stop();
+    assert!(!failed.ok && !failed.transport_ok && !failed.confirms_stop());
+    assert_eq!(failed.state.reason, "release_transport_error");
+    assert!(failed.state.lease_valid);
+    assert!(!failed.state.control_assured);
+
+    // Brainstem still holds lingtu-driver's lease: inspect_control() must not claim released.
+    let inspected = client.inspect_control();
+    assert!(inspected.ok && inspected.transport_ok);
+    assert!(inspected.state.lease_valid);
+    assert!(!inspected.state.control_assured);
+    assert!(!inspected.state.ready);
+
+    // Local motion remains blocked without token while preserving server lease truth.
+    let blocked = client.move_vel(Velocity {
+        vx_mps: 0.2,
+        vy_mps: 0.0,
+        yaw_rps: 0.0,
+    });
+    assert_eq!(blocked.calls, 0);
+    assert!(!blocked.accepted && !blocked.state.control_assured);
+    assert!(blocked.state.lease_valid);
+    assert_eq!(blocked.state.reason, "lease_missing");
+
+    // Once Brainstem clears the residual lease, inspect_control() and stop() confirm release.
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.query_owner = CONTROL_OWNER_NONE;
+        st.query_owner_id = None;
+        st.query_grpc_lease_active = false;
+    }
+    let cleared = client.inspect_control();
+    assert!(cleared.ok && !cleared.state.lease_valid && !cleared.state.control_assured);
+    let confirmed = client.stop();
+    assert!(confirmed.confirms_stop());
+    assert!(!confirmed.state.lease_valid);
+}
+
+// Rejected AcquireControl / RenewControlLease without ControlStatus must clear only the local
+// token and never fabricate lease_valid=false before inspect_control() confirms server truth.
+#[test]
+fn doso_reject_no_status_keeps_lease() {
+    let srv = TestBrainstemServer::start(MockBrainstemState {
+        query_owner: CONTROL_OWNER_GRPC,
+        query_owner_id: Some(K_DRIVER_MOTION_PRINCIPAL.to_string()),
+        query_grpc_lease_active: true,
+        ..MockBrainstemState::default()
+    });
+    let mut client = srv.client();
+
+    assert!(client.refresh().ok);
+
+    // 1) Renew rejection omitting status keeps lease_valid=true while clearing local token.
+    srv.state.lock().unwrap().reject_renew_no_status = true;
+    let renew_rej = client.refresh();
+    assert!(!renew_rej.ok && renew_rej.transport_ok && !renew_rej.accepted);
+    assert_eq!(renew_rej.state.reason, "preempted");
+    assert!(renew_rej.state.lease_valid);
+    assert!(!renew_rej.state.control_assured);
+    assert!(!renew_rej.state.ready);
+    assert!(!renew_rej.state.initial_zero_acknowledged);
+
+    // Local token was cleared so move_vel issues zero RPCs while preserving lease_valid=true.
+    let blocked = client.move_vel(Velocity::default());
+    assert_eq!(blocked.calls, 0);
+    assert_eq!(blocked.state.reason, "lease_missing");
+    assert!(blocked.state.lease_valid);
+
+    // 2) Acquire rejection omitting status also preserves lease_valid=true until server readback.
+    srv.state.lock().unwrap().reject_acquire_no_status = true;
+    let acq_rej = client.refresh();
+    assert!(!acq_rej.ok && acq_rej.transport_ok && !acq_rej.accepted);
+    assert_eq!(acq_rej.state.reason, "preempted");
+    assert!(acq_rej.state.lease_valid);
+    assert!(!acq_rej.state.control_assured);
+    assert!(!acq_rej.state.ready);
+
+    // 3) inspect_control() refreshes server truth once Brainstem releases the lease.
+    assert!(client.inspect_control().state.lease_valid);
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.query_owner = CONTROL_OWNER_NONE;
+        st.query_owner_id = None;
+        st.query_grpc_lease_active = false;
+    }
+    let cleared = client.inspect_control();
+    assert!(cleared.ok && !cleared.state.lease_valid && !cleared.state.control_assured);
+}
+
+// Explicit world -> body quaternion q_y(-15 deg) * q_z(-90 deg) (yaw=90, pitch=15, roll=0)
+// must invert cleanly to body-frame roll~=0 deg, pitch~=15 deg, and composite tilt~=15 deg.
+#[test]
+fn doso_imu_world_to_body_yaw_pitch() {
+    let (sp, cp) = (15.0_f64.to_radians() * 0.5).sin_cos();
+    let (sy, cy) = (90.0_f64.to_radians() * 0.5).sin_cos();
+    // Hamilton product q_y(-15 deg) * q_z(-90 deg) directly in protocol world -> body frame.
+    let q_wb = [cp * cy, sp * sy, -sp * cy, -cp * sy];
+
+    let srv = TestBrainstemServer::start(MockBrainstemState {
+        query_owner: CONTROL_OWNER_NONE,
+        imu_stream_enabled: true,
+        imu_quat: Some(q_wb),
+        ..MockBrainstemState::default()
+    });
+    let mut client = srv.client();
+    assert!(client.inspect_control().ok);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut attitude = None;
+    while Instant::now() < deadline {
+        let st = client.state();
+        if let (Some(r), Some(p)) = (st.telemetry.roll_deg, st.telemetry.pitch_deg) {
+            attitude = Some((r, p));
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (roll, pitch) = attitude.expect("fresh DOSO world -> body IMU");
+    assert!(roll.abs() < 1e-3, "expected roll~=0 deg, got {roll}");
+    assert!(
+        (pitch - 15.0).abs() < 1e-3,
+        "expected pitch~=15 deg, got {pitch}"
+    );
+    let tilt = BodyBridge::new(&mut client)
+        .body_tilt_deg()
+        .expect("fresh composite tilt");
+    assert!(
+        (tilt - 15.0).abs() < 1e-3,
+        "expected composite tilt~=15 deg, got {tilt}"
+    );
+}
+
+// DOSO ListenImu feeds fresh roll/pitch into BodyState.telemetry and enforces the 12 deg
+// fail-closed ProfileSwitch gate before Sit and before Disable.
+#[test]
+fn doso_profile_tilt_gate() {
+    let wait_attitude = |client: &DosoBody, pred: &dyn Fn(Option<(f64, f64)>) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let st = client.state();
+            let rp = st.telemetry.roll_deg.zip(st.telemetry.pitch_deg);
+            if pred(rp) {
+                return rp;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let st = client.state();
+        st.telemetry.roll_deg.zip(st.telemetry.pitch_deg)
+    };
+    let req = ProfileRequest {
+        task_id: "doso-tilt".to_string(),
+        requirement: "stairs_up".to_string(),
+    };
+
+    // 1) Missing IMU stream fails closed before Sit or Disable.
+    {
+        let srv = TestBrainstemServer::start(MockBrainstemState {
+            query_owner: CONTROL_OWNER_NONE,
+            ..MockBrainstemState::default()
+        });
+        let mut client = srv.client();
+        let mut ps = ProfileSwitch::new("stair-test", "stair-test");
+        let now = 10_000_000_000;
+        ps.request(&req, now);
+        ps.step(&mut BodyBridge::new(&mut client), now, true);
+        assert_eq!(ps.stage, ProfileStage::Failed);
+        assert_eq!(ps.status().reason, "profile_switch_tilt_unknown");
+        assert!(!ps.motion_changed && !ps.holds_motion());
+        let st = srv.state.lock().unwrap();
+        assert_eq!(st.sit_calls, 0);
+        assert_eq!(st.disable_calls, 0);
+    }
+
+    // 2) Steep slope (>12 deg) via ListenImu aborts before Sit or Disable (yaw-invariant).
+    {
+        let srv = TestBrainstemServer::start(MockBrainstemState {
+            query_owner: CONTROL_OWNER_NONE,
+            imu_stream_enabled: true,
+            imu_quat: Some(quat_from_rpy_deg(0.0, 15.0, 90.0)),
+            ..MockBrainstemState::default()
+        });
+        let mut client = srv.client();
+        let (roll, pitch) = wait_attitude(&client, &|rp| rp.is_some()).expect("fresh DOSO IMU");
+        assert!(roll.abs() < 1e-3, "roll={roll}");
+        assert!((pitch - 15.0).abs() < 1e-3, "pitch={pitch}");
+
+        let mut ps = ProfileSwitch::new("stair-test", "stair-test");
+        let now = 10_000_000_000;
+        ps.request(&req, now);
+        ps.step(&mut BodyBridge::new(&mut client), now, true);
+        assert_eq!(ps.stage, ProfileStage::Failed);
+        assert_eq!(ps.status().reason, "profile_switch_slope_exceeded");
+        assert!(!ps.motion_changed && !ps.holds_motion());
+        let st = srv.state.lock().unwrap();
+        assert_eq!(st.sit_calls, 0);
+        assert_eq!(st.disable_calls, 0);
+    }
+
+    // 3) Level attitude (<=12 deg) completes full DOSO profile switch sequence.
+    {
+        let srv = TestBrainstemServer::start(MockBrainstemState {
+            query_owner: CONTROL_OWNER_NONE,
+            imu_stream_enabled: true,
+            imu_quat: Some(quat_from_rpy_deg(4.0, 6.0, 30.0)),
+            ..MockBrainstemState::default()
+        });
+        let mut client = srv.client();
+        wait_attitude(&client, &|rp| rp.is_some()).expect("fresh level DOSO IMU");
+
+        let mut ps = ProfileSwitch::new("stair-test", "stair-test");
+        let mut now = 10_000_000_000;
+        let step_once = |ps: &mut ProfileSwitch, client: &mut DosoBody, now: &mut i64| {
+            *now += 200_000_000;
+            ps.request(&req, *now);
+            ps.step(&mut BodyBridge::new(client), *now, true);
+        };
+
+        step_once(&mut ps, &mut client, &mut now);
+        assert_eq!(srv.state.lock().unwrap().sit_calls, 1);
+        srv.state.lock().unwrap().fsm_kind = CMS_STATE_GROUNDED;
+        step_once(&mut ps, &mut client, &mut now);
+        assert_eq!(srv.state.lock().unwrap().disable_calls, 1);
+        step_once(&mut ps, &mut client, &mut now);
+        assert_eq!(srv.state.lock().unwrap().switch_calls, 1);
+        step_once(&mut ps, &mut client, &mut now);
+        assert_eq!(srv.state.lock().unwrap().enable_calls, 1);
+        step_once(&mut ps, &mut client, &mut now);
+        assert_eq!(srv.state.lock().unwrap().stand_calls, 1);
+        srv.state.lock().unwrap().fsm_kind = CMS_STATE_STANDING;
+        step_once(&mut ps, &mut client, &mut now);
+        assert_eq!(ps.status().phase, "ready");
+        assert!(!ps.holds_motion());
+    }
+
+    // 4) Tilt rising >12 deg after Sit aborts before Disable while preserving safety lock.
+    {
+        let srv = TestBrainstemServer::start(MockBrainstemState {
+            query_owner: CONTROL_OWNER_NONE,
+            imu_stream_enabled: true,
+            imu_quat: Some(quat_from_rpy_deg(3.0, 4.0, 0.0)),
+            ..MockBrainstemState::default()
+        });
+        let mut client = srv.client();
+        wait_attitude(&client, &|rp| rp.is_some()).expect("fresh initial DOSO IMU");
+
+        let mut ps = ProfileSwitch::new("stair-test", "stair-test");
+        let mut now = 10_000_000_000;
+        ps.request(&req, now);
+        ps.step(&mut BodyBridge::new(&mut client), now, true);
+        assert_eq!(srv.state.lock().unwrap().sit_calls, 1);
+
+        {
+            let mut st = srv.state.lock().unwrap();
+            st.fsm_kind = CMS_STATE_GROUNDED;
+            st.imu_quat = Some(quat_from_rpy_deg(0.0, 15.0, 0.0));
+        }
+        let (_, pitch) = wait_attitude(&client, &|rp| rp.is_some_and(|(_, p)| p > 14.0))
+            .expect("updated steep pitch");
+        assert!(pitch > 14.0);
+
+        now += 200_000_000;
+        ps.request(&req, now);
+        ps.step(&mut BodyBridge::new(&mut client), now, true);
+        assert_eq!(ps.stage, ProfileStage::Failed);
+        assert_eq!(ps.status().reason, "profile_switch_slope_exceeded");
+        assert!(ps.motion_changed && ps.holds_motion() && ps.needs_command());
+        assert_eq!(srv.state.lock().unwrap().disable_calls, 0);
+    }
+
+    // 5) Invalid zero quaternion and stale (>500 ms) IMU stream clear attitude and fail closed.
+    {
+        let srv = TestBrainstemServer::start(MockBrainstemState {
+            query_owner: CONTROL_OWNER_NONE,
+            imu_stream_enabled: true,
+            imu_quat: Some(quat_from_rpy_deg(2.0, 3.0, 0.0)),
+            imu_stream_period_ms: 15,
+            ..MockBrainstemState::default()
+        });
+        let mut client = srv.client();
+        wait_attitude(&client, &|rp| rp.is_some()).expect("fresh DOSO IMU");
+
+        // Zero quaternion immediately clears cached attitude.
+        srv.state.lock().unwrap().imu_quat = Some([0.0, 0.0, 0.0, 0.0]);
+        assert!(wait_attitude(&client, &|rp| rp.is_none()).is_none());
+
+        // Recover valid attitude, then starve stream beyond 500 ms freshness window.
+        {
+            let mut st = srv.state.lock().unwrap();
+            st.imu_quat = Some(quat_from_rpy_deg(2.0, 3.0, 0.0));
+            st.imu_stream_period_ms = 800;
+        }
+        wait_attitude(&client, &|rp| rp.is_some()).expect("recovered DOSO IMU");
+        thread::sleep(Duration::from_millis(550));
+        let stale = client.state();
+        assert!(stale.telemetry.roll_deg.is_none() && stale.telemetry.pitch_deg.is_none());
+
+        let mut ps = ProfileSwitch::new("stair-test", "stair-test");
+        let now = 10_000_000_000;
+        ps.request(&req, now);
+        ps.step(&mut BodyBridge::new(&mut client), now, true);
+        assert_eq!(ps.stage, ProfileStage::Failed);
+        assert_eq!(ps.status().reason, "profile_switch_tilt_unknown");
+        assert_eq!(srv.state.lock().unwrap().sit_calls, 0);
+    }
+}
+
 // ============================================================================
 // Part 3: Go2 acquisition, tilt/stale safety, and 12-joint telemetry tests
 // (ported from tests/drivers/real/motion/test_go2_{acquisition,joint_telemetry}.cpp)
@@ -2001,32 +2474,39 @@ fn go2_stale_state_tilt_and_imu_faults() {
         vec!["stop", "get", "disable", "get"]
     );
 
-    // Combined roll/pitch exceeds the (30 deg roll, 45 deg pitch) envelope even though each axis is below its own limit.
+    // Combined roll/pitch exceeds the p=4 (30 deg roll, 45 deg pitch) superellipse even though each axis is below its own limit.
     let (mut body, sdk, telemetry) = make_mock_go2();
     assert!(body.refresh().state.ready);
     telemetry.on_sport(Go2SportSample {
-        roll: 0.45,
-        pitch: 0.55,
+        roll: 0.48,
+        pitch: 0.65,
+        ..default_go2_sport()
+    });
+    thread::sleep(Duration::from_millis(160));
+    telemetry.on_sport(Go2SportSample {
+        roll: 0.48,
+        pitch: 0.65,
         ..default_go2_sport()
     });
     assert!(!body.health().healthy);
     assert_eq!(body.health().reason, "tilt_limit_exceeded");
     assert!(!body.refresh().state.ready);
     sdk.lock().unwrap().calls.clear();
-    assert!(body
-        .move_vel(Velocity {
-            vx_mps: 0.1,
-            vy_mps: 0.0,
-            yaw_rps: 0.0,
-        })
-        .accepted);
-    assert_eq!(sdk.lock().unwrap().calls, vec!["move"]);
+    let blocked = body.move_vel(Velocity {
+        vx_mps: 0.1,
+        vy_mps: 0.0,
+        yaw_rps: 0.0,
+    });
+    assert!(!blocked.ok && !blocked.accepted && blocked.transport_ok && blocked.stop_confirmed);
+    assert_eq!(blocked.state.reason, "tilt_limit_exceeded");
+    assert_eq!(blocked.error, "tilt_limit_exceeded");
+    assert_eq!(sdk.lock().unwrap().calls, vec!["stop"]);
     sdk.lock().unwrap().calls.clear();
     assert!(body.move_vel(Velocity::default()).accepted);
     assert_eq!(sdk.lock().unwrap().calls, vec!["stop"]);
     assert!(body.act(BodyAction::Recover).accepted);
 
-    // NaN IMU reading fails health and readiness, but stop still confirms.
+    // NaN IMU reading blocks non-zero motion with StopMove while stop still confirms.
     telemetry.on_sport(Go2SportSample {
         roll: f32::NAN,
         pitch: 0.0,
@@ -2035,14 +2515,15 @@ fn go2_stale_state_tilt_and_imu_faults() {
     assert!(!body.health().healthy);
     assert_eq!(body.health().reason, "imu_attitude_invalid");
     sdk.lock().unwrap().calls.clear();
-    assert!(body
-        .move_vel(Velocity {
-            vx_mps: 0.1,
-            vy_mps: 0.0,
-            yaw_rps: 0.0,
-        })
-        .accepted);
-    assert_eq!(sdk.lock().unwrap().calls, vec!["move"]);
+    let nan_blocked = body.move_vel(Velocity {
+        vx_mps: 0.1,
+        vy_mps: 0.0,
+        yaw_rps: 0.0,
+    });
+    assert!(!nan_blocked.ok && !nan_blocked.accepted && nan_blocked.transport_ok && nan_blocked.stop_confirmed);
+    assert_eq!(nan_blocked.state.reason, "imu_attitude_invalid");
+    assert_eq!(nan_blocked.error, "imu_attitude_invalid");
+    assert_eq!(sdk.lock().unwrap().calls, vec!["stop"]);
     assert!(body.stop().confirms_stop());
 
     // Level attitude restores health and readiness; check posture mapping for Lying/Damping/Sitting.
@@ -2145,9 +2626,10 @@ fn go2_joint_telemetry_order_dedup_nan_and_expiry() {
 #[test]
 fn go2_hardware_telemetry_projection() {
     let (body, _sdk, telemetry) = make_mock_go2();
+    // Roll 0.70 rad (~40.1 deg) exceeds 30 + 8 deg hard-roll bypass for immediate fault projection.
     telemetry.on_sport(Go2SportSample {
-        roll: 0.45,
-        pitch: 0.55,
+        roll: 0.70,
+        pitch: 0.20,
         ..default_go2_sport()
     });
     let mut low = Go2LowSample {
@@ -2163,8 +2645,8 @@ fn go2_hardware_telemetry_projection() {
     telemetry.on_low(low);
 
     let st = body.state();
-    assert!((st.telemetry.roll_deg.unwrap() - 0.45_f64.to_degrees()).abs() < 1e-4);
-    assert!((st.telemetry.pitch_deg.unwrap() - 0.55_f64.to_degrees()).abs() < 1e-4);
+    assert!((st.telemetry.roll_deg.unwrap() - 0.70_f64.to_degrees()).abs() < 1e-4);
+    assert!((st.telemetry.pitch_deg.unwrap() - 0.20_f64.to_degrees()).abs() < 1e-4);
     assert_eq!(st.telemetry.fault_recoverable, Some(true));
     assert_eq!(st.telemetry.battery_soc_pct, Some(64.0));
     assert!((st.telemetry.battery_voltage_v.unwrap() - 29.4).abs() < 1e-4);
@@ -2172,7 +2654,7 @@ fn go2_hardware_telemetry_projection() {
     assert!((st.telemetry.max_motor_temp_c.unwrap() - 52.5).abs() < 1e-4);
 }
 
-// Stair pitch (34 deg + 5 deg roll) stays ready while excessive roll (32 deg) or pitch (47 deg) faults.
+// Stair pitch (34 deg + 5 deg roll) stays ready while sustained excessive roll (32 deg) or pitch (47 deg) faults.
 #[test]
 fn go2_stair_pitch_vs_roll_tilt() {
     let (mut body, _sdk, telemetry) = make_mock_go2();
@@ -2189,14 +2671,274 @@ fn go2_stair_pitch_vs_roll_tilt() {
     }
 
     for (roll_deg, pitch_deg) in [(32.0_f32, 0.0_f32), (0.0_f32, 47.0_f32)] {
-        telemetry.on_sport(Go2SportSample {
+        telemetry.on_sport(default_go2_sport());
+        let tilted = Go2SportSample {
             roll: roll_deg.to_radians(),
             pitch: pitch_deg.to_radians(),
             ..default_go2_sport()
-        });
+        };
+        telemetry.on_sport(tilted);
+        thread::sleep(Duration::from_millis(160));
+        telemetry.on_sport(tilted);
         let health = body.health();
         assert!(!health.healthy, "excessive attitude ({roll_deg}, {pitch_deg}) must fault");
         assert_eq!(health.reason, "tilt_limit_exceeded");
         assert!(!body.refresh().state.ready);
+    }
+}
+
+// Oblique 35 deg mountain slope (26 deg roll + 26 deg pitch) passes the p=4 superellipse,
+// and explicit pitch_tilt_limit_deg overrides the default 45 deg floor independently.
+#[test]
+fn go2_oblique_superellipse_tilt() {
+    let (mut body, _sdk, telemetry) = make_mock_go2();
+    assert!(body.refresh().state.ready);
+
+    let oblique = Go2SportSample {
+        roll: 26.0_f32.to_radians(),
+        pitch: 26.0_f32.to_radians(),
+        ..default_go2_sport()
+    };
+    telemetry.on_sport(oblique);
+    thread::sleep(Duration::from_millis(160));
+    telemetry.on_sport(oblique);
+    assert!(body.health().healthy);
+    assert!(body.refresh().state.ready);
+
+    let sdk = Arc::new(Mutex::new(MockGo2State::default()));
+    let custom_tel = Arc::new(Go2Telemetry::new());
+    custom_tel.on_sport(default_go2_sport());
+    let cfg = DriverConfig {
+        robot: "go2".to_string(),
+        network_interface: "eth0".to_string(),
+        tilt_limit_deg: 30.0,
+        pitch_tilt_limit_deg: Some(50.0),
+        ..DriverConfig::default()
+    };
+    let mut custom_body = Go2Body::with_transport(
+        &cfg,
+        MockGo2Transport { state: sdk },
+        Arc::clone(&custom_tel),
+    );
+    assert!(custom_body.refresh().state.ready);
+    let steep_pitch = Go2SportSample {
+        roll: 0.0,
+        pitch: 47.0_f32.to_radians(),
+        ..default_go2_sport()
+    };
+    custom_tel.on_sport(steep_pitch);
+    thread::sleep(Duration::from_millis(160));
+    custom_tel.on_sport(steep_pitch);
+    assert!(custom_body.health().healthy);
+    assert!(custom_body.refresh().state.ready);
+}
+
+// Soft attitude spikes (<150 ms) do not revoke readiness, recovery resets the debounce window,
+// sustained soft faults trip after 150 ms, and extreme hard-roll or non-finite IMU trips immediately.
+#[test]
+fn go2_attitude_debounce_bypass() {
+    let (mut body, sdk, telemetry) = make_mock_go2();
+    assert!(body.refresh().state.ready);
+
+    // Single soft spike (32 deg <= 38 deg bypass) stays healthy & ready.
+    let soft_roll = Go2SportSample {
+        roll: 32.0_f32.to_radians(),
+        pitch: 0.0,
+        ..default_go2_sport()
+    };
+    telemetry.on_sport(soft_roll);
+    assert!(body.health().healthy);
+    assert!(body.refresh().state.ready);
+    assert_eq!(body.state().telemetry.fault_recoverable, None);
+
+    // Level sample resets the debounce timer so a later spike starts a fresh 150 ms window.
+    telemetry.on_sport(default_go2_sport());
+    thread::sleep(Duration::from_millis(160));
+    telemetry.on_sport(soft_roll);
+    assert!(body.health().healthy);
+    assert!(body.refresh().state.ready);
+
+    // Persisting >= 150 ms trips tilt_limit_exceeded.
+    thread::sleep(Duration::from_millis(160));
+    telemetry.on_sport(soft_roll);
+    assert!(!body.health().healthy);
+    assert_eq!(body.health().reason, "tilt_limit_exceeded");
+    assert!(!body.refresh().state.ready);
+
+    // Recover to level, then verify extreme hard-roll (> 30 + 8 deg) bypasses debounce immediately.
+    telemetry.on_sport(default_go2_sport());
+    assert!(body.health().healthy);
+    for extreme_deg in [39.0_f32, -39.0_f32] {
+        telemetry.on_sport(default_go2_sport());
+        telemetry.on_sport(Go2SportSample {
+            roll: extreme_deg.to_radians(),
+            pitch: 0.0,
+            ..default_go2_sport()
+        });
+        assert!(!body.health().healthy);
+        assert_eq!(body.health().reason, "tilt_limit_exceeded");
+        assert!(!body.refresh().state.ready);
+        sdk.lock().unwrap().calls.clear();
+        let blocked = body.move_vel(Velocity {
+            vx_mps: 0.2,
+            vy_mps: 0.0,
+            yaw_rps: 0.0,
+        });
+        assert!(!blocked.accepted && blocked.transport_ok);
+        assert_eq!(blocked.state.reason, "tilt_limit_exceeded");
+        assert_eq!(sdk.lock().unwrap().calls, vec!["stop"]);
+    }
+
+    // Non-finite Inf/NaN bypasses debounce immediately.
+    telemetry.on_sport(default_go2_sport());
+    telemetry.on_sport(Go2SportSample {
+        roll: 0.0,
+        pitch: f32::INFINITY,
+        ..default_go2_sport()
+    });
+    assert!(!body.health().healthy);
+    assert_eq!(body.health().reason, "imu_attitude_invalid");
+    assert_eq!(body.state().telemetry.fault_recoverable, Some(false));
+}
+
+// BodyBridge computes combined tilt angle from fresh roll_deg/pitch_deg telemetry.
+#[test]
+fn bridge_body_tilt_deg() {
+    let (mut body, _sdk, telemetry) = make_mock_go2();
+    telemetry.on_sport(Go2SportSample {
+        roll: 10.0_f32.to_radians(),
+        pitch: 10.0_f32.to_radians(),
+        ..default_go2_sport()
+    });
+    let bridge = BodyBridge::new(&mut body);
+    let tilt = bridge.body_tilt_deg().expect("fresh Go2 tilt");
+    let expected = (10.0_f64.to_radians().cos() * 10.0_f64.to_radians().cos())
+        .clamp(-1.0, 1.0)
+        .acos()
+        .to_degrees();
+    assert!((tilt - expected).abs() < 1e-4, "expected {expected}, got {tilt}");
+    assert!(tilt > 12.0);
+}
+
+// Full runner loop with Go2 attitude fault emits 0 move calls and exactly 1 stop call per
+// non-zero command when stop_move succeeds, and still falls back to stop_output on RPC error.
+#[test]
+fn go2_runner_fault_single_stop() {
+    struct Go2FaultBus {
+        host: String,
+        running: Arc<AtomicBool>,
+        sdk: Arc<Mutex<MockGo2State>>,
+        delivered: bool,
+        published: Vec<(ControlState, bool, Vec<&'static str>)>,
+    }
+
+    impl DriverBus for Go2FaultBus {
+        fn host_boot_id(&self) -> &str {
+            &self.host
+        }
+        fn matched_cmd_writers(&self) -> u32 {
+            1
+        }
+        fn take_latest(&mut self) -> ReadResult {
+            if self.delivered {
+                return ReadResult::default();
+            }
+            self.delivered = true;
+            ReadResult {
+                latest: Some(make_sample("go2_fault", &self.host, 0.25)),
+                valid_samples: 1,
+            }
+        }
+        fn take_profile_request(&mut self, _wall_s: f64) -> Option<ProfileRequest> {
+            None
+        }
+        fn take_posture_request(&mut self) -> Option<PostureRequest> {
+            None
+        }
+        fn take_external(&mut self) -> ExternalRead {
+            ExternalRead::default()
+        }
+        fn write_control_state(
+            &mut self,
+            state: &ControlState,
+            zero_output: bool,
+            _stamp_s: f64,
+        ) -> bool {
+            let calls = self.sdk.lock().unwrap().calls.clone();
+            self.published.push((state.clone(), zero_output, calls));
+            self.running.store(false, Ordering::SeqCst);
+            true
+        }
+        fn write_profile_state(&mut self, _state: &ProfileStatus, _stamp_s: f64) -> bool {
+            true
+        }
+        fn write_posture_ack(&mut self, _ack: &PostureAck, _stamp_s: f64) -> bool {
+            true
+        }
+        fn write_external_state(&mut self, _state: &ExternalState, _stamp_s: f64) -> bool {
+            true
+        }
+        fn write_joint_state(&mut self, _state: &JointState) -> bool {
+            true
+        }
+    }
+
+    for (stop_code, expected_zero, expected_stops) in [(0, true, 1usize), (42, false, 2usize)] {
+        let (mut body, sdk, telemetry) = make_mock_go2();
+        assert!(body.refresh().state.ready);
+        // Exceed 30 + 8 deg hard-roll bypass so attitude fault is active immediately.
+        telemetry.on_sport(Go2SportSample {
+            roll: 39.0_f32.to_radians(),
+            pitch: 0.0,
+            ..default_go2_sport()
+        });
+        {
+            let mut st = sdk.lock().unwrap();
+            st.calls.clear();
+            st.stop_code = stop_code;
+        }
+
+        let running = Arc::new(AtomicBool::new(true));
+        let mut bus = Go2FaultBus {
+            host: "test-host".to_string(),
+            running: Arc::clone(&running),
+            sdk: Arc::clone(&sdk),
+            delivered: false,
+            published: Vec::new(),
+        };
+        let status_file = std::env::temp_dir()
+            .join(format!("lt_go2_fault_{stop_code}_{}.json", steady_now_ns()))
+            .to_string_lossy()
+            .into_owned();
+        let cfg = DriverConfig {
+            robot: "go2".to_string(),
+            network_interface: "eth0".to_string(),
+            poll_hz: 50.0,
+            limits: Limits {
+                max_linear_mps: 1.0,
+                max_angular_rps: 1.0,
+                command_timeout_ns: 200_000_000,
+            },
+            reconnect_delay_ms: 1000,
+            status_file: status_file.clone(),
+            ..DriverConfig::default()
+        };
+
+        let res = run_driver_loop(&cfg, &mut body, &mut bus, &running);
+        let _ = std::fs::remove_file(&status_file);
+        assert!(res.is_ok(), "go2 fault loop failed: {res:?}");
+
+        let (ctrl, zero_out, calls) = bus
+            .published
+            .first()
+            .expect("fault control state published");
+        assert_eq!(*zero_out, expected_zero);
+        assert!(!ctrl.ready);
+        assert!(!calls.contains(&"move"), "unexpected move calls: {calls:?}");
+        assert_eq!(
+            calls.iter().filter(|&&c| c == "stop").count(),
+            expected_stops,
+            "unexpected stop calls for stop_code={stop_code}: {calls:?}"
+        );
     }
 }

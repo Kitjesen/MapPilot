@@ -166,6 +166,7 @@ test('#14 goal rejection preserves error card and surfaces toast without auto-pr
     const fn = evalFn(autoPreview.arguments[0], {
       pendingGoal: { x: 2, y: 3, z: 0.4 },
       previewCurrent: false,
+      goalPreviewPending: false,
       goalSendPending: false,
       goalPreviewError,
       isMappingWorkspace: false,
@@ -515,11 +516,54 @@ test('#23 HUD CSS prevents SystemAlertStrip, mode-switcher-bar, cameraPip, cente
   assert.match(sceneCss, /:global\(body:has\(\[data-system-alerts='true'\]\)\)\s+\.canvasOverlayTop\s*\{\s*top:\s*124px;/)
   assert.match(sceneCss, /@media \(max-width: 1199px\)\s*\{[\s\S]*?:global\(body:has\(\[data-system-alerts='true'\]\)\)\s+\.canvasOverlayTop\s*\{\s*top:\s*158px;/)
 
-  // (b) At <=1199px, --scene-panel-top, .cameraPip, .cameraPipExpanded, and .centerTelemetry clear mode-switcher-bar (>=112px).
+  // (b) The status row moves below the mode selector when it wraps to the second row.
   assert.match(sceneCss, /@media \(max-width: 1199px\)\s*\{[\s\S]*?--scene-panel-top:\s*calc\(var\(--camera-empty-top\) \+ 96px[\s\S]*?\.cameraPip\s*\{\s*top:\s*calc\(var\(--camera-empty-top\) \+ 96px/)
-  assert.match(sceneCss, /@media \(max-width: 1199px\)\s*\{\s*\.centerTelemetry\s*\{\s*top:\s*112px;/)
+  assert.match(readSrc('App.css'), /@media \(max-width: 959px\)\s*\{\s*\.mode-switcher-bar\s*\{\s*top:\s*66px;/)
+  assert.match(sceneCss, /@media \(max-width: 959px\)\s*\{\s*\.sceneStatus\s*\{\s*top:\s*112px;/)
 
   // (c) At <=1199px, .bottomRightHud stays right-aligned below cameraPip and hides when drawer/sidePanel is open.
   assert.match(sceneCss, /@media \(max-width: 1199px\)\s*\{[\s\S]*?\.bottomRightHud\s*\{\s*top:\s*var\(--scene-panel-top\);\s*right:\s*var\(--scene-tools-inset\);/)
   assert.match(sceneCss, /@media \(max-width: 1199px\)\s*\{[\s\S]*?\.workspace:has\(> \.drawer\)[\s\S]*?\.bottomRightHud[\s\S]*?\.workspace:has\(> \.sidePanel\)[\s\S]*?\.bottomRightHud\s*\{\s*display:\s*none;/)
+})
+
+// Explore state ingests gateway snapshot.exploration and SSE exploration events, and clears on mode switch.
+test('useSSE tracks exploration snapshot, SSE updates, and mode-switch reset', async () => {
+  const httpState: StateResponse = {
+    schema_version: 4,
+    ts: 300,
+    mode: { mode: 'teleop_avoid', active_map: null, updated_at: 3 },
+    session: { active_map: null },
+    localization: { state: 'tracking', pose_fresh: true },
+  } as unknown as StateResponse
+
+  const h = mountUseSSE(async () => httpState)
+  try {
+    h.socket.onopen?.()
+    h.socket.emit({
+      type: 'snapshot',
+      data: {
+        schema_version: 4,
+        ts: 100,
+        mode: { mode: 'explore', active_map: null, updated_at: 1 },
+        session: { active_map: null },
+        exploration: { active: true, state: 'exploring', route: 'free', run_id: 'run-1', map_id: null },
+      },
+    })
+    assert.equal(h.state().exploring?.active, true)
+    assert.equal(h.state().exploring?.state, 'exploring')
+    assert.equal(h.state().exploring?.route, 'free')
+
+    h.socket.emit({
+      type: 'exploration',
+      data: { active: false, state: 'completed', route: 'free', run_id: 'run-1' },
+    })
+    assert.equal(h.state().exploring?.active, false)
+    assert.equal(h.state().exploring?.state, 'completed')
+
+    await h.refresh()
+    assert.equal(h.state().mode?.mode, 'teleop_avoid')
+    assert.equal(h.state().exploring, null)
+  } finally {
+    h.cleanup()
+  }
 })

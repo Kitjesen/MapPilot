@@ -290,7 +290,7 @@ def test_promoted_package_contained_visual_projection_resolves_in_fresh_catalog_
         "schema": "lingtu.sim.session-intent.v1",
         "session": {
             "session_id": "g005_visual_projection",
-            "mujoco_version": "3.10.0",
+            "mujoco_version": "4.1.0",
             "seed": 5,
             "world": "open_field@1.0.0",
             "robots": [

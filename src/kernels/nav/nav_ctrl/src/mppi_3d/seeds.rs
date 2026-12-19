@@ -212,17 +212,30 @@ impl Mppi3dController {
                     self.push_cand(&mut idx, cap, seq);
                 }
             }
-            // Compact passing-bay pull-in & hold seeds.
+            // Compact yaw-bounded passing-bay pull-in & hold seeds (stops 50 Hz replanning
+            // from spinning nose-first past 0.55 rad into the corridor wall while keeping
+            // full lateral reach for stale-tracker dodges).
             for &sign in &[1.0_f64, -1.0] {
                 let mut seq = [[0.0; 3]; HORIZON_STEPS];
-                for (t, u) in seq.iter_mut().enumerate() {
-                    *u = if t < 5 {
-                        [0.15 * v_max, sign * vy_max, sign * 0.95 * w_max]
+                let (mut sx, mut sy, mut cy, mut s_y) = (pos[0], pos[1], start_cy, start_sy);
+                let mut hint = 0usize;
+                for (t, step_u) in seq.iter_mut().enumerate() {
+                    let (_, _, _, tc, ts, _, _, nh) = self.project_local(sx, sy, hint);
+                    hint = nh;
+                    let heading_err = yaw_to_dir(cy, s_y, tc, ts);
+                    let dev = -sign * heading_err;
+                    let (vx, vy, wz) = if t < 5 {
+                        let wz_cmd = if dev < 0.65 { sign * 0.95 * w_max } else { 0.0 };
+                        (0.15 * v_max, sign * vy_max, wz_cmd)
                     } else if t < 12 {
-                        [0.65 * v_max, sign * vy_max, sign * 0.20 * w_max]
+                        let wz_cmd = if dev < 0.75 { sign * 0.20 * w_max } else { 0.0 };
+                        (0.65 * v_max, sign * vy_max, wz_cmd)
                     } else {
-                        [0.0, 0.0, -sign * 0.75 * w_max]
+                        let wz_cmd = if dev > -0.15 { -sign * 0.75 * w_max } else { 0.0 };
+                        (0.0, 0.0, wz_cmd)
                     };
+                    *step_u = [vx, vy, wz];
+                    step_se2(&mut sx, &mut sy, &mut cy, &mut s_y, vx, 0.35 * vy, wz);
                 }
                 self.push_cand(&mut idx, cap, seq);
             }
@@ -241,7 +254,7 @@ impl Mppi3dController {
         // Open halls / multi-obstacle swarms: threat-aware escape and quick-peel forward S-dodges.
         if !in_stair_regime && self.pred_cache_len > 0 && (start_esdf >= 1.35 || self.pred_cache_len >= 4) {
             if let Some((away, perp)) = self.urgent_threat_escape_axes(pos) {
-                if threat_hits_pos || self.pred_cache_len >= 2 {
+                if threat_hits_pos || self.pred_cache_len >= 2 || cp_pad > 0.08 {
                     let dirs = [
                         perp,
                         [-perp[0], -perp[1]],
@@ -326,6 +339,134 @@ impl Mppi3dController {
             );
         }
         idx
+    }
+
+    /// Append uphill camber-compensation and steep-incline oblique switchback seeds when slip is active.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn append_terrain_slip_seeds(
+        &mut self,
+        start_idx: usize,
+        pos: [f64; 3],
+        start_cy: f64,
+        start_sy: f64,
+        v_max: f64,
+        vy_max: f64,
+        w_max: f64,
+        camber_vy_ff: f64,
+        camber_crab_rad: f64,
+        bias_y: f64,
+        traction_backoff: f64,
+        roll_rad: f64,
+        camber_active: bool,
+    ) -> usize {
+        let mut idx = start_idx;
+        let cap = K_MAX_SEEDS;
+        if camber_vy_ff.abs() > 1e-3 || camber_crab_rad.abs() > 1e-3 {
+            let specs = [
+                (0.92_f64, 1.0_f64),
+                (0.65, 1.25),
+                (0.80, 0.0),
+            ];
+            for &(v_frac, crab_scale) in &specs {
+                let seq = self.build_camber_hold_seed(
+                    pos,
+                    start_cy,
+                    start_sy,
+                    (v_frac * v_max).clamp(0.0, v_max),
+                    camber_vy_ff,
+                    (camber_crab_rad * crab_scale).clamp(-0.48, 0.48),
+                    bias_y,
+                    vy_max,
+                    w_max,
+                );
+                if !self.push_cand(&mut idx, cap, seq) {
+                    return idx;
+                }
+            }
+        }
+        if traction_backoff > 0.20 {
+            let v_tack = (0.85 * v_max).clamp(0.0, v_max);
+            if camber_active {
+                let up = roll_rad.signum();
+                for &ang in &[0.45_f64, 0.58] {
+                    let seq = self.build_switchback_seed(
+                        pos, start_cy, start_sy, up * ang, v_tack, up * vy_max, vy_max, w_max,
+                    );
+                    if !self.push_cand(&mut idx, cap, seq) {
+                        return idx;
+                    }
+                }
+            } else {
+                for &ang in &[0.45_f64, 0.58] {
+                    for &side in &[1.0_f64, -1.0] {
+                        let seq = self.build_switchback_seed(
+                            pos, start_cy, start_sy, side * ang, v_tack, 0.0, vy_max, w_max,
+                        );
+                        if !self.push_cand(&mut idx, cap, seq) {
+                            return idx;
+                        }
+                    }
+                }
+            }
+        }
+        idx
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_camber_hold_seed(
+        &self,
+        pos: [f64; 3],
+        start_cy: f64,
+        start_sy: f64,
+        v_cap: f64,
+        vy_ff: f64,
+        crab_rad: f64,
+        bias_y: f64,
+        vy_max: f64,
+        w_max: f64,
+    ) -> [[f64; 3]; HORIZON_STEPS] {
+        let mut seq = [[0.0; 3]; HORIZON_STEPS];
+        let (mut sx, mut sy, mut cy, mut s_y) = (pos[0], pos[1], start_cy, start_sy);
+        let mut hint = 0usize;
+        for step_u in &mut seq {
+            let (_, _, signed_cross, tc, ts, _, _, nh) = self.project_local(sx, sy, hint);
+            hint = nh;
+            let ref_err = yaw_to_dir(cy, s_y, tc, ts);
+            let target_crab = (crab_rad - 0.55 * signed_cross).clamp(-0.48, 0.48);
+            let wz = (2.4 * (ref_err + target_crab)).clamp(-w_max, w_max);
+            let vx = (v_cap * align_ramp(ref_err.abs(), 0.50, 1.25, 0.25)).clamp(0.0, v_cap);
+            let vy = (vy_ff - 0.85 * signed_cross).clamp(-vy_max, vy_max);
+            *step_u = [vx, vy, wz];
+            step_se2(&mut sx, &mut sy, &mut cy, &mut s_y, vx, 0.45 * vy + bias_y, wz);
+        }
+        seq
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_switchback_seed(
+        &self,
+        pos: [f64; 3],
+        start_cy: f64,
+        start_sy: f64,
+        tack_rad: f64,
+        v_cap: f64,
+        vy_bias: f64,
+        vy_max: f64,
+        w_max: f64,
+    ) -> [[f64; 3]; HORIZON_STEPS] {
+        let mut seq = [[0.0; 3]; HORIZON_STEPS];
+        let (mut sx, mut sy, mut cy, mut s_y) = (pos[0], pos[1], start_cy, start_sy);
+        let mut hint = 0usize;
+        for step_u in &mut seq {
+            let (_, _, _, tc, ts, _, _, nh) = self.project_local(sx, sy, hint);
+            hint = nh;
+            let ref_err = yaw_to_dir(cy, s_y, tc, ts);
+            let wz = (2.4 * (ref_err + tack_rad)).clamp(-w_max, w_max);
+            let vy = vy_bias.clamp(-vy_max, vy_max);
+            *step_u = [v_cap, vy, wz];
+            step_se2(&mut sx, &mut sy, &mut cy, &mut s_y, v_cap, 0.45 * vy, wz);
+        }
+        seq
     }
 
     pub(super) fn append_noise_candidates(
@@ -717,7 +858,11 @@ impl Mppi3dController {
             }
             let (err_fwd, err_lat) = (cy * dx + s_y * dy, -s_y * dx + cy * dy);
             let yaw_err = err_lat.atan2(err_fwd);
-            let wz = (2.6 * yaw_err).clamp(-w_max, w_max);
+            // Keep full lateral authority so narrow 80 cm doorways and stairs can sidestep
+            // cleanly; moderate flat static yaw gain slightly to avoid overshooting.
+            let full_lateral = !self.ref_is_flat || self.pred_cache_len > 0;
+            let wz_gain = if full_lateral { 2.6 } else { 2.4 };
+            let wz = (wz_gain * yaw_err).clamp(-w_max, w_max);
             let vx = (v_cap * align_ramp(yaw_err.abs(), 0.45, 1.25, 0.25)).clamp(0.0, v_cap);
             let vy = (0.85 * err_lat).clamp(-vy_max, vy_max);
             *step_u = [vx, vy, wz];
@@ -777,6 +922,7 @@ impl Mppi3dController {
         vy_max: f64,
         w_max: f64,
         narrow_bottleneck: bool,
+        tucked_on_shoulder: bool,
         shoulder_room_m: f64,
         wall_pad: f64,
     ) -> usize {
@@ -790,6 +936,21 @@ impl Mppi3dController {
             (0.0, 0.0, 1.0, 0),
         ];
         let mut idx = start_idx;
+        if tucked_on_shoulder && !narrow_bottleneck && shoulder_room_m >= 0.55 {
+            // Stationary shoulder-hold seed: only offered once safely tucked clear of the
+            // oncoming actor's lane so the robot waits cleanly without backing unnecessarily.
+            let mut hold_seq = [[0.0; 3]; HORIZON_STEPS];
+            let (mut sx, mut sy, mut cy, mut s_y) = (pos[0], pos[1], start_cy, start_sy);
+            let mut hint = 0usize;
+            for step_u in &mut hold_seq {
+                let (_, _, _, tc, ts, _, _, nh) = self.project_local(sx, sy, hint);
+                hint = nh;
+                let wz = (2.0 * yaw_to_dir(cy, s_y, tc, ts)).clamp(-0.65_f64.min(w_max), 0.65_f64.min(w_max));
+                *step_u = [0.0, 0.0, wz];
+                step_se2(&mut sx, &mut sy, &mut cy, &mut s_y, 0.0, 0.0, wz);
+            }
+            let _ = self.push_cand(&mut idx, K_MAX_TOTAL, hold_seq);
+        }
         for &(v_frac, wz_bias, vy_sign, center_steps) in &specs {
             let vx = -(v_frac * v_rev_max);
             let mut seq = [[0.0; 3]; HORIZON_STEPS];
@@ -928,6 +1089,7 @@ impl Mppi3dController {
                     perp,
                     [-perp[0], -perp[1]],
                     [away[0] + 0.65 * perp[0], away[1] + 0.65 * perp[1]],
+                    [away[0] - 0.65 * perp[0], away[1] - 0.65 * perp[1]],
                 ];
                 for [dx, dy] in rev_dirs {
                     let n = dx.hypot(dy);

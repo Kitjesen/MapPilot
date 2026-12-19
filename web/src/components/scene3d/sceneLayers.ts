@@ -3,6 +3,8 @@ import { lingtuToThree } from '../../services/coordinateFrame.ts'
 import type { SceneGraphEvent } from '../../types'
 import { createStairAnnotations } from './stairAnnotations.ts'
 import { createQuadrupedAvatar } from './robot/quadrupedAvatar.ts'
+import type { MapFloorLevel } from './goalPicking.ts'
+import { computeFloorExplodeOffset } from './layers/floorExplode.ts'
 import type { StairAnnotation, StairDraft } from '../../types/stairs.ts'
 
 export interface GridTransform {
@@ -78,6 +80,8 @@ export interface RouteDraftLayerOptions {
   supportHeightM?: number
   cloudMinZ?: number | null
   cloudMaxZ?: number | null
+  mapFloors?: readonly MapFloorLevel[]
+  explodeGap?: number
   groundAt?: (x: number, y: number, nearZ: number) => number | null
 }
 
@@ -92,10 +96,11 @@ export function createRouteDraftLayer(
 
   routeDraftPoints.forEach((point, index) => {
     const surfaceZ = point.z - supportOffset
+    const explodeShift = computeFloorExplodeOffset(surfaceZ, options.mapFloors, options.explodeGap ?? 0)
     const inSlice = (options.cloudMinZ == null || surfaceZ >= options.cloudMinZ - 0.35)
       && (options.cloudMaxZ == null || surfaceZ <= options.cloudMaxZ + 0.35)
     const opacity = inSlice ? 1.0 : 0.28
-    const [tx, ty, tz] = lingtuToThree([point.x, point.y, surfaceZ + 0.04])
+    const [tx, ty, tz] = lingtuToThree([point.x, point.y, surfaceZ + explodeShift + 0.04])
     displayPositions.push(new THREE.Vector3(tx, ty + 0.005, tz))
 
     const marker = new THREE.Group()
@@ -109,9 +114,10 @@ export function createRouteDraftLayer(
 
     const groundZ = options.groundAt?.(point.x, point.y, surfaceZ)
     if (typeof groundZ === 'number' && Math.abs(surfaceZ - groundZ) > 0.14) {
+      const groundExplode = computeFloorExplodeOffset(groundZ, options.mapFloors, options.explodeGap ?? 0)
       const dropGeo = new THREE.BufferGeometry().setFromPoints([
         new THREE.Vector3(0, 0, 0),
-        new THREE.Vector3(0, groundZ - surfaceZ, 0),
+        new THREE.Vector3(0, (groundZ + groundExplode) - (surfaceZ + explodeShift), 0),
       ])
       const dropLine = new THREE.Line(dropGeo, new THREE.LineDashedMaterial({
         color: 0x94a3b8, dashSize: 0.08, gapSize: 0.06, transparent: true, opacity: opacity * 0.65, depthTest: false,

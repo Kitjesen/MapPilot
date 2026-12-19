@@ -290,16 +290,22 @@ def resolve_nav_status_path(
     return Path("/dev/shm/lingtu/nav_endpoint_status.json")
 
 
-def resolve_explore_status_path(environment: Mapping[str, str] | None = None) -> Path:
+def resolve_explore_status_path(
+    environment: Mapping[str, str] | None = None,
+    *,
+    env: str | None = None,
+) -> Path:
     """Resolve lingtu_explore_dds status path matching lingtu_explore_dds.rs."""
 
     mapping = environment if environment is not None else os.environ
     configured = str(mapping.get("LINGTU_EXPLORE_STATUS_FILE") or "").strip()
     if configured:
         return Path(configured).expanduser()
-    session_root = str(mapping.get("LINGTU_SESSION_ROOT") or "").strip()
-    if session_root:
-        return Path(session_root).expanduser() / "explore.status.json"
+    runtime_env = str(env or mapping.get("LINGTU_ENV") or "").strip().lower()
+    if runtime_env == "sim":
+        session_root = str(mapping.get("LINGTU_SESSION_ROOT") or "").strip()
+        if session_root:
+            return Path(session_root).expanduser() / "explore.status.json"
     return Path("/dev/shm/lingtu/explore_status.json")
 
 
@@ -441,6 +447,53 @@ def _explore_snapshot_active(snapshot: Mapping[str, Any]) -> bool:
     return state not in {"", "idle", "completed", "cancelled", "failed", "stopped"}
 
 
+def stop_native_exploration(
+    nav: Any,
+    reason: str,
+    *,
+    env: str | None = None,
+    environment: Mapping[str, str] | None = None,
+    default_session_id: str = "persistent",
+) -> bool:
+    """Stop active lingtu_explore_dds using the run identity from its status snapshot."""
+
+    status_path = resolve_explore_status_path(environment, env=env)
+    try:
+        snapshot = json.loads(status_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise ModeSwitchError(
+            "explore_stop_failed",
+            f"Failed to read native exploration status before mode switch: {exc}",
+            status_code=503,
+        ) from exc
+    if not isinstance(snapshot, Mapping) or not _explore_snapshot_active(snapshot):
+        return False
+    stop_fn = getattr(nav, "stop_exploration", None) if nav is not None else None
+    if not callable(stop_fn):
+        raise ModeSwitchError(
+            "explore_stop_failed",
+            "Active exploration cannot be stopped: stop_exploration command is unavailable",
+            status_code=503,
+        )
+    run_id = str(snapshot.get("exploration_run_id") or "").strip()
+    session_id = str(snapshot.get("product_session_id") or default_session_id).strip()
+    if not run_id or not session_id:
+        raise ModeSwitchError(
+            "explore_stop_failed",
+            "Active exploration cannot be stopped: exploration run identity is missing",
+            status_code=409,
+        )
+    RuntimeModeController._call_native_receipt(
+        lambda: stop_fn(run_id, session_id, reason=reason),
+        fail_code="explore_stop_failed",
+        reject_code="explore_stop_rejected",
+        label="lingtu_explore_dds stop",
+    )
+    return True
+
+
 class RuntimeModeController:
     """Serialize online mode transitions across mapd, slamd, navd, and explore."""
 
@@ -506,6 +559,7 @@ class RuntimeModeController:
         )
         self._observed_nav_boot_id: str | None = None
         self._observed_slam_instance_id: str | None = None
+        self._observed_explore_boot_id: str | None = None
         self._reconcile_count = 0
         self._last_reconcile_reason: str | None = None
         self._last_reconcile_at_s: float | None = None
@@ -571,7 +625,8 @@ class RuntimeModeController:
         mutated_runtime = False
         try:
             current = self.current_mode()
-            native_explore_active = target_mode != "explore" and self._native_explore_active()
+            explore_running = self._native_explore_active()
+            native_explore_active = target_mode != "explore" and explore_running
             # Preserve active SLAM state when only toggling obstacle avoidance inside map
             # mode or between mapless teleop <-> teleop_avoid.
             map_avoid_toggle = (
@@ -685,7 +740,7 @@ class RuntimeModeController:
                 except Exception as exc:
                     logger.warning("Stopping active visual servo before mode switch raised: %s", exc)
             if not skip_stop_motion:
-                if current.mode == "explore" or native_explore_active:
+                if current.mode == "explore" or explore_running:
                     self._stop_active_exploration(nav, clean_reason)
                 self._confirm_motion_stop(nav, f"mode_switch:{target_mode}")
 
@@ -1011,13 +1066,26 @@ class RuntimeModeController:
             if iid:
                 self._observed_slam_instance_id = iid
 
+        explore_path = resolve_explore_status_path(self._environment, env=current.env)
+        explore_max = _optional_float(self._environment.get("LINGTU_EXPLORE_STATUS_MAX_AGE_S") or 6.0) or 6.0
+        explore_snap, _, explore_fresh = self._read_status_snapshot(
+            explore_path,
+            wall_keys=("stamp_s",),
+            max_age_s=explore_max,
+        )
+        if explore_fresh and explore_snap is not None:
+            ebid = str(explore_snap.get("boot_id") or "").strip()
+            if ebid:
+                self._observed_explore_boot_id = ebid
+
     def observe_runtime_sync(self) -> dict[str, Any]:
-        """Compare desired ModeState against live navd/slamd status snapshots."""
+        """Compare desired ModeState against live navd/slamd/explore status snapshots."""
 
         current = self.current_mode()
         drifts: list[str] = []
         nav_boot_id: str | None = None
         slam_instance_id: str | None = None
+        explore_boot_id: str | None = None
 
         nav_path = resolve_nav_status_path(env=current.env, environment=self._environment)
         nav_max = _optional_float(self._environment.get("LINGTU_NAV_STATUS_MAX_AGE_S") or 2.0) or 2.0
@@ -1072,6 +1140,34 @@ class RuntimeModeController:
                 if current.map_name is not None and slam_snap.get("map_loaded") is not True:
                     drifts.append("slam_map_unloaded")
 
+        if current.mode == "explore":
+            explore_path = resolve_explore_status_path(self._environment, env=current.env)
+            explore_max = _optional_float(self._environment.get("LINGTU_EXPLORE_STATUS_MAX_AGE_S") or 6.0) or 6.0
+            explore_snap, explore_exists, explore_fresh = self._read_status_snapshot(
+                explore_path,
+                wall_keys=("stamp_s",),
+                max_age_s=explore_max,
+            )
+            if explore_exists:
+                if not explore_fresh or explore_snap is None:
+                    drifts.append("explore_heartbeat_stale")
+                else:
+                    explore_boot_id = str(explore_snap.get("boot_id") or "").strip() or None
+                    if (
+                        explore_boot_id is not None
+                        and self._observed_explore_boot_id is not None
+                        and explore_boot_id != self._observed_explore_boot_id
+                    ):
+                        drifts.append("explore_restarted")
+                    expected_route = current.explore_route or ("map" if current.map_name else "live")
+                    live_route = str(explore_snap.get("route") or "").strip().lower()
+                    exp_map = explore_snap.get("map")
+                    live_map_id = str(exp_map.get("map_id") or "").strip() if isinstance(exp_map, Mapping) else ""
+                    if live_route != expected_route or (
+                        expected_route == "map" and current.map_name and live_map_id and live_map_id != current.map_name
+                    ):
+                        drifts.append("explore_route_drift")
+
         with self._state_lock:
             self._last_drifts = list(drifts)
             return {
@@ -1079,6 +1175,7 @@ class RuntimeModeController:
                 "drifts": drifts,
                 "nav_boot_id": nav_boot_id,
                 "slam_instance_id": slam_instance_id,
+                "explore_boot_id": explore_boot_id,
                 "reconcile_count": self._reconcile_count,
                 "last_reconcile_reason": self._last_reconcile_reason,
                 "last_reconcile_at_s": self._last_reconcile_at_s,
@@ -1094,6 +1191,7 @@ class RuntimeModeController:
                 "drifts": list(self._last_drifts),
                 "nav_boot_id": self._observed_nav_boot_id,
                 "slam_instance_id": self._observed_slam_instance_id,
+                "explore_boot_id": self._observed_explore_boot_id,
                 "reconcile_count": self._reconcile_count,
                 "last_reconcile_reason": self._last_reconcile_reason,
                 "last_reconcile_at_s": self._last_reconcile_at_s,
@@ -1116,6 +1214,8 @@ class RuntimeModeController:
                 self._observed_nav_boot_id = obs["nav_boot_id"]
             if obs["slam_instance_id"] and self._observed_slam_instance_id is None:
                 self._observed_slam_instance_id = obs["slam_instance_id"]
+            if obs["explore_boot_id"] and self._observed_explore_boot_id is None:
+                self._observed_explore_boot_id = obs["explore_boot_id"]
 
             if not drifts and not self._state_dirty:
                 return obs
@@ -1237,6 +1337,8 @@ class RuntimeModeController:
                     self._observed_nav_boot_id = obs["nav_boot_id"]
                 if obs["slam_instance_id"]:
                     self._observed_slam_instance_id = obs["slam_instance_id"]
+                if obs["explore_boot_id"]:
+                    self._observed_explore_boot_id = obs["explore_boot_id"]
                 with self._state_lock:
                     self._reconcile_count += 1
                     self._last_reconcile_reason = reason
@@ -1414,7 +1516,7 @@ class RuntimeModeController:
     def _native_explore_active(self) -> bool:
         """Return True when a fresh explore status snapshot shows active exploration."""
 
-        status_path = resolve_explore_status_path(self._environment)
+        status_path = resolve_explore_status_path(self._environment, env=self._state.env)
         try:
             stat = status_path.stat()
             snapshot = json.loads(status_path.read_text(encoding="utf-8"))
@@ -1732,39 +1834,12 @@ class RuntimeModeController:
                     status_code=503,
                 ) from exc
             return
-        status_path = resolve_explore_status_path(self._environment)
-        try:
-            snapshot = json.loads(status_path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            raise ModeSwitchError(
-                "explore_stop_failed",
-                f"Failed to read native exploration status before mode switch: {exc}",
-                status_code=503,
-            ) from exc
-        if not isinstance(snapshot, Mapping) or not _explore_snapshot_active(snapshot):
-            return
-        stop_fn = getattr(nav, "stop_exploration", None)
-        if not callable(stop_fn):
-            raise ModeSwitchError(
-                "explore_stop_failed",
-                "Active exploration cannot be stopped: stop_exploration command is unavailable",
-                status_code=503,
-            )
-        run_id = str(snapshot.get("exploration_run_id") or "").strip()
-        session_id = str(snapshot.get("product_session_id") or self.current_mode().session_id).strip()
-        if not run_id or not session_id:
-            raise ModeSwitchError(
-                "explore_stop_failed",
-                "Active exploration cannot be stopped: exploration run identity is missing",
-                status_code=409,
-            )
-        self._call_native_receipt(
-            lambda: stop_fn(run_id, session_id, reason=reason),
-            fail_code="explore_stop_failed",
-            reject_code="explore_stop_rejected",
-            label="lingtu_explore_dds stop",
+        stop_native_exploration(
+            nav,
+            reason,
+            env=self._state.env,
+            environment=self._environment,
+            default_session_id=self.current_mode().session_id,
         )
 
     @staticmethod
@@ -1913,6 +1988,12 @@ class RuntimeModeController:
         if nav is None:
             failed_steps.append("nav_commands_unavailable")
         else:
+            if self._native_explore_active():
+                try:
+                    self._stop_active_exploration(nav, "mode_switch_fallback")
+                except ModeSwitchError as exc:
+                    failed_steps.append(f"stop_exploration: {exc}")
+                    logger.warning("Fallback explore stop failed: %s", exc)
             try:
                 self._confirm_motion_stop(nav, "mode_switch_fallback")
             except ModeSwitchError as exc:
@@ -2053,4 +2134,5 @@ __all__ = [
     "resolve_explore_status_path",
     "resolve_nav_status_path",
     "resolve_slam_status_path",
+    "stop_native_exploration",
 ]

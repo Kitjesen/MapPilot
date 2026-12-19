@@ -49,6 +49,7 @@ export interface SceneInspectorProps {
   drawerOpen: boolean
   inspectorOpen: boolean
   isMappingSession: boolean
+  showSavedMapInScene?: boolean
   showGlobalMapping: boolean
   mappingView: 'coverage' | 'points' | 'global'
   cloud: BinaryCloud
@@ -92,7 +93,7 @@ export interface SceneInspectorProps {
 export const SceneInspector = memo(function SceneInspector(props: SceneInspectorProps) {
   const {
     inspectorPanelRef, layerTriggerRef, observe, drawerOpen, inspectorOpen,
-    isMappingSession, showGlobalMapping, mappingView, cloud,
+    isMappingSession, showSavedMapInScene, showGlobalMapping, mappingView, cloud,
     savedMapForScene, savedMapLoadError, sceneAssets, layers,
     liveScanVisible, edlEnabled = true, cloudColorMode, colorHeightRange, mapColorHeightRange, pointSize,
     cloudHeightMode, cloudMinZ, cloudMaxZ, cloudHeightDomain, cloudHeightAboveBase,
@@ -104,6 +105,7 @@ export const SceneInspector = memo(function SceneInspector(props: SceneInspector
   } = props
 
   const debugOverlays = isDebugOverlayEnabled()
+  const expectingSavedMap = showSavedMapInScene ?? Boolean(savedMapForScene)
 
   return (
     <aside
@@ -146,10 +148,10 @@ export const SceneInspector = memo(function SceneInspector(props: SceneInspector
           <div className={styles.compactLayerHeader}>
             <strong id="scene-layer-title">显示内容</strong>
             <span title={savedMapLoadError ?? undefined}>
-              {isMappingSession
-                ? cloud.count > 0 ? `${cloud.count.toLocaleString()} 点` : '等待点云'
-                : savedMapForScene ? `${Math.floor(savedMapForScene.points.length / 3).toLocaleString()} 点`
-                  : savedMapLoadError ? '加载失败' : '加载中…'}
+              {expectingSavedMap
+                ? savedMapForScene ? `${Math.floor(savedMapForScene.points.length / 3).toLocaleString()} 点`
+                  : savedMapLoadError ? '加载失败' : '加载中…'
+                : cloud.count > 0 ? `${cloud.count.toLocaleString()} 点` : '等待点云'}
             </span>
           </div>
           <div className={styles.layerTileGrid}>
@@ -162,7 +164,7 @@ export const SceneInspector = memo(function SceneInspector(props: SceneInspector
             {isMappingSession ? (
               <LayerButton active={mappingView !== 'coverage'} icon={<Cloud size={13} />} label="空间点云" onClick={onToggleMappingView} />
             ) : (
-              <LayerButton active={layers.cloud} icon={<Cloud size={13} />} label="地图点云" onClick={() => onToggleLayer('cloud')} />
+              <LayerButton active={layers.cloud} icon={<Cloud size={13} />} label={expectingSavedMap ? '地图点云' : '空间点云'} onClick={() => onToggleLayer('cloud')} />
             )}
             <LayerButton active={liveScanVisible} icon={<Radio size={13} />} label="实时雷达" onClick={onToggleLiveScan} />
             <LayerButton active={layers.path} icon={<Navigation size={13} />} label="规划路径" onClick={() => onToggleLayer('path')} />

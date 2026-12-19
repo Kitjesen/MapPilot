@@ -643,6 +643,7 @@ fn pure_rust_navd_full_stack_e2e() {
         live: true,
         terrain_risk_stamp: msg::Time { sec: 0, nanosec: 0 },
         terrain_risk_ready: true,
+        surfaces: Vec::new(),
     };
     wait_for_cloud_ready(&cloud_pub, &navd_status, Duration::from_secs(4));
     for _ in 0..3 {
@@ -1860,7 +1861,7 @@ fn narrow_corridor_behind_goal_reaches() {
         kind: enums::NavigationCommandKind::GOAL,
         goal: msg::Pose {
             position: msg::Point { x: -0.65, y: 0.0, z: 0.0 },
-            orientation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+            orientation: msg::Quaternion::default(),
         },
         acceptance_radius_m: 0.20,
         continue_motion: false,

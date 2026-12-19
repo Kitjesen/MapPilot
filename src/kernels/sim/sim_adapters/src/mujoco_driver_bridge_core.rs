@@ -13,6 +13,9 @@ use crate::mujoco_driver_bridge_protocol::{
     StopMessage,
 };
 
+// Matches DOSO `IDLE_LEASE_RELEASE_DELAY_NS` so stationary sim settles below navd's 400 ms hold.
+const IDLE_LEASE_RELEASE_DELAY_NS: i64 = 300_000_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BridgeLifecycle {
     AwaitWriter,
@@ -185,6 +188,7 @@ pub struct MujocoDriverBridgeCore {
     last_applied_walk: BridgeWalk,
     last_controller_arrival_ns: i64,
     has_controller_arrival: bool,
+    idle_zero_since_ns: Option<i64>,
     pending_issued_at_ns: i64,
     pending: Option<BridgeCommand>,
     latest: Option<QueuedNav>,
@@ -229,6 +233,7 @@ impl MujocoDriverBridgeCore {
             last_applied_walk: BridgeWalk::default(),
             last_controller_arrival_ns: 0,
             has_controller_arrival: false,
+            idle_zero_since_ns: None,
             pending_issued_at_ns: 0,
             pending: None,
             latest: None,
@@ -419,18 +424,24 @@ impl MujocoDriverBridgeCore {
             if self.stop_cause == BridgeStopCause::Planned
                 && applied.kind != BridgeCommandKind::DeactivateZero
             {
-                return self.issue_stop_zero(now_ns);
+                let out = self.issue_stop_zero(now_ns);
+                self.update_idle_zero_timer(now_ns);
+                return out;
             }
             if is_stop_zero(applied.kind) {
                 self.complete_stop(message, now_ns);
+                self.update_idle_zero_timer(now_ns);
                 return None;
             }
-            return self.issue_stop_zero(now_ns);
+            let out = self.issue_stop_zero(now_ns);
+            self.update_idle_zero_timer(now_ns);
+            return out;
         }
 
         if applied.kind == BridgeCommandKind::ActivationZero {
             self.activation_applied_step_seq = message.applied_step_seq;
             self.lifecycle = BridgeLifecycle::ActivatingZero;
+            self.update_idle_zero_timer(now_ns);
             return None;
         }
         if applied.kind != BridgeCommandKind::Nav {
@@ -447,8 +458,11 @@ impl MujocoDriverBridgeCore {
             {
                 return self.request_stop(BridgeStopCause::QueuedCommandExpired, now_ns);
             }
-            return self.issue_queued_nav(latest, now_ns);
+            let out = self.issue_queued_nav(latest, now_ns);
+            self.update_idle_zero_timer(now_ns);
+            return out;
         }
+        self.update_idle_zero_timer(now_ns);
         None
     }
 
@@ -583,9 +597,12 @@ impl MujocoDriverBridgeCore {
         };
         if self.pending.is_some() {
             self.latest = Some(queued);
+            self.update_idle_zero_timer(command.arrival_time_ns);
             return None;
         }
-        self.issue_queued_nav(queued, command.arrival_time_ns)
+        let out = self.issue_queued_nav(queued, command.arrival_time_ns);
+        self.update_idle_zero_timer(command.arrival_time_ns);
+        out
     }
 
     pub fn request_safety_stop(&mut self, now_ns: i64) -> Option<BridgeCommand> {
@@ -632,21 +649,41 @@ impl MujocoDriverBridgeCore {
         }
     }
 
+    fn walk_all_zero(&self) -> bool {
+        is_zero_walk(self.last_applied_walk)
+            && self.pending.as_ref().is_none_or(|c| is_zero_walk(c.walk))
+            && self.latest.as_ref().is_none_or(|c| is_zero_walk(c.walk))
+    }
+
+    fn update_idle_zero_timer(&mut self, now_ns: i64) {
+        if self.accepted_sequence != 0 && self.walk_all_zero() {
+            self.idle_zero_since_ns.get_or_insert(now_ns);
+        } else {
+            self.idle_zero_since_ns = None;
+        }
+    }
+
     pub fn status(&self, now_ns: i64) -> BridgeStatus {
         let ready = self.lifecycle == BridgeLifecycle::Ready
             && self.stop_cause == BridgeStopCause::None
             && self.writer_gate.ready()
             && self.heartbeat_fresh(now_ns);
-        let lease_valid = !self.terminal() && self.writer_gate.ready() && self.heartbeat_fresh(now_ns);
         // Continuous zero-velocity streaming faster than the sim step rate keeps
         // pending/latest populated with zero commands; only nonzero commands in flight
         // or still applied invalidate zero_output.
         let zero_output = self.accepted_sequence != 0
             && self.fault == BridgeFaultCode::None
             && (self.heartbeat_fresh(now_ns) || self.lifecycle == BridgeLifecycle::Stopped)
-            && is_zero_walk(self.last_applied_walk)
-            && self.pending.as_ref().is_none_or(|c| is_zero_walk(c.walk))
-            && self.latest.as_ref().is_none_or(|c| is_zero_walk(c.walk));
+            && self.walk_all_zero();
+        let idle_lease_released = zero_output
+            && self.idle_zero_since_ns.is_some_and(|since| {
+                now_ns >= since
+                    && (now_ns as i128 - since as i128) >= IDLE_LEASE_RELEASE_DELAY_NS as i128
+            });
+        let lease_valid = !self.terminal()
+            && self.writer_gate.ready()
+            && self.heartbeat_fresh(now_ns)
+            && !idle_lease_released;
         BridgeStatus {
             lifecycle: self.lifecycle,
             ready,
@@ -729,9 +766,12 @@ impl MujocoDriverBridgeCore {
             ActionReason::Fault
         });
         if self.pending.is_some() {
+            self.update_idle_zero_timer(now_ns);
             return None;
         }
-        self.issue_stop_zero(now_ns)
+        let out = self.issue_stop_zero(now_ns);
+        self.update_idle_zero_timer(now_ns);
+        out
     }
 
     fn issue_stop_zero(&mut self, now_ns: i64) -> Option<BridgeCommand> {
@@ -792,7 +832,128 @@ impl MujocoDriverBridgeCore {
         self.stop_cause = BridgeStopCause::None;
         self.pending = None;
         self.latest = None;
+        self.idle_zero_since_ns = None;
         self.stopped_evidence = None;
         self.motion_core.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: i64 = 1_000_000;
+    const SEC: i64 = 1_000_000_000;
+    const BRIDGE_BOOT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const CTRL_BOOT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const PRODUCT_SID: &str = "host-boot-a";
+
+    fn test_config() -> BridgeConfig {
+        BridgeConfig {
+            bridge_boot_id: BRIDGE_BOOT.to_owned(),
+            expected_product_session_id: PRODUCT_SID.to_owned(),
+            limits: Limits {
+                max_linear_mps: 1.0,
+                max_angular_rps: 2.0,
+                command_timeout_ns: 200 * MS,
+            },
+            heartbeat_timeout_ns: 500 * MS,
+            apply_timeout_ns: 500 * MS,
+        }
+    }
+
+    fn applied(cmd: &BridgeCommand, step: u64) -> AppliedMessage {
+        AppliedMessage {
+            bridge_boot_id: cmd.bridge_boot_id.clone(),
+            controller_boot_id: cmd.controller_boot_id.clone(),
+            bridge_command_seq: cmd.bridge_command_seq,
+            kind: cmd.kind,
+            producer_boot_id: cmd.producer_boot_id.clone(),
+            output_sequence: cmd.output_sequence,
+            walk_x: cmd.walk.x,
+            walk_y: cmd.walk.y,
+            walk_z: cmd.walk.z,
+            applied_step_seq: step,
+        }
+    }
+
+    fn heartbeat(control_seq: u64, step_seq: u64) -> HeartbeatMessage {
+        HeartbeatMessage {
+            bridge_boot_id: BRIDGE_BOOT.to_owned(),
+            controller_boot_id: CTRL_BOOT.to_owned(),
+            control_seq,
+            step_seq,
+        }
+    }
+
+    fn nav(arrival_ns: i64, output_sequence: u64, vx: f64) -> NavCommand {
+        NavCommand {
+            host_boot_id: PRODUCT_SID.to_owned(),
+            producer_boot_id: "navd".to_owned(),
+            output_sequence,
+            source_time_ns: arrival_ns - MS,
+            arrival_time_ns: arrival_ns,
+            frame: "body".to_owned(),
+            vx,
+            vy: 0.0,
+            wz: 0.0,
+        }
+    }
+
+    // Stationary zero-output releases lease_valid after 300 ms while keeping ready=true and
+    // zero_output=true; active non-zero motion re-asserts lease_valid immediately.
+    #[test]
+    fn idle_zero_releases_lease() {
+        let t0 = 10 * SEC;
+        let mut core = MujocoDriverBridgeCore::new(test_config()).unwrap();
+        assert!(core.on_writer_count(1, t0).is_none());
+        let act = core
+            .on_activate(
+                &ActivateMessage {
+                    bridge_boot_id: BRIDGE_BOOT.to_owned(),
+                    controller_boot_id: CTRL_BOOT.to_owned(),
+                    control_seq: 1,
+                },
+                t0 + MS,
+            )
+            .unwrap();
+        // ActivationZero applied at t0 + 2 ms starts the 300 ms idle-zero timer.
+        assert!(core.on_applied(&applied(&act, 1), t0 + 2 * MS).is_none());
+        assert!(core.on_heartbeat(&heartbeat(2, 2), t0 + 3 * MS).is_none());
+
+        let initial = core.status(t0 + 3 * MS);
+        assert!(initial.ready && initial.zero_output && initial.lease_valid);
+
+        // Streaming zero commands with fresh heartbeats must not reset the idle timer.
+        let z1 = core.submit_nav(&nav(t0 + 100 * MS, 1, 0.0)).unwrap();
+        assert!(core.on_applied(&applied(&z1, 3), t0 + 101 * MS).is_none());
+        assert!(core.on_heartbeat(&heartbeat(3, 4), t0 + 200 * MS).is_none());
+        let before_release = core.status(t0 + 301 * MS);
+        assert!(before_release.ready && before_release.zero_output && before_release.lease_valid);
+
+        let released = core.status(t0 + 302 * MS);
+        assert!(released.ready && released.zero_output && !released.lease_valid);
+        assert_eq!(released.lifecycle, BridgeLifecycle::Ready);
+
+        // Active non-zero motion re-asserts lease_valid immediately.
+        assert!(core.on_heartbeat(&heartbeat(4, 5), t0 + 350 * MS).is_none());
+        let mv = core.submit_nav(&nav(t0 + 351 * MS, 2, 0.4)).unwrap();
+        let moving = core.status(t0 + 351 * MS);
+        assert!(moving.ready && !moving.zero_output && moving.lease_valid);
+        assert!(core.on_applied(&applied(&mv, 6), t0 + 355 * MS).is_none());
+        assert!(core.status(t0 + 355 * MS).lease_valid);
+
+        // Returning to zero holds lease_valid until 300 ms after zero is applied, then releases.
+        let z2 = core.submit_nav(&nav(t0 + 400 * MS, 3, 0.0)).unwrap();
+        assert!(!core.status(t0 + 400 * MS).zero_output);
+        assert!(core.status(t0 + 400 * MS).lease_valid);
+        assert!(core.on_applied(&applied(&z2, 7), t0 + 410 * MS).is_none());
+        let just_stopped = core.status(t0 + 410 * MS);
+        assert!(just_stopped.ready && just_stopped.zero_output && just_stopped.lease_valid);
+
+        assert!(core.on_heartbeat(&heartbeat(5, 8), t0 + 600 * MS).is_none());
+        assert!(core.status(t0 + 709 * MS).lease_valid);
+        let settled = core.status(t0 + 710 * MS);
+        assert!(settled.ready && settled.zero_output && !settled.lease_valid);
     }
 }

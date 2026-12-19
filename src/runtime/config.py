@@ -113,7 +113,7 @@ class CameraConfig:
     position_x: float = 0.15
     position_y: float = 0.0
     position_z: float = 0.45
-    # Extrinsics: camera rotation relative to body forward (rad)
+    # Extrinsics: camera_optical_frame -> body Euler ZYX (rad); (0, 0, 0) means uncalibrated.
     roll: float = 0.0
     pitch: float = 0.0
     yaw: float = 0.0
@@ -188,6 +188,7 @@ class LidarConfig:
     pitch: float = 0.0
     yaw: float = 0.0
     camera_offset_z: float = 0.0
+    glass_spec_intensity_min: float | None = None
 
 
 @dataclass

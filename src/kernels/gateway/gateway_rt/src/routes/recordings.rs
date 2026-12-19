@@ -472,8 +472,8 @@ pub async fn get_recordings_streams(State(state): State<Arc<GatewayState>>) -> R
         }),
         json!({
             "topic": "/nav/state",
-            "active": tel.nav.updated_at.is_some_and(|t| t.elapsed() <= freshness),
-            "age_ms": tel.nav.updated_at.map(|t| t.elapsed().as_millis() as u64),
+            "active": tel.nav.nav_state_updated_at.is_some_and(|t| t.elapsed() <= freshness),
+            "age_ms": tel.nav.nav_state_updated_at.map(|t| t.elapsed().as_millis() as u64),
         }),
         json!({
             "topic": "/slam/localization_health",

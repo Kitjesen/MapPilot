@@ -57,7 +57,7 @@ export const GoalConfirmCard = memo(function GoalConfirmCard(props: GoalConfirmC
     goalPreviewPending, goalPreviewError, goalPreviewMessage, goalSendPending,
     goalHeadingEditing, goalYaw, goalMaxSpeed, goalAcceptanceRadius, canSendGoal,
     goalDisabledReason, hasGoal, isExplorationSession, directedExplorationBusy,
-    explorationStatusLoading, explorationStatus, motionStartAllowed, motionStartBlockedReason,
+    explorationStatusLoading, motionStartAllowed, motionStartBlockedReason,
     onFocusGoal, onDismiss, onConfirm, onRetry, onGoalChange, onGoalHeightError,
     onInvalidatePreview, onHeadingChange, onHeadingEditingChange, onMaxSpeedChange,
     onAcceptanceRadiusChange, onResetDefaults, onDirectedExploration,
@@ -107,16 +107,7 @@ export const GoalConfirmCard = memo(function GoalConfirmCard(props: GoalConfirmC
         <button type="button" className={`${styles.goalConfirmLabel} ${styles.goalFocusButton}`}
           aria-label="查看所选目标" title="将视角移到所选目标" onClick={onFocusGoal}>
           <Target size={15} className={styles.goalFocusIcon} aria-hidden="true" />
-          <span>新目标</span>
-          <span className={styles.goalCoordChip}>
-            {floorLabel && robotFloorLabel && robotFloorLabel !== floorLabel
-              ? `${robotFloorLabel} → ${floorLabel} · `
-              : floorLabel ? `${floorLabel} · ` : ''}
-            X {pendingGoal.x.toFixed(2)} · Y {pendingGoal.y.toFixed(2)}
-            {typeof pendingGoal.z === 'number' && (showGoalZ || Math.abs(pendingGoal.z - robotZ) > 0.15)
-              ? ` · Z ${pendingGoal.z.toFixed(2)}${Math.abs(pendingGoal.z - robotZ) >= 0.4 ? ` (Δ${pendingGoal.z - robotZ >= 0 ? '+' : ''}${(pendingGoal.z - robotZ).toFixed(1)}m)` : ''}`
-              : ''}
-          </span>
+          <span>{isExplorationSession ? '探索引导' : '新目标'}</span>
         </button>
         {selectedGoalDistance !== null && (
           <div className={styles.goalMetrics}>
@@ -128,6 +119,17 @@ export const GoalConfirmCard = memo(function GoalConfirmCard(props: GoalConfirmC
         )}
         <button type="button" className={styles.goalDismissBtn} aria-label="清除目标"
           disabled={goalSendPending} onClick={onDismiss}><X size={16} aria-hidden="true" /></button>
+        <button type="button" className={styles.goalCoordRow} title="将视角移到所选目标" onClick={onFocusGoal}>
+          <span className={styles.goalCoordChip}>
+            {floorLabel && robotFloorLabel && robotFloorLabel !== floorLabel
+              ? `${robotFloorLabel} → ${floorLabel} · `
+              : floorLabel ? `${floorLabel} · ` : ''}
+            X {pendingGoal.x.toFixed(2)} · Y {pendingGoal.y.toFixed(2)}
+            {typeof pendingGoal.z === 'number' && (showGoalZ || Math.abs(pendingGoal.z - robotZ) > 0.15 || pendingGoalStatus === 'error')
+              ? ` · Z ${pendingGoal.z.toFixed(2)}${Math.abs(pendingGoal.z - robotZ) >= 0.4 ? ` (Δ${pendingGoal.z - robotZ >= 0 ? '+' : ''}${(pendingGoal.z - robotZ).toFixed(1)}m)` : ''}`
+              : ''}
+          </span>
+        </button>
       </div>
 
       {!isExplorationSession && plannedGoal && plannedGoal.offset >= 0.001 && (
@@ -202,7 +204,7 @@ export const GoalConfirmCard = memo(function GoalConfirmCard(props: GoalConfirmC
             </dl>
             {goalPreviewMessage && <p className={styles.goalPreviewReason}>{goalPreviewMessage}</p>}
             <div className={styles.goalHeadingRow}>
-              <label>终点朝向（可选）<input key={goalYaw} type="number" step="1" aria-label="到达朝向（度）"
+              <label>终点朝向<input key={goalYaw} type="number" step="1" aria-label="到达朝向（度）"
                 defaultValue={goalYaw === undefined ? '' : (goalYaw * 180 / Math.PI).toFixed(1)} placeholder="不限" disabled={goalSendPending}
                 onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }}
                 onBlur={event => {
@@ -313,11 +315,9 @@ export const GoalConfirmCard = memo(function GoalConfirmCard(props: GoalConfirmC
           className={styles.goalSecondaryAction}
           onClick={onDirectedExploration}
           disabled={directedExplorationBusy || explorationStatusLoading || !motionStartAllowed}
-          title={!motionStartAllowed
-            ? motionStartBlockedReason
-            : explorationStatus?.exploring ? '引导探索至此（30 秒）' : '优先探索此方向（30 秒）'}
+          title={!motionStartAllowed ? motionStartBlockedReason : '引导探索'}
         >
-          <Route size={12} /> {directedExplorationBusy ? '引导中…' : '引导探索至此 (30 秒)'}
+          <Route size={12} /> {directedExplorationBusy ? '引导中…' : '引导探索'}
         </button>
       )}
     </section>

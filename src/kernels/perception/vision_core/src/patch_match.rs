@@ -714,7 +714,8 @@ fn push_unique_reason(reasons: &mut Vec<u8>, code: u8) {
 /// Score exploration frontiers against memory hints (`0=clear, 1=blocked, 2=partial, 3=stale, 4=unknown, 5=other`).
 /// Reason codes: `0=refuted_clear_site`, `1=relocation_near_support`, `2=relocation_halo`,
 /// `3=blocked_view_direction`, `4=occlusion_escape_frontier`, `5=uncertain_blocked_site`,
-/// `6=uncertain_partial_site`, `7=uncertain_stale_site`, `8=uncertain_unknown_site`.
+/// `6=uncertain_partial_site`, `7=uncertain_stale_site`, `8=uncertain_unknown_site`,
+/// `9=anchor_proximity`, `10=checked_absent_support`, `11=room_semantic_prior`, `12=low_prior_room`.
 #[allow(clippy::too_many_arguments)]
 pub fn score_frontiers_memory_core(
     frontiers_xy_score: &[f64],
@@ -727,13 +728,30 @@ pub fn score_frontiers_memory_core(
     relocation_r: f64,
     relocation_bonus: f64,
     stale_bonus: f64,
+    anchor_xy: &[f64],
+    absent_support_xy: &[f64],
+    room_priors: &[f64],
+    anchor_r: f64,
+    anchor_bonus: f64,
+    absent_suppress_r: f64,
+    absent_penalty: f64,
 ) -> Vec<(f64, f64, Vec<u8>)> {
     let n_f = frontiers_xy_score.len() / 3;
     let n_h = hint_states.len().min(hints_xy.len() / 2);
     let n_s = support_xy.len() / 2;
+    let n_a = anchor_xy.len() / 2;
+    let n_e = absent_support_xy.len() / 2;
+    let has_anchors =
+        n_a > 0 && anchor_r.is_finite() && anchor_r > 1e-6 && anchor_bonus.is_finite() && anchor_bonus > 0.0;
+    let has_absent = n_e > 0
+        && absent_suppress_r.is_finite()
+        && absent_suppress_r > 1e-6
+        && absent_penalty.is_finite()
+        && absent_penalty > 0.0;
     let span = (relocation_r - clear_suppress_r).max(1e-6);
     let max_u = relocation_r + 1.5;
     let max_u_den = max_u.max(1e-6);
+    let ar_den = anchor_r.max(1e-6);
 
     let mut out = Vec::with_capacity(n_f);
     for fi in 0..n_f {
@@ -747,7 +765,8 @@ pub fn score_frontiers_memory_core(
         let mut suppress_pen = 0.0_f64;
         let mut reloc_boost = 0.0_f64;
         let mut stale_boost = 0.0_f64;
-        let mut reasons: Vec<u8> = Vec::with_capacity(4);
+        let mut anchor_boost = 0.0_f64;
+        let mut reasons: Vec<u8> = Vec::with_capacity(6);
 
         for hi in 0..n_h {
             let hx = hints_xy[hi * 2];
@@ -811,11 +830,44 @@ pub fn score_frontiers_memory_core(
             }
         }
 
-        let delta = if suppress_pen > 0.0 {
-            -suppress_pen + stale_boost
+        if has_anchors {
+            for ai in 0..n_a {
+                let dist = (fx - anchor_xy[ai * 2]).hypot(fy - anchor_xy[ai * 2 + 1]);
+                if dist <= anchor_r {
+                    let decay = (1.0 - dist / ar_den).max(0.0);
+                    anchor_boost = anchor_boost.max(anchor_bonus * (0.40 + 0.60 * decay));
+                    push_unique_reason(&mut reasons, 9);
+                }
+            }
+        }
+        if has_absent {
+            for ei in 0..n_e {
+                let dist =
+                    (fx - absent_support_xy[ei * 2]).hypot(fy - absent_support_xy[ei * 2 + 1]);
+                if dist <= absent_suppress_r {
+                    suppress_pen = suppress_pen.max(absent_penalty);
+                    push_unique_reason(&mut reasons, 10);
+                }
+            }
+        }
+        let room_prior = room_priors
+            .get(fi)
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-0.25, 0.35))
+            .unwrap_or(0.0);
+        if room_prior > 1e-6 {
+            push_unique_reason(&mut reasons, 11);
+        } else if room_prior < -1e-6 {
+            push_unique_reason(&mut reasons, 12);
+        }
+
+        let base_delta = if suppress_pen > 0.0 {
+            -suppress_pen + stale_boost + anchor_boost
         } else {
-            reloc_boost + stale_boost
+            reloc_boost + stale_boost + anchor_boost
         };
+        let delta = base_delta + room_prior;
         out.push((round5(base + delta), round5(delta), reasons));
     }
     out
@@ -824,7 +876,7 @@ pub fn score_frontiers_memory_core(
 #[cfg(feature = "extension-module")]
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (frontiers_xy_score, hints_xy, hint_states, blocked_az_flat, blocked_offsets, support_xy, clear_suppress_r=1.0, relocation_r=3.5, relocation_bonus=0.35, stale_bonus=0.25))]
+#[pyo3(signature = (frontiers_xy_score, hints_xy, hint_states, blocked_az_flat, blocked_offsets, support_xy, clear_suppress_r=1.0, relocation_r=3.5, relocation_bonus=0.35, stale_bonus=0.25, anchor_xy=None, absent_support_xy=None, room_priors=None, anchor_r=3.0, anchor_bonus=0.32, absent_suppress_r=1.35, absent_penalty=0.25))]
 pub fn score_frontiers_memory(
     py: Python<'_>,
     frontiers_xy_score: &Bound<'_, PyAny>,
@@ -837,6 +889,13 @@ pub fn score_frontiers_memory(
     relocation_r: f64,
     relocation_bonus: f64,
     stale_bonus: f64,
+    anchor_xy: Option<&Bound<'_, PyAny>>,
+    absent_support_xy: Option<&Bound<'_, PyAny>>,
+    room_priors: Option<Vec<f64>>,
+    anchor_r: f64,
+    anchor_bonus: f64,
+    absent_suppress_r: f64,
+    absent_penalty: f64,
 ) -> PyResult<Vec<(f64, f64, Vec<u8>)>> {
     let f_arr = ensure_array(py, frontiers_xy_score)?;
     let h_arr = ensure_array(py, hints_xy)?;
@@ -848,6 +907,19 @@ pub fn score_frontiers_memory(
         read_f64_vec(&h_arr)?
     };
     let s_vec = read_f64_vec(&s_arr)?;
+    let a_vec = if let Some(obj) = anchor_xy {
+        let a_arr = ensure_array(py, obj)?;
+        read_f64_vec(&a_arr)?
+    } else {
+        Vec::new()
+    };
+    let e_vec = if let Some(obj) = absent_support_xy {
+        let e_arr = ensure_array(py, obj)?;
+        read_f64_vec(&e_arr)?
+    } else {
+        Vec::new()
+    };
+    let r_vec = room_priors.unwrap_or_default();
     Ok(py.detach(|| {
         score_frontiers_memory_core(
             &f_vec,
@@ -860,6 +932,13 @@ pub fn score_frontiers_memory(
             relocation_r,
             relocation_bonus,
             stale_bonus,
+            &a_vec,
+            &e_vec,
+            &r_vec,
+            anchor_r,
+            anchor_bonus,
+            absent_suppress_r,
+            absent_penalty,
         )
     }))
 }
@@ -1051,9 +1130,50 @@ mod tests {
             3.5,
             0.35,
             0.25,
+            &[],
+            &[],
+            &[],
+            3.0,
+            0.32,
+            1.35,
+            0.25,
         );
         assert!(res[0].2.contains(&3)); // blocked_view_direction
         assert!(res[1].2.contains(&4)); // occlusion_escape_frontier
         assert!(res[1].0 > res[0].0);
+    }
+
+    #[test]
+    fn score_frontiers_memory_anchors_absent_and_room_priors() {
+        // Two equidistant unseen frontiers: f0 near anchor (4.0, 0.0) and f1 near absent desk (8.0, 0.0).
+        let frontiers = [4.4, 0.0, 0.60, 8.2, 0.0, 0.60, 0.0, 12.0, 0.60];
+        let anchors = [4.0, 0.0];
+        let absent = [8.0, 0.0];
+        let priors = [0.20, 0.0, -0.10];
+        let res = score_frontiers_memory_core(
+            &frontiers,
+            &[],
+            &[],
+            &[],
+            &[0],
+            &[],
+            1.0,
+            3.5,
+            0.35,
+            0.25,
+            &anchors,
+            &absent,
+            &priors,
+            3.0,
+            0.32,
+            1.35,
+            0.25,
+        );
+        assert!(res[0].2.contains(&9)); // anchor_proximity
+        assert!(res[0].2.contains(&11)); // room_semantic_prior
+        assert!(res[1].2.contains(&10)); // checked_absent_support
+        assert!(res[2].2.contains(&12)); // low_prior_room
+        assert!(res[0].0 > res[2].0);
+        assert!(res[2].0 > res[1].0);
     }
 }

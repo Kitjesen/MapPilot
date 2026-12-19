@@ -218,6 +218,21 @@ impl ProfileBody for BodyBridge<'_> {
         self.body.state().posture
     }
 
+    fn body_tilt_deg(&self) -> Option<f64> {
+        let state = self.body.state();
+        if !state.fresh {
+            return None;
+        }
+        let roll_deg = state.telemetry.roll_deg?;
+        let pitch_deg = state.telemetry.pitch_deg?;
+        if !roll_deg.is_finite() || !pitch_deg.is_finite() {
+            return None;
+        }
+        let cos_tilt =
+            (roll_deg.to_radians().cos() * pitch_deg.to_radians().cos()).clamp(-1.0, 1.0);
+        Some(cos_tilt.acos().to_degrees())
+    }
+
     fn stop(&mut self) -> BodyResult {
         self.body.stop()
     }

@@ -973,6 +973,11 @@ class SimProcessManager:
                                 "LINGTU_EXPLORE_ROUTE"
                             )
                         )
+                        if (
+                            expected_explore_route is None
+                            and self._bound_plan.lifecycle.get("switch_policy") == "online"
+                        ):
+                            expected_explore_route = "live"
                         if expected_explore_route not in {"live", "map"}:
                             raise SimReadinessError(
                                 "bound RunPlan explore route is invalid"

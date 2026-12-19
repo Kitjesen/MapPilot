@@ -454,7 +454,10 @@ impl LocalSurfaceClassifier {
                 .unwrap_or_else(|| rz_i.clamp(0, sz as isize - 1) as usize);
             let disc_r = ((0.65 / res).ceil() as isize).clamp(2, 14);
             let disc_r2 = disc_r * disc_r;
-            let near_lo = rz_foot.saturating_sub(riser_tol_cells.max(6));
+            // Only skip underbody disc fill if a real surface exists within 2 cells (10 cm)
+            // below rz_foot or an obstacle exists above rz_foot; do not let a lower floor 30 cm
+            // beneath a floating stair suppress the standing support disc on Steps 2-3.
+            let near_lo = rz_foot.saturating_sub(2);
             let near_hi = (rz_foot + headroom_cells).min(sz - 1);
             let near_width = near_hi.saturating_sub(near_lo) + 1;
             let near_foot_mask: u128 = if near_width >= 128 {
@@ -469,6 +472,19 @@ impl LocalSurfaceClassifier {
                 (((1u128 << width) - 1) << lo) & all_z_mask
             } else {
                 0
+            };
+            // On open-underside floating stairs or thin elevated decks (where lower-floor air
+            // was scanned earlier), real ground seeds already sit over `under_mask_foot` air;
+            // only reject disc cells where rays pierced the deck plane itself (e.g. stairwell drop).
+            let under_slab_air = under_mask_foot != 0
+                && self.bfs_queue.iter().any(|&(sx_u, sy_u, _)| {
+                    let sc = (sy_u as usize) * sx + (sx_u as usize);
+                    (self.kf_cols[sc] & under_mask_foot) != 0
+                });
+            let foot_drop_mask: u128 = if under_slab_air {
+                (1u128 << rz_foot) & all_z_mask
+            } else {
+                under_mask_foot
             };
             for dy in -disc_r..=disc_r {
                 let iy = ry_i + dy;
@@ -487,7 +503,7 @@ impl LocalSurfaceClassifier {
                     if (self.meas_cols[col] & near_foot_mask) != 0 {
                         continue;
                     }
-                    if under_mask_foot != 0 && (self.kf_cols[col] & under_mask_foot) != 0 {
+                    if foot_drop_mask != 0 && (self.kf_cols[col] & foot_drop_mask) != 0 {
                         continue;
                     }
                     set_bit(support_out, rz_foot * plane + col);
@@ -550,6 +566,7 @@ impl LocalSurfaceClassifier {
             } else {
                 0
             };
+            let u_has_under_air = sub_air_mask != 0 && (self.kf_cols[u_col] & sub_air_mask) != 0;
 
             for &(dx, dy) in &DIRS {
                 let nx = ix + dx;
@@ -629,6 +646,8 @@ impl LocalSurfaceClassifier {
                         }
                     }
                     let t_col = (ty as usize) * sx + (tx as usize);
+                    let t_kf = self.kf_cols[t_col];
+                    let plane_pierced = (cum_kf_cols & (1u128 << z1_i)) != 0;
                     let mut bridged = false;
                     let mut bridged_up_or_flat = false;
                     let mut min_bridged_z: Option<usize> = None;
@@ -640,15 +659,6 @@ impl LocalSurfaceClassifier {
                             let z2 = self.cand_z[nc];
                             let bot2 = self.cand_bot[nc];
                             let dz = z2 as isize - z1_isize;
-                            let flat_speckle =
-                                !flat_up_sub_air_blocked && span_xy <= flat_bridge_m && dz.abs() <= 1;
-                            let uphill_riser = !flat_up_sub_air_blocked
-                                && !riser_air_blocked
-                                && dz > 0
-                                && (dz as usize) <= max_step_cells
-                                && ((dz as f64) * res <= (span_xy + cfg.min_tread_depth_m) * max_tan)
-                                && (z2.saturating_sub(bot2.max(z1.saturating_sub(1))) as usize)
-                                    <= riser_tol_cells;
                             let below_tread_mask: u128 = if z2 >= 2 {
                                 let lo = (z2 as usize).saturating_sub(4);
                                 let hi = (z2 as usize) - 2;
@@ -657,8 +667,42 @@ impl LocalSurfaceClassifier {
                             } else {
                                 0
                             };
-                            let downhill_air_below = downhill_lip_air_blocked
-                                || (below_tread_mask != 0 && (cum_kf_cols & below_tread_mask) != 0);
+                            // Open-underside floating stairs / thin elevated decks already have
+                            // `known_free` room air beneath their own solid treads (`u_col` or
+                            // `t_col`); distinguish real openings by rays piercing the tread/riser
+                            // plane itself while preserving exact solid-earth trench/cliff checks.
+                            let slab_over_air = u_has_under_air
+                                || (below_tread_mask != 0 && (t_kf & below_tread_mask) != 0);
+                            let flat_air_ok = if slab_over_air {
+                                !plane_pierced
+                            } else {
+                                !flat_up_sub_air_blocked
+                            };
+                            let flat_speckle =
+                                flat_air_ok && span_xy <= flat_bridge_m && dz.abs() <= 1;
+                            // On open-underside floating stairs, lower-floor rays can fill room
+                            // air all the way up under the upper tread's soffit (`[z1, z2 - 1]`)
+                            // without ever piercing the solid upper tread plane itself (`z2` for
+                            // uphill, `z1` for downhill); real missing-tread openings seen from
+                            // above pierce that upper plane.
+                            let uphill_air_ok = if slab_over_air {
+                                (cum_kf_cols & (1u128 << (z2 as usize))) == 0
+                            } else {
+                                !flat_up_sub_air_blocked && !riser_air_blocked
+                            };
+                            let uphill_riser = uphill_air_ok
+                                && dz > 0
+                                && (dz as usize) <= max_step_cells
+                                && ((dz as f64) * res <= (span_xy + cfg.min_tread_depth_m) * max_tan)
+                                && (z2.saturating_sub(bot2.max(z1.saturating_sub(1))) as usize)
+                                    <= riser_tol_cells;
+                            let downhill_air_below = if slab_over_air {
+                                plane_pierced
+                            } else {
+                                downhill_lip_air_blocked
+                                    || (below_tread_mask != 0
+                                        && (cum_kf_cols & below_tread_mask) != 0)
+                            };
                             let downhill_riser = !downhill_air_below
                                 && dz < 0
                                 && ((-dz) as usize) <= max_step_cells
@@ -1351,6 +1395,78 @@ mod tests {
         assert!(
             !has_voxel(&sup, sx, sy, far_ix, cy, fz),
             "known_free trench below floor must stop flat bridging"
+        );
+    }
+
+    // Open-underside floating stairs and thin elevated decks over previously scanned lower-floor
+    // known_free must bridge 1-cell riser/ring shadows without turning upper treads into obstacles,
+    // while plane-piercing stairwell openings on the elevated deck remain blocked.
+    #[test]
+    fn floating_stair_and_deck_over_air() {
+        let (sx, sy, sz, res) = (80usize, 40usize, 50usize, 0.05_f64);
+        let aabb_min = [-0.5, -1.0, -0.10];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        let z_ix = |z: f64| ((z - aabb_min[2]) / res).round() as usize;
+        let f1_iz = z_ix(0.0);
+        let s4_iz = z_ix(0.45);
+        let s5_iz = z_ix(0.56);
+        // Scanned Floor 1 + open room air beneath floating Steps 4 and 5.
+        for ix in 10..70 {
+            for iy in 6..34 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, f1_iz);
+                for iz in (f1_iz + 1)..s4_iz {
+                    mark_voxel(&mut kf, sx, sy, ix, iy, iz);
+                }
+            }
+        }
+        // Floating Step 4 (ix 12..=36) and Step 5 (ix 38..=56) with 1-cell riser shadow at ix=37,
+        // placed >0.65 m ahead of robot_pos (ix=18.5) so Pass 2's disc does not mask Pass 3.
+        for iy in 8..32 {
+            for ix in 12..=36 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, s4_iz);
+            }
+            for ix in 38..=56 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, s5_iz);
+            }
+        }
+        // Horizontal Floor 1 rays underneath Step 5's soffit fill `[s4_iz, s5_iz - 1]` in the
+        // riser shadow column ix=37 without piercing Step 5's solid tread `s5_iz`.
+        for iy in 8..32 {
+            for iz in s4_iz..s5_iz {
+                mark_voxel(&mut kf, sx, sy, 37, iy, iz);
+            }
+        }
+        let mut clf = LocalSurfaceClassifier::default();
+        let cfg = LocalSurfaceConfig::default();
+        let robot_pos = [aabb_min[0] + 18.5 * res, 0.0, 0.45 + cfg.support_height_m];
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, robot_pos, cfg, &mut sup, &mut obs,
+        ));
+        let cy = 20usize;
+        assert!(
+            has_voxel(&sup, sx, sy, 42, cy, s5_iz),
+            "floating Step 5 over scanned Floor 1 under-soffit air must bridge into support"
+        );
+        assert!(
+            !has_voxel(&obs, sx, sy, 42, cy, s5_iz),
+            "floating Step 5 must not be dumped into obstacle_bits"
+        );
+
+        // Plane-piercing stairwell opening at ix=37 (rays pierce Step 5's plane s5_iz) must block!
+        for iy in 8..32 {
+            mark_voxel(&mut kf, sx, sy, 37, iy, s5_iz);
+        }
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, robot_pos, cfg, &mut sup, &mut obs,
+        ));
+        assert!(
+            !has_voxel(&sup, sx, sy, 42, cy, s5_iz),
+            "plane-piercing opening between elevated slabs must stay blocked"
         );
     }
 }

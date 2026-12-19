@@ -26,7 +26,7 @@ def _intent() -> dict[str, Any]:
         "schema": "lingtu.sim.session-intent.v1",
         "session": {
             "session_id": "studio_contract",
-            "mujoco_version": "3.10.0",
+            "mujoco_version": "4.1.0",
             "seed": 7,
             "world": "open_field@1.0.0",
             "robots": [

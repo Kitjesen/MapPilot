@@ -746,8 +746,8 @@
   }
 }
 
-@media (min-width: 1200px) {
-  .collapsed { max-width: min(420px, calc(50vw - 226px)); }
+@media (min-width: 960px) {
+  .collapsed { max-width: min(420px, calc(50vw - 158px)); }
 }
 
 @media (max-width: 700px) {

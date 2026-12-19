@@ -5,6 +5,9 @@ use super::*;
 pub const SETTLED_LINEAR_SPEED_MPS: f64 = 0.02;
 pub const SETTLED_ANGULAR_SPEED_RAD_S: f64 = 0.03;
 pub const SETTLED_HOLD_DURATION_S: f64 = 0.40;
+// Maximum allowed gap between consecutive quiet odometry samples before
+// resetting the settling timer; must stay below `SETTLED_HOLD_DURATION_S`.
+pub const SETTLED_ODOM_MAX_GAP_S: f64 = 0.35;
 
 /// Freshness- and sequence-correlated motion stop confirmation evidence.
 /// Defaults fail-closed (`driver_zero_output = false`) until a fresh driver
@@ -18,6 +21,7 @@ pub struct StopEvidence {
     pub driver_ready: bool,
     pub driver_connected: bool,
     pub driver_motors_enabled: bool,
+    pub driver_lease_valid: bool,
     pub driver_state_at_s: f64,
     pub driver_accepted_seq: u64,
     pub driver_sample_count: u64,
@@ -40,11 +44,13 @@ impl StopEvidence {
         if !ds.connected {
             self.driver_zero_output = false;
             self.driver_ready = false;
+            self.driver_lease_valid = false;
             return;
         }
         self.driver_sample_count = self.driver_sample_count.saturating_add(1);
         self.driver_zero_output = ds.zero_output;
         self.driver_ready = ds.ready;
+        self.driver_lease_valid = ds.lease_valid;
         self.driver_accepted_seq = ds.accepted_sequence;
         if !ds.zero_output && ds.accepted_sequence > 0 {
             self.last_nonzero_driver_seq = Some(ds.accepted_sequence);
@@ -84,6 +90,7 @@ impl StopEvidence {
             self.quiet_since_s = None;
             return;
         }
+        let prev_odom_at = self.odom_seen.then_some(self.odom_at_s);
         let lin = (linear[0] * linear[0] + linear[1] * linear[1] + linear[2] * linear[2]).sqrt();
         let ang =
             (angular[0] * angular[0] + angular[1] * angular[1] + angular[2] * angular[2]).sqrt();
@@ -92,7 +99,13 @@ impl StopEvidence {
         self.measured_linear_mps = lin;
         self.measured_angular_rad_s = ang;
         if lin < SETTLED_LINEAR_SPEED_MPS && ang < SETTLED_ANGULAR_SPEED_RAD_S {
-            self.quiet_since_s.get_or_insert(mono_s);
+            let continuous = prev_odom_at
+                .is_some_and(|prev| (0.0..=SETTLED_ODOM_MAX_GAP_S).contains(&(mono_s - prev)));
+            if !continuous {
+                self.quiet_since_s = Some(mono_s);
+            } else {
+                self.quiet_since_s.get_or_insert(mono_s);
+            }
         } else {
             self.quiet_since_s = None;
         }
@@ -102,8 +115,9 @@ impl StopEvidence {
         self.driver_seen && (mono_s - self.driver_state_at_s) <= max_age_s.max(0.05)
     }
 
-    /// Level-2 physical-settling proof: requires Level-1 command-zero confirmation
-    /// plus fresh measured body speed below thresholds for `SETTLED_HOLD_DURATION_S`.
+    /// Level-2 physical-settling proof: requires Level-1 command-zero confirmation,
+    /// released driver walking lease, plus fresh measured body speed below thresholds
+    /// for `SETTLED_HOLD_DURATION_S`.
     /// Returns `(physical_settled, reason, settled_duration_s)`.
     pub fn physical_settled(
         &self,
@@ -118,6 +132,9 @@ impl StopEvidence {
         if !cmd_zero_confirmed {
             return (false, stop_reason, 0.0);
         }
+        if self.driver_lease_valid {
+            return (false, "driver_lease_active", 0.0);
+        }
         if !self.odom_seen {
             return (false, "odometry_missing", 0.0);
         }
@@ -127,7 +144,9 @@ impl StopEvidence {
         let Some(since) = self.quiet_since_s else {
             return (false, "body_still_moving", 0.0);
         };
-        let dur = (mono_s - since).max(0.0);
+        // Measure quiet hold span from actual observed odometry timestamps, not wall clock,
+        // so a single quiet sample followed by an odometry drop cannot satisfy the hold window.
+        let dur = (self.odom_at_s - since).max(0.0);
         if dur < SETTLED_HOLD_DURATION_S {
             return (false, "settling_hold_pending", dur);
         }

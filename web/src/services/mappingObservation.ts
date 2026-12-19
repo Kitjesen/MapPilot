@@ -101,7 +101,7 @@ export function resolveMappingObservation(
   const layer = candidate as OccupancyMapSceneLayer
   if (layer.payload === 'omitted' && layer.retain_previous === false
     && (typeof layer.grid_b64 !== 'string' || !layer.grid_b64)) {
-    return { status: 'unavailable', message: '观测图暂不可用，等待新数据' }
+    return { status: 'unavailable', message: '等待观测图' }
   }
   const producer = typeof layer.producer_boot_id === 'string' ? layer.producer_boot_id.trim() : ''
   const sceneProducer = mapScene.metadata?.producer_boot_id
@@ -147,7 +147,7 @@ export function resolveMappingObservation(
   }
   if (layer.encoding !== 'int8' || layer.value_semantics !== 'height_band_occupancy_not_traversability'
     || layer.scope !== 'rolling_window' || !integer(layer.downsample_factor) || layer.downsample_factor === 0) {
-    return error('观测图数据格式暂不支持')
+    return error('观测图格式无效')
   }
   if (typeof layer.grid_b64 !== 'string' || !layer.grid_b64) {
     return { status: 'unavailable', message: '等待建图观测网格' }

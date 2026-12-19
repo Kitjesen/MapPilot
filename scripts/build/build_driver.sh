@@ -41,7 +41,23 @@ if [[ -n "${LINGTU_BUILD_JOBS:-}" ]]; then
 fi
 if [[ "${BACKEND}" == "go2" ]]; then
   export LINGTU_UNITREE_SDK2_PREFIX="${LINGTU_UNITREE_SDK2_PREFIX:-/opt/unitree_robotics}"
+  export LD_LIBRARY_PATH="${LINGTU_UNITREE_SDK2_PREFIX:-/opt/unitree_robotics}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
   CARGO_ARGS+=(--features go2)
+fi
+
+TARGET_TRIPLE="${CARGO_BUILD_TARGET:-}"
+IS_CROSS="0"
+HAS_RUNNER="0"
+RUNNER_VAR=""
+if [[ -n "${TARGET_TRIPLE}" ]]; then
+  HOST_TRIPLE="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p' || true)"
+  if [[ -z "${HOST_TRIPLE}" || "${TARGET_TRIPLE}" != "${HOST_TRIPLE}" ]]; then
+    IS_CROSS="1"
+    RUNNER_VAR="CARGO_TARGET_$(printf '%s' "${TARGET_TRIPLE}" | tr 'a-z-' 'A-Z_')_RUNNER"
+    if [[ -n "${!RUNNER_VAR:-}" ]]; then
+      HAS_RUNNER="1"
+    fi
+  fi
 fi
 
 mkdir -p "${OUT_DIR}"
@@ -51,13 +67,21 @@ mkdir -p "${OUT_DIR}"
     cargo build "${CARGO_ARGS[@]}" -p lingtu_motion_core_rs --bin lingtu_driver
   case "${RUN_TESTS}" in
     1|on|ON|true|TRUE|yes|YES)
-      CARGO_TARGET_DIR="${TARGET_DIR}" \
-        cargo test "${CARGO_ARGS[@]}" -p lingtu_motion_core_rs
+      if [[ "${IS_CROSS}" == "1" && "${HAS_RUNNER}" == "0" ]]; then
+        echo "NOTE: skipping host cargo test for cross-target ${TARGET_TRIPLE} (set ${RUNNER_VAR} to enable)" >&2
+      else
+        CARGO_TARGET_DIR="${TARGET_DIR}" \
+          cargo test "${CARGO_ARGS[@]}" -p lingtu_motion_core_rs
+      fi
       ;;
   esac
 )
 
-BUILT_BIN="${TARGET_DIR}/${PROFILE_DIR}/lingtu_driver"
+if [[ -n "${TARGET_TRIPLE}" ]]; then
+  BUILT_BIN="${TARGET_DIR}/${TARGET_TRIPLE}/${PROFILE_DIR}/lingtu_driver"
+else
+  BUILT_BIN="${TARGET_DIR}/${PROFILE_DIR}/lingtu_driver"
+fi
 BIN="${OUT_DIR}/lingtu_driver"
 [[ -x "${BUILT_BIN}" ]] || { echo "ERROR: cargo finished but driver binary is missing: ${BUILT_BIN}" >&2; exit 1; }
 install -m 0755 "${BUILT_BIN}" "${BIN}"

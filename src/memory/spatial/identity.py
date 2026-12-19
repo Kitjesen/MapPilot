@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import cv2
 import numpy as np
@@ -581,3 +582,203 @@ def assess_site_identity(
         extent_ratio=ext_ratio,
         reasons=tuple(unc_reasons) if unc_reasons else ("insufficient_identity_evidence",),
     )
+
+
+AZIMUTH_BINS = 6
+
+
+def observer_azimuth(observer_xy: tuple[float, float], object_xy: tuple[float, float]) -> float:
+    """Return observer azimuth around the object in radians `[-pi, pi]`."""
+    return math.atan2(float(observer_xy[1]) - float(object_xy[1]), float(observer_xy[0]) - float(object_xy[0]))
+
+
+def azimuth_bin(
+    observer_xy: tuple[float, float],
+    object_xy: tuple[float, float],
+    n_bins: int = AZIMUTH_BINS,
+) -> int:
+    """Quantize observer-to-object azimuth into `[0, n_bins - 1]`."""
+    az = observer_azimuth(observer_xy, object_xy)
+    norm = (az + math.pi) / math.tau
+    return int(norm * n_bins) % n_bins
+
+
+def _bin_center(az_bin: int, n_bins: int = AZIMUTH_BINS) -> float:
+    return -math.pi + (float(az_bin) + 0.5) * (math.tau / float(n_bins))
+
+
+@dataclass(slots=True)
+class ViewPrototype:
+    """Azimuth-bucketed appearance prototype retained per site across restarts."""
+
+    site: str
+    az_bin: int
+    label: str
+    observer_az: float
+    cue: AppearanceCue
+    snapshot_id: str = ""
+    updated_ts: float = 0.0
+
+    def to_row(self) -> dict[str, Any]:
+        hist_bytes = (
+            np.asarray(self.cue.lab_hist, dtype=np.float16).ravel().tobytes()
+            if self.cue.lab_hist is not None and self.cue.lab_hist.size
+            else None
+        )
+        patch_rows = 0
+        patch_cols = 0
+        patch_bytes = None
+        if self.cue.patches is not None and self.cue.patches.ndim == 2 and self.cue.patches.shape[0] > 0:
+            p16 = np.asarray(self.cue.patches, dtype=np.float16)
+            patch_rows, patch_cols = int(p16.shape[0]), int(p16.shape[1])
+            patch_bytes = p16.tobytes()
+        return {
+            "site": self.site,
+            "az_bin": int(self.az_bin),
+            "label": self.label,
+            "colour": self.cue.colour_tag,
+            "observer_az": float(self.observer_az),
+            "extent_m": list(self.cue.extent_m) if self.cue.extent_m is not None else None,
+            "lab_hist": hist_bytes,
+            "patches": patch_bytes,
+            "patch_rows": patch_rows,
+            "patch_cols": patch_cols,
+            "snapshot_id": self.snapshot_id,
+            "updated_ts": float(self.updated_ts),
+        }
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> ViewPrototype:
+        raw_hist = row.get("lab_hist")
+        lab_hist = (
+            np.frombuffer(bytes(raw_hist), dtype=np.float16).astype(np.float32).copy()
+            if raw_hist
+            else None
+        )
+        raw_patches = row.get("patches")
+        rows = int(row.get("patch_rows") or 0)
+        cols = int(row.get("patch_cols") or 0)
+        patches = (
+            np.frombuffer(bytes(raw_patches), dtype=np.float16).astype(np.float32).reshape(rows, cols).copy()
+            if raw_patches and rows > 0 and cols > 0
+            else None
+        )
+        raw_ext = row.get("extent_m")
+        ext = tuple(float(v) for v in raw_ext) if raw_ext and len(raw_ext) == 3 else None
+        return cls(
+            site=str(row["site"]),
+            az_bin=int(row["az_bin"]),
+            label=str(row.get("label") or ""),
+            observer_az=float(row.get("observer_az", 0.0)),
+            cue=AppearanceCue(
+                lab_hist=lab_hist,
+                patches=patches,
+                extent_m=ext,
+                colour_tag=str(row.get("colour") or ""),
+            ),
+            snapshot_id=str(row.get("snapshot_id") or ""),
+            updated_ts=float(row.get("updated_ts", 0.0)),
+        )
+
+
+class SitePrototypeBank:
+    """Stores up to `AZIMUTH_BINS` multi-view appearance prototypes per object site."""
+
+    def __init__(self, n_bins: int = AZIMUTH_BINS) -> None:
+        self._n_bins = max(4, int(n_bins))
+        self._by_site: dict[str, dict[int, ViewPrototype]] = {}
+
+    def clear(self) -> None:
+        self._by_site.clear()
+
+    def observe(
+        self,
+        site: str,
+        label: str,
+        observer_xy: tuple[float, float],
+        object_xy: tuple[float, float],
+        cue: AppearanceCue,
+        *,
+        snapshot_id: str = "",
+        ts: float = 0.0,
+    ) -> ViewPrototype | None:
+        """Insert or refresh the azimuth bucket prototype when descriptors are present."""
+        if not site or (cue.lab_hist is None and cue.patches is None):
+            return None
+        az = observer_azimuth(observer_xy, object_xy)
+        b = azimuth_bin(observer_xy, object_xy, self._n_bins)
+        buckets = self._by_site.setdefault(site, {})
+        existing = buckets.get(b)
+        new_rows = int(cue.patches.shape[0]) if (cue.patches is not None and cue.patches.ndim == 2) else 0
+        if existing is not None:
+            old_rows = (
+                int(existing.cue.patches.shape[0])
+                if (existing.cue.patches is not None and existing.cue.patches.ndim == 2)
+                else 0
+            )
+            if new_rows < old_rows and float(ts) <= existing.updated_ts:
+                return None
+        proto = ViewPrototype(
+            site=site,
+            az_bin=b,
+            label=str(label or ""),
+            observer_az=az,
+            cue=AppearanceCue(
+                lab_hist=cue.lab_hist.copy() if cue.lab_hist is not None else None,
+                patches=cue.patches.copy() if cue.patches is not None else None,
+                extent_m=cue.extent_m,
+                colour_tag=cue.colour_tag,
+            ),
+            snapshot_id=str(snapshot_id or ""),
+            updated_ts=float(ts),
+        )
+        buckets[b] = proto
+        return proto
+
+    def cues_for(self, site: str) -> list[AppearanceCue]:
+        buckets = self._by_site.get(site)
+        if not buckets:
+            return []
+        return [buckets[k].cue for k in sorted(buckets)]
+
+    def bins_for(self, site: str) -> list[int]:
+        buckets = self._by_site.get(site)
+        return sorted(buckets) if buckets else []
+
+    def observed_azimuths(self, site: str) -> list[float]:
+        buckets = self._by_site.get(site)
+        if not buckets:
+            return []
+        return [buckets[k].observer_az for k in sorted(buckets)]
+
+    def unobserved_azimuths(self, site: str) -> list[float]:
+        """Return empty-bucket azimuth centers ordered furthest from observed angles."""
+        observed = self.observed_azimuths(site)
+        occupied = set(self._by_site.get(site, ()))
+        empty_bins = [b for b in range(self._n_bins) if b not in occupied]
+        if not empty_bins:
+            return []
+        centers = [_bin_center(b, self._n_bins) for b in empty_bins]
+        if not observed:
+            return centers
+
+        def _min_sep(ang: float) -> float:
+            return min(abs(math.atan2(math.sin(ang - o), math.cos(ang - o))) for o in observed)
+
+        centers.sort(key=_min_sep, reverse=True)
+        return centers
+
+    def to_rows(self, site: str = "") -> list[dict[str, Any]]:
+        if site:
+            buckets = self._by_site.get(site, {})
+            return [buckets[k].to_row() for k in sorted(buckets)]
+        return [
+            proto.to_row()
+            for s in sorted(self._by_site)
+            for proto in (self._by_site[s][k] for k in sorted(self._by_site[s]))
+        ]
+
+    def load_rows(self, rows: Iterable[Mapping[str, Any]]) -> None:
+        for row in rows:
+            proto = ViewPrototype.from_row(row)
+            self._by_site.setdefault(proto.site, {})[proto.az_bin] = proto

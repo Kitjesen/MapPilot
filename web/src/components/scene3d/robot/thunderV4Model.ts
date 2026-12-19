@@ -31,10 +31,10 @@ interface LegSpec {
 }
 
 const LEGS: readonly LegSpec[] = [
-  { prefix: 'fr', hipFile: 'fr_hip_link.STL', hipPosition: [0.249499, -0.0649956, 0.08105], hipAxis: [-1, 0, 0], hipAngle: -0.1, thighPosition: [0.078, -0.0795, 0], thighAxis: [0, 1, 0], thighAngle: -1.2, calfPosition: [-0.249452, -0.0695, -0.01655], calfAxis: [0, 1, 0], calfAngle: 2.7, footPosition: [0.240758, -0.0729, 0.0305], footAxis: [0, 1, 0] },
-  { prefix: 'fl', hipFile: 'fl_hip_Link.STL', hipPosition: [0.249499, 0.0650044, 0.08105], hipAxis: [-1, 0, 0], hipAngle: 0.1, thighPosition: [0.078, 0.0795, 0], thighAxis: [0, -1, 0], thighAngle: 1.2, calfPosition: [-0.249478, 0.0695, -0.01615], calfAxis: [0, -1, 0], calfAngle: -2.7, footPosition: [0.240809, 0.0729, 0.0301], footAxis: [0, -1, 0] },
-  { prefix: 'rr', hipFile: 'rr_hip_Link.STL', hipPosition: [-0.249501, -0.0649956, 0.08105], hipAxis: [1, 0, 0], hipAngle: 0.1, thighPosition: [-0.078, -0.0795, 0], thighAxis: [0, 1, 0], thighAngle: 1.2, calfPosition: [0.249452, -0.0695, -0.01655], calfAxis: [0, 1, 0], calfAngle: -2.7, footPosition: [-0.240758, -0.0729, 0.0305], footAxis: [0, 1, 0] },
-  { prefix: 'rl', hipFile: 'rl_hip_Link.STL', hipPosition: [-0.249501, 0.0650044, 0.08105], hipAxis: [1, 0, 0], hipAngle: -0.1, thighPosition: [-0.078, 0.0795, 0], thighAxis: [0, -1, 0], thighAngle: -1.2, calfPosition: [0.249452, 0.0695, -0.01655], calfAxis: [0, -1, 0], calfAngle: 2.7, footPosition: [-0.240758, 0.0729, 0.0305], footAxis: [0, -1, 0] },
+  { prefix: 'fr', hipFile: 'fr_hip_link.STL', hipPosition: [0.249499, -0.0649956, 0.08105], hipAxis: [-1, 0, 0], hipAngle: -0.12, thighPosition: [0.078, -0.0795, 0], thighAxis: [0, 1, 0], thighAngle: -0.93, calfPosition: [-0.2465901, -0.0716, -0.04115], calfAxis: [0, 1, 0], calfAngle: 1.96, footPosition: [0.24080802, -0.075289757, 0.030105], footAxis: [0, 1, 0] },
+  { prefix: 'fl', hipFile: 'fl_hip_Link.STL', hipPosition: [0.249499, 0.0650044, 0.08105], hipAxis: [-1, 0, 0], hipAngle: 0.12, thighPosition: [0.078, 0.0795, 0], thighAxis: [0, -1, 0], thighAngle: 0.93, calfPosition: [-0.2465901, 0.0716, -0.04115], calfAxis: [0, -1, 0], calfAngle: -1.96, footPosition: [0.24080802, 0.075289757, 0.030105], footAxis: [0, -1, 0] },
+  { prefix: 'rr', hipFile: 'rr_hip_Link.STL', hipPosition: [-0.249501, -0.0649956, 0.08105], hipAxis: [1, 0, 0], hipAngle: 0.12, thighPosition: [-0.078, -0.0795, 0], thighAxis: [0, 1, 0], thighAngle: 0.93, calfPosition: [0.2465901, -0.0716, -0.04115], calfAxis: [0, 1, 0], calfAngle: -1.96, footPosition: [-0.24080802, -0.075289757, 0.030105], footAxis: [0, 1, 0] },
+  { prefix: 'rl', hipFile: 'rl_hip_Link.STL', hipPosition: [-0.249501, 0.0650044, 0.08105], hipAxis: [1, 0, 0], hipAngle: -0.12, thighPosition: [-0.078, 0.0795, 0], thighAxis: [0, -1, 0], thighAngle: -0.93, calfPosition: [0.2465901, 0.0716, -0.04115], calfAxis: [0, -1, 0], calfAngle: 1.96, footPosition: [-0.24080802, 0.075289757, 0.030105], footAxis: [0, -1, 0] },
 ]
 
 const SENSOR_LINKS = [
@@ -44,7 +44,7 @@ const SENSOR_LINKS = [
   { file: 'camera2_Link.STL', position: [-0.4259093184, 0, 0.0790135977] as Vec3, quaternion: [0.7070918521, -0.00459746036, -0.7070918352, -0.004594863066] as const },
 ] as const
 
-const THUNDER_HEADING_OFFSET_M = 0.24
+const WHEEL_RADIUS_M = 0.10
 const JOINT_INTERP_MIN_MS = 16
 const JOINT_INTERP_MAX_MS = 120
 const JOINT_INTERP_DEFAULT_MS = 67
@@ -76,7 +76,7 @@ function loadMesh(
   filename: string,
   material: THREE.Material,
   isCancelled: () => boolean,
-  onLoaded?: () => void,
+  onSettled: (loadedMesh: THREE.Mesh | null) => void,
 ): void {
   loader.load(
     `/robot/meshes/${encodeURIComponent(filename)}`,
@@ -88,12 +88,14 @@ function loadMesh(
       geometry.computeVertexNormals()
       const mesh = new THREE.Mesh(geometry, material)
       mesh.name = `thunder-v4:${filename}`
+      mesh.visible = false
       parent.add(mesh)
-      onLoaded?.()
+      onSettled(mesh)
     },
     undefined,
     error => {
       if (!isCancelled()) console.warn(`Thunder V4 mesh unavailable: ${filename}`, error)
+      onSettled(null)
     },
   )
 }
@@ -121,14 +123,29 @@ export function createThunderV4Model(
   const base = joint(urdfRoot, [0, 0, 0])
   base.name = 'thunder_v4:base'
   const loader = shouldLoadMeshes ? new STLLoader() : null
-  const bodyMaterial = new THREE.MeshStandardMaterial({ color: 0xdbe7f5, roughness: 0.58, metalness: 0.18 })
-  const wheelMaterial = new THREE.MeshStandardMaterial({ color: 0x202735, roughness: 0.9 })
-  const sensorMaterial = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x082f49, roughness: 0.5 })
+  type StlMaterialKey = 'body' | 'hip' | 'limb' | 'wheel' | 'sensor'
+  let stlMaterials: Record<StlMaterialKey, THREE.MeshStandardMaterial> | null = null
+  const ensureStlMaterials = (): Record<StlMaterialKey, THREE.MeshStandardMaterial> => {
+    if (!stlMaterials) {
+      stlMaterials = {
+        body: new THREE.MeshStandardMaterial({ color: 0x94a3b8, emissive: 0x243447, roughness: 0.36, metalness: 0.30 }),
+        hip: new THREE.MeshStandardMaterial({ color: 0xb0c0d4, emissive: 0x26384d, roughness: 0.36, metalness: 0.40 }),
+        limb: new THREE.MeshStandardMaterial({ color: 0xf1f5f9, emissive: 0x334155, roughness: 0.34, metalness: 0.24 }),
+        wheel: new THREE.MeshStandardMaterial({ color: 0x334155, emissive: 0x162032, roughness: 0.78, metalness: 0.14 }),
+        sensor: new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0c6fa8, roughness: 0.28, metalness: 0.36 }),
+      }
+    }
+    return stlMaterials
+  }
 
   let cancelled = false
   const isCancelled = () => cancelled
   displayRoot.cancelLoading = () => {
     cancelled = true
+    if (stlMaterials) {
+      Object.values(stlMaterials).forEach(mat => mat.dispose())
+      stlMaterials = null
+    }
   }
 
   const fallback: QuadrupedAvatar = createQuadrupedAvatar()
@@ -136,25 +153,35 @@ export function createThunderV4Model(
   fallback.rotation.x = Math.PI / 2
   fallback.scale.setScalar(1 / THUNDER_V4_DISPLAY_SCALE)
   base.add(fallback)
-  displayRoot.spinFallbackWheels = (distanceDeltaM: number) => {
-    if (fallback.visible) fallback.spinWheels(distanceDeltaM)
-  }
 
-  const pendingMeshLoads: Array<() => void> = []
+  const pendingMeshLoads: Array<(materials: Record<StlMaterialKey, THREE.MeshStandardMaterial>) => void> = []
+  const loadedStlMeshes: THREE.Mesh[] = []
+  let settledMeshes = 0
+  let baseLinkLoaded = false
   const queueMeshLoad = (
     parent: THREE.Object3D,
     filename: string,
-    material: THREE.Material,
-    onLoaded?: () => void,
+    materialKey: StlMaterialKey,
+    isBase = false,
   ) => {
     if (!loader) return
-    pendingMeshLoads.push(() => loadMesh(loader, parent, filename, material, isCancelled, onLoaded))
+    pendingMeshLoads.push(materials => loadMesh(loader, parent, filename, materials[materialKey], isCancelled, mesh => {
+      if (isCancelled()) return
+      settledMeshes += 1
+      if (mesh) {
+        loadedStlMeshes.push(mesh)
+        if (isBase) baseLinkLoaded = true
+      }
+      if (settledMeshes >= pendingMeshLoads.length && baseLinkLoaded) {
+        for (const m of loadedStlMeshes) m.visible = true
+        fallback.visible = false
+        displayRoot.userData.meshMode = 'urdf-stl'
+        onMeshLoaded?.()
+      }
+    }))
   }
 
-  queueMeshLoad(base, 'base_link.STL', bodyMaterial, () => {
-    fallback.visible = false
-    onMeshLoaded?.()
-  })
+  queueMeshLoad(base, 'base_link.STL', 'body', true)
 
   const measuredJoints = new Map<ThunderV4JointName, JointFrame>()
   const nominalAngles = {} as Record<ThunderV4JointName, number>
@@ -171,26 +198,26 @@ export function createThunderV4Model(
     const prefix = leg.prefix.toUpperCase() as 'FR' | 'FL' | 'RR' | 'RL'
     const hip = joint(base, leg.hipPosition, leg.hipAxis, leg.hipAngle)
     registerJoint(`${prefix}_hip_joint`, hip, leg.hipAxis, leg.hipAngle)
-    queueMeshLoad(hip, leg.hipFile, bodyMaterial, onMeshLoaded)
+    queueMeshLoad(hip, leg.hipFile, 'hip')
 
     const thigh = joint(hip, leg.thighPosition, leg.thighAxis, leg.thighAngle)
     registerJoint(`${prefix}_thigh_joint`, thigh, leg.thighAxis, leg.thighAngle)
-    queueMeshLoad(thigh, `${leg.prefix}_thigh_Link.STL`, bodyMaterial, onMeshLoaded)
+    queueMeshLoad(thigh, `${leg.prefix}_thigh_Link.STL`, 'limb')
 
     const calf = joint(thigh, leg.calfPosition, leg.calfAxis, leg.calfAngle)
     registerJoint(`${prefix}_calf_joint`, calf, leg.calfAxis, leg.calfAngle)
-    queueMeshLoad(calf, `${leg.prefix}_calf_Link.STL`, bodyMaterial, onMeshLoaded)
+    queueMeshLoad(calf, `${leg.prefix}_calf_Link.STL`, 'limb')
 
     const foot = joint(calf, leg.footPosition, leg.footAxis, 0)
     registerJoint(`${prefix}_foot_joint`, foot, leg.footAxis, 0)
-    queueMeshLoad(foot, `${leg.prefix}_foot_Link.STL`, wheelMaterial, onMeshLoaded)
+    queueMeshLoad(foot, `${leg.prefix}_foot_Link.STL`, 'wheel')
   }
 
   for (const sensor of SENSOR_LINKS) {
     const link = joint(base, sensor.position)
     const [w, x, y, z] = sensor.quaternion
     link.quaternion.set(x, y, z, w)
-    queueMeshLoad(link, sensor.file, sensorMaterial, onMeshLoaded)
+    queueMeshLoad(link, sensor.file, 'sensor')
   }
 
   // Probe once before firing 21 STL fetches so gateways without /robot/meshes produce zero 404/HTML parse noise.
@@ -200,20 +227,11 @@ export function createThunderV4Model(
         if (isCancelled() || !resp.ok) return
         const contentType = resp.headers.get('content-type')?.toLowerCase() ?? ''
         if (contentType.includes('text/html')) return
-        for (const run of pendingMeshLoads) run()
+        const materials = ensureStlMaterials()
+        for (const run of pendingMeshLoads) run(materials)
       })
       .catch(() => { /* Keep sculpted procedural avatar silently when mesh endpoint is absent. */ })
   }
-
-  const heading = new THREE.ArrowHelper(
-    new THREE.Vector3(1, 0, 0),
-    new THREE.Vector3(0.22, THUNDER_HEADING_OFFSET_M, 0),
-    0.42,
-    0xffffff,
-    0.12,
-    0.07,
-  )
-  displayRoot.add(heading)
 
   let lastStampS: number | null = null
   let receivedAtMs: number | null = null
@@ -229,6 +247,25 @@ export function createThunderV4Model(
     const entry = measuredJoints.get(name)!
     entry.frame.quaternion.setFromAxisAngle(entry.axis, angle)
     entry.frame.userData.jointAngle = angle
+  }
+
+  displayRoot.spinFallbackWheels = (distanceDeltaM: number) => {
+    if (fallback.visible) {
+      fallback.spinWheels(distanceDeltaM)
+      return
+    }
+    if (receivedAtMs !== null || !Number.isFinite(distanceDeltaM) || Math.abs(distanceDeltaM) < 1e-5) return
+    const delta = distanceDeltaM / WHEEL_RADIUS_M
+    const wheelSigns: ReadonlyArray<readonly [ThunderV4JointName, number]> = [
+      ['FR_foot_joint', 1],
+      ['FL_foot_joint', -1],
+      ['RR_foot_joint', 1],
+      ['RL_foot_joint', -1],
+    ]
+    for (const [name, sign] of wheelSigns) {
+      current[name] += delta * sign
+      applyAngle(name, current[name])
+    }
   }
 
   displayRoot.jointStateStatus = nowMs => {

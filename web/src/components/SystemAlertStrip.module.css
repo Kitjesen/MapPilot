@@ -49,6 +49,7 @@
 
 .strip[data-inline] {
   position: static;
+  justify-content: flex-start;
   width: 100%;
   max-width: none;
   transform: none;
@@ -150,7 +151,7 @@
 }
 
 @media (max-width: 760px) {
-  .strip[data-inline] { justify-content: flex-start; gap: 5px; }
+  .strip[data-inline] { gap: 5px; }
   .item { gap: 6px; padding-inline: 9px; min-height: 35px; }
 }
 @media (prefers-reduced-motion: reduce) {

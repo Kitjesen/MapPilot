@@ -1300,9 +1300,11 @@ test('options and attachment HTTP contracts validate responses and upload only p
       return new Response(JSON.stringify(responseBody), { status: 200 })
     } }), Error, Map, FileReader: Reader, AbortSignal: { timeout: (value: number) => { timeout = value; return undefined } },
   })
-  const getOptions = exports.fetchConversationOptions as () => Promise<ConversationOptions>
-  assert.equal((await getOptions()).models.length, 2)
+  const getOptions = exports.fetchConversationOptions as () => Promise<ConversationOptions | null>
+  assert.equal((await getOptions())!.models.length, 2)
   assert.equal(calls[0].path, '/api/v1/agent/options')
+  responseBody = { available: false, provider: 'doso_gateway', default_model: 'nav_plan', models: [] }
+  assert.equal(await getOptions(), null)
   responseBody = { ...capabilities, permission_modes: undefined, default_permission_mode: undefined }
   await assert.rejects(getOptions(), /模型能力格式无效/)
   responseBody = { ...capabilities, models: [] }

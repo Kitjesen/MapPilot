@@ -204,15 +204,60 @@ def evaluate_case(evidence: Mapping[str, Any]) -> dict[str, Any]:
     if any(str(item.get("route") or "") != route for item in timeline):
         blockers.append(f"explore_route_not_{route}")
 
-    required = (
-        ("segment_requests", "segment_ack_messages", "segment_status_messages")
-        if route == "live"
-        else ("goals_accepted", "goal_status_messages")
-    )
-    maxima = {name: _counter_max(timeline, name) for name in ("plans", *required)}
-    for name, value in maxima.items():
-        if value <= 0:
-            blockers.append(f"explore_evidence_missing:{name}")
+    maxima: dict[str, int] = {
+        "plans": _counter_max(timeline, "plans"),
+    }
+    if maxima["plans"] <= 0:
+        blockers.append("explore_evidence_missing:plans")
+
+    if route == "live":
+        for name in (
+            "segment_requests",
+            "segment_ack_messages",
+            "segment_status_messages",
+            "segment_terminals",
+            "rolling_replans",
+        ):
+            maxima[name] = _counter_max(timeline, name)
+        if maxima["segment_requests"] <= 0:
+            blockers.append("explore_evidence_missing:segment_requests")
+        # Rust lingtu_explore_dds v2 serializes segment_terminals/rolling_replans and
+        # pending_segment/state rather than segment_ack_messages/segment_status_messages.
+        has_rust_segment_progress = (
+            maxima["segment_terminals"] > 0
+            or maxima["rolling_replans"] > 0
+            or any(
+                str(item.get("state") or "") == "segment_executing"
+                or (
+                    isinstance(item.get("pending_segment"), Mapping)
+                    and str(item["pending_segment"].get("phase") or "") == "executing"
+                )
+                for item in timeline
+            )
+        )
+        if not has_rust_segment_progress:
+            for name in ("segment_ack_messages", "segment_status_messages"):
+                if maxima[name] <= 0:
+                    blockers.append(f"explore_evidence_missing:{name}")
+    else:
+        for name in ("goals_accepted", "goals_reached", "goal_status_messages"):
+            maxima[name] = _counter_max(timeline, name)
+        if maxima["goals_accepted"] <= 0:
+            blockers.append("explore_evidence_missing:goals_accepted")
+        has_goal_progress = (
+            maxima["goal_status_messages"] > 0
+            or maxima["goals_reached"] > 0
+            or any(
+                str(item.get("state") or "") == "executing"
+                or (
+                    isinstance(item.get("pending_goal"), Mapping)
+                    and item["pending_goal"].get("start_acked") is True
+                )
+                for item in timeline
+            )
+        )
+        if not has_goal_progress:
+            blockers.append("explore_evidence_missing:goal_status_messages")
     if route == "live" and any(item.get("pending_goal") is not None for item in timeline):
         blockers.append("live_route_used_generic_goal")
     if route == "map" and _counter_max(timeline, "segment_requests") > 0:

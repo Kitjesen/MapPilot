@@ -40,10 +40,10 @@ impl NavdRuntime {
                 return None;
             }
         }
-        Some(plan_execution_segment(
+        Some(plan_execution_segment_3d(
             grid,
             start,
-            [target[0], target[1]],
+            target,
             self.cfg.segment_risk_resume,
             45.0,
         ))
@@ -126,10 +126,10 @@ impl NavdRuntime {
         };
         if let (Some((grid, _)), Some(goal_xyz)) = (self.exec_grid.as_ref(), goal_xyz) {
             for limit in [self.cfg.segment_risk_resume, self.cfg.segment_risk_stop] {
-                if let Ok(rerouted) = plan_execution_segment(
+                if let Ok(rerouted) = plan_execution_segment_3d(
                     grid,
                     eff_start,
-                    [goal_xyz[0], goal_xyz[1]],
+                    goal_xyz,
                     limit,
                     45.0,
                 ) {
@@ -157,10 +157,10 @@ impl NavdRuntime {
             (
                 g.task_id.clone(),
                 g.request_id.clone(),
-                g.goal_xyz,
+                g.requested_goal_xyz,
                 g.goal_yaw,
                 g.align_terminal_yaw,
-                g.acceptance_radius_m,
+                g.requested_acceptance_radius_m,
             )
         }) else {
             return;
@@ -192,7 +192,7 @@ impl NavdRuntime {
                 identity: self.map_identity(),
                 start: mls_pose(pos, yaw),
                 goal: mls_pose(goal_xyz, goal_yaw),
-                options: self.cfg.octo_options,
+                options: self.octo_options_for_radius(radius),
                 no_go: self.geofence.mls_no_go_regions(),
                 temporary_overlay: overlay,
                 live_obstacles: self.live_obstacle_columns_for_plan(),
@@ -391,7 +391,7 @@ impl NavdRuntime {
                 identity: self.map_identity(),
                 start: mls_pose(start_pos, start_yaw),
                 goal: mls_pose(goal_xyz, goal_yaw),
-                options: self.cfg.octo_options,
+                options: self.octo_options_for_radius(radius),
                 no_go: self.geofence.mls_no_go_regions(),
                 temporary_overlay: TemporaryOverlay::default(),
                 live_obstacles: self.live_obstacle_columns_for_plan(),
@@ -421,9 +421,11 @@ impl NavdRuntime {
                 goal_epoch,
                 plan_job_id,
                 goal_xyz,
+                requested_goal_xyz: goal_xyz,
                 goal_yaw,
                 align_terminal_yaw,
                 acceptance_radius_m: radius,
+                requested_acceptance_radius_m: radius,
                 max_speed_mps: goal_speed_limit,
                 paused: false,
                 planning: true,
@@ -636,9 +638,11 @@ impl NavdRuntime {
                 goal_epoch,
                 plan_job_id,
                 goal_xyz,
+                requested_goal_xyz: goal_xyz,
                 goal_yaw,
                 align_terminal_yaw,
                 acceptance_radius_m: radius,
+                requested_acceptance_radius_m: radius,
                 max_speed_mps: goal_speed_limit,
                 paused: false,
                 planning: false,
@@ -687,9 +691,9 @@ impl NavdRuntime {
         &self,
         grid: &msg::ExplorationExecutionGrid,
         start: [f64; 3],
-        target: [f64; 2],
+        target: [f64; 3],
     ) -> Result<Vec<[f64; 3]>, String> {
-        let path = plan_execution_segment(
+        let path = plan_execution_segment_3d(
             grid,
             start,
             target,
@@ -729,18 +733,30 @@ impl NavdRuntime {
             return Err(stale("binding_mismatch"));
         }
         let (pos, yaw) = self.pose.ok_or_else(|| stale("odometry_unavailable"))?;
-        let (target, snapped) = {
+        // MPPI does not advance PathTracker.cursor; trim consumed prefix geometrically
+        // (matching check_grid_goal) and snap across near-body LiDAR blind spots (<= 1.2 m).
+        let (target, snapped, path_ok) = {
             let view = ExecutionGrid::new(grid, self.cfg.segment_risk_stop).map_err(stale)?;
-            let remaining = &self.tracker.waypoints[self.tracker.cursor..];
-            if view.path_clear(pos, remaining) {
+            let path = &self.tracker.waypoints;
+            let next = if path.len() > 1 {
+                nearest_path_segment(path, pos).0 + 1
+            } else {
+                0
+            };
+            let remaining = &path[next.min(path.len())..];
+            if !remaining.is_empty() && view.path_clear(pos, remaining) {
                 return Ok(None);
             }
             let target = remaining
                 .last()
+                .or_else(|| path.last())
                 .copied()
                 .ok_or_else(|| stale("segment_path_missing"))?;
-            let snapped = view.snap_free_near(pos, 2);
-            (target, snapped)
+            let snapped = view.snap_free_near(pos, 6);
+            let snapped_ok = snapped.is_some_and(|s| {
+                s != pos && !remaining.is_empty() && view.path_clear(s, remaining)
+            });
+            (target, snapped, snapped_ok)
         };
         let eff_start = match snapped {
             Some(s) if s != pos => {
@@ -748,6 +764,9 @@ impl NavdRuntime {
                     v.is_none_or(|g| g.pose_clear(pos, yaw))
                 });
                 if clear_3d {
+                    if path_ok {
+                        return Ok(None);
+                    }
                     s
                 } else {
                     pos
@@ -759,7 +778,7 @@ impl NavdRuntime {
         let Some((grid, _)) = self.exec_grid.as_ref() else {
             return Err(stale("execution_grid_missing"));
         };
-        self.plan_rolling_segment(grid, eff_start, [target[0], target[1]])
+        self.plan_rolling_segment(grid, eff_start, target)
             .map(Some)
             .map_err(|reason| (SEGMENT_STATE_FAILED, reason))
     }
@@ -916,7 +935,7 @@ impl NavdRuntime {
             reject(gate_reason, 0, false, false);
             return;
         }
-        let Some((pose_pos, _)) = self.pose else {
+        let Some((pose_pos, pose_yaw)) = self.pose else {
             reject("odometry_unavailable", 0, false, false);
             return;
         };
@@ -938,8 +957,32 @@ impl NavdRuntime {
             return;
         }
 
-        let target_xy = [req.target.position.x, req.target.position.y];
-        match self.plan_rolling_segment(grid, pose_pos, target_xy) {
+        // Mirror refresh_segment: if the robot sits inside a near-body LiDAR blind spot
+        // (up to 1.2 m on Dual MID-360) or doorway inflation margin while its 3D twin-cylinder
+        // footprint is clear, snap start to the nearest traversable surface cell.
+        let snapped_start = ExecutionGrid::new(grid, self.cfg.segment_risk_resume)
+            .ok()
+            .and_then(|v| v.snap_free_near(pose_pos, 6));
+        let eff_start = match snapped_start {
+            Some(s) if s != pose_pos => {
+                let clear_3d = self.scene.with_grid_view(pose_pos, pose_yaw, &self.geofence, false, |v| {
+                    v.is_none_or(|g| g.pose_clear(pose_pos, pose_yaw))
+                });
+                if clear_3d { s } else { pose_pos }
+            }
+            Some(s) => s,
+            None => pose_pos,
+        };
+        let Some((grid, _)) = self.exec_grid.as_ref() else {
+            reject("execution_grid_missing", 0, false, false);
+            return;
+        };
+        let target_xyz = [
+            req.target.position.x,
+            req.target.position.y,
+            req.target.position.z,
+        ];
+        match self.plan_rolling_segment(grid, eff_start, target_xyz) {
             Ok(waypoints) => {
                 let gen = grid.generation;
                 let live = grid.live;
@@ -1129,13 +1172,13 @@ impl NavdRuntime {
                                     .map(|p| [p.point.x, p.point.y, p.point.z])
                                     .collect();
                                 if let Some(&last) = pts.last() {
-                                    let snap_xy = (last[0] - pending.goal_xyz[0])
-                                        .hypot(last[1] - pending.goal_xyz[1]);
-                                    if snap_xy > 1e-3 {
-                                        let floor_rad = self.cfg.goal_reached_m.min(0.15);
-                                        pending.acceptance_radius_m =
-                                            (pending.acceptance_radius_m - snap_xy).max(floor_rad);
-                                    }
+                                    let snap_xy = (last[0] - pending.requested_goal_xyz[0])
+                                        .hypot(last[1] - pending.requested_goal_xyz[1]);
+                                    let floor_rad =
+                                        0.05_f64.min(pending.requested_acceptance_radius_m);
+                                    pending.acceptance_radius_m =
+                                        (pending.requested_acceptance_radius_m - snap_xy)
+                                            .max(floor_rad);
                                     pending.goal_xyz = last;
                                 }
                                 if let Some(prev) = self.active_goal.take() {
@@ -1253,13 +1296,11 @@ impl NavdRuntime {
                                 g.semantic_replan_in_flight = false;
                                 g.spline_dirty = true;
                                 if let Some(&last) = pts.last() {
-                                    let snap_xy = (last[0] - g.goal_xyz[0])
-                                        .hypot(last[1] - g.goal_xyz[1]);
-                                    if snap_xy > 1e-3 {
-                                        let floor_rad = self.cfg.goal_reached_m.min(0.15);
-                                        g.acceptance_radius_m =
-                                            (g.acceptance_radius_m - snap_xy).max(floor_rad);
-                                    }
+                                    let snap_xy = (last[0] - g.requested_goal_xyz[0])
+                                        .hypot(last[1] - g.requested_goal_xyz[1]);
+                                    let floor_rad = 0.05_f64.min(g.requested_acceptance_radius_m);
+                                    g.acceptance_radius_m =
+                                        (g.requested_acceptance_radius_m - snap_xy).max(floor_rad);
                                     g.goal_xyz = last;
                                 }
                                 g.set_reference_path(pts.clone());

@@ -34,6 +34,8 @@ from typing import Any
 
 from decision.backends import BackendManager
 from decision.semantic_navigation.clause_ledger import ClauseLedger
+from decision.semantic_navigation.guide_controller import GuideController
+from decision.semantic_navigation.narration import NarrationCue, NarrationRouter
 from decision.semantic_navigation.query import parse_object_query
 from decision.semantic_navigation.search_memory import search_brief, search_plan
 from decision.tasks.robot_memory import robot_owner
@@ -68,7 +70,7 @@ _AGENT_SKILL_BLOCKLIST = {
     "stop_navigation",
     "cancel_mission",
     "start_inspection",
-    "navigate_to_deg", "find_object", "follow_person", "stop_servo",
+    "navigate_to_deg", "find_object", "guide_to", "follow_person", "stop_servo",
     "start_follow", "cancel_follow_task",
     "run_agent_task", "cancel_agent_task",
     "vla_navigate", "go_to_tag",  # these adapters do not carry Agent task ownership
@@ -198,6 +200,12 @@ class AgentPlannerModule(Module, layer=4):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
         self._world_tools = AgentWorldToolAdapter(self)
+        self._guide = GuideController(
+            narration_router=NarrationRouter(emit_fn=self._emit_narration),
+            pause_fn=lambda tid, reason: self._guide_control("pause", tid, reason),
+            resume_fn=lambda tid, reason: self._guide_control("resume", tid, reason),
+            speed_fn=lambda tid, speed, reason: self._guide_speed(tid, speed, reason),
+        )
 
     # ------------------------------------------------------------------
     # System integration
@@ -290,6 +298,26 @@ class AgentPlannerModule(Module, layer=4):
             self._robot_pos = np.array([pose.x, pose.y, pose.z])
             if self._active_run is not None and self._active_run.clause_ledger is not None:
                 self._active_run.clause_ledger.seed_pose((float(pose.x), float(pose.y), float(pose.z)))
+            if self._guide.active:
+                q = pose.pose.orientation
+                yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+                companion_dist: float | None = None
+                scene = self._fresh_scene()
+                if scene is not None:
+                    dists = [
+                        math.hypot(float(o["position"]["x"]) - float(pose.x), float(o["position"]["y"]) - float(pose.y))
+                        for o in scene["objects"]
+                        if "person" in str(o.get("label") or "").lower()
+                    ]
+                    if dists:
+                        companion_dist = min(dists)
+                memory = self._world_tools.get_memory() if self._backends is not None else None
+                self._guide.step_escort(
+                    (float(pose.x), float(pose.y), float(pose.z), yaw),
+                    ts=float(pose.ts or time.time()),
+                    memory=memory,
+                    companion_distance_m=companion_dist,
+                )
 
     def _on_observation_image(self, image: Image) -> None:
         self._observation_image = image
@@ -1066,6 +1094,7 @@ class AgentPlannerModule(Module, layer=4):
             "navigate_to_object": partial(self._tool_navigate_to_object, run=run),
             "navigate_to_deg": partial(self._tool_navigate_to_deg, run=run),
             "find_object": partial(self._tool_find_object, run=run),
+            "guide_to": partial(self._tool_guide_to, run=run),
             "follow_person": partial(self._tool_follow_person, run=run),
             "stop_servo": partial(self._tool_stop_servo, run=run),
             "detect_object": self._tool_detect_object,
@@ -1667,6 +1696,145 @@ class AgentPlannerModule(Module, layer=4):
                                    z: float | None = None, *, run: AgentRun, waypoint: bool = False) -> str:
         return await self._tool_navigate_to(x, y, math.radians(yaw_deg), z, run=run, waypoint=waypoint)
 
+    def _emit_narration(self, cue: NarrationCue) -> None:
+        run = self._active_run
+        run_id = run.run_id if run is not None else ""
+        conv_id = run.conversation_id if run is not None else ""
+        trip_id = self._guide.state.trip_id if self._guide.state is not None else ""
+        self._chat("assistant", cue.text, phase="guide_narration", run_id=run_id)
+        self._publish_conversation_event(
+            "agent_narration",
+            conv_id,
+            run_id=run_id,
+            trip_id=trip_id,
+            text=cue.text,
+            cue=cue.to_dict(),
+        )
+
+    def _guide_control(self, operation: str, task_id: str, reason: str) -> dict[str, Any] | None:
+        run = self._active_run
+        if run is not None and run.domain_task_id == task_id:
+            return self._control_domain_task(run, operation, reason)
+        if self._backends is None:
+            return None
+        request_id = f"guide-{operation}-{uuid.uuid4().hex}"
+        goals = self._backends.get("nav.goals")
+        fn = getattr(goals, f"submit_{operation}", None) if goals is not None else None
+        if callable(fn):
+            res = fn(reason, task_id=task_id, request_id=request_id)
+            return res if isinstance(res, dict) else {"accepted": bool(res), "task_id": task_id}
+        planner = self._backends.get("SemanticPlannerModule")
+        if run is not None and planner is not None:
+            ctrl = getattr(planner, f"{operation}_owned_instruction", None)
+            if callable(ctrl):
+                res = ctrl(run.run_id, reason)
+                return res if isinstance(res, dict) else {"accepted": bool(res), "task_id": task_id}
+        return None
+
+    def _guide_speed(self, task_id: str, max_speed_mps: float, reason: str) -> dict[str, Any] | None:
+        if self._backends is None:
+            return None
+        request_id = f"guide-speed-{uuid.uuid4().hex}"
+        goals = self._backends.get("nav.goals")
+        fn = getattr(goals, "submit_speed_limit", None) if goals is not None else None
+        if callable(fn):
+            res = fn(float(max_speed_mps), task_id=task_id, reason=reason, request_id=request_id)
+            return res if isinstance(res, dict) else {"accepted": bool(res), "task_id": task_id}
+        commands = self._backends.get("nav.commands")
+        cmd_fn = getattr(commands, "set_speed_limit", None) if commands is not None else None
+        if callable(cmd_fn):
+            res = cmd_fn(task_id, float(max_speed_mps), reason=reason, request_id=request_id)
+            if isinstance(res, dict):
+                return res
+            return {"accepted": getattr(res, "accepted", False) is True, "task_id": task_id}
+        return None
+
+    def answer_guide_question(self, question: str) -> dict[str, Any]:
+        """Answer a mid-tour question read-only without cancelling the active task."""
+        memory = self._world_tools.get_memory() if self._backends is not None else None
+        scene = self._fresh_scene()
+        visible = [str(o.get("label") or "") for o in (scene or {}).get("objects", ()) if o.get("label")]
+        return self._guide.handle_reactive_qa(question, memory=memory, visible_labels=visible)
+
+    async def _tool_guide_to(
+        self,
+        destination: str,
+        mode: str = "escort",
+        narration: bool = True,
+        snapshot_id: str = "",
+        site: str = "",
+        *,
+        run: AgentRun | None = None,
+    ) -> str:
+        """Guide the operator to a remembered place or object via owned native navigation."""
+        run = run or self._active_run
+        if run is None or not self._run_is_current(run):
+            raise asyncio.CancelledError
+        pose = self._current_robot_pose
+        if pose is not None and self._valid_map_pose(pose):
+            q = pose.pose.orientation
+            yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+            robot_pose = (float(pose.x), float(pose.y), float(pose.z), yaw)
+        else:
+            robot_pose = (float(self._robot_pos[0]), float(self._robot_pos[1]), float(self._robot_pos[2]), 0.0)
+        memory = self._world_tools.get_memory() if self._backends is not None else None
+        state = self._guide.start_guide(
+            destination,
+            memory,
+            robot_pose,
+            mode=mode,
+            narration=narration,
+            task_id=run.domain_task_id,
+            snapshot_id=snapshot_id,
+            site=site,
+            ts=float(pose.ts if pose is not None else time.time()),
+        )
+        anchor = state.anchor
+        if anchor.needs_clarification and anchor.clarification:
+            state.stage = "awaiting_clarification"
+            return _json.dumps(
+                {
+                    "guide": state.to_dict(),
+                    "needs_clarification": True,
+                    "clarification": anchor.clarification,
+                },
+                ensure_ascii=False,
+            )
+        raw_result: str
+        if anchor.kind in {"place", "support_surface"} and anchor.target_xyz is not None:
+            for wp in state.waypoints[:-1]:
+                await self._tool_navigate_to(wp.x, wp.y, wp.yaw, wp.z, run=run, waypoint=True)
+                if not run.motion_success:
+                    break
+            final_wp = state.waypoints[-1] if state.waypoints else None
+            if final_wp is not None and (len(state.waypoints) == 1 or run.motion_success):
+                raw_result = await self._tool_navigate_to(
+                    final_wp.x, final_wp.y, final_wp.yaw, final_wp.z, run=run,
+                )
+            else:
+                raw_result = _json.dumps({"success": False, "reason": "waypoint_failed"})
+            if run.motion_success:
+                self._guide.mark_arrived(
+                    (final_wp.x, final_wp.y, final_wp.z, final_wp.yaw) if final_wp else robot_pose,
+                    confirmed=(anchor.kind == "place"),
+                    snapshot_id=anchor.snapshot_id,
+                )
+        else:
+            ref = {"snapshot_id": anchor.snapshot_id, "site": anchor.site} if (anchor.snapshot_id and anchor.site) else None
+            raw_result = await self._tool_navigate_to_object(
+                anchor.label or destination,
+                run=run,
+                snapshot_id=anchor.snapshot_id,
+                reference=ref,
+            )
+            if run.motion_success and run.object_confirmed:
+                self._guide.mark_arrived(robot_pose, confirmed=True, snapshot_id=anchor.snapshot_id)
+        try:
+            execution = _json.loads(raw_result) if isinstance(raw_result, str) else raw_result
+        except (TypeError, ValueError):
+            execution = {"raw": raw_result}
+        return _json.dumps({"guide": state.to_dict(), "execution": execution}, ensure_ascii=False)
+
     async def _tool_find_object(
         self, target: str, *, run: AgentRun, snapshot_id: str = "", reference: dict[str, str] | None = None,
     ) -> str:
@@ -1763,13 +1931,14 @@ class AgentPlannerModule(Module, layer=4):
         self, snapshot_id: str, site: str, relative: str = "", after: str = "",
         since: float | None = None, as_of: float | None = None, detail: bool = False,
         similar: bool = False, exclude_sites: list[str] | None = None, all_frames: bool = False,
-        relations: bool = False,
+        relations: bool = False, support_surfaces: bool = False,
     ) -> dict[str, Any]:
         """Revisit a selected region in the current map's archive without starting an Agent run."""
         history = self._tool_query_memory(
             "", snapshot_id="" if similar else snapshot_id, similar_to=snapshot_id if similar else "",
             site=site, relative=relative, after=after, since=since, as_of=as_of,
             detail=detail, exclude_sites=exclude_sites, all_frames=all_frames, relations=relations,
+            support_surfaces=support_surfaces,
         )
         error = history.get("error")
         if error in ("snapshot_unavailable", "site_unavailable"):
@@ -1837,22 +2006,23 @@ class AgentPlannerModule(Module, layer=4):
                             })
         return search_plan(
             memory, target, run_id=run_id, sightings=refs["views"], feedback=feedback, companions=companions,
+            occupancy=self._world_tools._get_occupancy_overlay(), robot_pose=self._robot_pos,
         )
 
     def _tool_query_memory(
         self, text: str, snapshot_id: str = "", after: str = "", as_of: float | None = None,
         similar_to: str = "", timeline: bool = False, since: float | None = None, site: str = "",
         relative: str = "", detail: bool = False, exclude_sites: list[str] | None = None, all_frames: bool = False,
-        relations: bool = False,
+        relations: bool = False, support_surfaces: bool = False,
     ) -> dict:
         """Read historical views and keep fuzzy location hints separate from sightings."""
         memory = self._world_tools.get_memory()
         history = memory.recall(
             text, snapshot_id=snapshot_id, after=after, as_of=as_of, similar_to=similar_to,
             timeline=timeline, since=since, site=site, relative=relative, detail=detail, exclude_sites=exclude_sites or (),
-            all_frames=all_frames, relations=relations,
+            all_frames=all_frames, relations=relations, support_surfaces=support_surfaces,
         )
-        if (timeline or all_frames or site or relative or detail or exclude_sites or relations or since is not None
+        if (timeline or all_frames or site or relative or detail or exclude_sites or relations or support_surfaces or since is not None
                 or snapshot_id or after or similar_to or as_of is not None
                 or self._backends is None or self._backends.vector_memory is None):
             return history

@@ -1822,6 +1822,62 @@ mod tests {
         assert!(wait_for_nav_stop(&path, "req-skew", Duration::ZERO).is_err());
         std::fs::remove_file(path).unwrap();
     }
+
+    // Verify PAUSING and PAUSED stay active (matching explore_snapshot_active) and forward
+    // native lifecycle metadata fields in the SSE payload.
+    #[test]
+    fn explore_event_pausing_state() {
+        let mut tel = LiveTelemetry::default();
+        tel.exploration.route = "map".to_owned();
+
+        let mut evt = msg::ExplorationRunEvent::default();
+        evt.frame_id = "map".to_owned();
+        evt.exploration_run_id = "exp-42".to_owned();
+        evt.product_session_id = "sess-42".to_owned();
+        evt.event_sequence = 7;
+        evt.kind = enums::ExplorationRunEventKind::STATE_CHANGED;
+        evt.command_request_id = "req-pause-7".to_owned();
+        evt.state = enums::ExplorationRunState::PAUSING;
+        evt.map_id = "office".to_owned();
+        evt.reason = "operator_pause".to_owned();
+
+        let pausing_payload = apply_explore_run_event(&mut tel, evt);
+        assert!(tel.exploration.active);
+        assert_eq!(tel.exploration.state, "pausing");
+        assert_eq!(tel.exploration.route, "map");
+        assert_eq!(tel.exploration.run_id, "exp-42");
+        assert_eq!(tel.exploration.map_id, "office");
+        assert_eq!(pausing_payload["frame_id"], "map");
+        assert_eq!(pausing_payload["event_sequence"], 7);
+        assert_eq!(pausing_payload["kind"], enums::ExplorationRunEventKind::STATE_CHANGED);
+        assert_eq!(pausing_payload["kind_name"], "STATE_CHANGED");
+        assert_eq!(pausing_payload["command_request_id"], "req-pause-7");
+        assert_eq!(pausing_payload["motion_stop_confirmed"], false);
+
+        let mut paused = msg::ExplorationRunEvent::default();
+        paused.exploration_run_id = "exp-42".to_owned();
+        paused.product_session_id = "sess-42".to_owned();
+        paused.event_sequence = 8;
+        paused.kind = enums::ExplorationRunEventKind::STATE_CHANGED;
+        paused.command_request_id = "req-pause-7".to_owned();
+        paused.state = enums::ExplorationRunState::PAUSED;
+        paused.map_id = "office".to_owned();
+        paused.reason = "operator_paused".to_owned();
+        paused.motion_stop_confirmed = true;
+        paused.motion_stop_reason = "stop_confirmed".to_owned();
+
+        let paused_payload = apply_explore_run_event(&mut tel, paused);
+        assert!(tel.exploration.active);
+        assert_eq!(tel.exploration.state, "paused");
+        assert_eq!(paused_payload["active"], true);
+        assert_eq!(paused_payload["exploring"], true);
+        assert_eq!(paused_payload["paused"], true);
+        assert_eq!(paused_payload["event_sequence"], 8);
+        assert_eq!(paused_payload["command_request_id"], "req-pause-7");
+        assert_eq!(paused_payload["motion_stop_confirmed"], true);
+        assert_eq!(paused_payload["motion_stop_reason"], "stop_confirmed");
+        assert!(explore_snapshot_active(&paused_payload));
+    }
 }
 
 pub fn resolve_recording_root() -> PathBuf {
@@ -1877,7 +1933,10 @@ pub fn apply_nav_state_to_telemetry(tel: &mut LiveTelemetry, nav: msg::Navigatio
     tel.nav.authority = nav.authority;
     tel.nav.hold_reason = nav.hold_reason;
     tel.nav.failure_code = nav.failure_code;
-    tel.nav.updated_at = Some(Instant::now());
+    let now = Instant::now();
+    tel.nav.physical_settled = nav.physical_settled;
+    tel.nav.nav_state_updated_at = Some(now);
+    tel.nav.updated_at = Some(now);
 
     if external_estop {
         tel.safety.estop_latched = true;
@@ -1905,6 +1964,82 @@ pub fn apply_nav_goal_status(state: &GatewayState, status: &msg::NavigationGoalS
         status.state,
         &status.reason,
     );
+}
+
+/// Applies an incoming `ExplorationRunEvent` to telemetry and builds its SSE payload,
+/// preserving known route and session metadata when omitted.
+pub fn apply_explore_run_event(tel: &mut LiveTelemetry, evt: msg::ExplorationRunEvent) -> Value {
+    let timestamp_s = evt.timestamp_s;
+    let frame_id = evt.frame_id;
+    let boot_id = evt.boot_id;
+    let event_sequence = evt.event_sequence;
+    let kind = evt.kind;
+    let kind_name = match kind {
+        enums::ExplorationRunEventKind::ADMITTED => "ADMITTED",
+        enums::ExplorationRunEventKind::STATE_CHANGED => "STATE_CHANGED",
+        enums::ExplorationRunEventKind::STOP_CONFIRMATION_FAILED => "STOP_CONFIRMATION_FAILED",
+        _ => "UNKNOWN",
+    };
+    let start_request_id = evt.start_request_id;
+    let command_request_id = evt.command_request_id;
+    let map_content_epoch = evt.map_content_epoch;
+    let motion_stop_confirmed = evt.motion_stop_confirmed;
+    let motion_stop_reason = evt.motion_stop_reason;
+
+    tel.exploration.run_id = evt.exploration_run_id;
+    if !evt.product_session_id.is_empty() {
+        tel.exploration.product_session_id = evt.product_session_id;
+    }
+    if !evt.route.is_empty() {
+        tel.exploration.route = evt.route;
+    }
+    tel.exploration.map_id = evt.map_id;
+    tel.exploration.reason = evt.reason;
+    tel.exploration.active = matches!(
+        evt.state,
+        enums::ExplorationRunState::ADMITTED
+            | enums::ExplorationRunState::RUNNING
+            | enums::ExplorationRunState::PAUSING
+            | enums::ExplorationRunState::PAUSED
+            | enums::ExplorationRunState::CANCELLING
+    );
+    tel.exploration.state = match evt.state {
+        enums::ExplorationRunState::ADMITTED => "admitted",
+        enums::ExplorationRunState::RUNNING => "running",
+        enums::ExplorationRunState::PAUSING => "pausing",
+        enums::ExplorationRunState::PAUSED => "paused",
+        enums::ExplorationRunState::CANCELLING => "cancelling",
+        enums::ExplorationRunState::COMPLETED => "completed",
+        enums::ExplorationRunState::CANCELLED => "cancelled",
+        enums::ExplorationRunState::FAILED => "failed",
+        _ => "idle",
+    }
+    .to_owned();
+    tel.exploration.updated_at = Some(Instant::now());
+
+    json!({
+        "active": tel.exploration.active,
+        "exploring": tel.exploration.active,
+        "paused": tel.exploration.state == "paused",
+        "run_id": tel.exploration.run_id,
+        "exploration_run_id": tel.exploration.run_id,
+        "product_session_id": tel.exploration.product_session_id,
+        "state": tel.exploration.state,
+        "route": tel.exploration.route,
+        "map_id": tel.exploration.map_id,
+        "map_content_epoch": map_content_epoch,
+        "reason": tel.exploration.reason,
+        "event_sequence": event_sequence,
+        "kind": kind,
+        "kind_name": kind_name,
+        "start_request_id": start_request_id,
+        "command_request_id": command_request_id,
+        "motion_stop_confirmed": motion_stop_confirmed,
+        "motion_stop_reason": motion_stop_reason,
+        "frame_id": frame_id,
+        "boot_id": boot_id,
+        "timestamp_s": timestamp_s,
+    })
 }
 
 fn file_stat_signature(meta: &std::fs::Metadata) -> Option<(SystemTime, u64, u64)> {
@@ -2123,6 +2258,8 @@ fn run_subscription_loop(
         .ok();
 
     let mut last_sse_emit = Instant::now();
+    let mut last_joint_emit: Option<Instant> = None;
+    let mut last_joint_stamp_s: f64 = 0.0;
     let mut idle_sleep_ms: u64 = 5;
 
     while !stop.load(Ordering::Relaxed) {
@@ -2224,10 +2361,12 @@ fn run_subscription_loop(
             .and_then(|s| s.take_latest().ok().flatten())
             .map(|(q, _, _)| q.data as f64);
 
-        let exp_evt_upd = exp_evt_sub
-            .as_ref()
-            .and_then(|s| s.take_latest().ok().flatten())
-            .map(|(evt, _, _)| evt);
+        let mut exp_evt_batch: Vec<msg::ExplorationRunEvent> = Vec::new();
+        if let Some(sub) = &exp_evt_sub {
+            while let Ok(Some((evt, _))) = sub.take() {
+                exp_evt_batch.push(evt);
+            }
+        }
 
         let global_path_upd = global_path_sub
             .as_ref()
@@ -2323,7 +2462,7 @@ fn run_subscription_loop(
         let need_reconcile = nav_upd.is_some()
             || loc_health_upd.is_some()
             || slam_status_upd.is_some()
-            || exp_evt_upd.is_some()
+            || !exp_evt_batch.is_empty()
             || map_state_upd.is_some();
         let has_tel_dirty = tf_upd.is_some()
             || odom_upd.is_some()
@@ -2332,7 +2471,7 @@ fn run_subscription_loop(
             || loc_health_upd.is_some()
             || slam_status_upd.is_some()
             || loc_qual_upd.is_some()
-            || exp_evt_upd.is_some()
+            || !exp_evt_batch.is_empty()
             || global_path_upd.is_some()
             || local_path_upd.is_some()
             || map_state_upd.is_some();
@@ -2340,8 +2479,10 @@ fn run_subscription_loop(
             has_tel_dirty || imu_upd.is_some() || joints_upd.is_some() || insp_upd.is_some();
 
         let mut nav_status_emit: Option<Value> = None;
+        let mut explore_event_emits: Vec<Value> = Vec::new();
         let mut global_path_emit: Option<Value> = None;
         let mut local_path_emit: Option<Value> = None;
+        let mut joint_state_emit: Option<(f64, Value)> = None;
 
         if has_tel_any {
             any_msg = true;
@@ -2404,7 +2545,8 @@ fn run_subscription_loop(
             if let Some(nav) = nav_upd {
                 let changed = tel.nav.lifecycle_state != nav.lifecycle_state
                     || tel.nav.active_task_id != nav.active_task_id
-                    || tel.nav.active_request_id != nav.active_request_id;
+                    || tel.nav.active_request_id != nav.active_request_id
+                    || tel.nav.physical_settled != nav.physical_settled;
                 apply_nav_state_to_telemetry(&mut tel, nav);
                 if changed && has_event_subs {
                     nav_status_emit = Some(state.navigation_status_json_locked(&tel, unix_now_s()));
@@ -2436,31 +2578,11 @@ fn run_subscription_loop(
                 tel.localization.quality = q;
                 tel.localization.updated_at = Some(now);
             }
-            if let Some(evt) = exp_evt_upd {
-                tel.exploration.run_id = evt.exploration_run_id;
-                if !evt.product_session_id.is_empty() {
-                    tel.exploration.product_session_id = evt.product_session_id;
+            for evt in exp_evt_batch {
+                let payload = apply_explore_run_event(&mut tel, evt);
+                if has_event_subs {
+                    explore_event_emits.push(payload);
                 }
-                tel.exploration.route = evt.route;
-                tel.exploration.map_id = evt.map_id;
-                tel.exploration.reason = evt.reason;
-                tel.exploration.active = matches!(
-                    evt.state,
-                    enums::ExplorationRunState::ADMITTED
-                        | enums::ExplorationRunState::RUNNING
-                        | enums::ExplorationRunState::PAUSING
-                );
-                tel.exploration.state = match evt.state {
-                    enums::ExplorationRunState::ADMITTED => "admitted",
-                    enums::ExplorationRunState::RUNNING => "running",
-                    enums::ExplorationRunState::PAUSED => "paused",
-                    enums::ExplorationRunState::COMPLETED => "completed",
-                    enums::ExplorationRunState::CANCELLED => "cancelled",
-                    enums::ExplorationRunState::FAILED => "failed",
-                    _ => "idle",
-                }
-                .to_owned();
-                tel.exploration.updated_at = Some(now);
             }
             if let Some((pts, frame_id, stamp_s)) = global_path_upd {
                 if has_event_subs {
@@ -2510,14 +2632,44 @@ fn run_subscription_loop(
                 tel.imu.push(sample);
             }
             if let Some(js) = joints_upd {
+                let stamp_s =
+                    js.header.stamp.sec as f64 + (js.header.stamp.nanosec as f64) * 1e-9;
                 tel.joints.robot_model = js.robot_model;
                 tel.joints.names = js.names;
                 tel.joints.position = js.position;
                 tel.joints.velocity = js.velocity;
                 tel.joints.effort = js.effort;
-                tel.joints.stamp_s =
-                    js.header.stamp.sec as f64 + (js.header.stamp.nanosec as f64) * 1e-9;
+                tel.joints.stamp_s = stamp_s;
                 tel.joints.updated_at = Some(now);
+                let effective_stamp = if stamp_s > 0.0 { stamp_s } else { unix_now_s() };
+                if has_event_subs
+                    && !tel.joints.names.is_empty()
+                    && effective_stamp != last_joint_stamp_s
+                    && last_joint_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(40))
+                {
+                    let source_age_s = if stamp_s > 1_000_000_000.0 {
+                        (unix_now_s() - stamp_s).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let model = if !tel.joints.robot_model.is_empty() {
+                        tel.joints.robot_model.as_str()
+                    } else {
+                        state.config.robot_model.as_str()
+                    };
+                    joint_state_emit = Some((
+                        effective_stamp,
+                        json!({
+                            "robot_model": model,
+                            "stamp": effective_stamp,
+                            "source_age_s": source_age_s,
+                            "names": tel.joints.names,
+                            "position": tel.joints.position,
+                            "velocity": tel.joints.velocity,
+                            "effort": tel.joints.effort,
+                        }),
+                    ));
+                }
             }
             if let Some(ist) = insp_upd {
                 tel.inspection.state = ist.state;
@@ -2544,6 +2696,9 @@ fn run_subscription_loop(
         if let Some(payload) = nav_status_emit {
             state.emit_event("navigation_status", payload);
         }
+        for payload in explore_event_emits {
+            state.emit_event("exploration_run_event", payload);
+        }
         if let Some(v) = slam_status_upd {
             if last_slam_diag_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
                 state.emit_event("slam_diag", v);
@@ -2555,6 +2710,11 @@ fn run_subscription_loop(
         }
         if let Some(payload) = local_path_emit {
             state.emit_event("local_path", payload);
+        }
+        if let Some((stamp_s, payload)) = joint_state_emit {
+            state.emit_event("joint_state", payload);
+            last_joint_emit = Some(Instant::now());
+            last_joint_stamp_s = stamp_s;
         }
 
         if let Some(sub) = &map_cloud_sub {

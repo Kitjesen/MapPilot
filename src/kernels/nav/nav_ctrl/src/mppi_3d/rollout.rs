@@ -4,6 +4,61 @@ use super::*;
 
 const DT: f64 = HORIZON_DT_S;
 const PROX_DIST: f64 = 0.28;
+const UNOBS_BLIND_R: f64 = 0.85;
+const UNOBS_SAFE_V: f64 = 0.40;
+const UNOBS_TAIL_STEPS: u8 = 3;
+const UNOBS_TAIL_DRIVEN_M: f64 = 0.15;
+
+/// Tracks continuous unobserved-support distance and active drive across a rollout.
+#[derive(Clone, Copy, Default)]
+struct UnobsRun {
+    run_m: f64,
+    driven_m: f64,
+    steps: u8,
+}
+
+impl UnobsRun {
+    #[inline(always)]
+    fn bridge_cap(grid: &ScanGridView<'_>) -> f64 {
+        grid.grid
+            .body_profile()
+            .map_or(0.35, |bp| bp.wheelbase_half_m.clamp(0.25, 0.42))
+    }
+
+    #[inline(always)]
+    fn update(&mut self, unobs: bool, step_xy: f64, u: [f64; 3], bridge_cap: f64) -> bool {
+        if !unobs {
+            *self = Self::default();
+            return false;
+        }
+        self.run_m += step_xy;
+        self.steps = self.steps.saturating_add(1);
+        if u[0] * u[0] + u[1] * u[1] > 1e-4 {
+            self.driven_m += step_xy;
+        }
+        self.run_m > bridge_cap
+    }
+
+    /// Reject trajectories that actively drive into an ungrounded void without re-grounding.
+    #[inline(always)]
+    fn ungrounded_end(self) -> bool {
+        self.driven_m > 0.0
+            && (self.steps >= UNOBS_TAIL_STEPS || self.driven_m > UNOBS_TAIL_DRIVEN_M)
+    }
+}
+
+#[inline(always)]
+fn unobs_step_cost(dist_start: f64, speed: f64, in_stair: bool) -> f64 {
+    let mut rate = 0.0;
+    if dist_start > UNOBS_BLIND_R {
+        rate += if in_stair { 4.0 } else { 16.0 };
+    }
+    if speed > UNOBS_SAFE_V {
+        let excess = speed - UNOBS_SAFE_V;
+        rate += (if in_stair { 20.0 } else { 60.0 }) * excess * excess;
+    }
+    rate * DT
+}
 
 #[inline]
 fn full_body_step_occ(
@@ -13,19 +68,18 @@ fn full_body_step_occ(
     z: f64,
     yaw: f64,
     ref_pitch_sin: f64,
-    allow_unobserved: bool,
-) -> Option<(i32, f64, f64)> {
+) -> Option<(i32, f64, f64, bool)> {
     let ref_pitch = ref_pitch_sin.clamp(-0.78, 0.78).asin();
     match grid.query_4wheel_support_pitched([x, y], yaw, z, ref_pitch) {
         SupportQuery::Supported(sp) => {
             let occ = grid.full_body_occupancy_3d([x, y, sp.base_z], yaw, sp.pitch, sp.roll);
-            Some((occ, sp.base_z, sp.pitch.sin()))
+            Some((occ, sp.base_z, sp.pitch.sin(), false))
         }
-        SupportQuery::Unobserved if allow_unobserved => {
+        SupportQuery::Unobserved => {
             let occ = grid.full_body_occupancy_3d([x, y, z], yaw, ref_pitch, 0.0);
-            Some((occ, z, ref_pitch_sin))
+            Some((occ, z, ref_pitch_sin, true))
         }
-        _ => None,
+        SupportQuery::Blocked => None,
     }
 }
 
@@ -89,6 +143,7 @@ impl RolloutEval {
             cost: INFEASIBLE_COST,
             esdf_soft_cost: 0.0,
             cvar_cost: 0.0,
+            unobs_cost: 0.0,
             pruned_by_cost: false,
             end_s,
             end_goal_dist: 0.0,
@@ -411,11 +466,11 @@ impl ActuatorFast {
         let (vx_lo, vx_inv) = ramp(m.vx_deadband);
         let (vy_lo, vy_inv) = ramp(m.vy_deadband);
         let (wz_lo, wz_inv) = ramp(m.wz_deadband);
-        let gx = finite_clamp(disturb_gain[0], 0.5, 1.5, 1.0);
+        let gx = finite_clamp(disturb_gain[0], 0.25, 1.5, 1.0);
         let gy_base = if m.vy_gain.is_finite() { m.vy_gain.max(0.0) } else { 0.0 };
         let gy = gy_base * finite_clamp(disturb_gain[1], 0.5, 1.5, 1.0);
         let gw = finite_clamp(disturb_gain[2], 0.5, 1.5, 1.0);
-        let by = finite_clamp(disturb_bias_y, -0.22, 0.22, 0.0);
+        let by = finite_clamp(disturb_bias_y, -0.38, 0.38, 0.0);
         Self { vx_lo, vx_inv, vy_lo, vy_inv, wz_lo, wz_inv, vx_gain: gx, vy_gain: gy, wz_gain: gw, vy_bias: by }
     }
 
@@ -465,7 +520,7 @@ fn cyl_min_sq(
 /// Returns `None` on hard rejection, or `Some(stage_cost_delta)` otherwise.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn eval_cached_pred<const RELAXED_DYN: bool>(
+pub(super) fn eval_cached_pred<const RELAXED_DYN: bool>(
     pred: &PrecompPred,
     t: usize,
     x: f64,
@@ -528,19 +583,21 @@ fn eval_cached_pred<const RELAXED_DYN: bool>(
         let d_dyn = d_dyn_sq.sqrt();
         let pen = (pred.hard_r - d_dyn) * (1.0 / 0.25);
         if RELAXED_DYN {
-            let near_scale = if t < 6 { 1.15 } else { 1.0 };
+            let time_decay = (1.0 - (t as f64) * 0.05).clamp(0.50, 1.0);
+            let base_w = 260.0 + 260.0 * time_decay;
+            let near_scale = 1.0 + 0.15 * time_decay;
             *max_relaxed_pen = max_relaxed_pen.max(pen * near_scale);
-            delta += (40.0 + 450.0 * pen * pen) * DT;
+            delta += (base_w + 900.0 * pen * pen) * DT;
         } else {
             delta += (140.0 + 360.0 * pen * pen) * DT;
         }
     } else if d_dyn_sq < pred.dyn_buf_sq {
         let d_dyn = d_dyn_sq.sqrt();
-        let pen = (pred.dyn_buf - d_dyn) * (1.0 / 0.42);
-        delta += 22.0 * pen * pen * DT;
+        let d_pen = pred.dyn_buf - d_dyn;
+        delta += pred.dyn_soft_scale * d_pen * d_pen * DT;
         if d_dyn < pred.near_r {
             let npen = (pred.near_r - d_dyn) * pred.inv_near_span;
-            delta += 60.0 * npen * npen * DT;
+            delta += pred.near_weight * npen * npen * DT;
         }
     }
     if t < 4 {
@@ -607,6 +664,8 @@ fn stage_cost_common<const FLAT: bool, const HAS_PREDS: bool, const REVERSE_ALLO
     ry_loc: f32,
     cy: f64,
     sy: f64,
+    tc: f64,
+    ts: f64,
     pitch_sin: f64,
     clr: f64,
     speed_sq: f64,
@@ -684,16 +743,31 @@ fn stage_cost_common<const FLAT: bool, const HAS_PREDS: bool, const REVERSE_ALLO
     };
     c += eff_cross_w * cross_term * DT;
 
-    let yaw_w = if !FLAT && ctx.on_stair_now {
-        3.2
-    } else if rev_yield && HAS_PREDS {
+    let yaw_w = if rev_yield && HAS_PREDS {
         0.4
+    } else if ctx.traction_stall > 0.20 {
+        1.0
+    } else if !FLAT && ctx.on_stair_now {
+        3.2
     } else if !FLAT && ctx.in_stair_regime {
         3.2
     } else {
         2.2
     };
-    c += yaw_w * (1.0 - cos_yaw_diff) * DT;
+    let cos_yaw_cost = if ctx.camber_crab_sin != 0.0 {
+        let tc_c = tc * ctx.camber_crab_cos - ts * ctx.camber_crab_sin;
+        let ts_c = ts * ctx.camber_crab_cos + tc * ctx.camber_crab_sin;
+        (cy * tc_c + sy * ts_c).clamp(-1.0, 1.0)
+    } else {
+        cos_yaw_diff
+    };
+    c += yaw_w * (1.0 - cos_yaw_cost) * DT;
+    if ctx.traction_stall > 0.0 && u[0] > 0.08 && cos_yaw_diff > 0.95 {
+        // Penalize straight-up push along a traction-stalled fall line so oblique switchback
+        // angles (18..38 deg off-axis, cos <= 0.95) win when lateral room exists.
+        let align_frac = ((cos_yaw_diff - 0.95) * (1.0 / 0.05)).clamp(0.0, 1.0);
+        c += 28.0 * ctx.traction_stall * align_frac * u[0] * DT;
+    }
     if !HAS_PREDS && !ctx.ref_blocked_ahead && cos_yaw_diff < COS_MISALIGN_THR && u[0] > 0.01 {
         let excess = cos_yaw_diff.acos() - 1.02;
         c += 18.0 * excess * u[0] * DT;
@@ -705,7 +779,8 @@ fn stage_cost_common<const FLAT: bool, const HAS_PREDS: bool, const REVERSE_ALLO
     } else {
         0.45
     };
-    c += effort_scale * (3.5 * (u[1] * u[1]) + wz_effort_w * (u[2] * u[2])) * DT;
+    let vy_dev = u[1] - ctx.camber_vy_ff;
+    c += effort_scale * (3.5 * (vy_dev * vy_dev) + wz_effort_w * (u[2] * u[2])) * DT;
     let dvx = u[0] - prev_u[0];
     let dvy = u[1] - prev_u[1];
     let dwz = u[2] - prev_u[2];
@@ -713,7 +788,11 @@ fn stage_cost_common<const FLAT: bool, const HAS_PREDS: bool, const REVERSE_ALLO
         0.40
     } else if HAS_PREDS {
         if t == 0 { 0.85 } else { 0.45 }
-    } else if ctx.ref_blocked_ahead || aligning {
+    } else if ctx.ref_blocked_ahead
+        || aligning
+        || ctx.traction_stall > 0.20
+        || ctx.camber_crab_sin != 0.0
+    {
         if t == 0 { 1.15 } else { 0.65 }
     } else if t == 0 {
         2.8
@@ -797,6 +876,7 @@ fn terminal_normal_eval(
     ctx: &RolloutCtx<'_>,
     stage_cost: f64,
     esdf_soft_cost: f64,
+    unobs_cost: f64,
     x: f64,
     y: f64,
     cy: f64,
@@ -824,6 +904,11 @@ fn terminal_normal_eval(
     }
     let (ty_sin, ty_cos) = if ctx.align_terminal_yaw && d_goal_end <= 0.5 * ctx.acc_rad {
         ctx.goal_yaw_sc.unwrap_or((last_ts, last_tc))
+    } else if ctx.camber_crab_sin != 0.0 {
+        (
+            last_ts * ctx.camber_crab_cos + last_tc * ctx.camber_crab_sin,
+            last_tc * ctx.camber_crab_cos - last_ts * ctx.camber_crab_sin,
+        )
     } else {
         (last_ts, last_tc)
     };
@@ -849,6 +934,7 @@ fn terminal_normal_eval(
         cost: c,
         esdf_soft_cost,
         cvar_cost,
+        unobs_cost,
         pruned_by_cost: false,
         end_s: last_s,
         end_goal_dist: d_goal_end,
@@ -920,9 +1006,10 @@ impl Mppi3dController {
             let pred_half_step = 0.5 * DT * inv_h * plen;
             let tube_reach = if has_tube { tube_r + rlen } else { 0.0 };
             let broad_r = (dyn_buf + 0.5 * max_step_disp + pred_half_step).max(tube_reach) + cyl_off + 1e-3;
-            let f4 = ((pred_age + 4.0 * DT) * inv_h).clamp(0.0, 1.35);
+            let max_f = (2.02 * inv_h).min(1.35);
+            let f4 = ((pred_age + 4.0 * DT) * inv_h).clamp(0.0, max_f);
             let broad_early_r = broad_r.max(stop_r + f4 * plen + cyl_off + 1e-3);
-            let f0 = (pred_age * inv_h).clamp(0.0, 1.35);
+            let f0 = (pred_age * inv_h).clamp(0.0, max_f);
             let px0 = pred.start_x + f0 * pdx;
             let py0 = pred.start_y + f0 * pdy;
             let init_sep_sq = ((fx0 - px0) * (fx0 - px0) + (fy0 - py0) * (fy0 - py0))
@@ -933,10 +1020,15 @@ impl Mppi3dController {
             slot.hard_r_sq = hard_r * hard_r;
             slot.dyn_buf = dyn_buf;
             slot.dyn_buf_sq = dyn_buf * dyn_buf;
-            slot.near_r = hard_r + 0.08 + 0.5 * age_pad + 0.55 * cp_pad;
-            // Normalize only the conformal expansion so stale-sensor `age_pad`
-            // keeps its steep near-field penalty while `cp_pad` widens smoothly.
-            slot.inv_near_span = 1.0 / (0.08 + 0.55 * cp_pad);
+            // Preserve stale-age outer repulsion slope while capping max soft rate at 30.0 so
+            // max outer soft rate (30 + 108 = 138) stays strictly below inside-hard_r (140).
+            let dyn_span = (dyn_buf - hard_r).max(0.05);
+            let dyn_w = (22.0 * (dyn_span / 0.42) * (dyn_span / 0.42)).min(30.0);
+            slot.dyn_soft_scale = dyn_w / (dyn_span * dyn_span);
+            let near_span = 0.08 + 0.5 * age_pad + 0.55 * cp_pad;
+            slot.near_r = hard_r + near_span;
+            slot.inv_near_span = 1.0 / near_span;
+            slot.near_weight = 60.0 + 48.0 * (cp_pad / 0.20).clamp(0.0, 1.0);
             slot.stop_r = stop_r;
             slot.stop_r_sq = stop_r * stop_r;
             slot.tube_r = tube_r;
@@ -958,9 +1050,6 @@ impl Mppi3dController {
             slot.init_sep_sq = init_sep_sq;
             slot.curr_xy = [px0, py0];
             slot.start_xy = [pred.start_x, pred.start_y];
-            // Cap constant-velocity extrapolation at ~2.0 s on the 2.4 s static horizon so
-            // stale/noisy velocity jitter does not inflate late-horizon dynamic ghost sweeps.
-            let max_f = (2.02 * inv_h).min(1.55);
             for t in 0..HORIZON_STEPS {
                 let f_mid = ((pred_age + (t as f64 + 0.5) * DT) * inv_h).clamp(0.0, max_f);
                 let f_end = ((pred_age + (t as f64 + 1.0) * DT) * inv_h).clamp(0.0, max_f);
@@ -1042,7 +1131,6 @@ impl Mppi3dController {
             && !RELAXED_DYN
             && !ctx.in_start_margin
             && !ctx.reverse_yield
-            && ctx.flat_plane.is_none()
             && ctx.flat_z_slice.is_none()
             && ctx.flat_occ_z.is_none()
             && ctx.esdf_valid;
@@ -1108,7 +1196,7 @@ impl Mppi3dController {
         ctx: &RolloutCtx<'_>,
         cost_cutoff: f64,
     ) -> [RolloutEval; 4] {
-        let fp_opt = if FLAT { ctx.flat_plane } else { None };
+        let fp_opt = ctx.flat_plane;
         let focc_opt = if FLAT { ctx.flat_occ_plane } else { None };
         let act = ActuatorFast::from_model(ctx.actuator, ctx.disturb_gain, ctx.disturb_bias_y);
         let lag_alpha = ctx.actuator.lag_alpha(DT);
@@ -1128,6 +1216,7 @@ impl Mppi3dController {
         let esdf_xy_pad = (ctx.cyl_off + ctx.esdf_safe_shell) as f32;
         let has_full_body =
             !FLAT && ctx.grid.has_surface_layers() && ctx.grid.grid.body_profile().is_some();
+        let unobs_bridge_m = if has_full_body { UnobsRun::bridge_cap(ctx.grid) } else { 0.0 };
         let (rect_in_r, rect_xy_pad) = if let Some((hl, hw, rmin, _)) = ctx.rect_corner_guard {
             (hw + rmin, (hl.hypot(hw) + rmin + 0.06) as f32)
         } else {
@@ -1144,6 +1233,8 @@ impl Mppi3dController {
         let mut prev_u = [[self.last_cmd.vx, self.last_cmd.vy, self.last_cmd.wz]; 4];
         let mut cost = [0.0_f64; 4];
         let mut soft_cost = [0.0_f64; 4];
+        let mut unobs_cost = [0.0_f64; 4];
+        let mut unobs_run = [UnobsRun::default(); 4];
         let mut pruned = [false; 4];
         let mut min_clr = [f64::INFINITY; 4];
         let mut risk_top = [[0.0_f64; 3]; 4];
@@ -1154,6 +1245,7 @@ impl Mppi3dController {
         let mut hint = [0usize; 4];
         let mut alive = [true; 4];
         let mut alive_count = 4usize;
+        let mut pitch_sin = [0.0_f64; 4];
         let dummy_brake = [[0.0_f64; 2]; 2];
         let dyn_turn_dir = if ctx.threat_hits_pos { 0 } else { self.dyn_turn_dir };
 
@@ -1171,7 +1263,6 @@ impl Mppi3dController {
             let mut ox_f64 = [0.0_f64; 4];
             let mut oy_f64 = [0.0_f64; 4];
             let mut z_half = [0.0_f64; 4];
-            let mut pitch_sin = [0.0_f64; 4];
             let mut s_cur = [0.0_f64; 4];
             let mut cross_sq = [0.0_f64; 4];
             let mut signed_cross = [0.0_f64; 4];
@@ -1227,25 +1318,59 @@ impl Mppi3dController {
                     raw_tc[l] = tc;
                     raw_ts[l] = ts;
                     eff_slope[l] = slope_s;
-                    let z_decay = (1.0 - (sc - ctx.start_s).abs() * (1.0 / 1.2)).clamp(0.0, 1.0);
-                    let z_target = z_ref + ctx.z_ref_offset * z_decay;
-                    let step_xy = (x[l] - prev_x[l]).hypot(y[l] - prev_y[l]);
-                    let max_dz = (step_xy * 1.10).clamp(0.015, 0.14);
-                    z[l] += (z_target - z[l]).clamp(-max_dz, max_dz);
-                    let bp = if slope_s.abs() > 0.02 {
-                        (slope_s * (cy[l] * tc + sy[l] * ts)).clamp(-0.78, 0.78)
+                    if fp_opt.is_some() {
+                        rx_loc[l] = (x[l] - start_x) as f32;
+                        ry_loc[l] = (y[l] - start_y) as f32;
+                        ox_f32[l] = (ctx.cyl_off * cy[l]) as f32;
+                        oy_f32[l] = (ctx.cyl_off * sy[l]) as f32;
+                        ox_f64[l] = ctx.cyl_off * cy[l];
+                        oy_f64[l] = ctx.cyl_off * sy[l];
+                        if !has_full_body {
+                            pitch_sin[l] = 0.0;
+                        }
+                        z_half[l] = ctx.cyl_off * pitch_sin[l];
                     } else {
-                        0.0
-                    };
-                    pitch_sin[l] = bp;
-                    ox_f64[l] = ctx.cyl_off * cy[l];
-                    oy_f64[l] = ctx.cyl_off * sy[l];
-                    z_half[l] = ctx.cyl_off * bp;
+                        let z_decay = (1.0 - (sc - ctx.start_s).abs() * (1.0 / 1.2)).clamp(0.0, 1.0);
+                        let z_target = z_ref + ctx.z_ref_offset * z_decay;
+                        let step_xy = (x[l] - prev_x[l]).hypot(y[l] - prev_y[l]);
+                        let max_dz = (step_xy * 1.10).clamp(0.015, 0.14);
+                        z[l] += (z_target - z[l]).clamp(-max_dz, max_dz);
+                        let bp = if slope_s.abs() > 0.02 {
+                            (slope_s * (cy[l] * tc + sy[l] * ts)).clamp(-0.78, 0.78)
+                        } else {
+                            0.0
+                        };
+                        pitch_sin[l] = bp;
+                        ox_f64[l] = ctx.cyl_off * cy[l];
+                        oy_f64[l] = ctx.cyl_off * sy[l];
+                        z_half[l] = ctx.cyl_off * bp;
+                    }
                 }
             }
 
             // 2. 4-wide ESDF twin-cylinder screening + exact 3D voxel occupancy + rect guard.
-            let step_esdf_f32 = if FLAT {
+            // Dispatch flat vs 3D ESDF independently per lane so sibling lanes never change results.
+            let (all_flat, any_flat, lane_flat) = if fp_opt.is_some() {
+                if !has_full_body {
+                    (true, true, [true; 4])
+                } else {
+                    let mut lf = [false; 4];
+                    let mut all_f = true;
+                    let mut any_f = false;
+                    for l in 0..4 {
+                        if alive[l] {
+                            let f = (z[l] - start_z).abs() <= 0.04 && pitch_sin[l].abs() <= 0.04;
+                            lf[l] = f;
+                            all_f &= f;
+                            any_f |= f;
+                        }
+                    }
+                    (all_f, any_f, lf)
+                }
+            } else {
+                (false, false, [false; 4])
+            };
+            let step_esdf_f32 = if all_flat {
                 let fp = fp_opt.unwrap();
                 if alive_count == 4 {
                     fp.twin_cylinder_local_4(rx_loc, ry_loc, ox_f32, oy_f32)
@@ -1258,15 +1383,19 @@ impl Mppi3dController {
                     }
                     d4
                 }
-            } else if alive_count == 4 {
+            } else if !any_flat && alive_count == 4 {
                 ctx.esdf.twin_cylinder_distance_pitched_4(x, y, z, ox_f64, oy_f64, z_half)
             } else {
                 let mut d4 = [0.0_f32; 4];
                 for l in 0..4 {
                     if alive[l] {
-                        d4[l] = ctx.esdf.twin_cylinder_distance_pitched(
-                            [x[l], y[l], z[l]], cy[l], sy[l], ctx.cyl_off, z_half[l],
-                        );
+                        d4[l] = if lane_flat[l] {
+                            fp_opt.unwrap().twin_cylinder_local(rx_loc[l], ry_loc[l], ox_f32[l], oy_f32[l])
+                        } else {
+                            ctx.esdf.twin_cylinder_distance_pitched(
+                                [x[l], y[l], z[l]], cy[l], sy[l], ctx.cyl_off, z_half[l],
+                            )
+                        };
                     }
                 }
                 d4
@@ -1274,6 +1403,7 @@ impl Mppi3dController {
 
             let mut step_esdf = [0.0_f64; 4];
             let mut speed_sq = [0.0_f64; 4];
+            let mut step_unobs = [false; 4];
             for l in 0..4 {
                 step_esdf[l] = step_esdf_f32[l] as f64;
                 speed_sq[l] = ex_u[l][0] * ex_u[l][0] + ex_u[l][1] * ex_u[l][1];
@@ -1293,12 +1423,13 @@ impl Mppi3dController {
                     };
                 let blocked_occ = if has_full_body {
                     let need_occ = step_esdf[l] <= ctx.esdf_safe_shell
-                        || !ctx.esdf.inside_safe_xy([x[l], y[l], z[l]], esdf_xy_pad as f64);
+                        || !ctx.esdf.inside_safe_xy([x[l], y[l], z[l]], ctx.cyl_off + ctx.esdf_safe_shell);
                     if need_occ {
                         match full_body_step_occ(
-                            ctx.grid, x[l], y[l], z[l], yaw[l], pitch_sin[l], true,
+                            ctx.grid, x[l], y[l], z[l], yaw[l], pitch_sin[l],
                         ) {
-                            Some((occ, sz, psin)) => {
+                            Some((occ, sz, psin, unobs)) => {
+                                step_unobs[l] = unobs;
                                 if occ != 0 {
                                     true
                                 } else {
@@ -1306,7 +1437,7 @@ impl Mppi3dController {
                                     pitch_sin[l] = psin;
                                     z_half[l] = ctx.cyl_off * psin;
                                     t < 10
-                                        && speed_sq[l] > 0.16
+                                        && (speed_sq[l] > 0.16 || ex_u[l][2].abs() > 0.35)
                                         && full_body_step_occ(
                                             ctx.grid,
                                             0.5 * (prev_x[l] + x[l]),
@@ -1314,9 +1445,8 @@ impl Mppi3dController {
                                             0.5 * (prev_z[l] + z[l]),
                                             yaw[l] - 0.5 * dtheta[l],
                                             pitch_sin[l],
-                                            true,
                                         )
-                                        .is_none_or(|(mocc, _, _)| mocc != 0)
+                                        .is_none_or(|(mocc, _, _, _)| mocc != 0)
                                 }
                             }
                             None => true,
@@ -1334,6 +1464,7 @@ impl Mppi3dController {
                                 false
                             }
                             SupportQuery::Unobserved => {
+                                step_unobs[l] = true;
                                 ctx.grid.full_body_occupancy_3d(
                                     [x[l], y[l], z[l]],
                                     yaw[l],
@@ -1399,6 +1530,13 @@ impl Mppi3dController {
                         rx_loc[l], ry_loc[l], cy[l], sy[l], mc[l], ms[l],
                         pitch_sin[l], step_esdf[l], speed_sq[l], ex_u[l][2].abs(),
                     )
+                    || (has_full_body
+                        && unobs_run[l].update(
+                            step_unobs[l],
+                            (x[l] - prev_x[l]).hypot(y[l] - prev_y[l]),
+                            seqs[l][t],
+                            unobs_bridge_m,
+                        ))
                 {
                     alive[l] = false;
                     alive_count -= 1;
@@ -1541,10 +1679,19 @@ impl Mppi3dController {
                 }
                 stage_cost_common::<FLAT, HAS_PREDS, false>(
                     ctx, t, u, prev_u[l], x[l], y[l], z[l], rx_loc[l], ry_loc[l],
-                    cy[l], sy[l], pitch_sin[l], clr, speed_sq[l], cross_sq[l], signed_cross[l],
+                    cy[l], sy[l], tc, ts, pitch_sin[l], clr, speed_sq[l], cross_sq[l], signed_cross[l],
                     cos_yaw_diff, self.aligning_heading, self.detour_side, self.align_turn_dir,
                     dyn_turn_dir, &mut risk_top[l], &mut soft_cost[l], &mut cost[l],
                 );
+                if step_unobs[l] {
+                    let uc = unobs_step_cost(
+                        (x[l] - start_x).hypot(y[l] - start_y),
+                        speed_sq[l].sqrt(),
+                        ctx.in_stair_regime,
+                    );
+                    cost[l] += uc;
+                    unobs_cost[l] += uc;
+                }
                 prev_u[l] = u;
                 if pruned_by_bound(cost[l], cost_cutoff, x[l], y[l], ctx.target_pt, rem_dist, inv_target_w) {
                     alive[l] = false;
@@ -1559,12 +1706,15 @@ impl Mppi3dController {
 
         let mut out = [RolloutEval::infeasible(ctx.start_s); 4];
         for l in 0..4 {
+            if alive[l] && has_full_body && unobs_run[l].ungrounded_end() {
+                alive[l] = false;
+            }
             if !alive[l] {
                 out[l].end_s = last_s[l];
                 out[l].pruned_by_cost = pruned[l];
             } else {
                 out[l] = terminal_normal_eval(
-                    ctx, cost[l], soft_cost[l], x[l], y[l], cy[l], sy[l],
+                    ctx, cost[l], soft_cost[l], unobs_cost[l], x[l], y[l], cy[l], sy[l],
                     last_s[l], last_tc[l], last_ts[l],
                     min_clr[l], lat_sum[l], risk_top[l], false,
                 );
@@ -1619,6 +1769,8 @@ impl Mppi3dController {
 
         let mut cost = 0.0;
         let mut esdf_soft_cost = 0.0;
+        let mut unobs_cost = 0.0;
+        let mut unobs_run = UnobsRun::default();
         let mut max_relaxed_pen = 0.0_f64;
         let mut min_clr = f64::INFINITY;
         let mut risk_top = [0.0_f64; 3];
@@ -1659,6 +1811,7 @@ impl Mppi3dController {
         let focc_fast = if FLAT_FAST { ctx.flat_occ_plane } else { None };
         let has_full_body =
             !FLAT_FAST && ctx.grid.has_surface_layers() && ctx.grid.grid.body_profile().is_some();
+        let unobs_bridge_m = if has_full_body { UnobsRun::bridge_cap(ctx.grid) } else { 0.0 };
         let preds = ctx.grid.grid.predictions();
         let (pred_age, pred_horizon) = ctx.grid.grid.prediction_timing();
         let cached_preds = &self.pred_cache[..self.pred_cache_len];
@@ -1674,6 +1827,7 @@ impl Mppi3dController {
         let mut last_clr = 0.0;
         let mut last_signed_cross = 0.0;
         let mut last_slope_sin = 0.0;
+        let mut pitch_sin = 0.0_f64;
         let inv_target_w = 1.0 / if ctx.ref_blocked_ahead { 3.5 } else { 6.5 };
 
         let mut cur_esdf_grad = if CBF_PROJECT {
@@ -1733,8 +1887,10 @@ impl Mppi3dController {
             let (s_cur, cross_sq, signed_cross, raw_tc, raw_ts, z_ref, slope_sin, next_hint) =
                 self.project_local(x, y, hint);
             let mut eff_slope = slope_sin;
-            let mut pitch_sin = if FLAT_FAST || ctx.flat_plane.is_some() || ctx.flat_z_slice.is_some() {
-                0.0
+            if FLAT_FAST || ctx.flat_plane.is_some() || ctx.flat_z_slice.is_some() {
+                if !has_full_body {
+                    pitch_sin = 0.0;
+                }
             } else {
                 let z_target = if ctx.reverse_yield && self.ref_len > 0 {
                     let r0 = self.ref_local[0];
@@ -1774,17 +1930,19 @@ impl Mppi3dController {
                 let step_xy = (x - prev_pos[0]).hypot(y - prev_pos[1]);
                 let max_dz = (step_xy * 1.10).clamp(0.015, 0.14);
                 z += (z_target + z_off - z).clamp(-max_dz, max_dz);
-                if eff_slope.abs() > 0.02 {
+                pitch_sin = if eff_slope.abs() > 0.02 {
                     (eff_slope * (cy * raw_tc + sy * raw_ts)).clamp(-0.78, 0.78)
                 } else {
                     0.0
-                }
-            };
+                };
+            }
             let (ox, oy) = (ctx.cyl_off * cy, ctx.cyl_off * sy);
             let rx_loc = (x - ctx.start_pos[0]) as f32;
             let ry_loc = (y - ctx.start_pos[1]) as f32;
 
             // 1. ESDF twin-cylinder screening + exact 3D voxel occupancy + rect guard.
+            let stay_on_flat = !has_full_body
+                || ((z - ctx.start_pos[2]).abs() <= 0.04 && pitch_sin.abs() <= 0.04);
             let step_esdf = if CBF_PROJECT {
                 let fp = fp_opt.unwrap();
                 let d_fast = fp.twin_cylinder_local(rx_loc, ry_loc, ox as f32, oy as f32);
@@ -1794,9 +1952,9 @@ impl Mppi3dController {
                     (d_fast, 0.0, 0.0)
                 };
                 d_fast as f64
-            } else if let Some(fp) = fp_opt {
+            } else if let Some(fp) = fp_opt.filter(|_| stay_on_flat) {
                 fp.twin_cylinder_local(rx_loc, ry_loc, ox as f32, oy as f32) as f64
-            } else if let Some(zs) = ctx.flat_z_slice {
+            } else if let Some(zs) = ctx.flat_z_slice.filter(|_| stay_on_flat) {
                 ctx.esdf.twin_cylinder_distance_flat(x, y, ox, oy, zs) as f64
             } else if ctx.esdf_valid {
                 ctx.esdf.twin_cylinder_distance_pitched([x, y, z], cy, sy, ctx.cyl_off, ctx.cyl_off * pitch_sin) as f64
@@ -1821,10 +1979,12 @@ impl Mppi3dController {
                 } else {
                     !ctx.esdf.inside_safe_xy([x, y, z], ctx.cyl_off + ctx.esdf_safe_shell)
                 };
+            let mut step_unobs = false;
             let (occ, fb_mid_blocked) = if has_full_body {
                 if EXACT_OCC || !ctx.esdf_valid || !departed_to_free || near_or_oob {
-                    match full_body_step_occ(ctx.grid, x, y, z, yaw, pitch_sin, true) {
-                        Some((o, sz, psin)) => {
+                    match full_body_step_occ(ctx.grid, x, y, z, yaw, pitch_sin) {
+                        Some((o, sz, psin, unobs)) => {
+                            step_unobs = unobs;
                             z = sz;
                             pitch_sin = psin;
                             let mblk = o == 0
@@ -1839,9 +1999,8 @@ impl Mppi3dController {
                                     0.5 * (prev_pos[2] + z),
                                     yaw - 0.5 * dtheta,
                                     pitch_sin,
-                                    true,
                                 )
-                                .is_none_or(|(mo, _, _)| mo != 0);
+                                .is_none_or(|(mo, _, _, _)| mo != 0);
                             (o, mblk)
                         }
                         None => (1, true),
@@ -1854,10 +2013,13 @@ impl Mppi3dController {
                             pitch_sin = sp.pitch.sin();
                             (0, false)
                         }
-                        SupportQuery::Unobserved => (
-                            ctx.grid.full_body_occupancy_3d([x, y, z], yaw, ref_p, 0.0),
-                            false,
-                        ),
+                        SupportQuery::Unobserved => {
+                            step_unobs = true;
+                            (
+                                ctx.grid.full_body_occupancy_3d([x, y, z], yaw, ref_p, 0.0),
+                                false,
+                            )
+                        }
                         SupportQuery::Blocked => (1, true),
                     }
                 }
@@ -1916,7 +2078,14 @@ impl Mppi3dController {
             if rect_guard_blocked(
                 fp_opt, ctx.esdf, ctx, t, [x, y, z], prev_pos,
                 rx_loc, ry_loc, cy, sy, mc, ms, pitch_sin, step_esdf, speed_sq, exec_u[2].abs(),
-            ) {
+            ) || (has_full_body
+                && unobs_run.update(
+                    step_unobs,
+                    (x - prev_pos[0]).hypot(y - prev_pos[1]),
+                    u,
+                    unobs_bridge_m,
+                ))
+            {
                 return RolloutEval::infeasible(last_s);
             }
 
@@ -1997,7 +2166,7 @@ impl Mppi3dController {
                     let inv_h = 1.0 / pred_horizon;
                     let age_hard_pad = (pred_age.max(0.0) * 0.22).min(0.06);
                     let age_pad = (pred_age.max(0.0) * 0.20).min(0.10);
-                    let max_f = (2.02 * inv_h).min(1.55);
+                    let max_f = (2.02 * inv_h).min(1.35);
                     let f_mid = ((pred_age + (t as f64 + 0.5) * DT) * inv_h).clamp(0.0, max_f);
                     let f_end = ((pred_age + (t as f64 + 1.0) * DT) * inv_h).clamp(0.0, max_f);
                     for pred in extra_preds {
@@ -2024,7 +2193,7 @@ impl Mppi3dController {
                             }
                             if RELAXED_DYN && t < 2 {
                                 if t == 0 {
-                                    let f_now = (pred_age * inv_h).clamp(0.0, 1.35);
+                                    let f_now = (pred_age * inv_h).clamp(0.0, max_f);
                                     let (cx0, cy0) = (pred.start_x + f_now * pdx, pred.start_y + f_now * pdy);
                                     let (ifx, ify) = (ctx.start_pos[0] + ctx.cyl_off * ctx.start_cy, ctx.start_pos[1] + ctx.cyl_off * ctx.start_sy);
                                     let (irx, iry) = (ctx.start_pos[0] - ctx.cyl_off * ctx.start_cy, ctx.start_pos[1] - ctx.cyl_off * ctx.start_sy);
@@ -2055,16 +2224,18 @@ impl Mppi3dController {
                             }
                             let pen = (hard_r - d_dyn_sq.sqrt()) * (1.0 / 0.25);
                             if RELAXED_DYN {
-                                let near_scale = if t < 6 { 1.15 } else { 1.0 };
+                                let time_decay = (1.0 - (t as f64) * 0.05).clamp(0.50, 1.0);
+                                let base_w = 260.0 + 260.0 * time_decay;
+                                let near_scale = 1.0 + 0.15 * time_decay;
                                 max_relaxed_pen = max_relaxed_pen.max(pen * near_scale);
-                                cost += (40.0 + 450.0 * pen * pen) * DT;
+                                cost += (base_w + 900.0 * pen * pen) * DT;
                             } else {
                                 cost += (140.0 + 360.0 * pen * pen) * DT;
                             }
                         } else {
                             let dyn_buf = hard_r + 0.42 + age_pad;
                             if d_dyn_sq < dyn_buf * dyn_buf {
-                                let pen = (dyn_buf - d_dyn_sq.sqrt()) * (1.0 / 0.42);
+                                let pen = (dyn_buf - d_dyn_sq.sqrt()) / (dyn_buf - hard_r).max(0.05);
                                 cost += 22.0 * pen * pen * DT;
                             }
                         }
@@ -2085,10 +2256,19 @@ impl Mppi3dController {
             // 3-6. Shared stage critics + lossless branch-and-bound pruning.
             stage_cost_common::<FLAT_FAST, HAS_PREDS, true>(
                 ctx, t, u, prev_u, x, y, z, rx_loc, ry_loc,
-                cy, sy, pitch_sin, clr, speed_sq, cross_sq, signed_cross,
+                cy, sy, tc, ts, pitch_sin, clr, speed_sq, cross_sq, signed_cross,
                 cos_yaw_diff, self.aligning_heading, self.detour_side, self.align_turn_dir,
                 dyn_turn_dir, &mut risk_top, &mut esdf_soft_cost, &mut cost,
             );
+            if step_unobs {
+                let uc = unobs_step_cost(
+                    (x - ctx.start_pos[0]).hypot(y - ctx.start_pos[1]),
+                    speed_sq.sqrt(),
+                    ctx.in_stair_regime,
+                );
+                cost += uc;
+                unobs_cost += uc;
+            }
             prev_u = u;
 
             if !EXACT_OCC && !ctx.reverse_yield {
@@ -2099,6 +2279,9 @@ impl Mppi3dController {
             }
         }
 
+        if has_full_body && unobs_run.ungrounded_end() {
+            return RolloutEval::infeasible(last_s);
+        }
         if RELAXED_DYN && max_relaxed_pen > 0.0 {
             cost += 1400.0 * max_relaxed_pen * max_relaxed_pen;
         }
@@ -2110,7 +2293,7 @@ impl Mppi3dController {
 
         if !ctx.reverse_yield {
             return terminal_normal_eval(
-                ctx, cost, esdf_soft_cost, x, y, cy, sy, last_s, last_tc, last_ts,
+                ctx, cost, esdf_soft_cost, unobs_cost, x, y, cy, sy, last_s, last_tc, last_ts,
                 min_clr, lat_sum, risk_top, escaped_margin,
             );
         }
@@ -2146,7 +2329,14 @@ impl Mppi3dController {
                     lane_pen += 6.5 * shortfall * shortfall;
                 }
             }
-            cost += lane_pen - (5.0 * retreat_m.min(0.95) + 3.5 * last_clr.min(0.28) + bay_pullout);
+            // Once safely tucked clear of the oncoming actor's lane on a wide shoulder, moderate
+            // further reverse reward so the robot holds cleanly instead of over-reversing.
+            let retreat_term = if !on_slope && lane_pen < 0.05 && last_signed_cross.abs() >= 0.55 && last_clr >= 0.04 {
+                2.5 * retreat_m.min(0.45)
+            } else {
+                5.0 * retreat_m.min(0.95)
+            };
+            cost += lane_pen - (retreat_term + 3.5 * last_clr.min(0.28) + bay_pullout);
         } else {
             cost -= 6.0 * retreat_m + 5.0 * last_clr.min(0.65);
         }
@@ -2164,6 +2354,7 @@ impl Mppi3dController {
             cost,
             esdf_soft_cost,
             cvar_cost: 0.0,
+            unobs_cost,
             pruned_by_cost: false,
             end_s: last_s,
             end_goal_dist: d_goal_end,

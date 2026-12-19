@@ -95,7 +95,7 @@ def _minimal_simulation(
     session = {
         "schema": "lingtu.sim.session.v1",
         "session_id": SESSION_ID,
-        "mujoco_version": "3.2.0",
+        "mujoco_version": "4.1.0",
         "seed": 0,
         "world": "test_world@1.0.0",
         "robots": ["test_robot@1.0.0"],

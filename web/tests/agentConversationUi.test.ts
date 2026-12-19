@@ -1166,3 +1166,16 @@ test('a specific find approval describes the reference and the visit', () => {
   assert.doesNotMatch(markup, /已找到/)
 })
 
+// Clean available=false stays compact when collapsed and shows neutral status without error banner when open.
+test('unconfigured agent stays quiet', () => {
+  const collapsed = html({ open: false, options: null, optionsUnavailable: true, optionsError: '', snapshot: null })
+  assert.match(collapsed, /data-compact="true"/)
+  assert.doesNotMatch(collapsed, /模型未连接|data-tone="error"|刷新模型连接/)
+
+  const opened = html({ open: true, options: null, optionsUnavailable: true, optionsError: '', snapshot: null })
+  assert.match(opened, /未配置模型/)
+  assert.match(opened, /data-tone="idle"/)
+  assert.doesNotMatch(opened, /模型未连接|data-tone="error"|刷新模型连接/)
+})
+
+

@@ -405,7 +405,7 @@ export function CurrentTaskCard({
           aria-label={text(locale, 'Continue navigation', '继续导航')}
           title={resumeAllowed
             ? text(locale, 'Continue navigation', '继续导航')
-            : resumeBlockedReason || text(locale, 'Resume is blocked by robot state', '机器人状态暂不支持继续导航')}
+            : resumeBlockedReason || text(locale, 'Resume blocked', '无法继续导航')}
         >
           {controlsPending ? <LoaderCircle size={18} className={styles.pendingIcon} aria-hidden="true" /> : <Play size={19} fill="currentColor" aria-hidden="true" />}
         </button>

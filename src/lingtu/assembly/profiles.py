@@ -40,6 +40,8 @@ class ModeSpec:
     teleop_local_planner: bool
     requires_map: bool
     map_save_allowed: bool
+    slam_mode_with_map: str | None = None
+    map_save_allowed_with_map: bool | None = None
 
 
 def load_profile(name: str, *, config_root: Path = _SYSTEM_CONFIG_ROOT) -> ProfileSpec:
@@ -85,6 +87,9 @@ def load_mode(name: str, *, config_root: Path = _SYSTEM_CONFIG_ROOT) -> ModeSpec
     if cached is not None and cached[0] == sig:
         return cached[1]
     data = load_yaml(path)
+    map_save_raw = data.get("map_save_allowed", data.get("map_save_allowed_live", False))
+    slam_with_map = data.get("slam_mode_with_map")
+    map_save_with_map = data.get("map_save_allowed_with_map")
     spec = ModeSpec(
         name=str(data["name"]),
         summary=str(data.get("summary") or ""),
@@ -93,7 +98,9 @@ def load_mode(name: str, *, config_root: Path = _SYSTEM_CONFIG_ROOT) -> ModeSpec
         nav_control_mode=str(data.get("control_mode") or data.get("nav_control_mode") or "teleop_avoid"),
         teleop_local_planner=bool(data.get("teleop_local_planner", True)),
         requires_map=bool(data.get("requires_map", False)),
-        map_save_allowed=bool(data.get("map_save_allowed", False)),
+        map_save_allowed=bool(map_save_raw),
+        slam_mode_with_map=str(slam_with_map) if slam_with_map is not None else None,
+        map_save_allowed_with_map=bool(map_save_with_map) if map_save_with_map is not None else None,
     )
     _MODE_CACHE[path] = (sig, spec)
     return spec

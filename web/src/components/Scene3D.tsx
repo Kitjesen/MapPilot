@@ -434,7 +434,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     hoverGoalRef, hoverCoordsRef, stairSelectionRef, mapEditPointerRef, goalHeadingPointerRef,
     pendingGoalRadiusRef, savedMapFlat,
     mapEdit, mapEditSourceBounds, stairTool, goalPickMode, mappingObservationVisible,
-    observationDisplayZ, robotZ, supportHeightM, pickingPlaneZ, mapFloors, pendingGoal, pendingGoalYaw, goalHeadingEditing,
+    observationDisplayZ, robotZ, robotValid, supportHeightM, pickingPlaneZ, mapFloors, pendingGoal, pendingGoalYaw, goalHeadingEditing,
     rulerMode, onRulerPoint, onPendingGoal, onDirectGoal, onRelocalize, onGoalHeadingChange, onGoalHeadingComplete,
     onMapEditBounds, onStairBounds, onStairPoint, onCanvasContextMenu,
   })
@@ -466,8 +466,8 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     focusFloor(z) {
       const camera = cameraRef.current, controls = controlsRef.current
       if (!camera || !controls || !Number.isFinite(z)) return
-      const shift = computeFloorExplodeOffset(z, mapFloorsRef.current, explodeGapRef.current)
-      const targetY = z + shift + 0.35
+      // Floor selection collapses exploded view; target unexploded elevation directly.
+      const targetY = z + 0.35
       const dy = targetY - controls.target.y
       const nextTarget = controls.target.clone()
       nextTarget.y = targetY
@@ -556,7 +556,8 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     },
     topView(height) {
       const { x, y, z } = robotPosRef.current
-      const shift = computeFloorExplodeOffset(z, mapFloorsRef.current, explodeGapRef.current)
+      const footOffset = supportHeightRef.current ?? nominalFootOffsetM(robotModelRef.current) ?? 0.39
+      const shift = computeFloorExplodeOffset(z - footOffset, mapFloorsRef.current, explodeGapRef.current)
       const [tx, ty, tz] = lingtuToThree([x, y, z + shift])
       let h = height
       if (h === undefined) {
@@ -585,7 +586,8 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     },
     resetCamera() {
       const { x, y, z } = robotPosRef.current
-      const shift = computeFloorExplodeOffset(z, mapFloorsRef.current, explodeGapRef.current)
+      const footOffset = supportHeightRef.current ?? nominalFootOffsetM(robotModelRef.current) ?? 0.39
+      const shift = computeFloorExplodeOffset(z - footOffset, mapFloorsRef.current, explodeGapRef.current)
       const [tx, ty, tz] = lingtuToThree([x, y, z + shift])
       const nextPos = new THREE.Vector3(tx - 2.8, ty + 2.3, tz + 3.4)
       const nextTarget = new THREE.Vector3(tx, ty, tz)
@@ -924,7 +926,8 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       if (flyMoving) lastActivityAtRef.current = frameNowMs
 
       if (pose) {
-        const explodeShift = computeFloorExplodeOffset(pose.z, mapFloorsRef.current, explodeGapRef.current)
+        const footOffset = supportHeightRef.current ?? nominalFootOffsetM(robotModelRef.current) ?? 0.39
+        const explodeShift = computeFloorExplodeOffset(pose.z - footOffset, mapFloorsRef.current, explodeGapRef.current)
         // Inline LingTu (x, y, z) -> Three.js (x, z, -y) to avoid per-frame array allocations.
         const position = posePosition.set(pose.x, pose.z + explodeShift, -pose.y)
         if (robot) {
@@ -942,8 +945,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
           }
           lastWheelPose = { x: pose.x, y: pose.y }
         }
-        const footOffset = supportHeightRef.current ?? nominalFootOffsetM(robotModelRef.current) ?? 0.39
-        robotPulseActive = robotFx.update(position.x, position.y - footOffset, position.z, robotVisibleNow, frameNowMs)
+        robotPulseActive = robotFx.update(position.x, position.y - footOffset, position.z, robotVisibleNow, frameNowMs, pose.yaw)
         if (cameraViewModeRef.current === 'chase' && !flyMoving && !stairToolRef.current && !mapEditRef.current && !goalHeadingPointerRef.current) {
           chaseMoving = stepChaseCamera(chaseCamRef.current, camera, controls.target, position, pose.yaw, dtSec)
           followAnchorRef.current = position.clone()
@@ -970,6 +972,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
           }
         }
       } else {
+        lastWheelPose = null
         followAnchorRef.current = null
         chaseCamRef.current.initialized = false
         robotFx.update(0, 0, 0, false, frameNowMs)
@@ -1132,6 +1135,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       activeGoalSpecRef.current = null
       structuralMeshRef.current?.dispose(scene)
       structuralMeshRef.current = null
+      structuralMeshRootRef.current = null
       splatLayerRef.current?.dispose(scene)
       splatLayerRef.current = null
       disposeGroupedMesh(scene, mappingObservationRef.current)
@@ -1144,6 +1148,16 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       sgTexturesRef.current = []
       sgGroupRef.current = null
       for (const child of [...scene.children]) removeFrom(scene, child)
+      savedMapRef.current = null
+      liveCloudRef.current = null
+      scanCloudRef.current = null
+      trailLineRef.current = null
+      goalRef.current = null
+      noGoRef.current = null
+      robotRef.current = null
+      floorRef.current = null
+      gridRef.current = null
+      pendingGoalArrowRef.current = null
       renderer.dispose()
       if (mount.contains(renderer.domElement)) mount.removeChild(renderer.domElement)
     }
@@ -1182,7 +1196,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     if (!scene || !rulerPoints || rulerPoints.length === 0) return
     const layer = createSpatialRulerLayer(rulerPoints, {
       floors: mapFloors,
-      explodeGap: explodeGapRef.current,
+      explodeGap: explodedView && !editingMap && (mapFloors?.length ?? 0) >= 2 ? DEFAULT_EXPLODE_GAP_M : 0,
       darkTheme,
     })
     if (!layer) return
@@ -1193,7 +1207,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       layer.textures.forEach(t => t.dispose())
       markActivity()
     }
-  }, [rulerPoints, mapFloors, explodedView, darkTheme])
+  }, [rulerPoints, mapFloors, explodedView, editingMap, darkTheme])
   useEffect(() => { layersPathRef.current = layers.path }, [layers.path])
   useEffect(() => { showLocalPathRef.current = showLocalPath }, [showLocalPath])
   useEffect(() => { nativeLocalPathActiveRef.current = nativeLocalPathActive }, [nativeLocalPathActive])
@@ -1278,11 +1292,14 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     const wasHidden = prevLayer ? !prevLayer.visible : true
     scanCloudRef.current = upsertLiveCloudLayer(scene, prevLayer, activeScan, pointSize, {
       color: darkTheme ? LIVE_SCAN_COLOR_DARK : LIVE_SCAN_COLOR_LIGHT,
-      opacity: darkTheme ? 0.84 : 0.82,
-      pointSizeScale: 0.85,
-      renderOrder: 12,
+      opacity: darkTheme ? 0.72 : 0.74,
+      pointSizeScale: 0.72,
+      renderOrder: 10,
       vertexColors: false,
+      transparent: true,
+      depthWrite: false,
     })
+    if (scanCloudRef.current) (scanCloudRef.current.material as THREE.PointsMaterial).toneMapped = false
     const sig = `${scanCloudSignature(activeScan)}|${pointSize}|${darkTheme ? 1 : 0}`
     if (wasHidden || sig !== lastScanSigRef.current) {
       lastScanSigRef.current = sig
@@ -1314,14 +1331,18 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       const wasHidden = prevLayer ? !prevLayer.visible : true
       scanCloudRef.current = upsertLiveCloudLayer(scene, prevLayer, nextScan, pointSizeRef.current, {
         color: meta.darkTheme ? LIVE_SCAN_COLOR_DARK : LIVE_SCAN_COLOR_LIGHT,
-        opacity: meta.darkTheme ? 0.84 : 0.82,
-        pointSizeScale: 0.85,
-        renderOrder: 12,
+        opacity: meta.darkTheme ? 0.72 : 0.74,
+        pointSizeScale: 0.72,
+        renderOrder: 10,
         vertexColors: false,
+        transparent: true,
+        depthWrite: false,
       })
+      if (scanCloudRef.current) (scanCloudRef.current.material as THREE.PointsMaterial).toneMapped = false
       if (scanCloudRef.current && scanCloudRef.current !== prevLayer) {
         const height = cloudHeightRef.current
         updateCloudHeightRange(scanCloudRef.current, height.current.minZ, height.current.maxZ, height.style)
+        setCloudFloorExplode(scanCloudRef.current.material as THREE.Material, mapFloorsRef.current, explodeGapRef.current, 1)
       }
       const sig = `${scanCloudSignature(nextScan)}|${pointSizeRef.current}|${meta.darkTheme ? 1 : 0}`
       if (wasHidden || sig !== lastScanSigRef.current) {
@@ -1434,7 +1455,8 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     let disposed = false
     if (go2) void go2.ready.then(() => {
       if (disposed) return
-      if (placeholder) {
+      const failed = go2.userData.loadState === 'error'
+      if (placeholder && !failed) {
         go2.remove(placeholder)
         placeholder.traverse(child => {
           const mesh = child as THREE.Mesh
@@ -1443,7 +1465,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
         })
         placeholder = null
       }
-      if (status) status.textContent = go2.userData.loadState === 'error' ? 'Go2 模型加载失败' : ''
+      if (status) status.textContent = failed ? 'Go2 模型加载失败' : ''
       markActivity()
     })
     robot.visible = false
@@ -1476,6 +1498,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     }
     if (gridRef.current) gridRef.current.position.y = z - .012
     if (floorRef.current) floorRef.current.position.y = z - .012
+    markActivity()
   }, [activeFloorZ, mappingObservationVisible, observationDisplayZ, robotZ, robotModel, robotValid, supportHeightM])
 
   useEffect(() => {
@@ -1578,14 +1601,33 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     const displayZ = pendingGoal.z !== undefined
       ? (supportOffset > 0 ? pendingGoal.z - supportOffset + 0.02 : pendingGoal.z + 0.05)
       : underlayDisplayZ !== undefined ? underlayDisplayZ + 0.012 : 0.05
+    const explodeGap = typeof explodedView !== 'undefined' && explodedView ? DEFAULT_EXPLODE_GAP_M : 0
     const explodeShift = typeof computeFloorExplodeOffset === 'function' && typeof mapFloors !== 'undefined'
-      ? computeFloorExplodeOffset(displayZ, mapFloors, explodedView ? DEFAULT_EXPLODE_GAP_M : 0)
+      ? computeFloorExplodeOffset(displayZ, mapFloors, explodeGap)
       : 0
     marker.position.set(...lingtuToThree([pendingGoal.x, pendingGoal.y, displayZ + explodeShift]))
-    const localGround = typeof queryLocalGroundZ === 'function' && typeof savedMapRef !== 'undefined'
-      ? queryLocalGroundZ(savedMapRef.current, pendingGoal.x, pendingGoal.y, displayZ)
+    const activeCloud = (typeof savedMapRef !== 'undefined' && savedMapRef.current?.visible)
+      ? savedMapRef.current
+      : (typeof liveCloudRef !== 'undefined' ? liveCloudRef.current : null)
+    const localGround = typeof queryLocalGroundZ === 'function' && activeCloud
+      ? queryLocalGroundZ(activeCloud, pendingGoal.x, pendingGoal.y, displayZ)
       : null
-    const referenceFloorY = (localGround ?? (supportOffset > 0 ? displayZ : (gridRef.current?.position.y ?? 0))) + explodeShift
+    let fallbackFloorZ: number | null = null
+    if (localGround === null && typeof mapFloors !== 'undefined' && Array.isArray(mapFloors)) {
+      for (const floor of mapFloors) {
+        if (floor.z <= displayZ + 0.15 && (fallbackFloorZ === null || floor.z > fallbackFloorZ)) {
+          fallbackFloorZ = floor.z
+        }
+      }
+    }
+    const gridY = gridRef.current?.position.y
+    const referenceGroundZ = localGround
+      ?? fallbackFloorZ
+      ?? (typeof gridY === 'number' && Number.isFinite(gridY) ? gridY : displayZ)
+    const groundExplode = typeof computeFloorExplodeOffset === 'function' && typeof mapFloors !== 'undefined'
+      ? computeFloorExplodeOffset(referenceGroundZ, mapFloors, explodeGap)
+      : 0
+    const referenceFloorY = referenceGroundZ + groundExplode
     const { arrow, visual } = attachOrbitGoalMarker(marker, {
       status: pendingGoalStatus,
       toleranceRadius: pendingGoalRadius,
@@ -1637,7 +1679,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     arrow.visible = pendingGoalYaw !== undefined
     if (pendingGoalYaw !== undefined) arrow.setDirection(new THREE.Vector3(Math.cos(pendingGoalYaw), 0, -Math.sin(pendingGoalYaw)))
     markActivity()
-  }, [pendingGoalYaw, pendingGoal, pendingGoalLabel, plannedGoal, underlayDisplayZ, pendingGoalStatus, pendingGoalRadius])
+  }, [pendingGoalYaw, pendingGoal, pendingGoalLabel, plannedGoal, underlayDisplayZ, pendingGoalStatus, pendingGoalRadius, supportHeightM, mapFloors, explodedView])
 
   useEffect(() => {
     const scene = sceneRef.current
@@ -1646,12 +1688,14 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       supportHeightM,
       cloudMinZ,
       cloudMaxZ,
-      groundAt: (x, y, nearZ) => queryLocalGroundZ(savedMapRef.current, x, y, nearZ),
+      mapFloors,
+      explodeGap: explodedView && !editingMap && (mapFloors?.length ?? 0) >= 2 ? DEFAULT_EXPLODE_GAP_M : 0,
+      groundAt: (x, y, nearZ) => queryLocalGroundZ(savedMapRef.current?.visible ? savedMapRef.current : liveCloudRef.current, x, y, nearZ),
     })
     scene.add(group)
     markActivity()
     return () => { removeFrom(scene, group); textures.forEach(texture => texture.dispose()); markActivity() }
-  }, [routeDraftPoints, supportHeightM, cloudMinZ, cloudMaxZ])
+  }, [routeDraftPoints, supportHeightM, cloudMinZ, cloudMaxZ, mapFloors, explodedView, editingMap])
 
   useEffect(() => {
     const ribbon = previewRibbonRef.current
@@ -1900,7 +1944,10 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     const scene = sceneRef.current
     if (!scene) return
     if (savedMapRef.current) {
-      if (displayMapFlat && updateSavedMapLayer(savedMapRef.current, displayMapFlat, SAVED_MAP_Z_FLOOR, SAVED_MAP_Z_CEIL)) return
+      if (displayMapFlat && updateSavedMapLayer(savedMapRef.current, displayMapFlat, SAVED_MAP_Z_FLOOR, SAVED_MAP_Z_CEIL)) {
+        markActivity()
+        return
+      }
       scene.remove(savedMapRef.current)
       savedMapRef.current.geometry.dispose()
         ; (savedMapRef.current.material as THREE.Material).dispose()

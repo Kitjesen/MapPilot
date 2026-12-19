@@ -13,18 +13,20 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lingtu_explore_core_rs::{
-    DirectedTarget, ExploreDecision, ExploreInput, ExploreMapIdentity, LtExplorePose2D,
-    LtExploreTareConfig, TarePolicy,
+    cell_to_world, max_3d_segment_path_m, world_to_cell, DirectedTarget, ExploreDecision,
+    ExploreInput, ExploreMapIdentity, LtExplorePose2D, LtExplorePose3D, LtExploreTareConfig,
+    SurfaceNode3D, TarePolicy, CELL_FREE, CELL_UNKNOWN,
 };
 use lingtu_nav_rt::navd::now_boottime_ns;
+use lingtu_nav_rt::traversability::RigidTransform;
 use lingtu_nav_rt::explore::{
-    canonical_snapshot_binding, extract_map_odom_tf, goal_state_name, is_known_goal_state,
-    is_terminal_segment_state, load_saved_coverage_grid, map_pose_from_odometry,
-    parse_exploration_snapshot, same_map_epoch, stamp_fresh, stamp_seconds, ControlInput,
-    DirectedIntentStore, ExplorationSnapshot, ExploreControl, GoalCommandDeadline, GoalCommandLane,
-    GoalCommandWrite, InputGateConfig, OwnedGrid2D, Rigid2D, Route, RunBinding, RunEventOutbox,
-    RunLifecycle, SegmentBinding, SegmentReplanBarrier, MAX_DIRECTED_TTL_S, MOTION_STOP_RESERVE,
-    SEGMENT_CMD_CANCEL, SEGMENT_CMD_EXECUTE,
+    canonical_snapshot_binding, goal_state_name, is_known_goal_state, is_terminal_segment_state,
+    load_saved_coverage_grid, parse_exploration_snapshot, same_map_epoch, stamp_fresh,
+    stamp_seconds, ControlInput, DirectedIntentStore, ExplorationSnapshot, ExploreControl,
+    GoalCommandDeadline, GoalCommandLane, GoalCommandWrite, InputGateConfig, OwnedGrid2D, Route,
+    RunBinding, RunEventOutbox, RunLifecycle, SegmentBinding, SegmentReplanBarrier,
+    MAX_DIRECTED_TTL_S, MOTION_STOP_RESERVE, SEGMENT_CMD_CANCEL, SEGMENT_CMD_EXECUTE,
+    SEGMENT_STATE_CANCELLED, SEGMENT_STATE_FAILED, SEGMENT_STATE_REACHED,
 };
 use lingtu_zenoh_bus::generated::{enums, messages as msg, topics};
 use lingtu_zenoh_bus::BusSession;
@@ -88,10 +90,12 @@ struct Config {
     command_retry_s: f64,
     arrival_tolerance_m: f64,
     goal_timeout_s: f64,
+    replan_period_s: f64,
     status_period_s: f64,
     control_max_age_s: f64,
     command_timeout_ms: u64,
     directed_target_max_ttl_s: f64,
+    segment_max_distance_m: f64,
     status_file: Option<PathBuf>,
     stop_file: Option<PathBuf>,
     product: String,
@@ -115,10 +119,12 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
         command_retry_s: 0.5,
         arrival_tolerance_m: 0.6,
         goal_timeout_s: 60.0,
+        replan_period_s: 1.5,
         status_period_s: 1.0,
         control_max_age_s: 10.0,
         command_timeout_ms: 5000,
         directed_target_max_ttl_s: 300.0,
+        segment_max_distance_m: 12.0,
         status_file: {
             let s = env_str("LINGTU_EXPLORE_STATUS_FILE");
             if !s.is_empty() {
@@ -193,15 +199,26 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
             .map(Some)
             .map_err(|_| format!("invalid {name}"))
     };
+    let env_u8 = |name: &str| -> Result<Option<u8>, String> {
+        let s = env_str(name);
+        if s.is_empty() {
+            return Ok(None);
+        }
+        s.parse::<u8>()
+            .map(Some)
+            .map_err(|_| format!("invalid {name}"))
+    };
 
     if let Some(v) = env_f64("LINGTU_EXPLORE_TICK_HZ")? { cfg.tick_hz = v; }
     if let Some(v) = env_f64("LINGTU_EXPLORE_COMMAND_RETRY_S")? { cfg.command_retry_s = v; }
     if let Some(v) = env_f64("LINGTU_EXPLORE_ARRIVAL_TOLERANCE_M")? { cfg.arrival_tolerance_m = v; }
     if let Some(v) = env_f64("LINGTU_EXPLORE_GOAL_TIMEOUT_S")? { cfg.goal_timeout_s = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_REPLAN_PERIOD_S")? { cfg.replan_period_s = v; }
     if let Some(v) = env_f64("LINGTU_EXPLORE_STATUS_PERIOD_S")? { cfg.status_period_s = v; }
     if let Some(v) = env_f64("LINGTU_EXPLORE_CONTROL_MAX_AGE_S")? { cfg.control_max_age_s = v; }
     if let Some(v) = env_u64("LINGTU_EXPLORE_COMMAND_TIMEOUT_MS")? { cfg.command_timeout_ms = v; }
     if let Some(v) = env_f64("LINGTU_EXPLORE_DIRECTED_TARGET_MAX_TTL_S")? { cfg.directed_target_max_ttl_s = v; }
+    if let Some(v) = env_f64("LINGTU_NAV_SEGMENT_MAX_DISTANCE_M")? { cfg.segment_max_distance_m = v; }
     if let Some(v) = env_f64("LINGTU_EXPLORE_DIRECTED_PROGRESS_WEIGHT")? { cfg.policy.directed_progress_weight = v; }
     if let Some(v) = env_f64("LINGTU_EXPLORE_ODOM_MAX_AGE_S")? { cfg.input_gate.odometry_max_age_s = v; }
     if let Some(v) = env_f64("LINGTU_EXPLORE_SNAPSHOT_MAX_AGE_S")? { cfg.input_gate.snapshot_max_age_s = v; }
@@ -239,6 +256,12 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
     if !rh_env.is_empty() {
         cfg.policy.return_home_when_done = u8::from(parse_bool(&rh_env)?);
     }
+    if let Some(v) = env_u8("LINGTU_EXPLORE_SURFACE_RISK_LIMIT")? { cfg.policy.surface_risk_limit = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_SURFACE_MAX_STEP_M")? { cfg.policy.surface_max_step_m = v; }
+    let sff_env = env_str("LINGTU_EXPLORE_SAME_FLOOR_FIRST");
+    if !sff_env.is_empty() {
+        cfg.policy.same_floor_first = u8::from(parse_bool(&sff_env)?);
+    }
 
     let mut i = 0usize;
     while i < args.len() {
@@ -267,6 +290,7 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
             "--command-retry-s" => cfg.command_retry_s = next(&mut i)?.parse().map_err(|_| "invalid --command-retry-s")?,
             "--arrival-tolerance" => cfg.arrival_tolerance_m = next(&mut i)?.parse().map_err(|_| "invalid --arrival-tolerance")?,
             "--goal-timeout" => cfg.goal_timeout_s = next(&mut i)?.parse().map_err(|_| "invalid --goal-timeout")?,
+            "--replan-period" => cfg.replan_period_s = next(&mut i)?.parse().map_err(|_| "invalid --replan-period")?,
             "--status-period" => cfg.status_period_s = next(&mut i)?.parse().map_err(|_| "invalid --status-period")?,
             "--status-file" => cfg.status_file = Some(PathBuf::from(next(&mut i)?)),
             "--stop-file" => cfg.stop_file = Some(PathBuf::from(next(&mut i)?)),
@@ -308,6 +332,10 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
             "--max-keypose-neighbor-links" => cfg.policy.max_keypose_neighbor_links = next(&mut i)?.parse().map_err(|_| "invalid --max-keypose-neighbor-links")?,
             "--max-route-targets" => cfg.policy.max_route_targets = next(&mut i)?.parse().map_err(|_| "invalid --max-route-targets")?,
             "--return-home" => cfg.policy.return_home_when_done = u8::from(parse_bool(&next(&mut i)?)?),
+            "--same-floor-first" => cfg.policy.same_floor_first = u8::from(parse_bool(&next(&mut i)?)?),
+            "--surface-risk-limit" => cfg.policy.surface_risk_limit = next(&mut i)?.parse().map_err(|_| "invalid --surface-risk-limit")?,
+            "--surface-max-step-m" => cfg.policy.surface_max_step_m = next(&mut i)?.parse().map_err(|_| "invalid --surface-max-step-m")?,
+            "--segment-max-distance" => cfg.segment_max_distance_m = next(&mut i)?.parse().map_err(|_| "invalid --segment-max-distance")?,
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -317,11 +345,15 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
         cfg.product_session_id = "persistent".into();
     }
     if cfg.tick_hz <= 0.0 || cfg.command_retry_s <= 0.0 || cfg.arrival_tolerance_m <= 0.0
-        || cfg.goal_timeout_s <= 0.0 || cfg.status_period_s <= 0.0
+        || cfg.goal_timeout_s <= 0.0 || !cfg.replan_period_s.is_finite() || cfg.replan_period_s < 0.0
+        || cfg.status_period_s <= 0.0
+        || !cfg.segment_max_distance_m.is_finite()
+        || !(0.25..=50.0).contains(&cfg.segment_max_distance_m)
         || cfg.directed_target_max_ttl_s <= 0.0 || cfg.directed_target_max_ttl_s > MAX_DIRECTED_TTL_S
     {
         return Err("explore timing/tolerance arguments must be valid positive numbers".into());
     }
+    cfg.policy.segment_max_distance_m = cfg.segment_max_distance_m;
     if cfg.route == Route::Map {
         if cfg.occupancy_path.is_none() || cfg.expected_map_id.is_empty() || cfg.expected_map_content_epoch <= 0 {
             return Err("map route requires EXPLORE_OCCUPANCY_PATH, LINGTU_MAP_ID, LINGTU_MAP_CONTENT_EPOCH".into());
@@ -364,6 +396,8 @@ struct PendingGoal {
 struct PendingSegment {
     target: LtExplorePose2D,
     target_z: f64,
+    selected_target: LtExplorePose3D,
+    far_target: Option<LtExplorePose3D>,
     map: ExploreMapIdentity,
     binding: SegmentBinding,
     phase: SegmentPhase,
@@ -408,6 +442,7 @@ struct Counters {
     segment_ack_messages: u64,
     segment_status_messages: u64,
     segment_terminals: u64,
+    rolling_replans: u64,
 }
 
 fn is_estop_reason(reason: &str) -> bool {
@@ -415,6 +450,187 @@ fn is_estop_reason(reason: &str) -> bool {
         reason.trim().to_ascii_lowercase().as_str(),
         "estop" | "estop_active" | "estop_latched"
     )
+}
+
+fn pose3d(p: LtExplorePose2D, z: f64) -> LtExplorePose3D {
+    LtExplorePose3D {
+        x: p.x,
+        y: p.y,
+        z,
+        yaw: p.yaw,
+    }
+}
+
+fn is_permanent_segment_failure(reason: &str) -> bool {
+    reason.contains("target_not_traversable")
+        || reason.contains("unreachable")
+        || reason.contains("geofence")
+        || reason.contains("outside")
+}
+
+fn is_over_length_segment_failure(reason: &str) -> bool {
+    reason.contains("exceeds_max_distance")
+        || reason.contains("distance_exceeds_max")
+        || reason.contains("exceeds_max_waypoints")
+}
+
+// Permanent failures blacklist immediately; transient runtime blocks/no_path/over-length
+// require 3 strikes near the same 3D target so a single turn-in stall at a stair entry does
+// not abandon an upper floor. When a stepped-short intermediate target reaches 3 strikes,
+// blacklist both the intermediate node and its original far target to break retry loops.
+fn record_segment_failure(
+    failed_targets: &mut Vec<(LtExplorePose3D, u8)>,
+    failed_blacklisted: &mut Vec<LtExplorePose3D>,
+    target: LtExplorePose3D,
+    far_target: Option<LtExplorePose3D>,
+    reason: &str,
+) -> bool {
+    let mut blacklist = || {
+        failed_blacklisted.push(target);
+        if let Some(far) = far_target {
+            if (far.x - target.x).hypot(far.y - target.y) > 0.25
+                || (far.z - target.z).abs() > 0.25
+            {
+                failed_blacklisted.push(far);
+            }
+        }
+    };
+    if is_permanent_segment_failure(reason) {
+        blacklist();
+        return true;
+    }
+    if !(reason.contains("blocked")
+        || reason.contains("no_path")
+        || is_over_length_segment_failure(reason))
+    {
+        return false;
+    }
+    if let Some(pos) = failed_targets.iter().position(|(p, _)| {
+        (p.x - target.x).hypot(p.y - target.y) <= 0.8 && (p.z - target.z).abs() <= 0.5
+    }) {
+        failed_targets[pos].1 = failed_targets[pos].1.saturating_add(1);
+        if failed_targets[pos].1 >= 3 {
+            failed_targets.remove(pos);
+            blacklist();
+            return true;
+        }
+        return false;
+    }
+    if failed_targets.len() >= 64 {
+        failed_targets.remove(0);
+    }
+    failed_targets.push((target, 1));
+    false
+}
+
+fn handle_segment_failure(
+    policy: &mut TarePolicy,
+    failed_targets: &mut Vec<(LtExplorePose3D, u8)>,
+    failed_blacklisted: &mut Vec<LtExplorePose3D>,
+    seg: &PendingSegment,
+    reason: &str,
+) -> bool {
+    let target = pose3d(seg.target, seg.target_z);
+    let blacklisted = record_segment_failure(
+        failed_targets,
+        failed_blacklisted,
+        target,
+        seg.far_target,
+        reason,
+    );
+    if !blacklisted {
+        policy.remove_selected_goal(seg.selected_target);
+        if is_over_length_segment_failure(reason) {
+            policy.shrink_segment_budget();
+        }
+    } else if failed_blacklisted.len() > 4096 {
+        failed_blacklisted.drain(0..2048);
+    }
+    blacklisted
+}
+
+#[inline]
+fn segment_clamp_m(segment_max_distance_m: f64) -> f64 {
+    let budget = segment_max_distance_m.clamp(0.25, 50.0);
+    let path_cap = max_3d_segment_path_m(budget).clamp(0.20, budget);
+    (budget - 0.5).clamp(path_cap, budget)
+}
+
+// Keep live rolling-segment targets within navd's max_distance_m contract (default 12 m)
+// in 3D when surfaces are present (preserving elevation) or along 2D free cells otherwise.
+fn clamp_segment_target(
+    grid: &OwnedGrid2D,
+    surfaces: &[SurfaceNode3D],
+    robot: LtExplorePose2D,
+    robot_z: f64,
+    target: LtExplorePose2D,
+    target_z: f64,
+    max_dist_m: f64,
+    surface_risk_limit: u8,
+) -> (LtExplorePose2D, f64) {
+    let dx = target.x - robot.x;
+    let dy = target.y - robot.y;
+    let dz = if surfaces.is_empty() { 0.0 } else { target_z - robot_z };
+    let dist = dx.hypot(dy).hypot(dz);
+    if !dist.is_finite() || dist <= max_dist_m || max_dist_m <= 0.0 {
+        return (target, target_z);
+    }
+    let view = grid.view();
+    if !surfaces.is_empty() {
+        let frac = max_dist_m / dist;
+        let aim_x = robot.x + dx * frac;
+        let aim_y = robot.y + dy * frac;
+        let aim_z = robot_z + dz * frac;
+        let min_step = 0.5_f64.min(max_dist_m * 0.5);
+        let mut best: Option<(f64, LtExplorePose2D, f64)> = None;
+        for n in surfaces {
+            if n.terrain_cost > surface_risk_limit || !n.z_m.is_finite() {
+                continue;
+            }
+            let (wx, wy) = cell_to_world(&view, n.row, n.col);
+            let wz = f64::from(n.z_m);
+            let d_rob = (wx - robot.x).hypot(wy - robot.y).hypot(wz - robot_z);
+            if d_rob > max_dist_m || d_rob < min_step {
+                continue;
+            }
+            let d_aim = (wx - aim_x).hypot(wy - aim_y).hypot(wz - aim_z);
+            if best.is_none_or(|b| d_aim < b.0) {
+                best = Some((
+                    d_aim,
+                    LtExplorePose2D {
+                        x: wx,
+                        y: wy,
+                        yaw: (target.y - wy).atan2(target.x - wx),
+                    },
+                    wz,
+                ));
+            }
+        }
+        if let Some((_, p, z)) = best {
+            return (p, z);
+        }
+    }
+    let step = view.resolution.min(max_dist_m * 0.5).max(0.05);
+    let mut d = max_dist_m;
+    while d >= step {
+        let frac = d / dist;
+        let cx = robot.x + dx * frac;
+        let cy = robot.y + dy * frac;
+        if let Some(cell) = world_to_cell(&view, cx, cy) {
+            if view.at(cell.row, cell.col) == CELL_FREE {
+                return (
+                    LtExplorePose2D {
+                        x: cx,
+                        y: cy,
+                        yaw: dy.atan2(dx),
+                    },
+                    robot_z + dz * frac,
+                );
+            }
+        }
+        d -= step;
+    }
+    (target, target_z)
 }
 
 fn terminate_on_estop(
@@ -448,7 +664,7 @@ fn terminate_on_estop(
 fn apply_segment_timeout(
     seg: &mut PendingSegment,
     snapshot_id: Option<&ExploreMapIdentity>,
-    visited: &mut Vec<LtExplorePose2D>,
+    failed_blacklisted: &mut Vec<LtExplorePose3D>,
     counters: &mut Counters,
     lifecycle: &mut RunLifecycle,
     outbox: &mut RunEventOutbox,
@@ -467,9 +683,12 @@ fn apply_segment_timeout(
             // Execution timeout abandons only this frontier segment so exploration
             // advances after navd confirms cancel, matching Route::Map goal timeouts.
             if snapshot_id.is_some_and(|id| same_map_epoch(&seg.map, id)) {
-                visited.push(seg.target);
-                if visited.len() > 4096 {
-                    visited.drain(0..2048);
+                failed_blacklisted.push(pose3d(seg.target, seg.target_z));
+                if let Some(far) = seg.far_target {
+                    failed_blacklisted.push(far);
+                }
+                if failed_blacklisted.len() > 4096 {
+                    failed_blacklisted.drain(0..2048);
                 }
             }
             counters.goals_timed_out += 1;
@@ -506,7 +725,7 @@ fn apply_goal_rejection(
     outbox: &mut RunEventOutbox,
     control: &mut ExploreControl,
     directed: &mut DirectedIntentStore,
-    visited: &mut Vec<LtExplorePose2D>,
+    failed_blacklisted: &mut Vec<LtExplorePose3D>,
     queued: &mut Option<QueuedGoal>,
     last_rejected_goal: &mut Option<(LtExplorePose2D, u32)>,
     last_decision: &mut ExploreDecision,
@@ -544,7 +763,10 @@ fn apply_goal_rejection(
         _ => 1,
     };
     if permanent_reject || retries >= 2 {
-        visited.push(rej.target);
+        failed_blacklisted.push(pose3d(rej.target, 0.0));
+        if failed_blacklisted.len() > 4096 {
+            failed_blacklisted.drain(0..2048);
+        }
         *last_rejected_goal = None;
         *last_decision = ExploreDecision::default();
     } else {
@@ -552,6 +774,76 @@ fn apply_goal_rejection(
         *queued = Some(rej);
     }
     *next_goal_dispatch_s = mono_s + command_retry_s;
+}
+
+fn target_has_nearby_unknown(grid: &OwnedGrid2D, target: LtExplorePose2D, radius_m: f64) -> bool {
+    let view = grid.view();
+    let Some(center) = world_to_cell(&view, target.x, target.y) else {
+        return false;
+    };
+    let r_cells = (radius_m / view.resolution).ceil().max(1.0) as i32;
+    let r_sq = radius_m * radius_m;
+    let r0 = (center.row - r_cells).max(0);
+    let r1 = (center.row + r_cells).min(view.height - 1);
+    let c0 = (center.col - r_cells).max(0);
+    let c1 = (center.col + r_cells).min(view.width - 1);
+    for row in r0..=r1 {
+        for col in c0..=c1 {
+            if view.at(row, col) != CELL_UNKNOWN {
+                continue;
+            }
+            let (wx, wy) = cell_to_world(&view, row, col);
+            let dx = wx - target.x;
+            let dy = wy - target.y;
+            if dx * dx + dy * dy <= r_sq {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Trigger receding-horizon rolling handoff only when approaching the current target
+// or when the frontier around it has already been mapped, avoiding mid-corridor thrashing.
+fn should_replan_live_segment(
+    grid: &OwnedGrid2D,
+    surfaces: &[lingtu_explore_core_rs::SurfaceNode3D],
+    robot_pose: LtExplorePose2D,
+    robot_z: f64,
+    seg_target: LtExplorePose2D,
+    seg_target_z: f64,
+    arrival_tolerance_m: f64,
+    sensor_range_m: f64,
+    surface_risk_limit: u8,
+) -> bool {
+    let dist_to_target = (seg_target.x - robot_pose.x)
+        .hypot(seg_target.y - robot_pose.y)
+        .hypot(seg_target_z - robot_z);
+    let pre_arrival_m = (arrival_tolerance_m * 2.5).max(1.5);
+    if dist_to_target <= pre_arrival_m {
+        return true;
+    }
+    let check_r = (sensor_range_m * 0.6).max(1.0);
+    if !surfaces.is_empty() {
+        let r_sq = check_r * check_r;
+        let has_3d_fr = surfaces.iter().any(|n| {
+            if n.terrain_cost > surface_risk_limit
+                || (n.flags & lingtu_explore_core_rs::SURFACE_FLAG_FRONTIER) == 0
+            {
+                return false;
+            }
+            if (f64::from(n.z_m) - seg_target_z).abs() > lingtu_explore_core_rs::SAME_FLOOR_DZ_M {
+                return false;
+            }
+            let wx = grid.origin_x + (n.col as f64 + 0.5) * grid.resolution;
+            let wy = grid.origin_y + (n.row as f64 + 0.5) * grid.resolution;
+            let dx = wx - seg_target.x;
+            let dy = wy - seg_target.y;
+            dx * dx + dy * dy <= r_sq
+        });
+        return !has_3d_fr;
+    }
+    !target_has_nearby_unknown(grid, seg_target, check_r)
 }
 
 fn write_status_file(path: &Path, body: &serde_json::Value) {
@@ -603,8 +895,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
     let mut control = ExploreControl::new(256);
     let mut directed = DirectedIntentStore::default();
 
-    let mut map_odom: Option<Rigid2D> = None;
-    let mut map_odom_z = 0.0_f64;
+    let mut map_odom: Option<RigidTransform> = None;
     let mut map_odom_recv_s = -1.0_f64;
     let mut robot: Option<(LtExplorePose2D, f64)> = None;
     let mut robot_z = 0.0_f64;
@@ -613,10 +904,14 @@ fn run(mut cfg: Config) -> Result<(), String> {
     let mut snapshot_recv_s = -1.0_f64;
     let mut pending: Option<PendingGoal> = None;
     let mut pending_seg: Option<PendingSegment> = None;
+    let mut handoff_seg: Option<PendingSegment> = None;
+    let mut alt_cancel_req_id: Option<String> = None;
     let mut seg_barrier: Option<SegmentReplanBarrier> = None;
     let mut queued: Option<QueuedGoal> = None;
     let mut cancel_reason: Option<String> = None;
-    let mut visited: Vec<LtExplorePose2D> = Vec::new();
+    let mut visited: Vec<LtExplorePose3D> = Vec::new();
+    let mut failed_blacklisted: Vec<LtExplorePose3D> = Vec::new();
+    let mut failed_targets: Vec<(LtExplorePose3D, u8)> = Vec::new();
     let mut last_decision = ExploreDecision::default();
     let mut counters = Counters::default();
     let mut last_reason = String::from("waiting_for_start");
@@ -627,6 +922,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
     let mut goal_seq = 0u64;
     let mut seg_seq = 0u64;
     let mut last_seg_attempt_s = -1.0_f64;
+    let mut last_replan_check_s = -1.0_f64;
     let mut next_goal_dispatch_s = 0.0_f64;
     let mut next_status_s = 0.0_f64;
     let period = Duration::from_secs_f64((1.0 / cfg.tick_hz).max(0.01));
@@ -676,9 +972,6 @@ fn run(mut cfg: Config) -> Result<(), String> {
             req.goal.position.x = w.target.x;
             req.goal.position.y = w.target.y;
             req.goal.position.z = if goal_z.is_finite() { goal_z } else { 0.0 };
-            let half = w.target.yaw * 0.5;
-            req.goal.orientation.z = half.sin();
-            req.goal.orientation.w = half.cos();
         }
         cmd_req_pub.publish(&req).is_ok()
     };
@@ -707,30 +1000,55 @@ fn run(mut cfg: Config) -> Result<(), String> {
         for sub in [&tf_sub, &tf_static_sub] {
             while let Ok(Some((tf, _))) = sub.take() {
                 counters.tf_messages += 1;
-                if let Some(t) = extract_map_odom_tf(&tf) {
+                if let Some(t) = RigidTransform::from_tf_map_odom(&tf) {
                     map_odom = Some(t);
-                    if let Some(tr) = tf
-                        .transforms
-                        .iter()
-                        .find(|tr| tr.header.frame_id == "map" && tr.child_frame_id == "odom")
-                    {
-                        if tr.transform.translation.z.is_finite() {
-                            map_odom_z = tr.transform.translation.z;
-                        }
-                    }
                     map_odom_recv_s = mono_s;
                 }
             }
         }
         while let Ok(Some((odom, _))) = odom_sub.take() {
             counters.odometry_messages += 1;
-            match map_pose_from_odometry(&odom, mono_s, map_odom, map_odom_recv_s, mono_s, &cfg.input_gate) {
-                Ok(p) => {
-                    robot = Some(p);
-                    let oz = odom.pose.pose.position.z;
-                    if oz.is_finite() {
-                        robot_z = if odom.header.frame_id == "map" { oz } else { map_odom_z + oz };
+            let frame = odom.header.frame_id.as_str();
+            let parsed = if frame != "map" && frame != "odom" {
+                Err("odometry_frame_unsupported")
+            } else if let Some(ob) = RigidTransform::from_odometry(&odom) {
+                if !(ob.stamp_s.is_finite() && ob.stamp_s > 0.0) {
+                    Err("odometry_stale")
+                } else if frame == "map" {
+                    Ok(ob)
+                } else if let Some(mo) = map_odom {
+                    if !mo.stamp_s.is_finite()
+                        || mo.stamp_s <= 0.0
+                        || !stamp_fresh(
+                            map_odom_recv_s,
+                            mono_s,
+                            cfg.input_gate.transform_max_age_s,
+                            cfg.input_gate.future_tolerance_s,
+                        )
+                    {
+                        Err("map_odom_transform_stale")
+                    } else {
+                        Ok(mo.compose(&ob))
                     }
+                } else {
+                    Err("map_odom_transform_missing")
+                }
+            } else {
+                Err("odometry_pose_invalid")
+            };
+            match parsed {
+                Ok(mb) => {
+                    let yaw = (2.0 * (mb.qw * mb.qz + mb.qx * mb.qy))
+                        .atan2(1.0 - 2.0 * (mb.qy * mb.qy + mb.qz * mb.qz));
+                    robot = Some((
+                        LtExplorePose2D {
+                            x: mb.tx,
+                            y: mb.ty,
+                            yaw,
+                        },
+                        mono_s,
+                    ));
+                    robot_z = mb.tz;
                 }
                 Err(r) => {
                     counters.odometry_rejected += 1;
@@ -784,10 +1102,15 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     control.complete();
                     queued = None;
                     visited.clear();
+                    failed_blacklisted.clear();
+                    failed_targets.clear();
                     policy.reset();
                     directed.reset();
                     last_decision = ExploreDecision::default();
                     if let Some(ref mut seg) = pending_seg {
+                        if let Some(h) = handoff_seg.take() {
+                            alt_cancel_req_id = Some(h.binding.request_id);
+                        }
                         if seg.phase != SegmentPhase::CancelRequested {
                             seg.phase = SegmentPhase::CancelRequested;
                             seg.phase_started_s = cmd_s;
@@ -797,6 +1120,8 @@ fn run(mut cfg: Config) -> Result<(), String> {
                             last_seg_attempt_s = cmd_s;
                         }
                     } else {
+                        handoff_seg = None;
+                        alt_cancel_req_id = None;
                         seg_barrier = None;
                     }
                     if pending.is_some() {
@@ -830,6 +1155,12 @@ fn run(mut cfg: Config) -> Result<(), String> {
             queued = None;
             last_decision = ExploreDecision::default();
             if let Some(ref mut seg) = pending_seg {
+                if let Some(h) = handoff_seg.take() {
+                    if control.active() {
+                        policy.remove_selected_goal(h.selected_target);
+                    }
+                    alt_cancel_req_id = Some(h.binding.request_id);
+                }
                 if seg.phase != SegmentPhase::CancelRequested {
                     seg.phase = SegmentPhase::CancelRequested;
                     seg.phase_started_s = cmd_s;
@@ -873,7 +1204,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     reply(false, "exploration_command_frame_must_be_map", &mut counters, &mut last_reason);
                     continue;
                 }
-                if control.active() || pending.is_some() || pending_seg.is_some() || lifecycle.stop_confirmation_pending() {
+                if control.active() || pending.is_some() || pending_seg.is_some() || handoff_seg.is_some() || lifecycle.stop_confirmation_pending() {
                     reply(false, "exploration_active", &mut counters, &mut last_reason);
                     continue;
                 }
@@ -913,15 +1244,20 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 snapshot = None;
                 queued = None;
                 visited.clear();
+                failed_blacklisted.clear();
+                failed_targets.clear();
                 policy.reset();
                 directed.reset();
+                handoff_seg = None;
+                alt_cancel_req_id = None;
                 seg_barrier = None;
                 last_decision = ExploreDecision::default();
                 reply(true, "route_configured", &mut counters, &mut last_reason);
                 continue;
             }
 
-            let motion_before = pending.is_some() || pending_seg.is_some();
+            let motion_before =
+                pending.is_some() || pending_seg.is_some() || handoff_seg.is_some();
             let is_stop_cmd = matches!(m.kind, enums::ExplorationCommandKind::PAUSE | enums::ExplorationCommandKind::STOP);
             let req_slots = if m.kind == enums::ExplorationCommandKind::START {
                 2
@@ -1049,6 +1385,8 @@ fn run(mut cfg: Config) -> Result<(), String> {
             }
             if outcome.clear_history {
                 visited.clear();
+                failed_blacklisted.clear();
+                failed_targets.clear();
             }
             if outcome.reset_planner {
                 policy.reset();
@@ -1060,7 +1398,16 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 } else {
                     &outcome.cancel_reason
                 };
+                if pending_seg.is_none() {
+                    pending_seg = handoff_seg.take();
+                }
                 if let Some(ref mut seg) = pending_seg {
+                    if let Some(h) = handoff_seg.take() {
+                        if control.active() {
+                            policy.remove_selected_goal(h.selected_target);
+                        }
+                        alt_cancel_req_id = Some(h.binding.request_id);
+                    }
                     if seg.phase != SegmentPhase::CancelRequested {
                         seg.phase = SegmentPhase::CancelRequested;
                         seg.phase_started_s = cmd_s;
@@ -1117,7 +1464,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
             match gs.state {
                 enums::NavigationGoalState::REACHED => {
                     if current_map {
-                        visited.push(p.target);
+                        visited.push(pose3d(p.target, 0.0));
                         if visited.len() > 4096 {
                             visited.drain(0..2048);
                         }
@@ -1134,7 +1481,10 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 enums::NavigationGoalState::FAILED => {
                     let estop_hit = is_estop_reason(&st_reason);
                     if current_map && !estop_hit {
-                        visited.push(p.target);
+                        failed_blacklisted.push(pose3d(p.target, 0.0));
+                        if failed_blacklisted.len() > 4096 {
+                            failed_blacklisted.drain(0..2048);
+                        }
                     }
                     goal_lane.finish_goal();
                     if lifecycle.stop_confirmation_pending() {
@@ -1163,9 +1513,14 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     }
                 }
                 enums::NavigationGoalState::CANCELLED => {
+                    let p_target = p.target;
                     goal_lane.finish_goal();
                     if lifecycle.stop_confirmation_pending() {
                         let _ = lifecycle.confirm_motion_stop(&mut outbox, now_s, &format!("navigation_goal_terminal_after_stop:{st_reason}"));
+                    }
+                    if current_map && control.active() && lifecycle.active() && !is_estop_reason(&st_reason) {
+                        policy.remove_selected_goal(pose3d(p_target, 0.0));
+                        last_decision = ExploreDecision::default();
                     }
                     pending = None;
                     cancel_reason = None;
@@ -1195,6 +1550,65 @@ fn run(mut cfg: Config) -> Result<(), String> {
         // 4. Drain ExplorationSegmentAck & ExplorationSegmentStatus (Route::Live).
         while let Ok(Some((ack, _))) = seg_ack_sub.take() {
             counters.segment_ack_messages += 1;
+            if let Some(mut h) = handoff_seg.take() {
+                let h_match = ack.kind == SEGMENT_CMD_EXECUTE
+                    && ack.request_id == h.binding.request_id
+                    && ack.header.frame_id == "map"
+                    && ack.session_id == h.binding.session_id
+                    && ack.reset_epoch == h.binding.reset_epoch
+                    && (ack.generation == 0 || ack.generation >= h.binding.minimum_generation);
+                if h_match {
+                    if ack.accepted {
+                        let _ = pending_seg.take();
+                        h.exec_gen = ack.generation;
+                        h.phase_started_s = cmd_s;
+                        h.deadline_reported = false;
+                        if control.running() {
+                            h.phase = SegmentPhase::Executing;
+                            pending_seg = Some(h);
+                            alt_cancel_req_id = None;
+                            policy.reset_segment_budget();
+                            counters.rolling_replans += 1;
+                            last_reason = format!("live_route_replan_accepted:{}", ack.reason);
+                        } else {
+                            h.phase = SegmentPhase::CancelRequested;
+                            h.cancel_acked = false;
+                            send_seg_req(&h, SEGMENT_CMD_CANCEL, "exploration_stopped_during_handoff");
+                            counters.segment_requests += 1;
+                            last_seg_attempt_s = cmd_s;
+                            pending_seg = Some(h);
+                            alt_cancel_req_id = None;
+                            last_reason = "exploration_handoff_cancelled_after_stop".into();
+                        }
+                    } else if terminate_on_estop(
+                        &ack.reason,
+                        &mut lifecycle,
+                        &mut outbox,
+                        &mut control,
+                        &mut directed,
+                        &mut queued,
+                        &mut last_rejected_goal,
+                        &mut last_decision,
+                        &mut seg_barrier,
+                        now_s,
+                    ) {
+                        last_reason = "exploration_stopped_by_estop".into();
+                    } else {
+                        if snapshot.as_ref().is_some_and(|s| same_map_epoch(&h.map, &s.identity)) {
+                            handle_segment_failure(
+                                &mut policy,
+                                &mut failed_targets,
+                                &mut failed_blacklisted,
+                                &h,
+                                &ack.reason,
+                            );
+                        }
+                        last_reason = format!("live_route_replan_rejected:{}", ack.reason);
+                    }
+                    continue;
+                }
+                handoff_seg = Some(h);
+            }
             let mut finish_term: Option<(u64, String)> = None;
             if let Some(ref mut seg) = pending_seg {
                 let expected_kind = if seg.phase == SegmentPhase::CancelRequested {
@@ -1250,11 +1664,22 @@ fn run(mut cfg: Config) -> Result<(), String> {
             }
             if let Some((term_gen, reason)) = finish_term {
                 let seg = pending_seg.take().unwrap();
+                alt_cancel_req_id = None;
                 if lifecycle.stop_confirmation_pending() {
                     let _ = lifecycle.confirm_motion_stop(&mut outbox, now_s, &format!("exploration_segment_execute_rejected_no_motion:{reason}"));
                 }
                 if let Some(ref snap) = snapshot {
                     if same_map_epoch(&seg.map, &snap.identity) {
+                        if !is_estop_reason(&reason) {
+                            handle_segment_failure(
+                                &mut policy,
+                                &mut failed_targets,
+                                &mut failed_blacklisted,
+                                &seg,
+                                &reason,
+                            );
+                            last_decision = ExploreDecision::default();
+                        }
                         seg_barrier = Some(SegmentReplanBarrier {
                             map: seg.map,
                             terminal_generation: seg.binding.minimum_generation.max(term_gen).max(snap.identity.generation),
@@ -1283,9 +1708,86 @@ fn run(mut cfg: Config) -> Result<(), String> {
         }
         while let Ok(Some((st, _))) = seg_status_sub.take() {
             counters.segment_status_messages += 1;
-            let mut finish_term: Option<(u64, String)> = None;
+            if let Some(mut h) = handoff_seg.take() {
+                if h.binding.matches(
+                    &st.request_id,
+                    &st.header.frame_id,
+                    &st.session_id,
+                    st.reset_epoch,
+                    st.generation,
+                    st.live,
+                    h.exec_gen,
+                ) {
+                    if is_terminal_segment_state(st.state) {
+                        if terminate_on_estop(
+                            &st.reason,
+                            &mut lifecycle,
+                            &mut outbox,
+                            &mut control,
+                            &mut directed,
+                            &mut queued,
+                            &mut last_rejected_goal,
+                            &mut last_decision,
+                            &mut seg_barrier,
+                            now_s,
+                        ) {
+                            last_reason = "exploration_stopped_by_estop".into();
+                        } else if snapshot.as_ref().is_some_and(|s| same_map_epoch(&h.map, &s.identity)) {
+                            if st.state == SEGMENT_STATE_REACHED {
+                                visited.push(pose3d(h.target, h.target_z));
+                                if visited.len() > 4096 {
+                                    visited.drain(0..2048);
+                                }
+                                policy.reset_segment_budget();
+                            } else if st.state == SEGMENT_STATE_FAILED {
+                                handle_segment_failure(
+                                    &mut policy,
+                                    &mut failed_targets,
+                                    &mut failed_blacklisted,
+                                    &h,
+                                    &st.reason,
+                                );
+                            } else if st.state == SEGMENT_STATE_CANCELLED
+                                && control.active()
+                                && lifecycle.active()
+                            {
+                                policy.remove_selected_goal(h.selected_target);
+                            }
+                        }
+                    } else {
+                        let _ = pending_seg.take();
+                        h.exec_gen = st.generation;
+                        h.phase_started_s = cmd_s;
+                        h.deadline_reported = false;
+                        if control.running() {
+                            h.phase = SegmentPhase::Executing;
+                            pending_seg = Some(h);
+                            alt_cancel_req_id = None;
+                            counters.rolling_replans += 1;
+                            last_reason = format!("live_route_replan_status:{}", st.reason);
+                        } else {
+                            h.phase = SegmentPhase::CancelRequested;
+                            h.cancel_acked = false;
+                            send_seg_req(&h, SEGMENT_CMD_CANCEL, "exploration_stopped_during_handoff");
+                            counters.segment_requests += 1;
+                            last_seg_attempt_s = cmd_s;
+                            pending_seg = Some(h);
+                            alt_cancel_req_id = None;
+                            last_reason = "exploration_handoff_cancelled_after_stop".into();
+                        }
+                    }
+                    continue;
+                }
+                handoff_seg = Some(h);
+            }
+            let mut finish_term: Option<(u64, i32, String)> = None;
             if let Some(ref mut seg) = pending_seg {
-                if seg.binding.matches(
+                let alt_cancel_match = seg.phase == SegmentPhase::CancelRequested
+                    && is_terminal_segment_state(st.state)
+                    && alt_cancel_req_id.as_deref() == Some(st.request_id.as_str());
+                if alt_cancel_match {
+                    finish_term = Some((st.generation, st.state, st.reason.clone()));
+                } else if seg.binding.matches(
                     &st.request_id,
                     &st.header.frame_id,
                     &st.session_id,
@@ -1298,7 +1800,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                         seg.exec_gen = st.generation;
                     }
                     if is_terminal_segment_state(st.state) {
-                        finish_term = Some((st.generation, st.reason.clone()));
+                        finish_term = Some((st.generation, st.state, st.reason.clone()));
                     } else if seg.phase == SegmentPhase::AwaitingExecuteAck {
                         seg.phase = SegmentPhase::Executing;
                         seg.phase_started_s = cmd_s;
@@ -1307,17 +1809,45 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     }
                 }
             }
-            if let Some((term_gen, reason)) = finish_term {
+            if let Some((term_gen, term_state, reason)) = finish_term {
                 let seg = pending_seg.take().unwrap();
+                alt_cancel_req_id = None;
                 if lifecycle.stop_confirmation_pending() {
                     let _ = lifecycle.confirm_motion_stop(&mut outbox, now_s, &format!("exploration_segment_terminal_after_stop:{reason}"));
                 }
                 if let Some(ref snap) = snapshot {
                     if same_map_epoch(&seg.map, &snap.identity) {
-                        seg_barrier = Some(SegmentReplanBarrier {
-                            map: seg.map,
-                            terminal_generation: seg.binding.minimum_generation.max(term_gen).max(snap.identity.generation),
-                        });
+                        if term_state == SEGMENT_STATE_REACHED {
+                            visited.push(pose3d(seg.target, seg.target_z));
+                            policy.reset_segment_budget();
+                            counters.goals_reached += 1;
+                        } else if term_state == SEGMENT_STATE_FAILED && !is_estop_reason(&reason) {
+                            handle_segment_failure(
+                                &mut policy,
+                                &mut failed_targets,
+                                &mut failed_blacklisted,
+                                &seg,
+                                &reason,
+                            );
+                            counters.goal_failures += 1;
+                            last_decision = ExploreDecision::default();
+                        } else if term_state == SEGMENT_STATE_CANCELLED
+                            && control.active()
+                            && lifecycle.active()
+                            && !is_estop_reason(&reason)
+                        {
+                            policy.remove_selected_goal(seg.selected_target);
+                            last_decision = ExploreDecision::default();
+                        }
+                        if visited.len() > 4096 {
+                            visited.drain(0..2048);
+                        }
+                        if handoff_seg.is_none() {
+                            seg_barrier = Some(SegmentReplanBarrier {
+                                map: seg.map,
+                                terminal_generation: seg.binding.minimum_generation.max(term_gen).max(snap.identity.generation),
+                            });
+                        }
                     }
                 }
                 counters.segment_terminals += 1;
@@ -1349,6 +1879,13 @@ fn run(mut cfg: Config) -> Result<(), String> {
         }
 
         // 5. Segment retries & timeouts.
+        if let Some(ref h) = handoff_seg {
+            if cmd_s - h.phase_started_s >= cmd_timeout_s {
+                policy.remove_selected_goal(h.selected_target);
+                handoff_seg = None;
+                last_reason = "live_route_replan_ack_timeout".into();
+            }
+        }
         if let Some(ref mut seg) = pending_seg {
             let phase_limit = if seg.phase == SegmentPhase::Executing {
                 cfg.goal_timeout_s
@@ -1359,7 +1896,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 if let Some(reason) = apply_segment_timeout(
                     seg,
                     snapshot.as_ref().map(|s| &s.identity),
-                    &mut visited,
+                    &mut failed_blacklisted,
                     &mut counters,
                     &mut lifecycle,
                     &mut outbox,
@@ -1528,7 +2065,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                         &mut outbox,
                         &mut control,
                         &mut directed,
-                        &mut visited,
+                        &mut failed_blacklisted,
                         &mut queued,
                         &mut last_rejected_goal,
                         &mut last_decision,
@@ -1571,10 +2108,11 @@ fn run(mut cfg: Config) -> Result<(), String> {
             }
         }
 
-        // 7. Run pure-Rust TarePolicy when running & idle.
+        // 7. Run pure-Rust TarePolicy when running & idle, or rolling handoff on Route::Live.
         if control.running()
             && pending.is_none()
             && pending_seg.is_none()
+            && handoff_seg.is_none()
             && seg_barrier.is_none()
             && queued.is_none()
             && cancel_reason.is_none()
@@ -1609,7 +2147,10 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     exploration_grid: exp_view,
                     live_observation_grid: obs_view,
                     robot_pose,
+                    robot_z,
+                    surfaces_3d: &snap.surfaces,
                     visited_goals: &visited,
+                    failed_goals: &failed_blacklisted,
                     stamp_s: snap.stamp_s,
                     map_frame: "map",
                     directed_target: dir_target,
@@ -1626,11 +2167,47 @@ fn run(mut cfg: Config) -> Result<(), String> {
                         y: last_decision.goal_y,
                         yaw: last_decision.goal_yaw,
                     };
+                    let target_z = if !snap.surfaces.is_empty() && last_decision.goal_z.is_finite() {
+                        last_decision.goal_z
+                    } else {
+                        robot_z
+                    };
                     if cfg.route.uses_live_segment() {
+                        let clamp_limit_m = if policy.has_shrunk_budget() {
+                            policy
+                                .effective_segment_path_m()
+                                .min(segment_clamp_m(cfg.segment_max_distance_m))
+                        } else {
+                            segment_clamp_m(cfg.segment_max_distance_m)
+                        };
+                        let (clamped, clamped_z) = clamp_segment_target(
+                            &snap.grid,
+                            &snap.surfaces,
+                            robot_pose,
+                            robot_z,
+                            target,
+                            target_z,
+                            clamp_limit_m,
+                            cfg.policy.surface_risk_limit,
+                        );
+                        let selected_target = pose3d(target, target_z);
+                        let far_target = last_decision.far_goal.or_else(|| {
+                            if (clamped.x - target.x)
+                                .hypot(clamped.y - target.y)
+                                .hypot(clamped_z - target_z)
+                                > 0.35
+                            {
+                                Some(selected_target)
+                            } else {
+                                None
+                            }
+                        });
                         seg_seq += 1;
                         let seg = PendingSegment {
-                            target,
-                            target_z: robot_z,
+                            target: clamped,
+                            target_z: clamped_z,
+                            selected_target,
+                            far_target,
                             map: snap.identity.clone(),
                             binding: SegmentBinding {
                                 request_id: format!("{req_prefix}-segment-{seg_seq}"),
@@ -1657,12 +2234,143 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     }
                 }
             }
+        } else if control.running()
+            && cfg.route.uses_live_segment()
+            && cfg.replan_period_s > 0.0
+            && pending.is_none()
+            && handoff_seg.is_none()
+            && seg_barrier.is_none()
+            && queued.is_none()
+            && cancel_reason.is_none()
+            && !lifecycle.stop_confirmation_pending()
+            && robot_fresh
+            && snapshot_route_bound
+            && (last_replan_check_s < 0.0 || cmd_s - last_replan_check_s >= cfg.replan_period_s)
+        {
+            if let Some(ref seg) = pending_seg {
+                let snap = snapshot.as_ref().unwrap();
+                let (robot_pose, _) = robot.unwrap();
+                if seg.phase == SegmentPhase::Executing
+                    && (cmd_s - seg.phase_started_s) >= cfg.replan_period_s
+                    && snap.identity.generation > last_decision.diagnostics.accepted_generation
+                    && should_replan_live_segment(
+                        &snap.grid,
+                        &snap.surfaces,
+                        robot_pose,
+                        robot_z,
+                        seg.target,
+                        seg.target_z,
+                        cfg.arrival_tolerance_m,
+                        cfg.policy.sensor_range_m,
+                        cfg.policy.surface_risk_limit,
+                    )
+                {
+                    last_replan_check_s = cmd_s;
+                    counters.plans += 1;
+                    let dir_target = directed
+                        .current(control.session_id(), &snap.identity, mono_s)
+                        .map(|d| DirectedTarget { x: d.x, y: d.y });
+                    let input = ExploreInput {
+                        exploration_grid: snap.grid.view(),
+                        live_observation_grid: None,
+                        robot_pose,
+                        robot_z,
+                        surfaces_3d: &snap.surfaces,
+                        visited_goals: &visited,
+                        failed_goals: &failed_blacklisted,
+                        stamp_s: snap.stamp_s,
+                        map_frame: "map",
+                        directed_target: dir_target,
+                        directed_intent_revision: directed.revision(),
+                        map: snap.identity.clone(),
+                    };
+                    let next_dec = policy.plan(&input, || STOP_REQUESTED.load(Ordering::Relaxed));
+                    if next_dec.diagnostics.state_committed {
+                        last_decision = next_dec;
+                        if last_decision.has_goal {
+                            let target = LtExplorePose2D {
+                                x: last_decision.goal_x,
+                                y: last_decision.goal_y,
+                                yaw: last_decision.goal_yaw,
+                            };
+                            let next_z =
+                                if !snap.surfaces.is_empty() && last_decision.goal_z.is_finite() {
+                                    last_decision.goal_z
+                                } else {
+                                    robot_z
+                                };
+                            let clamp_limit_m = if policy.has_shrunk_budget() {
+                                policy
+                                    .effective_segment_path_m()
+                                    .min(segment_clamp_m(cfg.segment_max_distance_m))
+                            } else {
+                                segment_clamp_m(cfg.segment_max_distance_m)
+                            };
+                            let (clamped, clamped_z) = clamp_segment_target(
+                                &snap.grid,
+                                &snap.surfaces,
+                                robot_pose,
+                                robot_z,
+                                target,
+                                next_z,
+                                clamp_limit_m,
+                                cfg.policy.surface_risk_limit,
+                            );
+                            let selected_target = pose3d(target, next_z);
+                            let shift_m = (clamped.x - seg.target.x)
+                                .hypot(clamped.y - seg.target.y)
+                                .hypot(clamped_z - seg.target_z);
+                            if shift_m >= 1.0 {
+                                let far_target = last_decision.far_goal.or_else(|| {
+                                    if (clamped.x - target.x)
+                                        .hypot(clamped.y - target.y)
+                                        .hypot(clamped_z - next_z)
+                                        > 0.35
+                                    {
+                                        Some(selected_target)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                seg_seq += 1;
+                                let next_seg = PendingSegment {
+                                    target: clamped,
+                                    target_z: clamped_z,
+                                    selected_target,
+                                    far_target,
+                                    map: snap.identity.clone(),
+                                    binding: SegmentBinding {
+                                        request_id: format!("{req_prefix}-segment-{seg_seq}"),
+                                        session_id: snap.identity.session_id.clone(),
+                                        reset_epoch: snap.identity.reset_epoch,
+                                        minimum_generation: snap.identity.generation,
+                                    },
+                                    phase: SegmentPhase::AwaitingExecuteAck,
+                                    exec_gen: 0,
+                                    phase_started_s: cmd_s,
+                                    deadline_reported: false,
+                                    cancel_acked: false,
+                                };
+                                send_seg_req(&next_seg, SEGMENT_CMD_EXECUTE, "live_route_replan");
+                                counters.segment_requests += 1;
+                                handoff_seg = Some(next_seg);
+                                last_reason = "live_route_replan_requested".into();
+                            } else {
+                                policy.remove_selected_goal(selected_target);
+                            }
+                        }
+                    } else {
+                        counters.plan_rejected += 1;
+                    }
+                }
+            }
         }
 
         if control.running()
             && last_decision.done
             && pending.is_none()
             && pending_seg.is_none()
+            && handoff_seg.is_none()
             && seg_barrier.is_none()
             && queued.is_none()
             && cancel_reason.is_none()
@@ -1790,6 +2498,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                         "goals_reached": counters.goals_reached,
                         "segment_requests": counters.segment_requests,
                         "segment_terminals": counters.segment_terminals,
+                        "rolling_replans": counters.rolling_replans,
                         "control_accepted": counters.control_accepted,
                         "control_rejected": counters.control_rejected,
                     },
@@ -1810,9 +2519,14 @@ fn run(mut cfg: Config) -> Result<(), String> {
     }
 
     // Cancel any active goal or segment before writing final stopped status.
-    if pending.is_some() || pending_seg.is_some() {
+    if pending.is_some() || pending_seg.is_some() || handoff_seg.is_some() {
         let shut_reason = "exploration_endpoint_stopped";
         let shut_cmd_s = started_mono.elapsed().as_secs_f64();
+        if pending_seg.is_none() {
+            pending_seg = handoff_seg.take();
+        } else if let Some(h) = handoff_seg.take() {
+            alt_cancel_req_id = Some(h.binding.request_id);
+        }
         if let Some(ref mut seg) = pending_seg {
             if seg.phase != SegmentPhase::CancelRequested {
                 seg.phase = SegmentPhase::CancelRequested;
@@ -1909,18 +2623,21 @@ fn run(mut cfg: Config) -> Result<(), String> {
             }
             while let Ok(Some((st, _))) = seg_status_sub.take() {
                 if let Some(ref seg) = pending_seg {
+                    let alt_match = alt_cancel_req_id.as_deref() == Some(st.request_id.as_str());
                     if is_terminal_segment_state(st.state)
-                        && seg.binding.matches(
-                            &st.request_id,
-                            &st.header.frame_id,
-                            &st.session_id,
-                            st.reset_epoch,
-                            st.generation,
-                            st.live,
-                            seg.exec_gen,
-                        )
+                        && (alt_match
+                            || seg.binding.matches(
+                                &st.request_id,
+                                &st.header.frame_id,
+                                &st.session_id,
+                                st.reset_epoch,
+                                st.generation,
+                                st.live,
+                                seg.exec_gen,
+                            ))
                     {
                         pending_seg = None;
+                        alt_cancel_req_id = None;
                         counters.segment_terminals += 1;
                     }
                 }
@@ -2028,6 +2745,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 "goals_reached": counters.goals_reached,
                 "segment_requests": counters.segment_requests,
                 "segment_terminals": counters.segment_terminals,
+                "rolling_replans": counters.rolling_replans,
                 "control_accepted": counters.control_accepted,
                 "control_rejected": counters.control_rejected,
             },
@@ -2234,6 +2952,8 @@ mod tests {
         let mut seg = PendingSegment {
             target: LtExplorePose2D { x: 3.0, y: 1.5, yaw: 0.0 },
             target_z: 0.35,
+            selected_target: LtExplorePose3D { x: 3.0, y: 1.5, z: 0.35, yaw: 0.0 },
+            far_target: None,
             map: snap_id.clone(),
             binding: SegmentBinding {
                 request_id: "seg-1".into(),
@@ -2285,5 +3005,220 @@ mod tests {
         );
         assert_eq!(ack_reason, Some("exploration_segment_execute_ack_timeout"));
         assert!(!control.running());
+    }
+
+    // Rolling replan stays quiet mid-corridor while target frontier is active,
+    // and triggers once the target area is mapped or the robot enters pre-arrival range.
+    #[test]
+    fn rolling_replan_trigger_rules() {
+        use lingtu_explore_core_rs::CELL_FREE;
+        let w = 30;
+        let h = 20;
+        let mut cells = vec![CELL_FREE; (w * h) as usize];
+        for r in 0..h {
+            cells[(r * w + 16) as usize] = CELL_UNKNOWN;
+        }
+        let grid = OwnedGrid2D {
+            width: w,
+            height: h,
+            resolution: 1.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            cells,
+        };
+        let target = LtExplorePose2D { x: 15.5, y: 10.5, yaw: 0.0 };
+        // Far away with active unknown right next to target -> do not thrash.
+        assert!(!should_replan_live_segment(
+            &grid,
+            &[],
+            LtExplorePose2D { x: 2.5, y: 10.5, yaw: 0.0 },
+            0.0,
+            target,
+            0.0,
+            0.6,
+            5.0,
+            68,
+        ));
+        // Approaching within pre-arrival radius -> smooth rolling handoff.
+        assert!(should_replan_live_segment(
+            &grid,
+            &[],
+            LtExplorePose2D { x: 14.3, y: 10.5, yaw: 0.0 },
+            0.0,
+            target,
+            0.0,
+            0.6,
+            5.0,
+            68,
+        ));
+        // Frontier around target cleared (unknown pushed far away) -> replan early.
+        let mut cleared = grid;
+        for r in 0..h {
+            cleared.cells[(r * w + 16) as usize] = CELL_FREE;
+            cleared.cells[(r * w + 28) as usize] = CELL_UNKNOWN;
+        }
+        assert!(should_replan_live_segment(
+            &cleared,
+            &[],
+            LtExplorePose2D { x: 2.5, y: 10.5, yaw: 0.0 },
+            0.0,
+            target,
+            0.0,
+            0.6,
+            5.0,
+            68,
+        ));
+    }
+
+    // Over-length segment failures are transient (never blacklisted), clamp tracks configured
+    // segment max distance, and CLI parses the 3D terrain knobs.
+    #[test]
+    fn segment_clamp_and_cli_knobs() {
+        assert!(!is_permanent_segment_failure("segment_distance_exceeds_max"));
+        assert!(!is_permanent_segment_failure("segment_blocked"));
+        assert!(!is_permanent_segment_failure("no_path"));
+        assert!(is_permanent_segment_failure("target_not_traversable"));
+
+        let mut failed_targets = Vec::new();
+        let mut failed_blacklisted = Vec::new();
+        let stair_t = LtExplorePose3D { x: 3.3, y: 5.1, z: 1.05, yaw: 0.0 };
+        assert!(!record_segment_failure(&mut failed_targets, &mut failed_blacklisted, stair_t, None, "segment_blocked"));
+        assert!(!record_segment_failure(&mut failed_targets, &mut failed_blacklisted, stair_t, None, "segment_no_path"));
+        assert!(failed_blacklisted.is_empty());
+        assert!(record_segment_failure(&mut failed_targets, &mut failed_blacklisted, stair_t, None, "segment_blocked"));
+        assert_eq!(failed_blacklisted.len(), 1);
+        let perm_t = LtExplorePose3D { x: 6.0, y: 1.0, z: 0.0, yaw: 0.0 };
+        assert!(record_segment_failure(&mut failed_targets, &mut failed_blacklisted, perm_t, None, "target_not_traversable"));
+        assert_eq!(failed_blacklisted.len(), 2);
+
+        assert!((segment_clamp_m(12.0) - 11.5).abs() < 1e-9);
+        assert!((segment_clamp_m(6.0) - 5.5).abs() < 1e-9);
+        assert!((segment_clamp_m(1.5) - 1.275).abs() < 1e-9);
+        assert!((segment_clamp_m(1.0) - 0.85).abs() < 1e-9);
+        assert!((segment_clamp_m(0.5) - 0.425).abs() < 1e-9);
+        assert!((segment_clamp_m(0.25) - 0.2125).abs() < 1e-9);
+        assert!((segment_clamp_m(25.0) - 24.5).abs() < 1e-9);
+        assert!((segment_clamp_m(50.0) - 49.5).abs() < 1e-9);
+
+        let grid = OwnedGrid2D {
+            width: 30,
+            height: 10,
+            resolution: 1.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            cells: vec![CELL_FREE; 300],
+        };
+        let (clamped, _) = clamp_segment_target(
+            &grid,
+            &[],
+            LtExplorePose2D { x: 1.0, y: 5.0, yaw: 0.0 },
+            0.0,
+            LtExplorePose2D { x: 25.0, y: 5.0, yaw: 0.0 },
+            0.0,
+            segment_clamp_m(6.0),
+            68,
+        );
+        let d = (clamped.x - 1.0).hypot(clamped.y - 5.0);
+        assert!(d <= 5.5 + 1e-6 && d >= 4.5, "expected clamp near 5.5 m, got {d}");
+
+        let (clamped_sm, _) = clamp_segment_target(
+            &grid,
+            &[],
+            LtExplorePose2D { x: 1.0, y: 5.0, yaw: 0.0 },
+            0.0,
+            LtExplorePose2D { x: 10.0, y: 5.0, yaw: 0.0 },
+            0.0,
+            segment_clamp_m(0.8),
+            68,
+        );
+        let d_sm = (clamped_sm.x - 1.0).hypot(clamped_sm.y - 5.0);
+        assert!(d_sm <= 0.8 + 1e-6 && d_sm >= 0.3, "small budget must clamp <= 0.8 m, got {d_sm}");
+
+        let args: Vec<String> = [
+            "--same-floor-first",
+            "0",
+            "--surface-risk-limit",
+            "82",
+            "--surface-max-step-m",
+            "0.36",
+            "--segment-max-distance",
+            "8.0",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = parse_args(&args).unwrap().unwrap();
+        assert_eq!(parsed.policy.same_floor_first, 0);
+        assert_eq!(parsed.policy.surface_risk_limit, 82);
+        assert!((parsed.policy.surface_max_step_m - 0.36).abs() < 1e-9);
+        assert!((parsed.policy.segment_max_distance_m - 8.0).abs() < 1e-9);
+    }
+
+    // P1-04 & P1-05: Non-permanent failures remove selected_goal and shrink stepping budget on
+    // segment_exceeds_max_distance; 3rd failure on stepped-short blacklists both mid + far_target.
+    #[test]
+    fn stepped_short_retry_and_shrink() {
+        let mut cfg = LtExploreTareConfig::default();
+        cfg.segment_max_distance_m = 8.0;
+        let mut policy = TarePolicy::new(cfg).unwrap();
+        let base_budget = policy.effective_segment_path_m();
+        assert!((base_budget - 6.0).abs() < 1e-9);
+
+        let mid = LtExplorePose2D { x: 4.0, y: 1.5, yaw: 0.0 };
+        let far = LtExplorePose3D { x: 1.25, y: 2.75, z: 2.4, yaw: 0.0 };
+        let seg = PendingSegment {
+            target: mid,
+            target_z: 1.2,
+            selected_target: pose3d(mid, 1.2),
+            far_target: Some(far),
+            map: ExploreMapIdentity::default(),
+            binding: SegmentBinding {
+                request_id: "seg-sb".into(),
+                session_id: "sess".into(),
+                reset_epoch: 1,
+                minimum_generation: 1,
+            },
+            phase: SegmentPhase::Executing,
+            exec_gen: 1,
+            phase_started_s: 1.0,
+            deadline_reported: false,
+            cancel_acked: false,
+        };
+        let mut failed_targets = Vec::new();
+        let mut failed_blacklisted = Vec::new();
+
+        // Strike 1 over-length shrinks budget and does not blacklist yet.
+        assert!(!handle_segment_failure(
+            &mut policy,
+            &mut failed_targets,
+            &mut failed_blacklisted,
+            &seg,
+            "segment_exceeds_max_distance",
+        ));
+        assert!(failed_blacklisted.is_empty());
+        assert!(policy.has_shrunk_budget());
+        assert!(policy.effective_segment_path_m() < base_budget);
+
+        // Strike 2 blocked still retries.
+        assert!(!handle_segment_failure(
+            &mut policy,
+            &mut failed_targets,
+            &mut failed_blacklisted,
+            &seg,
+            "segment_blocked",
+        ));
+        assert!(failed_blacklisted.is_empty());
+
+        // Strike 3 blacklists BOTH intermediate node and original far target!
+        assert!(handle_segment_failure(
+            &mut policy,
+            &mut failed_targets,
+            &mut failed_blacklisted,
+            &seg,
+            "segment_blocked",
+        ));
+        assert_eq!(failed_blacklisted.len(), 2);
+        assert!((failed_blacklisted[0].x - 4.0).abs() < 1e-9);
+        assert!((failed_blacklisted[1].z - 2.4).abs() < 1e-9);
     }
 }

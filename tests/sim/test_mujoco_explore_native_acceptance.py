@@ -280,3 +280,47 @@ def test_attached_runner_uses_active_status_and_typed_control(
     assert report["mode"] == "attach_only"
     assert calls[0][:3] == ("explore", "start", SESSION_ID)
     assert calls[1][:2] == ("explore", "stop")
+
+
+# Rust lingtu_explore_dds v2 status omits legacy ack/status counters and uses segment/goal progress fields.
+@pytest.mark.parametrize("route", ("live", "map"))
+def test_rust_v2_status_counters(route: str) -> None:
+    sample = (
+        {
+            "route": "live",
+            "state": "segment_executing",
+            "pending_goal": None,
+            "pending_segment": {"x": 2.0, "y": 1.0, "request_id": "seg-1", "phase": "executing"},
+            "counters": {
+                "plans": 2,
+                "segment_requests": 2,
+                "segment_terminals": 1,
+                "rolling_replans": 1,
+            },
+        }
+        if route == "live"
+        else {
+            "route": "map",
+            "state": "executing",
+            "pending_goal": {"x": 3.0, "y": 2.0, "start_acked": True},
+            "pending_segment": None,
+            "counters": {
+                "plans": 2,
+                "goals_accepted": 1,
+                "goals_reached": 1,
+                "segment_requests": 0,
+            },
+        }
+    )
+    evidence = {
+        "control": {"returncode": 0, "stdout": "accepted explore start"},
+        "stop": {"returncode": 0, "stdout": "accepted explore stop"},
+        "stop_zero": True,
+        "product_contract": {"route": route},
+        "timeline": [sample],
+        "nav": {"counters": {"paths": 1, "global_path_points": 2, "cmd_vel_published": 4}},
+        "min_global_path_points": 2,
+    }
+    result = acceptance.evaluate_case(evidence)
+    assert result["ok"] is True
+    assert result["blockers"] == []

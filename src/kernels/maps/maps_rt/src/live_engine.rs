@@ -92,6 +92,9 @@ pub struct LiveEngineStats {
     pub live_points: u64,
     pub voxel_cells: u64,
     pub accumulated_cells: u64,
+    pub capacity_rejections: u64,
+    pub last_capacity_rejections: u64,
+    pub capacity_limited: bool,
     pub pose_quality: f32,
     pub pose_state: String,
     pub pose_reason: String,
@@ -274,7 +277,10 @@ impl LiveMapEngine {
             self.terrain_live.clear();
             self.terrain_persistent.clear();
             self.stats.epoch_resets += 1;
+            self.stats.capacity_limited = false;
         }
+
+        self.stats.last_capacity_rejections = 0;
 
         self.frame_id = frame.to_owned();
         self.last_stamp_ns = stamp_ns.max(0);
@@ -368,13 +374,24 @@ impl LiveMapEngine {
                     self.last_sensor_origin[1] as f32,
                     self.last_sensor_origin[2] as f32,
                 ];
-                let _ = self.accumulated.insert_rays(
+                match self.accumulated.insert_rays(
                     None,
                     Some(origin),
                     &self.scratch_hits,
                     point_count,
                     self.cfg.occ_max_ray_range_m as f32,
-                );
+                ) {
+                    Ok(bstats) => {
+                        let rejected = bstats.capacity_rejections as u64;
+                        self.stats.last_capacity_rejections = rejected;
+                        if rejected > 0 {
+                            self.stats.capacity_rejections =
+                                self.stats.capacity_rejections.saturating_add(rejected);
+                            self.stats.capacity_limited = true;
+                        }
+                    }
+                    Err(e) => self.stats.last_error = e.message,
+                }
                 self.stats.accumulated_cells = self.accumulated.cell_count() as u64;
             }
         } else {
@@ -1153,5 +1170,59 @@ mod tests {
         assert_eq!(engine.terrain_live_len(), 1);
         assert_eq!(engine.decay_terrain_live(0.2, 30), 1);
         assert_eq!(engine.terrain_live_len(), 0);
+    }
+
+    // Persistent block-grid overflow must record cumulative and per-frame rejections,
+    // keep capacity_limited sticky within an epoch, and clear it on epoch reset.
+    #[test]
+    fn tracks_capacity_rejections() {
+        let mut cfg = LiveEngineConfig::default();
+        cfg.max_accumulated_cells = 4;
+        cfg.max_accumulated_blocks = 2;
+        let mut engine = LiveMapEngine::new(cfg).expect("engine");
+        let make_obs = |seq: u64, epoch: u64, pts: &[[f32; 3]]| msg::MapObservation {
+            header: msg::Header {
+                stamp: msg::Time { sec: 10 + seq as i32, nanosec: 0 },
+                frame_id: "map".into(),
+            },
+            observation_sequence: seq,
+            reset_epoch: epoch,
+            sensor_frame: "map".into(),
+            map_sensor: msg::Transform {
+                translation: msg::Vector3 { x: 0.0, y: 0.0, z: 0.0 },
+                rotation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+            },
+            sensor_origin: msg::Vector3 { x: 0.0, y: 0.0, z: 0.0 },
+            scan: pack_xyz_cloud("map", pts),
+            pose_confidence: 0.95,
+            localization_quality: 0.95,
+            pose_state: "TRACKING".into(),
+            ..Default::default()
+        };
+
+        // Short ray fits within the 4-cell cap.
+        engine.ingest_observation(&make_obs(1, 1, &[[0.2, 0.0, 0.0]]));
+        assert_eq!(engine.stats().capacity_rejections, 0);
+        assert_eq!(engine.stats().last_capacity_rejections, 0);
+        assert!(!engine.stats().capacity_limited);
+
+        // Long ray exceeds the 4-cell cap and must surface rejections.
+        engine.ingest_observation(&make_obs(2, 1, &[[1.2, 0.0, 0.0]]));
+        let first_rejected = engine.stats().last_capacity_rejections;
+        assert!(first_rejected > 0);
+        assert_eq!(engine.stats().capacity_rejections, first_rejected);
+        assert!(engine.stats().capacity_limited);
+
+        // Revisiting allocated cells clears last count while preserving sticky flag and total.
+        engine.ingest_observation(&make_obs(3, 1, &[[0.2, 0.0, 0.0]]));
+        assert_eq!(engine.stats().last_capacity_rejections, 0);
+        assert_eq!(engine.stats().capacity_rejections, first_rejected);
+        assert!(engine.stats().capacity_limited);
+
+        // Epoch reset clears the persistent grid and capacity_limited flag.
+        engine.ingest_observation(&make_obs(4, 2, &[[0.2, 0.0, 0.0]]));
+        assert_eq!(engine.stats().last_capacity_rejections, 0);
+        assert_eq!(engine.stats().capacity_rejections, first_rejected);
+        assert!(!engine.stats().capacity_limited);
     }
 }

@@ -215,6 +215,25 @@ async fn handle_camera_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgrade
     state.dec_ws_connections();
 }
 
+fn allow_cloud_frame(last_sent: &mut [(u32, u32); 4], frame: &[u8]) -> bool {
+    if frame.len() < 45 {
+        return true;
+    }
+    let code = (frame[44] & 3) as usize;
+    let epoch = u32::from_le_bytes([frame[28], frame[29], frame[30], frame[31]]);
+    let seq = u32::from_le_bytes([frame[32], frame[33], frame[34], frame[35]]);
+    if code == 3 {
+        *last_sent = [(0, 0); 4];
+        return true;
+    }
+    let (prev_epoch, prev_seq) = last_sent[code];
+    if epoch == prev_epoch && seq <= prev_seq {
+        return false;
+    }
+    last_sent[code] = (epoch, seq);
+    true
+}
+
 async fn handle_cloud_ws(
     state: Arc<GatewayState>,
     ws: WsStream<TokioIo<Upgraded>>,
@@ -223,6 +242,7 @@ async fn handle_cloud_ws(
     state.inc_ws_connections();
     let (mut reader, mut writer) = ws.split();
     let mut sub = state.cloud_tx.subscribe();
+    let mut last_sent = [(0u32, 0u32); 4];
 
     // Send latest cached PCLD v2 binary frame immediately on connect if available.
     let initial_frames: Vec<bytes::Bytes> = {
@@ -241,7 +261,7 @@ async fn handle_cloud_ws(
         out
     };
     for frame in initial_frames {
-        if writer.send_binary(&frame).await.is_err() {
+        if allow_cloud_frame(&mut last_sent, &frame) && writer.send_binary(&frame).await.is_err() {
             state.dec_ws_connections();
             return;
         }
@@ -256,11 +276,14 @@ async fn handle_cloud_ws(
                             Some(want) => code == want || code == 3,
                             None => true,
                         };
-                        if allowed && writer.send_binary(&frame).await.is_err() {
+                        if allowed && allow_cloud_frame(&mut last_sent, &frame) && writer.send_binary(&frame).await.is_err() {
                             break;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Resubscribe at current broadcast head before sending latest snapshot so
+                        // stale buffered frames cannot violate the client's monotonic sequence check.
+                        sub = state.cloud_tx.subscribe();
                         let resync_frames: Vec<bytes::Bytes> = {
                             let mut out = Vec::new();
                             if stream_filter != Some(2) {
@@ -278,7 +301,7 @@ async fn handle_cloud_ws(
                         };
                         let mut failed = false;
                         for frame in resync_frames {
-                            if writer.send_binary(&frame).await.is_err() {
+                            if allow_cloud_frame(&mut last_sent, &frame) && writer.send_binary(&frame).await.is_err() {
                                 failed = true;
                                 break;
                             }

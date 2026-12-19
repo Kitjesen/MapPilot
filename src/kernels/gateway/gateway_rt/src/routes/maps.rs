@@ -964,6 +964,19 @@ pub async fn post_load_map(
     };
     state.mode_controller.reconcile_observed_mode(&state);
     let cur_mode = state.mode_controller.current_status();
+    if !reloc
+        && cur_mode.mode == "nav"
+        && cur_mode
+            .map_name
+            .as_deref()
+            .is_some_and(|m| !m.is_empty() && m != name)
+    {
+        return error_response(
+            StatusCode::CONFLICT,
+            "relocalize_required",
+            "Switching maps in active nav mode requires relocalize=true",
+        );
+    }
     if reloc {
         state.mode_controller.set_switching(true, None);
         state.yunzhuo.notify_wake();
@@ -1353,6 +1366,46 @@ pub async fn get_map_pois(
             "map_name": name.trim(),
             "pois": pois,
             "count": pois.len(),
+        }),
+    )
+}
+
+pub async fn get_map_scene_assets(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    let trimmed = name.trim();
+    let dir = match map_dir_existing(&state, trimmed) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    let has_pcd = dir.join("map.pcd").is_file()
+        || fs::read_dir(&dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                e.path()
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pcd"))
+            });
+    json_response(
+        StatusCode::OK,
+        json!({
+            "schema_version": 1,
+            "ok": true,
+            "name": trimmed,
+            "has_mesh": false,
+            "has_splat": false,
+            "has_pcd": has_pcd,
+            "mesh_url": Value::Null,
+            "splat_url": Value::Null,
+            "mesh_size_bytes": 0,
+            "splat_size_bytes": 0,
+            "coordinate_frame": "gltf_yup",
+            "manifest": Value::Null,
         }),
     )
 }

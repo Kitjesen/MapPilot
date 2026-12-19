@@ -123,7 +123,7 @@ test('an explicit omitted grid clears prior data without reporting missing sourc
     layers: [{ id: 'maps.occupancy', payload: 'omitted', retain_previous: false }],
   }
   const state = resolveMappingObservation(omitted, { nowS: 101 })
-  assert.deepEqual(state, { status: 'unavailable', message: '观测图暂不可用，等待新数据' })
+  assert.deepEqual(state, { status: 'unavailable', message: '等待观测图' })
   assert.equal(createMappingObservationLayer(state), null)
   const invalidInline = observationScene(undefined, {
     payload: 'omitted', retain_previous: false, producer_boot_id: '',

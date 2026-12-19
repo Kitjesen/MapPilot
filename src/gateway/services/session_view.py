@@ -268,7 +268,7 @@ def _exploration_blockers(
     if gw._exploring:
         blockers.append("exploration_already_active")
     session_mode = str(gw._session_mode or "idle").lower()
-    if session_mode != "idle":
+    if session_mode not in {"idle", "exploring"}:
         blockers.append("session_not_idle")
     if gw._mode == "estop":
         blockers.append("estop_active")

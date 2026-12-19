@@ -484,8 +484,7 @@ fn now_boottime_ns() -> u64 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_status_snapshot(
-    path: &PathBuf,
+fn status_snapshot_json(
     running: bool,
     boot_id: &str,
     product: &str,
@@ -504,7 +503,7 @@ fn write_status_snapshot(
     shm: PublisherStats,
     terrain_live_cells: usize,
     terrain_persistent_cells: usize,
-) {
+) -> serde_json::Value {
     let publications_ready = stats.live && last_cloud_gen > 0;
     let current_generation_published = stats.live && cloud_current;
     let ready = running
@@ -536,7 +535,7 @@ fn write_status_snapshot(
         "active_map_id": active_map_id,
         "running": running,
         "live": stats.live,
-        "capacity_limited": false,
+        "capacity_limited": stats.capacity_limited,
         "required_publications_ready": publications_ready,
         "current_generation_published": current_generation_published,
         "state_published_generation": stats.generation,
@@ -566,8 +565,55 @@ fn write_status_snapshot(
             "alloc_failed": shm.shm_alloc_failed,
         },
     });
+    payload["accumulated_capacity_rejections"] = json!(stats.capacity_rejections);
+    payload["last_capacity_rejections"] = json!(stats.last_capacity_rejections);
     payload["terrain_live_cells"] = json!(terrain_live_cells);
     payload["terrain_persistent_cells"] = json!(terrain_persistent_cells);
+    payload
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_status_snapshot(
+    path: &PathBuf,
+    running: bool,
+    boot_id: &str,
+    product: &str,
+    product_session_id: &str,
+    stats: &LiveEngineStats,
+    active_map_id: &str,
+    domain_id: u32,
+    dds_received: u64,
+    dds_decoded: u64,
+    last_cloud_gen: u64,
+    cloud_current: bool,
+    last_map_gen: u64,
+    last_scene_gen: u64,
+    write_attempts: u64,
+    write_failures: u64,
+    shm: PublisherStats,
+    terrain_live_cells: usize,
+    terrain_persistent_cells: usize,
+) {
+    let payload = status_snapshot_json(
+        running,
+        boot_id,
+        product,
+        product_session_id,
+        stats,
+        active_map_id,
+        domain_id,
+        dds_received,
+        dds_decoded,
+        last_cloud_gen,
+        cloud_current,
+        last_map_gen,
+        last_scene_gen,
+        write_attempts,
+        write_failures,
+        shm,
+        terrain_live_cells,
+        terrain_persistent_cells,
+    );
     let _ = write_text_atomic(path, &format!("{payload}\n"));
 }
 
@@ -1119,6 +1165,8 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                 live_points: stats.live_points,
                 voxel_cells: stats.voxel_cells,
                 accumulated_cells: stats.accumulated_cells,
+                accumulated_capacity_rejections: stats.capacity_rejections,
+                capacity_limited: stats.capacity_limited,
                 pose_quality: stats.pose_quality,
                 pose_state: stats.pose_state.clone(),
                 pose_reason: stats.pose_reason.clone(),
@@ -1222,7 +1270,7 @@ fn run_daemon(opts: Options) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_options;
+    use super::{parse_options, status_snapshot_json, LiveEngineStats, PublisherStats};
 
     #[test]
     fn parse_mujoco_range_flags() {
@@ -1252,5 +1300,44 @@ mod tests {
             let bad_args: Vec<String> = bad.iter().map(|s| (*s).to_owned()).collect();
             assert!(parse_options(&bad_args).is_err(), "expected error for {bad:?}");
         }
+    }
+
+    // Status JSON must expose capacity_limited and accumulated rejection counters.
+    #[test]
+    fn status_reports_capacity_limit() {
+        let stats = LiveEngineStats {
+            live: true,
+            reset_epoch: 1,
+            observation_sequence: 5,
+            generation: 5,
+            accumulated_cells: 600_000,
+            capacity_rejections: 120,
+            last_capacity_rejections: 15,
+            capacity_limited: true,
+            ..Default::default()
+        };
+        let payload = status_snapshot_json(
+            true,
+            "boot-1",
+            "map",
+            "sess-1",
+            &stats,
+            "",
+            0,
+            5,
+            5,
+            5,
+            true,
+            5,
+            5,
+            10,
+            0,
+            PublisherStats::default(),
+            0,
+            0,
+        );
+        assert_eq!(payload["capacity_limited"], true);
+        assert_eq!(payload["accumulated_capacity_rejections"], 120);
+        assert_eq!(payload["last_capacity_rejections"], 15);
     }
 }

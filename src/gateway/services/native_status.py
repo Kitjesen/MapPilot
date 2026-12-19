@@ -40,3 +40,14 @@ def read_traversability_status() -> dict[str, Any] | None:
     )
     path = os.environ.get("LINGTU_TRAVERSABILITY_STATUS_FILE", "").strip() or default_path
     return read_json_snapshot(path)
+
+
+def read_explore_status() -> dict[str, Any] | None:
+    session_root = os.environ.get("LINGTU_SESSION_ROOT", "").strip()
+    default_path = (
+        str(Path(session_root) / "explore.status.json")
+        if os.environ.get("LINGTU_ENV") == "sim" and session_root
+        else "/dev/shm/lingtu/explore_status.json"
+    )
+    path = os.environ.get("LINGTU_EXPLORE_STATUS_FILE", "").strip() or default_path
+    return read_json_snapshot(path)

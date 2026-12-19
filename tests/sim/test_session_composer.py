@@ -18,7 +18,7 @@ SESSION_INTENT_V2_SCHEMA = REPO_ROOT / "sim" / "contracts" / "schemas" / "sessio
 def _session() -> dict[str, Any]:
     return {
         "session_id": "contract_session",
-        "mujoco_version": "3.10.0",
+        "mujoco_version": "4.1.0",
         "seed": 7,
         "world": "open_field@1.0.0",
         "robots": [

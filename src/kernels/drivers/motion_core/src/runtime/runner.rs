@@ -29,7 +29,9 @@ const SEC_NS: i64 = 1_000_000_000;
 const CONTROL_STATE_PERIOD_NS: i64 = 50 * MS_NS;
 const JOINT_STATE_PERIOD_NS: i64 = 34 * MS_NS;
 const CONTROL_INSPECT_PERIOD_NS: i64 = 200 * MS_NS;
-const IDLE_LEASE_RELEASE_DELAY_NS: i64 = 500 * MS_NS;
+// Shorter than navd's 400 ms settled hold so DOSO releases its walking lease into
+// active standing before physical_settled completes.
+const IDLE_LEASE_RELEASE_DELAY_NS: i64 = 300 * MS_NS;
 const EXTERNAL_STATE_PERIOD_NS: i64 = 20 * MS_NS;
 const LEASE_REFRESH_PERIOD_NS: i64 = K_LEASE_REFRESH_PERIOD_MS * MS_NS;
 const POSTURE_INSPECT_PERIOD_NS: i64 = 100 * MS_NS;
@@ -151,7 +153,6 @@ impl<'a> LoopState<'a> {
         if !result.transport_ok {
             self.stats.control.ready = false;
             self.stats.control.control_assured = false;
-            self.stats.control.lease_valid = false;
             if self.stats.control.reason.is_empty() {
                 self.stats.control.reason = "transport_error".to_string();
             }
@@ -241,6 +242,7 @@ impl<'a> LoopState<'a> {
         reason: &str,
         operation: &str,
         call_ms: f64,
+        already_stopped: bool,
     ) {
         let log_now = steady_now_ns();
         let log_key = format!(
@@ -275,10 +277,14 @@ impl<'a> LoopState<'a> {
         }
 
         self.stats.last_output_kind = "control_loss_stop".to_string();
-        // Zero output without releasing the adapter or discarding newer commands.
-        let stopped = body.move_vel(Velocity::default());
-        self.stats.backend_calls += u64::from(stopped.calls);
-        self.stats.zero_output = stopped.transport_ok && stopped.accepted;
+        if already_stopped {
+            self.stats.zero_output = true;
+        } else {
+            // Zero output without releasing the adapter or discarding newer commands.
+            let stopped = body.move_vel(Velocity::default());
+            self.stats.backend_calls += u64::from(stopped.calls);
+            self.stats.zero_output = stopped.transport_ok && stopped.accepted;
+        }
         if self.stats.zero_output {
             self.stats.zeros_sent += 1;
             self.stats.last_send_s = wall_epoch_s();
@@ -309,7 +315,7 @@ impl<'a> LoopState<'a> {
         if !result.transport_ok {
             self.stats.backend_errors += 1;
             let reason = self.stats.control.reason.clone();
-            self.stop_output(body, bus, &reason, op, call_ms);
+            self.stop_output(body, bus, &reason, op, call_ms, false);
             self.next_probe_ns = now_ns + self.reconnect_delay_ns;
             return;
         }
@@ -331,7 +337,7 @@ impl<'a> LoopState<'a> {
                 return;
             }
             let reason = result.state.reason.clone();
-            self.stop_output(body, bus, &reason, op, call_ms);
+            self.stop_output(body, bus, &reason, op, call_ms, result.stop_confirmed);
             self.next_probe_ns = now_ns + self.reconnect_delay_ns;
             self.next_acquire_ns = self.next_probe_ns;
             return;
@@ -373,6 +379,9 @@ impl<'a> LoopState<'a> {
         if !self.stats.control.lease_valid {
             self.stats.zero_output = true;
             self.idle_lease_since_ns = 0;
+        } else if !self.stats.control.control_assured {
+            self.stats.zero_output = false;
+            self.idle_lease_since_ns = 0;
         }
         self.next_probe_ns = now_ns + CONTROL_INSPECT_PERIOD_NS;
     }
@@ -395,7 +404,7 @@ impl<'a> LoopState<'a> {
             self.stats.backend_errors += 1;
             if !acquiring {
                 let reason = self.stats.control.reason.clone();
-                self.stop_output(body, bus, &reason, "refresh", call_ms);
+                self.stop_output(body, bus, &reason, "refresh", call_ms, false);
             } else {
                 self.stats.zero_output = false;
             }
@@ -425,6 +434,7 @@ impl<'a> LoopState<'a> {
                 &reason,
                 if acquiring { "acquire" } else { "refresh" },
                 call_ms,
+                false,
             );
             self.next_probe_ns = now_ns + self.reconnect_delay_ns;
             self.next_acquire_ns = self.next_probe_ns;
@@ -703,7 +713,6 @@ pub fn run_driver_loop(
             state.stats.ready = false;
             state.stats.control.ready = false;
             state.stats.control.control_assured = false;
-            state.stats.control.lease_valid = false;
             state.stats.control.reason = "profile_transition".to_string();
             state.stats.body = body.state();
             state.core.reset();
@@ -712,7 +721,7 @@ pub fn run_driver_loop(
                 state.next_probe_ns = now_ns;
                 state.next_acquire_ns = now_ns;
             }
-            if state.stats.control.lease_valid {
+            if state.stats.control.control_assured {
                 if now_ns >= state.next_probe_ns {
                     state.refresh_control(body, bus, now_ns, false);
                 }
@@ -724,13 +733,15 @@ pub fn run_driver_loop(
             if let Some(action) = state.core.take(send_time_ns) {
                 let want_motion =
                     action.reason == ActionReason::Command && !action.velocity.is_zero();
-                if !state.stats.control.lease_valid {
+                if !state.stats.control.control_assured {
                     let was_zero = state.stats.zero_output;
                     if !want_motion {
                         state.idle_lease_since_ns = 0;
                         state.stats.last_reason = action.reason.name().to_string();
-                        state.stats.zero_output = state.stats.connected;
-                        if state.stats.connected {
+                        let lease_clear =
+                            state.stats.connected && !state.stats.control.lease_valid;
+                        state.stats.zero_output = lease_clear;
+                        if lease_clear {
                             state.note_zero_without_walk();
                             state.stats.last_send_s = wall_epoch_s();
                             state.stats.last_output_kind = "idle_no_lease".to_string();
@@ -756,7 +767,7 @@ pub fn run_driver_loop(
                         if !owner_blocked && send_time_ns >= state.next_acquire_ns {
                             state.refresh_control(body, bus, send_time_ns, true);
                         }
-                        if state.stats.control.lease_valid {
+                        if state.stats.control.control_assured {
                             // Re-read after blocking acquire so an expired or superseded pre-lease command cannot move the robot.
                             state.receive_command(bus);
                             let post_ns = steady_now_ns();
@@ -776,7 +787,8 @@ pub fn run_driver_loop(
                             state.next_control_state_ns = post_ns;
                         } else {
                             state.stats.last_reason = action.reason.name().to_string();
-                            state.stats.zero_output = state.stats.connected;
+                            state.stats.zero_output =
+                                state.stats.connected && !state.stats.control.lease_valid;
                             if owner_blocked {
                                 state.stats.control.reason =
                                     if state.stats.control.owner == "yunzhuo" {
@@ -791,7 +803,7 @@ pub fn run_driver_loop(
                 } else {
                     state.send(body, bus, &action, send_time_ns);
                     state.next_control_state_ns = send_time_ns;
-                    if !state.stats.control.lease_valid || want_motion {
+                    if !state.stats.control.control_assured || want_motion {
                         state.idle_lease_since_ns = 0;
                     } else {
                         let release_now = action.reason != ActionReason::Command;
@@ -812,7 +824,7 @@ pub fn run_driver_loop(
                         }
                     }
                 }
-            } else if state.stats.control.lease_valid
+            } else if state.stats.control.control_assured
                 && state.idle_lease_since_ns != 0
                 && (send_time_ns - state.idle_lease_since_ns) >= IDLE_LEASE_RELEASE_DELAY_NS
             {

@@ -9,6 +9,20 @@ const POLL_STEP_NS: i64 = 100_000_000;
 const READY_STEP_NS: i64 = 500_000_000;
 const WAIT_TIMEOUT_NS: i64 = 15 * ONE_SECOND_NS;
 const STAGE_TIMEOUT_NS: i64 = 20 * ONE_SECOND_NS;
+const PROFILE_SWITCH_MAX_TILT_DEG: f64 = 12.0;
+
+fn check_tilt_gate(body: &dyn ProfileBody) -> Result<(), &'static str> {
+    match body.body_tilt_deg() {
+        Some(deg) if deg.is_finite() => {
+            if deg > PROFILE_SWITCH_MAX_TILT_DEG {
+                Err("profile_switch_slope_exceeded")
+            } else {
+                Ok(())
+            }
+        }
+        _ => Err("profile_switch_tilt_unknown"),
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProfileRequest {
@@ -92,6 +106,9 @@ pub trait ProfileBody {
     fn motor_power(&mut self, enabled: bool) -> BodyResult;
     fn switch_profile(&mut self, profile: &str) -> BodyResult;
     fn refresh(&mut self) -> BodyResult;
+    fn body_tilt_deg(&self) -> Option<f64> {
+        None
+    }
     fn aborted(&self) -> bool {
         false
     }
@@ -175,15 +192,25 @@ impl ProfileSwitch {
         {
             return;
         }
+        if self.status.task_id == request.task_id && self.status.requirement == request.requirement
+        {
+            self.last_request_ns = now_ns;
+            if self.paused {
+                self.next_step_ns = now_ns;
+            }
+            self.paused = false;
+            return;
+        }
+        // Reject mid-switch replacement once motion state has been mutated so `motion_changed`
+        // cannot be cleared while the robot is grounding, disabling, or switching profiles.
+        if self.motion_changed && self.holds_motion() {
+            return;
+        }
         self.last_request_ns = now_ns;
         if self.paused {
             self.next_step_ns = now_ns;
         }
         self.paused = false;
-        if self.status.task_id == request.task_id && self.status.requirement == request.requirement
-        {
-            return;
-        }
         self.status.task_id = request.task_id.clone();
         self.status.requirement = request.requirement.clone();
         self.status.phase = "switching".to_string();
@@ -345,6 +372,17 @@ impl ProfileSwitch {
             self.enter_stage(next_inspect, now_ns);
         }
 
+        // Refuse grounding or motor-disable profile switches when attitude is unknown or too steep
+        // before mutating motion state so holds_motion() releases immediately and motors stay powered.
+        if self.stage == ProfileStage::Stop
+            && (observed.requires_grounded || observed.requires_disabled)
+        {
+            if let Err(reason) = check_tilt_gate(body) {
+                self.fail(reason.to_string());
+                return;
+            }
+        }
+
         if self.holds_motion() && !zero_command {
             if !self.stopped {
                 self.motion_changed = true;
@@ -411,6 +449,10 @@ impl ProfileSwitch {
                     if body.aborted() {
                         return;
                     }
+                    if let Err(reason) = check_tilt_gate(body) {
+                        self.fail(reason.to_string());
+                        return;
+                    }
                     self.motion_changed = true;
                     let result = body.act(BodyAction::Sit);
                     if body.aborted() {
@@ -438,6 +480,10 @@ impl ProfileSwitch {
                 return;
             };
             if motors_enabled {
+                if let Err(reason) = check_tilt_gate(body) {
+                    self.fail(reason.to_string());
+                    return;
+                }
                 self.motion_changed = true;
                 let result = body.motor_power(false);
                 if body.aborted() {

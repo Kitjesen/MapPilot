@@ -423,10 +423,15 @@ class FrontierScorer:
         self._room_priors_cache: dict[int, float] = {}
 
         self._room_object_kg = None
+        self._scene_memory = None
 
         self._frontier_desc_cache: dict[str, str] = {}
 
         self._bilingual_kw_cache: dict[str, set[str]] = {}
+
+    def set_scene_memory(self, scene_memory: Any | None) -> None:
+        """Bind OnlineSceneMemory for unified anchor, room-prior, and absent-support scoring."""
+        self._scene_memory = scene_memory
 
     def update_costmap(
         self,
@@ -652,6 +657,8 @@ class FrontierScorer:
         scene_objects: list[dict] | None = None,
         scene_relations: list[dict] | None = None,
         scene_rooms: list[dict] | None = None,
+        scene_memory: Any | None = None,
+        search_since_ts: float | None = None,
     ) -> list[Frontier]:
         """Score frontiers."""
         if not self._frontiers:
@@ -834,6 +841,30 @@ class FrontierScorer:
             sticky_penalty = sticky_penalties[fi]
             if sticky_penalty > 0:
                 frontier.score *= 1.0 - sticky_penalty
+
+        for frontier in self._frontiers:
+            frontier.memory_reason = ""
+        mem = scene_memory or self._scene_memory
+        if mem is not None and callable(getattr(mem, "rank_frontiers_with_memory", None)):
+            raw_frontiers = [
+                {
+                    "idx": idx,
+                    "x": float(frontier.center_world[0]),
+                    "y": float(frontier.center_world[1]),
+                    "score": float(frontier.score),
+                }
+                for idx, frontier in enumerate(self._frontiers)
+            ]
+            ranked = mem.rank_frontiers_with_memory(
+                raw_frontiers,
+                instruction,
+                search_since_ts=search_since_ts,
+            )
+            for item in ranked:
+                idx = item.get("idx")
+                if isinstance(idx, int) and 0 <= idx < len(self._frontiers):
+                    self._frontiers[idx].score = float(item.get("score", self._frontiers[idx].score))
+                    self._frontiers[idx].memory_reason = str(item.get("memory_reason", ""))
 
         self._frontiers.sort(key=lambda f: f.score, reverse=True)
 

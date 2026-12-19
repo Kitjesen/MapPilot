@@ -164,9 +164,9 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
     }
   }, [previewDisabledReason, goalAcceptanceRadius, goalHeadingEditing, goalMaxSpeed, goalYaw])
 
-  // Debounced auto-preview when a pending goal is selected or edited.
+  // Debounced auto-preview when a pending goal is selected, edited, or returns already stale.
   useEffect(() => {
-    if (!pendingGoal || previewCurrent || goalSendPending || goalPreviewError || isMappingWorkspace || isMappingSession || isExplorationSession || observe
+    if (!pendingGoal || previewCurrent || goalPreviewPending || goalSendPending || goalPreviewError || isMappingWorkspace || isMappingSession || isExplorationSession || observe
       || goalHeadingEditing || navigationSelectionMode !== 'single') return
     if (typeof pendingGoal.z !== 'number' || !Number.isFinite(pendingGoal.z)) return
     const timer = window.setTimeout(() => {
@@ -174,9 +174,9 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
     }, 220)
     return () => window.clearTimeout(timer)
   }, [
-    goalAcceptanceRadius, goalMaxSpeed, goalHeadingEditing, goalPreviewError, goalYaw, goalSendPending,
+    goalAcceptanceRadius, goalMaxSpeed, goalHeadingEditing, goalPreviewError, goalPreviewPending, goalYaw, goalSendPending,
     handlePendingGoal, isExplorationSession, isMappingSession, isMappingWorkspace, navigationSelectionMode,
-    observe, pendingGoal, previewCurrent,
+    observe, pendingGoal, pendingGoalPreview, previewCurrent,
   ])
 
   // Silent background refresh while moving so the confirmation card never flickers.
@@ -308,7 +308,7 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
       showToast(motionStartBlockedReason || '无法引导探索', 'error')
       return
     }
-    const { x, y } = pendingGoal
+    const { x, y, z } = pendingGoal
     setDirectedExplorationBusy(true)
     setExplorationStatusLoading(true)
     try {
@@ -320,12 +320,13 @@ export function useGoalPreview(options: UseGoalPreviewOptions) {
         return
       }
       await api.setDirectedExplorationTarget(x, y, {
+        z: typeof z === 'number' && Number.isFinite(z) ? z : undefined,
         ttl_s: api.DIRECTED_EXPLORATION_TTL_S,
         reason: 'web_scene_selected_point',
       })
       setPendingGoal(current => (current && current.x === x && current.y === y ? null : current))
       setPendingGoalPreview(null)
-      showToast(`已引导探索至 (${x.toFixed(2)}, ${y.toFixed(2)})`, 'success')
+      showToast(`已引导 (${x.toFixed(1)}, ${y.toFixed(1)})`, 'success')
     } catch (e: unknown) {
       showToast(api.formatCommandError(e, '引导探索失败'), 'error')
     } finally {

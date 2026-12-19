@@ -60,6 +60,20 @@ fn install_signal_handlers() {
     let _ = stop_flag();
 }
 
+const WORKER_THREADS_MIN: usize = 1;
+const WORKER_THREADS_MAX: usize = 16;
+
+// Cap default workers to half the host cores (2..=4) so 4-core SBCs like RPi 5
+// leave CPU headroom for SLAM/nav daemons while honoring LINGTU_GATEWAY_WORKER_THREADS.
+fn resolve_worker_threads(env_val: Option<&str>, cores: usize) -> usize {
+    if let Some(raw) = env_val {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            return n.clamp(WORKER_THREADS_MIN, WORKER_THREADS_MAX);
+        }
+    }
+    (cores / 2).clamp(2, 4)
+}
+
 fn main() -> ExitCode {
     install_signal_handlers();
 
@@ -83,7 +97,15 @@ fn main() -> ExitCode {
         .try_init();
 
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    let worker_threads = resolve_worker_threads(
+        env::var("LINGTU_GATEWAY_WORKER_THREADS").ok().as_deref(),
+        cores,
+    );
     let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
         .enable_all()
         .build()
     {
@@ -113,6 +135,7 @@ fn main() -> ExitCode {
 
         tracing::info!(
             addr = %bind_addr,
+            worker_threads,
             zenoh_live = state.backend.is_live_zenoh(),
             auth_enabled = state.auth.enabled(),
             "lingtu_gateway listening"
@@ -132,4 +155,32 @@ fn main() -> ExitCode {
         }
         ExitCode::SUCCESS
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Default cap leaves headroom on 4-core SBCs (RPi 5 -> 2) and caps larger boards at 4.
+    #[test]
+    fn worker_thread_cap() {
+        assert_eq!(resolve_worker_threads(None, 1), 2);
+        assert_eq!(resolve_worker_threads(None, 2), 2);
+        assert_eq!(resolve_worker_threads(None, 4), 2);
+        assert_eq!(resolve_worker_threads(None, 6), 3);
+        assert_eq!(resolve_worker_threads(None, 8), 4);
+        assert_eq!(resolve_worker_threads(None, 16), 4);
+    }
+
+    // Explicit LINGTU_GATEWAY_WORKER_THREADS overrides default and clamps to 1..=16.
+    #[test]
+    fn worker_thread_env_override() {
+        assert_eq!(resolve_worker_threads(Some("1"), 8), 1);
+        assert_eq!(resolve_worker_threads(Some(" 6 "), 4), 6);
+        assert_eq!(resolve_worker_threads(Some("0"), 4), 1);
+        assert_eq!(resolve_worker_threads(Some("64"), 4), 16);
+        assert_eq!(resolve_worker_threads(Some(""), 4), 2);
+        assert_eq!(resolve_worker_threads(Some("bad"), 8), 4);
+        assert_eq!(resolve_worker_threads(Some("-2"), 8), 4);
+    }
 }

@@ -80,6 +80,14 @@ function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' ? value as Record<string, unknown> : null
 }
 
+function normalizeJointRobotModel(raw: unknown): RobotJointModel | null {
+  if (typeof raw !== 'string') return null
+  const normalized = raw.trim().toLowerCase()
+  if (normalized === 'go2' || normalized === 'unitree/go2') return 'go2'
+  if (normalized.includes('thunder')) return 'thunder_v4'
+  return null
+}
+
 function parseJointSnapshot<TName extends string>(
   value: unknown,
   receivedAtMs: number,
@@ -88,7 +96,7 @@ function parseJointSnapshot<TName extends string>(
   maxSourceAgeS: number,
 ): { stamp: number; sourceAgeS: number; receivedAtMs: number; positions: Record<TName, number> } | null {
   const event = record(value)
-  if (!event || event.type !== 'joint_state' || event.robot_model !== expectedModel) return null
+  if (!event || event.type !== 'joint_state' || normalizeJointRobotModel(event.robot_model) !== expectedModel) return null
   if (!Number.isFinite(receivedAtMs)) return null
   if (typeof event.stamp !== 'number' || !Number.isFinite(event.stamp) || event.stamp <= 0) return null
   if (typeof event.source_age_s !== 'number' || !Number.isFinite(event.source_age_s)

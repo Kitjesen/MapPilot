@@ -89,10 +89,10 @@ const RIBBON_CONFIG: Record<TrajectoryRibbonKind, {
   waveSpatialFreq: number
   startFadeM: number
 }> = {
-  global: { widthScale: 1.0, zBias: 0.052, renderOrder: 44, baseFlowRate: 0.85, waveSpatialFreq: 1.0, startFadeM: 0.22 },
-  local: { widthScale: 0.82, zBias: 0.074, renderOrder: 49, baseFlowRate: 1.35, waveSpatialFreq: 1.45, startFadeM: 0.05 },
-  preview: { widthScale: 1.0, zBias: 0.060, renderOrder: 46, baseFlowRate: 0.95, waveSpatialFreq: 1.1, startFadeM: 0.18 },
-  agent: { widthScale: 1.0, zBias: 0.064, renderOrder: 47, baseFlowRate: 0.9, waveSpatialFreq: 1.05, startFadeM: 0.18 },
+  global: { widthScale: 0.44, zBias: 0.052, renderOrder: 44, baseFlowRate: 0.85, waveSpatialFreq: 1.0, startFadeM: 0.22 },
+  local: { widthScale: 0.36, zBias: 0.074, renderOrder: 49, baseFlowRate: 1.35, waveSpatialFreq: 1.45, startFadeM: 0.05 },
+  preview: { widthScale: 0.46, zBias: 0.060, renderOrder: 46, baseFlowRate: 0.95, waveSpatialFreq: 1.1, startFadeM: 0.18 },
+  agent: { widthScale: 0.44, zBias: 0.064, renderOrder: 47, baseFlowRate: 0.9, waveSpatialFreq: 1.05, startFadeM: 0.18 },
 }
 
 const VERTEX_SHADER = /* glsl */ `
@@ -146,10 +146,10 @@ void main() {
   float side = abs(vSide);
 
   // Full-width silky floor band matching the robot body (|side| <= 0.72), feathering smoothly to zero at 1.0 (zero wireframe).
-  float edgeMask = smoothstep(1.0, 0.74, side);
-  float bodyBand = 1.0 - smoothstep(0.56, 0.84, side);
-  float outerAura = exp(-pow(max(0.0, side - 0.56), 2.0) * 16.0) * edgeMask;
-  float centerSpine = exp(-side * side * 7.5) * edgeMask;
+  float edgeMask = smoothstep(1.0, 0.72, side);
+  float bodyBand = 1.0 - smoothstep(0.44, 0.76, side);
+  float outerAura = exp(-pow(max(0.0, side - 0.48), 2.0) * 18.0) * edgeMask;
+  float centerSpine = exp(-side * side * 14.0) * edgeMask;
 
   // Parabolic crescent light wave sweeping across the full robot-width ribbon (organic fluid motion).
   float curvedCoord = vDist - side * side * 0.34;
@@ -174,7 +174,7 @@ void main() {
   baseColor = mix(baseColor, uColorClimb, climbMix * 0.52);
   vec3 finalColor = mix(baseColor, uColorPulse, clamp((centerSpine * 0.42 + bodyBand * 0.28) * wave + climbMix * chevron * 0.45 + tipBloom * 0.65, 0.0, 1.0));
 
-  float alpha = (outerAura * 0.20 + bodyBand * 0.46 * flow + centerSpine * 0.24 * (0.65 + 0.45 * wave) + climbMix * chevron * 0.16 * bodyBand + tipBloom)
+  float alpha = (outerAura * 0.12 + bodyBand * 0.28 * flow + centerSpine * 0.56 * (0.72 + 0.35 * wave) + climbMix * chevron * 0.18 * bodyBand + tipBloom * 0.75)
     * startFade * endFade * uOpacity;
 
   if (alpha < 0.004) discard;

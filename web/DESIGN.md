@@ -2,19 +2,23 @@
 
 ## Scene and settings — 2026-12-15
 
-Keep the centre of the map clear. The upper left identifies the map,
-localization and control owner. The speed panel below it holds mileage and
-pose. Narrow screens keep the speed visible and expand the other readings
-on demand. The mode selector, scene tools and independent emergency stop
-must remain reachable in portrait and landscape.
+Keep the centre of the map clear. Show the map and control owner at the upper
+left. Surface localization changes there and keep routine tracking details in
+map information. Select the speed to see mileage, pose and body readings on
+any screen. Select the current mode to change modes or choose a navigation
+map. Keep task stop, manual takeover and emergency stop directly accessible.
 
-Place alerts, the current task and view tools in one stack. An operator can
-measure a distance or separate floors without losing the active task or its
-stop action. Show the task state supplied by navigation. A successful
+Group alerts, task feedback and view status beside the speed or below it on
+narrow screens. Reserve room below this group for Layers and camera previews.
+Keep idle tools neutral. Retain status colors for warnings, errors and control
+ownership. An operator can measure a distance or separate floors without
+losing the active task or its stop action. Show the task state supplied by navigation. A successful
 cancellation request confirms submission only.
 
-Use the floor rail and point cloud together. The selected floor and the
-robot's floor are distinct. Separate floors for viewing only, fit the camera
+The floor control shows the current view. Its menu identifies the robot's
+floor separately and offers an exploded view. Use the existing structure
+palette by default so floors remain distinguishable. Height and monochrome
+are available in Layers. Separate floors for viewing only, fit the camera
 to the displayed bounds, and keep the locator aligned with the model.
 Missing pose data must not leave a live position marker.
 

@@ -77,13 +77,17 @@ def _assert_gateway_map_save_idle(gw: Any) -> None:
 
 
 def _stop_gateway_exploration(gw: Any, reason: str) -> None:
-    commands = navigation_commands(gw)
-    stop_fn = getattr(commands, "stop_exploration", None) if commands is not None else None
-    if callable(stop_fn):
-        try:
-            stop_fn(reason=reason)
-        except Exception:
-            logger.debug("Exploration stop hook skipped during mode transition", exc_info=True)
+    from lingtu.mode_controller import stop_native_exploration
+
+    raw_env = str(getattr(gw, "_compiled_env", None) or os.environ.get("LINGTU_ENV") or "real").strip().lower()
+    env = raw_env if raw_env in {"real", "sim"} else "real"
+    session_id = str(getattr(gw, "_compiled_product_session_id", "") or "persistent").strip() or "persistent"
+    stop_native_exploration(
+        navigation_commands(gw),
+        reason,
+        env=env,
+        default_session_id=session_id,
+    )
     gw._exploring = False
 
 
@@ -224,7 +228,7 @@ def _recover_live_mode(
     )
 
     explore = _read_fresh_status(
-        resolve_explore_status_path(),
+        resolve_explore_status_path(env=env),
         max_age_s=_env_max_age("LINGTU_EXPLORE_STATUS_MAX_AGE_S", 6.0),
     )
     nav = _read_fresh_status(
@@ -515,12 +519,156 @@ def execute_mode_stop(
     return 200, {"ok": True, **state.to_dict()}
 
 
+def explore_status_payload(gw: Any) -> dict[str, Any]:
+    """Build GET /api/v1/explore/status payload from live lingtu_explore_dds status."""
+
+    from lingtu.mode_controller import _explore_snapshot_active, resolve_explore_status_path
+
+    raw_env = str(getattr(gw, "_compiled_env", None) or os.environ.get("LINGTU_ENV") or "real").strip().lower()
+    env = raw_env if raw_env in {"real", "sim"} else "real"
+    snapshot = _read_fresh_status(
+        resolve_explore_status_path(env=env),
+        max_age_s=_env_max_age("LINGTU_EXPLORE_STATUS_MAX_AGE_S", 6.0),
+    )
+    controller = getattr(gw, "_mode_controller", None)
+    mode_state = controller.current_mode() if controller is not None and callable(getattr(controller, "current_mode", None)) else None
+
+    if snapshot is not None:
+        active = _explore_snapshot_active(snapshot)
+        map_info = snapshot.get("map") if isinstance(snapshot.get("map"), Mapping) else {}
+        map_id = str(map_info.get("map_id") or "")
+        run_id = str(snapshot.get("exploration_run_id") or "")
+        route = str(snapshot.get("route") or (mode_state.explore_route if mode_state else "") or "live")
+        state_name = str(snapshot.get("state") or ("running" if active else "idle"))
+        reason = str(snapshot.get("reason") or "")
+        return {
+            "available": True,
+            "backend": "tare",
+            "exploring": active,
+            "active": active,
+            "paused": bool(snapshot.get("paused", False)),
+            "ready": bool(snapshot.get("ready", False)),
+            "run_id": run_id,
+            "exploration_run_id": run_id,
+            "state": state_name,
+            "route": route,
+            "map_id": map_id,
+            "map": dict(map_info),
+            "reason": reason,
+            "pending_goal": snapshot.get("pending_goal"),
+            "pending_segment": snapshot.get("pending_segment"),
+            "planner": snapshot.get("planner"),
+            "counters": snapshot.get("counters"),
+            "run_event_outbox": snapshot.get("run_event_outbox"),
+            "tare": {
+                "runtime": "native_dds",
+                "active": active,
+            },
+        }
+
+    active = bool(getattr(gw, "_exploring", False))
+    route = str((mode_state.explore_route if mode_state else None) or ("map" if mode_state and mode_state.map_name else "live"))
+    map_id = str((mode_state.map_name if mode_state else None) or "")
+    return {
+        "available": navigation_commands(gw) is not None,
+        "backend": "tare",
+        "exploring": active,
+        "active": active,
+        "paused": False,
+        "ready": False,
+        "run_id": "",
+        "exploration_run_id": "",
+        "state": "running" if active else "idle",
+        "route": route,
+        "map_id": map_id,
+        "map": None,
+        "reason": "",
+        "pending_goal": None,
+        "pending_segment": None,
+        "planner": None,
+        "counters": None,
+        "run_event_outbox": None,
+        "tare": {
+            "runtime": "native_dds",
+            "active": active,
+        },
+    }
+
+
+def register_mode_routes(app: FastAPI, gw: Any) -> None:
+    """Register direct /api/v1/mode and /api/v1/explore/status routes on GatewayModule."""
+
+    @app.get("/api/v1/mode", summary="Current runtime mode and capabilities")
+    async def mode_status():
+        return await asyncio.to_thread(mode_status_payload, gw)
+
+    @app.post("/api/v1/mode/switch", summary="Switch active runtime mode online")
+    async def mode_switch(request: HttpRequest):
+        try:
+            body = await request.json()
+        except ValueError:
+            return JSONResponse(
+                {"ok": False, "error": "invalid_json", "message": "Invalid JSON request"},
+                status_code=400,
+            )
+        if not isinstance(body, dict):
+            return JSONResponse(
+                {"ok": False, "error": "invalid_body", "message": "Expected a JSON object"},
+                status_code=400,
+            )
+        client_id = (
+            str(request.headers.get("X-Operator-Id") or body.get("client_id") or "unknown").strip()
+            or "unknown"
+        )
+        status_code, payload = await asyncio.to_thread(
+            execute_mode_switch,
+            gw,
+            body,
+            client_id=client_id,
+            default_reason="operator_switch",
+        )
+        return payload if status_code == 200 else JSONResponse(payload, status_code=status_code)
+
+    @app.post("/api/v1/mode/stop", summary="Stop active task and return to safe teleop_avoid standby")
+    async def mode_stop(request: HttpRequest):
+        reason = "operator_stop"
+        try:
+            raw = await request.body()
+            if raw:
+                body = await request.json()
+                if isinstance(body, dict) and body.get("reason"):
+                    reason = str(body["reason"])
+        except ValueError:
+            return JSONResponse(
+                {"ok": False, "error": "invalid_json", "message": "Invalid JSON request"},
+                status_code=400,
+            )
+        status_code, payload = await asyncio.to_thread(execute_mode_stop, gw, reason=reason)
+        return payload if status_code == 200 else JSONResponse(payload, status_code=status_code)
+
+    @app.post("/api/v1/mode/reconcile", summary="Trigger desired-vs-observed mode reconciliation")
+    async def mode_reconcile():
+        controller = ensure_mode_controller(gw)
+        reconcile_fn = getattr(controller, "reconcile_once", None)
+        if not callable(reconcile_fn):
+            return {"ok": True, "reconcile": {"in_sync": True, "drifts": []}}
+        result = await asyncio.to_thread(reconcile_fn)
+        return {"ok": True, "reconcile": result, **controller.current_mode().to_dict()}
+
+    @app.get("/api/v1/explore/status", summary="Current native exploration status and progress")
+    @app.get("/api/v1/exploration/status", summary="Current native exploration status and progress")
+    async def explore_status():
+        return await asyncio.to_thread(explore_status_payload, gw)
+
+
 __all__ = [
     "ensure_follow_autonomy_mode",
     "ensure_mode_controller",
     "execute_mode_stop",
     "execute_mode_switch",
+    "explore_status_payload",
     "follow_mode_blocker",
     "mode_status_payload",
+    "register_mode_routes",
     "restore_follow_standby_mode",
 ]

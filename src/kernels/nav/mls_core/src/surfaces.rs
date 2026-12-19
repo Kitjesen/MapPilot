@@ -7,6 +7,18 @@ const MAX_LAYER_GRID_AREA: i64 = 4_000_000;
 const DENSE_ALWAYS_AREA: i64 = 65_536;
 const PARALLEL_CLOSE_CELLS: usize = 2048;
 const MAX_CLOSE_THREADS: usize = 8;
+const MLS_THREADS_ENV: &str = "LINGTU_MLS_THREADS";
+
+// Cap default fan-out to 2 workers on <= 4-core SBCs (e.g. RPi 5) so hole closing
+// leaves headroom for SLAM/navd, while honoring LINGTU_MLS_THREADS in 1..=hw.
+fn close_thread_budget(hw: usize, env_val: Option<&str>) -> usize {
+    let hw = hw.max(1);
+    match env_val.and_then(|s| s.trim().parse::<usize>().ok()) {
+        Some(n) => n.clamp(1, hw),
+        None if hw <= 4 => hw.clamp(1, 2),
+        None => hw.min(MAX_CLOSE_THREADS),
+    }
+}
 
 /// Extract observed surfaces and inferred cells using the DimOS surface rules.
 pub fn extract_surfaces(occupied: &[SurfaceCell], config: SurfaceConfig) -> SurfaceMap {
@@ -308,9 +320,9 @@ fn close_holes(
     }
     let total_cells: usize = layers.iter().map(|(_, l)| l.len()).sum();
     let threads = if layers.len() >= 2 && total_cells >= PARALLEL_CLOSE_CELLS {
-        std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(MAX_CLOSE_THREADS)
+        let hw = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let env_val = std::env::var(MLS_THREADS_ENV).ok();
+        close_thread_budget(hw, env_val.as_deref())
             .min(layers.len())
             .max(1)
     } else {
@@ -571,5 +583,24 @@ mod tests {
                 assert_eq!(got, expected, "width={width} passes={passes}");
             }
         }
+    }
+
+    // Verify 4-core SBC default cap, workstation default preservation, and env override clamping.
+    #[test]
+    fn close_thread_budget_caps() {
+        assert_eq!(close_thread_budget(1, None), 1);
+        assert_eq!(close_thread_budget(2, None), 2);
+        assert_eq!(close_thread_budget(4, None), 2);
+        assert_eq!(close_thread_budget(6, None), 6);
+        assert_eq!(close_thread_budget(8, None), 8);
+        assert_eq!(close_thread_budget(16, None), MAX_CLOSE_THREADS);
+
+        assert_eq!(close_thread_budget(4, Some("1")), 1);
+        assert_eq!(close_thread_budget(4, Some("4")), 4);
+        assert_eq!(close_thread_budget(4, Some("0")), 1);
+        assert_eq!(close_thread_budget(4, Some("99")), 4);
+        assert_eq!(close_thread_budget(16, Some("12")), 12);
+        assert_eq!(close_thread_budget(4, Some("invalid")), 2);
+        assert_eq!(close_thread_budget(4, Some(" 3 ")), 3);
     }
 }

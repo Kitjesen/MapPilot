@@ -18,10 +18,10 @@ use lingtu_nav_core::dynamic_clear::{DynamicClearCore, DynamicClearParams};
 use lingtu_nav_core::terrain::{TerrainAnalysisCore, TerrainParams};
 use lingtu_nav_rt::navd::is_tf_jump_at_body;
 use lingtu_nav_rt::traversability::{
-    build_fast_occupancy_grid, build_height_risk_grid, build_surface_risk_grid, cloud_to_map_xyz,
-    encode_trinary_exploration, make_header, project_risk_to_odom, to_map_meta, to_occupancy_msg,
-    ObservedFreeCache, Pose6D, RigidTransform, RollingExplorationMap, SafetyGrid2D,
-    TransformBuffer,
+    build_fast_occupancy_grid, build_height_risk_grid, build_surface_risk_mask,
+    cloud_to_map_xyz, encode_trinary_exploration, make_header, project_risk_to_odom, to_map_meta,
+    to_occupancy_msg, ObservedFreeCache, Pose6D, RigidTransform, RollingExplorationMap,
+    SafetyGrid2D, TransformBuffer,
 };
 use lingtu_zenoh_bus::generated::{messages as msg, topics};
 use lingtu_zenoh_bus::BusSession;
@@ -302,6 +302,7 @@ struct SlowOutput {
     stamp_s: f64,
     terrain_points: usize,
     terrain_risk_grid: SafetyGrid2D,
+    terrain_support_mask: Vec<u8>,
     connected_cells: usize,
     ceiling_cells: usize,
     dynamic_points: usize,
@@ -410,7 +411,7 @@ fn spawn_slow_worker(cfg: CliConfig) -> (Arc<(Mutex<WorkerSlot>, Condvar)>, thre
                 cfg.terrain_soft_height_m,
                 cfg.terrain_hard_height_m,
             );
-            let surf = build_surface_risk_grid(
+            let (surf, terrain_support_mask) = build_surface_risk_mask(
                 &cres.kept_xyzi,
                 inp.pose,
                 cfg.radius,
@@ -422,13 +423,16 @@ fn spawn_slow_worker(cfg: CliConfig) -> (Arc<(Mutex<WorkerSlot>, Condvar)>, thre
                 cfg.terrain_soft_slope_deg,
                 cfg.terrain_hard_slope_deg,
             );
-            let _ = risk.merge_max(&surf);
+            // Smooth continuous walkable slopes (< 35 deg, thin local cell column) override coarse
+            // 1 m patch height flags while walls, boulders, curbs, and steep slopes keep risk >= 80.
+            risk.apply_terrain_surface(None, &surf, &terrain_support_mask);
 
             let out = SlowOutput {
                 generation: inp.generation,
                 stamp_s: inp.stamp_s,
                 terrain_points: cres.kept_xyzi.len() / 4,
                 terrain_risk_grid: risk,
+                terrain_support_mask,
                 connected_cells: tres.connected_cells,
                 ceiling_cells: tres.ceiling_cells,
                 dynamic_points: cres.stats.dynamic_points,
@@ -472,10 +476,11 @@ fn run(cfg: CliConfig) -> Result<(), String> {
     let (worker_slot, worker_handle) = spawn_slow_worker(cfg.clone());
     let mut observed_free = ObservedFreeCache::new(cfg.resolution);
     let exp_size_xy = ((2.0 * cfg.radius) / cfg.resolution).round().max(16.0) as i32;
+    let exp_size_z = ((6.4 / cfg.resolution).round() as i32).clamp(32, 96);
     let mut rolling_exp = if cfg.exploration_enabled {
         Some(RollingExplorationMap::new(
             exp_size_xy,
-            24,
+            exp_size_z,
             cfg.resolution,
             cfg.radius * 2.0,
             cfg.obstacle_min_z as f32,
@@ -517,7 +522,7 @@ fn run(cfg: CliConfig) -> Result<(), String> {
     };
     let mut exp_reset_epoch = 1u64;
 
-    let mut terrain_risk: Option<SafetyGrid2D> = None;
+    let mut terrain_risk: Option<(SafetyGrid2D, Vec<u8>)> = None;
     let mut last_terrain_stamp_s = 0.0_f64;
     let mut slow_gen = 0u64;
     let mut last_slow_applied = 0u64;
@@ -550,7 +555,7 @@ fn run(cfg: CliConfig) -> Result<(), String> {
     let clear_maps = |w_slot: &Arc<(Mutex<WorkerSlot>, Condvar)>,
                           obs_free: &mut ObservedFreeCache,
                           r_exp: &mut Option<RollingExplorationMap>,
-                          t_risk: &mut Option<SafetyGrid2D>,
+                          t_risk: &mut Option<(SafetyGrid2D, Vec<u8>)>,
                           s_gen: u64,
                           s_reset: &mut u64,
                           e_epoch: &mut u64| {
@@ -678,7 +683,7 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                 last_connected = out.connected_cells;
                 last_ceiling = out.ceiling_cells;
                 last_cache_points = out.cache_points;
-                terrain_risk = Some(out.terrain_risk_grid);
+                terrain_risk = Some((out.terrain_risk_grid, out.terrain_support_mask));
                 slow_publish_count += 1;
             }
         }
@@ -771,8 +776,8 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                                 );
                                 last_observed_cells = obs.iter().filter(|&&b| b != 0).count();
                                 if terrain_fresh {
-                                    if let Some(ref tr) = terrain_risk {
-                                        let _ = occ_grid.merge_max(tr);
+                                    if let Some((ref tr, ref sup)) = terrain_risk {
+                                        occ_grid.apply_terrain_surface(None, tr, sup);
                                     }
                                 }
                                 if want_trav {
@@ -797,12 +802,18 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                             if want_exp {
                                 if let Some(ref mut re) = rolling_exp {
                                     let stamp_ns = (c_stamp.max(0.0) * 1e9).round() as i64;
-                                    if let Ok(mut snap) = re.update(&xyz, sensor_origin, pose.z, stamp_ns) {
-                                        if terrain_fresh {
-                                            if let Some(ref tr) = terrain_risk {
-                                                let _ = snap.grid.merge_max_masked(tr, &snap.observed);
-                                            }
-                                        }
+                                    let terrain_ref = if terrain_fresh {
+                                        terrain_risk.as_ref().map(|(tr, sup)| (tr, sup.as_slice()))
+                                    } else {
+                                        None
+                                    };
+                                    if let Ok(snap) = re.update_with_terrain(
+                                        &xyz,
+                                        sensor_origin,
+                                        pose.z,
+                                        stamp_ns,
+                                        terrain_ref,
+                                    ) {
                                         let mut trinary = Some(encode_trinary_exploration(
                                             &snap.grid,
                                             &snap.observed,
@@ -812,6 +823,7 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                                             &snap.grid,
                                             header.as_ref().unwrap().stamp.clone(),
                                         ));
+                                        let mut surfaces = Some(snap.surfaces);
                                         if want_grid {
                                             let rem = want_snap || want_exec;
                                             let _ = exp_grid_pub.publish(&msg::OccupancyGrid {
@@ -831,12 +843,13 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                                                 reset_epoch: exp_reset_epoch,
                                                 generation: snap.generation,
                                                 live: exp_live,
+                                                surfaces: if want_exec { surfaces.clone().unwrap() } else { surfaces.take().unwrap() },
                                             });
                                         }
                                         if want_exec {
                                             let trinary_vec = trinary.take().unwrap();
                                             let (terrain_cost, tr_ready) = if terrain_fresh {
-                                                if let Some(ref tr) = terrain_risk {
+                                                if let Some((ref tr, _)) = terrain_risk {
                                                     tr.project_u8(&snap.grid, 100)
                                                 } else {
                                                     (vec![100u8; trinary_vec.len()], false)
@@ -855,6 +868,7 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                                                 live: true,
                                                 terrain_risk_stamp: make_header(last_terrain_stamp_s, "map").stamp,
                                                 terrain_risk_ready: tr_ready,
+                                                surfaces: surfaces.take().unwrap(),
                                             });
                                         }
                                         last_exp_free = snap.free_cells;

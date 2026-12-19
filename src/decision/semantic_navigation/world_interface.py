@@ -344,6 +344,7 @@ def render_snapshot_crop(
     bbox_norm: Sequence[float] | None = None,
     *,
     title: str = "",
+    crop_override: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Render a 640x240 side-by-side context + zoomed crop inspection panel."""
     if bgr is None or getattr(bgr, "size", 0) == 0:
@@ -378,17 +379,20 @@ def render_snapshot_crop(
 
     # Right tile: zoomed aspect-preserving crop.
     right = np.full((tile_h, tile_w, 3), 22, dtype=np.uint8)
-    crop = bgr[py0:py1, px0:px1]
+    has_override = crop_override is not None and getattr(crop_override, "size", 0) > 0
+    crop = crop_override if has_override else bgr[py0:py1, px0:px1]
     ch, cw = crop.shape[:2]
     scale = min(float(tile_w - 8) / max(1, cw), float(body_h - 8) / max(1, ch))
     zw = max(8, min(tile_w - 4, int(round(cw * scale))))
     zh = max(8, min(body_h - 4, int(round(ch * scale))))
-    zoomed = cv2.resize(crop, (zw, zh), interpolation=cv2.INTER_CUBIC)
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+    zoomed = cv2.resize(crop, (zw, zh), interpolation=interp)
     ox = (tile_w - zw) // 2
     oy = hdr_h + (body_h - zh) // 2
     right[oy : oy + zh, ox : ox + zw] = zoomed
     cv2.rectangle(right, (ox, oy), (ox + zw - 1, oy + zh - 1), (0, 220, 255), 1)
-    cv2.putText(right, "zoom crop", (8, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 220, 255), 1)
+    right_lbl = "zoom crop (hi-res)" if has_override else "zoom crop"
+    cv2.putText(right, right_lbl, (8, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 220, 255), 1)
 
     panel = np.hstack([left, right])
     return panel, {"bbox_norm": norm_box, "crop_px": [px0, py0, px1, py1]}
@@ -521,6 +525,10 @@ class WorldInterface:
         mem = self._memory_getter()
         src_key = str(source or "live").strip() or "live"
         target_bgr: np.ndarray | None = None
+        crop_override: np.ndarray | None = None
+        crop_source = "live"
+        source_crop_size: list[int] | None = None
+        sub_crop_size: list[int] | None = None
         meta_out: dict[str, Any] = {"source": src_key}
         if src_key.lower() == "live":
             target_bgr = live_bgr
@@ -530,10 +538,62 @@ class WorldInterface:
             if snap is None:
                 return None, {"ok": False, "error": f"snapshot '{src_key}' not found"}
             target_bgr = snap.full_bgr if snap.full_bgr is not None else snap.bgr
+            crop_source = "full_frame" if snap.full_bgr is not None else "thumbnail"
             meta_out.update(snap.to_meta())
             title = f"{snap.snapshot_id} ({snap.room})"
+            if snap.full_bgr is None and snap.regions and snap.frame_size and callable(getattr(mem, "_region_photo", None)):
+                norm_box = _normalize_bbox_norm(bbox_norm)
+                fw, fh = snap.frame_size
+                fx0, fy0 = norm_box[0] * 0.001 * fw, norm_box[1] * 0.001 * fh
+                fx1, fy1 = norm_box[2] * 0.001 * fw, norm_box[3] * 0.001 * fh
+                f_area = max(1.0, (fx1 - fx0) * (fy1 - fy0))
+                best_rank: tuple[bool, float, float] | None = None
+                best_reg = None
+                for reg in snap.regions:
+                    if not reg.site or reg.box is None:
+                        continue
+                    rx0, ry0, rx1, ry1 = reg.box
+                    ix = max(0.0, min(fx1, float(rx1)) - max(fx0, float(rx0)))
+                    iy = max(0.0, min(fy1, float(ry1)) - max(fy0, float(ry0)))
+                    inter = ix * iy
+                    if inter <= 0.0:
+                        continue
+                    r_area = max(1.0, float((rx1 - rx0) * (ry1 - ry0)))
+                    iou = inter / (f_area + r_area - inter)
+                    containment = inter / f_area
+                    if iou >= 0.25 or containment >= 0.85:
+                        rank = (iou >= 0.25, iou, -r_area)
+                        if best_rank is None or rank > best_rank:
+                            best_rank = rank
+                            best_reg = reg
+                if best_reg is not None and best_reg.box is not None:
+                    photo = mem._region_photo(snap, best_reg.site)
+                    if photo is not None:
+                        p_meta, p_bytes = photo
+                        if p_meta.get("match", {}).get("source") == "capture" and p_bytes:
+                            decoded = cv2.imdecode(np.frombuffer(p_bytes, np.uint8), cv2.IMREAD_COLOR)
+                            if decoded is not None and decoded.size:
+                                ch, cw = decoded.shape[:2]
+                                tw_box = max(1.0, (fx1 - fx0) * (target_bgr.shape[1] / max(1.0, float(fw))))
+                                th_box = max(1.0, (fy1 - fy0) * (target_bgr.shape[0] / max(1.0, float(fh))))
+                                rx0, ry0, rx1, ry1 = best_reg.box
+                                rw, rh = max(1.0, float(rx1 - rx0)), max(1.0, float(ry1 - ry0))
+                                sx0 = max(0, min(cw - 4, int(round((fx0 - rx0) / rw * cw))))
+                                sy0 = max(0, min(ch - 4, int(round((fy0 - ry0) / rh * ch))))
+                                sx1 = max(sx0 + 4, min(cw, int(round((fx1 - rx0) / rw * cw))))
+                                sy1 = max(sy0 + 4, min(ch, int(round((fy1 - ry0) / rh * ch))))
+                                sub = decoded[sy0:sy1, sx0:sx1]
+                                if sub.size > 0 and max(sub.shape[1], sub.shape[0]) > max(tw_box, th_box):
+                                    crop_override = sub
+                                    crop_source = "stored_capture"
+                                    source_crop_size = [int(cw), int(ch)]
+                                    sub_crop_size = [int(sub.shape[1]), int(sub.shape[0])]
         if target_bgr is None or getattr(target_bgr, "size", 0) == 0:
             return None, {"ok": False, "error": f"camera frame unavailable for '{src_key}'"}
-        panel, crop_meta = render_snapshot_crop(target_bgr, bbox_norm, title=title)
-        meta_out.update({"ok": True, **crop_meta})
+        panel, crop_meta = render_snapshot_crop(target_bgr, bbox_norm, title=title, crop_override=crop_override)
+        meta_out.update({"ok": True, **crop_meta, "crop_source": crop_source})
+        if source_crop_size is not None:
+            meta_out["source_crop_size"] = source_crop_size
+        if sub_crop_size is not None:
+            meta_out["sub_crop_size"] = sub_crop_size
         return panel, meta_out

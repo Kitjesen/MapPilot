@@ -46,6 +46,10 @@ def test_profile_and_mode_declarations_load_cleanly() -> None:
     assert load_mode("nav").requires_map is True
     assert load_mode("teleop_avoid").teleop_local_planner is True
     assert load_mode("teleop").teleop_local_planner is False
+    exp_mode = load_mode("explore")
+    assert exp_mode.map_save_allowed is True
+    assert exp_mode.slam_mode_with_map == "localization"
+    assert exp_mode.map_save_allowed_with_map is False
 
 
 def test_up_and_down_real_stack_via_product_control(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -104,7 +108,13 @@ def test_compile_profile_run_plan_real_includes_full_persistent_stack(profile: s
     assert plan.native_nav["control_mode"] == "teleop_avoid"
     assert plan.native_nav["teleop_local_planner"] is True
     assert plan.lifecycle["slam_mode"] == "odometry"
-    assert plan.native_process_environment["LINGTU_EXPLORE_ROUTE"] == "live"
+    # Persistent online stacks leave LINGTU_EXPLORE_ROUTE unset so traversability tracks /maps/state.
+    assert "LINGTU_EXPLORE_ROUTE" not in plan.native_process_environment
+    assert plan.native_process_environment["LINGTU_EXPLORE_REPLAN_PERIOD_S"] == "1.5"
+    assert plan.native_process_environment["LINGTU_NAV_SEGMENT_MAX_DISTANCE_M"] == "12.0"
+    assert plan.native_process_environment["LINGTU_NAV_SEGMENT_MAX_WAYPOINTS"] == "128"
+    assert plan.native_process_environment["LINGTU_NAV_SEGMENT_RISK_STOP"] == "75.0"
+    assert plan.native_process_environment["LINGTU_NAV_SEGMENT_RISK_RESUME"] == "68.0"
     for role in ("lidar", "imu", "slam", "maps", "traversability", "nav", "driver", "explore", "host"):
         assert plan.has_process(role), f"{profile} missing persistent role {role}"
     assert plan.has_process("camera") is (profile in {"camera", "semantic"})
@@ -150,7 +160,12 @@ def test_compile_profile_run_plan_sim_includes_persistent_processes(monkeypatch:
     assert plan.product_variant == "standard"
     assert plan.native_nav["control_mode"] == "teleop_avoid"
     assert plan.native_process_environment["LINGTU_SLAM_MODE"] == "odometry"
-    assert plan.native_process_environment["LINGTU_EXPLORE_ROUTE"] == "live"
+    assert "LINGTU_EXPLORE_ROUTE" not in plan.native_process_environment
+    assert plan.native_process_environment["LINGTU_EXPLORE_REPLAN_PERIOD_S"] == "1.5"
+    assert plan.native_process_environment["LINGTU_NAV_SEGMENT_MAX_DISTANCE_M"] == "12.0"
+    assert plan.native_process_environment["LINGTU_NAV_SEGMENT_MAX_WAYPOINTS"] == "128"
+    assert plan.native_process_environment["LINGTU_NAV_SEGMENT_RISK_STOP"] == "75.0"
+    assert plan.native_process_environment["LINGTU_NAV_SEGMENT_RISK_RESUME"] == "68.0"
     for role in ("lidar", "imu", "slam", "maps", "traversability", "nav", "driver", "explore", "host"):
         assert plan.has_process(role)
     assert "AgentPlannerModule" in plan.modules

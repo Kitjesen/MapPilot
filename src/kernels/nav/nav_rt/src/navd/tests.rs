@@ -1557,8 +1557,9 @@ fn stop_evidence_physical_settled_proof() {
     assert!(!settled);
     assert_eq!(reason, "body_still_moving");
 
-    // Quiet below thresholds must hold for at least SETTLED_HOLD_DURATION_S (0.40s).
+    // Quiet below thresholds must hold continuously for at least SETTLED_HOLD_DURATION_S (0.40s).
     ev.on_odometry_twist([0.005, 0.0, 0.0], [0.0, 0.0, 0.01], 1.2);
+    ev.on_odometry_twist([0.005, 0.0, 0.0], [0.0, 0.0, 0.01], 1.4);
     ev.on_driver_state(&driver_zero, 1.4);
     let (settled, reason, dur) = ev.physical_settled(true, true, 1.4, 1.0, 1.0);
     assert!(!settled);
@@ -1575,6 +1576,200 @@ fn stop_evidence_physical_settled_proof() {
     // Non-zero command publication resets the physical settling window.
     ev.on_cmd_published(false);
     assert!(ev.quiet_since_s.is_none());
+}
+
+// StopEvidence::physical_settled blocks while driver_lease_valid is true and clears once released.
+#[test]
+fn settled_driver_lease_gate() {
+    let mut ev = StopEvidence::default();
+    let driver_leased = msg::DriverControlState {
+        connected: true,
+        ready: true,
+        motors_enabled: true,
+        zero_output: true,
+        lease_valid: true,
+        accepted_sequence: 10,
+        ..Default::default()
+    };
+    ev.on_stop_requested("req-lease");
+    ev.on_cmd_published(true);
+    ev.on_driver_state(&driver_leased, 1.0);
+    assert!(ev.driver_lease_valid);
+    assert!(ev.evaluate(true, true, 1.0, 1.0).2);
+
+    // Quiet past SETTLED_HOLD_DURATION_S must still block while walking lease is active.
+    ev.on_odometry_twist([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1.0);
+    ev.on_odometry_twist([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1.25);
+    ev.on_odometry_twist([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1.5);
+    ev.on_driver_state(&driver_leased, 1.5);
+    assert_eq!(
+        ev.physical_settled(true, true, 1.5, 1.0, 1.0),
+        (false, "driver_lease_active", 0.0)
+    );
+
+    // Releasing the lease settles immediately once hold duration is already met.
+    let driver_idle = msg::DriverControlState {
+        lease_valid: false,
+        ..driver_leased.clone()
+    };
+    ev.on_driver_state(&driver_idle, 1.55);
+    assert!(!ev.driver_lease_valid);
+    let (settled, reason, dur) = ev.physical_settled(true, true, 1.55, 1.0, 1.0);
+    assert!(settled);
+    assert_eq!(reason, "physical_settled");
+    assert!(dur >= SETTLED_HOLD_DURATION_S);
+
+    // Releasing the lease before SETTLED_HOLD_DURATION_S still waits for the hold window.
+    ev.on_cmd_published(false);
+    ev.on_cmd_published(true);
+    ev.on_odometry_twist([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 2.0);
+    ev.on_driver_state(&driver_leased, 2.0);
+    assert_eq!(
+        ev.physical_settled(true, true, 2.0, 1.0, 1.0),
+        (false, "driver_lease_active", 0.0)
+    );
+    ev.on_odometry_twist([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 2.2);
+    ev.on_driver_state(&driver_idle, 2.2);
+    let (settled, reason, dur) = ev.physical_settled(true, true, 2.2, 1.0, 1.0);
+    assert!(!settled);
+    assert_eq!(reason, "settling_hold_pending");
+    assert!(dur < SETTLED_HOLD_DURATION_S);
+    ev.on_odometry_twist([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 2.45);
+    ev.on_driver_state(&driver_idle, 2.45);
+    let (settled, reason, dur) = ev.physical_settled(true, true, 2.45, 1.0, 1.0);
+    assert!(settled);
+    assert_eq!(reason, "physical_settled");
+    assert!(dur >= SETTLED_HOLD_DURATION_S);
+
+    // Disconnecting clears driver_lease_valid and fails closed on disconnect.
+    ev.on_driver_state(&driver_leased, 2.5);
+    assert!(ev.driver_lease_valid);
+    ev.on_driver_state(
+        &msg::DriverControlState {
+            connected: false,
+            lease_valid: true,
+            ..Default::default()
+        },
+        2.55,
+    );
+    assert!(!ev.driver_lease_valid);
+    assert_eq!(
+        ev.physical_settled(true, true, 2.55, 1.0, 1.0),
+        (false, "driver_disconnected", 0.0)
+    );
+}
+
+// Repeated HOLD heartbeats refresh lease_deadline_s past 60 s while holding zero twist until RELEASE.
+#[test]
+fn hold_heartbeat_extends_lease() {
+    let mut auth = OperatorAuthority::default();
+    let claim = msg::OperatorMotionControl {
+        source_id: "arm:supervisor".into(),
+        source_epoch: 1,
+        source_sequence: 1,
+        request_id: "arm-claim-1".into(),
+        action: enums::OperatorMotionAction::CLAIM,
+        lease_ttl_ms: 60_000,
+        ..Default::default()
+    };
+    let ack = auth.handle_control(
+        &claim,
+        10.0,
+        enums::NavigationControlMode::AUTONOMY,
+        true,
+        false,
+        0,
+    );
+    assert!(ack.accepted);
+    assert!(auth.has_authority && !auth.holding);
+    assert!((auth.lease_deadline_s - 70.0).abs() < 1e-6);
+
+    let make_hold = |seq: u64, ttl_ms: u32| msg::OperatorMotionControl {
+        source_sequence: seq,
+        request_id: format!("arm-hold-{seq}"),
+        action: enums::OperatorMotionAction::HOLD,
+        lease_ttl_ms: ttl_ms,
+        ..claim.clone()
+    };
+
+    // Initial HOLD enters holding mode and refreshes deadline from lease_ttl_ms.
+    let ack = auth.handle_control(
+        &make_hold(2, 30_000),
+        10.5,
+        enums::NavigationControlMode::AUTONOMY,
+        true,
+        false,
+        1,
+    );
+    assert!(ack.accepted);
+    assert_eq!(ack.reason, "holding");
+    assert!(auth.holding);
+    assert!((auth.lease_deadline_s - 40.5).abs() < 1e-6);
+
+    // Zero lease_ttl_ms keeps existing deadline intact.
+    let ack = auth.handle_control(
+        &make_hold(3, 0),
+        12.0,
+        enums::NavigationControlMode::AUTONOMY,
+        true,
+        false,
+        2,
+    );
+    assert!(ack.accepted);
+    assert!(auth.holding);
+    assert!((auth.lease_deadline_s - 40.5).abs() < 1e-6);
+
+    // Heartbeat HOLDs keep holding past the initial 60 s window (t = 70.0) with zero twist.
+    let ack = auth.handle_control(
+        &make_hold(4, 60_000),
+        35.0,
+        enums::NavigationControlMode::AUTONOMY,
+        true,
+        false,
+        3,
+    );
+    assert!(ack.accepted);
+    assert!(auth.holding);
+    assert!((auth.lease_deadline_s - 95.0).abs() < 1e-6);
+
+    let ack = auth.handle_control(
+        &make_hold(5, 120_000),
+        65.0,
+        enums::NavigationControlMode::AUTONOMY,
+        true,
+        false,
+        4,
+    );
+    assert!(ack.accepted);
+    assert!(auth.holding);
+    assert!((auth.lease_deadline_s - 125.0).abs() < 1e-6);
+
+    let (twist, manual) = auth.evaluate(80.0).expect("hold lease should stay active past 60s");
+    assert!(!manual);
+    assert_eq!((twist.vx, twist.vy, twist.wz), (0.0, 0.0, 0.0));
+    assert!(auth.has_authority && auth.holding);
+    assert_eq!(auth.input_gate_reason, "holding");
+
+    // RELEASE cleanly returns authority.
+    let release = msg::OperatorMotionControl {
+        source_sequence: 6,
+        request_id: "arm-rel-6".into(),
+        action: enums::OperatorMotionAction::RELEASE,
+        lease_ttl_ms: 0,
+        ..claim
+    };
+    let ack = auth.handle_control(
+        &release,
+        80.1,
+        enums::NavigationControlMode::AUTONOMY,
+        true,
+        false,
+        5,
+    );
+    assert!(ack.accepted);
+    assert_eq!(ack.reason, "released");
+    assert!(!auth.has_authority && !auth.holding);
+    assert!(auth.evaluate(80.1).is_none());
 }
 
 // VP-Nav proprioceptive glass guard must ignore normal driving and safety stops, inject a
@@ -2091,18 +2286,18 @@ fn async_scene_glass_guard_wiring() {
     let masks = extract_glass_masks_from_semantic(&sem, 0);
     assert_eq!(masks.len(), 1);
 
-    assert!(scene.submit_glass_frame(robot_pos, robot_yaw, cam, &sem, 0, 1.05));
+    assert!(scene.submit_glass_frame(robot_pos, robot_yaw, cam, &sem, 0, 1.05, 1.05));
     scene.flush_plan_columns(robot_pos, 0.0, true, false);
     scene.poll_snapshot();
     assert_eq!(scene.glass_guard_plane_count(), 0, "single view must stay tentative");
 
-    assert!(!scene.submit_glass_frame(robot_pos, robot_yaw, cam, &sem, 0, 1.15));
+    assert!(!scene.submit_glass_frame(robot_pos, robot_yaw, cam, &sem, 0, 1.15, 1.15));
     assert_eq!(scene.semantic_input(), Some((1.05, 1)));
     scene.poll_snapshot();
     assert_eq!(scene.glass_guard_plane_count(), 0, "replayed semantic image");
 
     sem.header.stamp.nanosec = 200_000_000;
-    assert!(scene.submit_glass_frame(robot_pos, robot_yaw, cam, &sem, 0, 1.25));
+    assert!(scene.submit_glass_frame(robot_pos, robot_yaw, cam, &sem, 0, 1.25, 1.25));
     let dl2 = Instant::now() + Duration::from_secs(2);
     while Instant::now() < dl2 && scene.glass_guard_plane_count() == 0 {
         scene.poll_snapshot();
@@ -2145,7 +2340,7 @@ fn async_scene_glass_guard_wiring() {
     for n in 1..=2 {
         wide.header.stamp = msg::Time { sec: 30, nanosec: n * 100_000_000 };
         let t = 30.0 + n as f64 * 0.1;
-        scene.submit_glass_frame(robot_pos, robot_yaw, cam.scaled_to(64, 48), &wide, 7, t);
+        scene.submit_glass_frame(robot_pos, robot_yaw, cam.scaled_to(64, 48), &wide, 7, t, t);
         scene.flush_plan_columns(robot_pos, 0.0, true, false);
     }
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -2445,14 +2640,38 @@ fn blocked_forward_allows_inplace_turn() {
     let cfg = NavdConfig::default();
     let mut scene = ObstacleScene3D::new(&cfg);
     let geofence = GeofenceStore::new(None);
-    let mut wall = Vec::new();
-    for iy in -4..=4 {
-        for iz in 3..=7 {
-            wall.push([0.48_f32, (iy as f32) * 0.10, (iz as f32) * 0.10]);
+    let pos = [0.017, 0.027, 0.45];
+    let mut cloud_pts = Vec::new();
+    // Provide flat ground support under the robot so 3D surface classification succeeds.
+    for ix in -20..=20 {
+        for iy in -20..=20 {
+            cloud_pts.push([(ix as f32 + 0.5) * 0.05, (iy as f32 + 0.5) * 0.05, 0.0]);
         }
     }
-    let cloud = make_test_cloud(&wall, 1.0);
-    scene.ingest_cloud([0.048, 0.0, 0.45], &cloud, 1.0, 1.0);
+    // Barrier hugging just outside the robot's 360-deg OBB circumradius (`hypot(0.455, 0.305) = 0.548 m`)
+    // directly ahead of the robot: blocks every forward/arcing scale down to min_motion_speed_mps
+    // while keeping pure in-place rotation physically collision-free.
+    for &(x, y) in &[
+        (0.475_f32, -0.275_f32),
+        (0.525_f32, -0.225_f32),
+        (0.575_f32, -0.175_f32),
+        (0.575_f32, -0.125_f32),
+        (0.575_f32, -0.075_f32),
+        (0.575_f32, -0.025_f32),
+        (0.575_f32, 0.025_f32),
+        (0.575_f32, 0.075_f32),
+        (0.575_f32, 0.125_f32),
+        (0.575_f32, 0.175_f32),
+        (0.575_f32, 0.225_f32),
+        (0.575_f32, 0.275_f32),
+        (0.575_f32, 0.325_f32),
+    ] {
+        for iz in 6..=14 {
+            cloud_pts.push([x, y, iz as f32 * 0.05]);
+        }
+    }
+    let cloud = make_test_cloud(&cloud_pts, 1.0);
+    scene.ingest_cloud(pos, &cloud, 1.0, 1.0);
 
     let raw_cmd = LtNavTwist { vx: 0.8, vy: 0.0, wz: 0.8 };
     let eval_in = build_final_eval_input(
@@ -2465,7 +2684,7 @@ fn blocked_forward_allows_inplace_turn() {
         raw_cmd,
         LtNavTwist::default(),
         true,
-        Some(([0.048, 0.0, 0.45], 0.0)),
+        Some((pos, 0.0)),
         None,
         false,
     );
@@ -2809,4 +3028,489 @@ fn scene_rejects_persistent_static_keeps_mover() {
         1,
         "real pedestrian moving through free air must still predict"
     );
+}
+
+// Verify sensor timestamp pairing has no 5 s clock-domain cliff, raw depth inherits
+// CameraInfo.depth_scale even when depth occupancy is off, and SemanticImage never
+// overwrites a pending real glass_observation_v1 job.
+#[test]
+fn glass_sensor_pairing_scale_and_slot_priority() {
+    use crate::depth_supplement::{DepthFrame, DepthIntrinsics};
+    use crate::glass_guard::{CameraModel2d, GlassMask2d};
+    use crate::navd::scene::pair_sensor_fresh;
+
+    // Same-domain skew > max_skew_s must fail at BOTH 4.9 s and 5.1 s (no 5 s cliff).
+    assert!(!pair_sensor_fresh(Some(10.0), Some(14.9), Some(1.0), 1.05, None, 0.25));
+    assert!(!pair_sensor_fresh(Some(10.0), Some(15.1), Some(1.0), 1.05, None, 0.25));
+    // Replayed cache with matching old stamps but stale mono receipt must fail.
+    assert!(!pair_sensor_fresh(Some(10.0), Some(10.0), Some(1.0), 11.0, None, 0.25));
+    // Valid inference delay (0.20 s) with matching source stamps succeeds.
+    assert!(pair_sensor_fresh(Some(12.50), Some(12.50), Some(1.0), 1.20, None, 0.25));
+    // Cross-domain Unix wall clock + boot clock requires both wall freshness and mono proximity.
+    assert!(pair_sensor_fresh(
+        Some(1_750_000_010.0),
+        Some(42.3),
+        Some(1.0),
+        1.10,
+        Some(1_750_000_010.12),
+        0.25
+    ));
+    assert!(!pair_sensor_fresh(
+        Some(1_750_000_004.0),
+        Some(42.3),
+        Some(1.0),
+        1.10,
+        Some(1_750_000_010.12),
+        0.25
+    ));
+    assert!(!pair_sensor_fresh(
+        Some(1_750_000_010.0),
+        Some(42.3),
+        Some(1.0),
+        1.10,
+        None,
+        0.25
+    ));
+
+    // P1-03: CameraInfo.depth_scale = 0.00025 must apply to GlassGuard even with feed_occupancy=false.
+    // Raw value 11200 * 0.00025 = 2.80 m (on-plane solid wall -> REJECTED), whereas stale fallback
+    // 0.001 would turn 11200 into 11.2 m (far background -> false transparent!).
+    let mut cfg = NavdConfig::default();
+    cfg.glass_guard_enabled = true;
+    cfg.depth_supplement.enabled = false;
+    cfg.depth_supplement.depth_scale = 0.001;
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let cam = CameraModel2d::default();
+    let robot_pos = [0.0, 0.0, 0.45];
+    let p0 = [2.8, 0.8];
+    let p1 = [2.8, -0.8];
+    let mut bottom = Vec::new();
+    let (mut u_min, mut u_max, mut v_min, mut v_max) =
+        (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    for i in 0..=20 {
+        let f = i as f64 / 20.0;
+        let x = p0[0] + f * (p1[0] - p0[0]);
+        let y = p0[1] + f * (p1[1] - p0[1]);
+        let (ub, vb, _) = cam.project_world([x, y, 0.0], robot_pos, 0.0).unwrap();
+        let (_, vt, _) = cam.project_world([x, y, 1.1], robot_pos, 0.0).unwrap();
+        bottom.push((ub, vb));
+        u_min = u_min.min(ub);
+        u_max = u_max.max(ub);
+        v_min = v_min.min(vt);
+        v_max = v_max.max(vb);
+    }
+    let obs = crate::glass_guard::GlassInstanceObs {
+        mask: GlassMask2d {
+            u_min: u_min.clamp(0.0, 640.0),
+            u_max: u_max.clamp(0.0, 640.0),
+            v_min: v_min.clamp(0.0, 480.0),
+            v_max: v_max.clamp(0.0, 480.0),
+            confidence: 0.90,
+        },
+        bottom_edge_uv: bottom,
+        mask_w: 0,
+        mask_h: 0,
+        mask_bits: Vec::new(),
+        is_real_prediction: true,
+    };
+    let mut data = Vec::with_capacity(640 * 480 * 2);
+    for _ in 0..(640 * 480) {
+        data.extend_from_slice(&11200u16.to_le_bytes());
+    }
+    let depth_frame = DepthFrame {
+        stamp_s: 12.496,
+        width: 640,
+        height: 480,
+        step: 1280,
+        encoding: "16UC1".to_owned(),
+        data,
+        source: "zenoh",
+        inline_intrinsics: None,
+    };
+    let cam_info = DepthIntrinsics {
+        width: 640,
+        height: 480,
+        fx: 520.0,
+        fy: 520.0,
+        cx: 320.0,
+        cy: 240.0,
+        depth_scale: 0.00025,
+    };
+    assert!(!scene.ingest_depth_frame_ex(&depth_frame, Some(&cam_info), None, false, 1.0));
+    let mut floor_pts = Vec::new();
+    for ix in 1..=8 {
+        for iy in -4..=4 {
+            floor_pts.push([ix as f32 * 0.4, iy as f32 * 0.35, 0.0]);
+        }
+    }
+    let cloud = make_test_cloud(&floor_pts, 12.50);
+    scene.ingest_cloud_transformed(robot_pos, &cloud, None, None, 12.50, 1.02);
+    scene.ingest_glass_instances_latest_scan(
+        robot_pos,
+        0.0,
+        &cam,
+        &[obs],
+        Some(12.50),
+        Some(12.496),
+        None,
+        1.05,
+    );
+    assert_eq!(scene.glass_guard_plane_count(), 0);
+    assert!(
+        scene.glass_caution_zones().is_empty(),
+        "0.00025 depth_scale turns raw 11200 into 2.80 m on-plane opaque wall, rejecting false glass"
+    );
+}
+
+// Single quiet odometry sample followed by a 500 ms dropout (and a resumed sample after the gap)
+// must never falsely satisfy physical_settled.
+#[test]
+fn settled_rejects_odom_stall() {
+    let mut ev = StopEvidence::default();
+    let driver_zero = msg::DriverControlState {
+        connected: true,
+        ready: true,
+        motors_enabled: true,
+        zero_output: true,
+        lease_valid: false,
+        accepted_sequence: 5,
+        ..Default::default()
+    };
+    ev.on_stop_requested("req-stall");
+    ev.on_cmd_published(true);
+    ev.on_driver_state(&driver_zero, 1.0);
+    ev.on_odometry_twist([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1.0);
+
+    // 500 ms later with fresh driver state and odom_max_age_s=1.5, no new odom arrived -> not settled.
+    ev.on_driver_state(&driver_zero, 1.5);
+    let (settled, reason, dur) = ev.physical_settled(true, true, 1.5, 1.0, 1.5);
+    assert!(!settled, "single quiet odom + 500 ms stall must not settle");
+    assert_eq!(reason, "settling_hold_pending");
+    assert_eq!(dur, 0.0);
+
+    // A quiet sample arriving after a >0.35 s gap resets quiet_since_s instead of bridging the stall.
+    ev.on_odometry_twist([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1.5);
+    let (settled, reason, dur) = ev.physical_settled(true, true, 1.5, 1.0, 1.5);
+    assert!(!settled, "sample after >0.35 s odom gap must restart hold timer");
+    assert_eq!(reason, "settling_hold_pending");
+    assert_eq!(dur, 0.0);
+
+    // Continuous quiet samples spanning >= 0.40 s settle cleanly.
+    ev.on_odometry_twist([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1.75);
+    ev.on_odometry_twist([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1.95);
+    ev.on_driver_state(&driver_zero, 1.95);
+    let (settled, reason, dur) = ev.physical_settled(true, true, 1.95, 1.0, 1.5);
+    assert!(settled);
+    assert_eq!(reason, "physical_settled");
+    assert!(dur >= SETTLED_HOLD_DURATION_S);
+}
+
+// HOLD heartbeat arriving after lease_deadline_s must expire authority and reject renewal instead
+// of reviving the expired lease, even if evaluate() has not run yet.
+#[test]
+fn hold_after_expiry_rejected() {
+    let mut auth = OperatorAuthority::default();
+    let claim = msg::OperatorMotionControl {
+        source_id: "arm:supervisor".into(),
+        source_epoch: 1,
+        source_sequence: 1,
+        request_id: "arm-claim-1".into(),
+        action: enums::OperatorMotionAction::CLAIM,
+        lease_ttl_ms: 2_000,
+        ..Default::default()
+    };
+    let ack = auth.handle_control(
+        &claim,
+        10.0,
+        enums::NavigationControlMode::AUTONOMY,
+        true,
+        false,
+        0,
+    );
+    assert!(ack.accepted);
+    assert!((auth.lease_deadline_s - 12.0).abs() < 1e-6);
+
+    let hold = msg::OperatorMotionControl {
+        source_sequence: 2,
+        request_id: "arm-hold-2".into(),
+        action: enums::OperatorMotionAction::HOLD,
+        lease_ttl_ms: 2_000,
+        ..claim.clone()
+    };
+    let ack = auth.handle_control(
+        &hold,
+        10.5,
+        enums::NavigationControlMode::AUTONOMY,
+        true,
+        false,
+        1,
+    );
+    assert!(ack.accepted);
+    assert_eq!(ack.reason, "holding");
+    assert!((auth.lease_deadline_s - 12.5).abs() < 1e-6);
+
+    // Jump directly past lease_deadline_s (12.5) without calling evaluate(): heartbeat HOLD is rejected.
+    let late_hold = msg::OperatorMotionControl {
+        source_sequence: 3,
+        request_id: "arm-hold-3".into(),
+        action: enums::OperatorMotionAction::HOLD,
+        lease_ttl_ms: 30_000,
+        ..claim.clone()
+    };
+    let ack = auth.handle_control(
+        &late_hold,
+        13.0,
+        enums::NavigationControlMode::AUTONOMY,
+        true,
+        false,
+        2,
+    );
+    assert!(!ack.accepted, "expired lease must reject HOLD renewal");
+    assert_eq!(ack.reason, "lease_expired");
+    assert!(!auth.has_authority && !auth.holding);
+    assert!(auth.lease_deadline_s <= 12.5 + 1e-6);
+    assert!(auth.evaluate(13.0).is_none());
+
+    // Zero-TTL stop HOLD after expiry stays idempotent without reviving authority.
+    let stop_hold = msg::OperatorMotionControl {
+        source_sequence: 4,
+        request_id: "arm-hold-stop".into(),
+        action: enums::OperatorMotionAction::HOLD,
+        lease_ttl_ms: 0,
+        ..claim
+    };
+    let ack = auth.handle_control(
+        &stop_hold,
+        13.1,
+        enums::NavigationControlMode::AUTONOMY,
+        true,
+        false,
+        3,
+    );
+    assert!(ack.accepted);
+    assert_eq!(ack.reason, "hold_no_motion");
+    assert!(!auth.has_authority && !auth.holding);
+}
+
+// Mapless uphill goal exceeding local 3D rolling-map Z bounds (-1 out-of-bounds) must stop
+// lookahead without falsely reporting blocked, while an in-bounds ramp obstacle still blocks.
+#[test]
+fn uphill_oob_path_not_blocked() {
+    let mut cfg = NavdConfig::default();
+    cfg.sensor_offset_z_m = 0.45;
+    cfg.octo_options.support_height_m = 0.45;
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+
+    let robot_pos = [0.0, 0.0, 0.45];
+    let body_tf = RigidTransform {
+        tx: 0.0,
+        ty: 0.0,
+        tz: 0.45,
+        qx: 0.0,
+        qy: 0.0,
+        qz: 0.0,
+        qw: 1.0,
+        stamp_s: 1.0,
+    };
+    // Flat start pad leading into a smooth 30-deg uphill ramp along +X (matching CL4_dry_ramp30).
+    let tan30 = 30.0_f32.to_radians().tan();
+    let mut ramp_pts = Vec::new();
+    for ix in -12..=70 {
+        let x = ix as f32 * 0.05;
+        let z = (x - 0.60).max(0.0) * tan30;
+        for iy in -16..=16 {
+            let y = iy as f32 * 0.05;
+            ramp_pts.push([x, y, z]);
+        }
+    }
+    let cloud = make_test_cloud(&ramp_pts, 1.0);
+    scene.ingest_cloud_transformed(robot_pos, &cloud, Some(&body_tf), None, 1.0, 1.0);
+
+    // Goal climbs the 30-deg ramp to z = 2.75 m, exiting the +/-1.5 m local Z rolling box.
+    let uphill_path = [[0.0, 0.0, 0.45], [0.6, 0.0, 0.45], [4.6, 0.0, 2.75]];
+    let seg_pitch = (2.75_f64 - 0.45).atan2(4.0);
+    let goal_occ = scene.with_grid_view(robot_pos, 0.0, &geofence, false, |view| {
+        view.unwrap()
+            .surface_cylinder_occupancy_pitched([4.6, 0.0, 2.75], 0.0, seg_pitch, 0.45)
+    });
+    assert_eq!(goal_occ, -1, "test setup: uphill goal must lie outside local rolling Z bounds");
+    assert!(
+        !scene.path_segment_blocked(robot_pos, 0.0, &uphill_path, 0, 5.0, &geofence),
+        "out-of-bounds uphill goal (-1) must not report path_blocked"
+    );
+
+    // Flat segment exiting local XY bounds along -X must also stop lookahead without false block.
+    let flat_far = [[0.0, 0.0, 0.45], [-12.0, 0.0, 0.45]];
+    assert!(
+        !scene.path_segment_blocked(robot_pos, std::f64::consts::PI, &flat_far, 0, 12.0, &geofence),
+        "out-of-bounds flat goal (-1) must not report path_blocked"
+    );
+
+    // A real wall standing on the in-bounds section of the ramp must still block.
+    let mut blocked_pts = ramp_pts;
+    let wall_x = 1.6_f32;
+    let wall_base = (wall_x - 0.60) * tan30;
+    for iy in -8..=8 {
+        for iz in 4..=14 {
+            blocked_pts.push([wall_x, iy as f32 * 0.05, wall_base + iz as f32 * 0.05]);
+        }
+    }
+    let wall_cloud = make_test_cloud(&blocked_pts, 1.2);
+    scene.ingest_cloud_transformed(robot_pos, &wall_cloud, Some(&body_tf), None, 1.2, 1.2);
+    assert!(
+        scene.path_segment_blocked(robot_pos, 0.0, &uphill_path, 0, 5.0, &geofence),
+        "real obstacle on in-bounds ramp segment must still report blocked"
+    );
+}
+
+// 20-deg lateral camber (roll=20 deg, pitch=0) must suppress phantom proprioceptive glass walls,
+// while flat-ground blocked stall still injects a virtual barrier.
+#[test]
+fn camber_roll_suppresses_barrier() {
+    let mut cfg = NavdConfig::default();
+    cfg.obstacle_voxel_size_m = 0.08;
+    cfg.sensor_offset_z_m = 0.45;
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let pos = [0.0, 0.0, 0.45];
+    let cmd = LtNavTwist { vx: 0.55, vy: 0.0, wz: 0.0 };
+    let far_cloud = make_test_cloud(&[[4.5, 0.0, 0.5]], 1.0);
+
+    // 20-deg lateral camber about +X (`roll = 20 deg`, `pitch = 0 deg`).
+    let half_roll = 20.0_f64.to_radians() * 0.5;
+    let camber_tf = RigidTransform {
+        tx: pos[0],
+        ty: pos[1],
+        tz: pos[2],
+        qx: half_roll.sin(),
+        qy: 0.0,
+        qz: 0.0,
+        qw: half_roll.cos(),
+        stamp_s: 1.0,
+    };
+    let p6 = camber_tf.to_pose6d();
+    assert!((p6.roll.to_degrees() - 20.0).abs() < 0.1);
+    assert!(p6.pitch.abs() < 1e-6);
+
+    scene.ingest_cloud_transformed(pos, &far_cloud, Some(&camber_tf), None, 1.0, 1.0);
+    for k in 0..30 {
+        assert!(
+            !scene.record_proprioceptive_feedback(pos, 0.0, cmd, false, 1.0 + k as f64 * 0.02),
+            "20-deg lateral camber must suppress phantom barrier injection"
+        );
+    }
+    assert_eq!(scene.virtual_barrier_inject_count(), 0);
+
+    // Returning to flat ground (roll=0, pitch=0) preserves unobserved barrier detection.
+    let flat_tf = RigidTransform {
+        qx: 0.0,
+        qw: 1.0,
+        stamp_s: 2.0,
+        ..camber_tf
+    };
+    scene.ingest_cloud_transformed(pos, &make_test_cloud(&[[4.5, 0.0, 0.5]], 2.0), Some(&flat_tf), None, 2.0, 2.0);
+    let mut injected = false;
+    for k in 0..30 {
+        if scene.record_proprioceptive_feedback(pos, 0.0, cmd, false, 2.0 + k as f64 * 0.02) {
+            injected = true;
+            break;
+        }
+    }
+    assert!(injected, "flat-ground blocked stall must still inject virtual barrier");
+    assert_eq!(scene.virtual_barrier_inject_count(), 1);
+}
+
+// Codex R2 P1-R2-06: When LocalSurfaceClassifier fails (bfs_reached == 0) on a populated map
+// (walls present, no ground seed under robot), keep surface layers active with all-zero support
+// and raw measured obstacles so MPPI UnobsRun and SCAN full-body braking stay engaged.
+#[test]
+fn classify_fail_keeps_unobs_layers() {
+    use lingtu_nav_core::scan_grid::SupportQuery;
+
+    let mut cfg = NavdConfig::default();
+    cfg.obstacle_voxel_size_m = 0.05;
+    cfg.sensor_offset_z_m = 0.45;
+    let geofence = GeofenceStore::new(None);
+    let robot_pos = [0.0, 0.0, 0.45];
+
+    // Empty / uninitialized grid must still keep surface layers disabled.
+    let mut empty_scene = ObstacleScene3D::new(&cfg);
+    empty_scene.with_grid_view(robot_pos, 0.0, &geofence, false, |view| {
+        let v = view.expect("empty grid view");
+        assert!(!v.has_surface_layers(), "unpopulated grid must not enable surface layers");
+    });
+
+    // Populated map with vertical walls only (no ground seed anywhere near z = 0).
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let mut wall_pts = Vec::new();
+    for iy in -12..=12 {
+        for iz in 8..=24 {
+            wall_pts.push([1.20_f32, iy as f32 * 0.05, iz as f32 * 0.05]);
+        }
+    }
+    let cloud = make_test_cloud(&wall_pts, 1.0);
+    scene.ingest_cloud(robot_pos, &cloud, 1.0, 1.0);
+    assert!(scene.occupied_cells() > 0);
+
+    scene.with_grid_view(robot_pos, 0.0, &geofence, false, |view| {
+        let v = view.expect("wall-only grid view");
+        assert!(
+            v.has_surface_layers(),
+            "failed classification on populated map must keep surface layers active"
+        );
+        assert!(
+            v.support_bits.iter().all(|&b| b == 0) && v.support_z_cols.iter().all(|&c| c == 0),
+            "failed classification must produce all-zero support layer"
+        );
+        assert!(
+            v.obstacle_bits.iter().any(|&b| b != 0),
+            "failed classification must keep wall voxels in obstacle_bits"
+        );
+        assert_eq!(v.obstacle_bits, v.bits.measured);
+
+        // Confirm directly that LocalSurfaceClassifier returns false (bfs_reached == 0).
+        let (sx, sy, sz) = v.grid.dimensions();
+        let mut clf = LocalSurfaceClassifier::default();
+        let mut sup_chk = vec![0u8; v.bits.measured.len()];
+        let mut obs_chk = vec![0u8; v.bits.measured.len()];
+        let ok = clf.classify(
+            sx as usize,
+            sy as usize,
+            sz as usize,
+            v.grid.resolution(),
+            v.grid.aabb_min(),
+            v.bits.measured,
+            v.known_free_bits,
+            robot_pos,
+            LocalSurfaceConfig::default(),
+            &mut sup_chk,
+            &mut obs_chk,
+        );
+        assert!(!ok, "test setup: wall-only scene must fail classification (bfs_reached == 0)");
+
+        // Wall stays a real full-body obstacle, footing is Unobserved, and SCAN brakes forward drive.
+        assert!(
+            v.full_body_occupancy_3d([1.05, 0.0, 0.45], 0.0, 0.0, 0.0) > 0,
+            "wall must remain occupied in full_body_occupancy_3d"
+        );
+        assert!(matches!(
+            v.query_4wheel_support_pitched([0.0, 0.0], 0.0, 0.45, 0.0),
+            SupportQuery::Unobserved
+        ));
+        assert!(
+            v.braking_occupancy_pitched(
+                robot_pos,
+                0.0,
+                0.0,
+                cfg.octo_options.support_height_m,
+                0.40,
+                0.0,
+                0.0,
+                0.20,
+                1.5,
+                1.5,
+            ) > 0,
+            "SCAN full-body braking must block forward motion over zero-support void"
+        );
+    });
 }

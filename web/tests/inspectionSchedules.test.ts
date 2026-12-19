@@ -74,7 +74,7 @@ test('schedule HTTP contracts keep saved route revision and reject malformed sna
   assert.equal(requests.at(-1)!.init.method, 'DELETE')
   status = 503
   body = { error: 'scheduler_unavailable' }
-  await assert.rejects(read('2026-11-01', '2026-11-30'), /巡检计划服务暂不可用/)
+  await assert.rejects(read('2026-11-01', '2026-11-30'), /计划服务未连接/)
   status = 422
   body = { detail: { reason: 'schedule_has_no_future_occurrence' } }
   await assert.rejects(read('2026-11-01', '2026-11-30'), /请调整日期、时间或重复星期/)

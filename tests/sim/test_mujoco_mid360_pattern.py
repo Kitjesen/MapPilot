@@ -653,10 +653,10 @@ def test_mujoco_lidar_dependency_is_exactly_pinned() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     dependencies = project["project"]["optional-dependencies"]["sim-mujoco"]
 
-    assert "mujoco-lidar==0.3.3" in dependencies
-    assert ('name = "mujoco-lidar", marker = "extra == \'sim-mujoco\'", specifier = "==0.3.3"') in (
-        ROOT / "uv.lock"
-    ).read_text(encoding="utf-8")
+    assert "mujoco-lidar==0.3.3; python_version >= '3.11'" in dependencies
+    assert (
+        'name = "mujoco-lidar", marker = "python_full_version >= \'3.11\' and extra == \'sim-mujoco\'", specifier = "==0.3.3"'
+    ) in (ROOT / "uv.lock").read_text(encoding="utf-8")
 
 
 def test_official_mujoco_lidar_distribution_is_not_shadowed() -> None:

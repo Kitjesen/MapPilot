@@ -99,6 +99,8 @@ def build_conversation_instructions(
         "Use relative=before, through or after for timing feedback. Only through includes the reference. "
         "Keep the original since and as_of bounds for refinements unless the operator changes the interval. "
         "For a visible detail use detail=true with snapshot_id and a subject's site. A review box is not a new sighting. "
+        "To look for unlabelled small items on previously visited desks, tables or shelves, call query_memory with support_surfaces=true. "
+        "Use guide_to to escort the operator to a room, place or object with proactive narration and arrival framing; mid-tour questions are answered read-only without cancelling the active task_id. "
         "To look for a similar item elsewhere use similar_to and site. The first crop is the reference. "
         "Each following crop is a candidate from a distinct record. Keep any rejected sites in exclude_sites for this search. "
         "A site records location history. After last_occlusion, state what was seen again and leave identity open. "

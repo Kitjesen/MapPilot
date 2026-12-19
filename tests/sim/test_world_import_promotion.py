@@ -43,7 +43,7 @@ def test_promoted_world_projection_is_present_in_the_resolved_visual_plan(tmp_pa
             {
                 "schema": "lingtu.sim.session.v1",
                 "session_id": "imported_world_projection",
-                "mujoco_version": "3.10.0",
+                "mujoco_version": "4.1.0",
                 "seed": 20260808,
                 "world": "field@1.0.0",
                 "robots": [

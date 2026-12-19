@@ -5,7 +5,8 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
-import { pickGoalHeading, pickNavigationPoint } from '../src/components/scene3d/goalPicking.ts'
+import { pickGoalHeading, pickNavigationPoint, queryLocalGroundZ } from '../src/components/scene3d/goalPicking.ts'
+import { computeFloorExplodeOffset, DEFAULT_EXPLODE_GAP_M } from '../src/components/scene3d/layers/floorExplode.ts'
 import {
   attachOrbitGoalMarker,
   createActiveGoalMarker,
@@ -75,9 +76,10 @@ function interaction() {
   const selected: Array<{ x: number; y: number; z?: number }> = []
   let captured = false, completed = 0
   const context = {
-    THREE, pickGoalHeading, pickNavigationPoint, threeToLingtu, goalGestureEnabled: true, goalHeadingEditing: true,
+    THREE, pickGoalHeading, pickNavigationPoint, queryLocalGroundZ, threeToLingtu, goalGestureEnabled: true, goalHeadingEditing: true,
     pendingGoal: { x: 0, y: 0, z: .4 } as { x: number; y: number; z?: number } | null, pendingGoalYaw: .7 as number | undefined,
-    goalPickMode: 'plane', mappingObservationVisible: false, robotZ: .4,
+    goalPickMode: 'plane', mappingObservationVisible: false, rulerMode: false, robotZ: .4, robotValid: true, supportHeightM: 0.39, pickingPlaneZ: null, mapFloors: [],
+    gridRef: { current: { position: { y: 0 } } },
     savedMapRef: { current: null }, liveCloudRef: { current: null }, scanCloudRef: { current: null },
     mapEdit: null as unknown, stairTool: null as unknown,
     goalHeadingPointerRef: { current: null }, mouseDownPos: { current: null },
@@ -90,11 +92,15 @@ function interaction() {
     onRelocalize: () => assert.fail('heading must not relocalize'),
     handleGoalHeadingPointerMove: (_event: unknown) => { void _event },
     clearGoalHeadingPointer() { }, navigationPointAt: () => null as THREE.Vector3 | null,
+    activeGroundCloud: () => null as THREE.Points | null,
+    pickFallbackPlane: () => null as { point: THREE.Vector3; mode: 'plane' | 'surface' } | null,
   }
   context.onPendingGoal = (x, y, z) => { const goal = { x, y, z }; selected.push(goal); context.pendingGoal = goal; return goal }
   context.handleGoalHeadingPointerMove = handler('handleGoalHeadingPointerMove', context)
   context.clearGoalHeadingPointer = handler('clearGoalHeadingPointer', context)
   context.navigationPointAt = handler('navigationPointAt', context)
+  context.activeGroundCloud = handler('activeGroundCloud', context)
+  context.pickFallbackPlane = handler('pickFallbackPlane', context)
   const element = {
     setPointerCapture() { captured = true }, hasPointerCapture() { return captured },
     releasePointerCapture() { captured = false },
@@ -331,4 +337,81 @@ test('direction updates reuse the marker and update the existing arrow', () => {
   assert.equal(arrow.visible, true)
   assert.ok(new THREE.Vector3(0, 1, 0).applyQuaternion(arrow.quaternion).distanceTo(new THREE.Vector3(0, 0, -1)) < 1e-6)
   arrow.dispose()
+})
+
+// P2-E: Manual elevated goal (> 1.2 m above floor) keeps vertical drop-line via floor/grid fallback,
+// while normal surface picks on 1F or 2F omit the drop-line.
+test('elevated goal keeps drop line', () => {
+  const flatPts: number[] = []
+  for (let xi = -10; xi <= 10; xi++) {
+    for (let zi = -10; zi <= 10; zi++) {
+      flatPts.push(xi * 0.25, 0.0, zi * 0.25)
+    }
+  }
+  const flatGeo = new THREE.BufferGeometry()
+  flatGeo.setAttribute('position', new THREE.Float32BufferAttribute(flatPts, 3))
+  const flatCloud = new THREE.Points(flatGeo, new THREE.PointsMaterial())
+  flatCloud.updateMatrixWorld()
+
+  const twoFloorPts = [...flatPts]
+  for (let xi = -10; xi <= 10; xi++) {
+    for (let zi = -10; zi <= 10; zi++) {
+      twoFloorPts.push(xi * 0.25, 2.0, zi * 0.25)
+    }
+  }
+  const twoFloorGeo = new THREE.BufferGeometry()
+  twoFloorGeo.setAttribute('position', new THREE.Float32BufferAttribute(twoFloorPts, 3))
+  const twoFloorCloud = new THREE.Points(twoFloorGeo, new THREE.PointsMaterial())
+  twoFloorCloud.updateMatrixWorld()
+
+  const runGoalEffect = (opts: {
+    pendingGoal: { x: number; y: number; z: number }
+    cloud: THREE.Points
+    mapFloors: Array<{ index: number; label: string; z: number; minZ: number; maxZ: number }>
+    gridY?: number
+  }) => {
+    const scene = new THREE.Scene()
+    const cleanup = expression((node, ast) => ts.isCallExpression(node) && node.expression.getText(ast) === 'useEffect'
+      && node.arguments[0]?.getText(ast).includes('const marker = new THREE.Group()') ? node.arguments[0] : undefined, {
+      THREE, lingtuToThree, attachOrbitGoalMarker, queryLocalGroundZ, computeFloorExplodeOffset, DEFAULT_EXPLODE_GAP_M,
+      markActivity: () => {}, sceneRef: { current: scene },
+      gridRef: { current: opts.gridY !== undefined ? { position: { y: opts.gridY } } : null },
+      savedMapRef: { current: opts.cloud }, liveCloudRef: { current: null },
+      pendingGoal: opts.pendingGoal, pendingGoalStatus: 'ready', pendingGoalRadius: 0.45,
+      supportHeightM: 0.39, mapFloors: opts.mapFloors, explodedView: false,
+      underlayDisplayZ: undefined, plannedGoal: null, pendingGoalLabel: '点击目标',
+      pendingGoalArrowRef: { current: null }, pendingGoalVisualRef: { current: null },
+      makeGoalLabel: () => undefined,
+      removeFrom: (parent: THREE.Scene, object: THREE.Object3D) => parent.remove(object),
+    })()
+    const marker = scene.children[0]
+    const drop = marker.getObjectByName('goal-drop-line')
+    const cross = marker.getObjectByName('goal-ground-projection')
+    const result = { hasDrop: Boolean(drop), crossY: cross?.position.y ?? 0 }
+    cleanup()
+    return result
+  }
+
+  // Manual displayZ = 1.89 - 0.39 + 0.02 = 1.52 over flat z=0 cloud retains ~1.52 m drop-line.
+  const manual1f = runGoalEffect({ pendingGoal: { x: 0, y: 0, z: 1.89 }, cloud: flatCloud, mapFloors: [], gridY: 0 })
+  assert.equal(manual1f.hasDrop, true, 'manual elevated goal must keep drop-line')
+  assert.ok(Math.abs(manual1f.crossY - (-1.52 + 0.004)) < 0.02, `expected drop ≈ -1.52, got ${manual1f.crossY}`)
+
+  // Manual elevated goal over 2F drops onto nearest lower detected floor (2F = 2.0), not 1F grid.
+  const floors = [
+    { index: 0, label: '1F', z: 0.0, minZ: -0.35, maxZ: 1.65 },
+    { index: 1, label: '2F', z: 2.0, minZ: 1.65, maxZ: 4.4 },
+  ]
+  const manual2f = runGoalEffect({ pendingGoal: { x: 0, y: 0, z: 3.89 }, cloud: twoFloorCloud, mapFloors: floors, gridY: 0 })
+  assert.equal(manual2f.hasDrop, true, 'manual goal above 2F must keep drop-line')
+  assert.ok(Math.abs(manual2f.crossY - (-1.52 + 0.004)) < 0.02, `expected drop to 2F ≈ -1.52, got ${manual2f.crossY}`)
+
+  // Normal surface picks on 1F (displayZ=0.02) and 2F (displayZ=2.02) have ~0 elevation delta and no drop-line.
+  const surf1f = runGoalEffect({ pendingGoal: { x: 0, y: 0, z: 0.39 }, cloud: flatCloud, mapFloors: [], gridY: 0 })
+  assert.equal(surf1f.hasDrop, false, 'normal 1F surface pick must not show drop-line')
+  const surf2f = runGoalEffect({ pendingGoal: { x: 0, y: 0, z: 2.39 }, cloud: twoFloorCloud, mapFloors: floors, gridY: 0 })
+  assert.equal(surf2f.hasDrop, false, 'normal 2F surface pick must not show drop-line')
+
+  flatGeo.dispose(); (flatCloud.material as THREE.Material).dispose()
+  twoFloorGeo.dispose(); (twoFloorCloud.material as THREE.Material).dispose()
 })

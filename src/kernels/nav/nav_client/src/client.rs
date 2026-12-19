@@ -19,6 +19,17 @@ pub fn yaw_from_quat(q: &msg::Quaternion) -> f64 {
     siny.atan2(cosy)
 }
 
+/// Decode an optional goal yaw: zero-norm quaternion encodes unspecified orientation.
+#[inline]
+pub fn optional_yaw_from_quat(q: &msg::Quaternion) -> Option<f64> {
+    let n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if n2.is_finite() && n2 > 1e-6 {
+        Some(yaw_from_quat(q))
+    } else {
+        None
+    }
+}
+
 /// Read the OS host boot id matching `lingtu-driver` (`LINGTU_HOST_BOOT_ID`
 /// override, then Linux `/proc/sys/kernel/random/boot_id`, with safe fallback).
 pub fn read_host_boot_id(fallback_hint: Option<&str>) -> String {
@@ -426,7 +437,10 @@ impl NavClient {
         }
         req.goal = msg::Pose {
             position: msg::Point { x, y, z },
-            orientation: quat_from_yaw(yaw.unwrap_or(0.0)),
+            orientation: match yaw.filter(|y| y.is_finite()) {
+                Some(y) => quat_from_yaw(y),
+                None => msg::Quaternion::default(),
+            },
         };
         self.send_nav_command(req, timeout)
     }

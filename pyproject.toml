@@ -16,16 +16,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# ONNX Runtime 1.24.x has no CPython 3.10 wheels, while the product still
-# supports Python 3.10 and the ThunderV4 MuJoCo policy is an ONNX model.
+# MuJoCo 4.1+ and ONNX Runtime 1.24+ require Python 3.11+. Real-robot
+# deployments on Ubuntu 22.04 Python 3.10 do not install sim-mujoco.
 sim-mujoco = [
-    # MuJoCo 4 wheels require Python 3.11+; retain the Python 3.10 line for
-    # existing field/simulation environments that still use that interpreter.
-    "mujoco==3.10.0; python_version < '3.11'",
-    "mujoco>=4.0,<4.1; python_version >= '3.11'",
-    "mujoco-lidar==0.3.3",
+    "mujoco>=4.1,<4.2; python_version >= '3.11'",
+    "mujoco-lidar==0.3.3; python_version >= '3.11'",
     "jsonschema>=4.0",
-    "onnxruntime>=1.17,<1.24; python_version == '3.10'",
     "onnxruntime>=1.24; python_version >= '3.11'",
 ]
 gateway = ["fastapi", "uvicorn", "websockets>=15", "httpx", "grpcio>=1.78,<2", "protobuf>=6.31.1,<7"]

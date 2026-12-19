@@ -16,6 +16,8 @@ export interface LiveCloudLayerOptions {
   renderOrder?: number
   vertexColors?: boolean
   heightColors?: boolean
+  transparent?: boolean
+  depthWrite?: boolean
 }
 
 function writeHeightColorArray(posArr: Float32Array, out: Float32Array, count: number): void {
@@ -116,14 +118,15 @@ export function createLiveCloudLayer(
     false,
   )
 
+  const transparent = options.transparent ?? false
   const material = new THREE.PointsMaterial({
     size: pointSizeToWorld(pointSize) * (options.pointSizeScale ?? 1),
     sizeAttenuation: true,
     vertexColors: useVertexColors,
     color: options.color ?? 0x54f4ff,
-    transparent: false,
+    transparent,
     opacity: options.opacity ?? 0.96,
-    depthWrite: true,
+    depthWrite: options.depthWrite ?? !transparent,
   })
   material.customProgramCacheKey = () => 'live-cloud-disc-v1'
   material.onBeforeCompile = shader => {
@@ -276,6 +279,13 @@ export function upsertLiveCloudLayer(
     if (pointsMaterial.vertexColors !== useVertexColors) {
       pointsMaterial.vertexColors = useVertexColors
       pointsMaterial.needsUpdate = true
+    }
+    if (options.transparent !== undefined && pointsMaterial.transparent !== options.transparent) {
+      pointsMaterial.transparent = options.transparent
+      pointsMaterial.needsUpdate = true
+    }
+    if (options.depthWrite !== undefined && pointsMaterial.depthWrite !== options.depthWrite) {
+      pointsMaterial.depthWrite = options.depthWrite
     }
   }
   return current

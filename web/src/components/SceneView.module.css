@@ -851,53 +851,6 @@
   box-shadow: var(--hud-shadow);
 }
 
-.floorSwitcher {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  min-height: 52px;
-  padding: 4px;
-  border: 0;
-  border-radius: var(--hud-radius);
-  background: var(--hud-surface);
-  backdrop-filter: blur(var(--hud-blur)) saturate(165%);
-  box-shadow: var(--hud-shadow);
-}
-
-.floorBtn {
-  min-width: 44px;
-  min-height: 44px;
-  padding: 0 11px;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--hud-muted);
-  font: inherit;
-  font-size: 13.5px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease;
-}
-
-.floorBtn:hover {
-  background: var(--hud-hover);
-  color: var(--hud-fg);
-}
-
-.floorBtn[aria-pressed='true'] {
-  background: var(--hud-accent-fill);
-  color: var(--hud-accent);
-}
-
-.floorBtn:focus-visible {
-  outline: 2px solid var(--hud-fg);
-  outline-offset: -3px;
-}
-
-.toolHairline { width: 4px; flex-shrink: 0; }
-
 .toolRelocWrap {
   position: relative;
   display: flex;
@@ -914,9 +867,9 @@
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-width: 68px;
+  min-width: 44px;
   min-height: 44px;
-  padding: 0 10px;
+  padding: 0 9px;
   border: 0;
   border-radius: 7px;
   background: transparent;
@@ -929,17 +882,19 @@
   list-style: none;
 }
 
-.cameraEntry {
-  min-width: 96px;
-}
-
-.cameraToggle::-webkit-details-marker {
-  display: none;
+.cameraToggle > span, .cameraState {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .cameraToggle:hover,
 .cameraToggle[aria-expanded='true'],
-.cameraToggle[aria-pressed='true'] {
+.cameraToggle[data-streaming],
+.cameraToggle[data-active] {
   background: var(--hud-hover);
 }
 
@@ -1387,12 +1342,6 @@
   gap: 8px;
   padding: 8px;
   background: linear-gradient(#0004, transparent);
-}
-
-.cameraState {
-  color: var(--text-dim);
-  font-size: 12px;
-  font-weight: 400;
 }
 
 .cameraPipWithGoal {
@@ -4287,7 +4236,22 @@
   flex-shrink: 0;
 }
 
+.singleGoalPanel .goalCoordRow {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  justify-self: start;
+  max-width: 100%;
+  margin: -2px 0 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+
 .goalCoordChip {
+  display: inline-block;
+  max-width: 100%;
   padding: 2px 7px;
   border-radius: 6px;
   background: var(--hud-field);
@@ -4296,6 +4260,8 @@
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .singleGoalPanel .goalDismissBtn {
@@ -4808,22 +4774,20 @@
   }
 }
 
-@media (max-width: 700px) {
+@media (max-width: 760px) {
   .workspace {
     --camera-empty-top: 112px;
-    --scene-panel-top: calc(var(--camera-empty-top) + 64px + var(--robot-summary-height, 0px));
+    --hud-bottom: calc(var(--camera-empty-top) + var(--scene-hud-height, 44px) + 8px);
+    --scene-panel-top: var(--hud-bottom);
   }
 
   .workspace:has(.cameraPip:not(.cameraDockEmpty)) {
-    --scene-panel-top: calc(var(--camera-empty-top) + var(--robot-summary-height, 0px) + var(--camera-width) * .75 + 76px);
+    --scene-panel-top: calc(var(--hud-bottom) + var(--camera-width) * .75 + 12px);
   }
 
-  .cameraPip {
-    top: calc(var(--camera-empty-top) + 64px + var(--robot-summary-height, 0px));
-  }
-
+  .cameraPip { top: var(--hud-bottom); }
   .cameraPip.cameraPipExpanded {
-    max-height: calc(100% - var(--scene-task-inset, 32px) - var(--camera-empty-top) - 64px);
+    max-height: calc(100% - var(--scene-task-inset, 32px) - var(--hud-bottom));
   }
 }
 
@@ -4954,17 +4918,26 @@
 
 .hudLayout { display: contents; }
 
-.hudNotices {
+.sceneStatus {
   position: absolute;
+  top: 72px;
+  left: var(--scene-tools-inset);
+  max-width: min(620px, calc(100% - 340px));
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.hudNotices {
+  position: relative;
   z-index: 23;
-  top: 76px;
-  left: 50%;
-  transform: translateX(-50%);
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: flex-start;
   gap: 7px;
-  width: min(560px, calc(100% - 660px));
+  padding-top: 3px;
+  min-width: 0;
   pointer-events: none;
 }
 
@@ -4972,17 +4945,16 @@
 .alertSlot:empty { display: none; }
 
 .centerTelemetry {
-  position: absolute;
+  position: relative;
+  flex: none;
   z-index: 14;
-  top: 76px;
-  left: var(--scene-tools-inset);
   display: grid;
   grid-template-columns: auto 1fr auto;
   align-items: center;
   gap: 10px 14px;
   width: max-content;
   min-width: 252px;
-  max-width: min(316px, calc(100% - 32px));
+  max-width: 316px;
   padding: 12px 14px;
   border-radius: var(--hud-radius);
   background: var(--hud-surface);
@@ -5007,8 +4979,8 @@
 .speedValue {
   display: inline-flex;
   align-items: baseline;
-  font-size: 26px;
-  font-weight: 600;
+  font-size: 22px;
+  font-weight: 550;
   letter-spacing: -0.035em;
 }
 
@@ -5028,16 +5000,33 @@
 
 .targetVector small { margin-left: 2px; }
 
-.telemetryDot {
-  width: 7px;
-  height: 7px;
-  align-self: center;
-  margin-right: 3px;
-  border-radius: 50%;
-  background: var(--hud-dim);
+.telemetryToggle {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  padding: 0 7px;
+  border: 0;
+  border-radius: inherit;
+  color: var(--hud-muted);
+  background: transparent;
+  pointer-events: auto;
+  cursor: pointer;
 }
-.telemetryDot[data-live='true'] { background: var(--hud-ok); }
-.telemetryToggle { display: none; }
+.centerTelemetry:not([data-expanded]) :is(.tripDistance, .telemetryRow, .targetVector, .telemetryLocAnchor) {
+  display: none;
+}
+.centerTelemetry:not([data-expanded]) {
+  min-width: 0;
+  min-height: 44px;
+  grid-template-columns: auto;
+  padding: 8px 32px 8px 14px;
+}
+.centerTelemetry[data-expanded] { padding-right: 36px; }
+.telemetryToggle:hover { background: var(--hud-accent-fill); }
+.centerTelemetry[data-expanded] .telemetryToggle { left: auto; width: 36px; height: 44px; }
+.telemetryToggle[aria-expanded='true'] svg { transform: rotate(180deg); }
 
 .tripDistance {
   display: flex;
@@ -5248,6 +5237,7 @@
   white-space: nowrap;
 }
 
+.hudLayout:not(:has(.centerTelemetry[data-expanded])) ~ .bottomRightHud .hoverCoordsBadge:not([data-measuring]),
 .hoverCoordsBadge:empty {
   display: none;
 }
@@ -5303,36 +5293,26 @@
 }
 
 @media (max-width: 1199px) {
-  .centerTelemetry {
-    top: 112px;
-  }
-  .hudNotices { top: 114px; }
   .canvasControls { top: 250px; }
 }
-
-@media (min-width: 761px) and (max-width: 1060px) {
-  .hudNotices {
-    left: 352px;
-    width: min(370px, calc(100% - 422px));
-    transform: none;
-    align-items: flex-start;
+@media (max-width: 959px) {
+  .sceneStatus {
+    top: 112px;
+    max-width: calc(100% - 84px);
   }
 }
-
 @media (max-width: 760px) {
   .hudLayout {
     position: absolute;
-    inset: 112px 10px auto;
+    inset: var(--camera-empty-top) 10px auto;
     display: grid;
     grid-template-columns: auto minmax(0, 1fr);
     align-items: start;
     gap: 8px;
     pointer-events: none;
   }
+  .sceneStatus { display: contents; }
   .centerTelemetry {
-    position: relative;
-    top: auto;
-    left: auto;
     grid-area: 1 / 1;
     min-width: 108px;
     max-width: none;
@@ -5344,24 +5324,6 @@
   .speedValue { font-size: 20px; }
   .speedHero { gap: 3px; }
   .speedUnit { font-size: 12px; }
-  .telemetryDot { width: 6px; height: 6px; }
-  .telemetryToggle {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    justify-content: flex-end;
-    align-items: center;
-    padding: 0 7px;
-    border: 0;
-    border-radius: inherit;
-    color: var(--hud-muted);
-    background: transparent;
-    pointer-events: auto;
-    cursor: pointer;
-  }
-  .centerTelemetry:not([data-expanded]) :is(.tripDistance, .telemetryRow, .targetVector, .telemetryLocAnchor) {
-    display: none;
-  }
   .centerTelemetry[data-expanded] {
     grid-column: 1 / -1;
     width: 100%;
@@ -5369,8 +5331,6 @@
     grid-template-columns: auto 1fr auto;
     padding-right: 34px;
   }
-  .centerTelemetry[data-expanded] .telemetryToggle { left: auto; width: 34px; height: 44px; }
-  .telemetryToggle[aria-expanded='true'] svg { transform: rotate(180deg); }
   .hudLayout .mapTools {
     position: relative;
     grid-area: 1 / 2;
@@ -5391,22 +5351,17 @@
     padding: 2px;
     gap: 0;
   }
-  .sceneToolGroup .toolHairline { display: none; }
+  .mapTools .sceneSaveBtn > span { display: none; }
   .mapTools .cameraToggle, .mapTools .sceneSaveBtn {
     min-height: 40px;
     min-width: 36px;
     padding: 0 8px;
   }
-  .mapTools .cameraEntry small { display: none; }
   .hudNotices {
-    position: relative;
-    top: auto;
-    left: auto;
     grid-column: 1 / -1;
-    align-items: flex-start;
-    transform: none;
     width: calc(100% - 52px);
     gap: 6px;
+    padding-top: 0;
   }
   .canvasControls {
     top: 242px;
@@ -5446,30 +5401,6 @@
   .singleGoalPanel .goalFocusButton,
   .singleGoalPanel .goalDismissBtn {
     min-height: 40px;
-  }
-}
-
-@media (max-width: 1360px) {
-  .mapTools .cameraToggle,
-  .mapTools .sceneSaveBtn {
-    min-width: 38px;
-    padding: 0 9px;
-    gap: 4px;
-  }
-
-  .mapTools .cameraToggle>span,
-  .mapTools .sceneSaveBtn>span {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-
-  .mapTools .cameraEntry {
-    min-width: 38px;
   }
 }
 
@@ -5534,122 +5465,72 @@
   z-index: 26;
 }
 
-/* Right-edge vertical Spatial Control Rail (Floor Rail + Camera Controls) */
 .spatialRail {
   position: absolute;
   right: var(--scene-tools-inset);
   top: 50%;
-  max-height: calc(100% - 164px);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
-  padding: 1px;
   transform: translateY(-50%);
   z-index: 17;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 8px;
+  gap: 6px;
   pointer-events: auto;
 }
 
-.railGroup {
-  flex: none;
+.spatialRail:has(details[open]) { z-index: 25; }
+.railGroup, .railMenu {
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  padding: 4px;
-  border-radius: 12px;
+  padding: 2px;
   background: var(--hud-surface);
-  backdrop-filter: blur(var(--hud-blur)) saturate(165%);
-  box-shadow: var(--hud-shadow);
+  border-radius: var(--hud-radius);
 }
+.railMenu { position: relative; }
 
-.railFloorBtn {
-  position: relative;
-  display: inline-flex;
+.railBtn, .railOptions button {
+  display: flex;
   align-items: center;
   justify-content: center;
-  min-width: 40px;
-  height: 34px;
-  padding: 0 6px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--hud-muted);
-  font: 600 13px/1 var(--font-ui);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease;
-}
-
-.railFloorBtn:hover {
-  background: var(--hud-hover);
-  color: var(--hud-fg);
-}
-
-.railFloorBtn[aria-pressed='true'] {
-  background: var(--hud-selection);
-  color: var(--hud-selected);
-}
-
-.railRobotDot {
-  position: absolute;
-  top: 4px;
-  right: 4px;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--hud-ok);
-}
-
-.railFloorSwatch {
-  position: absolute;
-  left: 3px;
-  top: 7px;
-  bottom: 7px;
-  width: 3px;
-  border-radius: 2px;
-  opacity: 0.88;
-}
-
-.railFloorSwatch {
-  position: absolute;
-  left: 3px;
-  top: 7px;
-  bottom: 7px;
-  width: 3px;
-  border-radius: 2px;
-  opacity: 0.88;
-}
-
-.railBtn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 40px;
-  height: 36px;
+  width: 42px;
+  min-height: 40px;
   padding: 0;
   border: 0;
-  border-radius: 8px;
+  border-radius: 10px;
   background: transparent;
   color: var(--hud-fg);
+  font: 550 13px/1 var(--font-ui);
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease;
+  list-style: none;
 }
-
-.railBtn:hover {
-  background: var(--hud-hover);
-}
-
-.railBtn[aria-pressed='true'] {
+.railBtn::-webkit-details-marker { display: none; }
+.railBtn:hover, .railOptions button:hover { background: var(--hud-hover); }
+.railMenu[open] .railBtn, .railBtn[aria-pressed='true'], .railOptions [aria-pressed='true'] {
   background: var(--hud-selection);
   color: var(--hud-selected);
 }
 
-.railDivider { height: 5px; }
+.railOptions {
+  position: absolute;
+  top: 0;
+  right: calc(100% + 8px);
+  width: 148px;
+  max-height: min(50dvh, 380px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-radius: var(--hud-radius);
+  padding: 5px;
+  background: var(--hud-field);
+  box-shadow: var(--shadow-md);
+}
+.railMenu:last-child .railOptions { top: auto; bottom: 0; }
+.railOptions button {
+  width: 100%;
+  padding-inline: 12px;
+  justify-content: flex-start;
+  gap: 9px;
+}
+.railOptions small { margin-left: auto; font-size: 12px; color: var(--hud-muted); }
 
 .locPopoverFooterRow {
   display: flex;
@@ -5736,75 +5617,34 @@
 }
 
 @media (max-width: 760px) {
-  .spatialRail {
-    top: 174px;
-    right: 9px;
-    max-height: calc(100% - 260px);
-    transform: none;
-  }
-  .railGroup { padding: 3px; }
-  .railBtn, .railFloorBtn { width: 38px; min-width: 38px; height: 36px; padding-inline: 3px; }
-  .hudLayout:has(.centerTelemetry[data-expanded]) ~ .spatialRail {
-    top: 262px;
-    max-height: calc(100% - 346px);
-  }
+  .spatialRail { right: 9px; top: max(50%, 320px); }
+  .railBtn { width: 38px; }
+  .railOptions { max-height: min(46dvh, 350px); }
 }
-
 @media (max-width: 360px) {
   .hudLayout { gap: 6px; }
   .mapTools .cameraToggle, .mapTools .sceneSaveBtn { min-width: 32px; padding-inline: 6px; }
-  .centerTelemetry { min-width: 94px; }
+  .centerTelemetry:not([data-expanded]) { padding-inline: 8px 26px; }
   .speedValue { font-size: 17px; }
-  .centerTelemetry .telemetryDot { display: none; }
   .centerTelemetry[data-expanded] { grid-template-columns: auto 1fr; }
   .telemetryLocAnchor { grid-column: 1 / -1; }
 }
-
-/* Keep the controls reachable on shorter displays without cutting through a button. */
-@media (max-width: 760px) and (max-height: 805px), (min-width: 761px) and (max-height: 710px) {
+@media (max-height: 600px) {
   .spatialRail {
-    display: grid;
-    grid-template-columns: auto auto;
-    align-items: start;
-    align-content: center;
-    gap: 6px;
-    max-height: none;
-  }
-  .railGroup { padding: 3px; gap: 1px; }
-  .viewRail { grid-column: 2; grid-row: 1 / span 2; }
-  .railBtn, .railFloorBtn { height: 35px; }
-}
-
-@media (max-width: 760px) and (max-height: 805px) {
-  .spatialRail, .hudLayout:has(.centerTelemetry[data-expanded]) ~ .spatialRail {
     top: auto;
-    bottom: 82px;
-    max-height: calc(100% - 255px);
-  }
-  .hudNotices { width: calc(100% - 98px); }
-}
-
-@media (min-width: 521px) and (max-height: 600px) {
-  .spatialRail, .hudLayout:has(.centerTelemetry[data-expanded]) ~ .spatialRail {
     bottom: 14px;
-  }
-}
-
-/* A second column would cover the robot label on short phones. */
-@media (max-height: 600px), (max-width: 520px) and (max-height: 805px) {
-  .spatialRail, .hudLayout:has(.centerTelemetry[data-expanded]) ~ .spatialRail {
-    display: flex;
-    flex-direction: row;
-    align-items: flex-end;
-    top: auto;
     transform: none;
-    max-height: calc(100% - 134px);
-    gap: 5px;
+    flex-direction: row;
+    gap: 2px;
   }
-  .railGroup { display: grid; grid-template-columns: repeat(2, auto); }
-  .railGroup:last-child { grid-template-columns: auto; }
-  .railDivider, .bottomRightHud { display: none; }
-  .railBtn, .railFloorBtn { min-width: 36px; width: 36px; padding-inline: 3px; }
+  .railGroup { flex-direction: row; }
+  .railBtn { width: 36px; min-height: 36px; }
+  .spatialRail .railMenu .railOptions { top: auto; right: 0; bottom: calc(100% + 8px); max-height: calc(100dvh - 134px); }
+  .bottomRightHud { display: none; }
+}
+@media (max-width: 520px) and (max-height: 600px) {
+  .spatialRail { bottom: 78px; }
+  .spatialRail .railMenu:first-child .railOptions { left: 0; right: auto; }
 }
 
 /* Activity and tool feedback share the alert stack, below the mode selector. */

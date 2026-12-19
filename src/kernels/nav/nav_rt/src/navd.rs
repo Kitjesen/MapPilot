@@ -156,6 +156,7 @@ pub struct NavdConfig {
     pub depth_supplement: DepthConfig,
     pub glass_guard_enabled: bool,
     pub glass_guard_class_id: u32,
+    pub glass_spec_intensity_min: f32,
     pub octo_options: LtMlsPlannerConfig,
     pub terrain_semantics_enabled: bool,
     pub terrain_cost_params: TerrainCostParams,
@@ -232,10 +233,13 @@ impl Default for NavdConfig {
             sensor_roll_rad: 0.0,
             sensor_pitch_rad: 0.0,
             sensor_yaw_rad: 0.0,
-            segment_max_distance_m: 5.0,
-            segment_max_waypoints: 32,
-            segment_risk_stop: 50.0,
-            segment_risk_resume: 40.0,
+            // Match rolling exploration window diagonal (~8.5 m) and TARE local_route_radius_m (12 m).
+            segment_max_distance_m: 12.0,
+            segment_max_waypoints: 128,
+            // Align with traversability graded_risk_cost ([40, 80) slowdown, >= hard -> 100) so
+            // walkable <= 30.5 deg ramps and 16x28 cm stairs stay executable while >= 35 deg stays blocked.
+            segment_risk_stop: 75.0,
+            segment_risk_resume: 68.0,
             segment_map_max_age_s: 0.35,
             odom_max_age_s: 1.5,
             cloud_max_age_s: 2.0,
@@ -249,6 +253,7 @@ impl Default for NavdConfig {
             depth_supplement: DepthConfig::default(),
             glass_guard_enabled: false,
             glass_guard_class_id: 0,
+            glass_spec_intensity_min: crate::specular_glass::DEFAULT_SPEC_INTENSITY_MIN,
             octo_options: default_planner_config(),
             terrain_semantics_enabled: true,
             terrain_cost_params: TerrainCostParams::default(),
@@ -586,6 +591,12 @@ impl NavdConfig {
                 .parse()
                 .map_err(|_| "invalid LINGTU_NAV_GLASS_GUARD_CLASS_ID")?;
         }
+        if let Some(v) = env_f64("LINGTU_NAV_GLASS_SPEC_INTENSITY_MIN")? {
+            if !v.is_finite() || v <= 0.0 {
+                return Err("invalid LINGTU_NAV_GLASS_SPEC_INTENSITY_MIN".to_owned());
+            }
+            cfg.glass_spec_intensity_min = v.clamp(1.0, 65535.0) as f32;
+        }
         if let Some(v) = env_opt("LINGTU_NAV_CAMERA_TO_BODY") {
             cfg.depth_supplement.camera_to_body =
                 parse_csv_pose6(&v, "LINGTU_NAV_CAMERA_TO_BODY")?;
@@ -824,6 +835,13 @@ impl NavdConfig {
                     cfg.glass_guard_class_id = next(&mut i)?
                         .parse()
                         .map_err(|_| "--glass-guard-class-id expects unsigned integer")?;
+                }
+                "--glass-spec-intensity-min" => {
+                    let v = parse_f64(&mut i, a)?;
+                    if !v.is_finite() || v <= 0.0 {
+                        return Err("--glass-spec-intensity-min expects positive number".to_owned());
+                    }
+                    cfg.glass_spec_intensity_min = v.clamp(1.0, 65535.0) as f32;
                 }
                 "--max-speed-mps" | "--path-follower-max-speed-mps" => {
                     cfg.max_speed_mps = parse_f64(&mut i, a)?;
@@ -1393,6 +1411,10 @@ impl OperatorAuthority {
         let mut accepted = false;
         let reason;
 
+        if self.has_authority && now_s > self.lease_deadline_s {
+            self.clear("lease_expired");
+        }
+
         if req.source_id.trim().is_empty() {
             reason = "empty_source_id".to_owned();
         } else {
@@ -1461,15 +1483,21 @@ impl OperatorAuthority {
                     if self.matches_active(&req.source_id, req.source_epoch) {
                         self.holding = true;
                         self.sample_twist = LtNavTwist::default();
+                        if req.lease_ttl_ms > 0 {
+                            self.lease_deadline_s =
+                                now_s + (req.lease_ttl_ms.clamp(100, 60_000) as f64) * 1e-3;
+                        }
                         self.admitted_seq = req.source_sequence;
                         self.authority_reason = "holding".to_owned();
                         accepted = true;
                         reason = "holding".to_owned();
-                    } else if !self.has_authority {
-                        // Lease already expired and output is zero; acknowledge idempotently.
+                    } else if !self.has_authority && req.lease_ttl_ms == 0 {
+                        // Lease already expired and output is zero; acknowledge idempotent stop.
                         self.admitted_seq = req.source_sequence;
                         accepted = true;
                         reason = "hold_no_motion".to_owned();
+                    } else if !self.has_authority {
+                        reason = "lease_expired".to_owned();
                     } else {
                         reason = "not_authority_owner".to_owned();
                     }
@@ -1689,6 +1717,9 @@ impl<'a> ExecutionGrid<'a> {
     /// within `max_cells` Euclidean distance while preserving `pos[2]`.
     pub fn snap_free_near(&self, pos: [f64; 3], max_cells: isize) -> Option<[f64; 3]> {
         let (cx, cy) = self.cell(pos[0], pos[1])?;
+        if !self.grid.surfaces.is_empty() {
+            return self.snap_free_near_3d(pos, cx, cy, max_cells);
+        }
         let w = self.grid.info.width as usize;
         let h = self.grid.info.height as usize;
         if self.is_free(cy * w + cx) {
@@ -1724,6 +1755,60 @@ impl<'a> ExecutionGrid<'a> {
         ])
     }
 
+    fn surface_free_at(&self, col: usize, row: usize, z: f64) -> bool {
+        let (ci, ri) = (col as i32, row as i32);
+        self.grid.surfaces.iter().any(|s| {
+            s.col == ci
+                && s.row == ri
+                && s.z_m.is_finite()
+                && f64::from(s.terrain_cost) <= self.limit
+                && f64::from(s.z_m) <= z + 0.35
+                && z - f64::from(s.z_m) <= 0.75
+        })
+    }
+
+    fn snap_free_near_3d(
+        &self,
+        pos: [f64; 3],
+        cx: usize,
+        cy: usize,
+        max_cells: isize,
+    ) -> Option<[f64; 3]> {
+        if self.surface_free_at(cx, cy, pos[2]) {
+            return Some(pos);
+        }
+        let max_d2 = max_cells * max_cells;
+        let mut best: Option<(isize, f64, usize, usize)> = None;
+        for s in &self.grid.surfaces {
+            if !s.z_m.is_finite() || f64::from(s.terrain_cost) > self.limit {
+                continue;
+            }
+            let sz = f64::from(s.z_m);
+            if sz > pos[2] + 0.35 || pos[2] - sz > 0.75 {
+                continue;
+            }
+            let dx = s.col as isize - cx as isize;
+            let dy = s.row as isize - cy as isize;
+            let d2 = dx * dx + dy * dy;
+            if d2 > max_d2 {
+                continue;
+            }
+            let dz = (pos[2] - sz).abs();
+            if best.is_none_or(|b| d2 < b.0 || (d2 == b.0 && dz < b.1)) {
+                best = Some((d2, dz, s.col as usize, s.row as usize));
+            }
+        }
+        let (_, _, bx, by) = best?;
+        let res = f64::from(self.grid.info.resolution);
+        let ox = self.grid.info.origin.position.x;
+        let oy = self.grid.info.origin.position.y;
+        Some([
+            ox + (bx as f64 + 0.5) * res,
+            oy + (by as f64 + 0.5) * res,
+            pos[2],
+        ])
+    }
+
     fn cell(&self, x: f64, y: f64) -> Option<(usize, usize)> {
         let info = &self.grid.info;
         let col = ((x - info.origin.position.x) / f64::from(info.resolution)).floor();
@@ -1734,6 +1819,13 @@ impl<'a> ExecutionGrid<'a> {
 
     /// Check the remaining polyline against a new, possibly shifted, rolling grid.
     pub fn path_clear(&self, start: [f64; 3], path: &[[f64; 3]]) -> bool {
+        if !self.grid.surfaces.is_empty() {
+            return self.path_clear_3d(start, path);
+        }
+        self.path_clear_2d(start, path)
+    }
+
+    fn path_clear_2d(&self, start: [f64; 3], path: &[[f64; 3]]) -> bool {
         let w = self.grid.info.width as usize;
         let free = |(x, y)| self.is_free(y * w + x);
         let Some(mut prev) = self.cell(start[0], start[1]).filter(|&c| free(c)) else {
@@ -1762,6 +1854,96 @@ impl<'a> ExecutionGrid<'a> {
                     return false;
                 }
                 prev = next;
+            }
+            from = to;
+        }
+        true
+    }
+
+    fn path_clear_3d(&self, start: [f64; 3], path: &[[f64; 3]]) -> bool {
+        let w = self.grid.info.width as usize;
+        let h = self.grid.info.height as usize;
+        let mut cols: Vec<Vec<usize>> = vec![Vec::new(); w * h];
+        for (idx, s) in self.grid.surfaces.iter().enumerate() {
+            if s.col >= 0
+                && (s.col as usize) < w
+                && s.row >= 0
+                && (s.row as usize) < h
+                && s.z_m.is_finite()
+                && f64::from(s.terrain_cost) <= self.limit
+            {
+                cols[(s.row as usize) * w + (s.col as usize)].push(idx);
+            }
+        }
+        // Track continuous supporting sheet elevation using the path's body-to-ground offset
+        // `z_lift`, so overlapping stairs follow the ascending sheet while a newly observed
+        // raised platform/cliff (>0.35 m step or >0.35 m off expected sheet) triggers replanning.
+        let Some(mut prev) = self.cell(start[0], start[1]) else {
+            return false;
+        };
+        let mut best_start: Option<(f64, f64)> = None;
+        for &idx in &cols[prev.1 * w + prev.0] {
+            let sz = f64::from(self.grid.surfaces[idx].z_m);
+            if sz > start[2] + 0.35 || start[2] - sz > 0.75 {
+                continue;
+            }
+            let d = if sz <= start[2] + 0.15 {
+                (start[2] - sz).max(0.0)
+            } else {
+                2.0 + (sz - start[2])
+            };
+            if best_start.is_none_or(|b| d < b.0) {
+                best_start = Some((d, sz));
+            }
+        }
+        let Some((_, mut cur_sz)) = best_start else {
+            return false;
+        };
+        let z_lift = (start[2] - cur_sz).clamp(0.0, 0.55);
+        let find_sheet = |c: (usize, usize), z: f64, prev_sz: f64| -> Option<f64> {
+            let expected_sz = z - z_lift;
+            let mut best: Option<(f64, f64)> = None;
+            for &idx in &cols[c.1 * w + c.0] {
+                let sz = f64::from(self.grid.surfaces[idx].z_m);
+                if (sz - expected_sz).abs() > 0.35 || (sz - prev_sz).abs() > 0.35 {
+                    continue;
+                }
+                let d = (sz - expected_sz).abs();
+                if best.is_none_or(|b| d < b.0) {
+                    best = Some((d, sz));
+                }
+            }
+            best.map(|(_, sz)| sz)
+        };
+        let mut from = start;
+        let res = f64::from(self.grid.info.resolution);
+        for &to in path {
+            if self.cell(to[0], to[1]).is_none() {
+                return false;
+            }
+            let dx = to[0] - from[0];
+            let dy = to[1] - from[1];
+            let dz = to[2] - from[2];
+            let steps = (2.0 * dx.abs().max(dy.abs()) / res).ceil().max(1.0) as usize;
+            for k in 1..=steps {
+                let t = k as f64 / steps as f64;
+                let z = from[2] + t * dz;
+                let Some(next) = self.cell(from[0] + t * dx, from[1] + t * dy) else {
+                    return false;
+                };
+                let Some(next_sz) = find_sheet(next, z, cur_sz) else {
+                    return false;
+                };
+                if prev.0 != next.0 && prev.1 != next.1 {
+                    let mid_sz = 0.5 * (cur_sz + next_sz);
+                    if find_sheet((prev.0, next.1), z, mid_sz).is_none()
+                        || find_sheet((next.0, prev.1), z, mid_sz).is_none()
+                    {
+                        return false;
+                    }
+                }
+                prev = next;
+                cur_sz = next_sz;
             }
             from = to;
         }
@@ -1918,7 +2100,251 @@ pub fn plan_execution_segment(
     if distance > max_distance_m + 1e-6 {
         return Err("segment_exceeds_max_distance".into());
     }
-    if !view.path_clear(start_xyz, &out[1..]) {
+    if !view.path_clear_2d(start_xyz, &out[1..]) {
+        return Err("segment_path_safety_validation_failed".into());
+    }
+    Ok(out)
+}
+
+/// Multi-level 3D surface A* over `grid.surfaces` when populated, falling back cleanly
+/// to 2D `plan_execution_segment` when `surfaces` is empty.
+pub fn plan_execution_segment_3d(
+    grid: &msg::ExplorationExecutionGrid,
+    start_xyz: [f64; 3],
+    target_xyz: [f64; 3],
+    risk_limit: f64,
+    max_distance_m: f64,
+) -> Result<Vec<[f64; 3]>, String> {
+    if grid.surfaces.is_empty() {
+        return plan_execution_segment(
+            grid,
+            start_xyz,
+            [target_xyz[0], target_xyz[1]],
+            risk_limit,
+            max_distance_m,
+        );
+    }
+    let view = ExecutionGrid::new(grid, risk_limit)?;
+    let w = grid.info.width as usize;
+    let h = grid.info.height as usize;
+    let res = grid.info.resolution as f64;
+    let dist_direct = (target_xyz[0] - start_xyz[0])
+        .hypot(target_xyz[1] - start_xyz[1])
+        .hypot(target_xyz[2] - start_xyz[2]);
+    if dist_direct > max_distance_m {
+        return Err("segment_exceeds_max_distance".to_owned());
+    }
+    let ox = grid.info.origin.position.x;
+    let oy = grid.info.origin.position.y;
+    let n = grid.surfaces.len();
+    let mut cols: Vec<Vec<usize>> = vec![Vec::new(); w * h];
+    for (idx, s) in grid.surfaces.iter().enumerate() {
+        if s.col >= 0
+            && (s.col as usize) < w
+            && s.row >= 0
+            && (s.row as usize) < h
+            && s.z_m.is_finite()
+            && f64::from(s.terrain_cost) <= risk_limit
+        {
+            cols[(s.row as usize) * w + (s.col as usize)].push(idx);
+        }
+    }
+
+    let find_node = |pos: [f64; 3], z_ref_lift: f64, max_r: isize| -> Option<usize> {
+        let (cx, cy) = view.cell(pos[0], pos[1])?;
+        let mut best: Option<(isize, f64, usize)> = None;
+        for dr in -max_r..=max_r {
+            let nr = cy as isize + dr;
+            if nr < 0 || (nr as usize) >= h {
+                continue;
+            }
+            for dc in -max_r..=max_r {
+                let nc = cx as isize + dc;
+                if nc < 0 || (nc as usize) >= w {
+                    continue;
+                }
+                let d2 = dr * dr + dc * dc;
+                if d2 > max_r * max_r {
+                    continue;
+                }
+                for &idx in &cols[(nr as usize) * w + (nc as usize)] {
+                    let sz = f64::from(grid.surfaces[idx].z_m);
+                    if sz <= pos[2] + 0.35 && pos[2] - sz <= 0.75 {
+                        let d = (pos[2] - (sz + z_ref_lift)).abs().min((pos[2] - sz).abs());
+                        if best.is_none_or(|b| d2 < b.0 || (d2 == b.0 && d < b.1)) {
+                            best = Some((d2, d, idx));
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(_, _, i)| i)
+    };
+
+    let start_idx =
+        find_node(start_xyz, 0.0, 0).ok_or_else(|| "segment_start_not_traversable".to_owned())?;
+    let start_surface_z = f64::from(grid.surfaces[start_idx].z_m);
+    let z_lift = (start_xyz[2] - start_surface_z).clamp(0.0, 0.55);
+    let goal_idx =
+        find_node(target_xyz, z_lift, 1).ok_or_else(|| "segment_target_not_traversable".to_owned())?;
+    let goal_surface_z = f64::from(grid.surfaces[goal_idx].z_m);
+    let goal_out_z = goal_surface_z + z_lift;
+
+    if start_idx == goal_idx {
+        let s = &grid.surfaces[goal_idx];
+        let gx = ox + (s.col as f64 + 0.5) * res;
+        let gy = oy + (s.row as f64 + 0.5) * res;
+        return Ok(vec![start_xyz, [gx, gy, goal_out_z]]);
+    }
+
+    let mut g_score = vec![f64::INFINITY; n];
+    let mut came_from = vec![usize::MAX; n];
+    let mut closed = vec![false; n];
+    let mut open = BinaryHeap::new();
+    g_score[start_idx] = 0.0;
+    open.push(GridNode {
+        f_bits: 0,
+        idx: start_idx,
+    });
+
+    const DIRS: [(isize, isize, f64); 8] = [
+        (1, 0, 1.0),
+        (-1, 0, 1.0),
+        (0, 1, 1.0),
+        (0, -1, 1.0),
+        (1, 1, std::f64::consts::SQRT_2),
+        (1, -1, std::f64::consts::SQRT_2),
+        (-1, 1, std::f64::consts::SQRT_2),
+        (-1, -1, std::f64::consts::SQRT_2),
+    ];
+    const MAX_STEP_M: f64 = 0.28;
+
+    let goal_s = &grid.surfaces[goal_idx];
+    let mut found = false;
+    while let Some(GridNode { idx, .. }) = open.pop() {
+        if idx == goal_idx {
+            found = true;
+            break;
+        }
+        if closed[idx] {
+            continue;
+        }
+        closed[idx] = true;
+        let cur = &grid.surfaces[idx];
+        let cur_z = f64::from(cur.z_m);
+        let g_cur = g_score[idx];
+
+        for &(dx, dy, xy_cells) in &DIRS {
+            let nx = cur.col as isize + dx;
+            let ny = cur.row as isize + dy;
+            if nx < 0 || ny < 0 || (nx as usize) >= w || (ny as usize) >= h {
+                continue;
+            }
+            let (nux, nuy) = (nx as usize, ny as usize);
+            let mut best_next: Option<(usize, f64)> = None;
+            for &nidx in &cols[nuy * w + nux] {
+                if closed[nidx] {
+                    continue;
+                }
+                let dz = (f64::from(grid.surfaces[nidx].z_m) - cur_z).abs();
+                if dz <= MAX_STEP_M && best_next.is_none_or(|b| dz < b.1) {
+                    best_next = Some((nidx, dz));
+                }
+            }
+            let Some((nidx, dz)) = best_next else {
+                continue;
+            };
+            if dx != 0 && dy != 0 {
+                let mid_z = 0.5 * (cur_z + f64::from(grid.surfaces[nidx].z_m));
+                let has_sheet = |c: usize, r: usize| {
+                    cols[r * w + c]
+                        .iter()
+                        .any(|&i| (f64::from(grid.surfaces[i].z_m) - mid_z).abs() <= MAX_STEP_M)
+                };
+                if !has_sheet(cur.col as usize, nuy) || !has_sheet(nux, cur.row as usize) {
+                    continue;
+                }
+            }
+            let step_m = (xy_cells * res).hypot(dz);
+            let risk_pen = f64::from(grid.surfaces[nidx].terrain_cost) / 100.0 * 1.5;
+            let cand = g_cur + step_m * (1.0 + risk_pen);
+            if cand < g_score[nidx] {
+                g_score[nidx] = cand;
+                came_from[nidx] = idx;
+                let ns = &grid.surfaces[nidx];
+                let h_est = ((ns.col - goal_s.col) as f64 * res)
+                    .hypot((ns.row - goal_s.row) as f64 * res)
+                    .hypot(f64::from(ns.z_m - goal_s.z_m));
+                open.push(GridNode {
+                    f_bits: ((cand + h_est) * 1000.0) as u64,
+                    idx: nidx,
+                });
+            }
+        }
+    }
+
+    if !found {
+        return Err("segment_no_path".to_owned());
+    }
+
+    let mut rev = Vec::new();
+    let mut cur = goal_idx;
+    while cur != usize::MAX {
+        rev.push(cur);
+        if cur == start_idx {
+            break;
+        }
+        cur = came_from[cur];
+    }
+    rev.reverse();
+
+    let node_to_world = |idx: usize| -> [f64; 3] {
+        let s = &grid.surfaces[idx];
+        [
+            ox + (s.col as f64 + 0.5) * res,
+            oy + (s.row as f64 + 0.5) * res,
+            f64::from(s.z_m) + z_lift,
+        ]
+    };
+    let mut out = Vec::with_capacity(rev.len().min(64) + 2);
+    out.push(start_xyz);
+    let start_center = node_to_world(start_idx);
+    if (start_center[0] - start_xyz[0]).hypot(start_center[1] - start_xyz[1]) > 1e-3 {
+        out.push(start_center);
+    }
+    let mut last = *out.last().unwrap();
+    for w3 in rev.windows(3) {
+        let s0 = &grid.surfaces[w3[0]];
+        let s1 = &grid.surfaces[w3[1]];
+        let s2 = &grid.surfaces[w3[2]];
+        let pt = node_to_world(w3[1]);
+        let straight_xy = s0.col + s2.col == 2 * s1.col && s0.row + s2.row == 2 * s1.row;
+        let straight_z = (s0.z_m + s2.z_m - 2.0 * s1.z_m).abs() < 0.04;
+        let step_d = (pt[0] - last[0]).hypot(pt[1] - last[1]).hypot(pt[2] - last[2]);
+        if !straight_xy || !straight_z || step_d >= 0.25 {
+            out.push(pt);
+            last = pt;
+        }
+    }
+    let goal_center = node_to_world(goal_idx);
+    if (goal_center[0] - last[0]).hypot(goal_center[1] - last[1]) > 1e-3 {
+        out.push(goal_center);
+    }
+    if view.cell(target_xyz[0], target_xyz[1])
+        == Some((grid.surfaces[goal_idx].col as usize, grid.surfaces[goal_idx].row as usize))
+        && (target_xyz[0] - goal_center[0]).hypot(target_xyz[1] - goal_center[1]) > 1e-3
+    {
+        out.push([target_xyz[0], target_xyz[1], goal_out_z]);
+    }
+
+    let distance: f64 = out
+        .windows(2)
+        .map(|p| (p[1][0] - p[0][0]).hypot(p[1][1] - p[0][1]).hypot(p[1][2] - p[0][2]))
+        .sum();
+    if distance > max_distance_m + 1e-6 {
+        return Err("segment_exceeds_max_distance".into());
+    }
+    if !view.path_clear_3d(start_xyz, &out[1..]) {
         return Err("segment_path_safety_validation_failed".into());
     }
     Ok(out)
@@ -2174,7 +2600,9 @@ pub fn normalize_angle(mut a: f64) -> f64 {
     a
 }
 
-pub use lingtu_nav_client::client::{now_boottime_ns, read_host_boot_id, yaw_from_quat};
+pub use lingtu_nav_client::client::{
+    now_boottime_ns, optional_yaw_from_quat, read_host_boot_id, yaw_from_quat,
+};
 
 #[inline]
 pub fn twist_to_msg(t: LtNavTwist) -> msg::Twist {

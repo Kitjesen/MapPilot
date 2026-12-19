@@ -40,6 +40,7 @@ pub struct DriverConfig {
     pub stairs_down_profile: String,
     pub limits: Limits,
     pub tilt_limit_deg: f64,
+    pub pitch_tilt_limit_deg: Option<f64>,
     pub poll_hz: f64,
     pub rpc_timeout_ms: i64,
     pub reconnect_delay_ms: i64,
@@ -60,6 +61,7 @@ impl Default for DriverConfig {
             stairs_down_profile: String::new(),
             limits: Limits::default(),
             tilt_limit_deg: 30.0,
+            pitch_tilt_limit_deg: None,
             poll_hz: 100.0,
             rpc_timeout_ms: 100,
             reconnect_delay_ms: 1000,
@@ -179,6 +181,13 @@ pub fn validate_config(cfg: &DriverConfig) -> Result<(), MotionError> {
             ));
         }
     }
+    if let Some(pitch_limit) = cfg.pitch_tilt_limit_deg {
+        if !pitch_limit.is_finite() || pitch_limit <= 0.0 || pitch_limit >= 90.0 {
+            return Err(MotionError::runtime(
+                "Go2 pitch tilt limit must be within (0, 90) degrees",
+            ));
+        }
+    }
     if !cfg.poll_hz.is_finite() || cfg.poll_hz < K_MINIMUM_POLL_HZ || cfg.poll_hz > 1000.0 {
         return Err(MotionError::runtime(
             "poll rate must be finite and within [10, 1000] Hz",
@@ -258,6 +267,10 @@ where
         domain_id: env_long(&mut env_nonempty, "LINGTU_DDS_DOMAIN_ID", 0)? as i32,
         network_interface: env_string(&mut env_nonempty, "LINGTU_DRIVER_NETWORK_INTERFACE", ""),
         tilt_limit_deg: env_double(&mut env_nonempty, "LINGTU_DRIVER_TILT_LIMIT_DEG", 30.0)?,
+        pitch_tilt_limit_deg: match env_nonempty("LINGTU_DRIVER_PITCH_TILT_LIMIT_DEG") {
+            Some(v) => Some(parse_double(&v, "LINGTU_DRIVER_PITCH_TILT_LIMIT_DEG")?),
+            None => None,
+        },
         host: env_string(&mut env_nonempty, "LINGTU_BRAINSTEM_HOST", "127.0.0.1"),
         port: checked_port(env_long(&mut env_nonempty, "LINGTU_BRAINSTEM_PORT", 13145)?)?,
         brainstem_tls: BrainstemTlsConfig {

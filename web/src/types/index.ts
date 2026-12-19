@@ -155,6 +155,16 @@ export interface LocationOperationResponse {
   ts: number
 }
 
+export interface ExplorationStateSnapshot {
+  active?: boolean
+  exploring?: boolean
+  run_id?: string | null
+  state?: string | null
+  route?: 'live' | 'map' | string | null
+  map_id?: string | null
+  reason?: string | null
+}
+
 export interface StateResponse {
   schema_version: 4
   ts: number
@@ -165,7 +175,9 @@ export interface StateResponse {
   session?: SessionEvent['data'] | Record<string, unknown> | null
   localization?: Record<string, unknown> | null
   navigation?: NavigationStatusResponse | null
+  exploration?: ExplorationStateSnapshot | null
   visual_servo?: VisualServoStatus | null
+  robot_model?: string | null
   robot_status?: RobotStatusEvent | null
   map?: Record<string, unknown> | null
   scene?: Record<string, unknown> | null
@@ -862,6 +874,7 @@ export interface NavigationStatusResponse {
 export interface DirectedExplorationTargetRequest {
   x: number
   y: number
+  z?: number
   ttl_s?: number
   reason?: string
   request_id?: string | null
@@ -1669,6 +1682,7 @@ export interface SnapshotEventData {
   lease?: Record<string, unknown>
   session?: Record<string, unknown>
   navigation?: NavigationStatusResponse
+  exploration?: ExplorationStateSnapshot | null
   visual_servo?: VisualServoStatus | null
 }
 
@@ -1775,6 +1789,11 @@ export interface SlamDriftEvent {
 export interface ExploringEvent {
   type: 'exploring'
   active?: boolean
+  state?: string | null
+  route?: 'live' | 'map' | string | null
+  map_id?: string | null
+  run_id?: string | null
+  reason?: string | null
 }
 
 export interface SlamStatusEvent {

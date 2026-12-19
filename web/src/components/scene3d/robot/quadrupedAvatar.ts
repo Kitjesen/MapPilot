@@ -16,51 +16,54 @@ export function createQuadrupedAvatar(): QuadrupedAvatar {
   root.name = 'quadruped-procedural-avatar'
 
   const chassisMat = new THREE.MeshStandardMaterial({
-    color: 0x334155,
-    emissive: 0x0f172a,
-    roughness: 0.40,
-    metalness: 0.35,
+    color: 0x94a3b8,
+    emissive: 0x243447,
+    roughness: 0.36,
+    metalness: 0.30,
   })
   const shellAccentMat = new THREE.MeshStandardMaterial({
     color: 0xf1f5f9,
-    emissive: 0x243044,
-    roughness: 0.34,
-    metalness: 0.18,
+    emissive: 0x3b4d63,
+    roughness: 0.30,
+    metalness: 0.14,
   })
   const jointMat = new THREE.MeshStandardMaterial({
-    color: 0x94a3b8,
-    emissive: 0x1e293b,
-    roughness: 0.42,
-    metalness: 0.50,
+    color: 0xb0c0d4,
+    emissive: 0x243447,
+    roughness: 0.38,
+    metalness: 0.42,
   })
   const legMat = new THREE.MeshStandardMaterial({
-    color: 0xcbd5e1,
-    emissive: 0x1e293b,
-    roughness: 0.44,
-    metalness: 0.36,
+    color: 0xe2e8f0,
+    emissive: 0x2d3f54,
+    roughness: 0.38,
+    metalness: 0.28,
   })
   const wheelMat = new THREE.MeshStandardMaterial({
-    color: 0x1e293b,
-    roughness: 0.85,
-    metalness: 0.12,
+    color: 0x334155,
+    emissive: 0x162032,
+    roughness: 0.78,
+    metalness: 0.14,
   })
   const spokeMat = new THREE.MeshStandardMaterial({
-    color: 0xe2e8f0,
-    emissive: 0x334155,
-    roughness: 0.35,
-    metalness: 0.55,
+    color: 0xf1f5f9,
+    emissive: 0x3b4d63,
+    roughness: 0.32,
+    metalness: 0.46,
   })
   const lidarMat = new THREE.MeshStandardMaterial({
-    color: 0x1e293b,
-    emissive: 0x0f172a,
+    color: 0x334155,
+    emissive: 0x162032,
     roughness: 0.28,
-    metalness: 0.60,
+    metalness: 0.52,
   })
   const visorMat = new THREE.MeshBasicMaterial({
     color: 0x38bdf8,
+    toneMapped: false,
   })
   const tailMat = new THREE.MeshBasicMaterial({
     color: 0xf59e0b,
+    toneMapped: false,
   })
 
   // Main armored torso + light top deck for immediate legibility against dark point clouds.

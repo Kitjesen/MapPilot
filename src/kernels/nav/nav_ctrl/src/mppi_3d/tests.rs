@@ -201,6 +201,10 @@ fn make_rollout_ctx<'a>(
         actuator: ActuatorModel::quadruped_default(),
         disturb_gain: [1.0, 1.0, 1.0],
         disturb_bias_y: 0.0,
+        camber_vy_ff: 0.0,
+        camber_crab_cos: 1.0,
+        camber_crab_sin: 0.0,
+        traction_stall: 0.0,
         grid: view,
         esdf,
     }
@@ -4241,6 +4245,7 @@ fn tight_headon_240cm_clean_pass() {
     let mut esdf_built = false;
     let mut min_sep = f64::INFINITY;
     let mut side_flips = 0usize;
+    let mut rev_ticks = 0usize;
     let mut last_side: i8 = 0;
     let mut reached = false;
     // Track 5 Hz prediction snapshots with realistic 0..0.20 s age.
@@ -4323,6 +4328,9 @@ fn tight_headon_240cm_clean_pass() {
                 break;
             }
             Mppi3dStepOutcome::Command { twist, local_path, .. } => {
+                if twist.vx < -0.05 {
+                    rev_ticks += 1;
+                }
                 if let Some(lp_end) = local_path.last() {
                     if lp_end[1].abs() > 0.25 {
                         let s = if lp_end[1] > 0.0 { 1 } else { -1 };
@@ -4348,6 +4356,10 @@ fn tight_headon_240cm_clean_pass() {
     assert!(reached, "must reach goal after passing ped: pos={pos:?} min_sep={min_sep:.3}");
     assert!(min_sep >= 0.62, "pedestrian clearance too small: min_sep={min_sep:.3} m");
     assert_eq!(side_flips, 0, "must not flip dodge side during pass: side_flips={side_flips}");
+    assert!(
+        rev_ticks <= 125,
+        "2.40 m head-on pass should not reverse excessively: rev_ticks={rev_ticks}"
+    );
 }
 
 // Once a closing actor enters `hard_r` during a tight-corridor reverse yield (`relaxed_dyn`),
@@ -7247,4 +7259,1568 @@ fn shaper_crosses_zero() {
         assert_eq!(step().vx, 0.0);
         assert!(sign * step().vx < 0.0);
     }
+}
+
+// Production 3D surface-layer parity and latency benchmark: verifies flat-with-surface batch4
+// matches scalar rollout bit-for-bit and benchmarks column-indexed vs raw 3D surface rollouts.
+#[test]
+fn bench_mppi_3d_surface_layers() {
+    use lingtu_nav_geom::scan_grid::{build_z_cols_u128, BodyProfile3d};
+    use std::time::Instant;
+
+    let mut s_pts = Vec::new();
+    populate_stair_geometry(&mut s_pts, -0.05, 0.90);
+    let mut s_ref = Vec::new();
+    for i in 0..=34 {
+        let x = i as f64 * 0.10;
+        s_ref.push([x, 0.0, stair_body_z(x)]);
+    }
+    let s_pos = [1.0, 0.0, stair_body_z(1.0)];
+    let (sg, si, sm, sesdf) = build_stair_scene(&s_pts, [1.7, 0.0, 0.99], 0.0);
+    let sg = sg.with_body_profile(BodyProfile3d::default());
+    let (sx_i, sy_i, sz_i) = sg.dimensions();
+    let (sx, sy, sz) = (sx_i as usize, sy_i as usize, sz_i as usize);
+    let plane = sx * sy;
+    let nbytes = (plane * sz).div_ceil(8);
+    let mut sup = vec![0u8; nbytes];
+    let mut obs = vec![0u8; nbytes];
+    let kf = vec![0u8; nbytes];
+    let min_xyz = sg.aabb_min();
+    let res = sg.resolution();
+    let set_bit = |buf: &mut [u8], ix: usize, iy: usize, iz: usize| {
+        let lin = iz * plane + iy * sx + ix;
+        buf[lin >> 3] |= 1u8 << (lin & 7);
+    };
+    for ix in 0..sx {
+        let x = min_xyz[0] + (ix as f64 + 0.5) * res;
+        let fz = stair_floor_z(x);
+        let iz_f = ((fz - min_xyz[2]) / res).floor() as isize;
+        if !(0..sz as isize).contains(&iz_f) {
+            continue;
+        }
+        for iy in 0..sy {
+            let y = min_xyz[1] + (iy as f64 + 0.5) * res;
+            if y.abs() <= 0.85 {
+                set_bit(&mut sup, ix, iy, iz_f as usize);
+            } else {
+                for dz in 2..12 {
+                    let iz_w = iz_f as usize + dz;
+                    if iz_w < sz {
+                        set_bit(&mut obs, ix, iy, iz_w);
+                    }
+                }
+            }
+        }
+    }
+    let mut sup_cols = Vec::new();
+    let mut obs_cols = Vec::new();
+    build_z_cols_u128(&sup, sx, sy, sz, &mut sup_cols);
+    build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
+
+    let cfg = Mppi3dConfig::default();
+    let sview_raw = sg
+        .view(ScanBitmaps { inflated: &si, measured: &sm })
+        .with_surface_layers(&sup, &obs, &kf);
+    let sview_cols = sview_raw.with_surface_layer_cols(&sup_cols, &obs_cols);
+
+    // 1. Flat landing with surface layers: verify eval_batch4::<false,false> matches scalar exactly.
+    let mut flat_pts = Vec::new();
+    push_wall(&mut flat_pts, -0.5, 1.10, 4.5, 1.10);
+    push_wall(&mut flat_pts, -0.5, -1.10, 4.5, -1.10);
+    let (fg, fi, fm, fesdf) = build_scene(&flat_pts, [0.5, 0.0, 0.45], 0.0, Vec::new(), 0.0);
+    let fg = fg.with_body_profile(BodyProfile3d::default());
+    let (fsx_i, fsy_i, fsz_i) = fg.dimensions();
+    let (fsx, fsy, fsz) = (fsx_i as usize, fsy_i as usize, fsz_i as usize);
+    let fplane = fsx * fsy;
+    let fbytes = (fplane * fsz).div_ceil(8);
+    let mut fsup = vec![0u8; fbytes];
+    let fobs = fm.clone();
+    let fkf = vec![0u8; fbytes];
+    let iz0 = ((0.0 - fg.aabb_min()[2]) / fg.resolution()).floor().clamp(0.0, (fsz - 1) as f64) as usize;
+    for xy in 0..fplane {
+        let lin = iz0 * fplane + xy;
+        fsup[lin >> 3] |= 1u8 << (lin & 7);
+    }
+    let mut fsup_cols = Vec::new();
+    let mut fobs_cols = Vec::new();
+    build_z_cols_u128(&fsup, fsx, fsy, fsz, &mut fsup_cols);
+    build_z_cols_u128(&fobs, fsx, fsy, fsz, &mut fobs_cols);
+    let fview_raw = fg
+        .view(ScanBitmaps { inflated: &fi, measured: &fm })
+        .with_surface_layers(&fsup, &fobs, &fkf);
+    let fview_cols = fview_raw.with_surface_layer_cols(&fsup_cols, &fobs_cols);
+    let fref = [[0.0, 0.0, 0.45], [2.0, 0.0, 0.45], [4.0, 0.0, 0.45]];
+    let mut c_raw = Mppi3dController::new();
+    let mut c_cols = Mppi3dController::new();
+    let out_raw = c_raw.step(
+        [0.5, 0.0, 0.45], 0.0, LtNavTwist { vx: 0.6, vy: 0.0, wz: 0.0 },
+        &fref, [4.0, 0.0, 0.45], None, false, 0.02, &cfg, &fview_raw, &fesdf,
+    );
+    let out_cols = c_cols.step(
+        [0.5, 0.0, 0.45], 0.0, LtNavTwist { vx: 0.6, vy: 0.0, wz: 0.0 },
+        &fref, [4.0, 0.0, 0.45], None, false, 0.02, &cfg, &fview_cols, &fesdf,
+    );
+    match (out_raw, out_cols) {
+        (
+            Mppi3dStepOutcome::Command { twist: tr, .. },
+            Mppi3dStepOutcome::Command { twist: tc, .. },
+        ) => {
+            assert!((tr.vx - tc.vx).abs() < 1e-10 && (tr.wz - tc.wz).abs() < 1e-10);
+        }
+        other => panic!("expected command on flat surface layer, got {other:?}"),
+    }
+
+    let n_iters = 200usize;
+    let bench_one = |view: &ScanGridView<'_>, pos: [f64; 3], r: &[[f64; 3]], g: [f64; 3], v: f64, e: &LocalEsdf3d| {
+        let mut c = Mppi3dController::new();
+        for i in 0..8 {
+            let _ = c.step(pos, 0.0, LtNavTwist { vx: v, vy: 0.0, wz: 0.0 }, r, g, None, false, (i + 1) as f64 * 0.02, &cfg, view, e);
+        }
+        let t0 = Instant::now();
+        for i in 0..n_iters {
+            let _ = c.step(pos, 0.0, LtNavTwist { vx: v, vy: 0.0, wz: 0.0 }, r, g, None, false, 0.20 + i as f64 * 0.02, &cfg, view, e);
+        }
+        t0.elapsed().as_secs_f64() * 1e6 / n_iters as f64
+    };
+    let flat_raw_us = bench_one(&fview_raw, [0.5, 0.0, 0.45], &fref, [4.0, 0.0, 0.45], 0.65, &fesdf);
+    let flat_cols_us = bench_one(&fview_cols, [0.5, 0.0, 0.45], &fref, [4.0, 0.0, 0.45], 0.65, &fesdf);
+    let ramp_raw_us = bench_one(&sview_raw, s_pos, &s_ref, [3.4, 0.0, stair_body_z(3.4)], 0.40, &sesdf);
+    let ramp_cols_us = bench_one(&sview_cols, s_pos, &s_ref, [3.4, 0.0, stair_body_z(3.4)], 0.40, &sesdf);
+    eprintln!(
+        "[mppi_3d 3d-surface bench] flat_raw={flat_raw_us:.1}us flat_cols={flat_cols_us:.1}us ramp_raw={ramp_raw_us:.1}us ramp_cols={ramp_cols_us:.1}us"
+    );
+}
+
+// Verify eval_batch4::<false,false> matches scalar evaluate_rollout_impl::<false,false> exactly
+// on flat-ref scenes with surface layers (including an unmapped step-up) and verify positive
+// cp_pad never creates a cost inversion across hard_r.
+#[test]
+fn batch4_surface_layer_and_cp_pad_parity() {
+    use lingtu_nav_geom::scan_grid::{build_z_cols_u128, BodyProfile3d};
+
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -0.5, 1.15, 4.5, 1.15);
+    push_wall(&mut pts, -0.5, -1.15, 4.5, -1.15);
+    let pos = [0.5, 0.0, 0.45];
+    let (g, inf, meas, esdf) = build_scene(&pts, pos, 0.0, Vec::new(), 0.0);
+    let g = g.with_body_profile(BodyProfile3d::default());
+    let (sx_i, sy_i, sz_i) = g.dimensions();
+    let (sx, sy, sz) = (sx_i as usize, sy_i as usize, sz_i as usize);
+    let plane = sx * sy;
+    let bytes = (plane * sz).div_ceil(8);
+    let mut sup = vec![0u8; bytes];
+    let obs = meas.clone();
+    let kf = vec![0u8; bytes];
+    let res = g.resolution();
+    let aabb_min = g.aabb_min();
+    for ix in 0..sx {
+        let wx = aabb_min[0] + (ix as f64 + 0.5) * res;
+        // Include a 10 cm step-up at x >= 1.4 m while the reference path stays flat.
+        let floor_z = if wx >= 1.4 { 0.10 } else { 0.0 };
+        let iz = ((floor_z - aabb_min[2]) / res).floor().clamp(0.0, (sz - 1) as f64) as usize;
+        for iy in 0..sy {
+            let lin = iz * plane + iy * sx + ix;
+            sup[lin >> 3] |= 1u8 << (lin & 7);
+        }
+    }
+    let mut sup_cols = Vec::new();
+    let mut obs_cols = Vec::new();
+    build_z_cols_u128(&sup, sx, sy, sz, &mut sup_cols);
+    build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
+    let view = g
+        .view(ScanBitmaps { inflated: &inf, measured: &meas })
+        .with_surface_layers(&sup, &obs, &kf)
+        .with_surface_layer_cols(&sup_cols, &obs_cols);
+
+    let mut ctrl = Mppi3dController::new();
+    let ref_path = [[0.0, 0.0, 0.45], [2.0, 0.0, 0.45], [4.0, 0.0, 0.45]];
+    let (start_s, _) = ctrl.extract_local_reference(pos, &ref_path, [4.0, 0.0, 0.45]);
+    let flat_plane = esdf.flat_plane(pos);
+    assert!(flat_plane.is_some());
+    let start_esdf = esdf.distance_m(pos) as f64;
+    let mut ctx = make_rollout_ctx(&ctrl, &view, &esdf, pos, 0.0, start_s, [4.0, 0.0, 0.45], start_esdf);
+    ctx.flat_plane = flat_plane;
+    ctx.flat_occ_plane = None;
+
+    let s0 = [[0.65, 0.0, 0.0]; HORIZON_STEPS];
+    let s1 = [[0.65, 0.12, 0.15]; HORIZON_STEPS];
+    let s2 = [[0.65, -0.12, -0.15]; HORIZON_STEPS];
+    let s3 = [[0.45, 0.0, 0.30]; HORIZON_STEPS];
+    let seqs = [&s0, &s1, &s2, &s3];
+    let batch = ctrl.eval_batch4_3d(seqs, &ctx, f64::INFINITY);
+    for (i, seq) in seqs.iter().enumerate() {
+        let scalar = ctrl.evaluate_rollout_impl::<false, false, false, false, false>(
+            seq, None, 0.0, &ctx, f64::INFINITY,
+        );
+        assert_eq!(batch[i].feasible, scalar.feasible, "lane {i} feasible mismatch");
+        if scalar.feasible {
+            assert!(
+                (batch[i].cost - scalar.cost).abs() < 1e-6,
+                "lane {i} cost mismatch: batch={} scalar={}",
+                batch[i].cost, scalar.cost
+            );
+            assert!((batch[i].end_s - scalar.end_s).abs() < 1e-9);
+        }
+    }
+
+    // P2-03: Positive cp_pad must preserve monotonic near-field penalty across hard_r.
+    for &cp_pad in &[0.0_f64, 0.12, 0.24, 0.25] {
+        let pred = LtScanPrediction {
+            start_x: 2.0, start_y: 0.0, end_x: 2.0, end_y: 0.0,
+            radius: 0.70, min_z: -0.5, max_z: 1.8,
+        };
+        let (pg, pi, pm, _) = build_scene(&[], [0.0, 0.0, 0.45], 0.0, vec![pred], 1.5);
+        let pview = pg.view(ScanBitmaps { inflated: &pi, measured: &pm }).with_conformal_pad(cp_pad);
+        let mut c = Mppi3dController::new();
+        c.prepare_pred_cache(&pview, [0.0, 0.0, 0.45], 1.0, 0.0, 0.20, 0.15, 0.0);
+        assert_eq!(c.pred_cache_len, 1);
+        let p = &c.pred_cache[0];
+        let eps = 1e-4;
+        // Soft cost just outside hard_r (at hard_r + eps) must stay strictly below inside-hard_r base (140.0).
+        let d_out = p.hard_r + eps;
+        let d_pen = (p.dyn_buf - d_out).max(0.0);
+        let near_pen = ((p.near_r - d_out) * p.inv_near_span).max(0.0);
+        let outer_rate = p.dyn_soft_scale * d_pen * d_pen + p.near_weight * near_pen * near_pen;
+        assert!(
+            outer_rate < 140.0,
+            "cp_pad={cp_pad} caused cost inversion across hard_r: outer_rate={outer_rate:.1} >= 140.0"
+        );
+    }
+}
+
+// Stress sweep across symmetric and offset head-on corridor encounters: verify zero NaNs,
+// actuator-bounded output, collision-free passing, and bounded side/yaw wobble.
+#[test]
+fn dynamic_corridor_headon_wobble_stress() {
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -1.5, 1.20, 10.0, 1.20);
+    push_wall(&mut pts, -1.5, -1.20, 10.0, -1.20);
+    let path = [[0.0, 0.0, 0.45], [8.0, 0.0, 0.45]];
+    let cfg = Mppi3dConfig { max_speed_mps: 0.75, ..Mppi3dConfig::default() };
+    let dt = 0.04;
+    let pred_horizon = 1.6;
+    let actor_r = 0.22;
+
+    for &(actor_y0, actor_vx) in &[(0.0_f64, -0.75_f64), (0.30, -0.80), (-0.30, -0.70)] {
+        let mut ctrl = Mppi3dController::new();
+        let mut pos = [0.5, 0.0, 0.45];
+        let mut yaw = 0.0_f64;
+        let mut vel = LtNavTwist::default();
+        let mut ax = 5.2_f64;
+        let mut prev_side = 0i8;
+        let mut side_flips = 0usize;
+        let mut rapid_wz_flips = 0usize;
+        let mut prev_wz = 0.0_f64;
+        let mut reached = false;
+        let mut min_clr = f64::INFINITY;
+
+        for step in 0..380 {
+            let now_s = step as f64 * dt;
+            ax += actor_vx * dt;
+            let pred = LtScanPrediction {
+                start_x: ax,
+                start_y: actor_y0,
+                end_x: ax + actor_vx * pred_horizon,
+                end_y: actor_y0,
+                radius: actor_r + 0.30,
+                min_z: 0.0,
+                max_z: 1.8,
+            };
+            let (grid, inf, meas, esdf) = build_scene(&pts, pos, yaw, vec![pred], pred_horizon);
+            let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+            let out = ctrl.step(
+                pos, yaw, vel, &path, path[1], None, false, now_s, &cfg, &view, &esdf,
+            );
+            match out {
+                Mppi3dStepOutcome::Reached => {
+                    reached = true;
+                    break;
+                }
+                Mppi3dStepOutcome::Command { twist, .. } => {
+                    assert!(twist.vx.is_finite() && twist.vy.is_finite() && twist.wz.is_finite());
+                    assert!(twist.vx.abs() <= cfg.max_speed_mps + 0.05);
+                    assert!(twist.wz.abs() <= cfg.max_yaw_rate_rad_s + 0.05);
+                    if prev_wz.abs() > 0.35 && twist.wz.abs() > 0.35 && prev_wz * twist.wz < 0.0 {
+                        rapid_wz_flips += 1;
+                    }
+                    prev_wz = twist.wz;
+                    let side = ctrl.detour_side();
+                    if side != 0 && prev_side != 0 && side != prev_side {
+                        side_flips += 1;
+                    }
+                    if side != 0 {
+                        prev_side = side;
+                    }
+                    let (sy, cy) = yaw.sin_cos();
+                    pos[0] += (cy * twist.vx - sy * twist.vy) * dt;
+                    pos[1] += (sy * twist.vx + cy * twist.vy) * dt;
+                    yaw = normalize_angle(yaw + twist.wz * dt);
+                    vel = twist;
+                }
+                Mppi3dStepOutcome::Blocked(_) => {
+                    vel = LtNavTwist::default();
+                }
+            }
+            let (sy, cy) = yaw.sin_cos();
+            let d_front = (pos[0] + 0.20 * cy - ax).hypot(pos[1] + 0.20 * sy - actor_y0);
+            let d_rear = (pos[0] - 0.20 * cy - ax).hypot(pos[1] - 0.20 * sy - actor_y0);
+            min_clr = min_clr.min(d_front.min(d_rear) - (0.23 + actor_r));
+            assert!(
+                pos[1].abs() < 1.20 - 0.18,
+                "wall contact at y={:.3} (actor_y0={actor_y0})",
+                pos[1]
+            );
+        }
+        assert!(reached, "head-on stress (y0={actor_y0}, vx={actor_vx}) failed to reach goal");
+        assert!(
+            min_clr > -0.02,
+            "actor collision in head-on stress (y0={actor_y0}): min_clr={min_clr:.3}m"
+        );
+        assert!(
+            side_flips <= 2 && rapid_wz_flips == 0,
+            "wobble detected (y0={actor_y0}): side_flips={side_flips}, rapid_wz_flips={rapid_wz_flips}"
+        );
+    }
+}
+
+// Stress a 3.2 m corridor pinching to 1.85 m at an oncoming pedestrian encounter, plus
+// alternating left/right oncoming actors with 200 ms tracker lag in a 2.0 m corridor.
+#[test]
+fn pinch_bottleneck_headon_stress() {
+    let dt = 0.04;
+    let pred_horizon = 1.6;
+    let actor_r = 0.22;
+    let cfg = Mppi3dConfig { max_speed_mps: 0.75, ..Mppi3dConfig::default() };
+
+    // Case A: 3.2 m hallway pinching to 1.85 m over x in [3.5, 6.0] with an oncoming pedestrian.
+    {
+        let mut pts = Vec::new();
+        for &side in &[1.0_f32, -1.0] {
+            push_wall(&mut pts, -1.5, side * 1.60, 3.2, side * 1.60);
+            push_wall(&mut pts, 3.2, side * 1.60, 3.6, side * 0.925);
+            push_wall(&mut pts, 3.6, side * 0.925, 6.0, side * 0.925);
+            push_wall(&mut pts, 6.0, side * 0.925, 6.4, side * 1.60);
+            push_wall(&mut pts, 6.4, side * 1.60, 10.5, side * 1.60);
+        }
+        let path = [[0.0, 0.0, 0.45], [8.5, 0.0, 0.45]];
+        let mut ctrl = Mppi3dController::new();
+        let mut pos = [0.5, 0.0, 0.45];
+        let mut yaw = 0.0_f64;
+        let mut vel = LtNavTwist::default();
+        let mut ax = 6.8_f64;
+        let actor_vx = -0.75_f64;
+        let mut prev_wz = 0.0_f64;
+        let mut rapid_wz_flips = 0usize;
+        let mut min_clr = f64::INFINITY;
+        let mut reached = false;
+        for step in 0..450 {
+            let now_s = step as f64 * dt;
+            ax += actor_vx * dt;
+            let pred = LtScanPrediction {
+                start_x: ax,
+                start_y: 0.0,
+                end_x: ax + actor_vx * pred_horizon,
+                end_y: 0.0,
+                radius: actor_r + 0.30,
+                min_z: 0.0,
+                max_z: 1.8,
+            };
+            let (grid, inf, meas, esdf) = build_scene(&pts, pos, yaw, vec![pred], pred_horizon);
+            let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+            match ctrl.step(pos, yaw, vel, &path, path[1], None, false, now_s, &cfg, &view, &esdf) {
+                Mppi3dStepOutcome::Reached => {
+                    reached = true;
+                    break;
+                }
+                Mppi3dStepOutcome::Command { twist, .. } => {
+                    if prev_wz.abs() > 0.35 && twist.wz.abs() > 0.35 && prev_wz * twist.wz < 0.0 {
+                        rapid_wz_flips += 1;
+                    }
+                    prev_wz = twist.wz;
+                    let (sy, cy) = yaw.sin_cos();
+                    pos[0] += (cy * twist.vx - sy * twist.vy) * dt;
+                    pos[1] += (sy * twist.vx + cy * twist.vy) * dt;
+                    yaw = normalize_angle(yaw + twist.wz * dt);
+                    vel = twist;
+                }
+                Mppi3dStepOutcome::Blocked(_) => {
+                    vel = LtNavTwist::default();
+                }
+            }
+            let (sy, cy) = yaw.sin_cos();
+            let d_front = (pos[0] + 0.20 * cy - ax).hypot(pos[1] + 0.20 * sy);
+            let d_rear = (pos[0] - 0.20 * cy - ax).hypot(pos[1] - 0.20 * sy);
+            min_clr = min_clr.min(d_front.min(d_rear) - (0.23 + actor_r));
+        }
+        assert!(reached, "pinch bottleneck head-on failed to reach goal (ended x={:.2})", pos[0]);
+        assert!(min_clr > -0.02, "pinch bottleneck collision: min_clr={min_clr:.3}m");
+        assert_eq!(rapid_wz_flips, 0, "pinch bottleneck rapid wz flips={rapid_wz_flips}");
+    }
+
+    // Case B: Alternating left/right oncoming pedestrians in a 2.0 m corridor with 200 ms tracker lag.
+    {
+        let mut pts = Vec::new();
+        push_wall(&mut pts, -1.5, 1.00, 11.5, 1.00);
+        push_wall(&mut pts, -1.5, -1.00, 11.5, -1.00);
+        let path = [[0.0, 0.0, 0.45], [9.5, 0.0, 0.45]];
+        let mut ctrl = Mppi3dController::new();
+        let mut pos = [0.5, 0.0, 0.45];
+        let mut yaw = 0.0_f64;
+        let mut vel = LtNavTwist::default();
+        let mut actors = [(4.2_f64, 0.36_f64, -0.70_f64), (7.6, -0.36, -0.70)];
+        let lag_s = 0.20;
+        let mut prev_wz = 0.0_f64;
+        let mut rapid_wz_flips = 0usize;
+        let mut min_clr = f64::INFINITY;
+        let mut reached = false;
+        for step in 0..500 {
+            let now_s = step as f64 * dt;
+            for a in &mut actors {
+                a.0 += a.2 * dt;
+            }
+            let preds: Vec<LtScanPrediction> = actors
+                .iter()
+                .map(|&(ax, ay, vx)| {
+                    let obs_x = ax - vx * lag_s;
+                    LtScanPrediction {
+                        start_x: obs_x,
+                        start_y: ay,
+                        end_x: obs_x + vx * pred_horizon,
+                        end_y: ay,
+                        radius: actor_r + 0.30,
+                        min_z: 0.0,
+                        max_z: 1.8,
+                    }
+                })
+                .collect();
+            let (grid, inf, meas, esdf) = build_scene(&pts, pos, yaw, preds, pred_horizon);
+            let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+            match ctrl.step(pos, yaw, vel, &path, path[1], None, false, now_s, &cfg, &view, &esdf) {
+                Mppi3dStepOutcome::Reached => {
+                    reached = true;
+                    break;
+                }
+                Mppi3dStepOutcome::Command { twist, .. } => {
+                    if prev_wz.abs() > 0.35 && twist.wz.abs() > 0.35 && prev_wz * twist.wz < 0.0 {
+                        rapid_wz_flips += 1;
+                    }
+                    prev_wz = twist.wz;
+                    let (sy, cy) = yaw.sin_cos();
+                    pos[0] += (cy * twist.vx - sy * twist.vy) * dt;
+                    pos[1] += (sy * twist.vx + cy * twist.vy) * dt;
+                    yaw = normalize_angle(yaw + twist.wz * dt);
+                    vel = twist;
+                }
+                Mppi3dStepOutcome::Blocked(_) => {
+                    vel = LtNavTwist::default();
+                }
+            }
+            let (sy, cy) = yaw.sin_cos();
+            for &(ax, ay, _) in &actors {
+                let d_front = (pos[0] + 0.20 * cy - ax).hypot(pos[1] + 0.20 * sy - ay);
+                let d_rear = (pos[0] - 0.20 * cy - ax).hypot(pos[1] - 0.20 * sy - ay);
+                min_clr = min_clr.min(d_front.min(d_rear) - (0.23 + actor_r));
+            }
+            assert!(pos[1].abs() < 1.00 - 0.18, "corridor wall contact y={:.3}", pos[1]);
+        }
+        assert!(reached, "alternating crowd with 200ms lag failed to reach goal (x={:.2})", pos[0]);
+        assert!(min_clr > -0.02, "alternating crowd collision: min_clr={min_clr:.3}m");
+        assert_eq!(rapid_wz_flips, 0, "alternating crowd rapid wz flips={rapid_wz_flips}");
+    }
+}
+
+// Verify unobserved-support caution: MPPI prefers observed ground over an equal-length
+// unobserved void (both left and right mirrors + batch4/scalar parity), slows before blind
+// entry into deep unobserved voids, and still launches smoothly from a near-body blind spot.
+#[test]
+fn mppi_unobs_void_caution() {
+    use lingtu_nav_geom::scan_grid::{build_z_cols_u128, BodyProfile3d};
+
+    let build_layers = |g: &ScanGrid, meas: &[u8], floor_fn: &dyn Fn(f64, f64) -> bool| {
+        let (sx_i, sy_i, sz_i) = g.dimensions();
+        let (sx, sy, sz) = (sx_i as usize, sy_i as usize, sz_i as usize);
+        let plane = sx * sy;
+        let bytes = (plane * sz).div_ceil(8);
+        let mut sup = vec![0u8; bytes];
+        let obs = meas.to_vec();
+        let kf = vec![0u8; bytes];
+        let aabb_min = g.aabb_min();
+        let res = g.resolution();
+        let iz0 = ((0.0 - aabb_min[2]) / res).floor().clamp(0.0, (sz - 1) as f64) as usize;
+        for ix in 0..sx {
+            let wx = aabb_min[0] + (ix as f64 + 0.5) * res;
+            for iy in 0..sy {
+                let wy = aabb_min[1] + (iy as f64 + 0.5) * res;
+                if floor_fn(wx, wy) {
+                    let lin = iz0 * plane + iy * sx + ix;
+                    sup[lin >> 3] |= 1u8 << (lin & 7);
+                }
+            }
+        }
+        let mut sup_cols = Vec::new();
+        let mut obs_cols = Vec::new();
+        build_z_cols_u128(&sup, sx, sy, sz, &mut sup_cols);
+        build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
+        (sup, obs, kf, sup_cols, obs_cols)
+    };
+
+    let ref_path = [[0.0, 0.0, 0.45], [3.4, 0.0, 0.45]];
+    let goal = [3.4, 0.0, 0.45];
+    let cfg = Mppi3dConfig { max_speed_mps: 0.85, ..Mppi3dConfig::default() };
+
+    // 1. Symmetric obstacle split: observed ground on `obs_side` vs equal-length unobserved void.
+    let mut split_pts = Vec::new();
+    push_wall(&mut split_pts, -0.5, 2.0, 4.0, 2.0);
+    push_wall(&mut split_pts, -0.5, -2.0, 4.0, -2.0);
+    push_wall(&mut split_pts, 1.65, -0.15, 1.95, -0.15);
+    push_wall(&mut split_pts, 1.65, 0.15, 1.95, 0.15);
+    push_wall(&mut split_pts, 1.65, -0.15, 1.65, 0.15);
+    push_wall(&mut split_pts, 1.95, -0.15, 1.95, 0.15);
+
+    for obs_side in [1.0_f64, -1.0] {
+        let mut pos = [0.0, 0.0, 0.45];
+        let mut yaw = 0.0_f64;
+        let (g0, inf, meas, mut esdf) = build_scene(&split_pts, pos, yaw, Vec::new(), 0.0);
+        let mut g = g0.with_body_profile(BodyProfile3d::default());
+        let (sup, obs, kf, sup_cols, obs_cols) =
+            build_layers(&g, &meas, &|wx, wy| wx <= 0.60 || wy * obs_side >= 0.0);
+
+        let mut ctrl = Mppi3dController::new();
+        let mut vel = LtNavTwist { vx: 0.65, vy: 0.0, wz: 0.0 };
+        ctrl.sync_last_cmd(vel);
+        let dt = 0.02;
+        for tick in 1..=70 {
+            g.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+            let view = g
+                .view(ScanBitmaps { inflated: &inf, measured: &meas })
+                .with_surface_layers(&sup, &obs, &kf)
+                .with_surface_layer_cols(&sup_cols, &obs_cols);
+            esdf.update_if_needed(&view, pos, 1, 0);
+            match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, tick as f64 * dt, &cfg, &view, &esdf) {
+                Mppi3dStepOutcome::Command { twist, .. } => {
+                    advance_pose(&mut pos, &mut yaw, &mut vel, twist, dt, 0.10, 0.35);
+                }
+                other => panic!("unexpected outcome on split scene (obs_side={obs_side}): {other:?}"),
+            }
+        }
+        assert!(
+            pos[1] * obs_side > 0.25,
+            "MPPI must steer onto observed ground (obs_side={obs_side}), ended at pos={pos:?}"
+        );
+    }
+
+    // 2. Open hall: verify SIMD/scalar parity on half-unobserved terrain and deep-void slowdown.
+    let open_pos = [0.0, 0.0, 0.45];
+    let mut hall_pts = Vec::new();
+    push_wall(&mut hall_pts, -0.5, 2.0, 4.0, 2.0);
+    push_wall(&mut hall_pts, -0.5, -2.0, 4.0, -2.0);
+    let (og0, oinf, omeas, oesdf) = build_scene(&hall_pts, open_pos, 0.0, Vec::new(), 0.0);
+    let og = og0.with_body_profile(BodyProfile3d::default());
+    let (sup_half, obs_half, kf_half, sc_half, oc_half) =
+        build_layers(&og, &omeas, &|wx, wy| wx <= 0.60 || wy >= 0.0);
+    {
+        let v_half = og
+            .view(ScanBitmaps { inflated: &oinf, measured: &omeas })
+            .with_surface_layers(&sup_half, &obs_half, &kf_half)
+            .with_surface_layer_cols(&sc_half, &oc_half);
+        let mut c0 = Mppi3dController::new();
+        let (s0, _) = c0.extract_local_reference(open_pos, &ref_path, goal);
+        let mut ctx = make_rollout_ctx(&c0, &v_half, &oesdf, open_pos, 0.0, s0, goal, oesdf.distance_m(open_pos) as f64);
+        ctx.flat_plane = oesdf.flat_plane(open_pos);
+        let s_obs = [[0.75, 0.0, 0.45]; HORIZON_STEPS];
+        let s_void = [[0.75, 0.0, -0.45]; HORIZON_STEPS];
+        let s_mid = [[0.45, 0.0, 0.30]; HORIZON_STEPS];
+        let s_slow = [[0.35, 0.0, -0.30]; HORIZON_STEPS];
+        let seqs = [&s_obs, &s_void, &s_mid, &s_slow];
+        let batch = c0.eval_batch4_3d(seqs, &ctx, f64::INFINITY);
+        for (i, seq) in seqs.iter().enumerate() {
+            let sc = c0.evaluate_rollout_impl::<false, false, false, false, false>(
+                seq, None, 0.0, &ctx, f64::INFINITY,
+            );
+            assert_eq!(batch[i].feasible, sc.feasible, "lane {i} feasible mismatch");
+            if sc.feasible {
+                assert!((batch[i].cost - sc.cost).abs() < 1e-6, "lane {i} cost mismatch");
+            }
+        }
+        assert!(batch[0].feasible && !batch[1].feasible);
+        assert_eq!(batch[0].unobs_cost, 0.0);
+        assert!(
+            !c0.eval_exact(&s_void, &ctx, false, false).feasible,
+            "eval_exact must reject ungrounded void arc"
+        );
+        // Short <= 0.35 m unobserved gap (rear axle crosses [0.55, 0.85] at x in [0.95, 1.25],
+        // past the 0.85 m near-field window) that re-grounds onto Supported remains feasible with
+        // positive unobserved cost and exact SIMD/scalar parity.
+        let (sup_gap, obs_gap, kf_gap, sc_gap, oc_gap) =
+            build_layers(&og, &omeas, &|wx, _| !(0.55..=0.85).contains(&wx));
+        let v_gap = og
+            .view(ScanBitmaps { inflated: &oinf, measured: &omeas })
+            .with_surface_layers(&sup_gap, &obs_gap, &kf_gap)
+            .with_surface_layer_cols(&sc_gap, &oc_gap);
+        let mut ctx_gap = make_rollout_ctx(
+            &c0, &v_gap, &oesdf, open_pos, 0.0, s0, goal, oesdf.distance_m(open_pos) as f64,
+        );
+        ctx_gap.flat_plane = oesdf.flat_plane(open_pos);
+        let s_fwd = [[0.85, 0.0, 0.0]; HORIZON_STEPS];
+        let gap_batch = c0.eval_batch4_3d([&s_fwd, &s_fwd, &s_obs, &s_mid], &ctx_gap, f64::INFINITY);
+        let gap_sc = c0.evaluate_rollout_impl::<false, false, false, false, false>(
+            &s_fwd, None, 0.0, &ctx_gap, f64::INFINITY,
+        );
+        assert!(gap_batch[0].feasible && gap_sc.feasible);
+        assert!((gap_batch[0].cost - gap_sc.cost).abs() < 1e-6);
+        assert!(gap_batch[0].unobs_cost > 0.0);
+    }
+    let (sup_full, obs_full, kf_full, sc_full, oc_full) = build_layers(&og, &omeas, &|_, _| true);
+    let (sup_void, obs_void, kf_void, sc_void, oc_void) =
+        build_layers(&og, &omeas, &|wx, _| wx <= 0.20);
+    let v_full = og
+        .view(ScanBitmaps { inflated: &oinf, measured: &omeas })
+        .with_surface_layers(&sup_full, &obs_full, &kf_full)
+        .with_surface_layer_cols(&sc_full, &oc_full);
+    let v_void = og
+        .view(ScanBitmaps { inflated: &oinf, measured: &omeas })
+        .with_surface_layers(&sup_void, &obs_void, &kf_void)
+        .with_surface_layer_cols(&sc_void, &oc_void);
+
+    let run_cruise = |view: &ScanGridView<'_>| -> f64 {
+        let mut ctrl = Mppi3dController::new();
+        let mut vel = LtNavTwist { vx: 0.80, vy: 0.0, wz: 0.0 };
+        ctrl.sync_last_cmd(vel);
+        for tick in 1..=20 {
+            match ctrl.step(open_pos, 0.0, vel, &ref_path, goal, None, false, tick as f64 * 0.02, &cfg, view, &oesdf) {
+                Mppi3dStepOutcome::Command { twist, .. } => vel = twist,
+                other => panic!("unexpected cruise outcome: {other:?}"),
+            }
+        }
+        vel.vx
+    };
+    let vx_full = run_cruise(&v_full);
+    let vx_void = run_cruise(&v_void);
+    assert!(
+        vx_full > 0.72 && vx_void < 0.56 && vx_void < vx_full - 0.18,
+        "deep unobserved void must slow blind entry: vx_full={vx_full:.3}, vx_void={vx_void:.3}"
+    );
+
+    // 3. Near-body LiDAR blind spot (r < 0.70 m unobserved) still launches smoothly from rest.
+    let (sup_bl, obs_bl, kf_bl, sc_bl, oc_bl) =
+        build_layers(&og, &omeas, &|wx, wy| wx.hypot(wy) >= 0.70);
+    let mut bg = og;
+    let mut bpos = open_pos;
+    let mut byaw = 0.0_f64;
+    let mut bvel = LtNavTwist::default();
+    let mut bctrl = Mppi3dController::new();
+    let mut besdf = oesdf;
+    for tick in 1..=20 {
+        bg.update_dynamic_state(bpos, byaw, true, 0.0, 0.0, &[]);
+        let view = bg
+            .view(ScanBitmaps { inflated: &oinf, measured: &omeas })
+            .with_surface_layers(&sup_bl, &obs_bl, &kf_bl)
+            .with_surface_layer_cols(&sc_bl, &oc_bl);
+        besdf.update_if_needed(&view, bpos, 1, 0);
+        match bctrl.step(bpos, byaw, bvel, &ref_path, goal, None, false, tick as f64 * 0.02, &cfg, &view, &besdf) {
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                advance_pose(&mut bpos, &mut byaw, &mut bvel, twist, 0.02, 0.10, 0.35);
+            }
+            other => panic!("near-body blind spot launch must not block at tick {tick}: {other:?}"),
+        }
+    }
+    assert!(
+        bvel.vx > 0.25 && bpos[0] > 0.05,
+        "near-body blind spot should launch smoothly: vx={:.3} x={:.3}",
+        bvel.vx, bpos[0]
+    );
+}
+
+// Steep 30 deg wet gravel (ATEC T3_wet30: v_meas/v_cmd = 0.04) triggers longitudinal
+// traction-stall backoff, forward speed reduction, and oblique switchback preference while
+// dry 30 deg climbing stays full speed and SIMD batch4 matches scalar rollout parity.
+#[test]
+fn steep_wet_traction_stall() {
+    use lingtu_nav_geom::scan_grid::{build_z_cols_u128, BodyProfile3d};
+
+    let slope = 30.0_f64.to_radians().tan();
+    let support_h = BodyProfile3d::default().support_height_m;
+    let floor_z = |x: f64| (x * slope).max(0.0);
+    let mut ref_path = Vec::new();
+    for i in 0..=36 {
+        let x = i as f64 * 0.10;
+        ref_path.push([x, 0.0, floor_z(x) + support_h]);
+    }
+    let goal = *ref_path.last().unwrap();
+    let start_pos = [1.0, 0.0, floor_z(1.0) + support_h];
+
+    let mut spec = SceneSpec::default();
+    spec.lm.size_z = 96;
+    let (g0, inf, meas, esdf) = build_scene_spec(
+        &spec,
+        &[],
+        [1.5, 0.0, floor_z(1.5) + support_h],
+        start_pos,
+        0.0,
+        Vec::new(),
+        Vec::new(),
+        0.0,
+    );
+    let g = g0.with_body_profile(BodyProfile3d::default());
+    let (sx_i, sy_i, sz_i) = g.dimensions();
+    let (sx, sy, sz) = (sx_i as usize, sy_i as usize, sz_i as usize);
+    let plane = sx * sy;
+    let nbytes = (plane * sz).div_ceil(8);
+    let mut sup = vec![0u8; nbytes];
+    let obs = vec![0u8; nbytes];
+    let kf = vec![0u8; nbytes];
+    let min_xyz = g.aabb_min();
+    let res = g.resolution();
+    for ix in 0..sx {
+        let wx = min_xyz[0] + (ix as f64 + 0.5) * res;
+        let iz = ((floor_z(wx) - min_xyz[2]) / res).floor() as isize;
+        if (0..sz as isize).contains(&iz) {
+            for iy in 0..sy {
+                let lin = (iz as usize) * plane + iy * sx + ix;
+                sup[lin >> 3] |= 1u8 << (lin & 7);
+            }
+        }
+    }
+    let mut sup_cols = Vec::new();
+    let mut obs_cols = Vec::new();
+    build_z_cols_u128(&sup, sx, sy, sz, &mut sup_cols);
+    build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
+    let view = g
+        .view(ScanBitmaps { inflated: &inf, measured: &meas })
+        .with_surface_layers(&sup, &obs, &kf)
+        .with_surface_layer_cols(&sup_cols, &obs_cols);
+
+    let cfg = Mppi3dConfig::default();
+    let dt = 0.02;
+
+    // 1. Dry 30 deg climb (measured speed tracks command): zero backoff and full climb speed.
+    let mut dry_ctrl = Mppi3dController::new();
+    let mut dry_vel = LtNavTwist { vx: 0.45, vy: 0.0, wz: 0.0 };
+    dry_ctrl.sync_last_cmd(dry_vel);
+    let mut dry_cmd = dry_vel;
+    for tick in 1..=50 {
+        let out = dry_ctrl.step(
+            start_pos, 0.0, dry_vel, &ref_path, goal, None, false, tick as f64 * dt, &cfg, &view, &esdf,
+        );
+        match out {
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                dry_cmd = twist;
+                dry_vel = twist;
+            }
+            other => panic!("dry 30 deg climb blocked at tick {tick}: {other:?}"),
+        }
+    }
+    assert!(
+        dry_ctrl.traction_backoff() < 1e-6 && dry_ctrl.disturbance_gain()[0] >= 0.95,
+        "dry 30 deg climb must not trigger traction stall: backoff={:.3} gx={:.3}",
+        dry_ctrl.traction_backoff(),
+        dry_ctrl.disturbance_gain()[0]
+    );
+    assert!(
+        dry_cmd.vx >= 0.42 && dry_cmd.wz.abs() < 0.08,
+        "dry 30 deg climb must maintain crisp straight climb: {dry_cmd:?}"
+    );
+
+    // 2. Wet 30 deg stall (T3_wet30: v_meas = 0.016 m/s under sustained drive):
+    //    must engage traction backoff, drop gain[0], cap forward vx, and turn onto an oblique tack.
+    let mut wet_ctrl = Mppi3dController::new();
+    let seed_v = LtNavTwist { vx: 0.45, vy: 0.0, wz: 0.0 };
+    wet_ctrl.sync_last_cmd(seed_v);
+    let mut wet_cmd = seed_v;
+    let mut wet_yaw = 0.0_f64;
+    let mut peak_backoff = 0.0_f64;
+    let mut min_gx = 1.0_f64;
+    let mut t = 0.0_f64;
+    for tick in 1..=65 {
+        t = tick as f64 * dt;
+        let slip_meas = LtNavTwist { vx: 0.016, vy: 0.0, wz: wet_cmd.wz };
+        let out = wet_ctrl.step(
+            start_pos, wet_yaw, slip_meas, &ref_path, goal, None, false, t, &cfg, &view, &esdf,
+        );
+        match out {
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                wet_cmd = twist;
+                wet_yaw = normalize_angle(wet_yaw + twist.wz * dt);
+                peak_backoff = peak_backoff.max(wet_ctrl.traction_backoff());
+                min_gx = min_gx.min(wet_ctrl.disturbance_gain()[0]);
+            }
+            other => panic!("wet 30 deg stall unexpectedly blocked at tick {tick}: {other:?}"),
+        }
+    }
+    assert!(
+        peak_backoff > 0.85 && wet_ctrl.traction_backoff() > 0.70 && min_gx < 0.65,
+        "wet 30 deg stall must engage traction backoff and adapt gain[0]: peak={peak_backoff:.3} end={:.3} min_gx={min_gx:.3}",
+        wet_ctrl.traction_backoff()
+    );
+    assert!(
+        wet_cmd.vx <= dry_cmd.vx - 0.14,
+        "wet traction stall must back off forward speed: wet={:.3} vs dry={:.3}",
+        wet_cmd.vx,
+        dry_cmd.vx
+    );
+    assert!(
+        wet_yaw.abs() > 0.25,
+        "wet traction stall must turn onto oblique switchback tack: wet_yaw={wet_yaw:.3} cmd={wet_cmd:?}"
+    );
+
+    // 3. Grip recovery decays traction_backoff smoothly back toward zero.
+    let mut rec_vel = wet_cmd;
+    for _ in 0..45 {
+        t += dt;
+        if let Mppi3dStepOutcome::Command { twist, .. } = wet_ctrl.step(
+            start_pos, wet_yaw, rec_vel, &ref_path, goal, None, false, t, &cfg, &view, &esdf,
+        ) {
+            rec_vel = twist;
+            wet_yaw = normalize_angle(wet_yaw + twist.wz * dt);
+        }
+    }
+    assert!(
+        wet_ctrl.traction_backoff() < 0.15,
+        "traction_backoff must recover once grip returns, got {:.3}",
+        wet_ctrl.traction_backoff()
+    );
+
+    // 4. SIMD eval_batch4_3d vs scalar parity with active traction_stall & low gx.
+    let mut c0 = Mppi3dController::new();
+    let (s0, _) = c0.extract_local_reference(start_pos, &ref_path, goal);
+    let mut ctx = make_rollout_ctx(
+        &c0, &view, &esdf, start_pos, 0.0, s0, goal, esdf.distance_m(start_pos) as f64,
+    );
+    ctx.disturb_gain[0] = 0.35;
+    ctx.traction_stall = 1.0;
+    ctx.cross_w = 1.2;
+    ctx.v_max = 0.25;
+    let q0 = [[0.24, 0.0, 0.0]; HORIZON_STEPS];
+    let q1 = [[0.20, 0.21, 0.55]; HORIZON_STEPS];
+    let q2 = [[0.20, -0.21, -0.55]; HORIZON_STEPS];
+    let q3 = [[0.18, 0.0, 0.40]; HORIZON_STEPS];
+    let seqs = [&q0, &q1, &q2, &q3];
+    let batch = c0.eval_batch4_3d(seqs, &ctx, f64::INFINITY);
+    for (i, seq) in seqs.iter().enumerate() {
+        let sc = c0.evaluate_rollout_impl::<false, false, false, false, false>(
+            seq, None, 0.0, &ctx, f64::INFINITY,
+        );
+        assert_eq!(batch[i].feasible, sc.feasible, "traction parity lane {i} feasible mismatch");
+        if sc.feasible {
+            assert!(
+                (batch[i].cost - sc.cost).abs() < 1e-6,
+                "traction parity lane {i} cost mismatch: batch={} scalar={}",
+                batch[i].cost, sc.cost
+            );
+        }
+    }
+}
+
+// Oblique 20 deg camber + 25 deg incline (ATEC T6_cam20_25 / T6c_cam_wet) adapts downhill
+// lateral slip bias without stair-regime suppression and commands uphill lateral + crab
+// compensation for both roll signs, while dry flat ground keeps strictly zero bias.
+#[test]
+fn camber_slip_uphill_guard() {
+    use lingtu_nav_geom::scan_grid::{build_z_cols_u128, BodyProfile3d};
+
+    let support_h = BodyProfile3d::default().support_height_m;
+    let cfg = Mppi3dConfig::default();
+    let dt = 0.02;
+
+    // 1. Dry flat ground (roll = 0, zero drift): disturbance_bias_y and vy remain strictly zero.
+    {
+        let flat_pos = [0.5, 0.0, support_h];
+        let flat_ref = [[0.0, 0.0, support_h], [3.5, 0.0, support_h]];
+        let (fg0, finf, fmeas, fesdf) = build_scene(&[], flat_pos, 0.0, Vec::new(), 0.0);
+        let fg = fg0.with_body_profile(BodyProfile3d::default());
+        let (sx_i, sy_i, sz_i) = fg.dimensions();
+        let (sx, sy, sz) = (sx_i as usize, sy_i as usize, sz_i as usize);
+        let plane = sx * sy;
+        let bytes = (plane * sz).div_ceil(8);
+        let mut sup = vec![0u8; bytes];
+        let obs = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let iz0 = ((0.0 - fg.aabb_min()[2]) / fg.resolution()).floor().clamp(0.0, (sz - 1) as f64) as usize;
+        for xy in 0..plane {
+            let lin = iz0 * plane + xy;
+            sup[lin >> 3] |= 1u8 << (lin & 7);
+        }
+        let mut sc = Vec::new();
+        let mut oc = Vec::new();
+        build_z_cols_u128(&sup, sx, sy, sz, &mut sc);
+        build_z_cols_u128(&obs, sx, sy, sz, &mut oc);
+        let fview = fg
+            .view(ScanBitmaps { inflated: &finf, measured: &fmeas })
+            .with_surface_layers(&sup, &obs, &kf)
+            .with_surface_layer_cols(&sc, &oc);
+
+        let mut ctrl = Mppi3dController::new();
+        let mut vel = LtNavTwist { vx: 0.65, vy: 0.0, wz: 0.0 };
+        ctrl.sync_last_cmd(vel);
+        let mut last_cmd = vel;
+        for tick in 1..=40 {
+            if let Mppi3dStepOutcome::Command { twist, .. } = ctrl.step(
+                flat_pos, 0.0, vel, &flat_ref, flat_ref[1], None, false, tick as f64 * dt, &cfg, &fview, &fesdf,
+            ) {
+                last_cmd = twist;
+                vel = twist;
+            }
+        }
+        assert!(
+            ctrl.disturbance_bias_y().abs() < 1e-6 && last_cmd.vy.abs() < 1e-6,
+            "dry flat ground must keep zero lateral bias: bias_y={:.6} cmd={last_cmd:?}",
+            ctrl.disturbance_bias_y()
+        );
+    }
+
+    // 2. Wet 25 deg incline + +-20 deg camber (T6c_cam_wet): uphill vy + crab compensation
+    //    on both left-high (+1) and right-high (-1) camber plus SIMD/scalar parity.
+    let gx = 25.0_f64.to_radians().tan();
+    let gy = 20.0_f64.to_radians().tan();
+    for &up_side in &[1.0_f64, -1.0] {
+        let floor_z = |x: f64, y: f64| x * gx + up_side * y * gy;
+        let mut ref_path = Vec::new();
+        for i in 0..=36 {
+            let x = i as f64 * 0.10;
+            ref_path.push([x, 0.0, floor_z(x, 0.0) + support_h]);
+        }
+        let goal = *ref_path.last().unwrap();
+        let start_pos = [1.0, 0.0, floor_z(1.0, 0.0) + support_h];
+
+        let mut spec = SceneSpec::default();
+        spec.lm.size_z = 96;
+        let (g0, inf, meas, esdf) = build_scene_spec(
+            &spec,
+            &[],
+            [1.5, 0.0, floor_z(1.5, 0.0) + support_h],
+            start_pos,
+            0.0,
+            Vec::new(),
+            Vec::new(),
+            0.0,
+        );
+        let g = g0.with_body_profile(BodyProfile3d::default());
+        let (sx_i, sy_i, sz_i) = g.dimensions();
+        let (sx, sy, sz) = (sx_i as usize, sy_i as usize, sz_i as usize);
+        let plane = sx * sy;
+        let bytes = (plane * sz).div_ceil(8);
+        let mut sup = vec![0u8; bytes];
+        let obs = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let min_xyz = g.aabb_min();
+        let res = g.resolution();
+        for ix in 0..sx {
+            let wx = min_xyz[0] + (ix as f64 + 0.5) * res;
+            for iy in 0..sy {
+                let wy = min_xyz[1] + (iy as f64 + 0.5) * res;
+                let iz = ((floor_z(wx, wy) - min_xyz[2]) / res).floor() as isize;
+                if (0..sz as isize).contains(&iz) {
+                    let lin = (iz as usize) * plane + iy * sx + ix;
+                    sup[lin >> 3] |= 1u8 << (lin & 7);
+                }
+            }
+        }
+        let mut sc = Vec::new();
+        let mut oc = Vec::new();
+        build_z_cols_u128(&sup, sx, sy, sz, &mut sc);
+        build_z_cols_u128(&obs, sx, sy, sz, &mut oc);
+        let view = g
+            .view(ScanBitmaps { inflated: &inf, measured: &meas })
+            .with_surface_layers(&sup, &obs, &kf)
+            .with_surface_layer_cols(&sc, &oc);
+
+        let mut ctrl = Mppi3dController::new();
+        let seed_v = LtNavTwist { vx: 0.40, vy: 0.0, wz: 0.0 };
+        ctrl.sync_last_cmd(seed_v);
+        let mut nom_vy = 0.0_f64;
+        let mut last_cmd = seed_v;
+        for tick in 1..=55 {
+            // Physical downhill slip of -0.24 * up_side m/s superposed on commanded lateral response.
+            let meas_vel = LtNavTwist {
+                vx: 0.08,
+                vy: nom_vy - up_side * 0.24,
+                wz: 0.0,
+            };
+            match ctrl.step(
+                start_pos, 0.0, meas_vel, &ref_path, goal, None, false, tick as f64 * dt, &cfg, &view, &esdf,
+            ) {
+                Mppi3dStepOutcome::Command { twist, .. } => {
+                    last_cmd = twist;
+                    let eff_y = cfg.actuator.effective_twist([twist.vx, twist.vy, twist.wz])[1];
+                    nom_vy += cfg.actuator.lag_alpha(dt) * (eff_y - nom_vy);
+                }
+                other => panic!("camber slip (up_side={up_side}) blocked at tick {tick}: {other:?}"),
+            }
+        }
+        assert!(
+            ctrl.disturbance_bias_y() * (-up_side) > 0.16,
+            "camber downhill slip bias must track downhill direction (up_side={up_side}): bias_y={:.3}",
+            ctrl.disturbance_bias_y()
+        );
+        assert!(
+            last_cmd.vy * up_side > 0.18 && last_cmd.wz * up_side > 0.12,
+            "camber guard must command strong uphill vy + crab yaw (up_side={up_side}): {last_cmd:?}"
+        );
+
+        if up_side > 0.0 {
+            let mut c0 = Mppi3dController::new();
+            let (s0, _) = c0.extract_local_reference(start_pos, &ref_path, goal);
+            let mut ctx = make_rollout_ctx(
+                &c0, &view, &esdf, start_pos, 0.0, s0, goal, esdf.distance_m(start_pos) as f64,
+            );
+            ctx.disturb_bias_y = -0.24;
+            ctx.camber_vy_ff = 0.28;
+            let (cs, cc) = 0.30_f64.sin_cos();
+            ctx.camber_crab_sin = cs;
+            ctx.camber_crab_cos = cc;
+            ctx.cross_w = 6.5;
+            let q0 = [[0.40, 0.0, 0.0]; HORIZON_STEPS];
+            let q1 = [[0.35, 0.28, 0.35]; HORIZON_STEPS];
+            let q2 = [[0.35, -0.28, -0.35]; HORIZON_STEPS];
+            let q3 = [[0.30, 0.24, 0.15]; HORIZON_STEPS];
+            let seqs = [&q0, &q1, &q2, &q3];
+            let batch = c0.eval_batch4_3d(seqs, &ctx, f64::INFINITY);
+            for (i, seq) in seqs.iter().enumerate() {
+                let sc_ev = c0.evaluate_rollout_impl::<false, false, false, false, false>(
+                    seq, None, 0.0, &ctx, f64::INFINITY,
+                );
+                assert_eq!(batch[i].feasible, sc_ev.feasible, "camber parity lane {i} feasible mismatch");
+                if sc_ev.feasible {
+                    assert!(
+                        (batch[i].cost - sc_ev.cost).abs() < 1e-6,
+                        "camber parity lane {i} cost mismatch: batch={} scalar={}",
+                        batch[i].cost, sc_ev.cost
+                    );
+                }
+            }
+        }
+    }
+}
+
+// Codex P1-06: Rolling replans approaching an unobserved drop-off ahead (0.5 m away, all space
+// beyond unobserved) must brake/stop or turn onto observed ground instead of marching forward
+// endlessly at 0.40 m/s inside the near-field blind-spot window.
+#[test]
+fn mppi_moving_blocks_unobs_cliff() {
+    use lingtu_nav_geom::scan_grid::{build_z_cols_u128, BodyProfile3d};
+
+    let build_layers = |g: &ScanGrid, meas: &[u8], floor_fn: &dyn Fn(f64, f64) -> bool| {
+        let (sx_i, sy_i, sz_i) = g.dimensions();
+        let (sx, sy, sz) = (sx_i as usize, sy_i as usize, sz_i as usize);
+        let plane = sx * sy;
+        let bytes = (plane * sz).div_ceil(8);
+        let mut sup = vec![0u8; bytes];
+        let obs = meas.to_vec();
+        let kf = vec![0u8; bytes];
+        let aabb_min = g.aabb_min();
+        let res = g.resolution();
+        let iz0 = ((0.0 - aabb_min[2]) / res).floor().clamp(0.0, (sz - 1) as f64) as usize;
+        for ix in 0..sx {
+            let wx = aabb_min[0] + (ix as f64 + 0.5) * res;
+            for iy in 0..sy {
+                let wy = aabb_min[1] + (iy as f64 + 0.5) * res;
+                if floor_fn(wx, wy) {
+                    let lin = iz0 * plane + iy * sx + ix;
+                    sup[lin >> 3] |= 1u8 << (lin & 7);
+                }
+            }
+        }
+        let mut sup_cols = Vec::new();
+        let mut obs_cols = Vec::new();
+        build_z_cols_u128(&sup, sx, sy, sz, &mut sup_cols);
+        build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
+        (sup, obs, kf, sup_cols, obs_cols)
+    };
+
+    let ref_path = [[0.0, 0.0, 0.45], [3.4, 0.0, 0.45]];
+    let goal = [3.4, 0.0, 0.45];
+    let cfg = Mppi3dConfig { max_speed_mps: 0.85, ..Mppi3dConfig::default() };
+
+    let mut hall_pts = Vec::new();
+    push_wall(&mut hall_pts, -1.0, 2.0, 4.0, 2.0);
+    push_wall(&mut hall_pts, -1.0, -2.0, 4.0, -2.0);
+
+    // Case A: Wall-to-wall cliff drop-off where Unobserved starts 0.50 m ahead of x = 0
+    // (support ends at x = 0.10 so rear wheels lose support at x = 0.50) and all x > 0.50 is void.
+    let mut pos = [0.0, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let (g0, inf, meas, mut esdf) = build_scene(&hall_pts, pos, yaw, Vec::new(), 0.0);
+    let mut g = g0.with_body_profile(BodyProfile3d::default());
+    let (sup, obs, kf, sc, oc) = build_layers(&g, &meas, &|wx, _| wx <= 0.10);
+
+    // Direct eval_exact check: steady 0.40 m/s and slow 0.20 m/s forward creep over the void
+    // must both be hard-rejected, while braking stop stays feasible.
+    {
+        let view = g
+            .view(ScanBitmaps { inflated: &inf, measured: &meas })
+            .with_surface_layers(&sup, &obs, &kf)
+            .with_surface_layer_cols(&sc, &oc);
+        let mut c = Mppi3dController::new();
+        let (s0, _) = c.extract_local_reference([0.55, 0.0, 0.45], &ref_path, goal);
+        let mut ctx = make_rollout_ctx(
+            &c, &view, &esdf, [0.55, 0.0, 0.45], 0.0, s0, goal, esdf.distance_m([0.55, 0.0, 0.45]) as f64,
+        );
+        ctx.init_exec_u = [0.40, 0.0, 0.0];
+        let march_40 = [[0.40, 0.0, 0.0]; HORIZON_STEPS];
+        let creep_20 = [[0.20, 0.0, 0.0]; HORIZON_STEPS];
+        let mut pulse_stop = [[0.0, 0.0, 0.0]; HORIZON_STEPS];
+        pulse_stop[0] = [0.40, 0.0, 0.0];
+        pulse_stop[1] = [0.40, 0.0, 0.0];
+        let brake = [[0.0, 0.0, 0.0]; HORIZON_STEPS];
+        assert!(!c.eval_exact(&march_40, &ctx, false, false).feasible);
+        assert!(!c.eval_exact(&creep_20, &ctx, false, false).feasible);
+        assert!(!c.eval_exact(&pulse_stop, &ctx, false, false).feasible);
+        assert!(c.eval_exact(&brake, &ctx, false, false).feasible);
+    }
+
+    let mut ctrl = Mppi3dController::new();
+    let mut vel = LtNavTwist { vx: 0.40, vy: 0.0, wz: 0.0 };
+    ctrl.sync_last_cmd(vel);
+    let dt = 0.02;
+    let mut blocked_or_stopped = false;
+    for tick in 1..=160 {
+        g.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        let view = g
+            .view(ScanBitmaps { inflated: &inf, measured: &meas })
+            .with_surface_layers(&sup, &obs, &kf)
+            .with_surface_layer_cols(&sc, &oc);
+        esdf.update_if_needed(&view, pos, 1, 0);
+        match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, tick as f64 * dt, &cfg, &view, &esdf) {
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                advance_pose(&mut pos, &mut yaw, &mut vel, twist, dt, 0.10, 0.35);
+            }
+            Mppi3dStepOutcome::Blocked(_) => {
+                blocked_or_stopped = true;
+                advance_pose(&mut pos, &mut yaw, &mut vel, LtNavTwist::default(), dt, 0.10, 0.35);
+            }
+            Mppi3dStepOutcome::Reached => panic!("must never reach goal across unobserved cliff"),
+        }
+        assert!(
+            pos[0] < 0.65,
+            "robot marched over unobserved cliff at tick {tick}: pos={pos:?} vel={vel:?}"
+        );
+    }
+    assert!(
+        blocked_or_stopped || vel.vx < 0.05 || yaw.abs() > 0.60,
+        "robot must brake/stop or turn away from cliff: pos={pos:?} yaw={yaw:.2} vel={vel:?}"
+    );
+
+    // Case B: Drop-off ahead on centerline & right (wx > 0.10 && wy < 0.25 unobserved), with
+    // observed ground available on the left (wy >= 0.25) — robot steers onto observed ground
+    // instead of marching straight into the cliff.
+    let mut pos_b = [0.0, 0.0, 0.45];
+    let mut yaw_b = 0.0_f64;
+    let (gb0, inf_b, meas_b, mut esdf_b) = build_scene(&hall_pts, pos_b, yaw_b, Vec::new(), 0.0);
+    let mut gb = gb0.with_body_profile(BodyProfile3d::default());
+    let (sup_b, obs_b, kf_b, sc_b, oc_b) =
+        build_layers(&gb, &meas_b, &|wx, wy| wx <= 0.10 || wy >= 0.25);
+    let mut ctrl_b = Mppi3dController::new();
+    let mut vel_b = LtNavTwist { vx: 0.40, vy: 0.0, wz: 0.0 };
+    ctrl_b.sync_last_cmd(vel_b);
+    for tick in 1..=100 {
+        gb.update_dynamic_state(pos_b, yaw_b, true, 0.0, 0.0, &[]);
+        let view = gb
+            .view(ScanBitmaps { inflated: &inf_b, measured: &meas_b })
+            .with_surface_layers(&sup_b, &obs_b, &kf_b)
+            .with_surface_layer_cols(&sc_b, &oc_b);
+        esdf_b.update_if_needed(&view, pos_b, 1, 0);
+        match ctrl_b.step(pos_b, yaw_b, vel_b, &ref_path, goal, None, false, tick as f64 * dt, &cfg, &view, &esdf_b) {
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                advance_pose(&mut pos_b, &mut yaw_b, &mut vel_b, twist, dt, 0.10, 0.35);
+            }
+            Mppi3dStepOutcome::Blocked(_) => {
+                advance_pose(&mut pos_b, &mut yaw_b, &mut vel_b, LtNavTwist::default(), dt, 0.10, 0.35);
+            }
+            Mppi3dStepOutcome::Reached => break,
+        }
+        assert!(
+            !(pos_b[0] > 0.65 && pos_b[1] < 0.05),
+            "robot marched into right-hand cliff at tick {tick}: pos={pos_b:?} vel={vel_b:?}"
+        );
+    }
+    assert!(
+        pos_b[1] > 0.30 || pos_b[0] < 0.60,
+        "robot must turn onto observed left ground or stop before cliff: pos={pos_b:?}"
+    );
+}
+
+// Codex P2-02: Mixed-flat/3D batch in eval_batch4_3d must dispatch flat vs 3D ESDF per lane
+// so a flat lane's cost and feasibility never depend on sibling lanes climbing a step.
+#[test]
+fn batch4_mixed_flat_3d_parity() {
+    use lingtu_nav_geom::scan_grid::{build_z_cols_u128, BodyProfile3d};
+
+    let support_h = BodyProfile3d::default().support_height_m;
+    // LocalEsdf3d has 0.10 m z-centers at ..., 0.35, 0.45, 0.55, ...; pos.z=0.45 sits exactly on
+    // slice z0=0.45 so flat_plane(pos) is Some even when z0 and z1=0.55 have distinct obstacles.
+    let pos = [0.5, 0.0, 0.45];
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -0.5, 1.35, 4.5, 1.35);
+    push_wall(&mut pts, -0.5, -1.35, 4.5, -1.35);
+    // Overhanging beam on +y at z = 1.33 m: above z0=0.45's band [0.25, 1.25] (invisible on
+    // flat_plane -> c0 large), but inside z1=0.55's band [0.35, 1.35] (c1 small), so 3D ESDF at
+    // flat_base_z=0.462 (tz=0.12) yields lin.min(c0) < c0 = d_flat.
+    for ix in 0..=28 {
+        let x = 1.05 + ix as f32 * 0.04;
+        pts.extend_from_slice(&[x, 0.48, 1.33, 0.0]);
+        pts.extend_from_slice(&[x, 0.58, 1.33, 0.0]);
+    }
+    let mut spec = SceneSpec::default();
+    spec.lm.inflate_z_min_m = -0.02;
+    spec.lm.inflate_z_max_m = 0.02;
+    let (g0, inf, meas, esdf) =
+        build_scene_spec(&spec, &pts, pos, pos, 0.0, Vec::new(), Vec::new(), 0.0);
+    let g = g0.with_body_profile(BodyProfile3d::default());
+    let (sx_i, sy_i, sz_i) = g.dimensions();
+    let (sx, sy, sz) = (sx_i as usize, sy_i as usize, sz_i as usize);
+    let plane = sx * sy;
+    let bytes = (plane * sz).div_ceil(8);
+    let mut sup = vec![0u8; bytes];
+    let obs = meas.clone();
+    let kf = vec![0u8; bytes];
+    let aabb_min = g.aabb_min();
+    let res = g.resolution();
+    let iz_for = |fz: f64| ((fz - aabb_min[2]) / res).floor().clamp(0.0, (sz - 1) as f64) as usize;
+    let iz_flat = iz_for(0.0);                 // base_z ~ 0.462 -> |0.462 - 0.50| = 0.038 <= 0.04 (flat)
+    let iz_step = (iz_flat + 3).min(sz - 1);   // base_z ~ 0.612 -> |0.612 - 0.50| = 0.112 > 0.04 (3D)
+    for ix in 0..sx {
+        let wx = aabb_min[0] + (ix as f64 + 0.5) * res;
+        for iy in 0..sy {
+            let wy = aabb_min[1] + (iy as f64 + 0.5) * res;
+            let iz = if wx >= 0.85 && wy < -0.15 {
+                iz_step
+            } else {
+                iz_flat
+            };
+            let lin = iz * plane + iy * sx + ix;
+            sup[lin >> 3] |= 1u8 << (lin & 7);
+        }
+    }
+    let mut sc = Vec::new();
+    let mut oc = Vec::new();
+    build_z_cols_u128(&sup, sx, sy, sz, &mut sc);
+    build_z_cols_u128(&obs, sx, sy, sz, &mut oc);
+    let view = g
+        .view(ScanBitmaps { inflated: &inf, measured: &meas })
+        .with_surface_layers(&sup, &obs, &kf)
+        .with_surface_layer_cols(&sc, &oc);
+
+    // Sanity check: confirm +y curb actually makes flat vs 3D ESDF differ at flat-lane base_z.
+    let fp = esdf.flat_plane(pos).expect("flat plane");
+    let flat_base_z = aabb_min[2] + (iz_flat as f64 + 0.5) * res + support_h;
+    assert!((flat_base_z - pos[2]).abs() <= 0.04);
+    let d_flat = fp.twin_cylinder_local((1.55 - pos[0]) as f32, 0.25, 0.17, 0.0);
+    let d_3d = esdf.twin_cylinder_distance_pitched([1.55, 0.25, flat_base_z], 1.0, 0.0, 0.17, 0.0);
+    assert!(
+        (d_flat - d_3d).abs() > 1e-3,
+        "test scene must separate flat vs 3D ESDF: d_flat={d_flat} d_3d={d_3d}"
+    );
+
+    let mut ctrl = Mppi3dController::new();
+    let ref_path = [[0.0, 0.0, pos[2]], [2.0, 0.0, pos[2]], [4.0, 0.0, pos[2]]];
+    let goal = [4.0, 0.0, pos[2]];
+    let (start_s, _) = ctrl.extract_local_reference(pos, &ref_path, goal);
+    let mut ctx = make_rollout_ctx(&ctrl, &view, &esdf, pos, 0.0, start_s, goal, esdf.distance_m(pos) as f64);
+    ctx.flat_plane = Some(fp);
+    ctx.flat_occ_plane = None;
+
+    let lane_flat_arc = [[0.65, 0.16, 0.12]; HORIZON_STEPS]; // stays on +y (slight rise, flat slice)
+    let lane_step_arc = [[0.65, -0.22, -0.20]; HORIZON_STEPS]; // climbs -y +0.15 m step (3D ESDF)
+    let lane_flat_alt = [[0.55, 0.14, 0.08]; HORIZON_STEPS];
+    let lane_step_alt = [[0.50, -0.20, -0.25]; HORIZON_STEPS];
+
+    let pure_flat = ctrl.eval_batch4_3d(
+        [&lane_flat_arc, &lane_flat_arc, &lane_flat_alt, &lane_flat_alt],
+        &ctx,
+        f64::INFINITY,
+    );
+    let mixed = ctrl.eval_batch4_3d(
+        [&lane_flat_arc, &lane_step_arc, &lane_flat_alt, &lane_step_alt],
+        &ctx,
+        f64::INFINITY,
+    );
+
+    assert_eq!(pure_flat[0].feasible, mixed[0].feasible);
+    assert!(mixed[0].feasible && mixed[1].feasible);
+    assert!(
+        (pure_flat[0].cost - mixed[0].cost).abs() < 1e-12,
+        "flat lane cost changed when batched with 3D sibling: pure={} mixed={}",
+        pure_flat[0].cost, mixed[0].cost
+    );
+    for (i, seq) in [&lane_flat_arc, &lane_step_arc, &lane_flat_alt, &lane_step_alt].iter().enumerate() {
+        let sc_ev = ctrl.evaluate_rollout_impl::<false, false, false, false, false>(
+            seq, None, 0.0, &ctx, f64::INFINITY,
+        );
+        assert_eq!(mixed[i].feasible, sc_ev.feasible, "mixed lane {i} feasible mismatch");
+        if sc_ev.feasible {
+            assert!(
+                (mixed[i].cost - sc_ev.cost).abs() < 1e-6,
+                "mixed lane {i} cost mismatch: batch={} scalar={}",
+                mixed[i].cost, sc_ev.cost
+            );
+        }
+    }
+}
+
+// Codex P2-03: eval_cached_pred soft-zone penalty must increase monotonically toward hard_r
+// without cost inversion across hard_r even at large conformal padding (cp_pad = 0.24 m).
+#[test]
+fn dyn_cost_monotonic_cp_pad() {
+    let dummy_brake = [[0.0_f64; 2]; 2];
+    for &cp_pad in &[0.0_f64, 0.12, 0.20, 0.24, 0.25] {
+        let pred = LtScanPrediction {
+            start_x: 0.0, start_y: 0.0, end_x: 0.0, end_y: 0.0,
+            radius: 0.70, min_z: -0.5, max_z: 1.8,
+        };
+        let (pg, pi, pm, _) = build_scene(&[], [0.0, 0.0, 0.45], 0.0, vec![pred], 1.6);
+        let pview = pg.view(ScanBitmaps { inflated: &pi, measured: &pm }).with_conformal_pad(cp_pad);
+        let mut c = Mppi3dController::new();
+        c.prepare_pred_cache(&pview, [0.0, 0.0, 0.45], 1.0, 0.0, 0.0, 0.15, 0.0);
+        assert_eq!(c.pred_cache_len, 1);
+        let p = &c.pred_cache[0];
+        let eval_at = |dist: f64| -> f64 {
+            let x = -dist;
+            let mut max_pen = 0.0;
+            rollout::eval_cached_pred::<false>(
+                p, 11, x, 0.0, x, 0.0, x, 0.0, x, 0.0, x, 0.0,
+                true, true, true, true, 0.0, &dummy_brake, &dummy_brake, &mut max_pen,
+            )
+            .expect("t=11 must evaluate soft cost")
+        };
+        let c_in = eval_at(p.hard_r - 1e-4);
+        let c_edge = eval_at(p.hard_r);
+        let c_out = eval_at(p.hard_r + 1e-4);
+        let c_near = eval_at(p.near_r);
+        let c_buf = eval_at(p.dyn_buf - 1e-4);
+        let c_clear = eval_at(p.dyn_buf + 0.05);
+        assert!(
+            c_in >= c_edge && c_edge > c_out && c_out > c_near && c_near > c_buf && c_buf > c_clear,
+            "cp_pad={cp_pad} non-monotonic dyn cost: in={c_in:.4} edge={c_edge:.4} out={c_out:.4} near={c_near:.4} buf={c_buf:.4} clear={c_clear:.4}"
+        );
+        assert!(
+            c_out < 140.0 * HORIZON_DT_S && c_edge >= 140.0 * HORIZON_DT_S - 1e-9,
+            "cp_pad={cp_pad} cost inversion across hard_r: out={c_out:.4} edge={c_edge:.4}"
+        );
+    }
+}
+
+// Codex P2-04: Flipping camber roll from +20 deg to -20 deg must immediately reset contradictory
+// lateral slip bias and never push downhill into the new cross-slope.
+#[test]
+fn camber_roll_flip_resets_bias() {
+    use lingtu_nav_geom::scan_grid::{build_z_cols_u128, BodyProfile3d};
+
+    let support_h = BodyProfile3d::default().support_height_m;
+    let cfg = Mppi3dConfig::default();
+    let dt = 0.02;
+    let gx = 25.0_f64.to_radians().tan();
+    let gy = 20.0_f64.to_radians().tan();
+
+    let build_camber = |up_side: f64| {
+        let floor_z = |x: f64, y: f64| x * gx + up_side * y * gy;
+        let mut ref_path = Vec::new();
+        for i in 0..=36 {
+            let x = i as f64 * 0.10;
+            ref_path.push([x, 0.0, floor_z(x, 0.0) + support_h]);
+        }
+        let start_pos = [1.0, 0.0, floor_z(1.0, 0.0) + support_h];
+        let mut spec = SceneSpec::default();
+        spec.lm.size_z = 96;
+        let (g0, inf, meas, esdf) = build_scene_spec(
+            &spec, &[], [1.5, 0.0, floor_z(1.5, 0.0) + support_h], start_pos, 0.0, Vec::new(), Vec::new(), 0.0,
+        );
+        let g = g0.with_body_profile(BodyProfile3d::default());
+        let (sx_i, sy_i, sz_i) = g.dimensions();
+        let (sx, sy, sz) = (sx_i as usize, sy_i as usize, sz_i as usize);
+        let plane = sx * sy;
+        let bytes = (plane * sz).div_ceil(8);
+        let mut sup = vec![0u8; bytes];
+        let obs = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let min_xyz = g.aabb_min();
+        let res = g.resolution();
+        for ix in 0..sx {
+            let wx = min_xyz[0] + (ix as f64 + 0.5) * res;
+            for iy in 0..sy {
+                let wy = min_xyz[1] + (iy as f64 + 0.5) * res;
+                let iz = ((floor_z(wx, wy) - min_xyz[2]) / res).floor() as isize;
+                if (0..sz as isize).contains(&iz) {
+                    let lin = (iz as usize) * plane + iy * sx + ix;
+                    sup[lin >> 3] |= 1u8 << (lin & 7);
+                }
+            }
+        }
+        let mut sc = Vec::new();
+        let mut oc = Vec::new();
+        build_z_cols_u128(&sup, sx, sy, sz, &mut sc);
+        build_z_cols_u128(&obs, sx, sy, sz, &mut oc);
+        (g, inf, meas, esdf, sup, obs, kf, sc, oc, ref_path, start_pos)
+    };
+
+    let (gp, infp, measp, esdfp, supp, obsp, kfp, scp, ocp, refp, posp) = build_camber(1.0);
+    let view_pos = gp
+        .view(ScanBitmaps { inflated: &infp, measured: &measp })
+        .with_surface_layers(&supp, &obsp, &kfp)
+        .with_surface_layer_cols(&scp, &ocp);
+
+    let (gn, infn, measn, esdfn, supn, obsn, kfn, scn, ocn, refn, posn) = build_camber(-1.0);
+    let view_neg = gn
+        .view(ScanBitmaps { inflated: &infn, measured: &measn })
+        .with_surface_layers(&supn, &obsn, &kfn)
+        .with_surface_layer_cols(&scn, &ocn);
+
+    // 1. Converge on +20 deg camber (left high -> downhill slip in -y -> bias_y < -0.16).
+    let mut ctrl = Mppi3dController::new();
+    let seed_v = LtNavTwist { vx: 0.40, vy: 0.0, wz: 0.0 };
+    ctrl.sync_last_cmd(seed_v);
+    let mut nom_vy = 0.0_f64;
+    let mut t = 0.0_f64;
+    for _ in 0..55 {
+        t += dt;
+        let meas_vel = LtNavTwist { vx: 0.25, vy: nom_vy - 0.24, wz: 0.0 };
+        match ctrl.step(posp, 0.0, meas_vel, &refp, *refp.last().unwrap(), None, false, t, &cfg, &view_pos, &esdfp) {
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                let eff_y = cfg.actuator.effective_twist([twist.vx, twist.vy, twist.wz])[1];
+                nom_vy += cfg.actuator.lag_alpha(dt) * (eff_y - nom_vy);
+            }
+            other => panic!("+20 deg camber blocked: {other:?}"),
+        }
+    }
+    assert!(
+        ctrl.disturbance_bias_y() < -0.16,
+        "expected converged negative bias on +20 deg camber, got {:.3}",
+        ctrl.disturbance_bias_y()
+    );
+
+    // 2. Flip immediately to -20 deg camber (right high -> downhill is now +y).
+    // Even with forward motion and zero new drift (the 0.995 decay path), old negative bias
+    // must reset immediately and commanded vy must not push downhill (+y).
+    for step_i in 0..5 {
+        t += dt;
+        let meas_vel = LtNavTwist { vx: 0.30, vy: nom_vy, wz: 0.0 };
+        match ctrl.step(posn, 0.0, meas_vel, &refn, *refn.last().unwrap(), None, false, t, &cfg, &view_neg, &esdfn) {
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                assert!(
+                    ctrl.disturbance_bias_y() >= 0.0,
+                    "contradictory bias survived flip at tick {step_i}: bias_y={:.3}",
+                    ctrl.disturbance_bias_y()
+                );
+                let eff_y = cfg.actuator.effective_twist([twist.vx, twist.vy, twist.wz])[1];
+                nom_vy += cfg.actuator.lag_alpha(dt) * (eff_y - nom_vy);
+                if step_i >= 3 {
+                    assert!(
+                        twist.vy <= 0.08,
+                        "residual camber compensation pushed downhill (+y) after flip at tick {step_i}: {twist:?}"
+                    );
+                }
+            }
+            other => panic!("flipped -20 deg camber blocked at tick {step_i}: {other:?}"),
+        }
+    }
+
+    // 3. Re-adapt to new downhill slip (+y) and command uphill (-y) compensation.
+    let mut last_cmd = LtNavTwist::default();
+    for _ in 0..55 {
+        t += dt;
+        let meas_vel = LtNavTwist { vx: 0.08, vy: nom_vy + 0.24, wz: 0.0 };
+        match ctrl.step(posn, 0.0, meas_vel, &refn, *refn.last().unwrap(), None, false, t, &cfg, &view_neg, &esdfn) {
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                last_cmd = twist;
+                let eff_y = cfg.actuator.effective_twist([twist.vx, twist.vy, twist.wz])[1];
+                nom_vy += cfg.actuator.lag_alpha(dt) * (eff_y - nom_vy);
+            }
+            other => panic!("re-adapting -20 deg camber blocked: {other:?}"),
+        }
+    }
+    assert!(
+        ctrl.disturbance_bias_y() > 0.16 && last_cmd.vy < -0.18,
+        "must re-adapt uphill (-y) on -20 deg camber: bias_y={:.3} cmd={last_cmd:?}",
+        ctrl.disturbance_bias_y()
+    );
+}
+
+// Codex R2 P1-R2-06: When surface classification fails (all-zero support_bits) while wall
+// obstacles remain in obstacle_bits + BodyProfile3d, MPPI must keep UnobsRun active and
+// reject forward-creeping candidates while keeping pure braking/stop feasible.
+#[test]
+fn mppi_zero_sup_blocks_forward() {
+    use lingtu_nav_geom::scan_grid::{build_z_cols_u128, BodyProfile3d};
+
+    let pos = [0.0, 0.0, 0.45];
+    let ref_path = [[0.0, 0.0, 0.45], [3.2, 0.0, 0.45]];
+    let goal = [3.2, 0.0, 0.45];
+    let cfg = Mppi3dConfig { max_speed_mps: 0.85, ..Mppi3dConfig::default() };
+
+    let mut wall_pts = Vec::new();
+    push_wall(&mut wall_pts, -1.0, 2.0, 4.0, 2.0);
+    push_wall(&mut wall_pts, -1.0, -2.0, 4.0, -2.0);
+
+    let (g0, inf, meas, mut esdf) = build_scene(&wall_pts, pos, 0.0, Vec::new(), 0.0);
+    let mut g = g0.with_body_profile(BodyProfile3d::default());
+    let (sx_i, sy_i, sz_i) = g.dimensions();
+    let (sx, sy, sz) = (sx_i as usize, sy_i as usize, sz_i as usize);
+    let bytes = (sx * sy * sz).div_ceil(8);
+    let sup = vec![0u8; bytes]; // All-zero support: bfs_reached == 0
+    let obs = meas.clone();
+    let kf = vec![0u8; bytes];
+    let mut sup_cols = Vec::new();
+    let mut obs_cols = Vec::new();
+    build_z_cols_u128(&sup, sx, sy, sz, &mut sup_cols);
+    build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
+
+    let view = g
+        .view(ScanBitmaps { inflated: &inf, measured: &meas })
+        .with_surface_layers(&sup, &obs, &kf)
+        .with_surface_layer_cols(&sup_cols, &obs_cols);
+    assert!(view.has_surface_layers());
+    esdf.rebuild(&view, pos, 2, 0);
+
+    // Direct scalar & batch4 evaluation: forward creep/march/pulse are hard-rejected by UnobsRun
+    // while pure braking/stop stays feasible.
+    let mut c = Mppi3dController::new();
+    let (s0, _) = c.extract_local_reference(pos, &ref_path, goal);
+    let mut ctx = make_rollout_ctx(&c, &view, &esdf, pos, 0.0, s0, goal, esdf.distance_m(pos) as f64);
+    ctx.init_exec_u = [0.35, 0.0, 0.0];
+    let march_40 = [[0.40, 0.0, 0.0]; HORIZON_STEPS];
+    let creep_20 = [[0.20, 0.0, 0.0]; HORIZON_STEPS];
+    let mut pulse = [[0.0, 0.0, 0.0]; HORIZON_STEPS];
+    pulse[0] = [0.35, 0.0, 0.0];
+    pulse[1] = [0.35, 0.0, 0.0];
+    let brake = [[0.0, 0.0, 0.0]; HORIZON_STEPS];
+
+    assert!(!c.eval_exact(&march_40, &ctx, false, false).feasible, "0.40 m/s march must be rejected");
+    assert!(!c.eval_exact(&creep_20, &ctx, false, false).feasible, "0.20 m/s creep must be rejected");
+    assert!(!c.eval_exact(&pulse, &ctx, false, false).feasible, "forward pulse must be rejected");
+    assert!(c.eval_exact(&brake, &ctx, false, false).feasible, "pure braking/stop must stay feasible");
+
+    let batch = c.eval_batch4_3d([&march_40, &creep_20, &pulse, &brake], &ctx, f64::INFINITY);
+    assert!(!batch[0].feasible && !batch[1].feasible && !batch[2].feasible);
+    assert!(batch[3].feasible, "batch4 pure brake must stay feasible");
+
+    // Closed-loop step ticks must brake/block instead of marching forward over zero support.
+    let mut ctrl = Mppi3dController::new();
+    let mut cur_pos = pos;
+    let mut cur_yaw = 0.0_f64;
+    let mut vel = LtNavTwist { vx: 0.35, vy: 0.0, wz: 0.0 };
+    ctrl.sync_last_cmd(vel);
+    let dt = 0.02;
+    for tick in 1..=80 {
+        g.update_dynamic_state(cur_pos, cur_yaw, true, 0.0, 0.0, &[]);
+        let step_view = g
+            .view(ScanBitmaps { inflated: &inf, measured: &meas })
+            .with_surface_layers(&sup, &obs, &kf)
+            .with_surface_layer_cols(&sup_cols, &obs_cols);
+        match ctrl.step(cur_pos, cur_yaw, vel, &ref_path, goal, None, false, tick as f64 * dt, &cfg, &step_view, &esdf) {
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                advance_pose(&mut cur_pos, &mut cur_yaw, &mut vel, twist, dt, 0.10, 0.35);
+            }
+            Mppi3dStepOutcome::Blocked(_) => {
+                advance_pose(&mut cur_pos, &mut cur_yaw, &mut vel, LtNavTwist::default(), dt, 0.10, 0.35);
+            }
+            Mppi3dStepOutcome::Reached => panic!("must never reach goal with zero support"),
+        }
+        assert!(
+            cur_pos[0] < 0.35,
+            "robot crept forward over zero-support void at tick {tick}: pos={cur_pos:?} vel={vel:?}"
+        );
+    }
+    assert!(
+        vel.vx < 0.05,
+        "robot must come to a stop over zero-support void: pos={cur_pos:?} vel={vel:?}"
+    );
 }

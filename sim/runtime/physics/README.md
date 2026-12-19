@@ -63,8 +63,8 @@ perform coordinate conversion on the Game Thread. It must never expose
 ## Build
 
 Use a pinned official MuJoCo SDK with headers, an import/static library, and
-the matching runtime DLL. The repository's Python lock currently uses MuJoCo
-3.10.0, so the C++ build should use the matching SDK. The Python wheel is
+the matching runtime DLL. The repository's simulation lock currently uses MuJoCo
+4.1.0, so the C++ build should use the matching SDK. The Python wheel is
 useful for inspecting models but normally contains `mujoco.dll` without the
 MSVC import library required by this CMake target.
 CTest validates a minimal falling-body fixture, ThunderV4, and a real
@@ -72,7 +72,7 @@ OpenField + ThunderV4 + OmniCart session compiled into one `mjModel`.
 
 ```powershell
 cmake -S sim/runtime/physics -B build/mujoco-runtime `
-  -DMUJOCO_ROOT=C:/path/to/mujoco-3.10.0
+  -DMUJOCO_ROOT=C:/path/to/mujoco-4.1.0
 cmake --build build/mujoco-runtime --config Release
 ctest --test-dir build/mujoco-runtime -C Release --output-on-failure
 ```

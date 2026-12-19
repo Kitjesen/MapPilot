@@ -505,7 +505,7 @@ fn copy_capture_dir_inner(src: &Path, dst: &Path, link_files: bool) -> Result<()
             let child_link = link_files || name == "patches";
             copy_capture_dir_inner(&src_path, &dst_path, child_link)?;
         } else if file_type.is_file() {
-            if link_files {
+            if link_files || name == "map.pcd" || name == "dufo_cache.bin" {
                 hard_link_or_copy_file(&src_path, &dst_path)?;
             } else {
                 fs::copy(&src_path, &dst_path)

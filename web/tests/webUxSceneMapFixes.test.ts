@@ -130,7 +130,9 @@ test('#3 #13 #14 #24 enforce map-editor, locPopover, HUD breakpoints, and side-d
   assert.match(hudSrc, /data-loc-popover="true"/)
   assert.match(sceneCss, /\.centerTelemetry:has\(\[data-loc-popover='true'\]\)\s*\{\s*z-index:\s*24;/)
 
-  assert.match(sceneCss, /@media \(max-width: 1360px\)[\s\S]*?\.mapTools \.cameraToggle>span/)
+  assert.match(sceneCss, /\.cameraToggle > span, \.cameraState\s*\{[^}]*clip-path: inset\(50%\)/)
+  assert.match(hudSrc, /id="scene-camera-toggle"[^>]*aria-label=\{cameraVisible[^>]*title=\{cameraVisible/)
+  assert.match(hudSrc, /className=\{styles\.cameraState\} role="status" aria-label=\{cameraPipLabel\}/)
   assert.match(sceneCss, /@media \(min-width: 961px\) and \(max-width: 1280px\)[\s\S]*?\.navigationPanels:not\(:has\(\[data-side-docked='true'\]\)\)/)
   assert.match(sceneCss, /@media \(min-width: 761px\) and \(max-width: 960px\)[\s\S]*?\.missionDock/)
   assert.match(sceneCss, /@media \(max-width: 1199px\)\s*\{\s*\.canvasOverlayTop\s*\{[\s\S]*?top:\s*114px;/)

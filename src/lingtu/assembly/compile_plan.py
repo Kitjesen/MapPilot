@@ -696,14 +696,18 @@ def _nav_camera_environment(
     if "nav" not in roles:
         return {}
     if env_spec.name == "real":
+        env_out: dict[str, str] = {}
         cam = getattr(env_spec.robot_config, "camera", None)
-        if cam is None:
-            return {}
-        pose = (cam.position_x, cam.position_y, cam.position_z, cam.roll, cam.pitch, cam.yaw)
-        return {
-            "LINGTU_NAV_CAMERA_TO_BODY": ",".join(f"{float(v):.6f}" for v in pose),
-            "LINGTU_NAV_DEPTH_SCALE": f"{float(cam.depth_scale):.6g}",
-        }
+        if cam is not None:
+            if abs(float(cam.roll)) > 1e-6 or abs(float(cam.pitch)) > 1e-6 or abs(float(cam.yaw)) > 1e-6:
+                pose = (cam.position_x, cam.position_y, cam.position_z, cam.roll, cam.pitch, cam.yaw)
+                env_out["LINGTU_NAV_CAMERA_TO_BODY"] = ",".join(f"{float(v):.6f}" for v in pose)
+            env_out["LINGTU_NAV_DEPTH_SCALE"] = f"{float(cam.depth_scale):.6g}"
+        lidar = getattr(env_spec.robot_config, "lidar", None)
+        spec_min = getattr(lidar, "glass_spec_intensity_min", None)
+        if spec_min is not None and math.isfinite(float(spec_min)) and float(spec_min) > 0.0:
+            env_out["LINGTU_NAV_GLASS_SPEC_INTENSITY_MIN"] = f"{float(spec_min):.6g}"
+        return env_out
     if env_spec.name == "sim" and isinstance(simulation, Mapping):
         streams = simulation.get("sensor_plan", {}).get("streams", {})
         depth_streams = streams.get("depth", ()) if isinstance(streams, Mapping) else ()
@@ -739,7 +743,9 @@ def _process_environment(
     }
     if "maps" in roles:
         environment["LINGTU_MAPD_EAGER_LAYERS"] = "1" if product == "map" else "0"
-    if "traversability" in roles:
+    # Persistent online stacks leave LINGTU_EXPLORE_ROUTE unset so lingtu_traversability_dds
+    # tracks /maps/state dynamically across live <-> saved-map explore transitions.
+    if "traversability" in roles and lifecycle.get("switch_policy") != "online":
         environment["LINGTU_EXPLORE_ROUTE"] = (
             "live" if lifecycle["slam_mode"] in {"mapping", "odometry"} else "map"
         )

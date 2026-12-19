@@ -9,7 +9,7 @@ safety:
   real_world_calibration: prohibited
 compatibility:
   runtime_abi: lingtu.sim.payload.v1
-  mujoco: 3.10.x
+  mujoco: 4.1.x
 mount:
   required_parent_role: payload_mount
   root_frame: payload_base

@@ -130,7 +130,7 @@ test('revoked and unavailable shares show their state and retry only the same sh
   assert.match(h.html(), /正在读取分享/)
   assert.equal(h.document.title, 'LingTu')
   await h.flush()
-  assert.match(h.html(), /分享服务暂不可用/)
+  assert.match(h.html(), /分享未就绪/)
   assert.deepEqual(h.requests, ['share-a', 'share-a'])
 })
 

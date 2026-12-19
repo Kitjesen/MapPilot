@@ -47,7 +47,7 @@ export function SharedConversation({ token, locale }: SharedConversationProps) {
   const unavailable = error instanceof ConversationError && error.status === 404
   const errorText = unavailable ? text('This share has been revoked or does not exist.', '分享已撤销或不存在。')
     : error instanceof ConversationError && error.status === 503
-      ? text('The sharing service is unavailable.', '分享服务暂不可用。')
+      ? text('Sharing not ready', '分享未就绪')
       : text('Unable to load this conversation.', '无法读取这份对话。')
 
   async function savePdf() {

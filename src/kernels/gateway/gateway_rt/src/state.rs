@@ -1030,9 +1030,12 @@ pub struct NavSnapshot {
     pub authority: String,
     pub hold_reason: String,
     pub failure_code: String,
+    pub physical_settled: bool,
     pub goal: Option<[f64; 4]>,
     pub global_path: Vec<[f64; 3]>,
     pub local_path: Vec<[f64; 3]>,
+    /// Updated only by authoritative native `NavigationState` Zenoh callbacks.
+    pub nav_state_updated_at: Option<Instant>,
     pub updated_at: Option<Instant>,
 }
 
@@ -1052,9 +1055,11 @@ impl Default for NavSnapshot {
             authority: "operator".to_owned(),
             hold_reason: String::new(),
             failure_code: String::new(),
+            physical_settled: false,
             goal: None,
             global_path: Vec::new(),
             local_path: Vec::new(),
+            nav_state_updated_at: None,
             updated_at: None,
         }
     }
@@ -2000,7 +2005,7 @@ impl GatewayState {
         let seq = self.event_seq.fetch_add(1, Ordering::Relaxed);
         let event_type = if event == "state" { "snapshot" } else { event };
         let ts = unix_now_s();
-        let sse_json: Arc<str> = if matches!(event_type, "global_path" | "local_path") {
+        let sse_json: Arc<str> = if matches!(event_type, "global_path" | "local_path" | "joint_state") {
             let top_fields = data.as_object().cloned();
             let mut envelope = json!({
                 "type": event_type,
@@ -2303,14 +2308,36 @@ impl GatewayState {
         build_control_state(self)
     }
 
+    pub(crate) fn resolved_explore_route<'a>(
+        mode: &ModeStatus,
+        exp: &'a ExplorationSnapshot,
+    ) -> Option<&'a str> {
+        if mode.mode != "explore" {
+            return None;
+        }
+        if mode.map_name.as_deref().is_some_and(|s| !s.is_empty()) {
+            return Some("map");
+        }
+        let r = exp.route.trim();
+        if matches!(r, "live" | "map") {
+            Some(r)
+        } else {
+            Some("live")
+        }
+    }
+
     pub fn mode_status_json(&self) -> Value {
-        let mut payload = self.mode_controller.status_json();
+        let mode_status = self.mode_controller.current_status();
+        let mut payload = self.mode_controller.status_json_for(&mode_status);
         let env_name = std::env::var("LINGTU_ENV")
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "real".to_owned());
-        let explore_route = self.telemetry.read().exploration.route.clone();
+        let explore_route = {
+            let tel = self.telemetry.read();
+            Self::resolved_explore_route(&mode_status, &tel.exploration).map(str::to_owned)
+        };
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("available".to_owned(), Value::Bool(true));
             obj.insert("env".to_owned(), json!(env_name));
@@ -2325,7 +2352,10 @@ impl GatewayState {
 
     pub fn navigation_status_json_locked(&self, tel: &LiveTelemetry, now_s: f64) -> Value {
         let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
-        let nav_fresh = tel.nav.updated_at.is_some_and(|t| t.elapsed() <= freshness);
+        let nav_fresh = tel
+            .nav
+            .nav_state_updated_at
+            .is_some_and(|t| t.elapsed() <= freshness);
         let safety_fresh = tel.safety.updated_at.is_some_and(|t| t.elapsed() <= freshness);
         let nav_state_str = Self::nav_lifecycle_name(tel.nav.lifecycle_state);
         let control_mode = Self::control_mode_name(tel.nav.control_mode);
@@ -2429,6 +2459,7 @@ impl GatewayState {
         } else {
             "NOT_REQUESTED"
         };
+        let physical_settled = nav_fresh && tel.nav.physical_settled;
         let goal_val = tel
             .nav
             .goal
@@ -2450,6 +2481,7 @@ impl GatewayState {
             "authority": tel.nav.authority,
             "hold_reason": tel.nav.hold_reason,
             "failure_code": tel.nav.failure_code,
+            "physical_settled": physical_settled,
             "goal": goal_val,
             "global_path_len": tel.nav.global_path.len(),
             "local_path_len": tel.nav.local_path.len(),
@@ -2477,6 +2509,7 @@ impl GatewayState {
                 "stop_confirmation": stop_confirmation,
                 "zero_output": tel.safety.zero_output,
                 "motors_enabled": tel.safety.motors_enabled,
+                "physical_settled": physical_settled,
             },
             "goal_admission": {
                 "state": goal_admission_state,
@@ -2593,7 +2626,7 @@ impl GatewayState {
     }
 
     /// Resolve odometry into `map` frame using `map_odom_tf` when incoming odometry is in `odom`.
-    fn resolved_odom_pose(tel: &LiveTelemetry) -> (f64, f64, f64, f64, [f64; 4], &str) {
+    pub(crate) fn resolved_odom_pose(tel: &LiveTelemetry) -> (f64, f64, f64, f64, [f64; 4], &str) {
         let raw_fid = tel.odom.frame_id.trim();
         let raw_q = tel.odom.orientation;
         if raw_fid.is_empty() || raw_fid == "map" {
@@ -2898,7 +2931,10 @@ impl GatewayState {
             obj.insert("env".to_owned(), json!(env_name));
             obj.insert("profile".to_owned(), json!(self.config.profile));
             obj.insert("session_id".to_owned(), json!(self.session_id));
-            obj.insert("explore_route".to_owned(), json!(tel.exploration.route));
+            obj.insert(
+                "explore_route".to_owned(),
+                json!(Self::resolved_explore_route(&mode_status, &tel.exploration)),
+            );
             obj.insert("control_state".to_owned(), control_state.clone());
             obj.insert("yunzhuo".to_owned(), yunzhuo.clone());
         }
@@ -2943,7 +2979,10 @@ impl GatewayState {
             "safety": safety,
             "exploration": {
                 "active": tel.exploration.active,
+                "exploring": tel.exploration.active,
+                "paused": tel.exploration.state == "paused",
                 "run_id": tel.exploration.run_id,
+                "exploration_run_id": tel.exploration.run_id,
                 "state": tel.exploration.state,
                 "route": tel.exploration.route,
                 "map_id": tel.exploration.map_id,
@@ -3079,7 +3118,7 @@ impl GatewayState {
             "slam_mode": mode.slam_mode,
             "control_mode": mode.control_mode,
             "teleop_avoid": mode.teleop_local_planner,
-            "explore_route": tel.exploration.route,
+            "explore_route": Self::resolved_explore_route(mode, &tel.exploration),
             "map_name": active_map,
             "active_map": active_map,
             "saved_active_map": active_map,
@@ -3479,6 +3518,17 @@ mod tests {
         assert_eq!(path_sse["type"], "global_path");
         assert_eq!(path_sse["frame_id"], "map");
         assert_eq!(path_sse["points"].as_array().map(Vec::len), Some(1));
+
+        // Joint state events flatten top-level fields for Web SSE ingestion.
+        state.emit_event(
+            "joint_state",
+            json!({"robot_model": "doso/thunder_v4", "stamp": 100.5, "source_age_s": 0.01, "names": ["FR_hip_joint"], "position": [0.1], "velocity": [0.0], "effort": [0.0]}),
+        );
+        let js_ev = rx.try_recv().unwrap();
+        let js_sse: Value = serde_json::from_str(&js_ev.sse_json).unwrap();
+        assert_eq!(js_sse["type"], "joint_state");
+        assert_eq!(js_sse["robot_model"], "doso/thunder_v4");
+        assert_eq!(js_sse["names"].as_array().map(Vec::len), Some(1));
     }
 
     #[test]
@@ -3523,5 +3573,33 @@ mod tests {
 
         let _ = state.reset_cloud_cache();
         assert_eq!(state.cloud_map_points(), 0);
+    }
+
+    // Verify NavigationState.physical_settled projects into HTTP nav status and SSE state snapshots.
+    #[test]
+    fn nav_physical_settled_projection() {
+        let mut cfg = GatewayConfig::default();
+        cfg.no_zenoh = true;
+        let state = GatewayState::new(cfg, crate::zenoh_bridge::OfflineMockBackend::new());
+        let before = state.navigation_status_json_locked(&state.telemetry.read(), 100.0);
+        assert_eq!(before["physical_settled"], false);
+        assert_eq!(before["motion"]["physical_settled"], false);
+
+        let mut nav = lingtu_zenoh_bus::generated::messages::NavigationState::default();
+        nav.lifecycle_state = enums::NavigationLifecycle::SUCCESS;
+        nav.physical_settled = true;
+        crate::zenoh_bridge::apply_nav_state_to_telemetry(&mut state.telemetry.write(), nav);
+
+        let nav_json = state.navigation_status_json_locked(&state.telemetry.read(), 100.0);
+        assert_eq!(nav_json["physical_settled"], true);
+        assert_eq!(nav_json["motion"]["physical_settled"], true);
+
+        let mut rx = state.event_tx.subscribe();
+        state.emit_event("state", state.snapshot_json());
+        let ev = rx.try_recv().unwrap();
+        let sse: Value = serde_json::from_str(&ev.sse_json).unwrap();
+        assert_eq!(sse["type"], "snapshot");
+        assert_eq!(sse["data"]["navigation"]["physical_settled"], true);
+        assert_eq!(sse["data"]["navigation"]["motion"]["physical_settled"], true);
     }
 }

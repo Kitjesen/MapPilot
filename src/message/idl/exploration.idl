@@ -89,6 +89,17 @@ struct ExplorationSegmentStatus {
   boolean live;
   string reason;
 };
+// Sparse 3D multi-level standable surface cell inside an exploration window.
+// Multiple nodes may share (row, col) at distinct elevations z_m (e.g. stacked floors / U-turn stairs).
+@final
+struct SurfaceNode3D {
+  long row;
+  long col;
+  float z_m;
+  octet terrain_cost;
+  // Bit 0 (1): frontier adjacent to unknown 3D space; Bit 1 (2): stair/slope connector.
+  octet flags;
+};
 @final
 struct ExplorationExecutionGrid {
   Header header;
@@ -101,6 +112,7 @@ struct ExplorationExecutionGrid {
   boolean live;
   Time terrain_risk_stamp;
   boolean terrain_risk_ready;
+  sequence<SurfaceNode3D> surfaces;
 };
 @final
 struct ExplorationGrid {
@@ -113,4 +125,5 @@ struct ExplorationGrid {
   unsigned long long reset_epoch;
   unsigned long long generation;
   boolean live;
+  sequence<SurfaceNode3D> surfaces;
 };

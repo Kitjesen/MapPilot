@@ -244,6 +244,27 @@ fn yaml_vec_f64(doc: &YamlValue, key: &str, expected: usize) -> Option<Vec<f64>>
     Some(out)
 }
 
+fn parse_env_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "no" | "off" => Some(false),
+        "1" | "true" | "yes" | "on" => Some(true),
+        _ => None,
+    }
+}
+
+fn apply_online_env(om: &mut OnlineMappingConfig, get_env: impl Fn(&str) -> Option<String>) {
+    if let Some(raw) = get_env("LINGTU_SLAM_MAX_PATCH_SNAPSHOTS") {
+        if let Ok(v) = raw.trim().parse::<usize>() {
+            om.max_patch_snapshots = v;
+        }
+    }
+    if let Some(raw) = get_env("LINGTU_SLAM_ONLINE_DUFO") {
+        if let Some(v) = parse_env_bool(&raw) {
+            om.enable_online_dufo = v;
+        }
+    }
+}
+
 fn parse_profile_configs(
     doc: &YamlValue,
 ) -> (
@@ -635,6 +656,11 @@ fn parse_profile_configs(
             rt.map_bounds_margin_m = v;
         }
     }
+    if let Some(v) = yaml_i64(doc, "max_patch_snapshots") {
+        if v >= 0 {
+            om.max_patch_snapshots = v as usize;
+        }
+    }
     if let Some(v) = yaml_f64(doc, "patch_min_translation_m") {
         if v > 0.0 && v.is_finite() {
             om.keyframe_distance_m = v;
@@ -734,6 +760,14 @@ fn parse_profile_configs(
                 om.online_config.consistency_rad = v;
             }
         }
+        if let Some(v) = yaml_i64(sec, "max_patch_snapshots") {
+            if v >= 0 {
+                om.max_patch_snapshots = v as usize;
+            }
+        }
+        if let Some(v) = yaml_bool(sec, "enable_online_dufo") {
+            om.enable_online_dufo = v;
+        }
         if let Some(var) = yaml_vec_f64(sec, "odom_variance", 6) {
             if var.iter().all(|v| v.is_finite() && *v > 0.0) {
                 om.online_config.odom_variance.copy_from_slice(&var);
@@ -776,7 +810,9 @@ impl LtlioBackend {
         let map_icp = Arc::clone(relocalizer.map_icp());
         let global_cancel = relocalizer.global_cancel_flag();
         let reloc_progress = relocalizer.progress_handle();
-        let online_loop = OnlineLoopBackend::new(OnlineMappingConfig::default())
+        let mut om_cfg = OnlineMappingConfig::default();
+        apply_online_env(&mut om_cfg, |k| std::env::var(k).ok());
+        let online_loop = OnlineLoopBackend::new(om_cfg)
             .expect("default online loop backend");
         let mut outputs = SlamOutputs::default();
         outputs.source_epoch = new_source_epoch();
@@ -843,6 +879,11 @@ impl LtlioBackend {
         self.r_bl = mat3_mul(&self.r_bi, &r_il);
         self.t_bl = add3(self.t_bi, mat3_vec(&self.r_bi, fe_cfg.imu_from_lidar_translation));
         self.frontend.set_body_from_lidar(self.r_bl, self.t_bl);
+        self.online_loop.set_dufo_sensor_origin([
+            self.t_bl[0] as f32,
+            self.t_bl[1] as f32,
+            self.t_bl[2] as f32,
+        ]);
     }
 
     fn anchor_frontend_output(&mut self) {
@@ -1788,8 +1829,9 @@ impl SlamBackend for LtlioBackend {
                 Ok(d) => d,
                 Err(err) => return Status::error(format!("profile_load_failed: {err}")),
             };
-            let (fe_cfg, om_cfg, mut reloc_cfg, gate_cfg, track_gate_cfg, rt_params) =
+            let (fe_cfg, mut om_cfg, mut reloc_cfg, gate_cfg, track_gate_cfg, rt_params) =
                 parse_profile_configs(&doc);
+            apply_online_env(&mut om_cfg, |k| std::env::var(k).ok());
             reloc_cfg.chunk_size_m = self.chunk_size_m;
             reloc_cfg.min_points_for_chunking = self.min_points_for_chunking;
             self.frontend.configure(fe_cfg);
@@ -1810,6 +1852,16 @@ impl SlamBackend for LtlioBackend {
             self.map_bounds_margin_m = rt_params.map_bounds_margin_m;
             self.max_lidar_buffer = rt_params.max_lidar_buffer;
             self.max_sensor_time_jump_s = rt_params.max_sensor_time_jump_s;
+        } else {
+            let mut om_cfg = OnlineMappingConfig::default();
+            apply_online_env(&mut om_cfg, |k| std::env::var(k).ok());
+            if let Err(err) = self.online_loop.configure(om_cfg) {
+                return Status::error(format!("online_mapping_config_failed: {err}"));
+            }
+            if self.online_loop.is_async_worker_enabled() {
+                self.online_loop
+                    .enable_async_worker(self.slam_config.map_frame.clone());
+            }
         }
         self.recompute_extrinsics();
         self.frontend_anchor = Pose3d::default();
@@ -3174,6 +3226,72 @@ mod tests {
         bad_cfg.config_path = bad_path.to_string_lossy().into_owned();
         assert!(backend.configure(&bad_cfg).ok);
         assert!(backend.frontend().config().body_self_filter_box.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // YAML max_patch_snapshots and env overrides (LINGTU_SLAM_MAX_PATCH_SNAPSHOTS,
+    // LINGTU_SLAM_ONLINE_DUFO) wire cleanly into OnlineMappingConfig.
+    #[test]
+    fn patch_cap_and_dufo_env() {
+        struct EnvGuard(&'static str, Option<String>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.1 {
+                    Some(ref v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu-ltlio-patch-cap-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        fs::write(
+            dir.join("common.yaml"),
+            "slam:\n  max_patch_snapshots: 42\n",
+        )
+        .expect("write common yaml");
+        let cfg_path = dir.join("slam.yaml");
+        fs::write(&cfg_path, "defaults: common.yaml\n").expect("write yaml");
+
+        let mut backend = LtlioBackend::new();
+        let mut slam_cfg = SlamConfig::default();
+        slam_cfg.config_path = cfg_path.to_string_lossy().into_owned();
+        assert!(backend.configure(&slam_cfg).ok);
+        assert_eq!(backend.online_loop().config().max_patch_snapshots, 42);
+        assert!(backend.online_loop().config().enable_online_dufo);
+
+        let mut om = OnlineMappingConfig::default();
+        apply_online_env(&mut om, |k| match k {
+            "LINGTU_SLAM_MAX_PATCH_SNAPSHOTS" => Some("12".to_owned()),
+            "LINGTU_SLAM_ONLINE_DUFO" => Some("false".to_owned()),
+            _ => None,
+        });
+        assert_eq!(om.max_patch_snapshots, 12);
+        assert!(!om.enable_online_dufo);
+        apply_online_env(&mut om, |k| match k {
+            "LINGTU_SLAM_ONLINE_DUFO" => Some("1".to_owned()),
+            _ => None,
+        });
+        assert!(om.enable_online_dufo);
+
+        let _g_cap = EnvGuard(
+            "LINGTU_SLAM_MAX_PATCH_SNAPSHOTS",
+            std::env::var("LINGTU_SLAM_MAX_PATCH_SNAPSHOTS").ok(),
+        );
+        let _g_dufo = EnvGuard(
+            "LINGTU_SLAM_ONLINE_DUFO",
+            std::env::var("LINGTU_SLAM_ONLINE_DUFO").ok(),
+        );
+        std::env::set_var("LINGTU_SLAM_MAX_PATCH_SNAPSHOTS", "16");
+        std::env::set_var("LINGTU_SLAM_ONLINE_DUFO", "0");
+        assert!(backend.configure(&slam_cfg).ok);
+        assert_eq!(backend.online_loop().config().max_patch_snapshots, 16);
+        assert!(!backend.online_loop().config().enable_online_dufo);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

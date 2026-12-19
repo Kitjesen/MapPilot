@@ -225,4 +225,5 @@ struct NavigationState {
   string authority;
   string hold_reason;
   string failure_code;
+  boolean physical_settled;
 };

@@ -6,8 +6,7 @@ description: Thunder V4 quadruped simulation package with high-fidelity visual m
 compatibility:
   runtime_abi: lingtu.sim.robot.v1
   mujoco:
-    - 3.10.x
-    - 4.0.x
+    - 4.1.x
 physics:
   mjcf: mjcf/thunderv4.xml
   attach_root: base_link

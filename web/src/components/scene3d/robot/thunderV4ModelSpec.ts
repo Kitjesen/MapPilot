@@ -1,4 +1,4 @@
-export const THUNDER_V4_DISPLAY_SCALE = 0.75
+export const THUNDER_V4_DISPLAY_SCALE = 1.0
 
 // Physical envelope at the nominal standing pose.  The browser applies the
 // separate display scale above; navigation collision dimensions stay metric.

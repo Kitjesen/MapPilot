@@ -311,9 +311,95 @@ pub fn mime_for_path(path: &Path) -> &'static str {
         Some("woff2") => "font/woff2",
         Some("woff") => "font/woff",
         Some("ttf") => "font/ttf",
+        Some("stl") => "model/stl",
+        Some("glb") => "model/gltf-binary",
+        Some("gltf") => "model/gltf+json",
         Some("txt" | "map") => mime::TEXT_PLAIN_UTF_8.as_ref(),
         _ => mime::APPLICATION_OCTET_STREAM.as_ref(),
     }
+}
+
+/// Resolve robot visual mesh directories from `DOG_MESH_DIR` and the configured `robot_model`.
+pub fn resolve_robot_mesh_roots(robots_dir: &Path, robot_model: &str) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(raw) = std::env::var("DOG_MESH_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    let model = robot_model.trim().trim_matches(['/', '\\']);
+    let model_safe = !model.is_empty()
+        && !model
+            .split(['/', '\\'])
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..");
+    if model_safe {
+        candidates.push(robots_dir.join(model).join("meshes"));
+        let mut sim_roots = vec![PathBuf::from("sim").join("packages").join("robots")];
+        if let Some(repo_root) = robots_dir.parent().and_then(Path::parent) {
+            sim_roots.push(repo_root.join("sim").join("packages").join("robots"));
+        }
+        for sim_root in sim_roots {
+            candidates.push(sim_root.join(model).join("meshes"));
+            if !model.contains('/') && !model.contains('\\') {
+                if let Ok(entries) = std::fs::read_dir(&sim_root) {
+                    for entry in entries.flatten() {
+                        candidates.push(entry.path().join(model).join("meshes"));
+                    }
+                }
+            }
+        }
+    }
+    let mut resolved = Vec::new();
+    for dir in candidates {
+        if let Ok(canon) = std::fs::canonicalize(&dir) {
+            if canon.is_dir() && !resolved.contains(&canon) {
+                resolved.push(canon);
+            }
+        }
+    }
+    resolved
+}
+
+/// Serve one robot visual mesh (e.g. `/robot/meshes/base_link.STL`) with strict filename containment.
+pub async fn serve_robot_mesh_file(
+    mesh_roots: &[PathBuf],
+    raw_filename: &str,
+    method: &Method,
+    req_headers: &HeaderMap,
+) -> Response {
+    if *method != Method::GET && *method != Method::HEAD {
+        return error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "method not allowed",
+        );
+    }
+    let decoded = match percent_decode_str(raw_filename).decode_utf8() {
+        Ok(s) => s,
+        Err(_) => {
+            return error_response(StatusCode::BAD_REQUEST, "invalid_path", "invalid UTF-8 filename");
+        }
+    };
+    if has_traversal_segment(raw_filename) || has_traversal_segment(&decoded) {
+        return error_response(StatusCode::FORBIDDEN, "path_forbidden", "path traversal denied");
+    }
+    let mut comps = Path::new(decoded.as_ref()).components();
+    let Some(Component::Normal(file_name)) = comps.next() else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_path", "invalid mesh filename");
+    };
+    if comps.next().is_some() {
+        return error_response(StatusCode::FORBIDDEN, "path_forbidden", "nested mesh path denied");
+    }
+    for root in mesh_roots {
+        let candidate = root.join(file_name);
+        if let Ok(canon) = tokio::fs::canonicalize(&candidate).await {
+            if canon.starts_with(root) && canon.is_file() {
+                return serve_file(&canon, root, *method == Method::HEAD, false, req_headers).await;
+            }
+        }
+    }
+    error_response(StatusCode::NOT_FOUND, "mesh_not_found", "robot mesh not found")
 }
 
 #[cfg(test)]
@@ -359,6 +445,35 @@ mod tests {
         let gz_etag = gz_resp.headers().get(header::ETAG).unwrap().to_str().unwrap();
         assert!(gz_etag.ends_with("-gz\""));
         assert_ne!(gz_etag, etag);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn robot_mesh_serves_and_blocks_traversal() {
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu-robot-mesh-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("base_link.STL"), b"solid test").unwrap();
+        let root = std::fs::canonicalize(&dir).unwrap();
+
+        let head = serve_robot_mesh_file(&[root.clone()], "base_link.STL", &Method::HEAD, &HeaderMap::new()).await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers().get(header::CONTENT_TYPE).unwrap(), "model/stl");
+
+        let get = serve_robot_mesh_file(&[root.clone()], "base_link.STL", &Method::GET, &HeaderMap::new()).await;
+        assert_eq!(get.status(), StatusCode::OK);
+
+        let escape = serve_robot_mesh_file(&[root.clone()], "../secret.STL", &Method::GET, &HeaderMap::new()).await;
+        assert_eq!(escape.status(), StatusCode::FORBIDDEN);
+
+        let missing = serve_robot_mesh_file(&[root], "missing.STL", &Method::GET, &HeaderMap::new()).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

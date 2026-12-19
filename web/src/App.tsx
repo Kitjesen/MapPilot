@@ -2,11 +2,11 @@ import { isObservationMode } from './services/observationMode.ts'
 import { initialMapEntry } from './services/mapEntry.ts'
 import { lazy, Suspense, useState, useEffect, useCallback, useMemo, useRef, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
-import { ChevronDown } from 'lucide-react'
+import { ArrowLeftRight, Check, Square } from 'lucide-react'
 import { useSSE } from './hooks/useSSE'
 import { useToast } from './hooks/useToast'
 import { useModeControl } from './hooks/useModeControl'
-import type { RuntimeMode } from './services/modeControl.ts'
+import { modeDisplayLabel, RUNTIME_MODES, type RuntimeMode } from './services/modeControl.ts'
 import { deriveModeCapabilities } from './services/modeCapabilities.ts'
 import { Topbar } from './components/Topbar'
 import { SystemAlertStrip } from './components/SystemAlertStrip'
@@ -402,6 +402,7 @@ function Dashboard() {
   const [navMapList, setNavMapList] = useState<MapInfo[]>([])
   const [navMapListLoading, setNavMapListLoading] = useState(false)
   const navMapPickerRef = useRef<HTMLDivElement>(null)
+  const modeMenuRef = useRef<HTMLDetailsElement>(null)
 
   const rememberNavMap = useCallback((name: string | null | undefined) => {
     const clean = name?.trim() || null
@@ -415,6 +416,7 @@ function Dashboard() {
   }, [modeControl.activeMap, rememberNavMap, sseState.session?.active_map, sseState.session?.saved_active_map])
 
   const openNavMapPicker = useCallback(() => {
+    if (modeMenuRef.current) modeMenuRef.current.open = false
     setNavMapPickerOpen(true)
     setNavMapListLoading(true)
     void api.fetchMaps()
@@ -438,15 +440,24 @@ function Dashboard() {
       }
     }
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setNavMapPickerOpen(false)
+      if (event.key === 'Escape') {
+        setNavMapPickerOpen(false)
+        modeMenuRef.current?.querySelector('summary')?.focus()
+      }
     }
-    window.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('pointerdown', onPointerDown, true)
     window.addEventListener('keydown', onKey)
     return () => {
-      window.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('pointerdown', onPointerDown, true)
       window.removeEventListener('keydown', onKey)
     }
   }, [navMapPickerOpen])
+
+  useEffect(() => {
+    if (navMapPickerOpen && !navMapListLoading) {
+      navMapPickerRef.current?.querySelector<HTMLButtonElement>('[role="menu"] button')?.focus()
+    }
+  }, [navMapListLoading, navMapPickerOpen])
 
   const handleNavigateSavedMap = useCallback((name: string) => {
     setNavMapPickerOpen(false)
@@ -638,7 +649,6 @@ function Dashboard() {
 
   useEffect(() => {
     if (isObservationMode()) return
-    const modes: readonly RuntimeMode[] = ['teleop', 'teleop_avoid', 'map', 'nav', 'explore']
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.ctrlKey || event.metaKey) return
       const target = event.target as HTMLElement | null
@@ -659,7 +669,7 @@ function Dashboard() {
       if (sceneWorkspace && event.altKey && digit >= 1 && digit <= 5 && modeControl.allowed) {
         if (target && ['BUTTON', 'A', 'SUMMARY'].includes(target.tagName)) return
         event.preventDefault()
-        triggerRuntimeMode(modes[digit - 1])
+        triggerRuntimeMode(RUNTIME_MODES[digit - 1])
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -773,97 +783,77 @@ function Dashboard() {
         <main className="main-content" data-scene={sceneWorkspace} key={sceneWorkspace ? 'scene-workspace' : activeTab}>
           {!isObservationMode() && sceneWorkspace && (
             <div className="mode-switcher-bar" role="toolbar" aria-label={text(locale, 'Runtime mode', '运行模式')}>
-              {([
-                { id: 'teleop', zh: '纯遥控', en: 'Teleop', key: '1' },
-                { id: 'teleop_avoid', zh: '避障遥控', en: 'Avoid', key: '2' },
-                { id: 'map', zh: '建图', en: 'Map', key: '3' },
-                { id: 'nav', zh: '导航', en: 'Nav', key: '4' },
-                { id: 'explore', zh: '探索', en: 'Explore', key: '5' },
-              ] as const).map(item => (
-                item.id === 'nav' ? (
-                  <div key={item.id} ref={navMapPickerRef} className="mode-pill-group">
-                    <button
-                      type="button"
-                      className={modeControl.mode === item.id ? 'mode-pill mode-pill-active' : 'mode-pill'}
-                      data-pending={modeControl.targetMode === item.id || undefined}
-                      aria-pressed={modeControl.mode === item.id}
-                      disabled={!modeControl.allowed}
-                      title={modeControl.reason || (
-                        (modeControl.activeMap || lastNavMap)
-                          ? text(locale, `Nav (${modeControl.activeMap || lastNavMap}) (Alt+${item.key})`, `导航 · ${shortMapLabel(modeControl.activeMap || lastNavMap)} (Alt+${item.key})`)
-                          : text(locale, `Switch to ${item.en} (Alt+${item.key})`, `切换到${item.zh} (Alt+${item.key})`)
-                      )}
-                      onClick={() => triggerRuntimeMode(item.id)}
-                    >
-                      {text(locale, item.en, item.zh)}
-                    </button>
-                    <button
-                      type="button"
-                      className="mode-pill-caret"
-                      aria-label={text(locale, 'Choose navigation map', '选择导航地图')}
-                      aria-expanded={navMapPickerOpen}
-                      disabled={!modeControl.allowed}
-                      title={text(locale, 'Choose map', '切换地图')}
-                      onClick={() => {
-                        if (navMapPickerOpen) setNavMapPickerOpen(false)
-                        else openNavMapPicker()
-                      }}
-                    >
-                      <ChevronDown size={14} aria-hidden="true" />
-                    </button>
-                    {navMapPickerOpen && (
-                      <div className="mode-map-popover" role="menu" aria-label={text(locale, 'Navigation maps', '选择导航地图')}>
-                        {navMapListLoading ? (
-                          <div className="mode-map-empty">{text(locale, 'Loading…', '加载中…')}</div>
-                        ) : navMapList.filter(m => m.can_activate).length === 0 ? (
-                          <div className="mode-map-empty">{text(locale, 'No ready map', '暂无可用地图')}</div>
-                        ) : (
-                          <div className="mode-map-list">
-                            {navMapList.filter(m => m.can_activate).map(m => {
-                              const isCurrent = modeControl.mode === 'nav' && modeControl.activeMap === m.name
-                              return (
-                                <button
-                                  key={m.name}
-                                  type="button"
-                                  role="menuitem"
-                                  className={isCurrent ? 'mode-map-item mode-map-item-active' : 'mode-map-item'}
-                                  onClick={() => handleNavigateSavedMap(m.name)}
-                                >
-                                  <span className="mode-map-item-name" title={m.name}>{shortMapLabel(m.name) ?? m.name}</span>
-                                  {isCurrent && <span className="mode-map-item-tag">{text(locale, 'Active', '当前')}</span>}
-                                </button>
-                              )
-                            })}
-                          </div>
-                        )}
-                        <button
-                          type="button"
-                          className="mode-map-manage"
+              <div ref={navMapPickerRef}>
+                <details ref={modeMenuRef} name="lingtu-menu">
+                  <summary className="mode-pill mode-current" title={modeControl.reason || text(locale, 'Switch mode', '切换模式')}
+                    onClick={() => setNavMapPickerOpen(false)}>
+                    <ArrowLeftRight size={15} aria-hidden="true" />
+                    {modeControl.snapshot ? modeDisplayLabel(modeControl.mode, locale) : text(locale, 'Mode', '运行模式')}
+                  </summary>
+                  <div className="mode-map-popover">
+                    {RUNTIME_MODES.map((mode, index) => {
+                      const label = modeDisplayLabel(mode, locale)
+                      const current = modeControl.snapshot?.mode === mode
+                      return (
+                        <button type="button" key={mode} className="mode-map-item" aria-pressed={current}
+                          disabled={!modeControl.allowed}
+                          title={modeControl.reason || `${label} (Alt+${index + 1})`}
                           onClick={() => {
-                            setNavMapPickerOpen(false)
-                            handleOpenSavedMap(null)
-                          }}
-                        >
-                          {text(locale, 'Map library', '打开地图库')}
+                            if (modeMenuRef.current) {
+                              modeMenuRef.current.open = false
+                              modeMenuRef.current.querySelector('summary')?.focus()
+                            }
+                            triggerRuntimeMode(mode)
+                          }}>
+                          {label}
+                          {current && <Check size={15} aria-hidden="true" />}
                         </button>
+                      )
+                    })}
+                    <button type="button" className="mode-map-manage" disabled={!modeControl.allowed} aria-haspopup="menu"
+                      onClick={openNavMapPicker}>
+                      {text(locale, 'Choose navigation map', '选择导航地图')}
+                    </button>
+                  </div>
+                </details>
+                {navMapPickerOpen && (
+                  <div className="mode-map-popover" role="menu" aria-label={text(locale, 'Navigation maps', '选择导航地图')}>
+                    {navMapListLoading ? (
+                      <div className="mode-map-empty">{text(locale, 'Loading…', '加载中…')}</div>
+                    ) : navMapList.filter(m => m.can_activate).length === 0 ? (
+                      <div className="mode-map-empty">{text(locale, 'No ready map', '暂无可用地图')}</div>
+                    ) : (
+                      <div className="mode-map-list">
+                        {navMapList.filter(m => m.can_activate).map(m => {
+                          const isCurrent = modeControl.mode === 'nav' && modeControl.activeMap === m.name
+                          return (
+                            <button
+                              key={m.name}
+                              type="button"
+                              role="menuitem"
+                              className={isCurrent ? 'mode-map-item mode-map-item-active' : 'mode-map-item'}
+                              onClick={() => handleNavigateSavedMap(m.name)}
+                            >
+                              <span className="mode-map-item-name" title={m.name}>{shortMapLabel(m.name) ?? m.name}</span>
+                              {isCurrent && <span className="mode-map-item-tag">{text(locale, 'Active', '当前')}</span>}
+                            </button>
+                          )
+                        })}
                       </div>
                     )}
+                    <button
+                      type="button"
+                      className="mode-map-manage"
+                      onClick={() => {
+                        setNavMapPickerOpen(false)
+                        handleOpenSavedMap(null)
+                      }}
+                    >
+                      {text(locale, 'Map library', '打开地图库')}
+                    </button>
                   </div>
-                ) : (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className={modeControl.mode === item.id ? 'mode-pill mode-pill-active' : 'mode-pill'}
-                    data-pending={modeControl.targetMode === item.id || undefined}
-                    aria-pressed={modeControl.mode === item.id}
-                    disabled={!modeControl.allowed}
-                    title={modeControl.reason || text(locale, `Switch to ${item.en} (Alt+${item.key})`, `切换到${item.zh} (Alt+${item.key})`)}
-                    onClick={() => triggerRuntimeMode(item.id)}
-                  >
-                    {text(locale, item.en, item.zh)}
-                  </button>
-                )
-              ))}
+                )}
+              </div>
               {modeControl.mode === 'map' && (
                 <button
                   type="button"
@@ -888,6 +878,7 @@ function Dashboard() {
                   title={modeControl.reason || text(locale, 'Stop active task and return to obstacle-avoiding standby', '停止当前任务并返回避障待机')}
                   onClick={() => void modeControl.stopToStandby()}
                 >
+                  <Square size={11} fill="currentColor" aria-hidden="true" />
                   {text(locale, 'Stop Task', '停止任务')}
                 </button>
               )}
@@ -936,6 +927,7 @@ function Dashboard() {
                   followActive={Boolean(activeFollowRef)}
                   followBusy={quickFollowBusy || (!activeFollowRef && modeControl.busy)}
                   onToggleFollow={handleToggleFollow}
+                  onStopExploration={modeCapabilities.canStopTask ? () => { void modeControl.stopToStandby() } : undefined}
                 />
                 {!standby && !isObservationMode() && visibleAgentRecipe && (
                   <AgentRecipeOverlay

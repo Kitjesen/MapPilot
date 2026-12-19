@@ -6,6 +6,7 @@ import type {
   AgentStreamEvent,
   AppBootstrapResponse,
   AppCapabilitiesResponse,
+  ExploringEvent,
   GlobalPathEvent,
   LocalPathEvent,
   LocationsResponse,
@@ -357,6 +358,24 @@ function syncSafetyFromNavigation(
   return current
 }
 
+function snapshotExploring(raw: unknown): ExploringEvent | null {
+  if (!isRecord(raw)) return null
+  const state = optionalString(raw.state)
+  const route = optionalString(raw.route)
+  const mapId = optionalString(raw.map_id)
+  const runId = optionalString(raw.run_id) ?? optionalString(raw.exploration_run_id)
+  const reason = optionalString(raw.reason)
+  const active = typeof raw.active === 'boolean'
+    ? raw.active
+    : typeof raw.exploring === 'boolean'
+      ? raw.exploring
+      : state !== null
+        ? ['admitted', 'running', 'pausing', 'planning', 'executing', 'recovering'].includes(state.toLowerCase())
+        : undefined
+  if (active === undefined && state === null && route === null && runId === null) return null
+  return { type: 'exploring', active, state, route, map_id: mapId, run_id: runId, reason }
+}
+
 function snapshotSceneGraph(scene: Awaited<ReturnType<typeof api.fetchSceneGraph>>): SceneGraphEvent {
   return {
     type: 'scene_graph',
@@ -690,8 +709,12 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
             session: nextSession,
             mode: nextMode,
             navigationStatus: nextNav,
+            exploring: modeChanged ? null : snapshotExploring(statePayload?.exploration) ?? base.exploring,
             visualServoStatus: statePayload?.visual_servo ?? base.visualServoStatus,
             robotStatus: statePayload?.robot_status ?? base.robotStatus,
+            robotModel: typeof statePayload?.robot_model === 'string' && statePayload.robot_model.trim()
+              ? statePayload.robot_model
+              : base.robotModel,
             lease: statePayload?.lease ?? base.lease,
             stateSnapshot: statePayload ?? base.stateSnapshot,
             stateSnapshotReceivedAt: statePayload ? stateReceivedAt : base.stateSnapshotReceivedAt,
@@ -1130,6 +1153,9 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
               const prevModeKey = modeKeyFrom(curState.mode, curState.session)
               const nextSession = (d.session as SSEState['session'] | undefined) ?? curState.session
               if (d.session) patch.session = d.session as never
+              if (typeof d.robot_model === 'string' && d.robot_model.trim() && !curState.robotModel) {
+                patch.robotModel = d.robot_model
+              }
               const snapMode = snapshotModeFrom(d)
               const nextMode = snapMode
                 ? (isInitialSnapshot ? snapMode : latestModeSnapshot(curState.mode, snapMode))
@@ -1148,6 +1174,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
                 lastSyncedLocalPathStampRef.current = null
                 patch.slamDiag = null
                 lastSlamDiagKeyRef.current = ''
+                patch.exploring = null
               } else {
                 const snapOdom = snapshotOdometry(snapshot)
                 if (isInitialSnapshot || isNewerOdometry(curState.odometry, snapOdom)) {
@@ -1167,6 +1194,10 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
                   patch.globalPath = null
                 }
                 lastNavStatusRef.current = nextNav
+              }
+              if (d.exploration) {
+                const exp = snapshotExploring(d.exploration)
+                if (exp) patch.exploring = exp
               }
               if (d.visual_servo) patch.visualServoStatus = d.visual_servo as never
               if (d.robot_status) patch.robotStatus = d.robot_status as never
@@ -1233,8 +1264,12 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
               patch.slamDrift = event as never
               break
             case 'exploring':
-              patch.exploring = event as never
+            case 'exploration':
+            case 'exploration_run_event': {
+              const exp = snapshotExploring(evt.data ?? evt)
+              if (exp) patch.exploring = exp
               break
+            }
             case 'eval':
               patch.evalEvent = event as never
               break
@@ -1281,6 +1316,7 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
                 lastSyncedLocalPathStampRef.current = null
                 patch.slamDiag = null
                 lastSlamDiagKeyRef.current = ''
+                patch.exploring = null
               }
               patch.mode = nextMode
               break

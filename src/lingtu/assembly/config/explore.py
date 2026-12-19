@@ -10,6 +10,7 @@ _NUMBER_FIELDS = (
     "command_retry_s",
     "arrival_tolerance_m",
     "goal_timeout_s",
+    "replan_period_s",
     "status_period_s",
     "control_max_age_s",
     "directed_target_max_ttl_s",

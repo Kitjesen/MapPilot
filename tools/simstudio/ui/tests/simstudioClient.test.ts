@@ -104,7 +104,7 @@ test("a composed session can become a CAS-controlled run with readiness and arti
     schema: "lingtu.sim.session-intent.v1",
     session: {
       session_id: "yard_run",
-      mujoco_version: "3.10.0",
+      mujoco_version: "4.1.0",
       seed: 17,
       world: "factory_park_hf@1.0.0",
       robots: [],

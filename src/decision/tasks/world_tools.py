@@ -214,6 +214,10 @@ class AgentWorldToolAdapter:
     def _get_occupancy_overlay(self) -> tuple[np.ndarray, float, float, float] | None:
         backends = getattr(self._agent, "_backends", None)
         commands = backends.get("nav.commands") if backends is not None else None
+        if commands is None and backends is not None:
+            planner = backends.get("SemanticPlannerModule")
+            planner_backends = getattr(planner, "_backends", None) if planner is not None else None
+            commands = planner_backends.get("nav.commands") if planner_backends is not None else None
         dmap = getattr(commands, "depth_map", None) if commands is not None else None
         if dmap is None or not hasattr(dmap, "grid"):
             return None

@@ -15,8 +15,8 @@ import {
 } from '../src/services/robotJointState.ts'
 import { createJointTelemetryStream } from '../src/services/jointTelemetryStream.ts'
 
-test('Thunder V4 viewer uses the real mesh set at the requested smaller display scale', () => {
-  assert.equal(THUNDER_V4_DISPLAY_SCALE, 0.75)
+test('Thunder V4 viewer uses the real mesh set at 1:1 metric display scale', () => {
+  assert.equal(THUNDER_V4_DISPLAY_SCALE, 1.0)
   assert.deepEqual(THUNDER_V4_PHYSICAL_SIZE_M, {
     length: 0.86,
     width: 0.58,
@@ -25,6 +25,28 @@ test('Thunder V4 viewer uses the real mesh set at the requested smaller display 
   assert.equal(THUNDER_V4_MESH_FILES[0], 'base_link.STL')
   assert.equal(THUNDER_V4_MESH_FILES.length, 21)
   assert.equal(new Set(THUNDER_V4_MESH_FILES).size, THUNDER_V4_MESH_FILES.length)
+})
+
+test('Thunder V4 nominal board-stand pose grounds wheels to match thunderv4.xml and accepts vendor model ids', () => {
+  const model = createThunderV4Model({ loadMeshes: false })
+  model.updateMatrixWorld(true)
+  const wheelWorld = new THREE.Vector3()
+  model.getObjectByName('thunder_v4:joint:FR_foot_joint')!.getWorldPosition(wheelWorld)
+  // At 1:1 scale with v4_board_stand (-0.12, -0.93, 1.96), wheel center is y ≈ -0.356 m (bottom ≈ -0.456 m).
+  assert.ok(Math.abs(wheelWorld.y - (-0.3563)) < 0.005, `expected FR wheel center near -0.356 m, got ${wheelWorld.y}`)
+
+  const vendorEvent = {
+    type: 'joint_state',
+    stamp: 100.5,
+    source_age_s: 0.02,
+    robot_model: 'doso/thunder_v4',
+    names: [...THUNDER_V4_JOINT_NAMES],
+    position: Array(16).fill(0),
+    velocity: Array(16).fill(0),
+    effort: Array(16).fill(0),
+  }
+  assert.equal(parseThunderV4JointState(vendorEvent, 1000)?.robotModel, 'thunder_v4')
+  assert.equal(parseRobotJointState({ ...vendorEvent, robot_model: 'thunder_v5' }, 1000)?.robotModel, 'thunder_v4')
 })
 
 test('Thunder V4 16-joint telemetry parses, articulates all joints, and anchors at body origin', () => {

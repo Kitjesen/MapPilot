@@ -4774,10 +4774,12 @@ async fn pure_rust_cloud_ai_agent_navigates_poi_inspects_camera_and_tests_health
     .await;
     srv.mock.set_camera_jpeg(vec![0xFF, 0xD8, 0xFF, 0xD9], 640, 480);
 
-    // 1. /api/v1/agent/options reports doso_gateway routes with zero local keys
+    // 1. /api/v1/agent/options reports doso_gateway instruction support without conversations sidecar
     let (st, opts) = http_json(srv.addr, Method::GET, "/api/v1/agent/options", &[], None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(opts["available"], true);
+    assert_eq!(opts["available"], false);
+    assert_eq!(opts["instruction_available"], true);
+    assert_eq!(opts["reason"], "conversations_sidecar_not_configured");
     assert_eq!(opts["provider"], "doso_gateway");
     assert_eq!(opts["default_model"], "nav_plan");
 
@@ -6319,4 +6321,576 @@ async fn follow_blocked_in_raw_teleop() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(blocked["error"], "follow_blocked_in_teleop_mode");
+}
+
+// Verifies NavigationState.physical_settled propagates to HTTP nav status and SSE state snapshots.
+#[tokio::test]
+async fn nav_physical_settled_http_sse() {
+    let srv = spawn_server("nav_settled", |_, _| {}).await;
+
+    let (st, initial) =
+        http_json(srv.addr, Method::GET, "/api/v1/navigation/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(initial["physical_settled"], false);
+    assert_eq!(initial["motion"]["physical_settled"], false);
+
+    let mut nav = msg::NavigationState::default();
+    nav.lifecycle_state = lingtu_zenoh_bus::generated::enums::NavigationLifecycle::SUCCESS;
+    nav.physical_settled = true;
+    apply_nav_state_to_telemetry(&mut srv.state.telemetry.write(), nav);
+
+    let (st, settled) =
+        http_json(srv.addr, Method::GET, "/api/v1/navigation/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(settled["physical_settled"], true);
+    assert_eq!(settled["motion"]["physical_settled"], true);
+
+    let (st, dds_snap) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/navigation/dds_snapshot",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dds_snap["navigation_state"]["physical_settled"], true);
+
+    // Connect to SSE and verify the initial snapshot envelope carries physical_settled=true.
+    let mut stream = TcpStream::connect(srv.addr).await.unwrap();
+    let req = format!(
+        "GET /api/v1/events HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n\r\n",
+        srv.addr
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut snapshot_payload: Option<Value> = None;
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).await.unwrap() == 0 {
+                break;
+            }
+            if let Some(rest) = line.strip_prefix("data:") {
+                if let Ok(parsed) = serde_json::from_str::<Value>(rest.trim()) {
+                    if parsed["type"] == "snapshot" {
+                        snapshot_payload = Some(parsed);
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    let sse = snapshot_payload.expect("expected initial SSE snapshot event");
+    assert_eq!(sse["data"]["navigation"]["physical_settled"], true);
+    assert_eq!(sse["data"]["navigation"]["motion"]["physical_settled"], true);
+}
+
+// Verifies pure-Rust /api/v1/agent/options separates conversation availability (false without
+// --agent-upstream) from native instruction_available and exposes full UI schema when configured.
+#[tokio::test]
+async fn agent_options_ui_schema() {
+    let srv_off = spawn_server("agent_opts_off", |cfg, _| {
+        cfg.agent_upstream = None;
+        cfg.cloud_gateway_url = None;
+        cfg.cloud_gateway_token = None;
+    })
+    .await;
+    let (st, off) = http_json(srv_off.addr, Method::GET, "/api/v1/agent/options", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(off["available"], false);
+    assert_eq!(off["instruction_available"], false);
+    assert_eq!(off["reason"], "cloud_ai_not_configured");
+    assert_eq!(off["models"], json!([]));
+
+    let srv_on = spawn_server("agent_opts_on", |cfg, _| {
+        cfg.agent_upstream = None;
+        cfg.cloud_gateway_url = Some("http://127.0.0.1:18080/voice".to_owned());
+        cfg.cloud_gateway_token = Some("test-token".to_owned());
+    })
+    .await;
+    let (st, opts) = http_json(srv_on.addr, Method::GET, "/api/v1/agent/options", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(opts["available"], false);
+    assert_eq!(opts["instruction_available"], true);
+    assert_eq!(opts["reason"], "conversations_sidecar_not_configured");
+    assert_eq!(opts["provider"], "doso_gateway");
+    assert!(opts["gateway_url"].is_string());
+    assert!(opts["device_id"].is_string());
+    assert_eq!(opts["default_permission_mode"], "default");
+    let perm_modes: Vec<&str> = opts["permission_modes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(perm_modes, vec!["read_only", "default", "full_access"]);
+
+    let default_model = opts["default_model"].as_str().unwrap();
+    let default_reasoning = opts["default_reasoning"].as_str().unwrap();
+    let models = opts["models"].as_array().unwrap();
+    assert!(!models.is_empty());
+    let mut default_found = false;
+    for model in models {
+        assert!(model["id"].is_string());
+        assert!(model["label"].is_string());
+        assert!(model["image_input"].is_boolean());
+        let reasoning = model["reasoning"].as_array().unwrap();
+        assert!(!reasoning.is_empty());
+        for item in reasoning {
+            assert!(item["id"].is_string());
+            assert!(item["label"].is_string());
+        }
+        if model["id"].as_str() == Some(default_model)
+            && reasoning.iter().any(|r| r["id"].as_str() == Some(default_reasoning))
+        {
+            default_found = true;
+        }
+    }
+    assert!(default_found, "default_model + default_reasoning must exist in models");
+    assert!(!opts["attachments"]["accept"].as_str().unwrap().trim().is_empty());
+    assert!(opts["attachments"]["max_files"].as_i64().unwrap() > 0);
+    assert!(opts["attachments"]["max_file_bytes"].as_i64().unwrap() > 0);
+}
+
+// Verifies local HTTP goal/resume clears physical_settled without masking native nav_state
+// staleness, and stale native NavigationState never reports physical_settled=true.
+#[tokio::test]
+async fn nav_settled_clears_and_stales() {
+    use lingtu_zenoh_bus::generated::enums::NavigationLifecycle;
+    let srv = spawn_server("nav_settled_stale", |_, _| {}).await;
+
+    let mut nav = msg::NavigationState::default();
+    nav.lifecycle_state = NavigationLifecycle::SUCCESS;
+    nav.physical_settled = true;
+    apply_nav_state_to_telemetry(&mut srv.state.telemetry.write(), nav);
+
+    let (_, st_settled) =
+        http_json(srv.addr, Method::GET, "/api/v1/navigation/status", &[], None).await;
+    assert_eq!(st_settled["fresh"], true);
+    assert_eq!(st_settled["physical_settled"], true);
+    assert_eq!(st_settled["motion"]["physical_settled"], true);
+
+    // New goal dispatch clears physical_settled immediately.
+    let (st, goal) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/goal",
+        &[],
+        Some(json!({"x": 2.0, "y": 1.0, "task_id": "t-clear"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, after_goal) =
+        http_json(srv.addr, Method::GET, "/api/v1/navigation/status", &[], None).await;
+    assert_eq!(after_goal["state"], "PLANNING");
+    assert_eq!(after_goal["physical_settled"], false);
+    assert_eq!(after_goal["motion"]["physical_settled"], false);
+
+    // Pause then resume: native PAUSED sets physical_settled=true, HTTP resume must clear it.
+    let mut paused = msg::NavigationState::default();
+    paused.active_task_id = goal["task_id"].as_str().unwrap().to_owned();
+    paused.active_request_id = goal["request_id"].as_str().unwrap().to_owned();
+    paused.lifecycle_state = NavigationLifecycle::PAUSED;
+    paused.physical_settled = true;
+    apply_nav_state_to_telemetry(&mut srv.state.telemetry.write(), paused);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/tasks/t-clear/resume",
+        &[],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let (_, after_resume) =
+        http_json(srv.addr, Method::GET, "/api/v1/navigation/status", &[], None).await;
+    assert_eq!(after_resume["physical_settled"], false);
+    assert_eq!(after_resume["motion"]["physical_settled"], false);
+
+    // Backdate native nav_state timestamp past freshness window; physical_settled must read false
+    // and optimistic HTTP goal dispatch must NOT refresh nav_state freshness.
+    {
+        let mut tel = srv.state.telemetry.write();
+        tel.nav.physical_settled = true;
+        tel.nav.nav_state_updated_at = std::time::Instant::now().checked_sub(Duration::from_secs(10));
+    }
+    let (_, stale) =
+        http_json(srv.addr, Method::GET, "/api/v1/navigation/status", &[], None).await;
+    assert_eq!(stale["fresh"], false);
+    assert_eq!(stale["physical_settled"], false);
+    assert_eq!(stale["motion"]["physical_settled"], false);
+    let (_, stale_dds) =
+        http_json(srv.addr, Method::GET, "/api/v1/navigation/dds_snapshot", &[], None).await;
+    assert_eq!(stale_dds["navigation_state"]["physical_settled"], false);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/navigation/goal",
+        &[],
+        Some(json!({"x": 4.0, "y": 2.0, "task_id": "t-stale"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, after_stale_goal) =
+        http_json(srv.addr, Method::GET, "/api/v1/navigation/status", &[], None).await;
+    assert_eq!(after_stale_goal["fresh"], false);
+    assert_eq!(after_stale_goal["physical_settled"], false);
+    assert_eq!(after_stale_goal["motion"]["physical_settled"], false);
+}
+
+// Verifies ExplorationRunState::PAUSED keeps active=exploring=paused=true across HTTP fallback
+// and SSE snapshots, and batched ExplorationRunEvents preserve order and native metadata.
+#[tokio::test]
+async fn explore_paused_and_event_fields() {
+    use lingtu_gateway::zenoh_bridge::apply_explore_run_event;
+    use lingtu_zenoh_bus::generated::enums::{ExplorationRunEventKind, ExplorationRunState};
+
+    let srv = spawn_server("explore_paused", |_, _| {}).await;
+    let mut rx = srv.state.event_tx.subscribe();
+
+    let events = vec![
+        msg::ExplorationRunEvent {
+            frame_id: "map".to_owned(),
+            event_sequence: 1,
+            kind: ExplorationRunEventKind::ADMITTED,
+            exploration_run_id: "run-1".to_owned(),
+            command_request_id: "req-start-1".to_owned(),
+            product_session_id: "sess-1".to_owned(),
+            state: ExplorationRunState::ADMITTED,
+            route: "live".to_owned(),
+            reason: "admitted".to_owned(),
+            ..Default::default()
+        },
+        msg::ExplorationRunEvent {
+            frame_id: "map".to_owned(),
+            event_sequence: 2,
+            kind: ExplorationRunEventKind::STATE_CHANGED,
+            exploration_run_id: "run-1".to_owned(),
+            command_request_id: "req-start-1".to_owned(),
+            product_session_id: "sess-1".to_owned(),
+            state: ExplorationRunState::RUNNING,
+            route: "live".to_owned(),
+            reason: "exploration_running".to_owned(),
+            ..Default::default()
+        },
+        msg::ExplorationRunEvent {
+            frame_id: "map".to_owned(),
+            event_sequence: 3,
+            kind: ExplorationRunEventKind::STATE_CHANGED,
+            exploration_run_id: "run-1".to_owned(),
+            command_request_id: "req-pause-1".to_owned(),
+            product_session_id: "sess-1".to_owned(),
+            state: ExplorationRunState::PAUSED,
+            route: "live".to_owned(),
+            reason: "operator_paused".to_owned(),
+            motion_stop_confirmed: true,
+            motion_stop_reason: "stop_confirmed".to_owned(),
+            ..Default::default()
+        },
+    ];
+    let payloads: Vec<Value> = {
+        let mut tel = srv.state.telemetry.write();
+        events
+            .into_iter()
+            .map(|e| apply_explore_run_event(&mut tel, e))
+            .collect()
+    };
+    for payload in payloads {
+        srv.state.emit_event("exploration_run_event", payload);
+    }
+
+    let mut received = Vec::new();
+    for _ in 0..3 {
+        let ev = rx.try_recv().expect("queued exploration_run_event");
+        assert_eq!(ev.event, "exploration_run_event");
+        received.push(ev.data);
+    }
+    assert_eq!(received[0]["frame_id"], "map");
+    assert_eq!(received[0]["event_sequence"], 1);
+    assert_eq!(received[0]["kind"], ExplorationRunEventKind::ADMITTED);
+    assert_eq!(received[0]["state"], "admitted");
+    assert_eq!(received[1]["frame_id"], "map");
+    assert_eq!(received[1]["event_sequence"], 2);
+    assert_eq!(received[1]["state"], "running");
+    assert_eq!(received[2]["frame_id"], "map");
+    assert_eq!(received[2]["event_sequence"], 3);
+    assert_eq!(received[2]["state"], "paused");
+    assert_eq!(received[2]["active"], true);
+    assert_eq!(received[2]["exploring"], true);
+    assert_eq!(received[2]["paused"], true);
+    assert_eq!(received[2]["command_request_id"], "req-pause-1");
+    assert_eq!(received[2]["motion_stop_confirmed"], true);
+
+    let (st, exp_http) =
+        http_json(srv.addr, Method::GET, "/api/v1/explore/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(exp_http["active"], true);
+    assert_eq!(exp_http["exploring"], true);
+    assert_eq!(exp_http["paused"], true);
+    assert_eq!(exp_http["state"], "paused");
+
+    let snap = srv.state.snapshot_json();
+    assert_eq!(snap["exploration"]["active"], true);
+    assert_eq!(snap["exploration"]["exploring"], true);
+    assert_eq!(snap["exploration"]["paused"], true);
+    assert_eq!(snap["exploration"]["state"], "paused");
+}
+
+// Covers /api/v1/explore/{pause,resume} (and /exploration aliases): lease, inactive conflict,
+// backend rejection, E-STOP resume block, telemetry state updates, and SSE events.
+#[tokio::test]
+async fn explore_pause_resume_guards() {
+    use lingtu_zenoh_bus::generated::enums;
+
+    let srv = spawn_server("explore_pause_resume", |_, _| {}).await;
+    let mut rx = srv.state.event_tx.subscribe();
+
+    // No active run -> 409 exploration_not_active on both endpoints.
+    for path in [
+        "/api/v1/explore/pause",
+        "/api/v1/explore/resume",
+        "/api/v1/exploration/pause",
+        "/api/v1/exploration/resume",
+    ] {
+        let (st, err) = http_json(srv.addr, Method::POST, path, &[], None).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{path}: {err}");
+        assert_eq!(err["code"], "exploration_not_active");
+    }
+
+    // Start run and verify active identity.
+    let (st, started) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/explore/start",
+        &[],
+        Some(json!({"route": "live"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "start failed: {started}");
+    let run_id = started["run_id"].as_str().unwrap().to_owned();
+    let sess_id = started["product_session_id"].as_str().unwrap().to_owned();
+    let start_ev = rx.try_recv().expect("start exploration event");
+    assert_eq!(start_ev.event, "exploration");
+    assert_eq!(start_ev.data["state"], "running");
+
+    // Control lease held by another client blocks pause and resume.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/lease",
+        &[],
+        Some(json!({"action": "acquire", "client_id": "op-a", "ttl": 30})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    for path in ["/api/v1/explore/pause", "/api/v1/explore/resume"] {
+        let (st, err) = http_json(
+            srv.addr,
+            Method::POST,
+            path,
+            &[("x-client-id", "op-b")],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{path}: {err}");
+        assert_eq!(err["code"], "control_lease");
+    }
+
+    // Pause rejection leaves state running.
+    srv.mock
+        .set_fail_explore_action(Some(enums::ExplorationCommandKind::PAUSE));
+    let (st, rej) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/explore/pause",
+        &[("x-client-id", "op-a")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(rej["code"], "exploration_pause_rejected");
+    assert_eq!(srv.state.telemetry.read().exploration.state, "running");
+    srv.mock.set_fail_explore_action(None);
+
+    // Pause succeeds via alias and emits exploration SSE event.
+    let (st, paused) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/exploration/pause",
+        &[("x-client-id", "op-a")],
+        Some(json!({"reason": "yield_door"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "pause failed: {paused}");
+    assert_eq!(paused["active"], true);
+    assert_eq!(paused["paused"], true);
+    assert_eq!(paused["state"], "paused");
+    assert_eq!(paused["run_id"], run_id);
+    let pause_ev = rx.try_recv().expect("pause exploration event");
+    assert_eq!(pause_ev.event, "exploration");
+    assert_eq!(pause_ev.data["state"], "paused");
+    assert_eq!(pause_ev.data["paused"], true);
+
+    // E-STOP latch blocks resume with 409 estop_latched (without sending RESUME).
+    {
+        let mut tel = srv.state.telemetry.write();
+        tel.safety.estop_latched = true;
+    }
+    let cmds_before = srv.mock.recorded_explore_commands().len();
+    let (st, estop_err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/explore/resume",
+        &[("x-client-id", "op-a")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(estop_err["code"], "estop_latched");
+    assert_eq!(srv.mock.recorded_explore_commands().len(), cmds_before);
+    assert_eq!(srv.state.telemetry.read().exploration.state, "paused");
+    srv.state.telemetry.write().safety.estop_latched = false;
+
+    // Resume succeeds via /api/v1/exploration/resume and emits running SSE event.
+    let (st, resumed) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/exploration/resume",
+        &[("x-client-id", "op-a")],
+        Some(json!({"reason": "door_clear"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "resume failed: {resumed}");
+    assert_eq!(resumed["active"], true);
+    assert_eq!(resumed["paused"], false);
+    assert_eq!(resumed["state"], "running");
+    assert_eq!(resumed["run_id"], run_id);
+    let resume_ev = rx.try_recv().expect("resume exploration event");
+    assert_eq!(resume_ev.event, "exploration");
+    assert_eq!(resume_ev.data["state"], "running");
+    assert_eq!(resume_ev.data["paused"], false);
+
+    let cmds = srv.mock.recorded_explore_commands();
+    let pause_cmd = cmds
+        .iter()
+        .find(|c| c.0 == enums::ExplorationCommandKind::PAUSE)
+        .expect("PAUSE command sent");
+    let resume_cmd = cmds
+        .iter()
+        .find(|c| c.0 == enums::ExplorationCommandKind::RESUME)
+        .expect("RESUME command sent");
+    assert_eq!(pause_cmd.1, run_id);
+    assert_eq!(pause_cmd.2, sess_id);
+    assert_eq!(resume_cmd.1, run_id);
+    assert_eq!(resume_cmd.2, sess_id);
+}
+
+// Covers /api/v1/explore/start inheriting configured route/map_id and rejecting conflicts.
+#[tokio::test]
+async fn explore_start_route_mismatch_guard() {
+    let srv = spawn_server("explore_route_guard", |_, ws| {
+        let dir = ws.maps_dir.join("office_exp");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("map.pcd"), b"PCD").unwrap();
+    })
+    .await;
+
+    // Switch to explore mode on map office_exp.
+    let (st, sw) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "explore", "map_name": "office_exp"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "mode switch failed: {sw}");
+
+    // Omitting route/map_id inherits configured map route instead of overwriting with live/"".
+    let (st, started) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/explore/start",
+        &[],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "start failed: {started}");
+    assert_eq!(started["route"], "map");
+    assert_eq!(started["map_id"], "office_exp");
+    assert_eq!(srv.state.telemetry.read().exploration.route, "map");
+    assert_eq!(srv.state.telemetry.read().exploration.map_id, "office_exp");
+    let last_start = srv.mock.recorded_explore_starts().pop().unwrap();
+    assert_eq!(last_start.2, "map");
+    assert_eq!(last_start.3, "office_exp");
+
+    // Conflicting explicit route or map_id is rejected with 409 advising /api/v1/mode/switch.
+    for body in [
+        json!({"route": "live"}),
+        json!({"route": "map", "map_id": "other_map"}),
+        json!({"map_id": "other_map"}),
+    ] {
+        let (st, err) = http_json(
+            srv.addr,
+            Method::POST,
+            "/api/v1/explore/start",
+            &[],
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "body {body}: {err}");
+        assert_eq!(err["code"], "explore_route_mismatch");
+        let msg = err["message"].as_str().unwrap_or("");
+        assert!(msg.contains("/api/v1/mode/switch"), "missing hint: {msg}");
+    }
+
+    // Matching explicit route and map_id succeeds.
+    let (st, ok_match) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/explore/start",
+        &[],
+        Some(json!({"route": "map", "map_id": "office_exp"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "matching start failed: {ok_match}");
+    assert_eq!(ok_match["route"], "map");
+    assert_eq!(ok_match["map_id"], "office_exp");
+
+    // Also guard when mode is not explore but telemetry already holds a configured route/map.
+    let (st, _) = http_json(srv.addr, Method::POST, "/api/v1/mode/stop", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    {
+        let mut tel = srv.state.telemetry.write();
+        tel.exploration.route = "map".to_owned();
+        tel.exploration.map_id = "site_b".to_owned();
+        tel.exploration.updated_at = Some(std::time::Instant::now());
+    }
+    let (st, err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/explore/start",
+        &[],
+        Some(json!({"route": "live"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "explore_route_mismatch");
+
+    let (st, inherited) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/explore/start",
+        &[],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "inherited start failed: {inherited}");
+    assert_eq!(inherited["route"], "map");
+    assert_eq!(inherited["map_id"], "site_b");
 }

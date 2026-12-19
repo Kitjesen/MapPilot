@@ -661,6 +661,105 @@ pub fn encode_binary_xyz_pcd(points: &[LtMapPointXyz]) -> Vec<u8> {
     encode_xyz_prefix(points.len(), points)
 }
 
+fn load_binary_points_parallel(
+    path: &Path,
+    data_start: u64,
+    layout: &ScalarLayout,
+    point_count: u64,
+) -> MapResult<Vec<LtMapPointXyz>> {
+    let payload_bytes_u64 = point_count
+        .checked_mul(layout.byte_stride as u64)
+        .ok_or_else(|| MapError::format("PCD binary payload exceeds addressable memory"))?;
+    let _ = usize::try_from(payload_bytes_u64)
+        .map_err(|_| MapError::format("PCD binary payload exceeds addressable memory"))?;
+    let total = point_count as usize;
+    let stride = layout.byte_stride;
+    let x_byte = layout.x_byte;
+    let y_byte = layout.y_byte;
+    let z_byte = layout.z_byte;
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 6);
+    let chunk_pts = total.div_ceil(workers);
+    let mut points = vec![LtMapPointXyz::default(); total];
+    let mut slice_meta = Vec::with_capacity(workers);
+    let mut rest = points.as_mut_slice();
+    let mut start_pt = 0usize;
+    while !rest.is_empty() {
+        let len = chunk_pts.min(rest.len());
+        let (head, tail) = rest.split_at_mut(len);
+        slice_meta.push((start_pt, len, head));
+        rest = tail;
+        start_pt += len;
+    }
+
+    let results: Vec<(usize, usize, MapResult<usize>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = slice_meta
+            .into_iter()
+            .map(|(sp, len, dst)| {
+                scope.spawn(move || {
+                    let mut run = || -> MapResult<usize> {
+                        let mut file = File::open(path).map_err(|_| {
+                            MapError::io(format!("source PCD not found: {}", path.display()))
+                        })?;
+                        file.seek(SeekFrom::Start(data_start + (sp as u64) * (stride as u64)))
+                            .map_err(|_| MapError::format("PCD binary payload is unreadable"))?;
+                        let batch_pts = ((512 * 1024) / stride.max(1)).max(1);
+                        let mut buf = vec![0u8; len.min(batch_pts) * stride];
+                        let mut remaining = len;
+                        let mut written = 0usize;
+                        while remaining > 0 {
+                            let n = remaining.min(batch_pts);
+                            let read_bytes = n * stride;
+                            file.read_exact(&mut buf[..read_bytes])
+                                .map_err(|_| MapError::format("PCD binary payload is unreadable"))?;
+                            let mut off = 0usize;
+                            for _ in 0..n {
+                                let pt = LtMapPointXyz {
+                                    x: read_le_f32(&buf, off + x_byte),
+                                    y: read_le_f32(&buf, off + y_byte),
+                                    z: read_le_f32(&buf, off + z_byte),
+                                };
+                                if is_finite_point(pt) {
+                                    dst[written] = pt;
+                                    written += 1;
+                                }
+                                off += stride;
+                            }
+                            remaining -= n;
+                        }
+                        Ok(written)
+                    };
+                    (sp, len, run())
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut counts = Vec::with_capacity(results.len());
+    let mut all_full = true;
+    for (sp, len, res) in results {
+        let written = res?;
+        if written != len {
+            all_full = false;
+        }
+        counts.push((sp, written));
+    }
+    if !all_full {
+        let mut cursor = 0usize;
+        for (sp, written) in counts {
+            if written > 0 && sp != cursor {
+                points.copy_within(sp..sp + written, cursor);
+            }
+            cursor += written;
+        }
+        points.truncate(cursor);
+    }
+    Ok(points)
+}
+
 pub fn load_pcd_file(path: &Path) -> MapResult<Vec<LtMapPointXyz>> {
     let file =
         File::open(path).map_err(|_| MapError::io(format!("source PCD not found: {}", path.display())))?;
@@ -684,6 +783,10 @@ pub fn load_pcd_file(path: &Path) -> MapResult<Vec<LtMapPointXyz>> {
             let point_count = resolve_binary_point_count(&header, &layout, remaining)?;
             if point_count == 0 {
                 return Ok(Vec::new());
+            }
+            if point_count >= 262_144 {
+                drop(reader);
+                return load_binary_points_parallel(path, data_start, &layout, point_count);
             }
             load_binary_points_from_reader(&mut reader, &layout, point_count)
         }
@@ -1023,4 +1126,50 @@ pub fn filter_pcd_points(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Verify parallel binary PCD reader matches serial parse_pcd_bytes with NaN/OOB filtering.
+    #[test]
+    fn parallel_binary_pcd_matches_serial() {
+        let mut pts = Vec::with_capacity(300_000);
+        for i in 0..300_000usize {
+            let p = match i % 1009 {
+                0 => LtMapPointXyz {
+                    x: f32::NAN,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                1 => LtMapPointXyz {
+                    x: 2500.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                _ => LtMapPointXyz {
+                    x: (i % 200) as f32 * 0.1,
+                    y: ((i / 200) % 200) as f32 * 0.1,
+                    z: (i % 30) as f32 * 0.05,
+                },
+            };
+            pts.push(p);
+        }
+        let bytes = encode_binary_xyz_pcd(&pts);
+        let path = std::env::temp_dir().join(format!(
+            "lt_pcd_par_{}_{}.pcd",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, &bytes).unwrap();
+        let par = load_pcd_file(&path).unwrap();
+        let ser = parse_pcd_bytes(&bytes).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(par.len(), ser.len());
+        assert_eq!(par, ser);
+    }
 }

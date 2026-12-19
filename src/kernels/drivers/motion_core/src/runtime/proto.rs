@@ -82,6 +82,26 @@ pub struct Vector3 {
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
+pub struct Quaternion {
+    #[prost(double, tag = "1")]
+    pub w: f64,
+    #[prost(double, tag = "2")]
+    pub x: f64,
+    #[prost(double, tag = "3")]
+    pub y: f64,
+    #[prost(double, tag = "4")]
+    pub z: f64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Imu {
+    #[prost(message, optional, tag = "1")]
+    pub gyroscope: Option<Vector3>,
+    #[prost(message, optional, tag = "2")]
+    pub quaternion: Option<Quaternion>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
 pub struct CmsState {
     #[prost(int32, tag = "1")]
     pub kind: i32,
@@ -435,6 +455,21 @@ impl RobotControlClient {
             self.timeout,
         )
         .await
+    }
+
+    pub async fn listen_imu(&mut self) -> Result<Response<Streaming<Imu>>, Status> {
+        self.grpc
+            .ready()
+            .await
+            .map_err(|e| Status::unavailable(format!("channel not ready: {e}")))?;
+        let codec: ProstCodec<Empty, Imu> = ProstCodec::default();
+        self.grpc
+            .server_streaming(
+                Request::new(Empty {}),
+                PathAndQuery::from_static("/brainstem.api.v1.RobotControl/ListenImu"),
+                codec,
+            )
+            .await
     }
 }
 

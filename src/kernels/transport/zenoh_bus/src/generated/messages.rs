@@ -4932,6 +4932,7 @@ pub struct NavigationState {
     pub authority: String,
     pub hold_reason: String,
     pub failure_code: String,
+    pub physical_settled: bool,
 }
 
 impl NavigationState {
@@ -4955,6 +4956,7 @@ impl NavigationState {
         s.add_str(&self.authority);
         s.add_str(&self.hold_reason);
         s.add_str(&self.failure_code);
+        s.add_prim(1, 1);
     }
 }
 
@@ -4978,6 +4980,7 @@ impl CdrEncode for NavigationState {
         w.write_str(&self.authority);
         w.write_str(&self.hold_reason);
         w.write_str(&self.failure_code);
+        w.write_bool(self.physical_settled);
     }
     #[inline]
     fn cdr_size_exact(&self) -> Option<usize> {
@@ -5008,6 +5011,7 @@ impl CdrDecode for NavigationState {
             authority: r.read_string()?,
             hold_reason: r.read_string()?,
             failure_code: r.read_string()?,
+            physical_settled: r.read_bool()?,
         })
     }
 }
@@ -5441,6 +5445,54 @@ impl CdrDecode for ExplorationSegmentStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
+pub struct SurfaceNode3D {
+    pub row: i32,
+    pub col: i32,
+    pub z_m: f32,
+    pub terrain_cost: u8,
+    pub flags: u8,
+}
+
+impl SurfaceNode3D {
+    #[inline]
+    pub(crate) fn cdr_size_into(&self, s: &mut CdrSize) {
+        s.add_prim(4, 4);
+        s.add_prim(4, 4);
+        s.add_prim(4, 4);
+        s.add_prim(1, 1);
+        s.add_prim(1, 1);
+    }
+}
+
+impl CdrEncode for SurfaceNode3D {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
+        w.write_i32(self.row);
+        w.write_i32(self.col);
+        w.write_f32(self.z_m);
+        w.write_u8(self.terrain_cost);
+        w.write_u8(self.flags);
+    }
+    #[inline]
+    fn cdr_size_exact(&self) -> Option<usize> {
+        let mut s = CdrSize::new();
+        self.cdr_size_into(&mut s);
+        Some(s.finish())
+    }
+}
+
+impl CdrDecode for SurfaceNode3D {
+    fn decode_cdr_from(r: &mut CdrReader<'_>) -> CdrResult<Self> {
+        Ok(Self {
+            row: r.read_i32()?,
+            col: r.read_i32()?,
+            z_m: r.read_f32()?,
+            terrain_cost: r.read_u8()?,
+            flags: r.read_u8()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ExplorationExecutionGrid {
     pub header: Header,
     pub info: MapMetaData,
@@ -5452,6 +5504,7 @@ pub struct ExplorationExecutionGrid {
     pub live: bool,
     pub terrain_risk_stamp: Time,
     pub terrain_risk_ready: bool,
+    pub surfaces: Vec<SurfaceNode3D>,
 }
 
 impl ExplorationExecutionGrid {
@@ -5467,6 +5520,8 @@ impl ExplorationExecutionGrid {
         s.add_prim(1, 1);
         self.terrain_risk_stamp.cdr_size_into(s);
         s.add_prim(1, 1);
+        s.add_prim(4, 4);
+        for item in &self.surfaces { item.cdr_size_into(s); }
     }
 }
 
@@ -5482,6 +5537,8 @@ impl CdrEncode for ExplorationExecutionGrid {
         w.write_bool(self.live);
         self.terrain_risk_stamp.encode_cdr_into(w);
         w.write_bool(self.terrain_risk_ready);
+        w.write_u32(self.surfaces.len() as u32);
+        for item in &self.surfaces { item.encode_cdr_into(w); }
     }
     #[inline]
     fn cdr_size_exact(&self) -> Option<usize> {
@@ -5504,6 +5561,15 @@ impl CdrDecode for ExplorationExecutionGrid {
             live: r.read_bool()?,
             terrain_risk_stamp: Time::decode_cdr_from(r)?,
             terrain_risk_ready: r.read_bool()?,
+            surfaces: {
+                let n = r.read_u32()? as usize;
+                if (0 > 0 && n > 0) || n > r.remaining() {
+                    return Err(CdrError("cdr struct sequence exceeds bounds".into()));
+                }
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n { v.push(SurfaceNode3D::decode_cdr_from(r)?); }
+                v
+            },
         })
     }
 }
@@ -5519,6 +5585,7 @@ pub struct ExplorationGrid {
     pub reset_epoch: u64,
     pub generation: u64,
     pub live: bool,
+    pub surfaces: Vec<SurfaceNode3D>,
 }
 
 impl ExplorationGrid {
@@ -5533,6 +5600,8 @@ impl ExplorationGrid {
         s.add_prim(8, 8);
         s.add_prim(8, 8);
         s.add_prim(1, 1);
+        s.add_prim(4, 4);
+        for item in &self.surfaces { item.cdr_size_into(s); }
     }
 }
 
@@ -5547,6 +5616,8 @@ impl CdrEncode for ExplorationGrid {
         w.write_u64(self.reset_epoch);
         w.write_u64(self.generation);
         w.write_bool(self.live);
+        w.write_u32(self.surfaces.len() as u32);
+        for item in &self.surfaces { item.encode_cdr_into(w); }
     }
     #[inline]
     fn cdr_size_exact(&self) -> Option<usize> {
@@ -5568,6 +5639,15 @@ impl CdrDecode for ExplorationGrid {
             reset_epoch: r.read_u64()?,
             generation: r.read_u64()?,
             live: r.read_bool()?,
+            surfaces: {
+                let n = r.read_u32()? as usize;
+                if (0 > 0 && n > 0) || n > r.remaining() {
+                    return Err(CdrError("cdr struct sequence exceeds bounds".into()));
+                }
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n { v.push(SurfaceNode3D::decode_cdr_from(r)?); }
+                v
+            },
         })
     }
 }

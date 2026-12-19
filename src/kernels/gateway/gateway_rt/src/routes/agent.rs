@@ -52,7 +52,7 @@ impl GatewayToolExecutor {
         if state.is_estop_latched() {
             return Err("cannot navigate while E-stop is latched".to_owned());
         }
-        let goal_z = resolve_goal_z(&state, z);
+        let goal_z = resolve_goal_z(&state, z).map_err(str::to_owned)?;
         let task_id = format!("agent-goal-{}", uuid::Uuid::new_v4());
         let dispatch = GoalDispatch {
             x,
@@ -79,6 +79,7 @@ impl GatewayToolExecutor {
             tel.nav.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
             tel.nav.active_task_id = outcome.task_id.clone();
             tel.nav.active_request_id = outcome.request_id.clone();
+            tel.nav.physical_settled = false;
             tel.nav.goal = Some([x, y, goal_z, yaw.unwrap_or(0.0)]);
             tel.nav.updated_at = Some(Instant::now());
         }
@@ -558,6 +559,8 @@ pub async fn get_agent_options(State(state): State<Arc<GatewayState>>, req: Requ
             StatusCode::OK,
             json!({
                 "available": false,
+                "instruction_available": false,
+                "reason": "cloud_ai_not_configured",
                 "provider": "doso_gateway",
                 "default_model": "nav_plan",
                 "models": [],
@@ -565,20 +568,55 @@ pub async fn get_agent_options(State(state): State<Arc<GatewayState>>, req: Requ
         );
     };
     let configured = cloud.has_credentials();
+    let default_reasoning = json!([{"id": "default", "label": "默认"}]);
+    let attachments_accept =
+        ".cpp,.csv,.h,.jpeg,.jpg,.js,.json,.log,.md,.png,.py,.ts,.txt,.webp,.yaml,.yml";
+    // Without --agent-upstream, /api/v1/agent/conversations returns 503; report available=false
+    // so Web does not auto-create conversations while exposing native /api/v1/instruction support.
     json_response(
         StatusCode::OK,
         json!({
-            "available": true,
+            "available": false,
+            "instruction_available": true,
+            "reason": "conversations_sidecar_not_configured",
             "provider": "doso_gateway",
             "gateway_url": cloud.root_url(),
             "device_id": cloud.device_id(),
+            "default_permission_mode": "default",
+            "permission_modes": ["read_only", "default", "full_access"],
             "default_model": "nav_plan",
             "default_reasoning": "default",
             "models": [
-                {"id": "nav_plan", "label": "云端导航规划（自动路由容灾）", "provider": "doso_gateway", "configured": configured},
-                {"id": "vision", "label": "云端视觉推理（VLM）", "provider": "doso_gateway", "configured": configured},
-                {"id": "chat", "label": "云端快速对话", "provider": "doso_gateway", "configured": configured},
+                {
+                    "id": "nav_plan",
+                    "label": "云端导航规划（自动路由容灾）",
+                    "provider": "doso_gateway",
+                    "configured": configured,
+                    "image_input": false,
+                    "reasoning": default_reasoning,
+                },
+                {
+                    "id": "vision",
+                    "label": "云端视觉推理（VLM）",
+                    "provider": "doso_gateway",
+                    "configured": configured,
+                    "image_input": true,
+                    "reasoning": default_reasoning,
+                },
+                {
+                    "id": "chat",
+                    "label": "云端快速对话",
+                    "provider": "doso_gateway",
+                    "configured": configured,
+                    "image_input": false,
+                    "reasoning": default_reasoning,
+                },
             ],
+            "attachments": {
+                "accept": attachments_accept,
+                "max_files": 4,
+                "max_file_bytes": 10_485_760,
+            },
         }),
     )
 }

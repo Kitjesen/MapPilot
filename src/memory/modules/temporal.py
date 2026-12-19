@@ -206,6 +206,33 @@ class TemporalMemoryModule(OdomTrackingMixin, Module, layer=3):
         except queue.Full:
             logger.warning("TemporalStore queue full, dropping search update %s", attempt["attempt_id"])
 
+    def save_places(self, map_id: str, epoch: int, places: list[dict[str, Any]]) -> None:
+        """Queue persisted semantic place updates asynchronously."""
+        if self.store is None or not places:
+            return
+        try:
+            self._write_queue.put_nowait({"places": {"map_id": map_id, "epoch": epoch, "places": places}})
+        except queue.Full:
+            logger.warning("TemporalStore queue full, dropping place updates")
+
+    def save_relations(self, map_id: str, epoch: int, relations: list[dict[str, Any]]) -> None:
+        """Queue persisted spatial relation updates asynchronously."""
+        if self.store is None or not relations:
+            return
+        try:
+            self._write_queue.put_nowait({"relations": {"map_id": map_id, "epoch": epoch, "relations": relations}})
+        except queue.Full:
+            logger.warning("TemporalStore queue full, dropping relation updates")
+
+    def save_prototypes(self, map_id: str, epoch: int, prototypes: list[dict[str, Any]]) -> None:
+        """Queue persisted multi-view appearance prototype updates asynchronously."""
+        if self.store is None or not prototypes:
+            return
+        try:
+            self._write_queue.put_nowait({"prototypes": {"map_id": map_id, "epoch": epoch, "prototypes": prototypes}})
+        except queue.Full:
+            logger.warning("TemporalStore queue full, dropping prototype updates")
+
     def _write_worker(self) -> None:
         """Background thread: drain the write queue into SQLite."""
         if self.store is None:
@@ -227,6 +254,12 @@ class TemporalMemoryModule(OdomTrackingMixin, Module, layer=3):
                     try:
                         if "attempt" in item:
                             self.store.save_attempt(**item)
+                        elif "places" in item:
+                            self.store.save_places(**item["places"])
+                        elif "relations" in item:
+                            self.store.save_relations(**item["relations"])
+                        elif "prototypes" in item:
+                            self.store.save_prototypes(**item["prototypes"])
                         elif photos:
                             self.store.save_view(**item)
                             self._index_ready.set()

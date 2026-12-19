@@ -187,6 +187,8 @@ _PLANNER_HANDLER_TOOLS = [
                                       "description": "For similar_to with site, exclude the records the user rejected in this search."},
                     "relations": {"type": "boolean",
                                   "description": "Include grounded temporal spatial relations (on, under, left_of, right_of, near) as of as_of."},
+                    "support_surfaces": {"type": "boolean",
+                                         "description": "Inspect retained high-resolution crops of visited support surfaces (desks/tables/shelves) for unlabelled small items."},
                 },
                 "required": ["text"],
             },
@@ -247,6 +249,18 @@ _PLANNER_HANDLER_TOOLS.extend([
                 "required": ["snapshot_id", "site"], "additionalProperties": False,
             },
         }, "required": ["target"]}}},
+    {"type": "function", "function": {
+        "name": "guide_to", "description": (
+            "Guide the operator to a remembered place, room, or object with optional companion escort pacing, "
+            "proactive grounded narration, and arrival framing. Uses owned native navigation exclusively."
+        ),
+        "parameters": {"type": "object", "properties": {
+            "destination": {"type": "string", "minLength": 1, "description": "Destination place, room, or object phrase."},
+            "mode": {"type": "string", "enum": ["escort", "direct"], "default": "escort"},
+            "narration": {"type": "boolean", "default": True},
+            "snapshot_id": {"type": "string", "description": "Optional prior snapshot anchoring the object/place."},
+            "site": {"type": "string", "description": "Optional prior site ID within snapshot_id."},
+        }, "required": ["destination"]}}},
     {"type": "function", "function": {
         "name": "follow_person", "description": (
             "Start an Agent-owned continuous follow task for the described person. The conversation entry "

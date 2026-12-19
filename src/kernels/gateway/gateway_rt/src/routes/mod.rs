@@ -16,7 +16,7 @@ pub mod safety;
 
 use std::sync::Arc;
 
-use axum::extract::{Request, State};
+use axum::extract::{Path as AxumPath, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{any, delete, get, post, put};
@@ -24,6 +24,7 @@ use axum::Router;
 
 use crate::auth::{auth_middleware, cors_middleware};
 use crate::state::GatewayState;
+use crate::static_ui::{resolve_robot_mesh_roots, serve_robot_mesh_file};
 
 async fn metrics_middleware(
     State(state): State<Arc<GatewayState>>,
@@ -32,6 +33,20 @@ async fn metrics_middleware(
 ) -> Response {
     state.record_http_request();
     next.run(req).await
+}
+
+async fn serve_robot_mesh(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(filename): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let model = if !state.config.robot_model.is_empty() {
+        state.config.robot_model.clone()
+    } else {
+        state.telemetry.read().joints.robot_model.clone()
+    };
+    let roots = resolve_robot_mesh_roots(&state.config.robots_dir, &model);
+    serve_robot_mesh_file(&roots, &filename, req.method(), req.headers()).await
 }
 
 async fn fallback_static(State(state): State<Arc<GatewayState>>, req: Request) -> Response {
@@ -149,6 +164,14 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             post(navigation::post_exploration_start),
         )
         .route(
+            "/api/v1/exploration/pause",
+            post(navigation::post_exploration_pause),
+        )
+        .route(
+            "/api/v1/exploration/resume",
+            post(navigation::post_exploration_resume),
+        )
+        .route(
             "/api/v1/exploration/stop",
             post(navigation::post_exploration_stop),
         )
@@ -159,6 +182,14 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route(
             "/api/v1/explore/start",
             post(navigation::post_exploration_start),
+        )
+        .route(
+            "/api/v1/explore/pause",
+            post(navigation::post_exploration_pause),
+        )
+        .route(
+            "/api/v1/explore/resume",
+            post(navigation::post_exploration_resume),
         )
         .route(
             "/api/v1/explore/stop",
@@ -205,6 +236,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/api/v1/maps/{name}/chunks", get(maps::get_map_chunks))
         .route("/api/v1/maps/{name}/surface", get(maps::get_map_surface))
         .route("/api/v1/maps/{name}/minimap", get(maps::get_map_minimap))
+        .route("/api/v1/maps/{name}/scene-assets", get(maps::get_map_scene_assets))
         .route(
             "/api/v1/maps/{name}/no_go",
             get(maps::get_map_no_go)
@@ -574,6 +606,8 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/v1/follow/{follow_task_id}/cancel",
             post(follow::post_follow_cancel),
         )
+        // Robot visual URDF/STL meshes
+        .route("/robot/meshes/{filename}", get(serve_robot_mesh))
         // Static SPA fallback
         .fallback(fallback_static)
         .layer(middleware::from_fn_with_state(auth_cfg, auth_middleware))

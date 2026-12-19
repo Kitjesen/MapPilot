@@ -118,7 +118,7 @@ async function request(path: string, method = 'GET', body?: object): Promise<Rec
       schedule_not_found: '该计划已不存在，请刷新后重新选择。',
       inspection_route_revision_mismatch: '路线版本已更新，请重新绑定已保存路线。',
     }
-    throw new Error(reasons[reason] || message || (response.status === 404 || response.status === 503 ? '巡检计划服务暂不可用。' : `巡检计划请求失败（${response.status}）。`))
+    throw new Error(reasons[reason] || message || (response.status === 404 || response.status === 503 ? '计划服务未连接' : `巡检计划请求失败（${response.status}）。`))
   }
   if (!data || typeof data !== 'object') throw new Error('巡检计划响应无效。')
   return data

@@ -274,7 +274,7 @@ impl RuntimeModeController {
         }
         let inferred = {
             let tel = state.telemetry.read();
-            if tel.nav.updated_at.is_none() {
+            if tel.nav.nav_state_updated_at.is_none() {
                 return;
             }
             let freshness = std::time::Duration::from_secs(crate::state::DEFAULT_FRESHNESS_SECS);
@@ -1150,7 +1150,11 @@ impl RuntimeModeController {
                     tel.nav.teleop_local_planner = effective_avoid;
                     tel.nav.map_id = map_name.clone().unwrap_or_default();
                     tel.map_runtime.active_map_id = map_name.clone();
-                    if spec.name != "explore" {
+                    if spec.name == "explore" {
+                        tel.exploration.route =
+                            if map_name.is_some() { "map" } else { "live" }.to_owned();
+                        tel.exploration.map_id = map_name.clone().unwrap_or_default();
+                    } else {
                         tel.exploration.active = false;
                         tel.exploration.state = "idle".to_owned();
                     }
@@ -1844,6 +1848,7 @@ mod tests {
             let mut tel = state2.telemetry.write();
             tel.nav.control_mode = enums::NavigationControlMode::AUTONOMY;
             tel.nav.map_id = "office".to_owned();
+            tel.nav.nav_state_updated_at = Some(Instant::now());
             tel.nav.updated_at = Some(Instant::now());
             tel.localization.native_mode = Some("localization".to_owned());
             tel.localization.updated_at = Some(Instant::now());
@@ -1938,7 +1943,49 @@ mod tests {
         mock.set_fail_explore_stop(false);
         let ok = state.mode_controller.switch(&state, to_standby).await.unwrap();
         assert_eq!(ok["mode"], "teleop_avoid");
+        assert_eq!(ok["explore_route"], Value::Null);
         assert!(!state.telemetry.read().exploration.active);
+    }
+
+    // Verify /api/v1/mode and session explore_route match Python: null outside explore,
+    // "live" for mapless explore, and "map" for map-backed explore.
+    #[tokio::test]
+    async fn mode_explore_route_parity() {
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu_gw_exp_route_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let map_dir = dir.join("office");
+        std::fs::create_dir_all(&map_dir).unwrap();
+        std::fs::write(map_dir.join("map.pcd"), b"dummy").unwrap();
+
+        let mock = OfflineMockBackend::new();
+        mock.set_stop_confirmed(true);
+        let cfg = GatewayConfig {
+            maps_dir: dir.clone(),
+            ..GatewayConfig::default()
+        };
+        let state = GatewayState::new(cfg, mock.clone());
+
+        assert_eq!(state.mode_status_json()["explore_route"], Value::Null);
+        assert_eq!(state.session_json()["explore_route"], Value::Null);
+
+        let live_req: ModeSwitchRequest = serde_json::from_value(json!({"mode": "explore"})).unwrap();
+        let live = state.mode_controller.switch(&state, live_req).await.unwrap();
+        assert_eq!(live["explore_route"], "live");
+        assert_eq!(state.snapshot_json()["mode"]["explore_route"], "live");
+        assert_eq!(state.session_json()["explore_route"], "live");
+
+        let map_req: ModeSwitchRequest =
+            serde_json::from_value(json!({"mode": "explore", "map_name": "office"})).unwrap();
+        let mapped = state.mode_controller.switch(&state, map_req).await.unwrap();
+        assert_eq!(mapped["explore_route"], "map");
+        assert_eq!(state.snapshot_json()["mode"]["explore_route"], "map");
+        assert_eq!(state.session_json()["explore_route"], "map");
+        assert_eq!(state.telemetry.read().exploration.route, "map");
+        assert_eq!(state.telemetry.read().exploration.map_id, "office");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // Startup snapshot recovery mirrors Python _recover_live_mode precedence.

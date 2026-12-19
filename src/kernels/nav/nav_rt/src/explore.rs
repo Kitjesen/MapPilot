@@ -6,7 +6,8 @@ use std::fs;
 use std::path::Path;
 
 use lingtu_explore_core_rs::{
-    ExploreMapIdentity, GridView, LtExplorePose2D, CELL_FREE, CELL_OCCUPIED, CELL_UNKNOWN,
+    ExploreMapIdentity, GridView, LtExplorePose2D, SurfaceNode3D, CELL_FREE, CELL_OCCUPIED,
+    CELL_UNKNOWN,
 };
 use lingtu_map_core_rs::grids::decode_occupancy_npz;
 use lingtu_zenoh_bus::generated::{enums, messages as msg};
@@ -168,6 +169,7 @@ pub struct Rigid2D {
 #[derive(Clone, Debug)]
 pub struct ExplorationSnapshot {
     pub grid: OwnedGrid2D,
+    pub surfaces: Vec<SurfaceNode3D>,
     pub identity: ExploreMapIdentity,
     pub stamp_s: f64,
 }
@@ -366,15 +368,31 @@ pub fn parse_exploration_snapshot(
             _ => return Err("snapshot_not_trinary"),
         }
     }
+    let max_surfaces = cfg.max_grid_cells.min(raw.surfaces.len());
+    let mut surfaces = Vec::with_capacity(max_surfaces);
+    let wi = raw.info.width as i32;
+    let hi = raw.info.height as i32;
+    for s in raw.surfaces.iter().take(max_surfaces) {
+        if s.row >= 0 && s.row < hi && s.col >= 0 && s.col < wi && s.z_m.is_finite() {
+            surfaces.push(SurfaceNode3D {
+                row: s.row,
+                col: s.col,
+                z_m: s.z_m,
+                terrain_cost: s.terrain_cost,
+                flags: s.flags,
+            });
+        }
+    }
     Ok(ExplorationSnapshot {
         grid: OwnedGrid2D {
-            width: raw.info.width as i32,
-            height: raw.info.height as i32,
+            width: wi,
+            height: hi,
             resolution: raw.info.resolution as f64,
             origin_x: raw.info.origin.position.x,
             origin_y: raw.info.origin.position.y,
             cells,
         },
+        surfaces,
         identity,
         stamp_s,
     })

@@ -43,7 +43,10 @@ pub async fn get_readiness(State(state): State<Arc<GatewayState>>) -> Response {
     let mode = state.mode_controller.current_status();
     let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
     let odom_fresh = tel.odom.is_fresh(freshness);
-    let nav_fresh = tel.nav.updated_at.is_some_and(|t| t.elapsed() <= freshness);
+    let nav_fresh = tel
+        .nav
+        .nav_state_updated_at
+        .is_some_and(|t| t.elapsed() <= freshness);
     let estop = tel.safety.estop_latched;
     let ready = !state.is_shutting_down() && !estop && !mode.switching;
     let motion_ready = ready && (!state.backend.is_live_zenoh() || (odom_fresh && nav_fresh));
@@ -90,10 +93,15 @@ pub async fn get_metrics(State(state): State<Arc<GatewayState>>) -> Response {
 }
 
 pub async fn get_app_bootstrap(State(state): State<Arc<GatewayState>>) -> Response {
-    let robot_model = if state.config.robot_model.is_empty() {
+    let resolved_model = if !state.config.robot_model.is_empty() {
+        state.config.robot_model.clone()
+    } else {
+        state.telemetry.read().joints.robot_model.clone()
+    };
+    let robot_model = if resolved_model.is_empty() {
         serde_json::Value::Null
     } else {
-        json!(state.config.robot_model)
+        json!(resolved_model)
     };
     json_response(
         StatusCode::OK,
@@ -225,7 +233,7 @@ pub async fn get_services_status(State(state): State<Arc<GatewayState>>) -> Resp
         json!({
             "gateway": {"running": true, "runtime": "rust", "uptime_s": state.uptime_s()},
             "zenoh": {"connected": state.backend.is_live_zenoh()},
-            "navd": {"fresh": tel.nav.updated_at.is_some_and(|t| t.elapsed() <= freshness)},
+            "navd": {"fresh": tel.nav.nav_state_updated_at.is_some_and(|t| t.elapsed() <= freshness)},
             "slamd": {"fresh": tel.odom.is_fresh(freshness), "state": tel.localization.state},
             "mapd": {"running": tel.map_runtime.running, "live": tel.map_runtime.live},
             "driver": {"connected": tel.safety.driver_connected, "ready": tel.safety.driver_ready},

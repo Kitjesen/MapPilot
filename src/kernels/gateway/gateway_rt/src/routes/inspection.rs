@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::http_util::{
-    error_response, header_client_id, is_safe_id, json_response, parse_query_map,
+    caller_client_id, error_response, is_safe_id, json_response, parse_query_map,
     run_blocking_result, unix_now_s, HttpErr, JsonBody, OptionalJsonBody,
 };
 use crate::routes::navigation::resolve_goal_z;
@@ -104,6 +104,8 @@ pub struct InspectionTaskStartInput {
     pub request_id: Option<String>,
     #[serde(default)]
     pub task_id: Option<String>,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -112,6 +114,8 @@ pub struct InspectionTaskControlInput {
     pub reason: Option<String>,
     #[serde(default)]
     pub request_id: Option<String>,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +194,16 @@ fn resolve_active_map_blocking(hint: Option<String>, maps_dir: &Path) -> Option<
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| is_safe_id(s))
+}
+
+fn resolve_map_content_epoch_blocking(maps_dir: &Path, map_id: &str) -> i64 {
+    let meta_path = maps_dir.join(map_id).join("metadata.json");
+    fs::read_to_string(meta_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("content_epoch").and_then(Value::as_i64))
+        .filter(|&e| e > 0)
+        .unwrap_or(1)
 }
 
 fn normalize_route_json(route: &Route) -> Value {
@@ -618,7 +632,16 @@ async fn upsert_route_inner(
                 format!("Point '{pid}' coordinates must be finite"),
             );
         }
-        let z_m = resolve_goal_z(&state, pt.z);
+        let z_m = match resolve_goal_z(&state, pt.z) {
+            Ok(v) => v,
+            Err(code) => {
+                return error_response(
+                    StatusCode::CONFLICT,
+                    code,
+                    "Map localization transform is not ready for 2D inspection waypoint",
+                );
+            }
+        };
         points.push(Point {
             id: pid.into_bytes(),
             frame_id: if pt.frame_id.trim().is_empty() {
@@ -649,7 +672,7 @@ async fn upsert_route_inner(
     let maps_dir = state.config.maps_dir.clone();
     let dir = state.config.inspection_dir.clone();
     let req_rev = input.revision;
-    let map_epoch = input.map_content_epoch.max(1);
+    let req_map_epoch = input.map_content_epoch;
     let loop_count = input.loop_count;
     let loop_interval_s = input.loop_interval_s;
     let max_retries = input.max_retries;
@@ -664,6 +687,11 @@ async fn upsert_route_inner(
                     "map_id is required when no active map is selected".to_owned(),
                 )
             })?;
+        let map_epoch = if req_map_epoch > 0 {
+            req_map_epoch
+        } else {
+            resolve_map_content_epoch_blocking(&maps_dir, &map_id)
+        };
         let store = Store::new(dir);
         let existing = store.get(map_id.as_bytes(), route_id.as_bytes());
         let revision = if req_rev == 0 {
@@ -1066,7 +1094,7 @@ pub async fn post_inspection_task(
     headers: HeaderMap,
     JsonBody(req): JsonBody<InspectionTaskStartInput>,
 ) -> Response {
-    let caller = header_client_id(&headers);
+    let caller = caller_client_id(req.client_id.as_deref(), &headers);
     if let Err(resp) = state.check_control_lease(caller) {
         return resp;
     }
@@ -1490,7 +1518,7 @@ pub async fn post_inspection_task_resume(
     AxumPath(task_id): AxumPath<String>,
     OptionalJsonBody(req): OptionalJsonBody<InspectionTaskControlInput>,
 ) -> Response {
-    let caller = header_client_id(&headers);
+    let caller = caller_client_id(req.client_id.as_deref(), &headers);
     if let Err(resp) = state.check_control_lease(caller) {
         return resp;
     }

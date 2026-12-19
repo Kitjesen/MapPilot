@@ -517,6 +517,45 @@ where
     status
 }
 
+// Resolve the robot's cell, bridging up to 1.0 m when the exact body footprint falls
+// inside a LiDAR under-belly blind spot or 2D obstacle-inflation rim.
+fn resolve_robot_free_cell(grid: &GridView<'_>, robot: LtExplorePose2D) -> Option<LtExploreCell> {
+    let origin = world_to_cell(grid, robot.x, robot.y)?;
+    if grid.is_free(origin.row, origin.col) {
+        return Some(origin);
+    }
+    let max_cells = (1.0 / grid.resolution).ceil().clamp(1.0, 8.0) as i32;
+    let max_d2 = max_cells * max_cells;
+    let mut best: Option<(i32, LtExploreCell)> = None;
+    for dr in -max_cells..=max_cells {
+        let nr = origin.row + dr;
+        if nr < 0 || nr >= grid.height {
+            continue;
+        }
+        for dc in -max_cells..=max_cells {
+            let d2 = dr * dr + dc * dc;
+            if d2 == 0 || d2 > max_d2 {
+                continue;
+            }
+            let nc = origin.col + dc;
+            if nc < 0 || nc >= grid.width || !grid.is_free(nr, nc) {
+                continue;
+            }
+            let cand = LtExploreCell { row: nr, col: nc };
+            let better = match best {
+                None => true,
+                Some((bd2, bc)) => {
+                    d2 < bd2 || (d2 == bd2 && (cand.row, cand.col) < (bc.row, bc.col))
+                }
+            };
+            if better {
+                best = Some((d2, cand));
+            }
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
 pub fn analyze_frontiers<F>(
     grid: &GridView<'_>,
     robot: LtExplorePose2D,
@@ -533,14 +572,10 @@ where
         result.reason = "missing_grid";
         return result;
     }
-    let Some(robot_cell) = world_to_cell(grid, robot.x, robot.y) else {
+    let Some(robot_cell) = resolve_robot_free_cell(grid, robot) else {
         result.reason = "robot_not_in_free_space";
         return result;
     };
-    if !grid.is_free(robot_cell.row, robot_cell.col) {
-        result.reason = "robot_not_in_free_space";
-        return result;
-    }
     result.robot_cell = robot_cell;
 
     let w = grid.width as usize;
@@ -737,7 +772,7 @@ impl FrontierCache {
             self.analysis.clusters.clear();
             return &self.analysis;
         }
-        let Some(robot_cell) = world_to_cell(grid, robot.x, robot.y) else {
+        let Some(robot_cell) = resolve_robot_free_cell(grid, robot) else {
             self.valid = false;
             self.analysis.valid = false;
             self.analysis.resource_limited = false;
@@ -747,16 +782,6 @@ impl FrontierCache {
             self.analysis.clusters.clear();
             return &self.analysis;
         };
-        if !grid.is_free(robot_cell.row, robot_cell.col) {
-            self.valid = false;
-            self.analysis.valid = false;
-            self.analysis.resource_limited = false;
-            self.analysis.reason = "robot_not_in_free_space";
-            self.analysis.reachable_free_cells = 0;
-            self.analysis.frontier_cells = 0;
-            self.analysis.clusters.clear();
-            return &self.analysis;
-        }
 
         let cell_count = grid.cells.len();
         let params_match = self.valid
