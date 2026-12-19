@@ -41,6 +41,7 @@ def planner(
     fast_vision_url: str = "",
     vla_policy_url: str = "",
     agent_timeout_sec: float = 120.0,
+    scout_enabled: bool | None = None,
     **config,
 ) -> HostBuilder:
     """Build visual following with optional semantic goal resolution."""
@@ -96,6 +97,7 @@ def planner(
                 persist_scene_memory=bool(config.get("persist_scene_memory", True)),
                 product_session_id=str(config.get("product_session_id", "")),
             )
+            eff_scout = bool(enable_semantic_planning) if scout_enabled is None else bool(scout_enabled)
             bp.merge(conversation(
                 llm,
                 llm_model=llm_model,
@@ -103,6 +105,7 @@ def planner(
                 llm_api_key_env=llm_api_key_env,
                 llm_timeout_sec=llm_timeout_sec,
                 agent_timeout_sec=agent_timeout_sec,
+                scout_enabled=eff_scout,
             ))
         except ImportError as e:
             logger.warning("Semantic planner not available: %s", e)

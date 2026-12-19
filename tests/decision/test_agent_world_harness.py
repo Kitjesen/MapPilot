@@ -407,3 +407,156 @@ def test_agent_auto_world_context_dedup_and_modifiers(monkeypatch):
     finally:
         agent.stop()
 
+
+# Attaching verification with depth or replayed identical regions on same (ts, sequence) does not inflate visits, ECROM weights, or surprise.
+def test_verify_only_no_ecrom_bump() -> None:
+    from decision.semantic_navigation.scene_memory import FrameObject, OnlineSceneMemory
+
+    mem = OnlineSceneMemory()
+    mem.bind_context(("b1", "map-v", 1))
+    bgr = np.full((240, 320, 3), 120, dtype=np.uint8)
+    depth = np.full((240, 320), 2.0, dtype=np.float32)
+    k = np.array([[260.0, 0.0, 160.0], [0.0, 260.0, 120.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    cam_t = _cam_matrix(1.0, 1.0, 0.87)
+    desk_reg = FrameObject(ObjectTarget("d1", "desk", (2.0, 1.0, 0.7)), 0.9, (40, 40, 180, 200), site="site_desk_v")
+    mem.record_snapshot(
+        bgr, 1.0, 1.0, 0.0, 0.0, labels=("desk",), ts=50.0, sequence=7,
+        objects=(desk_reg.target,), regions=(desk_reg,), changed=True,
+    )
+    zone_id = mem._last_zone_id
+    obs_before = mem.zone_prevalence(zone_id, "desk", now_ts=50.0)["observed_weight"]
+    visits_before = mem._places._nodes[zone_id].visits
+    ev_before = len(mem.query_events())
+
+    replay_reg = FrameObject(ObjectTarget("d1", "desk", (2.0, 1.0, 0.7)), 0.9, (40, 40, 180, 200), site="site_desk_v")
+    mem.record_snapshot(
+        bgr,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        labels=("desk",),
+        ts=50.0,
+        sequence=7,
+        objects=(replay_reg.target,),
+        regions=(replay_reg,),
+        verification={"verified": True, "label": "desk"},
+        depth=depth,
+        K=k,
+        cam_to_world=cam_t,
+    )
+    obs_after = mem.zone_prevalence(zone_id, "desk", now_ts=50.0)["observed_weight"]
+    assert obs_after == pytest.approx(obs_before)
+    assert mem._places._nodes[zone_id].visits == visits_before
+    assert len(mem.query_events()) == ev_before
+    assert mem._splats.has_site("site_desk_v")
+    assert mem.snapshots[-1].verification == {"verified": True, "label": "desk"}
+
+
+# Live Scout markers ground point_to_navigate(marker=...) with distortion and reject stale markers.
+def test_point_to_navigate_marker_live(monkeypatch):
+    from decision.tasks.world_tools import WORLD_INTERFACE_TOOLS
+
+    monkeypatch.setattr(AgentPlannerModule, "_init_llm", lambda self: None)
+    ptn_tool = next(t for t in WORLD_INTERFACE_TOOLS if t["function"]["name"] == "point_to_navigate")
+    ptn_schema = ptn_tool["function"]["parameters"]
+    assert "marker" in ptn_schema["properties"] and ptn_schema.get("required", []) == []
+
+    planner = AgentPlannerModule(allow_live_mapless=True, llm_backend="mock", scout_enabled=True)
+    planner.setup()
+    nav_calls: list[dict] = []
+    try:
+        planner.navigation_state._deliver(NavigationState(boot_id="b", map_id="m", sequence=1))
+        planner.robot_pose._deliver(
+            PoseStamped(pose=Pose(Vector3(0.0, 0.0, 0.0), Quaternion(0.0, 0.0, 0.0, 1.0)), ts=100.0)
+        )
+        k = np.array([[130.0, 0.0, 79.5], [0.0, 130.0, 59.5], [0.0, 0.0, 1.0]], dtype=np.float64)
+        depth = np.full((120, 160), 0.7, dtype=np.float32)
+        depth[30:95, 100:150] = 8.0
+        bgr = np.zeros((120, 160, 3), dtype=np.uint8)
+        cam_t = _cam_matrix(0.0, 0.0, 0.6)
+        planner._camera_distortion = np.array([0.02, -0.01, 0.0, 0.0], dtype=np.float64)
+        pkt = planner.step_scout(bgr, depth, k, cam_t, ts=100.0)
+        assert pkt is not None and len(pkt.markers) >= 1
+        shown_m1 = planner._scout.resolve_marker(1)
+        assert shown_m1 is not None
+
+        def _nav_fn(**kw):
+            nav_calls.append(kw)
+            return json.dumps({"ok": True})
+
+        handlers = planner._world_tools.handlers(SimpleNamespace(), navigate_fn=_nav_fn)
+        miss = json.loads(asyncio.run(handlers["point_to_navigate"]()))
+        assert miss == {"ok": False, "error": "missing_marker_or_pixel"}
+
+        bad = json.loads(asyncio.run(handlers["point_to_navigate"](marker=99)))
+        assert bad == {"ok": False, "error": "stale_scout_marker"}
+
+        ok_res = json.loads(asyncio.run(handlers["point_to_navigate"](marker=1, reason="clear_branch")))
+        assert ok_res["ok"] is True and ok_res["marker"] == 1 and "bearing_deg" in ok_res
+        assert ok_res["goal_xy"] == shown_m1["goal_xy"]
+        assert len(nav_calls) == 1
+        assert nav_calls[0]["x"] == pytest.approx(shown_m1["goal_xy"][0])
+        assert nav_calls[0]["y"] == pytest.approx(shown_m1["goal_xy"][1])
+
+        saved_last = planner._scout.last_markers
+        planner._scout.last_markers = [{"marker": 1, "u": 120, "v": 60}]
+        no_goal = json.loads(asyncio.run(handlers["point_to_navigate"](marker=1)))
+        assert no_goal == {"ok": False, "error": "stale_scout_marker"}
+        planner._scout.last_markers = saved_last
+
+        planner._observation_ts = 108.0
+        planner._depth_rx_mono = time.monotonic()
+        stale = json.loads(asyncio.run(handlers["point_to_navigate"](marker=1)))
+        assert stale == {"ok": False, "error": "stale_scout_marker"}
+    finally:
+        planner.stop()
+
+
+# Marker and pixel point_to_navigate dispatch walkable floor goal_z while respecting caller standoff_m.
+def test_marker_floor_z_and_standoff(monkeypatch):
+    monkeypatch.setattr(AgentPlannerModule, "_init_llm", lambda self: None)
+    planner = AgentPlannerModule(allow_live_mapless=True, llm_backend="mock", scout_enabled=True)
+    planner.setup()
+    nav_calls: list[dict] = []
+    try:
+        planner.navigation_state._deliver(NavigationState(boot_id="b", map_id="m", sequence=1))
+        planner.robot_pose._deliver(
+            PoseStamped(pose=Pose(Vector3(0.0, 0.0, 0.0), Quaternion(0.0, 0.0, 0.0, 1.0)), ts=100.0)
+        )
+        k = np.array([[130.0, 0.0, 79.5], [0.0, 130.0, 59.5], [0.0, 0.0, 1.0]], dtype=np.float64)
+        depth = np.full((120, 160), 0.7, dtype=np.float32)
+        depth[30:95, 100:150] = 4.0
+        bgr = np.zeros((120, 160, 3), dtype=np.uint8)
+        pitch = -0.22
+        cp, sp = math.cos(pitch), math.sin(pitch)
+        cam_tilt = _cam_matrix(0.0, 0.0, 0.6) @ np.array(
+            [[1.0, 0.0, 0.0, 0.0], [0.0, cp, -sp, 0.0], [0.0, sp, cp, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        planner.step_scout(bgr, depth, k, cam_tilt, ts=100.0)
+
+        def _nav_fn(**kw):
+            nav_calls.append(kw)
+            return json.dumps({"ok": True})
+
+        handlers = planner._world_tools.handlers(SimpleNamespace(), navigate_fn=_nav_fn)
+        r_near = json.loads(asyncio.run(handlers["point_to_navigate"](marker=1, standoff_m=0.5)))
+        r_far = json.loads(asyncio.run(handlers["point_to_navigate"](marker=1, standoff_m=1.5)))
+        assert r_near["ok"] is True and r_far["ok"] is True
+        assert r_near["goal_z"] == 0.0 and nav_calls[0]["z"] == 0.0
+        assert r_near["hit_xyz"][2] < -0.2
+        assert r_near["goal_xy"][0] > r_far["goal_xy"][0] + 0.8
+
+        # Pixel mode also dispatches walkable robot floor z rather than ray hit z.
+        r_px = json.loads(asyncio.run(handlers["point_to_navigate"](120, 70)))
+        assert r_px["ok"] is True and r_px["goal_z"] == 0.0 and nav_calls[2]["z"] == 0.0
+
+        # Mock markers lacking ray geometry reject custom standoff_m mismatches cleanly.
+        planner._scout.last_markers = [{"marker": 1, "u": 120, "v": 60, "goal_xy": [2.5, 0.0], "goal_z": 0.0, "goal_yaw": 0.0}]
+        bad_st = json.loads(asyncio.run(handlers["point_to_navigate"](marker=1, standoff_m=1.5)))
+        assert bad_st == {"ok": False, "error": "stale_scout_marker"}
+    finally:
+        planner.stop()
+
+

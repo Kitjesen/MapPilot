@@ -58,6 +58,12 @@ class _OrderSyncClient:
                 "current_waypoint_label": self.sent_payloads[0]["label"],
                 "waypoints": list(self.sent_payloads),
             }
+        self.status_payload = {
+            "mission": {
+                "task_id": "wp-sync-1",
+                "state": "EXECUTING",
+            }
+        }
         return SimpleNamespace(
             accepted=True,
             task_id="wp-sync-1",

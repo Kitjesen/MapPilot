@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import uuid
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -143,14 +144,17 @@ class SurpriseEventGate:
         surprise_threshold: float = 1.65,
         cooldown_s: float = 4.0,
         max_events: int = 256,
+        max_baselines: int = 512,
         emit_first_visit: bool = False,
     ) -> None:
         self._threshold = max(0.3, float(surprise_threshold))
         self._cooldown_s = max(0.0, float(cooldown_s))
         self._max_events = max(16, int(max_events))
+        self._max_baselines = max(16, int(max_baselines))
         self._emit_first_visit = bool(emit_first_visit)
-        self._baselines: dict[str, _PlaceBaseline] = {}
+        self._baselines: OrderedDict[str, _PlaceBaseline] = OrderedDict()
         self._events: list[EpisodicEvent] = []
+        self._event_ts_by_place: dict[str, float] = {}
         self._score_history: list[float] = []
         self._last_feat: np.ndarray | None = None
         self._last_labels: set[str] = set()
@@ -158,9 +162,63 @@ class SurpriseEventGate:
     def clear(self) -> None:
         self._baselines.clear()
         self._events.clear()
+        self._event_ts_by_place.clear()
         self._score_history.clear()
         self._last_feat = None
         self._last_labels.clear()
+
+    def warm_baseline(
+        self,
+        place_id: str,
+        room_label: str = "unknown",
+        *,
+        bgr: np.ndarray | None = None,
+        depth: np.ndarray | None = None,
+        embedding: np.ndarray | None = None,
+        labels: Sequence[str] = (),
+        visits: int = 1,
+        last_event_ts: float | None = None,
+    ) -> None:
+        """Warm per-place baseline from persisted memory without emitting events."""
+        pid = str(place_id or room_label or "global").strip() or "global"
+        clean_labels = sorted({str(lbl).strip().lower() for lbl in labels if str(lbl).strip()})
+        if embedding is not None:
+            feat = np.asarray(embedding, dtype=np.float32).ravel()
+            nrm = float(np.linalg.norm(feat))
+            if nrm > 1e-8:
+                feat = feat / nrm
+            var = np.full_like(feat, 0.02, dtype=np.float32)
+        elif bgr is not None:
+            feat = frame_descriptor(bgr, depth)
+            var = np.full_like(feat, 0.02, dtype=np.float32)
+        else:
+            # Empty placeholder lets first revisit latch visual feature while retaining semantic prior.
+            feat = np.empty(0, dtype=np.float32)
+            var = np.empty(0, dtype=np.float32)
+
+        eff_last_ts = float(last_event_ts) if last_event_ts is not None else self._event_ts_by_place.get(pid, -1e18)
+        prev = self._baselines.get(pid)
+        if prev is not None:
+            if feat.size > 0 and prev.mean.size == 0:
+                prev.mean = feat.copy()
+                prev.var = var.copy()
+            for lbl in clean_labels:
+                prev.label_probs.setdefault(lbl, 0.9)
+            prev.count = max(prev.count, max(1, int(visits)))
+            prev.last_event_ts = max(prev.last_event_ts, eff_last_ts)
+            self._baselines.move_to_end(pid)
+            return
+
+        self._baselines[pid] = _PlaceBaseline(
+            mean=feat.copy(),
+            var=var.copy(),
+            count=max(1, int(visits)),
+            label_probs={lbl: 0.9 for lbl in clean_labels},
+            last_event_ts=eff_last_ts,
+        )
+        self._baselines.move_to_end(pid)
+        while len(self._baselines) > self._max_baselines:
+            self._baselines.popitem(last=False)
 
     def evaluate(
         self,
@@ -198,8 +256,11 @@ class SurpriseEventGate:
                 var=np.full_like(feat, 0.02, dtype=np.float32),
                 count=1,
                 label_probs={lbl: 1.0 for lbl in clean_labels},
-                last_event_ts=-1e18,
+                last_event_ts=self._event_ts_by_place.get(pid, -1e18),
             )
+            self._baselines.move_to_end(pid)
+            while len(self._baselines) > self._max_baselines:
+                self._baselines.popitem(last=False)
             ev_out: EpisodicEvent | None = None
             score_out = 0.0
             if self._emit_first_visit:
@@ -232,6 +293,8 @@ class SurpriseEventGate:
             self._last_labels = set(clean_labels)
             return score_out, ev_out
 
+        self._baselines.move_to_end(pid)
+
         # Match feature dim if caller switches descriptor provider cleanly.
         if base.mean.shape != feat.shape:
             base.mean = feat.copy()
@@ -255,15 +318,16 @@ class SurpriseEventGate:
         self._score_history.append(raw_score)
         del self._score_history[:-64]
 
-        # Update online Welford-style exponential baseline AFTER computing causal surprise.
+        # Damp baseline adaptation during high-surprise frames so one anomaly does not erase memory.
         alpha = max(0.08, 1.0 / min(base.count + 1, 12))
-        base.mean = (1.0 - alpha) * base.mean + alpha * feat
-        base.var = np.clip((1.0 - alpha) * base.var + alpha * (diff * diff), 1e-3, 0.5)
+        eff_alpha = alpha * 0.20 if raw_score >= self._threshold else alpha
+        base.mean = (1.0 - eff_alpha) * base.mean + eff_alpha * feat
+        base.var = np.clip((1.0 - eff_alpha) * base.var + eff_alpha * (diff * diff), 1e-3, 0.5)
         base.count += 1
         all_lbls = set(base.label_probs) | cur_set
         for lbl in all_lbls:
             obs = 1.0 if lbl in cur_set else 0.0
-            base.label_probs[lbl] = (1.0 - alpha) * base.label_probs.get(lbl, 0.0) + alpha * obs
+            base.label_probs[lbl] = (1.0 - eff_alpha) * base.label_probs.get(lbl, 0.0) + eff_alpha * obs
             if base.label_probs[lbl] < 0.02 and lbl not in cur_set:
                 base.label_probs.pop(lbl, None)
 
@@ -360,11 +424,20 @@ class SurpriseEventGate:
 
     def load_rows(self, rows: Sequence[Mapping[str, Any]]) -> None:
         self._events.clear()
+        self._event_ts_by_place.clear()
         for row in rows:
             try:
-                self._events.append(EpisodicEvent.from_row(row))
+                ev = EpisodicEvent.from_row(row)
+                self._events.append(ev)
+                prev_ts = self._event_ts_by_place.get(ev.place_id, -1e18)
+                if ev.ts > prev_ts:
+                    self._event_ts_by_place[ev.place_id] = ev.ts
             except (KeyError, TypeError, ValueError, json.JSONDecodeError):
                 continue
+        for pid, ev_ts in self._event_ts_by_place.items():
+            base = self._baselines.get(pid)
+            if base is not None:
+                base.last_event_ts = max(base.last_event_ts, ev_ts)
         self._events.sort(key=lambda e: e.ts)
         if len(self._events) > self._max_events:
             del self._events[: -self._max_events]

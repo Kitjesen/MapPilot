@@ -358,6 +358,26 @@ class SemanticPlaceForest:
             return min(rooms, key=lambda pair: pair[0])[1]
         return None
 
+    def nearest_place(self, x: float, y: float, *, max_dist_m: float = 5.0) -> PlaceNode | None:
+        """Return nearest spot or room within max_dist_m, preferring level-1 zones beyond spot radius."""
+        direct = self.place_at(x, y)
+        if direct is not None:
+            return direct
+        limit = max(0.0, float(max_dist_m))
+        best_room: tuple[float, PlaceNode] | None = None
+        best_spot: tuple[float, PlaceNode] | None = None
+        for node in self._nodes.values():
+            d = math.hypot(node.center_xy[0] - float(x), node.center_xy[1] - float(y))
+            if d > limit:
+                continue
+            if node.level == 1 and (best_room is None or d < best_room[0]):
+                best_room = (d, node)
+            elif node.level == 2 and (best_spot is None or d < best_spot[0]):
+                best_spot = (d, node)
+        if best_room is not None:
+            return best_room[1]
+        return best_spot[1] if best_spot is not None else None
+
     def query(
         self,
         text: str = "",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,10 +22,11 @@ class _SplatCloud:
 class LocalSplatMemory:
     """Bounded per-site colored 3D surfel cache supporting fast CPU novel-view rendering."""
 
-    def __init__(self, *, voxel_m: float = 0.025, max_surfels: int = 6000) -> None:
+    def __init__(self, *, voxel_m: float = 0.025, max_surfels: int = 6000, max_sites: int = 128) -> None:
         self._voxel_m = max(0.005, float(voxel_m))
         self._max_surfels = max(256, int(max_surfels))
-        self._sites: dict[str, _SplatCloud] = {}
+        self._max_sites = max(1, int(max_sites))
+        self._sites: OrderedDict[str, _SplatCloud] = OrderedDict()
 
     def clear(self) -> None:
         self._sites.clear()
@@ -57,6 +59,7 @@ class LocalSplatMemory:
         bbox_px: tuple[int, int, int, int] | None = None,
         stride: int = 3,
         max_depth_m: float = 6.0,
+        D: np.ndarray | Any | None = None,
     ) -> int:
         """Unproject RGB-D pixels into world colored surfels and voxel-fuse into ``site``."""
         key = str(site or "").strip()
@@ -69,7 +72,7 @@ class LocalSplatMemory:
 
         k_arr = np.asarray(K, dtype=np.float64)
         T = np.asarray(cam_to_world, dtype=np.float64)
-        if k_arr.shape != (3, 3) or T.shape != (4, 4):
+        if k_arr.shape != (3, 3) or T.shape != (4, 4) or not (np.isfinite(k_arr).all() and np.isfinite(T).all()):
             return 0
         fx, fy = float(k_arr[0, 0]), float(k_arr[1, 1])
         cx, cy = float(k_arr[0, 2]), float(k_arr[1, 2])
@@ -98,8 +101,19 @@ class LocalSplatMemory:
         u_v = uu[valid].astype(np.float64)
         v_v = vv[valid].astype(np.float64)
         z_v = z_vals[valid]
-        x_c = ((u_v - cx) / fx) * z_v
-        y_c = ((v_v - cy) / fy) * z_v
+        if D is not None:
+            d_arr = np.asarray(D, dtype=np.float64).ravel()
+            if d_arr.size in (4, 5, 8, 12, 14) and np.isfinite(d_arr).all() and np.any(np.abs(d_arr) > 1e-8):
+                pts_2d = np.stack([u_v, v_v], axis=1).reshape(-1, 1, 2)
+                norm_xy = cv2.undistortPoints(pts_2d, k_arr, d_arr).reshape(-1, 2)
+                x_c = norm_xy[:, 0] * z_v
+                y_c = norm_xy[:, 1] * z_v
+            else:
+                x_c = ((u_v - cx) / fx) * z_v
+                y_c = ((v_v - cy) / fy) * z_v
+        else:
+            x_c = ((u_v - cx) / fx) * z_v
+            y_c = ((v_v - cy) / fy) * z_v
         pts_c = np.stack([x_c, y_c, z_v], axis=1)
         pts_w = (pts_c @ T[:3, :3].T + T[:3, 3]).astype(np.float32)
         cols = np.asarray(bgr[vv[valid], uu[valid]], dtype=np.uint8)
@@ -113,6 +127,9 @@ class LocalSplatMemory:
 
         merged_xyz, merged_bgr, merged_w = self._voxel_merge(pts_w, cols, wts)
         self._sites[key] = _SplatCloud(merged_xyz, merged_bgr, merged_w)
+        self._sites.move_to_end(key)
+        while len(self._sites) > self._max_sites:
+            self._sites.popitem(last=False)
         return int(merged_xyz.shape[0])
 
     def _voxel_merge(
@@ -158,6 +175,7 @@ class LocalSplatMemory:
         cloud = self._sites.get(key)
         if cloud is None or cloud.xyz.shape[0] == 0:
             return None, {"ok": False, "error": "site_splats_unavailable", "site": key}
+        self._sites.move_to_end(key)
 
         w, h = max(64, int(size[0])), max(64, int(size[1]))
         center = (

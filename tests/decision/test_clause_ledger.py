@@ -257,3 +257,17 @@ def test_agent_ledger_integration(monkeypatch):
         assert any("contradicted" in msg for msg in refusal_seen)
     finally:
         agent.stop()
+
+
+# Explicit EN/CN comma/and action clauses split cleanly without breaking adjective lists.
+def test_split_action_clauses_cn_en() -> None:
+    from decision.semantic_navigation.clause_ledger import split_route_clauses
+
+    en = split_route_clauses("walk down the hallway, turn left at the doorway, and find the red, wooden chair")
+    assert en == ["walk down the hallway", "turn left at the doorway", "find the red, wooden chair"]
+
+    cn = split_route_clauses("进入走廊，左转走到尽头，找到桌旁的椅子")
+    assert cn == ["进入走廊", "左转走到尽头", "找到桌旁的椅子"]
+
+    adj = split_route_clauses("find the large, red, wooden chair")
+    assert adj == ["find the large, red, wooden chair"]

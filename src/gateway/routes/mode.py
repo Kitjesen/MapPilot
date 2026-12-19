@@ -95,6 +95,19 @@ def _stop_gateway_visual_servo(gw: Any, reason: str) -> None:
         cancel_fn(reason)
 
 
+def _reset_modules_for_map_clear(gw: Any, reason: str) -> None:
+    modules = getattr(gw, "_all_modules", None)
+    if not isinstance(modules, Mapping):
+        return
+    for module in tuple(modules.values()):
+        reset_fn = getattr(module, "reset_for_map_clear", None)
+        if callable(reset_fn):
+            try:
+                reset_fn(reason)
+            except Exception:
+                logger.debug("Module map-clear reset skipped", exc_info=True)
+
+
 def _mode_payload(controller: Any, state: ModeState, gw: Any | None = None) -> dict[str, Any]:
     commands_available = getattr(controller, "commands_available", None)
     available = bool(commands_available()) if callable(commands_available) else True
@@ -338,6 +351,7 @@ def ensure_mode_controller(gw: Any) -> RuntimeModeController:
             explore_stop=lambda reason: _stop_gateway_exploration(gw, reason),
             visual_servo_stop=lambda reason: _stop_gateway_visual_servo(gw, reason),
             on_mode_changed=lambda state: _broadcast_mode_change(gw, state),
+            on_map_cleared=lambda reason: _reset_modules_for_map_clear(gw, reason),
         )
         gw._mode_controller = controller
         return controller

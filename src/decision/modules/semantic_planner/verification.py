@@ -141,7 +141,7 @@ class _VerificationMixin(_GroundingMixin):
             return
         now_mono = _pkg().time.monotonic()
         tx, ty, _ = state.target.position
-        poses = state.viewpoints or [self._robot_pos]
+        poses = state.viewpoints or ([self._robot_pos] if self._robot_pos is not None else ())
         for vp in poses:
             az = math.atan2(float(vp[1]) - float(ty), float(vp[0]) - float(tx))
             self._visual_demoted_targets.append((state.target.position, az, now_mono + 25.0))
@@ -255,7 +255,11 @@ class _VerificationMixin(_GroundingMixin):
             try:
                 result = self._goal_resolver.fast_resolve(
                     state.instruction, _json.dumps(grounding),
-                    robot_position=dict(zip(("x", "y", "z"), map(float, self._robot_pos))),
+                    robot_position=(
+                        dict(zip(("x", "y", "z"), map(float, self._robot_pos)))
+                        if self._robot_pos is not None
+                        else None
+                    ),
                     excluded_object_ids=excluded,
                 )
             except Exception:
@@ -411,10 +415,17 @@ class _VerificationMixin(_GroundingMixin):
                     bgr = image.to_bgr().data.copy()
                     snap = None
                     if self._visual_search:
+                        obs_for_snap = (
+                            self._latest_observation
+                            if (self._latest_observation is not None
+                                and float(self._latest_observation.source_ts) == float(obj.ts))
+                            else None
+                        )
                         snap = self._scene_memory.record_snapshot(
                             bgr, robot.x, robot.y, robot.z, robot.yaw,
                             ts=obj.ts, sequence=self._latest_observation_sequence,
                             verification={"task_id": state.task_id, "target": state.target.label},
+                            **self._snapshot_rgbd_kwargs(obs_for_snap, None, bgr.shape[:2]),
                         )
                     live_site = ""
                     if snap is not None and snap.regions:
@@ -893,20 +904,10 @@ class _VerificationMixin(_GroundingMixin):
             self._scene_memory.reset()
         self._scene_memory.bind_context(context)
         if changed:
-            self._observation_boundary = None
-            self._latest_observation_source_ts = 0.0
-            self._begin_symbolic_llm_instruction_epoch()
-            self._current_instruction = ""
-            self._current_goal_pose = None
-            self._latest_sg = None
-            self._current_scene_graph = None
-            self._current_robot_pose = None
-            self._last_goal_publish_signature = None
-            self._last_published_goal_pose = None
-            self._cancel_owned_goals("semantic_navigation_context_changed")
-            self._stop_visual_handoff()
-            self._active_goal = None
-            self.planner_status.publish("NAVIGATION_CONTEXT_CHANGED")
+            self._clear_context_state(
+                reason="semantic_navigation_context_changed",
+                reset_scene_memory=False,
+            )
             return
         state = str(status.to_dict().get("lifecycle_state_name") or "")
         task = self._active_goal
@@ -917,6 +918,44 @@ class _VerificationMixin(_GroundingMixin):
 
         with self._lera_lock:
             self._last_nav_state = state
+
+    def _clear_context_state(self, *, reason: str, reset_scene_memory: bool) -> None:
+        if reset_scene_memory:
+            self._scene_memory.reset()
+        self.metacognition.reset()
+        self._observation_boundary = None
+        self._latest_observation = None
+        self._latest_observation_rx_mono = 0.0
+        self._observation_image = None
+        self._latest_observation_source_ts = 0.0
+        self._begin_symbolic_llm_instruction_epoch()
+        self._current_instruction = ""
+        self._current_goal_pose = None
+        self._latest_sg = None
+        self._current_scene_graph = None
+        self._current_robot_pose = None
+        self._robot_pos = None
+        self._last_goal_publish_signature = None
+        self._last_published_goal_pose = None
+        self._cancel_target_verification()
+        self._reset_visual_search_state()
+        self._object_candidates.clear()
+        self._object_verifications.clear()
+        self._search = None
+        self._memory_view = None
+        self._target_reference = None
+        self._last_nav_state = ""
+        self._cancel_owned_goals(reason)
+        self._stop_visual_handoff()
+        self._active_goal = None
+        self.planner_status.publish("NAVIGATION_CONTEXT_CHANGED")
+
+    def reset_for_map_clear(self, reason: str = "map_cleared") -> None:
+        """Reset planner context and map-bound scene memory after an online map wipe."""
+        reason_str = str(reason or "map_cleared")
+        self._scene_memory.interrupt_attempt(self._attempt_id, reason_str)
+        self._scene_memory.finish_visit()
+        self._clear_context_state(reason=reason_str, reset_scene_memory=True)
 
     def _request_recovery(self, task: GoalExecution) -> None:
         """Recover only a failed goal owned by the current semantic instruction."""

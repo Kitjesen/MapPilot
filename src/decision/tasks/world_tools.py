@@ -6,6 +6,7 @@ import inspect
 import json as _json
 import logging
 import math
+import time
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -19,12 +20,73 @@ from decision.semantic_navigation.agentic_harness import (
 from decision.semantic_navigation.agentic_harness import (
     query_pixel_depth as _query_pixel_depth,
 )
+from decision.semantic_navigation.metacognition import is_spatial_failure
 from decision.semantic_navigation.scene_memory import OnlineSceneMemory
 from decision.semantic_navigation.world_interface import WorldInterface
 from decision.vision.vlm_scene import encode_image_b64
 from runtime.msgs.numpy_compat import np
 
 logger = logging.getLogger(__name__)
+_OBSERVATION_MAX_AGE_S = 0.75
+_ACTIVE_OR_DONE_STATES = frozenset({
+    "",
+    "SUCCEEDED",
+    "RUNNING",
+    "EXECUTING",
+    "PENDING",
+    "ACCEPTED",
+    "PAUSED",
+    "DWELLING",
+    "HOLDING",
+    "LOOP_WAITING",
+    "WAITING_NEXT_LOOP",
+})
+_FAILED_NAV_STATES = frozenset({"FAILED", "ABORTED", "BLOCKED", "UNREACHABLE", "ERROR"})
+
+
+def parse_nav_failure(result: Any) -> tuple[bool, bool]:
+    """Return `(cmd_failed, spot_blocked_failed)` for tool/owned-planner nav results."""
+    if isinstance(result, str):
+        text = result.strip()
+        low = text.lower()
+        if text.startswith("Error:") or any(
+            low == pfx or low.startswith((f"{pfx}:", f"{pfx} "))
+            for pfx in ("navigation unavailable", "semantic navigation unavailable")
+        ):
+            return True, False
+        try:
+            result = _json.loads(text)
+        except ValueError:
+            return False, False
+    if not isinstance(result, dict):
+        return False, False
+    # Tool precondition failures before any dispatch carry `"error"` and no `"navigation"`.
+    if "navigation" not in result and result.get("error"):
+        return True, False
+    sub_raw = result.get("navigation")
+    if isinstance(sub_raw, str):
+        sub_cmd, sub_spot = parse_nav_failure(sub_raw)
+        if sub_cmd:
+            return sub_cmd, sub_spot
+    sub = sub_raw if isinstance(sub_raw, dict) else None
+    dicts = (sub, result) if sub is not None else (result,)
+    cmd_failed = False
+    for d in dicts:
+        st = str(d.get("state") or d.get("status") or "").strip().upper()
+        rsn = str(d.get("reason") or d.get("error") or "").strip()
+        if d.get("owned") is False or (st not in _ACTIVE_OR_DONE_STATES and not is_spatial_failure(st)):
+            return True, False
+        exec_failed = (
+            st in _FAILED_NAV_STATES
+            or (d.get("success") is False)
+            or (d.get("ok") is False and not d.get("error") and "navigation" not in d)
+        )
+        if exec_failed:
+            spatial = (not rsn or is_spatial_failure(rsn)) and (not st or is_spatial_failure(st))
+            return True, bool(spatial)
+        if d.get("accepted") is False or d.get("ok") is False:
+            cmd_failed = True
+    return cmd_failed, False
 
 
 @dataclass(frozen=True)
@@ -226,21 +288,25 @@ WORLD_INTERFACE_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "point_to_navigate",
             "description": (
-                "Unproject live RGB-D pixel (u, v) into a collision-buffered 3D waypoint and "
-                "dispatch it to the owned navd navigator."
+                "Unproject a Scout marker (#1..#N) or live RGB-D pixel (u, v) into a collision-buffered "
+                "3D waypoint and dispatch it to the owned navd navigator."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "u": {"type": "number", "description": "Target horizontal pixel coordinate."},
-                    "v": {"type": "number", "description": "Target vertical pixel coordinate."},
+                    "marker": {
+                        "type": "integer",
+                        "description": "Numbered navigable anchor (#1..#5) from the latest Scout view.",
+                    },
+                    "u": {"type": "number", "description": "Optional horizontal pixel coordinate when marker is omitted."},
+                    "v": {"type": "number", "description": "Optional vertical pixel coordinate when marker is omitted."},
                     "standoff_m": {
                         "type": "number",
                         "description": "Stop standoff distance in meters before the pointed surface (default 0.85).",
                     },
                     "reason": {"type": "string", "description": "Optional short reason for choosing this anchor."},
                 },
-                "required": ["u", "v"],
+                "required": [],
             },
         },
     },
@@ -273,6 +339,65 @@ WORLD_INTERFACE_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "recollect_memory_view",
+            "description": (
+                "Render an unseen virtual viewpoint from accumulated 3D colored splats for a remembered "
+                "site, landmark, or room without physically walking back."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "site": {
+                        "type": "string",
+                        "description": "Remembered site ID, landmark label, or room/place ID.",
+                    },
+                    "azimuth_deg": {
+                        "type": "number",
+                        "description": "Virtual camera azimuth around the site in degrees (default 0).",
+                        "default": 0.0,
+                    },
+                    "elevation_deg": {
+                        "type": "number",
+                        "description": "Virtual camera elevation in degrees (default 18).",
+                        "default": 18.0,
+                    },
+                    "distance_m": {
+                        "type": "number",
+                        "description": "Virtual camera distance from site centroid in meters (default 1.4).",
+                        "default": 1.4,
+                    },
+                },
+                "required": ["site"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_place_freshness",
+            "description": (
+                "Check DejaVenu memory freshness/staleness, ECROM negative-search prior, and recent "
+                "surprise events for a remembered place or room before revisiting."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "place_or_room": {
+                        "type": "string",
+                        "description": "Place ID, room name, or empty for most recently observed zone.",
+                    },
+                    "query_concept": {
+                        "type": "string",
+                        "description": "Optional target concept for ECROM prevalence query.",
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
 ]
 
 
@@ -289,6 +414,7 @@ class AgentWorldToolAdapter:
             rejected_getter=self._get_rejected_overlay,
         )
         self._visual_artifacts: list[dict[str, Any]] = []
+        self._clock_anchor: tuple[float, float] | None = None
 
     def _get_occupancy_overlay(self) -> tuple[np.ndarray, float, float, float] | None:
         backends = getattr(self._agent, "_backends", None)
@@ -325,27 +451,37 @@ class AgentWorldToolAdapter:
         return None
 
     def _get_rejected_overlay(self) -> list[tuple[float, float, float]] | None:
-        backends = getattr(self._agent, "_backends", None)
-        planner = backends.get("SemanticPlannerModule") if backends is not None else None
+        planner = self._backend_get("SemanticPlannerModule")
         rejected = getattr(planner, "_visual_rejected_positions", None) if planner is not None else None
         return list(rejected) if rejected else None
 
     def get_memory(self) -> OnlineSceneMemory:
-        backends = getattr(self._agent, "_backends", None)
-        planner = backends.get("SemanticPlannerModule") if backends is not None else None
+        planner = self._backend_get("SemanticPlannerModule")
         mem = getattr(planner, "world_memory", None) if planner is not None else None
         if isinstance(mem, OnlineSceneMemory):
             return mem
+        direct = self._backend_get("scene_memory")
+        if isinstance(direct, OnlineSceneMemory):
+            return direct
         return self._fallback_memory
 
     def bind_context(self, context: tuple[str, str, int] | None) -> None:
         self._fallback_memory.bind_context(context)
         self._world.clear_viewport()
+        self._clock_anchor = None
+
+    def _pose_is_valid(self) -> bool:
+        valid_fn = getattr(self._agent, "_valid_map_pose", None)
+        if callable(valid_fn):
+            return bool(valid_fn(getattr(self._agent, "_current_robot_pose", None)))
+        return bool(getattr(self._agent, "pose_available", True))
 
     def world_summary(self) -> str:
-        pos = getattr(self._agent, "_robot_pos", (0.0, 0.0, 0.0))
         mem = self.get_memory()
-        summary = mem.summarize_for_prompt((float(pos[0]), float(pos[1])))
+        summary = ""
+        if self._pose_is_valid():
+            xy = self._current_robot_xy() or (0.0, 0.0)
+            summary = mem.summarize_for_prompt(xy)
         snap_count = len(mem.snapshots)
         node_count = len(mem.nodes)
         visited_count = len(mem.visited_nodes)
@@ -359,13 +495,15 @@ class AgentWorldToolAdapter:
 
     def world_state_block(self, run: Any = None) -> dict[str, Any]:
         """Build a compact state-preserving spatial + clause ledger block with map_revision."""
-        pos = getattr(self._agent, "_robot_pos", (0.0, 0.0, 0.0))
-        rx, ry = float(pos[0]), float(pos[1])
         mem = self.get_memory()
-        summary = mem.summarize_for_prompt((rx, ry))
+        if self._pose_is_valid():
+            rx, ry = self._current_robot_xy() or (0.0, 0.0)
+            summary = mem.summarize_for_prompt((rx, ry))
+            mem_tail = f" | {summary}" if summary else " (empty)"
+        else:
+            mem_tail = " (pose unavailable)"
         lines: list[str] = [
-            f"[WORLD_MEMORY rev={mem.revision}] landmarks={len(mem.nodes)} snapshots={len(mem.snapshots)}"
-            + (f" | {summary}" if summary else " (empty)")
+            f"[WORLD_MEMORY rev={mem.revision}] landmarks={len(mem.nodes)} snapshots={len(mem.snapshots)}{mem_tail}"
         ]
         if mem.visited_nodes:
             v_parts: list[str] = []
@@ -461,9 +599,45 @@ class AgentWorldToolAdapter:
                 return None
         return getattr(backends, name, None)
 
+    def _agent_obs_is_fresh(self) -> bool:
+        if not hasattr(self._agent, "_observation_rx_mono"):
+            return True
+        rx_mono = float(getattr(self._agent, "_observation_rx_mono", 0.0) or 0.0)
+        return rx_mono > 0.0 and (time.monotonic() - rx_mono) <= _OBSERVATION_MAX_AGE_S
+
+    def _depth_obs_is_fresh(self) -> bool:
+        if hasattr(self._agent, "_depth_rx_mono"):
+            rx_mono = float(getattr(self._agent, "_depth_rx_mono", 0.0) or 0.0)
+            return rx_mono > 0.0 and (time.monotonic() - rx_mono) <= _OBSERVATION_MAX_AGE_S
+        return self._agent_obs_is_fresh()
+
     def _latest_obs(self) -> Any:
+        direct = getattr(self._agent, "_latest_observation", None)
+        if direct is not None:
+            return direct if self._agent_obs_is_fresh() else None
         planner = self._backend_get("SemanticPlannerModule")
-        return getattr(planner, "_latest_observation", None) if planner is not None else None
+        if planner is None:
+            return None
+        if hasattr(planner, "_latest_observation_rx_mono"):
+            p_mono = float(getattr(planner, "_latest_observation_rx_mono", 0.0) or 0.0)
+            if p_mono <= 0.0 or (time.monotonic() - p_mono) > _OBSERVATION_MAX_AGE_S:
+                return None
+        return getattr(planner, "_latest_observation", None)
+
+    def _latest_depth_obs(self) -> Any:
+        direct = getattr(self._agent, "_latest_observation", None)
+        if direct is not None:
+            return direct if self._depth_obs_is_fresh() else None
+        planner = self._backend_get("SemanticPlannerModule")
+        if planner is None:
+            return None
+        if hasattr(self._agent, "_depth_rx_mono") and not self._depth_obs_is_fresh():
+            # Allow fallback only if planner observed depth strictly after _agent's RGB-only timestamp.
+            p_mono = float(getattr(planner, "_latest_observation_rx_mono", 0.0) or 0.0)
+            a_mono = float(getattr(self._agent, "_observation_rx_mono", 0.0) or 0.0)
+            if p_mono <= a_mono:
+                return None
+        return self._latest_obs()
 
     @staticmethod
     def _first_valid_obj(*candidates: Any) -> Any:
@@ -485,9 +659,10 @@ class AgentWorldToolAdapter:
 
     def _current_depth_and_k(self) -> tuple[np.ndarray | None, np.ndarray | None]:
         backends = getattr(self._agent, "_backends", None)
-        obs = self._latest_obs()
+        obs = self._latest_depth_obs()
+        depth_fresh = self._depth_obs_is_fresh()
         depth = self._first_valid_obj(
-            getattr(self._agent, "_observation_depth", None),
+            getattr(self._agent, "_observation_depth", None) if depth_fresh else None,
             getattr(backends, "depth", None) if backends is not None else None,
             getattr(backends, "latest_depth", None) if backends is not None else None,
             getattr(obs, "depth", None) if obs is not None else None,
@@ -502,10 +677,13 @@ class AgentWorldToolAdapter:
         k_obj = self._raw_intrinsics_obj()
         if d_raw.dtype.kind in "ui":
             scale_cand = self._first_valid_obj(
+                getattr(self._agent, "_observation_depth_scale_m", None),
                 getattr(obs, "depth_scale_m", None) if obs is not None else None,
                 getattr(k_obj, "depth_scale", None) if k_obj is not None else None,
             )
-            scale = float(scale_cand) if scale_cand is not None else 1.0
+            if scale_cand is None:
+                return None, None
+            scale = float(scale_cand)
             if not math.isfinite(scale) or scale <= 0.0:
                 return None, None
             d_arr = d_raw.astype(np.float32) * scale
@@ -528,9 +706,10 @@ class AgentWorldToolAdapter:
 
     def _current_camera_pose(self) -> np.ndarray:
         backends = getattr(self._agent, "_backends", None)
-        obs = self._latest_obs()
+        obs = self._latest_depth_obs()
+        depth_fresh = self._depth_obs_is_fresh()
         for cand in (
-            getattr(self._agent, "_observation_map_from_camera", None),
+            getattr(self._agent, "_observation_map_from_camera", None) if depth_fresh else None,
             getattr(self._agent, "_map_from_camera", None),
             getattr(backends, "map_from_camera", None) if backends is not None else None,
             getattr(obs, "map_from_camera", None) if obs is not None else None,
@@ -562,6 +741,90 @@ class AgentWorldToolAdapter:
             if arr.size > 0 and np.isfinite(arr).all() and float(np.max(np.abs(arr))) > 1e-12:
                 return arr
         return None
+
+    @staticmethod
+    def _pos_finite_ts(val: Any) -> float | None:
+        if val is None:
+            return None
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None
+        return num if math.isfinite(num) and num > 0.0 else None
+
+    def _live_clock_ts(self, *, nav_res: Any = None, meta: Any = None, include_meta: bool = True) -> float | None:
+        nav_ts = self._pos_finite_ts(nav_res.get("ts")) if isinstance(nav_res, dict) else None
+        if nav_ts is not None:
+            return nav_ts
+        now_mono = time.monotonic()
+        planner = self._backend_get("SemanticPlannerModule")
+        pose = getattr(self._agent, "_current_robot_pose", None)
+        agent_obs = getattr(self._agent, "_latest_observation", None)
+        planner_obs = getattr(planner, "_latest_observation", None) if planner is not None else None
+        streams: list[tuple[Any, bool, float]] = [
+            (
+                getattr(self._agent, "_latest_observation_source_ts", None)
+                or getattr(self._agent, "_observation_ts", None)
+                or (getattr(agent_obs, "source_ts", None) or getattr(agent_obs, "ts", None) if agent_obs is not None else None),
+                hasattr(self._agent, "_observation_rx_mono") or hasattr(self._agent, "_depth_rx_mono"),
+                max(
+                    float(getattr(self._agent, "_observation_rx_mono", 0.0) or 0.0),
+                    float(getattr(self._agent, "_depth_rx_mono", 0.0) or 0.0),
+                ),
+            ),
+            (
+                getattr(pose, "ts", None) if pose is not None else None,
+                hasattr(self._agent, "_pose_rx_mono"),
+                float(getattr(self._agent, "_pose_rx_mono", 0.0) or 0.0),
+            ),
+        ]
+        if planner is not None:
+            streams.append(
+                (
+                    getattr(planner, "_latest_observation_source_ts", None)
+                    or getattr(planner, "_observation_ts", None)
+                    or (getattr(planner_obs, "source_ts", None) or getattr(planner_obs, "ts", None) if planner_obs is not None else None),
+                    hasattr(planner, "_latest_observation_rx_mono"),
+                    float(getattr(planner, "_latest_observation_rx_mono", 0.0) or 0.0),
+                )
+            )
+        best_fresh: tuple[float, float] | None = None
+        best_expired: tuple[float, float] | None = None
+        fallback_static: float | None = None
+        for raw_ts, has_rx, rx_mono in streams:
+            ts_val = self._pos_finite_ts(raw_ts)
+            if ts_val is None:
+                continue
+            if not has_rx:
+                if fallback_static is None:
+                    fallback_static = ts_val
+                continue
+            if rx_mono <= 0.0:
+                continue
+            age = max(0.0, now_mono - rx_mono)
+            if age <= _OBSERVATION_MAX_AGE_S:
+                if best_fresh is None or rx_mono > best_fresh[1]:
+                    best_fresh = (ts_val, rx_mono)
+            else:
+                if best_expired is None or rx_mono > best_expired[1]:
+                    best_expired = (ts_val, rx_mono)
+        if best_fresh is not None:
+            self._clock_anchor = best_fresh
+            return best_fresh[0]
+        if best_expired is not None:
+            self._clock_anchor = best_expired
+            return best_expired[0] + max(0.0, now_mono - best_expired[1])
+        if self._clock_anchor is not None:
+            return self._clock_anchor[0] + max(0.0, now_mono - self._clock_anchor[1])
+        if fallback_static is not None:
+            return fallback_static
+        if include_meta and meta is not None:
+            return self._pos_finite_ts(getattr(meta, "_last_ts", None))
+        return None
+
+    def _event_clock_ts(self, *, nav_res: Any = None, meta: Any = None) -> float:
+        live = self._live_clock_ts(nav_res=nav_res, meta=meta, include_meta=True)
+        return live if live is not None else time.time()
 
     def _current_robot_xy(self) -> tuple[float, float] | None:
         pose = getattr(self._agent, "_current_robot_pose", None)
@@ -643,8 +906,10 @@ class AgentWorldToolAdapter:
             try:
                 wx, wy = self._world.resolve_topdown_point(float(u_norm), float(v_norm))
             except ValueError as exc:
-                return _json.dumps({"accepted": False, "reason": str(exc)}, ensure_ascii=False)
+                return _json.dumps({"accepted": False, "error": "invalid_viewport", "reason": str(exc)}, ensure_ascii=False)
             nav_res = await navigate_fn(x=wx, y=wy, yaw_deg=float(yaw_deg))
+            if isinstance(nav_res, dict):
+                return _json.dumps({**nav_res, "selected_world_xy": [round(wx, 3), round(wy, 3)]}, ensure_ascii=False)
             if isinstance(nav_res, str):
                 try:
                     parsed = _json.loads(nav_res)
@@ -730,11 +995,15 @@ class AgentWorldToolAdapter:
             return _json.dumps(res, ensure_ascii=False)
 
         async def point_to_navigate(
-            u: float,
-            v: float,
-            standoff_m: float = 0.85,
+            u: float | None = None,
+            v: float | None = None,
+            standoff_m: float | None = None,
             reason: str = "",
+            *,
+            marker: int | None = None,
         ) -> str:
+            if marker is None and (u is None or v is None):
+                return _json.dumps({"ok": False, "error": "missing_marker_or_pixel"}, ensure_ascii=False)
             depth_arr, k_arr = self._current_depth_and_k()
             if depth_arr is None or k_arr is None:
                 return _json.dumps({"ok": False, "error": "depth_unavailable"}, ensure_ascii=False)
@@ -743,23 +1012,106 @@ class AgentWorldToolAdapter:
                 rz = float(getattr(pose, "z", 0.0) or 0.0)
             else:
                 rz = float(pose[2]) if len(pose) > 2 else 0.0
-            cam_T = self._current_camera_pose()
-            dist = self._current_distortion()
-            robot_xy = self._current_robot_xy()
-            res = pixel_to_nav_goal(
-                u,
-                v,
-                depth_arr,
-                k_arr,
-                cam_T,
-                robot_xy=robot_xy,
-                standoff_m=float(standoff_m or 0.85),
-                D=dist,
-            )
-            if not res.get("ok"):
-                return _json.dumps(res, ensure_ascii=False)
+
+            resolved_marker: dict[str, Any] | None = None
+            if marker is not None:
+                if isinstance(marker, bool):
+                    return _json.dumps({"ok": False, "error": "stale_scout_marker"}, ensure_ascii=False)
+                scout = getattr(self._agent, "_scout", None)
+                resolve_fn = getattr(scout, "resolve_marker", None) if scout is not None else None
+                if not callable(resolve_fn) or not self._depth_obs_is_fresh():
+                    return _json.dumps({"ok": False, "error": "stale_scout_marker"}, ensure_ascii=False)
+                try:
+                    resolved_marker = resolve_fn(int(marker))
+                except (TypeError, ValueError):
+                    resolved_marker = None
+                if not isinstance(resolved_marker, dict):
+                    return _json.dumps({"ok": False, "error": "stale_scout_marker"}, ensure_ascii=False)
+                h_d, w_d = depth_arr.shape[:2]
+                mu, mv = float(resolved_marker["u"]), float(resolved_marker["v"])
+                if not (0.0 <= mu < float(w_d) and 0.0 <= mv < float(h_d)):
+                    return _json.dumps({"ok": False, "error": "stale_scout_marker"}, ensure_ascii=False)
+                live_obs_ts = self._live_clock_ts(include_meta=False)
+                m_ts = float(getattr(scout, "last_marker_ts", 0.0) or 0.0)
+                if live_obs_ts is not None and m_ts > 0.0 and abs(live_obs_ts - m_ts) > _OBSERVATION_MAX_AGE_S:
+                    return _json.dumps({"ok": False, "error": "stale_scout_marker"}, ensure_ascii=False)
+                gxy = resolved_marker.get("goal_xy")
+                if not (isinstance(gxy, (list, tuple)) and len(gxy) >= 2):
+                    return _json.dumps({"ok": False, "error": "stale_scout_marker"}, ensure_ascii=False)
+                try:
+                    mgx, mgy = float(gxy[0]), float(gxy[1])
+                    mgyaw = float(resolved_marker.get("goal_yaw", 0.0))
+                except (TypeError, ValueError):
+                    return _json.dumps({"ok": False, "error": "stale_scout_marker"}, ensure_ascii=False)
+                if not (math.isfinite(mgx) and math.isfinite(mgy) and math.isfinite(mgyaw)):
+                    return _json.dumps({"ok": False, "error": "stale_scout_marker"}, ensure_ascii=False)
+                hit_xyz = resolved_marker.get("hit_xyz")
+                origin_xy = resolved_marker.get("origin_xy")
+                if standoff_m is not None:
+                    try:
+                        req_st = float(standoff_m)
+                    except (TypeError, ValueError):
+                        return _json.dumps({"ok": False, "error": "stale_scout_marker"}, ensure_ascii=False)
+                    if not math.isfinite(req_st):
+                        return _json.dumps({"ok": False, "error": "stale_scout_marker"}, ensure_ascii=False)
+                    req_st = max(0.0, req_st)
+                    if (
+                        isinstance(hit_xyz, (list, tuple))
+                        and len(hit_xyz) >= 2
+                        and isinstance(origin_xy, (list, tuple))
+                        and len(origin_xy) >= 2
+                    ):
+                        ox, oy = float(origin_xy[0]), float(origin_xy[1])
+                        hx, hy = float(hit_xyz[0]), float(hit_xyz[1])
+                        dx, dy = hx - ox, hy - oy
+                        planar = math.hypot(dx, dy)
+                        if not (math.isfinite(planar) and planar > 1e-6):
+                            return _json.dumps({"ok": False, "error": "degenerate_planar_ray"}, ensure_ascii=False)
+                        max_r = float(resolved_marker.get("max_range_m", 5.5) or 5.5)
+                        min_r = 0.35
+                        travel = max(min_r, min(max_r, planar - req_st))
+                        if planar < req_st + min_r:
+                            travel = max(min_r, planar * 0.5)
+                        mgx = round(ox + (dx / planar) * travel, 3)
+                        mgy = round(oy + (dy / planar) * travel, 3)
+                    else:
+                        adv_st = float(resolved_marker.get("standoff_m", 0.80))
+                        if abs(req_st - adv_st) > 1e-6:
+                            return _json.dumps({"ok": False, "error": "stale_scout_marker"}, ensure_ascii=False)
+                res: dict[str, Any] = {
+                    "ok": True,
+                    "marker": int(marker),
+                    "u": int(round(mu)),
+                    "v": int(round(mv)),
+                    "goal_xy": [mgx, mgy],
+                    "goal_z": round(rz, 3),
+                    "goal_yaw": mgyaw,
+                    "bearing_deg": float(resolved_marker.get("bearing_deg", 0.0)),
+                }
+                if hit_xyz is not None:
+                    res["hit_xyz"] = hit_xyz
+                if resolved_marker.get("clearance_m") is not None:
+                    res["clearance_m"] = float(resolved_marker["clearance_m"])
+            else:
+                cam_T = self._current_camera_pose()
+                dist = self._current_distortion()
+                robot_xy = self._current_robot_xy()
+                eff_standoff = 0.85 if standoff_m is None else float(standoff_m)
+                res = pixel_to_nav_goal(
+                    float(u),
+                    float(v),
+                    depth_arr,
+                    k_arr,
+                    cam_T,
+                    robot_xy=robot_xy,
+                    standoff_m=eff_standoff,
+                    D=dist,
+                )
+                if not res.get("ok"):
+                    return _json.dumps(res, ensure_ascii=False)
+                res["goal_z"] = round(rz, 3)
             gx, gy = float(res["goal_xy"][0]), float(res["goal_xy"][1])
-            gz = float(res.get("goal_z", rz))
+            gz = float(rz)
             maybe = navigate_fn(
                 x=gx,
                 y=gy,
@@ -773,8 +1125,67 @@ class AgentWorldToolAdapter:
                 except ValueError:
                     pass
             res["navigation"] = nav_res
+            cmd_failed, spot_failed = parse_nav_failure(nav_res)
+            if cmd_failed:
+                res["ok"] = False
+            if spot_failed:
+                meta = getattr(self.get_memory(), "metacognition", None)
+                if meta is not None and callable(getattr(meta, "record_failure", None)):
+                    already_recorded = isinstance(nav_res, dict) and (
+                        nav_res.get("taboo_recorded") is True
+                        or (
+                            nav_res.get("owned") is True
+                            and nav_res.get("terminal") is True
+                            and callable(getattr(meta, "penalty_at", None))
+                            and abs(float(meta.penalty_at(gx, gy))) > 1e-6
+                        )
+                    )
+                    if not already_recorded:
+                        fail_rsn = (
+                            str(nav_res.get("reason") or "point_to_navigate_failed")
+                            if isinstance(nav_res, dict)
+                            else "point_to_navigate_failed"
+                        )
+                        meta.record_failure(
+                            (gx, gy),
+                            ts=self._event_clock_ts(nav_res=nav_res, meta=meta),
+                            reason=fail_rsn,
+                        )
             if reason.strip():
                 res["reason"] = reason.strip()
+            return _json.dumps(res, ensure_ascii=False)
+
+        def recollect_memory_view(
+            site: str,
+            azimuth_deg: float = 0.0,
+            elevation_deg: float = 18.0,
+            distance_m: float = 1.4,
+        ) -> ToolVisualOutput:
+            bgr, meta = self._world.recollect_view(
+                site,
+                azimuth_rad=math.radians(float(azimuth_deg or 0.0)),
+                elevation_rad=math.radians(float(elevation_deg if elevation_deg is not None else 18.0)),
+                distance_m=float(distance_m or 1.4),
+            )
+            if bgr is None:
+                return ToolVisualOutput(text=_json.dumps(meta, ensure_ascii=False))
+            caption = f"Recollected 3D view ({meta.get('site', site)}, az={float(azimuth_deg or 0.0):.0f}deg)"
+            self._record_visual("recollect_memory_view", caption, bgr)
+            return ToolVisualOutput(
+                text=_json.dumps(meta, ensure_ascii=False),
+                images=((caption, bgr),),
+            )
+
+        def query_place_freshness(
+            place_or_room: str = "",
+            query_concept: str = "",
+        ) -> str:
+            live_ts = self._live_clock_ts(include_meta=False)
+            res = self._world.query_place_freshness(
+                place_or_room=place_or_room,
+                query_concept=query_concept,
+                now_ts=live_ts,
+            )
             return _json.dumps(res, ensure_ascii=False)
 
         async def localize_object_to_map(
@@ -838,4 +1249,6 @@ class AgentWorldToolAdapter:
             "query_pixel_depth": query_pixel_depth,
             "point_to_navigate": point_to_navigate,
             "localize_object_to_map": localize_object_to_map,
+            "recollect_memory_view": recollect_memory_view,
+            "query_place_freshness": query_place_freshness,
         }

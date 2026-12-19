@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextvars
 import importlib.util
 import json as _json
 import logging
@@ -28,7 +29,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
@@ -36,8 +37,8 @@ from typing import Any
 from decision.backends import BackendManager
 from decision.semantic_navigation.agentic_harness import LocalNavigationScout, camera_pose_from_robot
 from decision.semantic_navigation.clause_ledger import ClauseLedger
-from decision.semantic_navigation.guide_controller import GuideController
-from decision.semantic_navigation.metacognition import MetacognitiveMonitor
+from decision.semantic_navigation.guide_controller import GuideController, _extract_stop_confirmed
+from decision.semantic_navigation.metacognition import MetacognitiveMonitor, is_spatial_failure
 from decision.semantic_navigation.narration import NarrationCue, NarrationRouter
 from decision.semantic_navigation.query import parse_object_query
 from decision.semantic_navigation.search_memory import search_brief, search_plan
@@ -47,7 +48,7 @@ from runtime.module import Module, skill
 from runtime.msgs.geometry import Pose, PoseStamped, Quaternion, Vector3
 from runtime.msgs.nav import InspectionTaskEvent, NavigationGoalStatus, NavigationState
 from runtime.msgs.numpy_compat import np
-from runtime.msgs.semantic import SceneGraph
+from runtime.msgs.semantic import SceneGraph, SemanticObservation
 from runtime.msgs.sensor import Image, ImageFormat
 from runtime.registry import register
 from runtime.skills import discover_skills
@@ -58,6 +59,26 @@ logger = logging.getLogger(__name__)
 
 AGENT_PLANNER_MAP_FRAME_ID = map_frame_id()
 _OBSERVATION_MAX_AGE_S = 0.75
+_GUIDE_DELEGATE_RUN: contextvars.ContextVar[str] = contextvars.ContextVar("_guide_delegate_run", default="")
+_TERMINAL_NAV_STATES = frozenset({"IDLE", "CANCELLED", "CANCELED", "STOPPED", "FAILED", "SUCCESS", "SUCCEEDED"})
+_GUIDE_HOLD_STATES = {
+    "PAUSED",
+    "PAUSE_REQUESTED",
+    "HOLDING",
+    "DWELLING",
+    "LOOP_WAITING",
+    "WAITING_NEXT_LOOP",
+}
+_GUIDE_RUN_STATES = {
+    "EXECUTING",
+    "RUNNING",
+    "PATH_ACTIVE",
+    "FOLLOW",
+    "PLANNING",
+    "ACCEPTED",
+    "CHECKING_OBSERVATION_PATH",
+    "SEARCHING",
+}
 
 # Skills blocked from the agent loop (safety-critical, must not be LLM-invoked).
 _AGENT_SKILL_BLOCKLIST = {
@@ -109,6 +130,10 @@ class AgentRun:
     completed_targets: list[dict[str, Any]] = field(default_factory=list)
     tool_audit: list[dict[str, Any]] = field(default_factory=list)
     clause_ledger: ClauseLedger | None = None
+    guide_stop_confirmed: bool | None = None
+    stop_wait_kind: str = ""
+    stop_wait_task_id: str = ""
+    stop_nav_seq: int | None = None
 
 
 @register("agent_planner", "default", description="Multi-turn agent loop module")
@@ -130,6 +155,7 @@ class AgentPlannerModule(Module, layer=4):
     scene_graph: In[SceneGraph]
     robot_pose: In[PoseStamped]
     observation_image: In[Image]
+    observation: In[SemanticObservation]
     navigation_state: In[NavigationState]
     navigation_goal_status: In[NavigationGoalStatus]
     inspection_task_event: In[InspectionTaskEvent]
@@ -180,6 +206,7 @@ class AgentPlannerModule(Module, layer=4):
         self._pose_rx_mono = 0.0
         self._navigation_context: tuple[str, str, int] | None = None
         self._navigation_sequence = 0
+        self._observation_boundary: tuple[int, str, int] | None = None
 
         # Scene graph - keep both JSON string and the original object.
         self._latest_sg: str | None = None
@@ -196,8 +223,20 @@ class AgentPlannerModule(Module, layer=4):
         self._observation_image: Image | None = None
         self._observation_depth: np.ndarray | None = None
         self._camera_intrinsics: np.ndarray | None = None
+        self._camera_distortion: np.ndarray | None = None
         self._observation_map_from_camera: np.ndarray | None = None
         self._observation_ts: float | None = None
+        self._observation_rx_mono: float = 0.0
+        self._depth_rx_mono: float = 0.0
+        self._latest_observation_sequence: int = 0
+        self._latest_observation_source_ts: float = 0.0
+        self._rejected_source_ts: float = 0.0
+        self._rejected_boundary: tuple[int, str, int] | None = None
+        self._blocked_legacy_ts: dict[float, None] = {}
+        self._last_scout_base_ts: float = 0.0
+        self._last_scout_mono: float = 0.0
+        self._last_scout_ts: float = 0.0
+        self._scout_ts_is_sensor: bool = False
         self._latest_critic_alerts: list[Any] = []
 
         # Backend manager + agent tool discovery
@@ -209,8 +248,14 @@ class AgentPlannerModule(Module, layer=4):
         self._agent_count: int = 0
         self._run_lock = threading.RLock()
         self._active_run: AgentRun | None = None
+        self._guide_owner_run_id: str = ""
+        self._guide_owner_run: AgentRun | None = None
+        self._guide_motion_active: bool = False
+        self._guide_retiring: bool = False
+        self._wp_dispatching_run_id: str = ""
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
+        self._metacognition_explicit = metacognition is not None
         self._metacognition = metacognition or MetacognitiveMonitor()
         self._scout = scout or LocalNavigationScout()
         self._scout_enabled = bool(scout_enabled or scout is not None)
@@ -222,6 +267,8 @@ class AgentPlannerModule(Module, layer=4):
             pause_fn=lambda tid, reason: self._guide_control("pause", tid, reason),
             resume_fn=lambda tid, reason: self._guide_control("resume", tid, reason),
             speed_fn=lambda tid, speed, reason: self._guide_speed(tid, speed, reason),
+            cancel_fn=lambda tid, reason: self._guide_control("cancel", tid, reason),
+            on_cancel_requested=self._on_guide_auto_cancel,
             waypoints_client=waypoints_client,
         )
 
@@ -233,6 +280,18 @@ class AgentPlannerModule(Module, layer=4):
         self._backends = BackendManager(modules)
         if self._guide._waypoints_client is None and modules.get("nav.waypoints") is not None:
             self._guide.bind_waypoints_client(modules.get("nav.waypoints"))
+        planner = self._backends.get("SemanticPlannerModule")
+        world_mem = getattr(planner, "world_memory", None) if planner is not None else None
+        if world_mem is not None:
+            if self._metacognition_explicit:
+                setter = getattr(world_mem, "set_metacognition", None)
+                if callable(setter):
+                    setter(self._metacognition)
+            else:
+                shared = getattr(world_mem, "metacognition", None)
+                if isinstance(shared, MetacognitiveMonitor):
+                    self._metacognition = shared
+                    self._guide.metacognition = shared
         self._refresh_agent_tools(modules)
 
     def _refresh_agent_tools(self, modules: dict[str, Any]) -> None:
@@ -250,6 +309,7 @@ class AgentPlannerModule(Module, layer=4):
     def setup(self) -> None:
         self._init_llm()
         self.agent_instruction.subscribe(self._on_agent_instruction)
+        self.observation.subscribe(self._on_observation)
         self.scene_graph.subscribe(self._on_scene_graph)
         self.robot_pose.subscribe(self._on_robot_pose)
         self.observation_image.subscribe(self._on_observation_image)
@@ -293,12 +353,55 @@ class AgentPlannerModule(Module, layer=4):
     # Input handlers
     # ------------------------------------------------------------------
 
-    def _on_scene_graph(self, sg: SceneGraph) -> None:
-        """Cache scene graph for agent context."""
+    def _apply_scene_graph(self, sg: SceneGraph) -> None:
         sg_json = sg.to_json() if hasattr(sg, "to_json") else str(sg)
         self._latest_sg = sg_json
         self._current_scene_graph = sg
         self._scene_rx_mono = time.monotonic()
+        sg_map_id = str(getattr(sg, "map_id", "") or "")
+        if sg_map_id:
+            sg_boundary = (sg_map_id, int(getattr(sg, "content_epoch", 0) or 0))
+            if self._observation_boundary is None or self._observation_boundary[1:] != sg_boundary:
+                self._observation_boundary = (0, *sg_boundary)
+
+    def _stale_source_ts(self, ts: Any) -> bool:
+        val = float(ts or 0.0)
+        if not math.isfinite(val):
+            return True
+        if val > 0.0 and val in self._blocked_legacy_ts:
+            return True
+        cutoff = max(self._latest_observation_source_ts, self._rejected_source_ts)
+        return cutoff > 0.0 and val <= cutoff
+
+    def _on_scene_graph(self, sg: SceneGraph) -> None:
+        """Cache scene graph for agent context."""
+        sg_map_id = str(getattr(sg, "map_id", "") or "")
+        if (
+            self._navigation_context is not None
+            and sg_map_id
+            and (sg_map_id, int(getattr(sg, "content_epoch", 0) or 0)) != self._navigation_context[1:]
+        ):
+            return
+        if self._stale_source_ts(getattr(sg, "ts", 0.0)):
+            return
+        self._apply_scene_graph(sg)
+
+    @staticmethod
+    def _object_xy(obj: Any) -> tuple[float, float] | None:
+        pos = obj.get("position") if isinstance(obj, Mapping) else getattr(obj, "position", None)
+        if isinstance(pos, Mapping):
+            x, y = pos.get("x"), pos.get("y")
+        elif isinstance(pos, Sequence) and not isinstance(pos, (str, bytes)) and len(pos) >= 2:
+            x, y = pos[0], pos[1]
+        else:
+            return None
+        if isinstance(x, bool) or isinstance(y, bool):
+            return None
+        try:
+            fx, fy = float(x), float(y)
+        except (TypeError, ValueError):
+            return None
+        return (fx, fy) if math.isfinite(fx) and math.isfinite(fy) else None
 
     # Freshness uses monotonic receipt time. Message stamps are sensor time, which
     # can differ from host wall time after an NTP step on boards without an RTC;
@@ -311,7 +414,7 @@ class AgentPlannerModule(Module, layer=4):
                  or time.monotonic() - self._pose_rx_mono <= _OBSERVATION_MAX_AGE_S)
         )
 
-    def _on_robot_pose(self, pose: PoseStamped) -> None:
+    def _apply_robot_pose(self, pose: PoseStamped) -> None:
         self._pose_rx_mono = time.monotonic()
         self._current_robot_pose = pose if self._valid_map_pose(pose) else None
         if self._current_robot_pose is not None:
@@ -319,40 +422,140 @@ class AgentPlannerModule(Module, layer=4):
             if self._active_run is not None and self._active_run.clause_ledger is not None:
                 self._active_run.clause_ledger.seed_pose((float(pose.x), float(pose.y), float(pose.z)))
             if self._guide.active:
-                yaw = self._pose_yaw(pose)
-                companion_dist: float | None = None
-                scene = self._fresh_scene()
-                if scene is not None:
-                    dists = [
-                        math.hypot(float(o["position"]["x"]) - float(pose.x), float(o["position"]["y"]) - float(pose.y))
-                        for o in scene["objects"]
-                        if "person" in str(o.get("label") or "").lower()
-                    ]
-                    if dists:
-                        companion_dist = min(dists)
-                memory = self._world_tools.get_memory() if self._backends is not None else None
-                bgr = None
-                if self._scout_enabled and self._observation_image is not None and self._observation_image.ts == pose.ts:
-                    try:
-                        bgr = self._observation_image.to_bgr().data
-                    except (ValueError, TypeError):
-                        bgr = None
-                depth = self._observation_depth if self._scout_enabled else None
-                k_arr = self._camera_intrinsics if self._scout_enabled else None
-                cam_t = self._observation_map_from_camera if self._scout_enabled else None
-                if depth is not None and cam_t is None:
-                    cam_t = camera_pose_from_robot((float(pose.x), float(pose.y), float(pose.z), yaw))
-                escort_res = self._guide.step_escort(
-                    (float(pose.x), float(pose.y), float(pose.z), yaw),
-                    ts=float(pose.ts or time.time()),
-                    memory=memory,
-                    companion_distance_m=companion_dist,
-                    bgr=bgr,
-                    depth=depth,
-                    K=k_arr,
-                    cam_to_world=cam_t,
-                )
-                self._latest_critic_alerts = list(escort_res.get("alerts") or ())
+                run = self._active_run
+                g_state = self._guide.state
+                if (
+                    g_state is not None
+                    and g_state.stage == "cancelling"
+                    and run is not None
+                    and run.run_id == self._guide_owner_run_id
+                ):
+                    with self._run_lock:
+                        if (
+                            self._active_run is run
+                            and self._guide.active
+                            and self._guide_owner_run_id == run.run_id
+                        ):
+                            self._sync_pending_guide_stop(
+                                run,
+                                self._motion_status(run),
+                                self._domain_task_status(run),
+                            )
+                elif self._guide_owner_run_id and (
+                    not self._guide_motion_active
+                    or run is None
+                    or run.cancelled
+                    or run.run_id != self._guide_owner_run_id
+                ):
+                    self._retire_guide("stale_guide_owner")
+                elif g_state is not None and g_state.stage not in {
+                    "awaiting_clarification",
+                    "arrived",
+                    "cancelled",
+                    "failed",
+                }:
+                    if (
+                        self._guide_motion_active
+                        and self._guide.state is not None
+                        and not self._guide.state.waypoint_mission_active
+                        and run is not None
+                        and run.run_id == self._guide_owner_run_id
+                    ):
+                        if run.motion_submitted and run.planner is not None:
+                            status_fn = getattr(run.planner, "owned_instruction_status", None)
+                            if callable(status_fn):
+                                self._sync_guide_hold_status(status_fn(run.run_id), run=run)
+                        elif run.domain_task_id:
+                            self._sync_guide_hold_status(self._domain_task_status(run), run=run)
+                    yaw = self._pose_yaw(pose)
+                    companion_dist: float | None = None
+                    scene = self._fresh_scene()
+                    if scene is not None:
+                        dists = []
+                        for obj in scene.get("objects") or ():
+                            if not isinstance(obj, Mapping) or "person" not in str(obj.get("label") or "").lower():
+                                continue
+                            xy = self._object_xy(obj)
+                            if xy is not None:
+                                dists.append(math.hypot(xy[0] - float(pose.x), xy[1] - float(pose.y)))
+                        if dists:
+                            companion_dist = min(dists)
+                    memory = self._world_tools.get_memory() if self._backends is not None else None
+                    bgr = None
+                    if self._scout_enabled and self._observation_image is not None and self._observation_image.ts == pose.ts:
+                        try:
+                            bgr = self._observation_image.to_bgr().data
+                        except (ValueError, TypeError):
+                            bgr = None
+                    depth, k_arr, cam_t = self._fresh_rgbd() if self._scout_enabled else (None, None, None)
+                    if depth is not None and cam_t is None:
+                        cam_t = camera_pose_from_robot((float(pose.x), float(pose.y), float(pose.z), yaw))
+                    escort_res = self._guide.step_escort(
+                        (float(pose.x), float(pose.y), float(pose.z), yaw),
+                        ts=float(pose.ts or time.time()),
+                        memory=memory,
+                        companion_distance_m=companion_dist,
+                        bgr=bgr,
+                        depth=depth,
+                        K=k_arr,
+                        cam_to_world=cam_t,
+                    )
+                    self._latest_critic_alerts = list(escort_res.get("alerts") or ())
+            else:
+                run = self._active_run
+                if run is not None and run.state == "running":
+                    pose_ts = (
+                        float(pose.ts)
+                        if (pose.ts and math.isfinite(float(pose.ts)) and float(pose.ts) > 0.0)
+                        else self._event_ts(pose=pose)
+                    )
+                    rx, ry = float(pose.x), float(pose.y)
+                    kept_alerts: list[Any] = []
+                    for item in self._latest_critic_alerts:
+                        if isinstance(item, Mapping) and item.get("kind") == "oscillation":
+                            a_ts = item.get("ts")
+                            if (
+                                isinstance(a_ts, (int, float))
+                                and not isinstance(a_ts, bool)
+                                and ((pose_ts - float(a_ts)) > 16.0 or pose_ts < float(a_ts) - 1.0)
+                            ):
+                                continue
+                            center = item.get("center_xy")
+                            if (
+                                isinstance(center, Sequence)
+                                and not isinstance(center, (str, bytes))
+                                and len(center) >= 2
+                            ):
+                                try:
+                                    if math.hypot(rx - float(center[0]), ry - float(center[1])) > 1.4:
+                                        continue
+                                except (TypeError, ValueError):
+                                    pass
+                        kept_alerts.append(item)
+                    self._latest_critic_alerts[:] = kept_alerts[-4:]
+                    self._metacognition.observe_pose((rx, ry), ts=pose_ts)
+                    osc = self._metacognition.diagnose_oscillation(ts=pose_ts)
+                    if isinstance(osc, Mapping):
+                        alert = {
+                            "kind": str(osc.get("kind") or "oscillation"),
+                            "reason": str(osc.get("reason") or "vln_oscillation_detected"),
+                            "center_xy": osc.get("center_xy"),
+                            "reversals": osc.get("reversals"),
+                            "ts": float(osc.get("ts") if osc.get("ts") is not None else pose_ts),
+                        }
+                        if not any(
+                            isinstance(a, Mapping)
+                            and a.get("reason") == alert["reason"]
+                            and a.get("ts") == alert["ts"]
+                            for a in self._latest_critic_alerts
+                        ):
+                            self._latest_critic_alerts.append(alert)
+                            del self._latest_critic_alerts[:-4]
+
+    def _on_robot_pose(self, pose: PoseStamped) -> None:
+        if self._stale_source_ts(getattr(pose, "ts", 0.0)):
+            return
+        self._apply_robot_pose(pose)
 
     @staticmethod
     def _pose_yaw(pose: Any | None) -> float:
@@ -364,7 +567,172 @@ class AgentPlannerModule(Module, layer=4):
         return float(getattr(pose, "yaw", 0.0) or 0.0)
 
     def _on_observation_image(self, image: Image) -> None:
+        if self._stale_source_ts(getattr(image, "ts", 0.0)):
+            return
         self._observation_image = image
+
+    @staticmethod
+    def _normalize_obs_depth_f32(
+        obs: SemanticObservation,
+        expected_hw: tuple[int, int] | None = None,
+    ) -> np.ndarray | None:
+        depth, info = obs.depth, obs.camera_info
+        if depth is None or info is None:
+            return None
+        arr = np.asarray(depth.data)
+        if arr.ndim != 2 or arr.size == 0:
+            return None
+        if expected_hw is not None and arr.shape[:2] != expected_hw:
+            return None
+        depth_f32 = arr.astype(np.float32)
+        if arr.dtype.kind in "ui":
+            raw_scale = obs.depth_scale_m if obs.depth_scale_m is not None else getattr(info, "depth_scale", None)
+            scale = float(raw_scale) if raw_scale is not None else 0.0
+            if not math.isfinite(scale) or scale <= 0.0:
+                return None
+            depth_f32 *= scale
+        return depth_f32
+
+    def _clear_observation_cache(self) -> None:
+        self._robot_pos = [0.0, 0.0, 0.0]
+        self._current_robot_pose = None
+        self._pose_rx_mono = 0.0
+        self._current_scene_graph = None
+        self._scene_rx_mono = 0.0
+        self._latest_sg = None
+        self._observation_image = None
+        self._observation_depth = None
+        self._camera_intrinsics = None
+        self._camera_distortion = None
+        self._observation_map_from_camera = None
+        self._observation_ts = None
+        self._observation_rx_mono = 0.0
+        self._depth_rx_mono = 0.0
+        self._observation_boundary = None
+        self._latest_observation_source_ts = 0.0
+        self._last_scout_base_ts = 0.0
+        self._last_scout_mono = 0.0
+        self._last_scout_ts = 0.0
+        self._scout_ts_is_sensor = False
+        self._scout.reset()
+        self._metacognition.reset_trip()
+
+    def _rgbd_is_fresh(self) -> bool:
+        return (
+            self._observation_rx_mono > 0.0
+            and (time.monotonic() - self._observation_rx_mono) <= _OBSERVATION_MAX_AGE_S
+        )
+
+    def _depth_is_fresh(self) -> bool:
+        return (
+            self._depth_rx_mono > 0.0
+            and (time.monotonic() - self._depth_rx_mono) <= _OBSERVATION_MAX_AGE_S
+        )
+
+    def _fresh_rgbd(self) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        if not self._depth_is_fresh():
+            return None, None, None
+        k_arr = self._camera_intrinsics if self._camera_intrinsics is not None else getattr(self, "_K", None)
+        cam_t = (
+            self._observation_map_from_camera
+            if self._observation_map_from_camera is not None
+            else getattr(self, "_map_from_camera", None)
+        )
+        return self._observation_depth, k_arr, cam_t
+
+    def _reject_observation(self, obs: SemanticObservation, boundary: tuple[int, str, int]) -> None:
+        if self._rejected_boundary is not None and boundary != self._rejected_boundary:
+            self._rejected_source_ts = 0.0
+        self._rejected_boundary = boundary
+        rej_ts = max(self._latest_observation_source_ts, float(getattr(obs, "source_ts", 0.0) or 0.0))
+        if math.isfinite(rej_ts) and rej_ts > 0.0:
+            self._rejected_source_ts = max(self._rejected_source_ts, rej_ts)
+        self._clear_observation_cache()
+
+    def _on_observation(self, obs: SemanticObservation) -> None:
+        context = self._navigation_context
+        boundary = (int(getattr(obs, "source_generation", 0) or 0), obs.map_id, int(obs.content_epoch))
+        if context is not None and boundary[1:] != context[1:]:
+            for cand_ts in (
+                getattr(obs, "source_ts", 0.0),
+                getattr(obs.image, "ts", 0.0) if obs.image is not None else 0.0,
+                getattr(obs.robot_pose, "ts", 0.0) if obs.robot_pose is not None else 0.0,
+                getattr(obs.scene_graph, "ts", 0.0) if obs.scene_graph is not None else 0.0,
+            ):
+                bad_ts = float(cand_ts or 0.0)
+                if math.isfinite(bad_ts) and bad_ts > 0.0:
+                    self._blocked_legacy_ts[bad_ts] = None
+                    if len(self._blocked_legacy_ts) > 64:
+                        self._blocked_legacy_ts.pop(next(iter(self._blocked_legacy_ts)), None)
+            return
+        if int(obs.sequence) <= self._latest_observation_sequence:
+            return
+        self._latest_observation_sequence = int(obs.sequence)
+        if self._observation_boundary is not None and boundary != self._observation_boundary:
+            self._clear_observation_cache()
+            self._rejected_source_ts = 0.0
+            self._rejected_boundary = None
+        elif self._rejected_boundary is not None and boundary != self._rejected_boundary:
+            self._rejected_source_ts = 0.0
+            self._rejected_boundary = None
+        if obs.status not in {"positive", "negative"}:
+            self._reject_observation(obs, boundary)
+            return
+        obs_ts = float(obs.source_ts)
+        rej_ts = self._rejected_source_ts if self._rejected_boundary == boundary else 0.0
+        if not math.isfinite(obs_ts) or obs_ts <= max(self._latest_observation_source_ts, rej_ts):
+            return
+        scene, pose, image = obs.scene_graph, obs.robot_pose, obs.image
+        if (
+            scene is None
+            or pose is None
+            or image is None
+            or not self._valid_map_pose(pose)
+            or (scene.map_id, int(scene.content_epoch)) != boundary[1:]
+        ):
+            self._reject_observation(obs, boundary)
+            return
+
+        expected_hw = (int(image.height), int(image.width)) if image.height > 0 and image.width > 0 else None
+        depth_f32 = self._normalize_obs_depth_f32(obs, expected_hw)
+        k_arr: np.ndarray | None = None
+        d_arr: np.ndarray | None = None
+        mat: np.ndarray | None = None
+        info = obs.camera_info
+        if info is not None:
+            k_cand = np.asarray(info.K_matrix, dtype=np.float64)
+            if (k_cand.shape == (3, 3) and np.isfinite(k_cand).all()
+                    and k_cand[0, 0] > 1e-6 and k_cand[1, 1] > 1e-6):
+                k_arr = k_cand
+            d_vec = getattr(info, "D_vector", None)
+            if d_vec is not None:
+                d_cand = np.asarray(d_vec, dtype=np.float64).reshape(-1)
+                if d_cand.size > 0 and np.isfinite(d_cand).all() and float(np.max(np.abs(d_cand))) > 1e-12:
+                    d_arr = d_cand
+        if obs.map_from_camera is not None:
+            m_cand = np.asarray(obs.map_from_camera, dtype=np.float64)
+            if m_cand.shape == (4, 4) and np.isfinite(m_cand).all():
+                mat = m_cand
+
+        now_mono = time.monotonic()
+        self._latest_observation_source_ts = float(obs.source_ts)
+        self._rejected_source_ts = 0.0
+        self._rejected_boundary = None
+        for cand_ts in (obs.source_ts, image.ts, pose.ts, scene.ts):
+            good_ts = float(cand_ts or 0.0)
+            if math.isfinite(good_ts) and good_ts > 0.0:
+                self._blocked_legacy_ts.pop(good_ts, None)
+        self._observation_boundary = boundary
+        self._observation_image = image
+        self._observation_depth = depth_f32 if (k_arr is not None and mat is not None) else None
+        self._camera_intrinsics = k_arr
+        self._camera_distortion = d_arr
+        self._observation_map_from_camera = mat
+        self._observation_ts = float(obs.source_ts)
+        self._observation_rx_mono = now_mono
+        self._depth_rx_mono = now_mono if self._observation_depth is not None else 0.0
+        self._apply_scene_graph(scene)
+        self._apply_robot_pose(pose)
 
     def update_rgbd_observation(
         self,
@@ -377,6 +745,15 @@ class AgentPlannerModule(Module, layer=4):
     ) -> None:
         """Cache aligned RGB-D inputs for WorldTools and optional ScoutNav gating."""
         eff_ts = float(ts if ts is not None else time.time())
+        now_mono = time.monotonic()
+        if not self._depth_is_fresh():
+            self._observation_depth = None
+            self._depth_rx_mono = 0.0
+        if not self._rgbd_is_fresh():
+            if K is None:
+                self._camera_intrinsics = None
+            if cam_to_world is None:
+                self._observation_map_from_camera = None
         if bgr is not None:
             if isinstance(bgr, Image):
                 self._observation_image = bgr
@@ -384,12 +761,14 @@ class AgentPlannerModule(Module, layer=4):
                 self._observation_image = Image(np.asarray(bgr), format=ImageFormat.BGR, ts=eff_ts)
         if depth is not None:
             self._observation_depth = np.asarray(depth, dtype=np.float32)
+            self._depth_rx_mono = now_mono
         if K is not None:
             self._camera_intrinsics = np.asarray(K, dtype=np.float64)
         if cam_to_world is not None:
             self._observation_map_from_camera = np.asarray(cam_to_world, dtype=np.float64)
         if any(x is not None for x in (bgr, depth, K, cam_to_world)):
             self._observation_ts = eff_ts
+            self._observation_rx_mono = now_mono
 
     def step_scout(
         self,
@@ -405,11 +784,11 @@ class AgentPlannerModule(Module, layer=4):
         self.update_rgbd_observation(bgr, depth, K, cam_to_world, ts=ts)
         if not self._scout_enabled:
             return None
-        eff_depth = self._observation_depth
+        eff_depth, k_arr, cam_t = self._fresh_rgbd()
         eff_bgr = None
         if isinstance(bgr, np.ndarray):
             eff_bgr = bgr
-        elif self._observation_image is not None:
+        elif self._observation_image is not None and self._rgbd_is_fresh():
             try:
                 eff_bgr = self._observation_image.to_bgr().data
             except (ValueError, TypeError):
@@ -425,7 +804,6 @@ class AgentPlannerModule(Module, layer=4):
             ry = float(self._robot_pos[1])
             rz = float(self._robot_pos[2]) if len(self._robot_pos) >= 3 else 0.0
             yaw = 0.0
-        k_arr = self._camera_intrinsics if self._camera_intrinsics is not None else getattr(self, "_K", None)
         if eff_depth is not None and k_arr is None and getattr(eff_depth, "ndim", 0) >= 2 and eff_depth.shape[0] > 0 and eff_depth.shape[1] > 0:
             h, w = eff_depth.shape[:2]
             f = (0.5 * float(w)) / math.tan(math.radians(30.0))
@@ -433,7 +811,6 @@ class AgentPlannerModule(Module, layer=4):
                 [[f, 0.0, 0.5 * float(w - 1)], [0.0, f, 0.5 * float(h - 1)], [0.0, 0.0, 1.0]],
                 dtype=np.float64,
             )
-        cam_t = self._observation_map_from_camera if self._observation_map_from_camera is not None else getattr(self, "_map_from_camera", None)
         if eff_depth is not None and cam_t is None:
             cam_t = camera_pose_from_robot((rx, ry, rz, yaw))
         eff_ts = float(ts if ts is not None else (self._observation_ts if self._observation_ts is not None else time.monotonic()))
@@ -481,26 +858,588 @@ class AgentPlannerModule(Module, layer=4):
         )
         entered_estop = estop_active and not self._estop_active
         self._estop_active = estop_active
+        previous = self._navigation_context
         self._world_tools.bind_context(context)
-        if self._navigation_context is not None and self._navigation_context != context:
-            if self._cancel_active_run("navigation_context_changed"):
-                self.planner_status.publish("AGENT_CANCELLED")
-            self._current_robot_pose = None
-            self._current_scene_graph = None
-            self._latest_sg = None
-            self._observation_image = None
-            self._observation_depth = None
-            self._camera_intrinsics = None
-            self._observation_map_from_camera = None
-            self._observation_ts = None
-            self._latest_critic_alerts.clear()
-            self._metacognition.reset()
-            self._scout.reset()
+        mismatch = self._observation_boundary is not None and self._observation_boundary[1:] != context[1:]
+        if (previous is not None and previous != context) or mismatch:
+            self._clear_navigation_context("navigation_context_changed")
+        lifecycle_name = str(state.to_dict()["lifecycle_state_name"] or "").upper()
+        if previous is not None and previous[0] != context[0]:
+            with self._run_lock:
+                run = self._active_run
+                if run is not None and run.stop_nav_seq is not None:
+                    seq_val = int(state.sequence)
+                    run.stop_nav_seq = (seq_val - 1) if lifecycle_name in _TERMINAL_NAV_STATES else seq_val
         self._navigation_context = context
         self._navigation_sequence = int(state.sequence)
-        self._last_nav_state = state.to_dict()["lifecycle_state_name"]
+        self._last_nav_state = lifecycle_name
+        if lifecycle_name in _TERMINAL_NAV_STATES:
+            with self._run_lock:
+                run = self._active_run
+                if run is not None and run.guide_stop_confirmed is False:
+                    self._sync_pending_guide_stop(run, self._motion_status(run), self._domain_task_status(run))
+        if lifecycle_name == "PAUSED":
+            self._sync_guide_hold(True)
+        elif lifecycle_name in {"EXECUTING", "RUNNING"}:
+            run = self._active_run
+            held_in_planner = False
+            if run is not None and run.motion_submitted and run.planner is not None:
+                status_fn = getattr(run.planner, "owned_instruction_status", None)
+                if callable(status_fn):
+                    st = status_fn(run.run_id)
+                    held_in_planner = (
+                        isinstance(st, dict)
+                        and str(st.get("native_state") or st.get("state") or "").strip().upper() in _GUIDE_HOLD_STATES
+                    )
+            if not held_in_planner:
+                self._sync_guide_hold(False)
         if entered_estop:
             self.cancel_all_for_estop("estop")
+
+    def _sync_guide_hold(self, held: bool, *, run: AgentRun | None = None) -> None:
+        state = self._guide.state
+        eff_run = run or self._active_run
+        if (
+            state is None
+            or not self._guide_motion_active
+            or state.waypoint_mission_active
+            or eff_run is None
+            or eff_run.run_id != self._guide_owner_run_id
+        ):
+            return
+        setter = getattr(self._guide, "set_native_hold", None)
+        if callable(setter) and bool(held) != bool(getattr(state, "native_hold", False)):
+            setter(bool(held))
+
+    def _sync_guide_hold_status(self, status: dict[str, Any] | None, *, run: AgentRun | None = None) -> None:
+        if not isinstance(status, dict):
+            return
+        raw_state = str(status.get("native_state") or status.get("state") or "").strip().upper()
+        if raw_state in _GUIDE_HOLD_STATES:
+            self._sync_guide_hold(True, run=run)
+        elif raw_state in _GUIDE_RUN_STATES:
+            self._sync_guide_hold(False, run=run)
+
+    @staticmethod
+    def _wp_cancel_accepted(state: Any) -> bool:
+        return any(
+            e.get("action") == "cancel_waypoints" and e.get("accepted") is True
+            for e in getattr(state, "control_log", ())
+        )
+
+    @staticmethod
+    def _sync_planner_revision(run: AgentRun) -> None:
+        planner = run.planner
+        if planner is None:
+            return
+        rev_fn = getattr(planner, "instruction_revision", None)
+        status_fn = getattr(planner, "owned_instruction_status", None)
+        if not callable(rev_fn) or not callable(status_fn):
+            return
+        st = status_fn(run.run_id)
+        if isinstance(st, dict) and st.get("state") != "SUPERSEDED":
+            run.planner_revision = rev_fn()
+
+    def _capture_stop_nav_seq(self, run: AgentRun | None, *, force: bool = False) -> None:
+        if run is None or (run.stop_nav_seq is not None and not force):
+            return
+        if self._navigation_context is not None:
+            run.stop_nav_seq = self._navigation_sequence
+
+    def _on_guide_auto_cancel(self, _reason: str = "") -> None:
+        with self._run_lock:
+            owner_run = (
+                self._guide_owner_run
+                if self._guide_owner_run is not None
+                else (
+                    self._active_run
+                    if self._active_run is not None and self._active_run.run_id == self._guide_owner_run_id
+                    else None
+                )
+            )
+            if owner_run is not None and owner_run.guide_stop_confirmed is not False:
+                self._capture_stop_nav_seq(owner_run, force=True)
+
+    def _nav_stop_confirmed(self, run: AgentRun) -> bool:
+        if self._navigation_context is None or self._last_nav_state not in _TERMINAL_NAV_STATES:
+            return False
+        return run.stop_nav_seq is None or self._navigation_sequence > run.stop_nav_seq
+
+    def _nav_or_dom_stop_confirmed(
+        self,
+        run: AgentRun,
+        navigation: dict[str, Any] | None,
+        domain_status: dict[str, Any] | None,
+    ) -> bool:
+        has_domain_task = bool(run.domain_task_id) and run.domain_task_type != "waypoints"
+        # Follow and inspection can dwell IDLE mid-task; reserve global nav fallback for plain nav/waypoints.
+        if run.follow_ref is None and not has_domain_task and self._nav_stop_confirmed(run):
+            return True
+        if (
+            not has_domain_task
+            and isinstance(navigation, dict)
+            and navigation.get("stop_confirmed") is True
+            and navigation.get("state") != "SUPERSEDED"
+        ):
+            return True
+        if isinstance(domain_status, dict):
+            if domain_status.get("stop_confirmed") is True:
+                return True
+            if (
+                domain_status.get("terminal") is True
+                and str(domain_status.get("state_name") or domain_status.get("current_state") or "").upper()
+                in {"CANCELLED", "CANCELED", "STOPPED", "FAILED", "SUCCESS", "SUCCEEDED", "REACHED"}
+                and domain_status.get("stop_confirmed") is not False
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _clear_stop_wait(run: AgentRun, *, confirmed: bool | None = None) -> None:
+        run.guide_stop_confirmed = confirmed
+        run.stop_wait_kind = ""
+        run.stop_wait_task_id = ""
+        run.stop_nav_seq = None
+
+    def _waypoint_motion_pending(self, run: AgentRun, *, allow_fallback_guide: bool = False) -> bool:
+        if run.guide_stop_confirmed is False and not (
+            self._guide.active
+            and self._guide.state is not None
+            and self._guide.state.stage == "cancelling"
+        ):
+            with self._run_lock:
+                if run.guide_stop_confirmed is False:
+                    self._reconcile_guide_stop(run, self._motion_status(run), self._domain_task_status(run))
+        if run.guide_stop_confirmed is False:
+            return True
+        if run.domain_task_type == "waypoints" and bool(run.domain_task_id):
+            return True
+        if self._guide.active and self._guide_owner_run_id == run.run_id:
+            state = self._guide.state
+            if (
+                allow_fallback_guide
+                and _GUIDE_DELEGATE_RUN.get() == run.run_id
+                and state is not None
+                and not state.waypoint_mission_active
+                and state.stage != "cancelling"
+            ):
+                return False
+            return True
+        return False
+
+    def _finish_wp_stop(
+        self,
+        run: AgentRun,
+        sync: dict[str, Any],
+        *,
+        task_id: str,
+        superseded: bool,
+        navigation: dict[str, Any] | None = None,
+        domain_status: dict[str, Any] | None = None,
+    ) -> None:
+        if superseded:
+            run.guide_stop_confirmed = False
+            run.stop_wait_kind = "waypoints_superseded"
+            run.stop_wait_task_id = task_id
+            self._capture_stop_nav_seq(run)
+        else:
+            explicit_sc = sync.get("stop_confirmed")
+            if explicit_sc is True:
+                confirmed = True
+            elif explicit_sc is False:
+                confirmed = False
+            else:
+                confirmed = self._nav_or_dom_stop_confirmed(run, navigation, domain_status)
+            if confirmed:
+                self._sync_planner_revision(run)
+                self._clear_stop_wait(run, confirmed=True)
+            else:
+                run.guide_stop_confirmed = False
+                run.stop_wait_kind = "waypoint_stop"
+                run.stop_wait_task_id = task_id
+                self._capture_stop_nav_seq(run)
+        if run.domain_task_type == "waypoints":
+            run.domain_task_id = ""
+            run.domain_task_type = ""
+            run.motion_submitted = False
+
+    def _reconcile_guide_stop(
+        self,
+        run: AgentRun,
+        navigation: dict[str, Any] | None,
+        domain_status: dict[str, Any] | None,
+    ) -> None:
+        if run.guide_stop_confirmed is not False or not run.stop_wait_kind:
+            return
+        if self._guide.active and self._guide_owner_run_id == run.run_id:
+            return
+        if run.stop_wait_kind in {"waypoint_stop", "waypoints_superseded"}:
+            wp_client = self._guide._waypoints_client
+            status_fn = getattr(wp_client, "waypoints_status", None) if wp_client is not None else None
+            if callable(status_fn):
+                try:
+                    resp = status_fn()
+                except Exception:
+                    return
+                if not isinstance(resp, dict) or resp.get("ok") is False:
+                    return
+                mission = resp.get("mission")
+                if isinstance(mission, dict) and mission:
+                    cur_tid = str(mission.get("task_id") or "").strip()
+                    if (
+                        run.stop_wait_kind == "waypoint_stop"
+                        and run.stop_wait_task_id
+                        and cur_tid
+                        and cur_tid != run.stop_wait_task_id
+                    ):
+                        run.stop_wait_kind = "waypoints_superseded"
+                        self._capture_stop_nav_seq(run)
+                    m_state = str(mission.get("state") or "").upper()
+                    if m_state not in _TERMINAL_NAV_STATES:
+                        return
+                    sc = _extract_stop_confirmed(mission, resp)
+                    if sc is False:
+                        return
+                    confirmed = True if sc is True else self._nav_or_dom_stop_confirmed(run, navigation, domain_status)
+                else:
+                    confirmed = self._nav_or_dom_stop_confirmed(run, navigation, domain_status)
+                if not confirmed:
+                    return
+            elif not self._nav_or_dom_stop_confirmed(run, navigation, domain_status):
+                return
+            if run.stop_wait_kind == "waypoint_stop":
+                self._sync_planner_revision(run)
+            self._clear_stop_wait(run, confirmed=True)
+            return
+        if run.stop_wait_kind == "planner_superseded":
+            planner = run.planner or (
+                self._backends.get("SemanticPlannerModule") if self._backends is not None else None
+            )
+            if planner is not None and callable(getattr(planner, "get_planner_status", None)):
+                try:
+                    ps = _json.loads(planner.get_planner_status())
+                except Exception:
+                    return
+                nav_goal = ps.get("navigation_goal")
+                goal_terminal = isinstance(nav_goal, dict) and nav_goal.get("terminal") is True
+                if isinstance(nav_goal, dict) and not goal_terminal:
+                    return
+                if not goal_terminal:
+                    p_state = str(ps.get("state") or "").upper()
+                    if p_state not in {
+                        "",
+                        "NAVIGATION_REACHED",
+                        "NAVIGATION_CANCELLED",
+                        "NAVIGATION_FAILED",
+                        *_TERMINAL_NAV_STATES,
+                    }:
+                        return
+            if not self._nav_or_dom_stop_confirmed(run, navigation, domain_status):
+                return
+            if run.motion_submitted and not run.domain_task_id:
+                run.motion_submitted = False
+            self._clear_stop_wait(run, confirmed=True)
+            return
+        if run.stop_wait_kind == "map_clear":
+            if not self._nav_or_dom_stop_confirmed(run, navigation, domain_status):
+                return
+            run.motion_submitted = False
+            if run.follow_ref is not None or (bool(run.domain_task_id) and run.domain_task_type != "waypoints"):
+                run.domain_completion_reported = True
+            self._clear_stop_wait(run, confirmed=True)
+
+    def _sync_pending_guide_stop(
+        self,
+        run: AgentRun,
+        navigation: dict[str, Any] | None,
+        domain_status: dict[str, Any] | None,
+    ) -> None:
+        state = self._guide.state
+        if (
+            state is None
+            or not self._guide.active
+            or self._guide_owner_run_id != run.run_id
+            or (state.stage != "cancelling" and not run.cancelled)
+        ):
+            self._reconcile_guide_stop(run, navigation, domain_status)
+            return
+        if state.waypoint_mission_active:
+            self._capture_stop_nav_seq(run)
+            try:
+                sync = self._guide.sync_waypoint_status()
+            except Exception:
+                return
+            if not isinstance(sync, dict):
+                return
+            t_state = str(sync.get("state") or "").upper()
+            superseded = (
+                bool(sync.get("superseded"))
+                or str(sync.get("reason") or "") == "superseded_task_id"
+            )
+            in_flight_dispatch = self._wp_dispatching_run_id == run.run_id
+            no_active = (
+                not in_flight_dispatch
+                and sync.get("no_active_mission") is True
+                and t_state == "IDLE"
+            )
+            if t_state not in {"SUCCEEDED", "FAILED", "CANCELLED"} and not no_active and self._guide.active:
+                if (
+                    not in_flight_dispatch
+                    and state.stage == "cancelling"
+                    and not superseded
+                    and t_state not in {"UNKNOWN", "IDLE"}
+                    and not self._wp_cancel_accepted(state)
+                ):
+                    self._capture_stop_nav_seq(run, force=True)
+                    prev_retiring = self._guide_retiring
+                    self._guide_retiring = True
+                    try:
+                        receipt = self._guide.cancel_guide(self._guide._cancel_pending_reason or "guide_cancel")
+                    finally:
+                        self._guide_retiring = prev_retiring
+                    if not self._guide.active or (
+                        isinstance(receipt, dict) and receipt.get("cancel_pending") is False
+                    ):
+                        sup_ret = bool(isinstance(receipt, dict) and receipt.get("superseded"))
+                        sc_ret = (
+                            False
+                            if sup_ret
+                            else (True if isinstance(receipt, dict) and receipt.get("stop_confirmed") is True else None)
+                        )
+                        self._guide_motion_active = False
+                        self._guide_owner_run_id = ""
+                        self._guide_owner_run = None
+                        self._finish_wp_stop(
+                            run,
+                            {"superseded": sup_ret, "stop_confirmed": sc_ret},
+                            task_id=state.task_id or run.domain_task_id,
+                            superseded=sup_ret,
+                            navigation=navigation,
+                            domain_status=domain_status,
+                        )
+                return
+            state.waypoint_mission_active = False
+            state.paused_for_companion = False
+            state.native_hold = False
+            if state.stage not in {"arrived", "failed", "cancelled"}:
+                state.stage = "failed" if t_state == "FAILED" else "cancelled"
+            self._guide._cancel_pending_reason = ""
+            self._guide.critic.reset()
+            self._guide_motion_active = False
+            self._guide_owner_run_id = ""
+            self._guide_owner_run = None
+            self._finish_wp_stop(
+                run,
+                sync,
+                task_id=state.task_id or run.domain_task_id,
+                superseded=superseded,
+                navigation=navigation,
+                domain_status=domain_status,
+            )
+            return
+        nav_stopped = isinstance(navigation, dict) and (
+            navigation.get("stop_confirmed") is True
+            or (
+                navigation.get("terminal") is True
+                and str(navigation.get("state") or "").upper()
+                in {"CANCELLED", "CANCELED", "STOPPED", "FAILED", "SUCCEEDED", "IDLE"}
+                and navigation.get("stop_confirmed") is not False
+            )
+        )
+        dom_stopped = isinstance(domain_status, dict) and (
+            domain_status.get("stop_confirmed") is True
+            or (
+                domain_status.get("terminal") is True
+                and str(domain_status.get("state_name") or domain_status.get("current_state") or "").upper()
+                in {"CANCELLED", "CANCELED", "STOPPED", "FAILED", "SUCCEEDED", "REACHED"}
+                and domain_status.get("stop_confirmed") is not False
+            )
+        )
+        nav_superseded = (
+            isinstance(navigation, dict)
+            and str(navigation.get("state") or "").upper() == "SUPERSEDED"
+            and navigation.get("owned") is False
+        )
+        if not (nav_stopped or dom_stopped or nav_superseded):
+            return
+        state.paused_for_companion = False
+        state.native_hold = False
+        state.stage = "cancelled"
+        self._guide._cancel_pending_reason = ""
+        self._guide.critic.reset()
+        self._guide_motion_active = False
+        self._guide_owner_run_id = ""
+        self._guide_owner_run = None
+        if nav_stopped or dom_stopped:
+            self._sync_planner_revision(run)
+            self._clear_stop_wait(run, confirmed=True)
+        else:
+            run.guide_stop_confirmed = False
+            run.stop_wait_kind = "planner_superseded"
+            self._capture_stop_nav_seq(run)
+
+    def _retire_guide(self, reason: str, *, owner_run_id: str | None = None) -> dict[str, Any] | None:
+        if owner_run_id is not None and self._guide_owner_run_id != owner_run_id:
+            return None
+        state = self._guide.state
+        was_wp = bool(state is not None and state.waypoint_mission_active)
+        owner_run = (
+            self._guide_owner_run
+            if self._guide_owner_run is not None and self._guide_owner_run.run_id == self._guide_owner_run_id
+            else (
+                self._active_run
+                if self._active_run is not None and self._active_run.run_id == self._guide_owner_run_id
+                else None
+            )
+        )
+        first_cancel = (
+            owner_run is not None
+            and owner_run.stop_wait_kind in {"", "waypoint_pending"}
+            and (state is None or state.stage != "cancelling")
+        )
+        self._capture_stop_nav_seq(owner_run, force=first_cancel)
+        receipt: dict[str, Any] | None = None
+        if self._guide.active:
+            if (
+                reason == "stale_guide_owner"
+                and state is not None
+                and not state.waypoint_mission_active
+                and self._guide_owner_run_id
+                and owner_run is None
+            ):
+                state.paused_for_companion = False
+                state.native_hold = False
+                state.stage = "cancelled"
+                self._guide.critic.reset()
+                receipt = {"accepted": False, "stop_confirmed": False, "cancel_pending": False, "reason": reason}
+            elif (
+                state is not None
+                and state.stage == "cancelling"
+                and owner_run is not None
+                and owner_run.run_id == self._guide_owner_run_id
+                and (not state.waypoint_mission_active or self._wp_cancel_accepted(state))
+            ):
+                self._guide_motion_active = False
+                return {
+                    "accepted": bool(state.waypoint_mission_active and self._wp_cancel_accepted(state)),
+                    "stop_confirmed": False,
+                    "cancel_pending": True,
+                    "task_id": state.task_id,
+                    "reason": self._guide._cancel_pending_reason or reason,
+                }
+            else:
+                prev_retiring = self._guide_retiring
+                self._guide_retiring = True
+                try:
+                    receipt = self._guide.cancel_guide(reason)
+                finally:
+                    self._guide_retiring = prev_retiring
+        self._guide_motion_active = False
+        raw_receipt = receipt.get("raw") if isinstance(receipt, dict) and isinstance(receipt.get("raw"), dict) else {}
+        retire_sup = (
+            state is not None
+            and bool(state.control_log)
+            and state.control_log[-1].get("action") == "retire_superseded_guide"
+        )
+        superseded = retire_sup or (
+            isinstance(receipt, dict)
+            and (
+                receipt.get("superseded") is True
+                or raw_receipt.get("superseded") is True
+                or str(receipt.get("reason") or "").startswith(("superseded_task_id:", "unowned_active_task_id:"))
+            )
+        )
+        if superseded and self._guide.active:
+            if state is not None:
+                state.paused_for_companion = False
+                state.native_hold = False
+                state.waypoint_mission_active = False
+                state.stage = "cancelled"
+            self._guide._cancel_pending_reason = ""
+            self._guide.critic.reset()
+            receipt = {**receipt, "cancel_pending": False, "stop_confirmed": False}
+        if isinstance(receipt, dict) and receipt.get("cancel_pending") is True and self._guide.active:
+            if owner_run is not None:
+                owner_run.guide_stop_confirmed = False
+                if state is not None and state.waypoint_mission_active:
+                    owner_run.stop_wait_kind = "waypoint_stop"
+                    owner_run.stop_wait_task_id = state.task_id or owner_run.domain_task_id
+            return receipt
+        if owner_run is not None:
+            if superseded:
+                owner_run.guide_stop_confirmed = False
+                owner_run.stop_wait_kind = (
+                    "waypoints_superseded"
+                    if (was_wp or owner_run.domain_task_type == "waypoints")
+                    else "planner_superseded"
+                )
+                owner_run.stop_wait_task_id = (state.task_id if state is not None else "") or owner_run.domain_task_id
+            elif isinstance(receipt, dict):
+                if receipt.get("stop_confirmed") is True:
+                    self._clear_stop_wait(owner_run, confirmed=True)
+                else:
+                    owner_run.guide_stop_confirmed = False
+            elif owner_run.guide_stop_confirmed is None:
+                self._clear_stop_wait(owner_run, confirmed=True)
+            if owner_run.domain_task_type == "waypoints":
+                if not superseded:
+                    self._sync_planner_revision(owner_run)
+                owner_run.domain_task_id = ""
+                owner_run.domain_task_type = ""
+                owner_run.motion_submitted = False
+        self._guide_owner_run_id = ""
+        self._guide_owner_run = None
+        return receipt
+
+    def _clear_navigation_context(
+        self,
+        reason: str,
+        *,
+        reset_fallback_memory: bool = False,
+    ) -> None:
+        if self._cancel_active_run(reason):
+            self.planner_status.publish("AGENT_CANCELLED")
+        receipt = self._retire_guide(reason)
+        if not (isinstance(receipt, dict) and receipt.get("cancel_pending") is True and self._guide.active):
+            self._guide.critic.reset()
+            self._guide.state = None
+        run = self._active_run
+        already_dom_stopped = (
+            run is not None
+            and run.domain_completion_reported is True
+            and not run.motion_submitted
+            and not (run.domain_task_type == "waypoints" and bool(run.domain_task_id))
+        )
+        if (
+            run is not None
+            and not already_dom_stopped
+            and not (self._guide.active and self._guide_owner_run_id == run.run_id)
+            and (run.motion_submitted or bool(run.domain_task_id) or run.follow_ref is not None)
+        ):
+            nav_st = self._motion_status(run)
+            dom_st = self._domain_task_status(run)
+            if self._nav_or_dom_stop_confirmed(run, nav_st, dom_st):
+                run.motion_submitted = False
+                if run.follow_ref is not None or (bool(run.domain_task_id) and run.domain_task_type != "waypoints"):
+                    run.domain_completion_reported = True
+                self._clear_stop_wait(run, confirmed=True)
+            else:
+                self._capture_stop_nav_seq(run, force=run.guide_stop_confirmed is not False)
+                run.guide_stop_confirmed = False
+                run.stop_wait_kind = "map_clear"
+        self._clear_observation_cache()
+        self._latest_observation_sequence = 0
+        self._rejected_source_ts = 0.0
+        self._rejected_boundary = None
+        self._latest_critic_alerts.clear()
+        self._metacognition.reset()
+        if reset_fallback_memory:
+            self._world_tools.bind_context(None)
+            self._world_tools._fallback_memory.reset()
+
+    def reset_for_map_clear(self, reason: str = "map_cleared") -> None:
+        """Reset active agent runs, guide mission, observations, and taboo state on map clear."""
+        self._clear_navigation_context(str(reason or "map_cleared"), reset_fallback_memory=True)
 
     def _on_navigation_goal_status(self, status: NavigationGoalStatus) -> None:
         data = status.to_dict()
@@ -569,11 +1508,60 @@ class AgentPlannerModule(Module, layer=4):
     # Multi-turn Agent Loop
     # ------------------------------------------------------------------
 
+    def _has_unconfirmed_stop(self, run: AgentRun | None) -> bool:
+        if run is None:
+            return False
+        if (
+            run.guide_stop_confirmed is False
+            or bool(run.stop_wait_kind)
+            or (
+                self._guide.active
+                and self._guide_owner_run_id == run.run_id
+                and self._guide.state is not None
+                and self._guide.state.stage == "cancelling"
+            )
+        ):
+            return True
+        if run.state in {"cancelled", "failed"} and (
+            run.follow_ref is not None
+            or (bool(run.domain_task_id) and run.domain_task_type != "waypoints")
+        ):
+            return not self._run_stop_confirmed(run, self._motion_status(run))
+        return False
+
+    def _reject_stop_pending(self, run: AgentRun | None) -> bool:
+        if not self._has_unconfirmed_stop(run) or run is None:
+            return False
+        self.planner_status.publish("AGENT_STOP_PENDING")
+        self._chat(
+            "assistant",
+            "上一任务尚未确认停止，请稍候。",
+            phase="agent_stop_pending",
+            run_id=run.run_id,
+        )
+        return True
+
     def _on_agent_instruction(self, instruction: str) -> None:
         """Handle multi-turn agent instruction (observe->think->act cycle)."""
         if not instruction.strip() or self._closed:
             return
         with self._run_lock:
+            prev = self._active_run
+            if prev is not None:
+                self._sync_pending_guide_stop(prev, self._motion_status(prev), self._domain_task_status(prev))
+                if self._reject_stop_pending(prev):
+                    return
+                if prev.state == "running" and (
+                    (self._guide.active and self._guide_owner_run_id == prev.run_id)
+                    or prev.follow_ref is not None
+                    or bool(prev.domain_task_id)
+                ):
+                    self._cancel_active_run("agent_instruction_replaced")
+                    if self._guide_owner_run_id == prev.run_id:
+                        self._retire_guide("agent_instruction_replaced", owner_run_id=prev.run_id)
+                    self._sync_pending_guide_stop(prev, self._motion_status(prev), self._domain_task_status(prev))
+                    if self._reject_stop_pending(prev):
+                        return
             run = self._new_run(instruction)
             if self._loop is None:
                 self._loop = asyncio.new_event_loop()
@@ -586,6 +1574,8 @@ class AgentPlannerModule(Module, layer=4):
     def _new_run(self, instruction: str) -> AgentRun:
         with self._run_lock:
             self._cancel_active_run("agent_instruction_replaced")
+            if self._guide_owner_run_id:
+                self._retire_guide("agent_instruction_replaced", owner_run_id=self._guide_owner_run_id)
             self._active_run = AgentRun(instruction)
             pose = self._current_robot_pose
             start_pose = (float(pose.x), float(pose.y), float(pose.z)) if self._valid_map_pose(pose) else None
@@ -669,6 +1659,8 @@ class AgentPlannerModule(Module, layer=4):
 
     def _domain_task_status(self, run: AgentRun) -> dict | None:
         if not run.domain_task_id:
+            return None
+        if run.domain_task_type == "waypoints":
             return None
         if run.domain_task_type == "navigation":
             return next(
@@ -766,7 +1758,16 @@ class AgentPlannerModule(Module, layer=4):
         return None
 
     def _cancel_run_motion(self, run: AgentRun, reason: str) -> bool:
-        if run.domain_task_id:
+        if self._guide.active and self._guide_owner_run_id == run.run_id:
+            receipt = self._retire_guide(reason, owner_run_id=run.run_id)
+            if run.domain_task_type == "waypoints" or (
+                isinstance(receipt, dict) and run.follow_ref is None and not run.domain_task_id
+            ):
+                return bool(isinstance(receipt, dict) and receipt.get("accepted"))
+        if run.domain_task_type == "waypoints":
+            if not run.motion_submitted or run.planner is None:
+                return False
+        elif run.domain_task_id:
             return self._cancel_domain_task(run, reason)
         if run.planner is None:
             return False
@@ -785,9 +1786,22 @@ class AgentPlannerModule(Module, layer=4):
                 return False
             run.cancelled, run.state = True, "cancelled"
             run.failure_reason = reason
+            first_cancel = run.stop_wait_kind in {"", "waypoint_pending"} and not (
+                self._guide.active
+                and self._guide_owner_run_id == run.run_id
+                and self._guide.state is not None
+                and self._guide.state.stage == "cancelling"
+            )
+            self._capture_stop_nav_seq(run, force=first_cancel)
             if run.future is not None:
                 run.future.cancel()
-            self._cancel_run_motion(run, reason)
+            retire_receipt = self._retire_guide(reason, owner_run_id=run.run_id)
+            if not (
+                isinstance(retire_receipt, dict)
+                and run.follow_ref is None
+                and (run.domain_task_type == "waypoints" or not run.domain_task_id)
+            ):
+                self._cancel_run_motion(run, reason)
             return True
 
     async def _execute_run(self, run: AgentRun):
@@ -798,7 +1812,7 @@ class AgentPlannerModule(Module, layer=4):
                     return state
                 if self._motion_was_superseded(run):
                     raise asyncio.CancelledError
-                refusal = self._completion_refusal(run)
+                refusal = self._check_run_completion(run)
                 success = state is not None and state.completed and not state.failure_reason and refusal is None
                 run.state = "done" if success else "failed"
                 run.failure_reason = "" if success else str(
@@ -862,6 +1876,15 @@ class AgentPlannerModule(Module, layer=4):
     def fork_conversation(self, conversation_id: str, message_id: str) -> dict:
         return self._conversation_store().fork(conversation_id, message_id)
 
+    @staticmethod
+    def _status_active(status: Mapping[str, Any]) -> bool:
+        state = status.get("state")
+        if state == "running":
+            return True
+        if state in {"cancelled", "failed"} and not status.get("stop_confirmed"):
+            return True
+        return status.get("stop_confirmed") is False
+
     def update_conversation(self, conversation_id: str, *, title: str | None = None,
                             archived: bool | None = None) -> dict:
         from decision.tasks.conversation import ConversationError
@@ -872,9 +1895,7 @@ class AgentPlannerModule(Module, layer=4):
                 status = _json.loads(self.get_agent_status())
                 owns_run = any(turn.get("run_id") == status.get("run_id")
                                for turn in store.snapshot(conversation_id)["turns"] if turn.get("run_id"))
-                if owns_run and (status["state"] == "running" or (
-                    status["state"] in {"cancelled", "failed"} and not status["stop_confirmed"]
-                )):
+                if owns_run and self._status_active(status):
                     raise ConversationError("conversation_active")
             return store.update(conversation_id, title=title, archived=archived)
 
@@ -898,10 +1919,7 @@ class AgentPlannerModule(Module, layer=4):
             run_conversation_id == conversation_id
             or (not run_conversation_id and any(turn.get("run_id") == run_id for turn in snapshot["turns"]))
         )
-        is_active = status.get("state") == "running" or (
-            status.get("state") in {"cancelled", "failed"} and not status.get("stop_confirmed")
-        )
-        snapshot["active_run"] = status if (owns_run and is_active) else None
+        snapshot["active_run"] = status if (owns_run and self._status_active(status)) else None
         return snapshot
 
     def list_bots(self) -> dict:
@@ -1207,6 +2225,22 @@ class AgentPlannerModule(Module, layer=4):
             workspace_cwd=workspace_cwd,
         )
 
+    def _record_agent_nav_failure(self, xy: Sequence[float], reason: str) -> None:
+        if not is_spatial_failure(reason):
+            return
+        if not (isinstance(xy, Sequence) and len(xy) >= 2):
+            return
+        try:
+            fx, fy = float(xy[0]), float(xy[1])
+        except (TypeError, ValueError):
+            return
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            return
+        now_ts = self._event_ts(pose=self._current_robot_pose)
+        if abs(float(self._metacognition.penalty_at(fx, fy, now_ts=now_ts))) > 1e-6:
+            return
+        self._metacognition.record_failure((fx, fy), ts=now_ts, reason=reason)
+
     async def _run_agent_loop(self, instruction: str, *, run: AgentRun | None = None):
         """Build AgentLoop with tool bindings and run."""
         from decision.tasks.agent import AgentLoop
@@ -1214,6 +2248,9 @@ class AgentPlannerModule(Module, layer=4):
         run = run or self._new_run(instruction)
         if not self._run_is_current(run) or self._llm_client is None:
             return
+        self._scout.reset()
+        self._metacognition.reset_trip()
+        self._latest_critic_alerts.clear()
 
         # Give the first decision the last outcome without replaying tools or restoring ownership.
         search_hint = ""
@@ -1249,18 +2286,27 @@ class AgentPlannerModule(Module, layer=4):
             timeout=self._timeout,
             llm_timeout=self._llm_timeout_sec,
             cancelled=lambda: not self._run_is_current(run) or self._motion_was_superseded(run),
-            completion_check=lambda: self._completion_refusal(run),
+            completion_check=lambda: self._check_run_completion(run),
             audit_sink=run.tool_audit,
             scout=self._scout if self._scout_enabled else None,
+            on_nav_failure=self._record_agent_nav_failure,
         )
         try:
             return await agent.run(instruction)
         finally:
             run.tool_audit[:] = list(agent._tool_call_audit)
 
+    def _check_run_completion(self, run: AgentRun) -> str | None:
+        with self._run_lock:
+            if run.guide_stop_confirmed is False:
+                self._sync_pending_guide_stop(run, self._motion_status(run), self._domain_task_status(run))
+            return self._completion_refusal(run)
+
     @staticmethod
     def _completion_refusal(run: AgentRun) -> str | None:
         """Reject a claimed success without evidence for execution tasks."""
+        if run.guide_stop_confirmed is False:
+            return "The waypoint or guide stop is not confirmed yet."
         if not run.requires_execution_evidence:
             return None
         if run.persistent_task:
@@ -1309,10 +2355,17 @@ class AgentPlannerModule(Module, layer=4):
             return
         with self._run_lock:
             run = self._active_run
-            if (run is None or run.domain_task_id != task_id
-                    or run.domain_completion_reported):
+            if (
+                run is None
+                or run.domain_task_type == "waypoints"
+                or run.domain_task_id != task_id
+                or run.domain_completion_reported
+            ):
                 return
             state = self._finish_domain_task(run, status)
+            if run.stop_wait_kind == "map_clear" and self._nav_or_dom_stop_confirmed(run, None, status):
+                run.motion_submitted = False
+                self._clear_stop_wait(run, confirmed=True)
             if run.state == "running":
                 return
             success = run.state == "done"
@@ -1396,6 +2449,7 @@ class AgentPlannerModule(Module, layer=4):
                 run.domain_task_id = task_id
                 run.domain_task_type = "inspection" if name == "start_inspection_route" else "navigation"
                 run.domain_completion_reported = False
+                AgentPlannerModule._clear_stop_wait(run)
             return
         if name not in {"get_navigation_status", "get_inspection_status"}:
             return
@@ -1452,7 +2506,11 @@ class AgentPlannerModule(Module, layer=4):
             if run is not None:
                 if run.state == "running":
                     reason = "task_active"
-                elif run.state in {"cancelled", "failed"} and not current["stop_confirmed"]:
+                elif (
+                    run.state in {"cancelled", "failed"}
+                    or run.guide_stop_confirmed is False
+                    or bool(run.stop_wait_kind)
+                ) and not current["stop_confirmed"]:
                     reason = "stop_unconfirmed"
             if reason:
                 return _json.dumps({"accepted": False, "reason": reason,
@@ -1505,11 +2563,27 @@ class AgentPlannerModule(Module, layer=4):
                 run = self._active_run
                 if run is None or run.state != "running":
                     return {**result, "reason": "task_not_running"}
+                if run.domain_task_type == "waypoints":
+                    receipt = self._guide_control(operation, run.domain_task_id, f"agent_{operation}")
+                    if not isinstance(receipt, dict):
+                        return {**result, "reason": "navigation_control_unavailable"}
+                    accepted = receipt.get("accepted") is True or receipt.get("ok") is True
+                    if accepted:
+                        self._sync_guide_hold(operation == "pause", run=run)
+                    return {
+                        **result,
+                        **receipt,
+                        "accepted": accepted,
+                        "ok": accepted,
+                        "task_status": _json.loads(self.get_agent_status()),
+                    }
                 if run.domain_task_id:
                     receipt = self._control_domain_task(run, operation, f"agent_{operation}")
                     if not isinstance(receipt, dict):
                         return {**result, "reason": "navigation_control_unavailable"}
                     accepted = receipt.get("accepted") is True or receipt.get("ok") is True
+                    if accepted:
+                        self._sync_guide_hold(operation == "pause", run=run)
                     return {
                         **result,
                         **receipt,
@@ -1526,6 +2600,8 @@ class AgentPlannerModule(Module, layer=4):
                 if not isinstance(receipt, dict):
                     return {**result, "reason": "navigation_control_invalid"}
                 accepted = receipt.get("accepted") is True
+                if accepted:
+                    self._sync_guide_hold(operation == "pause", run=run)
                 return {
                     **result,
                     **receipt,
@@ -1543,6 +2619,30 @@ class AgentPlannerModule(Module, layer=4):
                 return {**result, "accepted": accepted, "ok": accepted}
             return {**result, "accepted": True, "ok": True}
 
+    def _run_stop_confirmed(self, run: AgentRun, navigation: dict[str, Any] | None) -> bool:
+        guide_pending = self._guide.active and self._guide_owner_run_id == run.run_id
+        guide_confirmed = True if run.guide_stop_confirmed is None else run.guide_stop_confirmed
+        if guide_pending or not guide_confirmed or bool(run.stop_wait_kind):
+            return False
+        has_domain_task = bool(run.domain_task_id) and run.domain_task_type != "waypoints"
+        non_guide_motion = (
+            run.follow_ref is not None
+            or has_domain_task
+            or (run.motion_submitted and run.domain_task_type != "waypoints")
+        )
+        if non_guide_motion:
+            return (
+                run.domain_completion_reported
+                or (
+                    not has_domain_task
+                    and navigation is not None
+                    and navigation.get("stop_confirmed") is True
+                )
+            )
+        if run.domain_task_type == "waypoints":
+            return run.guide_stop_confirmed is True
+        return True
+
     @skill
     def cancel_agent_task(self, run_id: str) -> str:
         """Cancel only the specified Agent task; the result does not prove physical stopping."""
@@ -1552,7 +2652,9 @@ class AgentPlannerModule(Module, layer=4):
             if self._active_run.state == "done":
                 return _json.dumps({"cancel_requested": False, "reason": "task_not_running"})
             if self._active_run.cancelled and (
-                self._active_run.follow_ref is not None or self._active_run.domain_task_id
+                self._active_run.follow_ref is not None
+                or self._active_run.domain_task_id
+                or (self._guide.active and self._guide_owner_run_id == self._active_run.run_id)
             ):
                 self._cancel_run_motion(self._active_run, "agent_user_cancel")
             else:
@@ -1561,6 +2663,7 @@ class AgentPlannerModule(Module, layer=4):
             run = self._active_run
             navigation = self._motion_status(run)
             domain_status = self._domain_task_status(run)
+            self._sync_pending_guide_stop(run, navigation, domain_status)
             native_goal = None
             if isinstance(navigation, dict):
                 request_id = str(navigation.get("request_id") or "")
@@ -1571,11 +2674,7 @@ class AgentPlannerModule(Module, layer=4):
                                if str(item.get("task_id") or "") == task_id]
                     if matches:
                         native_goal = max(matches, key=lambda item: int(item.get("sequence") or 0))
-            stop_confirmed = (
-                not run.motion_submitted
-                or run.domain_completion_reported
-                or (navigation is not None and navigation.get("stop_confirmed") is True)
-            )
+            stop_confirmed = self._run_stop_confirmed(run, navigation)
             return _json.dumps({
                 "cancel_requested": True,
                 "stop_confirmed": stop_confirmed,
@@ -1595,6 +2694,7 @@ class AgentPlannerModule(Module, layer=4):
                 return _json.dumps({"state": "idle"})
             navigation = self._motion_status(run)
             domain_status = self._domain_task_status(run)
+            self._sync_pending_guide_stop(run, navigation, domain_status)
             if run.follow_ref is not None and run.state == "running" and navigation["terminal"]:
                 run.motion_success = navigation["success"]
                 run.state = ("done" if run.motion_success else
@@ -1611,14 +2711,17 @@ class AgentPlannerModule(Module, layer=4):
                                if str(item.get("task_id") or "") == task_id]
                     if matches:
                         native_goal = max(matches, key=lambda item: int(item.get("sequence") or 0))
-            stop_confirmed = (
-                run.state in {"cancelled", "failed"}
-                and (
-                    not run.motion_submitted
-                    or run.domain_completion_reported
-                    or (navigation is not None and navigation.get("stop_confirmed") is True)
+            if run.state == "running":
+                stop_confirmed = False
+            elif run.state in {"cancelled", "failed"}:
+                stop_confirmed = self._run_stop_confirmed(run, navigation)
+            else:
+                stop_confirmed = (
+                    run.guide_stop_confirmed is not False
+                    and not run.stop_wait_kind
+                    and not (self._guide.active and self._guide_owner_run_id == run.run_id)
+                    and not (run.domain_task_type == "waypoints" and bool(run.domain_task_id))
                 )
-            )
             return _json.dumps({
                 "run_id": run.run_id, "instruction": run.instruction,
                 "state": run.state, "motion_attempted": run.motion_attempted,
@@ -1642,10 +2745,32 @@ class AgentPlannerModule(Module, layer=4):
     def _agent_context(self, *, search_hint: str = "") -> dict:
         """Build context dict for the agent loop."""
         visible = ""
+        visible_boxes: list[dict[str, Any]] = []
         scene_graph = self._fresh_scene()
         if scene_graph is not None:
-            labels = [obj["label"] for obj in scene_graph["objects"] if obj["label"]]
+            objects = scene_graph.get("objects", ())
+            labels = [obj["label"] for obj in objects if obj.get("label")]
             visible = ", ".join(labels[:20])
+            for obj in objects:
+                if not isinstance(obj, Mapping):
+                    continue
+                lbl = str(obj.get("label") or "").strip()
+                bbox = obj.get("bbox_px") or obj.get("bbox") or obj.get("bbox_2d")
+                if not lbl or not (
+                    isinstance(bbox, Sequence)
+                    and not isinstance(bbox, (str, bytes))
+                    and len(bbox) == 4
+                ):
+                    continue
+                try:
+                    coords = [float(v) for v in bbox]
+                except (TypeError, ValueError):
+                    continue
+                if not all(math.isfinite(v) for v in coords) or coords[2] <= coords[0] or coords[3] <= coords[1]:
+                    continue
+                visible_boxes.append({"label": lbl, "bbox_px": coords})
+                if len(visible_boxes) >= 12:
+                    break
         memory_context = "none"
         if self._backends is not None and self._backends.vector_memory is not None:
             try:
@@ -1678,13 +2803,16 @@ class AgentPlannerModule(Module, layer=4):
         yaw = self._pose_yaw(pose) if valid_pose else 0.0
         taboos = self._metacognition.active_taboo_zones()
         taboo_summary = "; ".join(f"{t.kind}@({t.center_xy[0]:.1f},{t.center_xy[1]:.1f})" for t in taboos[:3])
-        k_arr = self._camera_intrinsics if self._camera_intrinsics is not None else getattr(self, "_K", None)
-        cam_t = self._observation_map_from_camera if self._observation_map_from_camera is not None else getattr(self, "_map_from_camera", None)
+        depth_img, k_arr, cam_t = self._fresh_rgbd()
+        rx = float(self._robot_pos[0]) if valid_pose else 0.0
+        ry = float(self._robot_pos[1]) if valid_pose else 0.0
+        rz = (float(self._robot_pos[2]) if len(self._robot_pos) >= 3 else 0.0) if valid_pose else 0.0
         return {
-            "robot_x": float(self._robot_pos[0]),
-            "robot_y": float(self._robot_pos[1]),
-            "robot_z": float(self._robot_pos[2]) if len(self._robot_pos) >= 3 else 0.0,
+            "robot_x": rx,
+            "robot_y": ry,
+            "robot_z": rz,
             "robot_yaw": yaw,
+            "pose_available": valid_pose,
             "visible_objects": visible or "none",
             "nav_status": self._last_nav_state or "IDLE",
             "memory_context": memory_context,
@@ -1694,15 +2822,56 @@ class AgentPlannerModule(Module, layer=4):
             "taboo_summary": taboo_summary,
             "camera_image": camera_image,
             "camera_available": camera_image is not None,
-            "depth_image": self._observation_depth,
+            "depth_image": depth_img,
             "camera_intrinsics": k_arr,
+            "camera_distortion": self._world_tools._current_distortion(),
             "cam_to_world": cam_t,
-            "ts": self._observation_ts if self._observation_ts is not None else (
-                float(pose.ts) if (valid_pose and pose is not None and pose.ts) else time.monotonic()
-            ),
+            "visible_boxes": visible_boxes,
+            "taboo_penalty_fn": self._metacognition.penalty_at,
+            "ts": self._effective_scout_ts(valid_pose, pose),
             "critic_alerts": list(self._latest_critic_alerts),
             "scene_graph": scene_graph,
         }
+
+    def _effective_scout_ts(self, valid_pose: bool, pose: PoseStamped | None) -> float:
+        sensor_ts: float | None = None
+        if self._observation_ts is not None:
+            cand = float(self._observation_ts)
+            if math.isfinite(cand) and cand > 0.0:
+                sensor_ts = cand
+        elif valid_pose and pose is not None and getattr(pose, "ts", 0.0):
+            cand = float(pose.ts)
+            if math.isfinite(cand) and cand > 0.0:
+                sensor_ts = cand
+
+        now_mono = time.monotonic()
+        if sensor_ts is not None:
+            if not self._scout_ts_is_sensor:
+                self._scout_ts_is_sensor = True
+                self._last_scout_base_ts = sensor_ts
+                self._last_scout_mono = now_mono
+                self._last_scout_ts = sensor_ts
+                # Drop any monotonic-domain scout clock anchor when the first sensor stamp arrives.
+                if (
+                    float(getattr(self._scout, "_last_think_ts", -1e18)) > sensor_ts
+                    or float(getattr(self._scout, "last_marker_ts", 0.0)) > sensor_ts
+                ):
+                    self._scout.reset()
+                return sensor_ts
+            base_ts = sensor_ts
+        elif self._scout_ts_is_sensor:
+            base_ts = self._last_scout_base_ts
+        else:
+            base_ts = now_mono
+
+        if base_ts > self._last_scout_base_ts or self._last_scout_mono <= 0.0:
+            self._last_scout_base_ts = base_ts
+            self._last_scout_mono = now_mono
+            eff_ts = max(base_ts, self._last_scout_ts + 1e-4) if self._last_scout_ts > 0.0 else base_ts
+        else:
+            eff_ts = max(self._last_scout_ts + 1e-4, base_ts + max(0.0, now_mono - self._last_scout_mono))
+        self._last_scout_ts = eff_ts
+        return eff_ts
 
     # ------------------------------------------------------------------
     # Agent tool handlers
@@ -1714,6 +2883,8 @@ class AgentPlannerModule(Module, layer=4):
         run = run or self._active_run
         if run is None or not self._run_is_current(run):
             raise asyncio.CancelledError
+        if self._waypoint_motion_pending(run, allow_fallback_guide=True):
+            return _json.dumps({"accepted": False, "reason": "waypoint_mission_pending"})
         run.motion_attempted, run.motion_success = True, False
         if z is None:
             if not self._valid_map_pose(self._current_robot_pose):
@@ -1765,6 +2936,25 @@ class AgentPlannerModule(Module, layer=4):
             return matches[0]
         return clean_lbl
 
+    def _event_ts(self, event: Any = None, *, pose: Any = None) -> float:
+        if isinstance(event, Mapping):
+            for key in ("ts", "timestamp"):
+                val = event.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and float(val) > 0.0:
+                    return float(val)
+        stamps = [
+            float(val)
+            for val in (
+                getattr(self._current_robot_pose, "ts", None),
+                getattr(pose, "ts", None),
+                self._observation_ts,
+                self._latest_observation_source_ts,
+                getattr(self._metacognition, "_last_ts", None),
+            )
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and float(val) > 0.0
+        ]
+        return max(stamps) if stamps else time.time()
+
     async def _tool_navigate_to_object(
         self, label: str, *, run: AgentRun | None = None, snapshot_id: str = "",
         reference: dict[str, str] | None = None,
@@ -1773,6 +2963,8 @@ class AgentPlannerModule(Module, layer=4):
         run = run or self._active_run
         if run is None or not self._run_is_current(run):
             raise asyncio.CancelledError
+        if self._waypoint_motion_pending(run, allow_fallback_guide=True):
+            return _json.dumps({"accepted": False, "reason": "waypoint_mission_pending"})
         enriched = label if reference is not None or run.object_query_instruction else self._enrich_target_modifiers(
             label, run.instruction,
         )
@@ -1800,6 +2992,8 @@ class AgentPlannerModule(Module, layer=4):
         with self._run_lock:
             if not self._run_is_current(run) or self._motion_was_superseded(run):
                 raise asyncio.CancelledError
+            if self._waypoint_motion_pending(run, allow_fallback_guide=True):
+                return _json.dumps({"accepted": False, "reason": "waypoint_mission_pending"})
             if run.follow_ref is not None or run.persistent_task:
                 return _json.dumps({"accepted": False, "reason": "task_active"})
             planner = self._backends.get("SemanticPlannerModule") if self._backends else None
@@ -1816,16 +3010,24 @@ class AgentPlannerModule(Module, layer=4):
                           **({"reference": reference} if reference is not None else {}),
                       ))
             run.motion_submitted = result.get("owned") is True
-            if run.motion_submitted and run.domain_completion_reported:
-                # Cancellation now belongs to the semantic task, not the finished native leg.
-                run.domain_task_id = run.domain_task_type = ""
-                run.domain_completion_reported = False
-                run.state, run.summary, run.failure_reason = "running", "", ""
+            if run.motion_submitted:
+                self._sync_planner_revision(run)
+                self._clear_stop_wait(run)
+                if run.domain_completion_reported or (
+                    run.domain_task_type == "waypoints"
+                    and not (self._guide.active and self._guide_owner_run_id == run.run_id)
+                ):
+                    # Cancellation now belongs to the semantic task, not the finished native leg.
+                    run.domain_task_id = run.domain_task_type = ""
+                    run.domain_completion_reported = False
+                    run.state, run.summary, run.failure_reason = "running", "", ""
         while True:
             if not self._run_is_current(run):
                 raise asyncio.CancelledError
             if result.get("state") == "SUPERSEDED":
                 raise asyncio.CancelledError
+            if self._guide_motion_active and run.run_id == self._guide_owner_run_id:
+                self._sync_guide_hold_status(result, run=run)
             if result.get("terminal") is True:
                 if run.follow_submitted and str(result.get("state") or "").lower() == "cancelled":
                     raise asyncio.CancelledError
@@ -1840,6 +3042,23 @@ class AgentPlannerModule(Module, layer=4):
                         if run.clause_ledger:
                             run.clause_ledger.record_arrival(visual=True, robot_pose=target.get("robot_position"))
                 run.motion_success = result.get("success") is True
+                state_upper = str(result.get("state") or "").upper()
+                fail_reason = str(result.get("reason") or state_upper or "nav_failed")
+                planner_owns_meta = getattr(planner, "metacognition", None) is self._metacognition
+                if (
+                    pose is not None
+                    and not run.motion_success
+                    and not planner_owns_meta
+                    and result.get("owned") is not False
+                    and state_upper != "UNAVAILABLE"
+                    and is_spatial_failure(state_upper)
+                    and is_spatial_failure(fail_reason)
+                ):
+                    self._metacognition.record_failure(
+                        (float(pose.x), float(pose.y)),
+                        ts=self._event_ts(result, pose=pose),
+                        reason=fail_reason,
+                    )
                 return _json.dumps(result)
             await asyncio.sleep(0.05)
             result = planner.owned_instruction_status(run.run_id)
@@ -1863,10 +3082,110 @@ class AgentPlannerModule(Module, layer=4):
             cue=cue.to_dict(),
         )
 
+    @staticmethod
+    def _control_planner_motion(
+        planner: Any,
+        run_id: str,
+        operation: str,
+        task_id: str,
+        reason: str,
+    ) -> dict[str, Any] | None:
+        ctrl = getattr(planner, f"{operation}_owned_instruction", None)
+        if not callable(ctrl):
+            return None
+        res = ctrl(run_id, reason)
+        if isinstance(res, dict):
+            return res
+        accepted = bool(res)
+        if operation == "cancel":
+            status_fn = getattr(planner, "owned_instruction_status", None)
+            status = status_fn(run_id) if callable(status_fn) else None
+            if isinstance(status, dict):
+                state_name = str(status.get("state") or "").strip().upper()
+                superseded = (
+                    status.get("stop_confirmed") is not True
+                    and (state_name == "SUPERSEDED" or status.get("owned") is False)
+                )
+                stopped = not superseded and (
+                    status.get("stop_confirmed") is True
+                    or (
+                        status.get("terminal") is True
+                        and state_name in {"CANCELLED", "CANCELED", "STOPPED", "FAILED", "SUCCEEDED", "IDLE"}
+                        and status.get("stop_confirmed") is not False
+                    )
+                )
+                return {
+                    "accepted": False if superseded else (accepted or stopped),
+                    "task_id": str(status.get("task_id") or task_id or ""),
+                    "stop_confirmed": stopped,
+                    "superseded": superseded,
+                    "state": state_name or ("CANCELLED" if stopped else "CANCELLING"),
+                }
+            return {
+                "accepted": accepted,
+                "task_id": task_id,
+                "stop_confirmed": False,
+                "state": "CANCELLING" if accepted else "CANCEL_REJECTED",
+            }
+        return {"accepted": accepted, "task_id": task_id}
+
     def _guide_control(self, operation: str, task_id: str, reason: str) -> dict[str, Any] | None:
         wp_client = self._guide._waypoints_client
         gstate = self._guide.state
+        active_run = self._active_run
+        owner_run = (
+            self._guide_owner_run
+            if self._guide_owner_run is not None and self._guide_owner_run.run_id == self._guide_owner_run_id
+            else (
+                active_run
+                if active_run is not None and active_run.run_id == self._guide_owner_run_id
+                else None
+            )
+        )
+        if operation != "cancel":
+            if self._guide_owner_run_id and (
+                not self._guide_motion_active
+                or active_run is None
+                or active_run.cancelled
+                or active_run.run_id != self._guide_owner_run_id
+            ):
+                return {"accepted": False, "reason": "stale_guide_owner", "task_id": task_id}
+        else:
+            valid_active_owner = (
+                owner_run is not None
+                and (
+                    self._guide_retiring
+                    or self._guide_motion_active
+                    or (gstate is not None and gstate.stage == "cancelling")
+                )
+            )
+            if self._guide_owner_run_id and not valid_active_owner:
+                return {"accepted": False, "reason": "stale_guide_owner", "task_id": task_id}
         if gstate is not None and gstate.waypoint_mission_active and wp_client is not None:
+            gate = getattr(self._guide, "_gate_waypoint_action", None)
+            if callable(gate):
+                owned, own_reason = gate(gstate, f"{operation}_waypoints")
+                if not owned:
+                    superseded = own_reason.startswith(("superseded_task_id:", "unowned_active_task_id:"))
+                    if superseded:
+                        if owner_run is not None:
+                            self._capture_stop_nav_seq(owner_run, force=owner_run.guide_stop_confirmed is not False)
+                            owner_run.guide_stop_confirmed = False
+                            owner_run.stop_wait_kind = "waypoints_superseded"
+                            owner_run.stop_wait_task_id = gstate.task_id or owner_run.domain_task_id
+                            if owner_run.domain_task_type == "waypoints":
+                                owner_run.domain_task_id = owner_run.domain_task_type = ""
+                                owner_run.motion_submitted = False
+                        self._guide_motion_active = False
+                        self._guide_owner_run_id = ""
+                        self._guide_owner_run = None
+                    return {
+                        "accepted": False,
+                        "stop_confirmed": False,
+                        "cancel_pending": operation == "cancel" and not superseded,
+                        "task_id": gstate.task_id,
+                        "reason": own_reason,
+                    }
             method_map = {
                 "pause": "pause_waypoints",
                 "resume": "resume_waypoints",
@@ -1878,24 +3197,53 @@ class AgentPlannerModule(Module, layer=4):
                 res = fn(reason=reason)
                 if isinstance(res, dict):
                     return res
-                return {"accepted": bool(getattr(res, "accepted", False)), "task_id": gstate.task_id}
-        run = self._active_run
-        if run is not None and run.domain_task_id == task_id:
-            return self._control_domain_task(run, operation, reason)
-        if self._backends is None:
-            return None
-        request_id = f"guide-{operation}-{uuid.uuid4().hex}"
-        goals = self._backends.get("nav.goals")
-        fn = getattr(goals, f"submit_{operation}", None) if goals is not None else None
-        if callable(fn):
-            res = fn(reason, task_id=task_id, request_id=request_id)
-            return res if isinstance(res, dict) else {"accepted": bool(res), "task_id": task_id}
-        planner = self._backends.get("SemanticPlannerModule")
-        if run is not None and planner is not None:
-            ctrl = getattr(planner, f"{operation}_owned_instruction", None)
-            if callable(ctrl):
-                res = ctrl(run.run_id, reason)
+                raw = getattr(res, "raw", None)
+                out = dict(raw) if isinstance(raw, dict) else {}
+                out.setdefault("accepted", bool(getattr(res, "accepted", False)))
+                out.setdefault("task_id", str(getattr(res, "task_id", "") or gstate.task_id))
+                if getattr(res, "reason", None) is not None:
+                    out.setdefault("reason", str(res.reason))
+                return out
+        if operation == "cancel" and not (self._guide_retiring or self._guide_motion_active or self._guide.active):
+            return {"accepted": False, "reason": "stale_guide_owner", "task_id": task_id}
+        run = owner_run if operation == "cancel" and owner_run is not None else active_run
+        if operation != "cancel":
+            if not self._guide_motion_active or run is None or run.cancelled or run.run_id != self._guide_owner_run_id:
+                return {"accepted": False, "reason": "stale_guide_owner", "task_id": task_id}
+        elif run is None or (self._guide_owner_run_id and run.run_id != self._guide_owner_run_id):
+            if not task_id and not self._guide_owner_run_id:
+                return {"accepted": True, "stop_confirmed": True, "task_id": "", "state": "IDLE"}
+            return {"accepted": False, "reason": "stale_guide_owner", "task_id": task_id}
+        if run.domain_task_id and (run.domain_task_id == task_id or (operation == "cancel" and not task_id)):
+            receipt = self._control_domain_task(run, operation, reason)
+            if operation == "cancel" and isinstance(receipt, dict) and "stop_confirmed" not in receipt:
+                dom_st = self._domain_task_status(run)
+                stopped = isinstance(dom_st, dict) and dom_st.get("terminal") is True
+                receipt = {**receipt, "stop_confirmed": stopped}
+            return receipt
+        planner = (
+            run.planner
+            or (self._backends.get("SemanticPlannerModule") if self._backends is not None else None)
+        )
+        if run.motion_submitted and planner is not None:
+            res = self._control_planner_motion(planner, run.run_id, operation, task_id, reason)
+            if res is not None:
+                return res
+        if task_id and self._backends is not None:
+            request_id = f"guide-{operation}-{uuid.uuid4().hex}"
+            goals = self._backends.get("nav.goals")
+            fn = getattr(goals, f"submit_{operation}", None) if goals is not None else None
+            if callable(fn):
+                res = fn(reason, task_id=task_id, request_id=request_id)
                 return res if isinstance(res, dict) else {"accepted": bool(res), "task_id": task_id}
+        if planner is not None:
+            res = self._control_planner_motion(planner, run.run_id, operation, task_id, reason)
+            if res is not None:
+                if operation == "cancel" and res.get("superseded") is True and not run.domain_task_id and not task_id:
+                    return {"accepted": True, "stop_confirmed": True, "task_id": "", "state": "IDLE"}
+                return res
+        if operation == "cancel" and not task_id:
+            return {"accepted": True, "stop_confirmed": True, "task_id": "", "state": "IDLE"}
         return None
 
     def _guide_speed(self, task_id: str, max_speed_mps: float, reason: str) -> dict[str, Any] | None:
@@ -1923,6 +3271,34 @@ class AgentPlannerModule(Module, layer=4):
         visible = [str(o.get("label") or "") for o in (scene or {}).get("objects", ()) if o.get("label")]
         return self._guide.handle_reactive_qa(question, memory=memory, visible_labels=visible)
 
+    async def _confirm_guide_stop(
+        self,
+        run: AgentRun,
+        state: Any,
+        execution: Any,
+    ) -> Any:
+        if self._guide.state is not state or state.stage != "cancelling":
+            return execution
+        conf = self._guide.confirm_blocked_stop(execution if isinstance(execution, dict) else None)
+        planner = run.planner or (
+            self._backends.get("SemanticPlannerModule") if self._backends is not None else None
+        )
+        status_fn = getattr(planner, "owned_instruction_status", None) if planner is not None else None
+        deadline = time.monotonic() + 5.0
+        for _ in range(100):
+            if conf.get("confirmed") or not callable(status_fn) or not self._run_is_current(run):
+                break
+            if time.monotonic() >= deadline:
+                break
+            status = status_fn(run.run_id)
+            conf = self._guide.confirm_blocked_stop(status)
+            if conf.get("confirmed") or (isinstance(status, dict) and status.get("state") == "SUPERSEDED"):
+                execution = status
+                run.motion_success = False
+                break
+            await asyncio.sleep(0.05)
+        return execution
+
     async def _tool_guide_to(
         self,
         destination: str = "",
@@ -1932,7 +3308,7 @@ class AgentPlannerModule(Module, layer=4):
         site: str = "",
         destinations: list[str] | None = None,
         loop_mode: str = "once",
-        failure_policy: str = "skip",
+        failure_policy: str | None = None,
         optimize_order: bool = False,
         body_z_offset: float = 0.0,
         *,
@@ -1942,15 +3318,54 @@ class AgentPlannerModule(Module, layer=4):
         run = run or self._active_run
         if run is None or not self._run_is_current(run):
             raise asyncio.CancelledError
+        if self._waypoint_motion_pending(run):
+            return _json.dumps(
+                {
+                    "success": False,
+                    "accepted": False,
+                    "reason": "waypoint_mission_pending",
+                    "guide": None,
+                    "execution": {
+                        "success": False,
+                        "accepted": False,
+                        "reason": "waypoint_mission_pending",
+                    },
+                },
+                ensure_ascii=False,
+            )
         pose = self._current_robot_pose
-        if pose is not None and self._valid_map_pose(pose):
-            q = pose.pose.orientation
-            yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
-            robot_pose = (float(pose.x), float(pose.y), float(pose.z), yaw)
-        else:
-            robot_pose = (float(self._robot_pos[0]), float(self._robot_pos[1]), float(self._robot_pos[2]), 0.0)
         memory = self._world_tools.get_memory() if self._backends is not None else None
         clean_stops = [s for s in (destinations or ()) if (isinstance(s, dict) and s) or str(s or "").strip()]
+        if pose is None or not self._valid_map_pose(pose):
+            if len(clean_stops) < 2:
+                eff_dest = destination or (str(clean_stops[0]) if clean_stops else "")
+                probe = self._guide.anchor_destination(
+                    eff_dest, memory, (0.0, 0.0, 0.0, 0.0), snapshot_id=snapshot_id, site=site,
+                )
+                if probe.needs_clarification and probe.clarification:
+                    return _json.dumps(
+                        {"guide": None, "needs_clarification": True, "clarification": probe.clarification},
+                        ensure_ascii=False,
+                    )
+            run.motion_attempted = True
+            run.motion_success = False
+            return _json.dumps(
+                {
+                    "success": False,
+                    "reason": "fresh_map_pose_required",
+                    "guide": None,
+                    "execution": {"success": False, "reason": "fresh_map_pose_required"},
+                },
+                ensure_ascii=False,
+            )
+        q = pose.pose.orientation
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        robot_pose = (float(pose.x), float(pose.y), float(pose.z), yaw)
+        self._guide_owner_run_id = run.run_id
+        self._guide_owner_run = run
+        self._guide_motion_active = False
+        default_policy = "skip" if len(clean_stops) >= 2 else "stop"
+        eff_policy = str(failure_policy or default_policy).strip().lower() or default_policy
         if len(clean_stops) >= 2:
             state = self._guide.start_tour(
                 clean_stops,
@@ -1959,7 +3374,7 @@ class AgentPlannerModule(Module, layer=4):
                 mode=mode,
                 narration=narration,
                 loop_mode=loop_mode,
-                failure_policy=failure_policy,
+                failure_policy=eff_policy,
                 optimize_order=optimize_order,
                 task_id=run.domain_task_id,
                 ts=float(pose.ts if pose is not None else time.time()),
@@ -1975,11 +3390,14 @@ class AgentPlannerModule(Module, layer=4):
                 task_id=run.domain_task_id,
                 snapshot_id=snapshot_id,
                 site=site,
+                failure_policy=eff_policy,
                 ts=float(pose.ts if pose is not None else time.time()),
             )
         anchor = state.anchor
         if anchor.needs_clarification and anchor.clarification and len(clean_stops) < 2:
             state.stage = "awaiting_clarification"
+            self._guide_owner_run_id = ""
+            self._guide_owner_run = None
             return _json.dumps(
                 {
                     "guide": state.to_dict(),
@@ -1994,65 +3412,191 @@ class AgentPlannerModule(Module, layer=4):
             and bool(state.waypoints)
             and (bool(clean_stops) or anchor.kind in {"place", "support_surface"})
         )
-        if use_waypoints:
-            receipt = self._guide.dispatch_waypoints(body_z_offset=body_z_offset)
-            run.motion_attempted = True
-            run.motion_submitted = bool(receipt.get("accepted"))
-            if state.task_id:
-                run.domain_task_id = state.task_id
-                run.domain_task_type = "navigation"
-            if not run.motion_submitted:
-                run.motion_success = False
-                raw_result = _json.dumps({"success": False, **receipt}, ensure_ascii=False)
-            else:
-                terminal_state = "RUNNING"
-                last_sync: dict[str, Any] = {}
-                while True:
-                    if not self._run_is_current(run):
-                        self._guide.cancel_guide("agent_cancelled")
-                        raise asyncio.CancelledError
-                    last_sync = self._guide.sync_waypoint_status(robot_pose=robot_pose)
-                    terminal_state = str(last_sync.get("state") or "RUNNING").upper()
-                    if terminal_state in {"SUCCEEDED", "FAILED", "CANCELLED"}:
-                        break
-                    await asyncio.sleep(0.1)
-                run.motion_success = terminal_state == "SUCCEEDED"
-                raw_result = _json.dumps(
-                    {"success": run.motion_success, "state": terminal_state, **last_sync},
-                    ensure_ascii=False,
-                )
-        elif anchor.kind in {"place", "support_surface"} and anchor.target_xyz is not None:
-            for wp in state.waypoints[:-1]:
-                await self._tool_navigate_to(wp.x, wp.y, wp.yaw, wp.z, run=run, waypoint=True)
-                if not run.motion_success:
-                    break
-            final_wp = state.waypoints[-1] if state.waypoints else None
-            if final_wp is not None and (len(state.waypoints) == 1 or run.motion_success):
-                raw_result = await self._tool_navigate_to(
-                    final_wp.x, final_wp.y, final_wp.yaw, final_wp.z, run=run,
-                )
-            else:
-                raw_result = _json.dumps({"success": False, "reason": "waypoint_failed"})
-            if run.motion_success:
-                self._guide.mark_arrived(
-                    (final_wp.x, final_wp.y, final_wp.z, final_wp.yaw) if final_wp else robot_pose,
-                    confirmed=(anchor.kind == "place"),
-                    snapshot_id=anchor.snapshot_id,
-                )
-        else:
-            ref = {"snapshot_id": anchor.snapshot_id, "site": anchor.site} if (anchor.snapshot_id and anchor.site) else None
-            raw_result = await self._tool_navigate_to_object(
-                anchor.label or destination,
-                run=run,
-                snapshot_id=anchor.snapshot_id,
-                reference=ref,
-            )
-            if run.motion_success and run.object_confirmed:
-                self._guide.mark_arrived(robot_pose, confirmed=True, snapshot_id=anchor.snapshot_id)
+        run.motion_attempted = True
+        run.motion_success = False
+        self._clear_stop_wait(run)
+        self._guide_motion_active = True
         try:
-            execution = _json.loads(raw_result) if isinstance(raw_result, str) else raw_result
-        except (TypeError, ValueError):
-            execution = {"raw": raw_result}
+            if use_waypoints:
+                if not state.task_id:
+                    state.task_id = f"wp-{uuid.uuid4().hex[:12]}"
+                with self._run_lock:
+                    if not self._run_is_current(run):
+                        raise asyncio.CancelledError
+                    state.waypoint_mission_active = True
+                    run.domain_task_id = state.task_id
+                    run.domain_task_type = "waypoints"
+                    run.motion_submitted = True
+                    self._wp_dispatching_run_id = run.run_id
+                    self._capture_stop_nav_seq(run)
+                try:
+                    receipt = self._guide.dispatch_waypoints(body_z_offset=body_z_offset)
+                finally:
+                    with self._run_lock:
+                        if self._wp_dispatching_run_id == run.run_id:
+                            self._wp_dispatching_run_id = ""
+                dispatch_unknown = bool(receipt.get("dispatch_unknown") is True)
+                accepted = bool(receipt.get("accepted"))
+                with self._run_lock:
+                    if not accepted and not dispatch_unknown:
+                        run.motion_success = False
+                        run.motion_submitted = False
+                        self._clear_stop_wait(run, confirmed=True)
+                        run.domain_task_id = run.domain_task_type = ""
+                        state.waypoint_mission_active = False
+                        state.paused_for_companion = False
+                        state.native_hold = False
+                        state.stage = "failed"
+                        self._guide._cancel_pending_reason = ""
+                        self._guide.critic.reset()
+                        self._guide_motion_active = False
+                        self._guide_owner_run_id = ""
+                        self._guide_owner_run = None
+                        raw_result = _json.dumps({"success": False, **receipt}, ensure_ascii=False)
+                    elif not self._run_is_current(run):
+                        already_wp_stopped = (
+                            state.stage in {"cancelled", "failed"}
+                            and any(
+                                e.get("action") == "cancel_waypoints" and e.get("accepted") is True
+                                for e in state.control_log
+                            )
+                        )
+                        if not already_wp_stopped:
+                            state.waypoint_mission_active = True
+                            if state.stage in {"cancelled", "failed", "arrived"}:
+                                state.stage = "navigating"
+                            run.domain_task_id = state.task_id
+                            run.domain_task_type = "waypoints"
+                            run.motion_submitted = True
+                            self._guide_owner_run_id = run.run_id
+                            self._guide_owner_run = run
+                            if run.stop_wait_kind in {"planner_superseded", "waypoints_superseded"}:
+                                self._clear_stop_wait(run)
+                            self._capture_stop_nav_seq(run, force=True)
+                            self._retire_guide("agent_cancelled", owner_run_id=run.run_id)
+                        raise asyncio.CancelledError
+                    elif dispatch_unknown and not accepted:
+                        run.motion_success = False
+                        run.guide_stop_confirmed = False
+                        run.stop_wait_kind = "waypoint_pending"
+                        run.stop_wait_task_id = state.task_id or run.domain_task_id
+                        self._capture_stop_nav_seq(run)
+                        raw_result = _json.dumps({"success": False, **receipt}, ensure_ascii=False)
+                if accepted:
+                    terminal_state = "RUNNING"
+                    last_sync: dict[str, Any] = {}
+                    while True:
+                        if not self._run_is_current(run):
+                            self._retire_guide("agent_cancelled", owner_run_id=run.run_id)
+                            raise asyncio.CancelledError
+                        try:
+                            last_sync = self._guide.sync_waypoint_status(robot_pose=robot_pose)
+                        except (ConnectionError, TimeoutError, OSError, RuntimeError) as exc:
+                            logger.debug("Guide waypoint status poll error: %s", exc)
+                            await asyncio.sleep(0.2)
+                            continue
+                        terminal_state = str(last_sync.get("state") or "RUNNING").upper()
+                        if terminal_state in {"SUCCEEDED", "FAILED", "CANCELLED"}:
+                            break
+                        await asyncio.sleep(0.1)
+                    run.motion_success = terminal_state == "SUCCEEDED"
+                    superseded = (
+                        bool(last_sync.get("superseded"))
+                        or str(last_sync.get("reason") or "") == "superseded_task_id"
+                    )
+                    self._finish_wp_stop(
+                        run,
+                        last_sync,
+                        task_id=state.task_id or run.domain_task_id,
+                        superseded=superseded,
+                    )
+                    if terminal_state == "FAILED":
+                        fail_reason = str(last_sync.get("reason") or "guide_waypoints_failed")
+                        if is_spatial_failure(fail_reason):
+                            returning_home = bool(
+                                last_sync.get("returning_home")
+                                or getattr(self._guide, "_returning_home", False)
+                            )
+                            home_pose = getattr(self._guide, "_home_pose", None)
+                            active_wp = (
+                                state.waypoints[state.waypoint_idx]
+                                if 0 <= state.waypoint_idx < len(state.waypoints)
+                                else None
+                            )
+                            if returning_home and fail_reason != "all_stops_blocked":
+                                fail_xy = (
+                                    (float(home_pose[0]), float(home_pose[1]))
+                                    if home_pose is not None
+                                    else (float(robot_pose[0]), float(robot_pose[1]))
+                                )
+                            else:
+                                fail_xy = (
+                                    (float(active_wp.x), float(active_wp.y))
+                                    if active_wp is not None
+                                    else (float(robot_pose[0]), float(robot_pose[1]))
+                                )
+                            self._metacognition.record_failure(
+                                fail_xy,
+                                ts=self._event_ts(last_sync, pose=pose),
+                                reason=fail_reason,
+                            )
+                    raw_result = _json.dumps(
+                        {"success": run.motion_success, "state": terminal_state, **last_sync},
+                        ensure_ascii=False,
+                    )
+            elif anchor.kind in {"place", "support_surface"} and anchor.target_xyz is not None:
+                delegate_token = _GUIDE_DELEGATE_RUN.set(run.run_id)
+                try:
+                    for wp in state.waypoints[:-1]:
+                        if state.stage in {"cancelling", "cancelled", "failed"}:
+                            run.motion_success = False
+                            break
+                        await self._tool_navigate_to(wp.x, wp.y, wp.yaw, wp.z, run=run, waypoint=True)
+                        if not run.motion_success:
+                            break
+                    final_wp = state.waypoints[-1] if state.waypoints else None
+                    if (
+                        final_wp is not None
+                        and state.stage not in {"cancelling", "cancelled", "failed"}
+                        and (len(state.waypoints) == 1 or run.motion_success)
+                    ):
+                        raw_result = await self._tool_navigate_to(
+                            final_wp.x, final_wp.y, final_wp.yaw, final_wp.z, run=run,
+                        )
+                    else:
+                        raw_result = _json.dumps(
+                            {"success": False, "reason": self._guide._cancel_pending_reason or "waypoint_failed"}
+                        )
+                    if run.motion_success:
+                        self._guide.mark_arrived(
+                            (final_wp.x, final_wp.y, final_wp.z, final_wp.yaw) if final_wp else robot_pose,
+                            confirmed=(anchor.kind == "place"),
+                            snapshot_id=anchor.snapshot_id,
+                        )
+                finally:
+                    _GUIDE_DELEGATE_RUN.reset(delegate_token)
+            else:
+                ref = {"snapshot_id": anchor.snapshot_id, "site": anchor.site} if (anchor.snapshot_id and anchor.site) else None
+                delegate_token = _GUIDE_DELEGATE_RUN.set(run.run_id)
+                try:
+                    raw_result = await self._tool_navigate_to_object(
+                        anchor.label or destination,
+                        run=run,
+                        snapshot_id=anchor.snapshot_id,
+                        reference=ref,
+                    )
+                finally:
+                    _GUIDE_DELEGATE_RUN.reset(delegate_token)
+                if run.motion_success and run.object_confirmed:
+                    self._guide.mark_arrived(robot_pose, confirmed=True, snapshot_id=anchor.snapshot_id)
+            try:
+                execution = _json.loads(raw_result) if isinstance(raw_result, str) else raw_result
+            except (TypeError, ValueError):
+                execution = {"raw": raw_result}
+            if not use_waypoints:
+                execution = await self._confirm_guide_stop(run, state, execution)
+        finally:
+            self._retire_guide("guide_exited", owner_run_id=run.run_id)
         return _json.dumps({"guide": state.to_dict(), "execution": execution}, ensure_ascii=False)
 
     async def _tool_find_object(
@@ -2071,6 +3615,8 @@ class AgentPlannerModule(Module, layer=4):
         with self._run_lock:
             if not self._run_is_current(run) or self._motion_was_superseded(run):
                 raise asyncio.CancelledError
+            if self._waypoint_motion_pending(run):
+                return {"accepted": False, "reason": "waypoint_mission_pending"}, None
             if (run.motion_submitted and not run.motion_success) or run.follow_ref is not None:
                 return {"accepted": False, "reason": "task_active"}, None
             servo = self._backends.get("VisualServoModule") if self._backends else None
@@ -2090,10 +3636,13 @@ class AgentPlannerModule(Module, layer=4):
             run.follow_ref = {key: result[key] for key in ("follow_task_id", "product_session_id")}
             run.motion_submitted = run.follow_submitted = True
             run.persistent_task = not result["terminal"]
+            self._clear_stop_wait(run)
             return result, servo
 
     async def _tool_follow_person(self, description: str, *, run: AgentRun) -> str:
         if self._backends is None or self._backends.get("VisualServoModule") is None:
+            if self._waypoint_motion_pending(run):
+                return _json.dumps({"accepted": False, "reason": "waypoint_mission_pending"})
             run.motion_attempted, run.motion_success = True, False
             run.follow_submitted = True
             return await self._submit_motion(run, instruction=f"follow {description}")

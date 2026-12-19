@@ -9,6 +9,7 @@ navigation ownership.
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -429,13 +430,111 @@ class WorldInterface:
         recollect_fn = getattr(mem, "recollect_site_view", None)
         if not callable(recollect_fn):
             return None, {"ok": False, "error": "splat_recollection_unavailable", "site": site}
-        return recollect_fn(
-            site,
+        key = str(site or "").strip()
+        bgr, meta = recollect_fn(
+            key,
             azimuth_rad=azimuth_rad,
             elevation_rad=elevation_rad,
             distance_m=distance_m,
             size=size,
         )
+        if bgr is not None or not key:
+            return bgr, meta
+        # Allow landmark label or room queries to resolve their stored splat site/zone key.
+        candidates: list[str] = []
+        if callable(getattr(mem, "query_landmarks", None)):
+            for lm in mem.query_landmarks(key, limit=4):
+                cand = str(lm.get("site") or "").strip()
+                if cand and cand not in candidates:
+                    candidates.append(cand)
+        if callable(getattr(mem, "query_places", None)):
+            for pl in mem.query_places(key, limit=4):
+                pid = str(pl.get("place_id") or "").strip()
+                if pid and pid not in candidates:
+                    candidates.append(pid)
+        for cand in candidates:
+            bgr_c, meta_c = recollect_fn(
+                cand,
+                azimuth_rad=azimuth_rad,
+                elevation_rad=elevation_rad,
+                distance_m=distance_m,
+                size=size,
+            )
+            if bgr_c is not None:
+                return bgr_c, meta_c
+        return bgr, meta
+
+    def query_place_freshness(
+        self,
+        place_or_room: str = "",
+        query_concept: str = "",
+        *,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Inspect DejaVenu freshness, ECROM prevalence, and surprise events for a zone."""
+        mem = self._memory_getter()
+        places = getattr(mem, "_places", None)
+        if places is None or not getattr(places, "_nodes", None):
+            return {"ok": False, "error": "no_recorded_places"}
+        target = str(place_or_room or "").strip()
+        node = places._nodes.get(target) if target else None
+        if node is None and target and callable(getattr(mem, "query_places", None)):
+            matches = mem.query_places(target, limit=1)
+            if matches:
+                node = places._nodes.get(str(matches[0].get("place_id") or ""))
+        if node is None and target:
+            low = target.lower()
+            node = next(
+                (n for n in places._nodes.values() if n.room_label.lower() == low or n.name.lower() == low),
+                None,
+            )
+        if node is None and not target:
+            node = max(places._nodes.values(), key=lambda n: float(getattr(n, "updated_ts", 0.0)))
+        if node is None:
+            return {"ok": False, "error": f"place_not_found:{target}"}
+
+        snaps = getattr(mem, "_snapshots", ()) or ()
+        archive = getattr(mem, "_archive", ()) or ()
+        meta = getattr(mem, "metacognition", None)
+        clock_cands: list[float] = []
+        for s in snaps:
+            clock_cands.append(float(getattr(s, "ts", 0.0) or 0.0))
+        for a in archive:
+            raw_a = a.get("ts", a.get("timestamp", 0.0)) if isinstance(a, dict) else getattr(a, "ts", getattr(a, "timestamp", 0.0))
+            clock_cands.append(float(raw_a or 0.0))
+        for n in places._nodes.values():
+            clock_cands.append(float(getattr(n, "updated_ts", 0.0) or 0.0))
+        if meta is not None and getattr(meta, "_last_ts", None) is not None:
+            clock_cands.append(float(getattr(meta, "_last_ts", 0.0) or 0.0))
+        max_mem_ts = max((v for v in clock_cands if math.isfinite(v) and v > 0.0), default=0.0)
+        if now_ts is not None:
+            eff_ts = float(now_ts)
+        elif max_mem_ts > 1e9:
+            eff_ts = time.time()
+        elif max_mem_ts > 0.0:
+            eff_ts = max_mem_ts
+        else:
+            eff_ts = time.time()
+
+        freshness = float(places.freshness_at(node.place_id, eff_ts))
+        age_s = max(0.0, eff_ts - float(node.updated_ts)) if float(node.updated_ts) > 0.0 else 0.0
+        out: dict[str, Any] = {
+            "ok": True,
+            "place_id": node.place_id,
+            "room": node.room_label,
+            "name": node.name,
+            "visits": int(node.visits),
+            "freshness": round(freshness, 3),
+            "staleness": round(1.0 - freshness, 3),
+            "age_s": round(age_s, 1),
+            "objects": list(node.labels[:12]),
+        }
+        concept = str(query_concept or "").strip()
+        if concept and callable(getattr(mem, "zone_prevalence", None)):
+            out["prevalence"] = mem.zone_prevalence(node.place_id, concept, now_ts=eff_ts)
+        if callable(getattr(mem, "query_events", None)):
+            out["events"] = mem.query_events(place_id=node.place_id, limit=5)
+        return out
 
     def clear_viewport(self) -> None:
         self._last_topdown_meta = None

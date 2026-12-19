@@ -9,7 +9,8 @@ critic alerts, or progress stalls.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -389,6 +390,9 @@ def extract_navigable_points(
     robot_z: float = 0.0,
     num_rays: int = 5,
     max_range_m: float = 5.5,
+    D: Sequence[float] | np.ndarray | None = None,
+    taboo_penalty_fn: Callable[[float, float], float] | None = None,
+    branch_visit_fn: Callable[[float], tuple[int, bool]] | None = None,
 ) -> list[dict[str, Any]]:
     """Propose numbered pixel-grounded navigable waypoint markers across the camera FOV."""
     if depth is None or getattr(depth, "ndim", 0) < 2:
@@ -408,8 +412,8 @@ def extract_navigable_points(
 
     candidates: list[dict[str, Any]] = []
     for u in xs:
-        torso = query_pixel_depth(u, v_torso, depth, k_arr, T, patch_radius=4, max_depth_m=max_range_m + 3.0)
-        low = query_pixel_depth(u, v_low, depth, k_arr, T, patch_radius=4, max_depth_m=max_range_m + 3.0)
+        torso = query_pixel_depth(u, v_torso, depth, k_arr, T, patch_radius=4, max_depth_m=max_range_m + 3.0, D=D)
+        low = query_pixel_depth(u, v_low, depth, k_arr, T, patch_radius=4, max_depth_m=max_range_m + 3.0, D=D)
         chosen = torso if torso.get("ok") else low
         if not chosen.get("ok"):
             continue
@@ -431,30 +435,91 @@ def extract_navigable_points(
             T,
             standoff_m=0.80,
             max_range_m=float(max_range_m),
+            D=D,
         )
         if not goal.get("ok"):
             continue
         bearing_rad = float(chosen["bearing_rad"])
         robot_fwd = math.atan2(float(T[1, 2]), float(T[0, 2]))
         rel_deg = math.degrees(math.atan2(math.sin(bearing_rad - robot_fwd), math.cos(bearing_rad - robot_fwd)))
+        gx, gy = float(goal["goal_xy"][0]), float(goal["goal_xy"][1])
+        goal_yaw = float(goal["goal_yaw"])
+        taboo_pen = float(taboo_penalty_fn(gx, gy)) if callable(taboo_penalty_fn) else 0.0
+        if callable(branch_visit_fn):
+            raw_v, raw_dead = branch_visit_fn(goal_yaw)
+            visits, dead_end = int(raw_v), bool(raw_dead)
+        else:
+            visits, dead_end = 0, False
         candidates.append({
             "u": int(chosen["u"]),
             "v": int(chosen["v"]),
             "clearance_m": round(clearance, 2),
             "goal_xy": goal["goal_xy"],
-            "goal_z": goal["goal_z"],
-            "goal_yaw": goal["goal_yaw"],
+            "goal_z": round(float(robot_z), 3),
+            "goal_yaw": goal_yaw,
             "bearing_deg": round(rel_deg, 1),
+            "hit_xyz": goal["hit_xyz"],
+            "origin_xy": [round(float(T[0, 3]), 3), round(float(T[1, 3]), 3)],
+            "standoff_m": 0.80,
+            "max_range_m": float(max_range_m),
+            "taboo_penalty": round(taboo_pen, 3),
+            "branch_visits": visits,
+            "dead_end": dead_end,
         })
 
-    # Prefer forward open clearance.
+    # Rank by open clearance, low yaw turn, spatial taboo avoidance, and fresh branch exploration.
     candidates.sort(
-        key=lambda c: float(c["clearance_m"]) - 0.015 * abs(float(c["bearing_deg"])),
+        key=lambda c: (
+            float(c["clearance_m"])
+            - 0.015 * abs(float(c["bearing_deg"]))
+            + 2.5 * float(c["taboo_penalty"])
+            - 0.65 * min(int(c["branch_visits"]), 4)
+            - (3.0 if c["dead_end"] else 0.0)
+        ),
         reverse=True,
     )
     for idx, cand in enumerate(candidates, start=1):
         cand["marker"] = idx
     return candidates
+
+
+def _front_min_clearance(
+    depth: np.ndarray,
+    K: np.ndarray,
+    cam_to_world: np.ndarray,
+    *,
+    robot_z: float = 0.0,
+    num_rays: int = 3,
+    max_range_m: float = 5.5,
+    D: Sequence[float] | np.ndarray | None = None,
+) -> float | None:
+    """Measure raw minimum forward-center clearance (including <0.75m acute obstacles)."""
+    if depth is None or getattr(depth, "ndim", 0) < 2:
+        return None
+    k_arr = np.asarray(K, dtype=np.float64)
+    T = np.asarray(cam_to_world, dtype=np.float64)
+    if k_arr.shape != (3, 3) or T.shape != (4, 4):
+        return None
+    h, w = depth.shape[:2]
+    n_rays = max(1, int(num_rays))
+    xs = [w // 2] if n_rays == 1 else [int(round(w * (0.35 + 0.30 * i / max(1, n_rays - 1)))) for i in range(n_rays)]
+    v_torso = int(round(h * 0.50))
+    v_low = int(round(h * 0.64))
+    min_c: float | None = None
+    for u in xs:
+        torso = query_pixel_depth(u, v_torso, depth, k_arr, T, patch_radius=4, max_depth_m=max_range_m + 3.0, D=D)
+        low = query_pixel_depth(u, v_low, depth, k_arr, T, patch_radius=4, max_depth_m=max_range_m + 3.0, D=D)
+        chosen = torso if torso.get("ok") else low
+        if not chosen.get("ok"):
+            continue
+        if abs(float(chosen["world_xyz"][2]) - float(robot_z)) > 1.35:
+            continue
+        clearance = float(torso["depth_m"]) if torso.get("ok") else float(low["depth_m"])
+        if low.get("ok"):
+            clearance = min(clearance, float(low["depth_m"]))
+        if min_c is None or clearance < min_c:
+            min_c = clearance
+    return round(min_c, 2) if min_c is not None else None
 
 
 def annotate_scout_frame(
@@ -463,7 +528,7 @@ def annotate_scout_frame(
     *,
     extra_boxes: Sequence[Mapping[str, Any]] = (),
 ) -> np.ndarray:
-    """Draw numbered navigable pixel anchors and optional detection overlays onto BGR frame."""
+    """Draw color-coded numbered navigable anchors and detection overlays onto a BGR frame."""
     canvas = bgr.copy()
     for box in extra_boxes:
         bbox = box.get("bbox_px") or box.get("bbox")
@@ -479,11 +544,24 @@ def annotate_scout_frame(
         px, py = int(pt.get("u", 0)), int(pt.get("v", 0))
         marker = str(pt.get("marker", "?"))
         clear_m = pt.get("clearance_m")
-        tag = f"#{marker}" if clear_m is None else f"#{marker} {float(clear_m):.1f}m"
-        cv2.circle(canvas, (px, py), 12, (24, 185, 68), -1)
+        dead_end = bool(pt.get("dead_end", False))
+        taboo_pen = float(pt.get("taboo_penalty", 0.0) or 0.0)
+        visits = int(pt.get("branch_visits", 0) or 0)
+        if dead_end or taboo_pen < -0.05:
+            fill_bgr = (45, 55, 225)
+            status = " DEAD" if dead_end else " TABOO"
+        elif visits > 0:
+            fill_bgr = (30, 175, 245)
+            status = f" v{visits}"
+        else:
+            fill_bgr = (24, 185, 68)
+            status = ""
+        base_tag = f"#{marker}" if clear_m is None else f"#{marker} {float(clear_m):.1f}m"
+        tag = f"{base_tag}{status}"
+        cv2.circle(canvas, (px, py), 12, fill_bgr, -1)
         cv2.circle(canvas, (px, py), 13, (255, 255, 255), 2)
         cv2.putText(canvas, marker, (px - 5, py + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2, cv2.LINE_AA)
-        cv2.putText(canvas, tag, (max(4, px - 22), max(16, py - 18)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 255, 200), 1, cv2.LINE_AA)
+        cv2.putText(canvas, tag, (max(4, px - 22), max(16, py - 18)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, fill_bgr, 1, cv2.LINE_AA)
     return canvas
 
 
@@ -497,6 +575,8 @@ class ScoutPacket:
     markers: list[dict[str, Any]]
     annotated_bgr: np.ndarray | None
     elapsed_since_think_s: float
+    min_clearance_m: float | None = None
+    ts: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -506,6 +586,7 @@ class ScoutPacket:
             "marker_count": len(self.markers),
             "markers": list(self.markers),
             "elapsed_since_think_s": round(float(self.elapsed_since_think_s), 2),
+            "min_clearance_m": self.min_clearance_m,
         }
 
 
@@ -528,12 +609,34 @@ class LocalNavigationScout:
         self._stall_steps = max(2, int(stall_steps))
         self.reset()
 
-    def reset(self) -> None:
+    def reset(self, *, clear_markers: bool = True) -> None:
         self._steps = 0
         self._think_calls = 0
         self._last_think_ts = -1e18
         self._anchor_xy: tuple[float, float] | None = None
         self._stall_count = 0
+        if clear_markers or not hasattr(self, "last_markers"):
+            self.last_markers: list[dict[str, Any]] = []
+            self.last_marker_ts: float = 0.0
+
+    def commit_markers(self, markers: Sequence[Mapping[str, Any]], *, ts: float | None = None) -> None:
+        """Bind resolve_marker() and last_marker_ts to the exact markers shown to the model."""
+        self.last_markers = [dict(m) for m in markers]
+        if ts is not None and math.isfinite(float(ts)):
+            self.last_marker_ts = float(ts)
+
+    def resolve_marker(self, marker_id: int) -> dict[str, Any] | None:
+        """Resolve a numbered navigable anchor (#1..#N) from the latest Scout observation."""
+        if isinstance(marker_id, bool):
+            return None
+        try:
+            mid = int(marker_id)
+        except (TypeError, ValueError):
+            return None
+        for m in self.last_markers:
+            if m.get("marker") == mid:
+                return dict(m)
+        return None
 
     def observe(
         self,
@@ -547,6 +650,11 @@ class LocalNavigationScout:
         ts: float,
         critic_alerts: Sequence[Any] = (),
         annotate: bool = True,
+        commit_markers: bool = True,
+        D: Sequence[float] | np.ndarray | None = None,
+        extra_boxes: Sequence[Mapping[str, Any]] = (),
+        taboo_penalty_fn: Callable[[float, float], float] | None = None,
+        branch_visit_fn: Callable[[float], tuple[int, bool]] | None = None,
     ) -> ScoutPacket:
         """Evaluate whether heavy planning/VLM reasoning is warranted on this frame."""
         now_ts = float(ts)
@@ -563,18 +671,37 @@ class LocalNavigationScout:
                 self._stall_count += 1
 
         markers: list[dict[str, Any]] = []
+        raw_clear: float | None = None
         if depth is not None and K is not None and cam_to_world is not None:
-            markers = extract_navigable_points(depth, K, cam_to_world, robot_z=robot_z)
+            markers = extract_navigable_points(
+                depth,
+                K,
+                cam_to_world,
+                robot_z=robot_z,
+                D=D,
+                taboo_penalty_fn=taboo_penalty_fn,
+                branch_visit_fn=branch_visit_fn,
+            )
+            raw_clear = _front_min_clearance(depth, K, cam_to_world, robot_z=robot_z, D=D)
 
-        min_clear = min((float(m["clearance_m"]) for m in markers), default=99.0) if markers else None
+        marker_clear = min((float(m["clearance_m"]) for m in markers), default=None) if markers else None
+        if raw_clear is not None and marker_clear is not None:
+            min_clear: float | None = min(raw_clear, marker_clear)
+        else:
+            min_clear = raw_clear if raw_clear is not None else marker_clear
         elapsed = now_ts - self._last_think_ts if self._last_think_ts > -1e17 else 999.0
 
+        all_revisited = len(markers) >= 2 and all(
+            int(m.get("branch_visits", 0)) >= 2 or bool(m.get("dead_end")) for m in markers
+        )
         reason = "cruise_follow_plan"
         should_think = False
         if self._steps == 1:
             should_think, reason = True, "initial_orientation"
         elif critic_alerts:
             should_think, reason = True, "critic_alert"
+        elif all_revisited and elapsed >= self._min_think_s:
+            should_think, reason = True, "loop_detected"
         elif self._stall_count >= self._stall_steps and elapsed >= self._min_think_s:
             should_think, reason = True, "progress_stall"
         elif min_clear is not None and min_clear < self._caution_m and elapsed >= self._min_think_s:
@@ -590,8 +717,10 @@ class LocalNavigationScout:
         if should_think:
             self._think_calls += 1
             self._last_think_ts = now_ts
+            if commit_markers:
+                self.commit_markers(markers, ts=now_ts)
             if annotate and bgr is not None and getattr(bgr, "size", 0) > 0:
-                annotated = annotate_scout_frame(bgr, markers)
+                annotated = annotate_scout_frame(bgr, markers, extra_boxes=extra_boxes)
 
         return ScoutPacket(
             should_think=should_think,
@@ -600,6 +729,8 @@ class LocalNavigationScout:
             markers=markers,
             annotated_bgr=annotated,
             elapsed_since_think_s=elapsed,
+            min_clearance_m=min_clear,
+            ts=now_ts,
         )
 
     def stats(self) -> dict[str, Any]:
@@ -611,3 +742,115 @@ class LocalNavigationScout:
             "act_ticks": int(act),
             "think_skip_ratio": round(ratio, 3),
         }
+
+
+class AgentNavTracker:
+    """Compact AgentNav loop/dead-end tracker and bounded decision-history ledger."""
+
+    def __init__(self, *, cell_size_m: float = 2.0, max_history: int = 8) -> None:
+        self._cell_m = max(0.5, float(cell_size_m))
+        self._max_history = max(2, int(max_history))
+        self.reset()
+
+    def reset(self) -> None:
+        self._branch_visits: dict[tuple[tuple[int, int], int], int] = {}
+        self._dead_ends: set[tuple[tuple[int, int], int]] = set()
+        self._recent_moves: deque[tuple[tuple[int, int], tuple[int, int], tuple[tuple[int, int], int]]] = deque(maxlen=6)
+        self._history: deque[str] = deque(maxlen=self._max_history)
+        self._cell_warnings: dict[tuple[int, int], str] = {}
+
+    def _cell(self, xy: tuple[float, float]) -> tuple[int, int]:
+        return (int(round(float(xy[0]) / self._cell_m)), int(round(float(xy[1]) / self._cell_m)))
+
+    @staticmethod
+    def _octant(yaw_rad: float) -> int:
+        return int(round((float(yaw_rad) % (2.0 * math.pi)) / (math.pi / 4.0))) % 8
+
+    @staticmethod
+    def _fmt_warning(cell: tuple[int, int], visits: int, dead_end: bool, loop_level: int) -> str:
+        if loop_level >= 2:
+            why = "dead-end" if dead_end else f"repeated branch x{visits}"
+            return (
+                f"[LOOP_CRITICAL] Cell {cell} hit {why}; "
+                "use backtrack_to_node or choose an unvisited green #marker."
+            )
+        if loop_level == 1:
+            return f"[LOOP_WARNING] Branch at cell {cell} visited {visits}x; prefer an alternative #marker."
+        return ""
+
+    def branch_state(self, robot_xy: tuple[float, float], goal_yaw_rad: float) -> tuple[int, bool]:
+        """Return `(visits, dead_end)` for the discretized `(cell, 45deg octant)` heading."""
+        key = (self._cell(robot_xy), self._octant(goal_yaw_rad))
+        return int(self._branch_visits.get(key, 0)), (key in self._dead_ends)
+
+    def record_step(
+        self,
+        from_xy: tuple[float, float],
+        to_xy: tuple[float, float] | None,
+        *,
+        tool: str,
+        label: str = "",
+        yaw_rad: float | None = None,
+        ok: bool = True,
+        blocked: bool = False,
+        step: int = 0,
+    ) -> dict[str, Any]:
+        """Record one navigation decision, detecting dead ends, reversals, and branch loops."""
+        from_cell = self._cell(from_xy)
+        to_cell = self._cell(to_xy) if to_xy is not None else None
+        if yaw_rad is not None and math.isfinite(float(yaw_rad)):
+            eff_yaw = float(yaw_rad)
+        elif to_xy is not None and math.hypot(to_xy[0] - from_xy[0], to_xy[1] - from_xy[1]) > 1e-6:
+            eff_yaw = math.atan2(to_xy[1] - from_xy[1], to_xy[0] - from_xy[0])
+        else:
+            eff_yaw = 0.0
+        octant = self._octant(eff_yaw)
+        key = (from_cell, octant)
+        visits = self._branch_visits.get(key, 0) + 1
+        self._branch_visits[key] = visits
+
+        reversal = False
+        if self._recent_moves and to_cell is not None:
+            pf, pt, prev_key = self._recent_moves[-1]
+            if to_cell == pf and from_cell == pt and pf != pt:
+                reversal = True
+                self._dead_ends.add(prev_key)
+                if tool != "backtrack_to_node":
+                    self._dead_ends.add(key)
+        if blocked:
+            self._dead_ends.add(key)
+        if to_cell is not None and to_cell != from_cell:
+            self._recent_moves.append((from_cell, to_cell, key))
+
+        dead_end = key in self._dead_ends
+        loop_level = 2 if (dead_end or visits >= 3 or reversal) else (1 if visits >= 2 else 0)
+        warning = self._fmt_warning(from_cell, visits, dead_end, loop_level)
+        if warning:
+            self._cell_warnings[from_cell] = warning
+            if to_cell is not None and reversal:
+                self._cell_warnings[to_cell] = warning
+
+        tag = "DEAD" if blocked else ("OK" if ok else "FAIL")
+        desc = str(label or "").strip()[:16] or (f"({to_xy[0]:.1f},{to_xy[1]:.1f})" if to_xy is not None else f"o{octant}")
+        self._history.append(f"s{int(step)}:{tool}({desc})[{tag}]")
+        return {"visits": visits, "dead_end": dead_end, "loop_level": loop_level, "warning": warning}
+
+    def history_block(self, max_items: int = 5) -> str:
+        """Render a compact `[DECISION_HISTORY]` prompt line (<= 260 chars)."""
+        if not self._history:
+            return ""
+        items = list(self._history)[-max(1, int(max_items)) :]
+        return ("[DECISION_HISTORY] " + "; ".join(items))[:260]
+
+    def loop_warning(self, robot_xy: tuple[float, float]) -> str:
+        """Return any active `[LOOP_WARNING]` / `[LOOP_CRITICAL]` notice for `robot_xy`'s cell."""
+        cell = self._cell(robot_xy)
+        max_visits = max((v for (c, _), v in self._branch_visits.items() if c == cell), default=0)
+        has_dead = any(c == cell for c, _ in self._dead_ends)
+        if has_dead or max_visits >= 3:
+            return self._fmt_warning(cell, max_visits, has_dead, 2)
+        if cell in self._cell_warnings:
+            return self._cell_warnings[cell]
+        if max_visits >= 2:
+            return self._fmt_warning(cell, max_visits, False, 1)
+        return ""

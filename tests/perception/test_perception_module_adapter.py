@@ -540,3 +540,95 @@ def test_startup_readiness_does_not_block_on_first_frame(monkeypatch: Any) -> No
     finally:
         module.stop()
     assert module.startup_readiness() == "not_running"
+
+
+# Online map_clear keeps cutoff and unavailable stamp in trailing/sim sensor clock domain.
+def test_map_clear_trailing_clock(monkeypatch: Any) -> None:
+    import math
+
+    from runtime.msgs.geometry import Pose, Quaternion, Vector3
+    from runtime.msgs.nav import Odometry
+
+    class _SyncPipe(_Pipeline):
+        def process(self, frame: Any) -> Any:
+            self.processed.append(frame)
+            ts = float(frame.timestamp)
+            return SimpleNamespace(
+                status="positive",
+                reason="",
+                robot_pose=PoseStamped(ts=ts, frame_id="map"),
+                detections=(),
+                scene_graph=SceneGraph(
+                    objects=[],
+                    relations=[],
+                    regions=[],
+                    ts=ts,
+                    frame_id="map",
+                    map_id=frame.map_id,
+                    content_epoch=frame.content_epoch,
+                ),
+            )
+
+    pipeline = _SyncPipe()
+    monkeypatch.setattr(
+        perception_module,
+        "PerceptionPipeline",
+        lambda _settings, _detector: pipeline,
+    )
+    monkeypatch.setattr(perception_module.time, "time", lambda: 1_766_000_000.0)
+
+    module = PerceptionModule(
+        settings=PerceptionSettings(),
+        detector=SimpleNamespace(name="fake"),
+        camera_to_body=np.eye(4),
+        skip_frames=1,
+        max_rgbd_skew_s=0.05,
+        max_odom_age_s=0.2,
+        max_map_odom_age_s=0.5,
+    )
+    published: list[Any] = []
+    module.observation.subscribe(published.append)
+    module.setup()
+    module.start()
+
+    try:
+        # Clear before any finite watermark leaves cutoff=0.0 and unavailable source_ts=0.0.
+        module.reset_for_map_clear("map_cleared")
+        assert module._synchronizer._context_min_timestamp == 0.0
+        assert published[-1].status == "unavailable" and published[-1].source_ts == 0.0
+
+        # Run a trailing/sim sensor clock at t=12.0 while host wall time is 1.766e9.
+        nav = NavigationState(boot_id="sim-1", map_id="", map_content_epoch=0, sequence=1, ts=12.0)
+        module.navigation_state._deliver(nav)
+        intr = CameraIntrinsics(fx=100.0, fy=100.0, cx=1.5, cy=1.5, width=4, height=4, depth_scale=0.001, ts=12.0)
+        module.camera_info._deliver(intr)
+        module.odometry._deliver(
+            Odometry(pose=Pose(Vector3(1.0, 2.0, 0.0), Quaternion(0.0, 0.0, 0.0, 1.0)), frame_id="map", ts=12.0)
+        )
+        module.color_image._deliver(Image(np.zeros((4, 4, 3), dtype=np.uint8), ImageFormat.BGR, ts=12.0))
+        module.depth_image._deliver(Image(np.ones((4, 4), dtype=np.uint16) * 2000, ImageFormat.DEPTH_U16, ts=12.0))
+        _wait_until(lambda: len(pipeline.processed) == 1)
+        assert published[-1].status == "positive" and published[-1].source_ts == 12.0
+
+        # Mapless clear sets cutoff just above sensor watermark 12.0 (never host 1.766e9).
+        module.reset_for_map_clear("map_cleared")
+        assert module._synchronizer._context_min_timestamp == math.nextafter(12.0, math.inf)
+        assert published[-1].status == "unavailable" and published[-1].source_ts == 12.0
+
+        # Stale pre-clear frame (ts=12.0) is dropped, while t=12.5 recovers normally.
+        module.odometry._deliver(
+            Odometry(pose=Pose(Vector3(1.0, 2.0, 0.0), Quaternion(0.0, 0.0, 0.0, 1.0)), frame_id="map", ts=12.0)
+        )
+        module.color_image._deliver(Image(np.zeros((4, 4, 3), dtype=np.uint8), ImageFormat.BGR, ts=12.0))
+        module.depth_image._deliver(Image(np.ones((4, 4), dtype=np.uint16) * 2000, ImageFormat.DEPTH_U16, ts=12.0))
+        assert len(pipeline.processed) == 1
+
+        module.odometry._deliver(
+            Odometry(pose=Pose(Vector3(1.5, 2.0, 0.0), Quaternion(0.0, 0.0, 0.0, 1.0)), frame_id="map", ts=12.5)
+        )
+        module.color_image._deliver(Image(np.zeros((4, 4, 3), dtype=np.uint8), ImageFormat.BGR, ts=12.5))
+        module.depth_image._deliver(Image(np.ones((4, 4), dtype=np.uint16) * 2000, ImageFormat.DEPTH_U16, ts=12.5))
+        _wait_until(lambda: len(pipeline.processed) == 2)
+        assert published[-1].status == "positive" and published[-1].source_ts == 12.5
+    finally:
+        module.stop()

@@ -266,5 +266,46 @@ class TestFrontierScoringWeights(unittest.TestCase):
         self.assertAlmostEqual(scorer_module._frontier_config_weight, 0.25)
 
 
+class TestFrontierMemoryTsp(unittest.TestCase):
+    """TSP reordering preserves memory-ranked non-taboo winners over suppressed near frontiers."""
+
+    def test_tsp_keeps_memory_winner(self):
+        from decision.frontiers.types import Frontier
+        from decision.semantic_navigation.scene_memory import OnlineSceneMemory
+
+        grid = np.full((60, 60), UNKNOWN_CELL, dtype=np.int8)
+        grid[:25, :] = FREE_CELL
+        mem = OnlineSceneMemory()
+        mem.metacognition.record_failure((1.2, 1.5), ts=100.0, reason="blocked_test")
+
+        scorer = FrontierScorer(tsp_reorder=True)
+        scorer.update_costmap(grid, resolution=0.1, origin_x=0.0, origin_y=0.0)
+        f_near = Frontier(
+            frontier_id=1,
+            center=np.array([15.0, 12.0]),
+            center_world=np.array([1.2, 1.5]),
+            size=10,
+            distance=0.7,
+        )
+        f_far = Frontier(
+            frontier_id=2,
+            center=np.array([15.0, 48.0]),
+            center_world=np.array([4.8, 1.5]),
+            size=10,
+            distance=4.3,
+        )
+        scorer._frontiers = [f_near, f_far]
+        scorer.score_frontiers(
+            instruction="find cup",
+            robot_position=np.array([0.5, 1.5]),
+            scene_memory=mem,
+            now_ts=105.0,
+        )
+        best = scorer.get_best_frontier()
+        self.assertIsNotNone(best)
+        self.assertEqual(best.frontier_id, 2)
+        self.assertIn("taboo_zone", f_near.memory_reason)
+
+
 if __name__ == "__main__":
     unittest.main()

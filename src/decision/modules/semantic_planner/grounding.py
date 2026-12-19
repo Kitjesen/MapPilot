@@ -30,6 +30,7 @@ from decision.semantic_navigation.intent import (
 from decision.semantic_navigation.intent import (
     normalize_floor_id as normalize_semantic_floor_id,
 )
+from decision.semantic_navigation.metacognition import is_spatial_failure
 from decision.semantic_navigation.observation import (
     ObjectTarget,
     ObservationRequest,
@@ -142,7 +143,7 @@ class _GroundingMixin:
     _navigation_sequence: int
     _scene_graph_max_age_s: float
     _scene_graph_future_tolerance_s: float
-    _robot_pos: tuple[float, float, float]
+    _robot_pos: tuple[float, float, float] | None
     _current_robot_pose: PoseStamped | None
     _current_goal_pose: PoseStamped | None
     _pending_observation: ObservationRequest | None
@@ -152,6 +153,7 @@ class _GroundingMixin:
     _navigation_goals: dict[str, GoalExecution]
     _verification: TargetVerification | None
     _latest_observation: SemanticObservation | None
+    _latest_observation_rx_mono: float
     _observation_boundary: tuple[int, str, int] | None
     _search: SearchHistory | None
     _backends: BackendManager | None
@@ -299,7 +301,11 @@ class _GroundingMixin:
             result = resolver.fast_resolve(
                 resolver_instruction,
                 scene_input,
-                robot_position=dict(zip(("x", "y", "z"), map(float, self._robot_pos))),
+                robot_position=(
+                    dict(zip(("x", "y", "z"), map(float, self._robot_pos)))
+                    if self._robot_pos is not None
+                    else None
+                ),
                 **({"excluded_object_ids": excluded} if excluded else {}),
             )
             if result and result.confidence >= self._fast_threshold:
@@ -835,6 +841,28 @@ class _GroundingMixin:
             and self._observation_boundary == search.observation_boundary
         )
 
+    def _active_clock_ts(self, search: SearchHistory | None = None) -> float:
+        obs = self._latest_observation
+        robot = self._current_robot_pose
+        meta = getattr(self, "metacognition", None) or getattr(self, "_metacognition", None)
+        raw = [
+            getattr(obs, "source_ts", None) if obs is not None else None,
+            getattr(robot, "ts", None) if robot is not None else None,
+            getattr(self, "_latest_observation_source_ts", None),
+            getattr(meta, "_last_ts", None) if meta is not None else None,
+        ]
+        if search is not None:
+            raw.extend((getattr(search, "after_ts", None), getattr(search, "started_ts", None)))
+        stamps = [
+            float(v)
+            for v in raw
+            if isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and math.isfinite(float(v))
+            and float(v) > 0.0
+        ]
+        return max(stamps) if stamps else _pkg().time.time()
+
     def _queue_search_view(self, instruction: str, query: Any, preview: Any) -> None:
         active = self._active_goal
         if active is not None and not active.terminal:
@@ -848,7 +876,11 @@ class _GroundingMixin:
         search = self._search
         if search is None:
             search = self._search = SearchHistory(
-                instruction, self._symbolic_llm_instruction_epoch, context, boundary,
+                instruction,
+                self._symbolic_llm_instruction_epoch,
+                context,
+                boundary,
+                started_ts=self._active_clock_ts(),
             )
         if not self._search_is_current(search) or search.pending or _pkg().time.monotonic() < search.retry_after:
             return
@@ -955,12 +987,7 @@ class _GroundingMixin:
         camera = None
         raw_depth = self._extract_depth_raw(obs)
         info = obs.camera_info
-        if raw_depth is not None and info is not None and obs.map_from_camera is not None:
-            mat = np.asarray(obs.map_from_camera, dtype=np.float64)
-            if (mat.shape == (4, 4) and np.isfinite(mat).all() and info.fx > 0 and info.fy > 0
-                    and raw_depth[0].shape == (height, width)):
-                intrinsics = np.array([[info.fx, 0, info.cx], [0, info.fy, info.cy], [0, 0, 1.0]])
-                camera = DepthView(*raw_depth, intrinsics, mat, self._obs_depth_bounds(obs))
+        camera = self._build_depth_view(obs, height, width, raw_depth)
         tracks = {
             (obj.label, tuple(obj.bbox_2d)): obj.id for obj in obs.scene_graph.objects
             if obj.ts == obs.source_ts and obj.bbox_2d
@@ -1018,7 +1045,52 @@ class _GroundingMixin:
                 bgr, robot.x, robot.y, robot.z, robot.yaw, labels=labels,
                 ts=obs.source_ts, sequence=obs.sequence, objects=tuple(o.target for o in objects),
                 changed=changed, reviews=reviews, regions=tuple(objects), source_generation=obs.source_generation,
+                **self._snapshot_rgbd_kwargs(obs, camera, (height, width)),
             )
+
+    def _build_depth_view(
+        self,
+        obs: SemanticObservation,
+        height: int,
+        width: int,
+        raw_depth: tuple[np.ndarray, float] | None = None,
+    ) -> DepthView | None:
+        depth_pair = raw_depth if raw_depth is not None else self._extract_depth_raw(obs)
+        info = obs.camera_info
+        if depth_pair is None or info is None or obs.map_from_camera is None:
+            return None
+        mat = np.asarray(obs.map_from_camera, dtype=np.float64)
+        if (mat.shape == (4, 4) and np.isfinite(mat).all() and info.fx > 0 and info.fy > 0
+                and depth_pair[0].shape == (height, width)):
+            intrinsics = np.array([[info.fx, 0, info.cx], [0, info.fy, info.cy], [0, 0, 1.0]])
+            return DepthView(*depth_pair, intrinsics, mat, self._obs_depth_bounds(obs))
+        return None
+
+    def _snapshot_rgbd_kwargs(
+        self,
+        obs: SemanticObservation | None,
+        camera: DepthView | None = None,
+        image_hw: tuple[int, int] | None = None,
+    ) -> dict[str, Any]:
+        if obs is None:
+            return {}
+        if camera is None and image_hw is not None:
+            camera = self._build_depth_view(obs, image_hw[0], image_hw[1])
+        if camera is None:
+            return {}
+        depth_f32 = self._extract_depth_f32(obs)
+        if depth_f32 is None or depth_f32.shape != camera.depth.shape:
+            return {}
+        kwargs: dict[str, Any] = {
+            "depth": depth_f32,
+            "K": camera.intrinsics,
+            "cam_to_world": camera.map_from_camera,
+        }
+        info = obs.camera_info
+        d_vec = getattr(info, "D_vector", None) if info is not None else None
+        if d_vec is not None:
+            kwargs["D"] = np.asarray(d_vec, dtype=np.float64)
+        return kwargs
 
     def _separate_candidate(self, site: str, previous: tuple[float, float, float]) -> bool:
         """Only co-visible objects can disambiguate a nearby semantic mismatch."""
@@ -2304,6 +2376,7 @@ class _GroundingMixin:
                     ranked = self._scene_memory.rank_frontiers_with_memory(
                         raw_candidates,
                         parsed.label,
+                        now_ts=self._active_clock_ts(search),
                         anchor_label=parsed.anchor,
                         anchor_predicate=parsed.relation,
                         search_since_ts=search.started_ts,
@@ -2384,6 +2457,14 @@ class _GroundingMixin:
         if int(status.state) == int(NavigationGoalState.FAILED) or str(status.reason or "") == "goal_reached_near_obstacle":
             search.revisit_id = ""
             search.rejected.append((task.pose.x, task.pose.y, task.pose.z, task.pose.yaw))
+            fail_reason = str(status.reason or "search_nav_failed")
+            if is_spatial_failure(fail_reason):
+                self.metacognition.record_failure(
+                    (float(task.pose.x), float(task.pose.y)),
+                    ts=float(status.ts) if float(status.ts or 0.0) > 0.0 else self._active_clock_ts(),
+                    reason=fail_reason,
+                    site=task.target.site if task.target is not None else "",
+                )
         if search.revisit_id:
             search.retry_after = 0.0
         search.interrupting = False

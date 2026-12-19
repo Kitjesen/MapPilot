@@ -80,6 +80,7 @@ PRODUCT_HOST_FIELDS = frozenset(
         "fast_vision_url",
         "vla_policy_url",
         "agent_timeout_sec",
+        "scout_enabled",
     }
 )
 

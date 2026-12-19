@@ -46,6 +46,7 @@ from decision.semantic_navigation.execution import GoalExecution
 from decision.semantic_navigation.execution_critic import ExecutionCritic
 from decision.semantic_navigation.intent import HybridSemanticIntentParser, SemanticAction, SemanticIntent, TravelMode
 from decision.semantic_navigation.intent import normalize_floor_id as normalize_semantic_floor_id
+from decision.semantic_navigation.metacognition import MetacognitiveMonitor
 from decision.semantic_navigation.observation import ObjectTarget, ObservationRequest, observation_candidates
 from decision.semantic_navigation.query import parse_object_query
 from decision.semantic_navigation.scene_memory import ObjectReference, OnlineSceneMemory, ViewSnapshot
@@ -187,6 +188,7 @@ class SemanticPlannerModule(
         fast_vision_local: bool = False,
         verification_min_interval_s: float = 0.5,
         max_visual_candidates: int = 6,
+        metacognition: MetacognitiveMonitor | None = None,
         **kw,
     ):
         super().__init__(**kw)
@@ -211,6 +213,7 @@ class SemanticPlannerModule(
         self._latest_observation_sequence = 0
         self._latest_observation_source_ts = 0.0
         self._latest_observation: SemanticObservation | None = None
+        self._latest_observation_rx_mono = 0.0
         self._search: SearchHistory | None = None
         self._decomposer_strategy = decomposer
         self._fast_threshold = fast_path_threshold
@@ -247,7 +250,7 @@ class SemanticPlannerModule(
         self._backend_errors: dict[str, str] = {}
 
         # Map-frame pose published with perception, not raw odometry.
-        self._robot_pos = (0.0, 0.0, 0.0)
+        self._robot_pos: tuple[float, float, float] | None = None
         self._current_robot_pose: PoseStamped | None = None
 
         # Scene graph -keep both JSON string (for GoalResolver) and
@@ -317,6 +320,8 @@ class SemanticPlannerModule(
         self._visual_history_poses: list[tuple[float, float, float]] = []
         self._visual_search_memory: list[str] = []
         self._scene_memory = OnlineSceneMemory()
+        if metacognition is not None:
+            self._scene_memory.set_metacognition(metacognition)
         self._memory_view: ViewSnapshot | None = None
         self._target_reference: ObjectReference | None = None
         self._persist_scene_memory = bool(persist_scene_memory)
@@ -352,6 +357,11 @@ class SemanticPlannerModule(
     def world_memory(self) -> OnlineSceneMemory:
         """Persistent map-bound 3D semantic landmark and snapshot store."""
         return self._scene_memory
+
+    @property
+    def metacognition(self) -> MetacognitiveMonitor:
+        """Shared spatial taboo and failure monitor bound to scene memory."""
+        return self._scene_memory.metacognition
 
     def on_system_modules(self, modules: dict) -> None:
         self._backends = BackendManager(modules)

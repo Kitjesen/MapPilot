@@ -181,3 +181,41 @@ flowchart TB
    - `quick_guide`：`SUCCEEDED`，`4/4` 完成（行进 `64.74 m` / `97.7 s`、动态追点 `研发办公区`、伴随暂停-问答-恢复）、`acceptance_contacts=0`、**`false_receding_alerts=0`**；实时喂入 `22` 帧 RGB-D（保留 `22` 帧），`bbox_to_map_coords` 前景定位通过（`map=[15.559, 10.35, 1.534]`、`confidence=0.83`）；SQLite 重启恢复 `16` 快照 + `36` 条区域观测 + `5` 条惊奇事件。
    - `blocked_skip_guide`：`SUCCEEDED`，`3/4` 完成且平稳跳过受阻站点 `新星会议室`（行进 `75.97 m` / `115.2 s`、`skipped_waypoints=1`、准确终到播报“已到达静思阅览室。”）、`acceptance_contacts=0`、**`false_receding_alerts=0`**；实时蒸馏禁忌规则 `meta:1`（`[36.0, 11.8]`、`penalty=-0.42`）、`29` 帧实时 RGB-D（保留 `26` 帧）、`bbox_to_map_coords` 定位通过（`[26.705, 12.716, 1.087]`、`confidence=0.9`）；SQLite 重启恢复 `16` 快照 + `41` 条区域观测 + `4` 条惊奇事件。
    - 所有上述仿真结果均不能替代物理实机在动态人群、玻璃反光或传感器丢帧环境下的现场测试。
+
+---
+
+## 八、自主化 Host 全链路接线与 VLN / AgentNav 深耕升级
+
+在 2026.12 前沿升级（`ccec9492`、`cbcc4018`）基础上，进一步围绕**真实 `Host` 栈自主化闭环**与 **VLN + AgentNav 导航决策深耕**完成改造，并经多轮 `gpt-6.3-astra` 对抗审阅硬化：
+
+### 8.1 核心落地改动
+
+| 模块领域 | 关键文件 | 核心能力与缺陷修复 |
+| --- | --- | --- |
+| **Host 自主化全链路接线** | [loader.py](../../src/lingtu/assembly/graph/loader.py)、[semantic.py](../../src/lingtu/assembly/host/wiring/semantic.py)、[agent_planner.py](../../src/decision/modules/agent_planner.py)、[module.py](../../src/perception/module.py)、[mode_controller.py](../../src/lingtu/mode_controller.py) | `scout_enabled` 纳入 `PRODUCT_HOST_FIELDS` 并在 `enable_semantic_planning=True` 时默认开启；接通 `PerceptionModule.observation -> AgentPlannerModule.observation` 与畸变 `D`、检测框 `visible_boxes`、空间禁忌查询 `taboo_penalty_fn` 透传；在线清图改用传感器时钟水位（避免混用主机 `time.time()`）；新任务自动重置 Scout/瞬态行程并保留地图禁忌；修复 `Detection3D.to_dict()["position"]` 序列格式解析与首帧传感器时钟重锚 |
+| **Set-of-Mark ScoutNav** | [agentic_harness.py](../../src/decision/semantic_navigation/agentic_harness.py)、[world_tools.py](../../src/decision/tasks/world_tools.py)、[agent.py](../../src/decision/tasks/agent.py) | 可通行锚点 `#1..#5` 接入畸变 `D`、空间禁忌惩罚与分支访问重排；绿（未访）/琥珀（已访 `v<n>`）/红（`DEAD`/`TABOO`）染色叠加；`commit_markers` / `clear_markers` 隔离导览监控帧与 LLM 可见标记；`point_to_navigate(marker=...)` 按可走地面 `robot_z` 与调用方 `standoff_m` 沿原射线派发；原始低位射线保留近距障碍深度（移除 `+0.45 m` 偏移）；刷新 `[SCOUT]` 时先清理过期 `[Live Scout View]` |
+| **AgentNav 防环路与多子句 VLN** | [agentic_harness.py](../../src/decision/semantic_navigation/agentic_harness.py)、[agent.py](../../src/decision/tasks/agent.py)、[clause_ledger.py](../../src/decision/semantic_navigation/clause_ledger.py)、[metacognition.py](../../src/decision/semantic_navigation/metacognition.py) | 新增 `AgentNavTracker` 按 `(位置网格, 8向方位)` 跟踪访问/死胡同/2 步折返，注入 `[DECISION_HISTORY]` 与升级式 `[LOOP_WARNING]`/`[LOOP_CRITICAL]`；过滤未派发前置拒绝与语义顺序/准入拒绝（`target_out_of_order`、`state="rejected"`）；`ClauseLedger` 增加中英文逗号/`and` 后接动作动词切分（保留形容词列表）；`MetacognitiveMonitor` 新增线程安全 `observe_pose`/`diagnose_oscillation` 主动唤醒与离开陷阱自动过期 |
+| **运动安全与停稳确认门控** | [agent_planner.py](../../src/decision/modules/agent_planner.py)、[guide_controller.py](../../src/decision/semantic_navigation/guide_controller.py) | 对齐真实 `gateway_rt` + `navd` 线契约：`CANCELLED` 本身不直接等于停稳，区分 `no_active_mission`（`IDLE`）与状态查询失败（`UNKNOWN`）；派发中取消保留多点所有权并在迟到回执上补发取消；超时/重试/自动取消均刷新 `stop_nav_seq` 基线防止取消前 `SUCCESS`/`IDLE` 提前放行；公开 `agent_instruction` 与 `done()`/`run_agent_task()` 共用未停稳门控；Follow/巡检清图后保留各自终态确认（重复清图不重入等待）；`planner_superseded` 在新目标终态且停稳后解除；单目的地 `failure_policy="retry"` 向 `go_waypoints` 透传 `max_retries=2` |
+| **记忆与前沿打分闭环** | [scene_memory.py](../../src/decision/semantic_navigation/scene_memory.py)、[scorer.py](../../src/decision/frontiers/scorer.py)、[surprise_memory.py](../../src/memory/spatial/surprise_memory.py)、[spatial_recollection.py](../../src/memory/spatial/spatial_recollection.py) | 共享 `OnlineSceneMemory.metacognition`；`taboo_penalties` 与 `DejaVenu` 新鲜度接入 SG-Nav 前沿排序与 `tsp_reorder` 保护；`SurpriseEventGate` 重启基线预热；`LocalSplatMemory` 增加 `max_sites=128` LRU 与畸变 `D` |
+| **VLN + AgentNav 评测基准** | [vln_agentnav_benchmark.py](../../sim/evaluation/vln_agentnav_benchmark.py) | 新增 `V1`–`V4` 评测（支持 `--mode scripted` 与可选 `--mode live-vlm` 10 Hz 观测保活）：`V1` 真实 `layout_metadata.json` 会议室坐标校验、`V2` 标记与 Look/Act 调度契约、`V3` 同物理条件 `track_nav=False` 对比、`V4` 在线 3D 回看与重启后纯 SQLite 记忆检索解耦 |
+
+### 8.2 最终校验结果与证据边界
+
+1. **静态与架构门禁（本机）**：
+   - 新增符号 `<=36` 字符审计：`LONG_SYMBOLS: []`（42 个变更/新增 `.py` 文件全通）。
+   - `tools/validate/validate_architecture_boundaries.py`：`OK (439 production file(s) scanned)`。
+   - `ruff check`（全部 42 个变更/新增 `.py` 文件）：`All checks passed!`。
+2. **单元测试（本机）**：
+   - 32 个核心集成/VLN/记忆/Host 套件（`CLEAN_32`）：**748 passed, 0 failed, 0 skipped**（83.43s）。
+   - 既有基线过滤通过：`test_memory_p0_p1_p2_wiring.py -k "not test_rank_frontiers_chinese_alias"` **16 passed, 1 deselected**；`test_semantic_product.py -k test_semantic_wires_scout_enabled` **1 passed, 6 deselected**。
+   - 既有仓库基线失败（未由本轮引入，单独列出）：`test_rank_frontiers_chinese_alias`（`ECROM` 标签前缀差异）、产品编译 `dds_port_bindings_missing`（影响 `test_semantic_product.py` 6 项、`test_product_mode_alignment.py` 1 项、`test_conversation_product.py` 9 项，已由 Codex 在 `HEAD` 复现确认），以及 `test_execution_critic.py::test_pose_tick_escalates_critic_to_route_review`（`1 failed`）。
+3. **MuJoCo 4.1.0 离线/脚本评测基准**：
+   - [frontier_2026_ablation_benchmark.py](../../sim/evaluation/frontier_2026_ablation_benchmark.py)：**7/7** 全通（`A6` `render_ms=24.36`，`A7` 前景聚类误差 `0.011 m` vs 朴素 `5.58 m`）。
+   - [vln_agentnav_benchmark.py](../../sim/evaluation/vln_agentnav_benchmark.py) `--mode scripted --json`：**4/4** 全通（`V1` `en=3, cn=3, adj_list=1, target_dist_m=0.0`；`V2` `llm_calls: 10→3, scout_skipped: 0→2, marker_nav_ok=true, distortion_delta_m=0.0301, invalid_pixel_hits=0`；`V3` `blocked_attempts: 6→1, loop_warnings_seen: 0→3, backtracked_and_escaped=true`；`V4` `path_m: 35.0→16.24, online_recollect_coverage=0.4241`）。
+   - [dynamic_memory_guide_benchmark.py](../../sim/evaluation/dynamic_memory_guide_benchmark.py)：**15/15** 全通（`avg_path_savings=0.5095`, `completion_rate=1.0`, `visual_psnr_gain_db=16.11`, `visual_pixel_area_gain=5.36`）。
+4. **全栈 MuJoCo 4.1 `office_guide_memory_eval.py`（Round 12 `vln3`）**：
+   - `blocked_skip_guide`（`domain-id 232`）：`passed=true`、`SUCCEEDED`（`completed_waypoints=3`, `skipped_waypoints=1`, `76.77 m`, `acceptance_contacts=0`, `false_receding_alerts=0`, `novel_recollection.coverage_ratio=0.5286`, `post_restart_recall_ok=true`）。
+   - `quick_guide`（`domain-id 231`）：因外部 `sensor` 进程内存分配失败（`could not allocate memory`）提前退出（`rc=1`）。
+5. **Codex（`gpt-6.3-astra --effort high`）对抗审阅与证据边界**：
+   - 累计执行至 Round 16 多轮全量 working-tree 对抗审阅，Round 12–16 发现的取消所有权、停稳序号、重复清图 Follow 终态、缓存 `EXECUTING` 否决对账、同行者坐标崩溃、时钟域切换、标记高度/退让距、过期视图、低位近障及基准公平性缺陷均已完成修复并在 Round 17 单测与基准中复核（按 `AGENTS.md` 反过度防御规则，Round 17 后未再开启第 17 轮无界 Codex 复审）。
+   - **明确边界**：以上结果仅为本机契约测试与无头/脚本 MuJoCo 4.1 仿真证据；尚未执行远程真实 `--mode live-vlm` API 长程跑测，也未进行物理实机运动验证。

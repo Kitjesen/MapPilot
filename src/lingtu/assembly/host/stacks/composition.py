@@ -116,6 +116,7 @@ def compose_full_stack_modules(
             fast_vision_url=str(config.get("fast_vision_url", "")),
             vla_policy_url=str(config.get("vla_policy_url", "")),
             agent_timeout_sec=float(config.get("agent_timeout_sec", 120.0)),
+            scout_enabled=config.get("scout_enabled"),
             enable_semantic_planning=enable_semantic_planning,
         )
         if enable_semantic

@@ -659,6 +659,7 @@ class FrontierScorer:
         scene_rooms: list[dict] | None = None,
         scene_memory: Any | None = None,
         search_since_ts: float | None = None,
+        now_ts: float | None = None,
     ) -> list[Frontier]:
         """Score frontiers."""
         if not self._frontiers:
@@ -855,9 +856,34 @@ class FrontierScorer:
                 }
                 for idx, frontier in enumerate(self._frontiers)
             ]
+            # Use wall clock when timestamps are wall-clock or unseeded; preserve active sim clocks.
+            snaps = getattr(mem, "_snapshots", None)
+            max_snap_ts = max((float(getattr(s, "ts", 0.0)) for s in snaps), default=0.0) if snaps else 0.0
+            meta = getattr(mem, "metacognition", None)
+            raw_meta_ts = getattr(meta, "_last_ts", None) if meta is not None else None
+            rules = getattr(meta, "_rules", ()) if meta is not None else ()
+            sim_meta_ts: float | None = (
+                float(raw_meta_ts)
+                if raw_meta_ts is not None
+                else (max((float(getattr(r, "created_ts", 0.0)) for r in rules), default=0.0) if rules else None)
+            )
+            if now_ts is not None:
+                eff_now_ts = now_ts
+            elif snaps:
+                if max_snap_ts > 1e9:
+                    eff_now_ts = _time_mod.time()
+                elif sim_meta_ts is not None and 0.0 <= sim_meta_ts < 1e9 and sim_meta_ts > max_snap_ts:
+                    eff_now_ts = sim_meta_ts
+                else:
+                    eff_now_ts = None
+            elif sim_meta_ts is not None and 0.0 <= sim_meta_ts < 1e9:
+                eff_now_ts = sim_meta_ts
+            else:
+                eff_now_ts = _time_mod.time()
             ranked = mem.rank_frontiers_with_memory(
                 raw_frontiers,
                 instruction,
+                now_ts=eff_now_ts,
                 search_since_ts=search_since_ts,
             )
             for item in ranked:
@@ -869,21 +895,31 @@ class FrontierScorer:
         self._frontiers.sort(key=lambda f: f.score, reverse=True)
 
         if self.tsp_reorder and 2 <= len(self._frontiers) <= self.tsp_frontier_limit:
-            centers_rc = np.array([f.center for f in self._frontiers], dtype=np.float64)
-            centers_xy = np.array([f.center_world for f in self._frontiers], dtype=np.float64)
-            sizes = np.array([f.size for f in self._frontiers], dtype=np.int64)
-            order = _tsp_sort_order(
-                centers_rc,
-                centers_xy,
-                sizes,
-                np.asarray(robot_position[:2], dtype=np.float64),
-                self._grid,
-                self.tsp_frontier_limit,
-                self.tsp_ig_radius_cells,
-            )
-            self._frontiers = [self._frontiers[i] for i in order]
-            if logger.isEnabledFor(logging.DEBUG):
-                logger.debug("TSP reorder: %s", [f.frontier_id for f in self._frontiers])
+            top_score = float(self._frontiers[0].score)
+            blocked_tags = ("taboo_zone", "refuted_clear_site", "blocked_view_direction", "checked_absent_support")
+            band = [
+                f for f in self._frontiers
+                if (top_score - float(f.score)) <= 0.05
+                and not any(tag in f.memory_reason for tag in blocked_tags)
+            ]
+            if len(band) >= 2:
+                centers_rc = np.array([f.center for f in band], dtype=np.float64)
+                centers_xy = np.array([f.center_world for f in band], dtype=np.float64)
+                sizes = np.array([f.size for f in band], dtype=np.int64)
+                order = _tsp_sort_order(
+                    centers_rc,
+                    centers_xy,
+                    sizes,
+                    np.asarray(robot_position[:2], dtype=np.float64),
+                    self._grid,
+                    self.tsp_frontier_limit,
+                    self.tsp_ig_radius_cells,
+                )
+                band_ids = {id(f) for f in band}
+                rest = [f for f in self._frontiers if id(f) not in band_ids]
+                self._frontiers = [band[i] for i in order] + rest
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug("TSP reorder: %s", [f.frontier_id for f in self._frontiers])
 
         for frontier in self._frontiers:
             frontier.description = generate_frontier_description(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import re
 import time
@@ -13,7 +14,7 @@ from typing import Any
 
 from decision.semantic_navigation.agentic_harness import LocalNavigationScout
 from decision.semantic_navigation.execution_critic import CriticAlert, ExecutionCritic
-from decision.semantic_navigation.metacognition import MetacognitiveMonitor
+from decision.semantic_navigation.metacognition import MetacognitiveDiagnosis, MetacognitiveMonitor
 from decision.semantic_navigation.narration import NarrationCue, NarrationRouter
 from decision.semantic_navigation.query import parse_object_query, parse_relation_filter
 
@@ -163,18 +164,77 @@ def _extract_cmd_receipt(res: Any) -> dict[str, Any]:
             "accepted": bool(res.get("accepted", res.get("success", False))),
             "task_id": str(res.get("task_id") or raw.get("task_id") or "").strip(),
             "request_id": str(res.get("request_id") or raw.get("request_id") or "").strip(),
-            "reason": str(res.get("reason") or raw.get("reason") or "").strip(),
+            "reason": str(res.get("reason") or raw.get("reason") or res.get("error") or raw.get("error") or "").strip(),
             "raw": raw,
         }
     raw = getattr(res, "raw", None)
-    raw_dict = raw if isinstance(raw, dict) else {}
+    raw_dict = dict(raw) if isinstance(raw, dict) else {}
+    for k in ("stop_confirmed", "stopped", "state", "error", "detail"):
+        if k not in raw_dict and hasattr(res, k):
+            raw_dict[k] = getattr(res, k)
     return {
         "accepted": bool(getattr(res, "accepted", False)),
         "task_id": str(getattr(res, "task_id", "") or raw_dict.get("task_id") or "").strip(),
         "request_id": str(getattr(res, "request_id", "") or raw_dict.get("request_id") or "").strip(),
-        "reason": str(getattr(res, "reason", "") or raw_dict.get("reason") or "").strip(),
+        "reason": str(getattr(res, "reason", "") or raw_dict.get("reason") or raw_dict.get("error") or "").strip(),
         "raw": raw_dict,
     }
+
+
+_UNKNOWN_DISPATCH_MARKERS = (
+    "robot not reachable",
+    "timed out",
+    "timeout",
+    "connectionerror",
+    "connection error",
+    "connection aborted",
+    "connection reset",
+    "broken pipe",
+    "remote end closed",
+    "remotedisconnected",
+    "transport",
+    "incomplete read",
+    "read error",
+)
+
+
+def _is_unknown_dispatch_receipt(receipt: dict[str, Any]) -> bool:
+    """Return True when go_waypoints failed with an ambiguous transport or timeout error."""
+    if receipt.get("accepted"):
+        return False
+    raw = receipt.get("raw") if isinstance(receipt.get("raw"), dict) else {}
+    blob = " ".join(
+        str(val or "").strip().lower()
+        for val in (receipt.get("reason"), raw.get("reason"), raw.get("error"), raw.get("detail"))
+        if val
+    )
+    return any(marker in blob for marker in _UNKNOWN_DISPATCH_MARKERS)
+
+
+def _extract_stop_confirmed(primary: dict[str, Any], secondary: dict[str, Any] | None = None) -> bool | None:
+    """Extract affirmative or negative stop_confirmed/stopped flag; return None if absent."""
+    sec = secondary if isinstance(secondary, dict) else {}
+    for container in (primary, sec):
+        for key in ("stop_confirmed", "stopped"):
+            if key in container:
+                val = container.get(key)
+                if val is True:
+                    return True
+                if val is False:
+                    return False
+    return None
+
+
+def _stopped_in_receipt(receipt: dict[str, Any]) -> bool:
+    if not receipt.get("accepted"):
+        return False
+    raw = receipt.get("raw") if isinstance(receipt.get("raw"), dict) else {}
+    mission = raw.get("mission") if isinstance(raw.get("mission"), dict) else raw
+    raw_state = str(mission.get("state") or raw.get("state") or "").strip().upper()
+    sc = _extract_stop_confirmed(raw, mission)
+    if sc is False or raw_state in {"RUNNING", "PAUSED", "CANCELLING", "CANCELING", "PENDING"}:
+        return False
+    return sc is True
 
 
 @dataclass
@@ -204,6 +264,7 @@ class GuideState:
     waypoint_mission_active: bool = False
     completed_waypoints: int = 0
     skipped_waypoints: int = 0
+    native_hold: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -227,6 +288,7 @@ class GuideState:
             "waypoint_mission_active": self.waypoint_mission_active,
             "completed_waypoints": self.completed_waypoints,
             "skipped_waypoints": self.skipped_waypoints,
+            "native_hold": self.native_hold,
             "critic_alerts": [
                 {"kind": a.kind, "reason": a.reason, "entity_id": a.entity_id, "metrics": a.metrics}
                 for a in self.critic_alerts
@@ -249,6 +311,9 @@ class GuideController:
         pause_fn: Callable[[str, str], Any] | None = None,
         resume_fn: Callable[[str, str], Any] | None = None,
         speed_fn: Callable[[str, float, str], Any] | None = None,
+        cancel_fn: Callable[[str, str], Any] | None = None,
+        retarget_fn: Callable[[tuple[float, float], str], Any] | None = None,
+        on_cancel_requested: Callable[[str], None] | None = None,
         waypoints_client: Any | None = None,
         escort_pause_m: float = 3.2,
         escort_slow_m: float = 2.0,
@@ -270,15 +335,26 @@ class GuideController:
         self._last_pose: tuple[float, float, float, float] | None = None
         self._mission_synced = False
         self._returning_home = False
+        self._home_entry_comp: int | None = None
+        self._home_completed = False
         self._preview_ordered = False
         self._is_tour = False
         self._skip_key: tuple[int, str] | None = None
         self._skip_hits = 0
         self._last_skip_xy: tuple[float, float] | None = None
         self._last_skip_ts = -1e18
+        self._block_hits_by_wp: dict[int, int] = {}
+        self._retarget_hits_by_wp: dict[int, int] = {}
+        self._cancel_pending_reason = ""
+        self._blocked_stop_reason = ""
+        self._cancel_retry_ts = -1e18
+        self._pause_hold_seen = False
         self._pause_fn = pause_fn
         self._resume_fn = resume_fn
         self._speed_fn = speed_fn
+        self._cancel_fn = cancel_fn
+        self._retarget_fn = retarget_fn
+        self._on_cancel_requested = on_cancel_requested
         self._waypoints_client = waypoints_client
         self._escort_pause_m = float(escort_pause_m)
         self._escort_slow_m = float(escort_slow_m)
@@ -300,6 +376,41 @@ class GuideController:
         if self.state is not None:
             self.state.task_id = str(task_id or "").strip()
 
+    def set_task_callbacks(
+        self,
+        *,
+        pause_fn: Callable[[str, str], Any] | None = None,
+        resume_fn: Callable[[str, str], Any] | None = None,
+        speed_fn: Callable[[str, float, str], Any] | None = None,
+        cancel_fn: Callable[[str, str], Any] | None = None,
+        retarget_fn: Callable[[tuple[float, float], str], Any] | None = None,
+    ) -> None:
+        """Bind or replace optional task control callbacks."""
+        if pause_fn is not None:
+            self._pause_fn = pause_fn
+        if resume_fn is not None:
+            self._resume_fn = resume_fn
+        if speed_fn is not None:
+            self._speed_fn = speed_fn
+        if cancel_fn is not None:
+            self._cancel_fn = cancel_fn
+        if retarget_fn is not None:
+            self._retarget_fn = retarget_fn
+
+    def set_native_hold(self, held: bool) -> None:
+        """Suspend or resume trip stall monitoring across intentional navigation holds."""
+        state = self.state
+        if state is None:
+            return
+        want = bool(held)
+        if want == state.native_hold:
+            return
+        state.native_hold = want
+        if not want:
+            self.metacognition.reset_trip()
+            self.critic.clear_target()
+            self._critic_key = None
+
     def _reset_trip_sync(
         self,
         *,
@@ -316,12 +427,20 @@ class GuideController:
         self._last_pose = pose
         self._mission_synced = False
         self._returning_home = False
+        self._home_entry_comp = None
+        self._home_completed = False
         self._preview_ordered = False
         self._is_tour = is_tour
         self._skip_key = None
         self._skip_hits = 0
         self._last_skip_xy = None
         self._last_skip_ts = -1e18
+        self._block_hits_by_wp.clear()
+        self._retarget_hits_by_wp.clear()
+        self._cancel_pending_reason = ""
+        self._blocked_stop_reason = ""
+        self._cancel_retry_ts = -1e18
+        self._pause_hold_seen = False
 
     def _anchor_for_wp(self, wp: GuideWaypoint, fallback: GuideAnchor) -> GuideAnchor:
         cached = self._stop_anchors.get(_wp_id(wp))
@@ -409,14 +528,10 @@ class GuideController:
             reordered.append(q.popleft())
         return self._commit_wp_order(state, reordered)
 
-    def _resolve_wp_idx(self, state: GuideState, mission: dict[str, Any]) -> None:
-        self._returning_home = bool(mission.get("returning_home"))
+    def _peek_wp_idx(self, state: GuideState, mission: dict[str, Any]) -> int | None:
+        if not state.waypoints:
+            return None
         cur_id = str(mission.get("current_waypoint_id") or "").strip()
-        if not self._returning_home and cur_id == "home" and not any(_wp_id(w) == "home" for w in state.waypoints):
-            self._returning_home = True
-        if self._returning_home or not state.waypoints:
-            return
-
         raw_idx = mission.get("current_index")
         idx_cand: int | None = None
         if raw_idx is not None:
@@ -424,26 +539,34 @@ class GuideController:
                 idx_cand = max(0, min(len(state.waypoints) - 1, int(raw_idx)))
             except (TypeError, ValueError):
                 idx_cand = None
-
         if cur_id:
             if idx_cand is not None and _wp_id(state.waypoints[idx_cand]) == cur_id:
-                state.waypoint_idx = idx_cand
-                return
+                return idx_cand
             for i, wp in enumerate(state.waypoints):
                 if _wp_id(wp) == cur_id or wp.waypoint_id == cur_id or wp.place_id == cur_id:
-                    state.waypoint_idx = i
-                    return
+                    return i
             cur_label = str(mission.get("current_waypoint_label") or "").strip()
             if cur_label:
                 for i, wp in enumerate(state.waypoints):
                     if wp.label == cur_label:
-                        state.waypoint_idx = i
-                        return
-
+                        return i
         if idx_cand is not None:
-            state.waypoint_idx = idx_cand
-        elif str(mission.get("state") or "").upper() == "SUCCEEDED":
-            state.waypoint_idx = len(state.waypoints) - 1
+            return idx_cand
+        if str(mission.get("state") or "").upper() == "SUCCEEDED":
+            return len(state.waypoints) - 1
+        return None
+
+    def _resolve_wp_idx(self, state: GuideState, mission: dict[str, Any]) -> None:
+        if "returning_home" in mission:
+            self._returning_home = bool(mission.get("returning_home"))
+        cur_id = str(mission.get("current_waypoint_id") or "").strip()
+        if not self._returning_home and cur_id == "home" and not any(_wp_id(w) == "home" for w in state.waypoints):
+            self._returning_home = True
+        if self._returning_home or not state.waypoints:
+            return
+        resolved = self._peek_wp_idx(state, mission)
+        if resolved is not None:
+            state.waypoint_idx = resolved
 
     def _sync_arrival_anchor(self, state: GuideState) -> None:
         if self._returning_home and self._home_pose is not None:
@@ -798,6 +921,7 @@ class GuideController:
         *,
         mode: str = "escort",
         narration: bool = True,
+        failure_policy: str = "stop",
         task_id: str = "",
         snapshot_id: str = "",
         site: str = "",
@@ -806,12 +930,13 @@ class GuideController:
         """Initialize a new four-stage guide session."""
         now_ts = float(ts if ts is not None else time.time())
         trip_id = f"guide-{uuid.uuid4().hex[:8]}"
+        norm_policy = str(failure_policy or "stop").strip().lower() or "stop"
         anchor = self.anchor_destination(destination, memory, robot_pose, snapshot_id=snapshot_id, site=site)
         waypoints = self.plan_waypoints((robot_pose[0], robot_pose[1]), anchor, memory, z=robot_pose[2])
         stage = "searching" if anchor.kind == "search_fallback" else "escorting"
         self.critic.reset()
-        self.metacognition.reset()
-        self.scout.reset()
+        self.metacognition.reset_trip()
+        self.scout.reset(clear_markers=False)
         self._reset_trip_sync(is_tour=False, robot_pose=robot_pose)
         self._input_wps = list(waypoints)
         if waypoints:
@@ -827,6 +952,7 @@ class GuideController:
             waypoints=waypoints,
             task_id=str(task_id or "").strip(),
             speed_limit_mps=self._normal_speed_mps,
+            failure_policy=norm_policy,
         )
         self._bind_critic_to_waypoint(self.state, robot_pose)
         return self.state
@@ -962,8 +1088,8 @@ class GuideController:
             )
         stage = "escorting" if stitched else "searching"
         self.critic.reset()
-        self.metacognition.reset()
-        self.scout.reset()
+        self.metacognition.reset_trip()
+        self.scout.reset(clear_markers=False)
         self._input_wps = list(stitched)
         self._stop_anchors = stop_anchors
         self.narration.start_trip(trip_id, summary_dest or "tour", now_ts)
@@ -978,7 +1104,7 @@ class GuideController:
             task_id=str(task_id or "").strip(),
             speed_limit_mps=self._normal_speed_mps,
             loop_mode=str(loop_mode or "once"),
-            failure_policy=str(failure_policy or "skip"),
+            failure_policy=str(failure_policy or "skip").strip().lower() or "skip",
             optimize_order=bool(optimize_order),
         )
         self._bind_critic_to_waypoint(self.state, robot_pose)
@@ -1016,22 +1142,54 @@ class GuideController:
                 acceptance_radius_m=acceptance_radius_m,
             )
 
-        res = client.go_waypoints(
-            payloads,
-            loop_mode=state.loop_mode,
-            loop_count=int(loop_count),
-            failure_policy=state.failure_policy,
-            pass_through=True,
-            optimize_order=state.optimize_order,
-            acceptance_radius_m=acceptance_radius_m,
-            max_speed_mps=max_speed_mps,
-            task_id=state.task_id or None,
-            client_id=client_id,
-        )
-        receipt = _extract_cmd_receipt(res)
+        if not state.task_id:
+            state.task_id = f"wp-{uuid.uuid4().hex[:12]}"
+
+        eff_policy = str(state.failure_policy or "").strip().lower()
+        max_retries = 2 if eff_policy == "retry" else 0
+        go_kwargs: dict[str, Any] = {
+            "loop_mode": state.loop_mode,
+            "loop_count": int(loop_count),
+            "failure_policy": state.failure_policy,
+            "pass_through": True,
+            "optimize_order": state.optimize_order,
+            "acceptance_radius_m": acceptance_radius_m,
+            "max_speed_mps": max_speed_mps,
+            "task_id": state.task_id,
+            "client_id": client_id,
+        }
+        try:
+            params = inspect.signature(client.go_waypoints).parameters
+            has_kw = "max_retries" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            has_kw = True
+        if has_kw:
+            go_kwargs["max_retries"] = max_retries
+
+        try:
+            res = client.go_waypoints(payloads, **go_kwargs)
+            receipt = _extract_cmd_receipt(res)
+            dispatch_unknown = _is_unknown_dispatch_receipt(receipt)
+        except (TimeoutError, ConnectionError, OSError) as exc:
+            err_msg = str(exc) or type(exc).__name__
+            receipt = {
+                "accepted": False,
+                "task_id": state.task_id,
+                "request_id": "",
+                "reason": err_msg,
+                "raw": {"ok": False, "error": err_msg},
+            }
+            dispatch_unknown = True
+
         if receipt["task_id"]:
             state.task_id = receipt["task_id"]
-        state.waypoint_mission_active = receipt["accepted"]
+        else:
+            receipt["task_id"] = state.task_id
+        if dispatch_unknown:
+            receipt["dispatch_unknown"] = True
+        state.waypoint_mission_active = bool(receipt["accepted"] or dispatch_unknown)
         if receipt["accepted"]:
             raw_ack = receipt["raw"] if isinstance(receipt["raw"], dict) else {}
             raw_mission = raw_ack.get("mission") if isinstance(raw_ack.get("mission"), dict) else {}
@@ -1057,11 +1215,14 @@ class GuideController:
                 "action": "go_waypoints",
                 "task_id": state.task_id,
                 "accepted": receipt["accepted"],
+                **({"dispatch_unknown": True} if dispatch_unknown else {}),
                 "waypoint_count": len(payloads),
                 "loop_mode": state.loop_mode,
                 "failure_policy": state.failure_policy,
+                "max_retries": max_retries,
             }
         )
+        receipt["max_retries"] = max_retries
         if preview_res is not None:
             receipt["preview"] = preview_res
         return receipt
@@ -1126,29 +1287,167 @@ class GuideController:
         state.anchor = anchor
         return {"accepted": True, "task_id": state.task_id, "reason": "queued_local", "raw": payload}
 
+    def _retire_superseded(self, state: GuideState, own_reason: str, *, failed: bool = False) -> None:
+        self._cancel_pending_reason = ""
+        if not failed:
+            self._blocked_stop_reason = ""
+        self._pause_hold_seen = False
+        state.waypoint_mission_active = False
+        state.paused_for_companion = False
+        state.native_hold = False
+        state.stage = "failed" if failed else "cancelled"
+        state.control_log.append({"action": "retire_superseded_guide", "reason": own_reason})
+
+    def _gate_waypoint_action(self, state: GuideState, pending_action: str) -> tuple[bool, str]:
+        owned, own_reason = self._owns_active_waypoints(state)
+        if owned:
+            return True, ""
+        if own_reason.startswith(("superseded_task_id:", "unowned_active_task_id:")):
+            self._retire_superseded(state, own_reason)
+            return False, own_reason
+        state.control_log.append({"action": pending_action, "reason": own_reason})
+        return False, own_reason
+
     def skip_current_stop(self, reason: str = "guide_skip") -> dict[str, Any]:
         """Skip the currently executing waypoint on the active guide mission."""
         state = self.state
         client = self._waypoints_client
         if state is None or not state.waypoint_mission_active or client is None:
             return {"accepted": False, "reason": "no_active_waypoint_mission"}
+        ok, own_reason = self._gate_waypoint_action(state, "skip_status_pending")
+        if not ok:
+            return {"accepted": False, "reason": own_reason}
         receipt = _extract_cmd_receipt(client.skip_waypoint(reason=reason))
         state.control_log.append({"action": "skip_waypoint", "accepted": receipt["accepted"], "reason": reason})
         return receipt
 
+    def _owns_active_waypoints(self, state: GuideState) -> tuple[bool, str]:
+        """Confirm active navd waypoint mission matches state.task_id before mutating."""
+        client = self._waypoints_client
+        if client is None:
+            return False, "waypoints_client_unavailable"
+        status_fn = getattr(client, "waypoints_status", None)
+        if not callable(status_fn):
+            return True, ""
+        try:
+            resp = status_fn()
+        except Exception:
+            return False, "waypoints_status_error"
+        mission = resp.get("mission") if isinstance(resp, dict) else None
+        if not isinstance(mission, dict) or not mission:
+            return False, "waypoints_status_empty"
+        cur_tid = str(mission.get("task_id") or "").strip()
+        if state.task_id:
+            if "task_id" in mission and cur_tid != state.task_id:
+                return False, f"superseded_task_id:{cur_tid}"
+        elif cur_tid:
+            return False, f"unowned_active_task_id:{cur_tid}"
+        return True, ""
+
     def cancel_guide(self, reason: str = "guide_cancel") -> dict[str, Any]:
-        """Cancel the active guide mission through the bound multi-point client."""
+        """Cancel the active guide mission through the bound motion owner."""
         state = self.state
         if state is None:
-            return {"accepted": False, "reason": "no_active_guide"}
+            return {"accepted": False, "stop_confirmed": True, "cancel_pending": False, "reason": "no_active_guide"}
         receipt = {"accepted": True, "task_id": state.task_id, "reason": reason, "raw": {}}
+        cancel_action = "cancel_guide"
         if state.waypoint_mission_active and self._waypoints_client is not None:
+            cancel_action = "cancel_waypoints"
+            owned, own_reason = self._owns_active_waypoints(state)
+            if not owned:
+                if own_reason.startswith(("superseded_task_id:", "unowned_active_task_id:")):
+                    self._retire_superseded(state, own_reason)
+                    return {
+                        "accepted": False,
+                        "stop_confirmed": False,
+                        "cancel_pending": False,
+                        "task_id": state.task_id,
+                        "reason": own_reason,
+                        "raw": {},
+                    }
+                self._cancel_pending_reason = reason
+                state.stage = "cancelling"
+                state.control_log.append({"action": "cancel_status_pending", "reason": own_reason})
+                return {
+                    "accepted": False,
+                    "stop_confirmed": False,
+                    "cancel_pending": True,
+                    "task_id": state.task_id,
+                    "reason": own_reason,
+                    "raw": {},
+                }
             receipt = _extract_cmd_receipt(self._waypoints_client.cancel_waypoints(reason=reason))
+            if not (receipt["accepted"] and _stopped_in_receipt(receipt)):
+                self._cancel_pending_reason = reason
+                state.stage = "cancelling"
+                state.control_log.append(
+                    {
+                        "action": "cancel_waypoints",
+                        "accepted": receipt["accepted"],
+                        "confirmed": False,
+                        "reason": reason,
+                    }
+                )
+                return {
+                    **receipt,
+                    "stop_confirmed": False,
+                    "cancel_pending": True,
+                }
+        elif callable(self._cancel_fn) or state.task_id:
+            cancel_action = "cancel_task"
+            if callable(self._cancel_fn):
+                raw_res = self._cancel_fn(state.task_id, reason)
+                if raw_res is None and not state.task_id:
+                    cancel_action = "cancel_guide"
+                else:
+                    receipt = (
+                        {"accepted": False, "task_id": state.task_id, "reason": "cancel_hook_no_receipt", "raw": {}}
+                        if raw_res is None
+                        else (
+                            {"accepted": raw_res, "task_id": state.task_id, "reason": reason, "raw": {}}
+                            if isinstance(raw_res, bool)
+                            else _extract_cmd_receipt(raw_res)
+                        )
+                    )
+                    if not (receipt["accepted"] and _stopped_in_receipt(receipt)):
+                        self._cancel_pending_reason = reason
+                        state.stage = "cancelling"
+                        state.control_log.append(
+                            {
+                                "action": "cancel_task",
+                                "accepted": receipt["accepted"],
+                                "confirmed": False,
+                                "reason": reason,
+                            }
+                        )
+                        return {
+                            **receipt,
+                            "stop_confirmed": False,
+                            "cancel_pending": True,
+                        }
+            else:
+                self._cancel_pending_reason = reason
+                state.stage = "cancelling"
+                state.control_log.append(
+                    {"action": "cancel_task", "accepted": False, "confirmed": False, "reason": "no_cancel_hook"}
+                )
+                return {
+                    "accepted": False,
+                    "task_id": state.task_id,
+                    "reason": "no_cancel_hook",
+                    "raw": {},
+                    "stop_confirmed": False,
+                    "cancel_pending": True,
+                }
+        self._cancel_pending_reason = ""
+        self._blocked_stop_reason = ""
+        self._pause_hold_seen = False
         state.waypoint_mission_active = False
         state.paused_for_companion = False
+        state.native_hold = False
         state.stage = "cancelled"
-        state.control_log.append({"action": "cancel_waypoints", "accepted": receipt["accepted"], "reason": reason})
-        return receipt
+        state.control_log.append({"action": cancel_action, "accepted": receipt["accepted"], "reason": reason})
+        return {**receipt, "stop_confirmed": True, "cancel_pending": False}
 
     def sync_waypoint_status(
         self,
@@ -1160,15 +1459,67 @@ class GuideController:
         """Sync mission progress, skip cues, and terminal arrival from waypoints_status."""
         state = self.state
         if state is None:
-            return {"stage": "idle", "state": "IDLE", "cues": []}
+            return {"stage": "idle", "state": "IDLE", "returning_home": False, "stop_confirmed": None, "cues": []}
+        resp_dict: dict[str, Any] = {}
         if mission is None:
             client = self._waypoints_client
             if client is None or not callable(getattr(client, "waypoints_status", None)):
-                return {"stage": state.stage, "state": "UNKNOWN", "cues": []}
+                return {
+                    "stage": state.stage,
+                    "state": "UNKNOWN",
+                    "returning_home": bool(self._returning_home),
+                    "stop_confirmed": None,
+                    "cues": [],
+                }
             resp = client.waypoints_status()
-            mission = resp.get("mission") if isinstance(resp, dict) else None
+            resp_dict = resp if isinstance(resp, dict) else {}
+            mission = resp_dict.get("mission")
         if not isinstance(mission, dict) or not mission:
-            return {"stage": state.stage, "state": "UNKNOWN", "cues": []}
+            if resp_dict.get("ok") is True and resp_dict.get("active") is False and not mission:
+                return {
+                    "stage": state.stage,
+                    "state": "IDLE",
+                    "no_active_mission": True,
+                    "returning_home": bool(self._returning_home),
+                    "stop_confirmed": None,
+                    "cues": [],
+                }
+            return {
+                "stage": state.stage,
+                "state": "UNKNOWN",
+                "returning_home": bool(self._returning_home),
+                "stop_confirmed": None,
+                "cues": [],
+            }
+
+        m_tid = str(mission.get("task_id") or "").strip()
+        if state.task_id and m_tid and m_tid != state.task_id:
+            # Mission replaced externally; retire stale guide state without adopting the new task.
+            state.waypoint_mission_active = False
+            state.paused_for_companion = False
+            state.native_hold = False
+            self._cancel_pending_reason = ""
+            blocked_reason = self._blocked_stop_reason
+            if state.stage == "cancelling" and blocked_reason:
+                state.stage = "failed"
+                eff_st = "FAILED"
+            else:
+                if state.stage not in {"arrived", "cancelled", "failed"}:
+                    state.stage = "cancelled"
+                eff_st = "FAILED" if state.stage == "failed" else "CANCELLED"
+            return {
+                "stage": state.stage,
+                "state": eff_st,
+                "reason": "superseded_task_id",
+                "superseded": True,
+                "stop_confirmed": False,
+                **({"blocked_reason": blocked_reason} if blocked_reason else {}),
+                "waypoint_idx": state.waypoint_idx,
+                "completed_waypoints": state.completed_waypoints,
+                "skipped_waypoints": state.skipped_waypoints,
+                "returning_home": bool(self._returning_home or mission.get("returning_home")),
+                "cues": [],
+            }
 
         m_state = str(mission.get("state") or "UNKNOWN").upper()
         comp = int(mission.get("completed_waypoints") or 0)
@@ -1176,10 +1527,47 @@ class GuideController:
         prev_skip = state.skipped_waypoints
         state.completed_waypoints = comp
         state.skipped_waypoints = skip
+        prev_returning = self._returning_home
         self._mission_synced = True
         if not (self._preview_ordered and self._is_input_echo(mission)):
             self._align_waypoints(state, mission)
             self._resolve_wp_idx(state, mission)
+        cur_id = str(mission.get("current_waypoint_id") or "").strip()
+        returning_home = bool(
+            self._returning_home
+            or mission.get("returning_home")
+            or (cur_id == "home" and not any(_wp_id(w) == "home" for w in state.waypoints))
+        )
+        if returning_home:
+            self._returning_home = True
+            if prev_returning:
+                if self._home_entry_comp is not None:
+                    self._home_completed = comp > self._home_entry_comp
+                elif mission.get("home_completed") is True:
+                    self._home_completed = True
+            elif m_state == "SUCCEEDED":
+                self._home_completed = mission.get("home_completed") is True
+            else:
+                self._home_entry_comp = comp
+                self._home_completed = False
+        else:
+            self._home_entry_comp = None
+            self._home_completed = False
+        if m_state in {"PAUSED", "DWELLING", "LOOP_WAITING", "WAITING_NEXT_LOOP", "HOLDING", "PAUSE_REQUESTED"}:
+            self.set_native_hold(True)
+            if state.paused_for_companion:
+                self._pause_hold_seen = True
+        elif m_state in {"EXECUTING", "RUNNING"}:
+            was_held = state.native_hold
+            self.set_native_hold(False)
+            if state.paused_for_companion and (was_held or self._pause_hold_seen):
+                state.paused_for_companion = False
+                self._pause_hold_seen = False
+                if state.stage == "paused_waiting_companion":
+                    state.stage = "cancelling" if self._cancel_pending_reason else "escorting"
+                self.metacognition.reset_trip()
+                self.critic.clear_target()
+                self._critic_key = None
         if robot_pose is not None:
             self._last_pose = (float(robot_pose[0]), float(robot_pose[1]), float(robot_pose[2]), float(robot_pose[3]))
             self._bind_critic_to_waypoint(state, self._last_pose)
@@ -1198,9 +1586,41 @@ class GuideController:
                 state.cues.append(cue)
                 emitted.append(cue)
 
+        eff_state = m_state
+        eff_reason = str(mission.get("reason") or "").strip()
         if m_state == "SUCCEEDED":
             state.waypoint_mission_active = False
-            if state.stage != "arrived":
+            state.native_hold = False
+            wp_count = int(mission.get("waypoint_count") or len(state.waypoints) or 0)
+            if returning_home:
+                if self._home_entry_comp is not None:
+                    dest_comp = max(0, comp - 1) if self._home_completed else comp
+                elif wp_count > 0:
+                    dest_comp = max(0, min(comp, max(0, wp_count - skip)))
+                elif self._home_completed:
+                    dest_comp = max(0, comp - 1)
+                else:
+                    dest_comp = comp
+            else:
+                dest_comp = comp
+            if dest_comp == 0 and skip > 0:
+                state.paused_for_companion = False
+                state.stage = "failed"
+                eff_state = "FAILED"
+                eff_reason = "all_stops_blocked"
+                self._cancel_pending_reason = ""
+                if state.narration:
+                    cue = self.narration.emit_pacing(
+                        "all_stops_blocked",
+                        "所有停靠点均受阻跳过，无法完成引导。",
+                        robot_xy=rx_xy,
+                        ts=now_ts,
+                    )
+                    if cue is not None:
+                        state.cues.append(cue)
+                        emitted.append(cue)
+            elif state.stage != "arrived":
+                self._cancel_pending_reason = ""
                 if self._returning_home and self._home_pose is not None:
                     fallback_pose = self._home_pose
                 elif state.waypoints:
@@ -1218,16 +1638,30 @@ class GuideController:
                 )
                 if cue is not None:
                     emitted.append(cue)
-        elif m_state in {"FAILED", "CANCELLED"}:
+        elif m_state in {"FAILED", "CANCELLED", "CANCELED", "STOPPED"}:
             state.waypoint_mission_active = False
             state.paused_for_companion = False
-            state.stage = m_state.lower()
+            state.native_hold = False
+            blocked_reason = self._blocked_stop_reason
+            self._cancel_pending_reason = ""
+            self._blocked_stop_reason = ""
+            if blocked_reason:
+                state.stage = "failed"
+                eff_state = "FAILED"
+                eff_reason = blocked_reason
+            else:
+                norm_st = "CANCELLED" if m_state in {"CANCELLED", "CANCELED"} else ("FAILED" if m_state == "FAILED" else "CANCELLED")
+                state.stage = norm_st.lower()
+                eff_state = norm_st
         return {
             "stage": state.stage,
-            "state": m_state,
+            "state": eff_state,
+            "reason": eff_reason,
+            "stop_confirmed": _extract_stop_confirmed(mission, resp_dict),
             "waypoint_idx": state.waypoint_idx,
             "completed_waypoints": comp,
             "skipped_waypoints": skip,
+            "returning_home": returning_home,
             "cues": [c.to_dict() for c in emitted],
         }
 
@@ -1347,108 +1781,58 @@ class GuideController:
         cues: list[NarrationCue] = []
         pacing_action = ""
 
-        # 1. Advisory GeometryExecutionCritic monitoring bound to the active waypoint.
-        self._bind_critic_to_waypoint(state, (rx, ry, rz, ryaw))
-        active_wp = (
-            state.waypoints[state.waypoint_idx]
-            if (state.waypoints and 0 <= state.waypoint_idx < len(state.waypoints))
-            else None
-        )
-        active_goal_xy = (
-            (float(active_wp.x), float(active_wp.y))
-            if active_wp is not None
-            else (
-                (float(state.anchor.target_xyz[0]), float(state.anchor.target_xyz[1]))
-                if state.anchor.target_xyz is not None
-                else None
-            )
-        )
-        active_site = (
-            (active_wp.place_id or active_wp.label)
-            if active_wp is not None
-            else (state.anchor.site or state.anchor.place_id or state.anchor.label)
-        )
-        if doorways:
-            self.critic.update_entrances(doorways, (rx, ry, rz, ryaw))
-        alerts = self.critic.step(
-            (rx, ry, rz, ryaw),
-            instruction=active_wp.label if active_wp is not None else state.destination,
-        )
-        if alerts:
-            state.critic_alerts.extend(alerts)
-            if state.narration:
-                for alert in alerts:
-                    cue = self.narration.emit_critic(alert, robot_xy=(rx, ry), ts=ts)
-                    if cue is not None:
-                        cues.append(cue)
+        pending_cancel = (state.stage == "cancelling") or bool(self._cancel_pending_reason)
+        inactive_stage = state.stage in {"awaiting_clarification", "arrived", "cancelled", "failed"}
 
-        scout_pkt = None
-        min_clear_m = None
-        if depth is not None or bgr is not None:
-            scout_pkt = self.scout.observe(
-                bgr,
-                depth,
-                K,
-                cam_to_world,
-                robot_xy=(rx, ry),
-                robot_z=rz,
-                ts=ts,
-                critic_alerts=alerts,
-            )
-            if scout_pkt.markers:
-                min_clear_m = min(float(m["clearance_m"]) for m in scout_pkt.markers)
-
-        diag = self.metacognition.step(
-            robot_xy=(rx, ry),
-            goal_xy=active_goal_xy,
-            ts=ts,
-            critic_alerts=alerts,
-            clearance_m=min_clear_m,
-            scout_markers=scout_pkt.markers if scout_pkt is not None else (),
-            site=active_site,
-            failure_policy=state.failure_policy,
-        )
-        if (
-            diag.should_intervene
-            and diag.action == "skip_waypoint"
-            and state.waypoint_mission_active
-            and state.failure_policy == "skip"
-            and self._waypoints_client is not None
-            and callable(getattr(self._waypoints_client, "skip_waypoint", None))
-            and self._allow_auto_skip(state, active_site, rx, ry, active_goal_xy, ts)
-        ):
-            receipt = self.skip_current_stop(reason=diag.reason)
-            if receipt.get("accepted"):
-                self._last_skip_xy = (rx, ry)
-                self._last_skip_ts = float(ts)
-
-        # 2. Companion escort pacing strictly via owned pause/resume/speed callbacks.
+        # 1. Companion escort pacing runs only when active and cancellation is not pending.
         eff_dist = companion_distance_m
         if eff_dist is None and companion_xy is not None:
             eff_dist = math.hypot(float(companion_xy[0]) - rx, float(companion_xy[1]) - ry)
         if eff_dist is not None:
             state.companion_distance_m = round(float(eff_dist), 3)
-        if state.mode == "escort" and eff_dist is not None and (state.task_id or state.waypoint_mission_active):
+        if (
+            not pending_cancel
+            and not inactive_stage
+            and state.mode == "escort"
+            and eff_dist is not None
+            and (state.task_id or state.waypoint_mission_active)
+        ):
             if eff_dist > self._escort_pause_m:
                 if not state.paused_for_companion:
+                    pause_res: Any = True
                     if (
                         state.waypoint_mission_active
                         and self._waypoints_client is not None
                         and callable(getattr(self._waypoints_client, "pause_waypoints", None))
                     ):
-                        self._waypoints_client.pause_waypoints(reason="escort_companion_lag")
+                        ok, own_reason = self._gate_waypoint_action(state, "pause_status_pending")
+                        pause_res = (
+                            self._waypoints_client.pause_waypoints(reason="escort_companion_lag")
+                            if ok
+                            else {"accepted": False, "reason": own_reason}
+                        )
                     elif callable(self._pause_fn):
-                        self._pause_fn(state.task_id, "escort_companion_lag")
-                    state.control_log.append(
-                        {"action": "pause_navigation", "task_id": state.task_id, "distance_m": state.companion_distance_m}
+                        pause_res = self._pause_fn(state.task_id, "escort_companion_lag")
+                    pause_ok = True if pause_res is None else (
+                        pause_res if isinstance(pause_res, bool) else _extract_cmd_receipt(pause_res).get("accepted", False)
                     )
-                    state.paused_for_companion = True
-                    state.stage = "paused_waiting_companion"
-                    pacing_action = "pause_navigation"
-                    if state.narration:
-                        cue = self.narration.emit_pacing("escort_wait", "我在这里等你。", robot_xy=(rx, ry), ts=ts)
-                        if cue is not None:
-                            cues.append(cue)
+                    state.control_log.append(
+                        {
+                            "action": "pause_navigation",
+                            "task_id": state.task_id,
+                            "distance_m": state.companion_distance_m,
+                            "accepted": pause_ok,
+                        }
+                    )
+                    if pause_ok:
+                        state.paused_for_companion = True
+                        self._pause_hold_seen = False
+                        state.stage = "paused_waiting_companion"
+                        pacing_action = "pause_navigation"
+                        if state.narration:
+                            cue = self.narration.emit_pacing("escort_wait", "我在这里等你。", robot_xy=(rx, ry), ts=ts)
+                            if cue is not None:
+                                cues.append(cue)
             elif eff_dist > self._escort_slow_m:
                 if not state.paused_for_companion and state.speed_limit_mps != self._slow_speed_mps:
                     if callable(self._speed_fn) and state.task_id:
@@ -1464,24 +1848,43 @@ class GuideController:
                     pacing_action = "set_navigation_speed"
             elif eff_dist <= self._escort_resume_m:
                 if state.paused_for_companion:
+                    resume_res: Any = True
                     if (
                         state.waypoint_mission_active
                         and self._waypoints_client is not None
                         and callable(getattr(self._waypoints_client, "resume_waypoints", None))
                     ):
-                        self._waypoints_client.resume_waypoints(reason="escort_companion_caught_up")
+                        ok, own_reason = self._gate_waypoint_action(state, "resume_status_pending")
+                        resume_res = (
+                            self._waypoints_client.resume_waypoints(reason="escort_companion_caught_up")
+                            if ok
+                            else {"accepted": False, "reason": own_reason}
+                        )
                     elif callable(self._resume_fn):
-                        self._resume_fn(state.task_id, "escort_companion_caught_up")
-                    state.control_log.append(
-                        {"action": "resume_navigation", "task_id": state.task_id, "distance_m": state.companion_distance_m}
+                        resume_res = self._resume_fn(state.task_id, "escort_companion_caught_up")
+                    resume_ok = True if resume_res is None else (
+                        resume_res if isinstance(resume_res, bool) else _extract_cmd_receipt(resume_res).get("accepted", False)
                     )
-                    state.paused_for_companion = False
-                    state.stage = "escorting"
-                    pacing_action = "resume_navigation"
-                    if state.narration:
-                        cue = self.narration.emit_pacing("escort_resume", "继续前进。", robot_xy=(rx, ry), ts=ts)
-                        if cue is not None:
-                            cues.append(cue)
+                    state.control_log.append(
+                        {
+                            "action": "resume_navigation",
+                            "task_id": state.task_id,
+                            "distance_m": state.companion_distance_m,
+                            "accepted": resume_ok,
+                        }
+                    )
+                    if resume_ok:
+                        state.paused_for_companion = False
+                        self._pause_hold_seen = False
+                        state.stage = "cancelling" if self._cancel_pending_reason else "escorting"
+                        pacing_action = "resume_navigation"
+                        self.metacognition.reset_trip()
+                        self.critic.clear_target()
+                        self._critic_key = None
+                        if state.narration:
+                            cue = self.narration.emit_pacing("escort_resume", "继续前进。", robot_xy=(rx, ry), ts=ts)
+                            if cue is not None:
+                                cues.append(cue)
                 elif state.speed_limit_mps != self._normal_speed_mps:
                     if callable(self._speed_fn) and state.task_id:
                         self._speed_fn(state.task_id, self._normal_speed_mps, "escort_pace_normal")
@@ -1495,13 +1898,165 @@ class GuideController:
                     state.speed_limit_mps = self._normal_speed_mps
                     pacing_action = "set_navigation_speed"
 
+        # 2. Advisory GeometryExecutionCritic + ScoutNav + MetacognitiveMonitor (only while motion leg armed).
+        alerts: list[CriticAlert] = []
+        scout_pkt = None
+        active_wp = (
+            state.waypoints[state.waypoint_idx]
+            if (not self._returning_home and state.waypoints and 0 <= state.waypoint_idx < len(state.waypoints))
+            else None
+        )
+        if self._returning_home:
+            active_goal_xy: tuple[float, float] | None = (
+                (float(self._home_pose[0]), float(self._home_pose[1]))
+                if self._home_pose is not None
+                else None
+            )
+        elif active_wp is not None:
+            active_goal_xy = (float(active_wp.x), float(active_wp.y))
+        elif state.anchor.target_xyz is not None:
+            active_goal_xy = (float(state.anchor.target_xyz[0]), float(state.anchor.target_xyz[1]))
+        else:
+            active_goal_xy = None
+        unarmed_search = (state.stage == "searching") or (
+            state.anchor.kind == "search_fallback"
+            and active_goal_xy is None
+            and not state.waypoint_mission_active
+        )
+        inactive_stage = state.stage in {"awaiting_clarification", "arrived", "cancelled", "failed"}
+        if pending_cancel:
+            if (ts - self._cancel_retry_ts) >= 1.0:
+                if self._blocked_stop_reason:
+                    pacing_action = self._cancel_blocked_mission(
+                        state, self._cancel_pending_reason or self._blocked_stop_reason, rx, ry, ts, cues
+                    )
+                else:
+                    self._cancel_retry_ts = float(ts)
+                    rec = self.cancel_guide(self._cancel_pending_reason or "guide_cancel")
+                    pacing_action = "cancel_pending" if rec.get("cancel_pending") else "cancel_waypoints"
+            else:
+                pacing_action = "cancel_pending"
+            diag = MetacognitiveDiagnosis(should_intervene=False, action="none", reason="cancel_pending")
+        elif inactive_stage or state.paused_for_companion or state.native_hold or unarmed_search:
+            if inactive_stage:
+                hold_reason = state.stage
+            elif state.paused_for_companion:
+                hold_reason = "paused_for_companion"
+            elif state.native_hold:
+                hold_reason = "mission_hold"
+            else:
+                hold_reason = "searching_unanchored"
+            diag = MetacognitiveDiagnosis(should_intervene=False, action="none", reason=hold_reason)
+        else:
+            self._bind_critic_to_waypoint(state, (rx, ry, rz, ryaw))
+            active_site = (
+                "home"
+                if self._returning_home
+                else (
+                    (active_wp.place_id or active_wp.label)
+                    if active_wp is not None
+                    else (state.anchor.site or state.anchor.place_id or state.anchor.label)
+                )
+            )
+            if doorways:
+                self.critic.update_entrances(doorways, (rx, ry, rz, ryaw))
+            prog_count = len(getattr(memory, "nodes", ())) if memory is not None else 0
+            alerts = self.critic.step(
+                (rx, ry, rz, ryaw),
+                instruction="起点返航" if self._returning_home else (active_wp.label if active_wp is not None else state.destination),
+                progress_count=prog_count,
+            )
+            if alerts:
+                state.critic_alerts.extend(alerts)
+                if state.narration:
+                    for alert in alerts:
+                        cue = self.narration.emit_critic(alert, robot_xy=(rx, ry), ts=ts)
+                        if cue is not None:
+                            cues.append(cue)
+
+            min_clear_m = None
+            if depth is not None or bgr is not None:
+                scout_pkt = self.scout.observe(
+                    bgr,
+                    depth,
+                    K,
+                    cam_to_world,
+                    robot_xy=(rx, ry),
+                    robot_z=rz,
+                    ts=ts,
+                    critic_alerts=alerts,
+                    commit_markers=False,
+                )
+                if scout_pkt.min_clearance_m is not None:
+                    min_clear_m = float(scout_pkt.min_clearance_m)
+                elif scout_pkt.markers:
+                    min_clear_m = min(float(m["clearance_m"]) for m in scout_pkt.markers)
+
+            diag = self.metacognition.step(
+                robot_xy=(rx, ry),
+                goal_xy=active_goal_xy,
+                ts=ts,
+                critic_alerts=alerts,
+                clearance_m=min_clear_m,
+                scout_markers=scout_pkt.markers if scout_pkt is not None else (),
+                site=active_site,
+                failure_policy=state.failure_policy,
+            )
+            wp_idx = -3 if self._returning_home else int(state.waypoint_idx)
+            if diag.should_intervene:
+                block_hits = self._block_hits_by_wp.get(wp_idx, 0) + 1
+                self._block_hits_by_wp[wp_idx] = block_hits
+                retarget_ok = False
+                if diag.action == "retarget_local" and diag.alternate_xy is not None and callable(self._retarget_fn):
+                    retarget_hits = self._retarget_hits_by_wp.get(wp_idx, 0) + 1
+                    self._retarget_hits_by_wp[wp_idx] = retarget_hits
+                    if retarget_hits <= 1:
+                        rt_raw = self._retarget_fn(diag.alternate_xy, diag.reason)
+                        rt_ok = rt_raw if isinstance(rt_raw, bool) else _extract_cmd_receipt(rt_raw).get("accepted", False)
+                        if rt_ok:
+                            retarget_ok = True
+                            state.control_log.append(
+                                {
+                                    "action": "retarget_local",
+                                    "alternate_xy": [round(float(diag.alternate_xy[0]), 3), round(float(diag.alternate_xy[1]), 3)],
+                                    "reason": diag.reason,
+                                }
+                            )
+                            pacing_action = "retarget_local"
+                            if state.narration:
+                                cue = self.narration.emit_pacing(
+                                    "retarget_local",
+                                    "前方受阻，尝试绕行。",
+                                    robot_xy=(rx, ry),
+                                    ts=ts,
+                                )
+                                if cue is not None:
+                                    cues.append(cue)
+                if not retarget_ok:
+                    if (
+                        diag.action in {"skip_waypoint", "retarget_local"}
+                        and state.waypoint_mission_active
+                        and not self._returning_home
+                        and state.failure_policy == "skip"
+                        and self._waypoints_client is not None
+                        and callable(getattr(self._waypoints_client, "skip_waypoint", None))
+                        and self._allow_auto_skip(state, active_site, rx, ry, active_goal_xy, ts)
+                        and not self._cursor_stale_before_skip(state, (rx, ry, rz, ryaw), ts)
+                    ):
+                        receipt = self.skip_current_stop(reason=diag.reason)
+                        if receipt.get("accepted"):
+                            self._last_skip_xy = (rx, ry)
+                            self._last_skip_ts = float(ts)
+                    elif state.failure_policy == "stop" and block_hits >= 2:
+                        pacing_action = self._cancel_blocked_mission(state, diag.reason, rx, ry, ts, cues)
+
         # Let sync_waypoint_status own index progression whenever navd status is available;
         # offline doubles without waypoints_status fall back to local radius advance.
         navd_owns_idx = state.waypoint_mission_active and (
             self._mission_synced
             or callable(getattr(self._waypoints_client, "waypoints_status", None))
         )
-        if not navd_owns_idx:
+        if not navd_owns_idx and not inactive_stage:
             while state.waypoint_idx < len(state.waypoints) - 1:
                 wp = state.waypoints[state.waypoint_idx]
                 if math.hypot(wp.x - rx, wp.y - ry) <= self._arrival_radius_m:
@@ -1510,8 +2065,8 @@ class GuideController:
                     break
         self._bind_critic_to_waypoint(state, (rx, ry, rz, ryaw))
 
-        # 4. Proactive tour narration (suppressed while waiting for companion).
-        if state.narration and not state.paused_for_companion:
+        # 4. Proactive tour narration (suppressed while paused, cancelling, clarifying, or terminal).
+        if state.narration and not state.paused_for_companion and not pending_cancel and not inactive_stage:
             dest_id = state.anchor.site or state.anchor.place_id or state.anchor.label
             step_cues = self.narration.on_step(
                 (rx, ry),
@@ -1540,6 +2095,180 @@ class GuideController:
             "metacognition": diag.to_dict(),
             "scout": scout_pkt.to_dict() if scout_pkt is not None else None,
         }
+
+    def _cursor_stale_before_skip(
+        self,
+        state: GuideState,
+        robot_pose: tuple[float, float, float, float],
+        ts: float,
+    ) -> bool:
+        """Confirm live navd cursor still matches state before issuing skip_waypoint."""
+        client = self._waypoints_client
+        status_fn = getattr(client, "waypoints_status", None) if client is not None else None
+        if not callable(status_fn):
+            return False
+        try:
+            resp = status_fn()
+        except Exception:
+            state.control_log.append({"action": "skip_status_pending", "reason": "waypoints_status_error"})
+            return True
+        mission = resp.get("mission") if isinstance(resp, dict) else None
+        if not isinstance(mission, dict) or not mission:
+            state.control_log.append({"action": "skip_status_pending", "reason": "waypoints_status_empty"})
+            return True
+        cur_tid = str(mission.get("task_id") or "").strip()
+        if (state.task_id and "task_id" in mission and cur_tid != state.task_id) or (not state.task_id and cur_tid):
+            self.sync_waypoint_status(mission, robot_pose=robot_pose, ts=ts)
+            return True
+        m_state = str(mission.get("state") or "UNKNOWN").upper()
+        cur_id = str(mission.get("current_waypoint_id") or "").strip()
+        live_home = bool(
+            mission.get("returning_home")
+            or (cur_id == "home" and not any(_wp_id(w) == "home" for w in state.waypoints))
+        )
+        live_skip = int(mission.get("skipped_waypoints") or 0)
+        cursor_changed = (
+            m_state in {
+                "SUCCEEDED", "FAILED", "CANCELLED", "CANCELED", "STOPPED",
+                "PAUSED", "DWELLING", "LOOP_WAITING", "WAITING_NEXT_LOOP", "HOLDING", "PAUSE_REQUESTED",
+            }
+            or live_home
+            or live_skip > state.skipped_waypoints
+        )
+        if not cursor_changed and state.waypoints and not (self._preview_ordered and self._is_input_echo(mission)):
+            live_idx = self._peek_wp_idx(state, mission)
+            if live_idx is not None and live_idx != state.waypoint_idx:
+                cursor_changed = True
+        if cursor_changed:
+            self.sync_waypoint_status(mission, robot_pose=robot_pose, ts=ts)
+            self.critic.clear_target()
+            self._critic_key = None
+            state.control_log.append({"action": "discard_stale_skip", "state": m_state, "wp_idx": state.waypoint_idx})
+            return True
+        return False
+
+    def confirm_blocked_stop(self, status: dict[str, Any] | None = None, *, ts: float | None = None) -> dict[str, Any]:
+        """Confirm a pending blocked-mission cancellation from a status dict or receipt."""
+        state = self.state
+        if state is None:
+            return {"stage": "idle", "state": "IDLE", "confirmed": False, "reason": ""}
+        if not isinstance(status, dict):
+            return {"stage": state.stage, "state": "UNKNOWN", "confirmed": False, "reason": self._cancel_pending_reason}
+        raw = status.get("raw") if isinstance(status.get("raw"), dict) else status
+        mission = raw.get("mission") if isinstance(raw.get("mission"), dict) else raw
+        raw_state = str(mission.get("state") or raw.get("state") or status.get("state") or "").strip().upper()
+        sc = (
+            status["stop_confirmed"]
+            if "stop_confirmed" in status
+            else (
+                raw["stop_confirmed"]
+                if "stop_confirmed" in raw
+                else status.get("stopped", raw.get("stopped", mission.get("stopped")))
+            )
+        )
+        confirmed = bool(sc is True or (sc is not False and raw_state in {"CANCELLED", "CANCELED", "FAILED", "STOPPED", "IDLE"}))
+        if not confirmed:
+            return {
+                "stage": state.stage,
+                "state": raw_state or "RUNNING",
+                "confirmed": False,
+                "reason": self._cancel_pending_reason,
+            }
+        reason = self._cancel_pending_reason or self._blocked_stop_reason or str(status.get("reason") or "route_blocked")
+        self._cancel_pending_reason = ""
+        self._blocked_stop_reason = reason
+        state.waypoint_mission_active = False
+        state.paused_for_companion = False
+        state.native_hold = False
+        state.stage = "failed"
+        state.control_log.append({"action": "fail_blocked_mission", "reason": reason})
+        if state.narration:
+            now_ts = float(ts if ts is not None else time.time())
+            rx_xy = (self._last_pose[0], self._last_pose[1]) if self._last_pose is not None else (0.0, 0.0)
+            cue = self.narration.emit_pacing(
+                "route_blocked_stop",
+                "路线持续受阻，引导已停止。",
+                robot_xy=rx_xy,
+                ts=now_ts,
+            )
+            if cue is not None:
+                state.cues.append(cue)
+        return {"stage": "failed", "state": "FAILED", "confirmed": True, "reason": reason}
+
+    def _cancel_blocked_mission(
+        self,
+        state: GuideState,
+        reason: str,
+        rx: float,
+        ry: float,
+        ts: float,
+        cues: list[NarrationCue],
+    ) -> str:
+        """Issue cancel against active motion owner and confirm stop before marking failed."""
+        self._cancel_retry_ts = float(ts)
+        self._cancel_pending_reason = reason
+        self._blocked_stop_reason = reason
+        confirmed = False
+
+        if state.waypoint_mission_active and self._waypoints_client is not None:
+            owned, own_reason = self._owns_active_waypoints(state)
+            if not owned:
+                if own_reason.startswith(("superseded_task_id:", "unowned_active_task_id:")):
+                    # Active navd mission belongs to a newer or foreign task; retire locally.
+                    self._retire_superseded(state, own_reason, failed=True)
+                    return "fail_blocked_mission"
+                # Status is unavailable or empty; stay armed in cancelling and retry next step.
+                state.stage = "cancelling"
+                state.control_log.append({"action": "cancel_status_pending", "reason": own_reason})
+                return "cancel_pending"
+            was_cancelling = state.stage == "cancelling"
+            cancel_wp = getattr(self._waypoints_client, "cancel_waypoints", None)
+            if callable(cancel_wp):
+                if not was_cancelling and callable(self._on_cancel_requested):
+                    try:
+                        self._on_cancel_requested(reason)
+                    except Exception:
+                        pass
+                receipt = _extract_cmd_receipt(cancel_wp(reason=reason))
+                confirmed = _stopped_in_receipt(receipt)
+                state.control_log.append(
+                    {"action": "cancel_waypoints", "accepted": receipt["accepted"], "confirmed": confirmed, "reason": reason}
+                )
+        elif callable(self._cancel_fn):
+            if state.stage != "cancelling" and callable(self._on_cancel_requested):
+                try:
+                    self._on_cancel_requested(reason)
+                except Exception:
+                    pass
+            raw_res = self._cancel_fn(state.task_id, reason)
+            receipt = {"accepted": raw_res, "raw": {}} if isinstance(raw_res, bool) else _extract_cmd_receipt(raw_res)
+            confirmed = _stopped_in_receipt(receipt)
+            state.control_log.append(
+                {"action": "cancel_task", "accepted": receipt["accepted"], "confirmed": confirmed, "reason": reason}
+            )
+        elif not state.task_id:
+            confirmed = True
+
+        if not confirmed:
+            state.stage = "cancelling"
+            return "cancel_pending"
+
+        self._cancel_pending_reason = ""
+        state.waypoint_mission_active = False
+        state.paused_for_companion = False
+        state.native_hold = False
+        state.stage = "failed"
+        state.control_log.append({"action": "fail_blocked_mission", "reason": reason})
+        if state.narration:
+            cue = self.narration.emit_pacing(
+                "route_blocked_stop",
+                "路线持续受阻，引导已停止。",
+                robot_xy=(rx, ry),
+                ts=ts,
+            )
+            if cue is not None:
+                cues.append(cue)
+        return "fail_blocked_mission"
 
     def mark_arrived(
         self,
