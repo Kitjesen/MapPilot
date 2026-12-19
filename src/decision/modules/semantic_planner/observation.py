@@ -393,7 +393,7 @@ class _ObservationMixin(_GroundingMixin):
                 and task.target is not None
                 and task.target.object_id in self._visual_grounded_targets
             ):
-                if str(status.reason or "") in {"no_path", "motion_blocked"}:
+                if str(status.reason or "") in {"no_path", "motion_blocked", "execution_grid_path_blocked"}:
                     failed = self._failed_approach_poses.setdefault(task.target.object_id, [])
                     failed.append((float(task.pose.x), float(task.pose.y)))
                     if len(failed) <= 2:

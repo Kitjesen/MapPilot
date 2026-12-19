@@ -15,7 +15,8 @@ use lingtu_map_core_rs::edit::{
     LT_MAP_EDIT_VOXEL,
 };
 use lingtu_map_core_rs::no_go::{
-    parse_no_go_regions_json, serialize_no_go_regions_json, validate_no_go_region, NoGoRegion,
+    parse_no_go_regions_json, serialize_no_go_regions_json, validate_no_go_polygon,
+    validate_no_go_region, NoGoRegion,
 };
 use lingtu_map_core_rs::pcd::{
     filter_pcd_points, load_pcd_file, load_pcd_sampled_file, read_pcd_declared_point_count,
@@ -985,7 +986,9 @@ impl MapsService {
             &region.kind,
             region.min,
             region.max,
-        ) {
+        )
+        .and_then(|()| validate_no_go_polygon(&region.polygon))
+        {
             return failure_json("set_no_go_region", &e.message, "invalid_request");
         }
         let Some(_lock) = MapLock::try_acquire(self.store.root_dir(), &id, "set-no-go") else {
@@ -999,11 +1002,14 @@ impl MapsService {
             return failure_json("set_no_go_region", &format!("map not found: {id}"), "map_not_found");
         };
         if expected_content_epoch > 0 && expected_content_epoch != rec.content_epoch as u64 {
-            return failure_json(
-                "set_no_go_region",
-                "map content epoch mismatch; reload before saving",
-                "source_epoch_mismatch",
-            );
+            return json!({
+                "action": "set_no_go_region",
+                "success": false,
+                "message": "map content epoch mismatch; reload before saving",
+                "reason_code": "source_epoch_mismatch",
+                "content_epoch": rec.content_epoch,
+            })
+            .to_string();
         }
         let path = dir.join(NO_GO_FILENAME);
         let mut regions = fs::read_to_string(&path)
@@ -1062,11 +1068,14 @@ impl MapsService {
             );
         };
         if expected_content_epoch > 0 && expected_content_epoch != rec.content_epoch as u64 {
-            return failure_json(
-                "delete_no_go_region",
-                "map content epoch mismatch; reload before deleting",
-                "source_epoch_mismatch",
-            );
+            return json!({
+                "action": "delete_no_go_region",
+                "success": false,
+                "message": "map content epoch mismatch; reload before deleting",
+                "reason_code": "source_epoch_mismatch",
+                "content_epoch": rec.content_epoch,
+            })
+            .to_string();
         }
         let path = dir.join(NO_GO_FILENAME);
         let mut regions = fs::read_to_string(&path)
@@ -2855,6 +2864,59 @@ fn dispatch_query_inner(
         }
         "set_no_go_region" => {
             let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
+            let polygon = match obj.get("polygon").or_else(|| obj.get("points")) {
+                Some(Value::Array(items)) => {
+                    let mut poly = Vec::with_capacity(items.len());
+                    for item in items {
+                        let pt = if let Some(arr) = item.as_array() {
+                            if arr.len() < 2 {
+                                return Err((
+                                    "invalid_request".into(),
+                                    "polygon vertex requires at least 2 coordinates".into(),
+                                ));
+                            }
+                            let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) else {
+                                return Err((
+                                    "invalid_request".into(),
+                                    "polygon vertex coordinates must be numbers".into(),
+                                ));
+                            };
+                            [x, y]
+                        } else if let Some(pobj) = item.as_object() {
+                            let (Some(x), Some(y)) = (
+                                pobj.get("x").and_then(Value::as_f64),
+                                pobj.get("y").and_then(Value::as_f64),
+                            ) else {
+                                return Err((
+                                    "invalid_request".into(),
+                                    "polygon vertex requires finite x and y".into(),
+                                ));
+                            };
+                            [x, y]
+                        } else {
+                            return Err((
+                                "invalid_request".into(),
+                                "polygon vertex must be [x, y] or {x, y}".into(),
+                            ));
+                        };
+                        if !pt[0].is_finite() || !pt[1].is_finite() {
+                            return Err((
+                                "invalid_request".into(),
+                                "polygon vertex coordinates must be finite".into(),
+                            ));
+                        }
+                        poly.push(pt);
+                    }
+                    poly
+                }
+                Some(Value::Null) | None => Vec::new(),
+                Some(_) => {
+                    return Err((
+                        "invalid_request".into(),
+                        "polygon must be an array of vertices".into(),
+                    ));
+                }
+            };
             let region = NoGoRegion {
                 id: req_str(obj, "region_id")
                     .map_err(|e| ("invalid_request".into(), e))?
@@ -2871,6 +2933,7 @@ fn dispatch_query_inner(
                 ],
                 label: req_str_or(obj, "region_label", "").to_owned(),
                 kind: req_str_or(obj, "region_kind", "no_go").to_owned(),
+                polygon,
             };
             let expected_epoch = req_u64_or(obj, "expected_content_epoch", 0);
             Ok(service.set_no_go_region_json(map_id, region, expected_epoch))
@@ -3480,6 +3543,38 @@ mod tests {
         let epoch2 = nogo_ok["content_epoch"].as_u64().unwrap();
         assert!(epoch2 > epoch1);
 
+        let nogo_poly: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            None,
+            &json!({
+                "action": "set_no_go_region",
+                "map_id": "site_a",
+                "expected_content_epoch": epoch2,
+                "region_id": "z_poly",
+                "region_label": "L-Shape",
+                "min_x": 0.0, "min_y": 0.0, "min_z": 2.5,
+                "max_x": 4.0, "max_y": 4.0, "max_z": 5.0,
+                "polygon": [[0.0, 0.0], [4.0, 0.0], [4.0, 1.0], [1.0, 1.0], [1.0, 4.0], [0.0, 4.0]],
+            })
+            .to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(nogo_poly["success"], true, "nogo_poly={nogo_poly}");
+        let epoch3 = nogo_poly["content_epoch"].as_u64().unwrap();
+        assert!(epoch3 > epoch2);
+        let raw_nogo = fs::read_to_string(store.map_path("site_a").unwrap().join("no_go.json")).unwrap();
+        let parsed_nogo: Value = serde_json::from_str(&raw_nogo).unwrap();
+        let z_poly = parsed_nogo["regions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "z_poly")
+            .expect("z_poly region persisted");
+        assert_eq!(z_poly["polygon"].as_array().unwrap().len(), 6);
+        assert_eq!(z_poly["min"][2], 2.5);
+        assert_eq!(z_poly["max"][2], 5.0);
+
         // POI + stairs coexist in pois.tsv with conflict and epoch checks.
         let poi_set: Value = serde_json::from_str(&dispatch_query_json(
             &svc,
@@ -3502,7 +3597,7 @@ mod tests {
 
         let stair_ann = json!({
             "name": "North Stairs",
-            "content_epoch": epoch2,
+            "content_epoch": epoch3,
             "frame_id": "map",
             "bounds": {"min": {"x": 0.0, "y": 0.0, "z": -0.5}, "max": {"x": 3.0, "y": 2.0, "z": 2.5}},
             "lower": {"x": 0.2, "y": 1.0, "z": 0.0},
@@ -3543,7 +3638,7 @@ mod tests {
                 "action": "delete_stair",
                 "map_id": "site_a",
                 "stair_id": "north_1",
-                "content_epoch": epoch2,
+                "content_epoch": epoch3,
             })
             .to_string(),
             None,
@@ -3559,7 +3654,7 @@ mod tests {
             &json!({
                 "action": "preview_source_edits",
                 "map_id": "site_a",
-                "expected_source_content_epoch": epoch2,
+                "expected_source_content_epoch": epoch3,
                 "operations": [{"operation": "voxel", "voxel_size": 2.0}],
             })
             .to_string(),
@@ -3567,7 +3662,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(prev["success"], true, "prev={prev}");
-        assert_eq!(prev["source_content_epoch"], epoch2);
+        assert_eq!(prev["source_content_epoch"], epoch3);
         assert!(prev["preview_points"].is_array());
         assert!(prev["preview_removed"].is_array());
         assert!(prev["preview_sample"].is_object());

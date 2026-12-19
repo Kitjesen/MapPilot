@@ -108,6 +108,101 @@ struct Config {
     policy: LtExploreTareConfig,
 }
 
+fn apply_policy_env(
+    policy: &mut LtExploreTareConfig,
+    input_gate: &mut InputGateConfig,
+    get_env: impl Fn(&str) -> String,
+) -> Result<(), String> {
+    let env_f64 = |name: &str| -> Result<Option<f64>, String> {
+        let s = get_env(name);
+        if s.is_empty() {
+            return Ok(None);
+        }
+        s.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("invalid {name}"))
+    };
+    let env_usize = |name: &str| -> Result<Option<usize>, String> {
+        let s = get_env(name);
+        if s.is_empty() {
+            return Ok(None);
+        }
+        s.parse::<usize>()
+            .map(Some)
+            .map_err(|_| format!("invalid {name}"))
+    };
+    let env_i32 = |name: &str| -> Result<Option<i32>, String> {
+        let s = get_env(name);
+        if s.is_empty() {
+            return Ok(None);
+        }
+        s.parse::<i32>()
+            .map(Some)
+            .map_err(|_| format!("invalid {name}"))
+    };
+    let env_u8 = |name: &str| -> Result<Option<u8>, String> {
+        let s = get_env(name);
+        if s.is_empty() {
+            return Ok(None);
+        }
+        s.parse::<u8>()
+            .map(Some)
+            .map_err(|_| format!("invalid {name}"))
+    };
+
+    if let Some(v) = env_f64("LINGTU_EXPLORE_DIRECTED_PROGRESS_WEIGHT")? { policy.directed_progress_weight = v; }
+    if let Some(v) = env_i32("LINGTU_EXPLORE_MIN_FRONTIER_SIZE")? { policy.min_frontier_size = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_SENSOR_RANGE_M")? { policy.sensor_range_m = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_SENSOR_HORIZONTAL_FOV_RAD")? { policy.sensor_horizontal_fov_rad = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_SENSOR_YAW_OFFSET_RAD")? { policy.sensor_yaw_offset_rad = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_CANDIDATE_RADIUS_M")? { policy.candidate_radius_m = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_MIN_GOAL_DISTANCE_M")? { policy.min_goal_distance_m = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_NOVELTY_RADIUS_M")? { policy.novelty_radius_m = v; }
+    if let Some(v) = env_i32("LINGTU_EXPLORE_MAX_CANDIDATES")? { policy.max_candidates = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_COVERAGE_RESOLUTION_M")? { policy.coverage_resolution_m = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_LOCAL_ROUTE_RADIUS_M")? { policy.local_route_radius_m = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_RETURN_HOME_DISTANCE_M")? { policy.return_home_distance_m = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_KEYPOSE_MIN_DISTANCE_M")? { policy.keypose_min_distance_m = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_KEYPOSE_CONNECT_DISTANCE_M")? { policy.keypose_connect_distance_m = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_GAIN_WEIGHT")? { policy.gain_weight = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_TRAVEL_WEIGHT")? { policy.travel_weight = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_MOMENTUM_WEIGHT")? { policy.momentum_weight = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_REVISIT_WEIGHT")? { policy.revisit_weight = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_MAX_PLAN_TIME_MS")? { policy.max_plan_time_ms = v; }
+    if let Some(v) = env_i32("LINGTU_EXPLORE_ROUTE_2OPT_ITERATIONS")? { policy.route_2opt_iterations = v; }
+    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_GRID_CELLS")? {
+        policy.max_grid_cells = v;
+        input_gate.max_grid_cells = v;
+    }
+    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_FRONTIER_CELLS")? { policy.max_frontier_cells = v; }
+    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_FRONTIER_CLUSTERS")? { policy.max_frontier_clusters = v; }
+    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_COVERAGE_CELLS")? { policy.max_coverage_cells = v; }
+    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_KNOWN_MAP_CANDIDATE_SAMPLES")? { policy.max_known_map_candidate_samples = v; }
+    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_KNOWN_MAP_GAIN_CHECKS_PER_CANDIDATE")? { policy.max_known_map_gain_checks_per_candidate = v; }
+    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_KNOWN_MAP_VISIBILITY_CHECKS")? { policy.max_known_map_visibility_checks = v; }
+    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_KEYPOSES")? { policy.max_keyposes = v; }
+    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_KEYPOSE_EDGES")? { policy.max_keypose_edges = v; }
+    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_KEYPOSE_NEIGHBOR_LINKS")? { policy.max_keypose_neighbor_links = v; }
+    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_ROUTE_TARGETS")? { policy.max_route_targets = v; }
+    let km_los = get_env("LINGTU_EXPLORE_KNOWN_MAP_REQUIRE_LINE_OF_SIGHT");
+    if !km_los.is_empty() {
+        policy.known_map_require_line_of_sight = u8::from(parse_bool(&km_los)?);
+    }
+    let rh_env = get_env("LINGTU_EXPLORE_RETURN_HOME");
+    if !rh_env.is_empty() {
+        policy.return_home_when_done = u8::from(parse_bool(&rh_env)?);
+    }
+    if let Some(v) = env_u8("LINGTU_EXPLORE_SURFACE_RISK_LIMIT")? { policy.surface_risk_limit = v; }
+    if let Some(v) = env_f64("LINGTU_EXPLORE_SURFACE_MAX_STEP_M")? { policy.surface_max_step_m = v; }
+    let sff_env = get_env("LINGTU_EXPLORE_SAME_FLOOR_FIRST");
+    if !sff_env.is_empty() {
+        policy.same_floor_first = u8::from(parse_bool(&sff_env)?);
+    }
+    Ok(())
+}
+
 fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
     let mut cfg = Config {
         domain_id: env_str("LINGTU_DDS_DOMAIN_ID")
@@ -172,39 +267,12 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
             .map(Some)
             .ok_or_else(|| format!("invalid {name}"))
     };
-    let env_usize = |name: &str| -> Result<Option<usize>, String> {
-        let s = env_str(name);
-        if s.is_empty() {
-            return Ok(None);
-        }
-        s.parse::<usize>()
-            .map(Some)
-            .map_err(|_| format!("invalid {name}"))
-    };
-    let env_i32 = |name: &str| -> Result<Option<i32>, String> {
-        let s = env_str(name);
-        if s.is_empty() {
-            return Ok(None);
-        }
-        s.parse::<i32>()
-            .map(Some)
-            .map_err(|_| format!("invalid {name}"))
-    };
     let env_u64 = |name: &str| -> Result<Option<u64>, String> {
         let s = env_str(name);
         if s.is_empty() {
             return Ok(None);
         }
         s.parse::<u64>()
-            .map(Some)
-            .map_err(|_| format!("invalid {name}"))
-    };
-    let env_u8 = |name: &str| -> Result<Option<u8>, String> {
-        let s = env_str(name);
-        if s.is_empty() {
-            return Ok(None);
-        }
-        s.parse::<u8>()
             .map(Some)
             .map_err(|_| format!("invalid {name}"))
     };
@@ -219,49 +287,11 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
     if let Some(v) = env_u64("LINGTU_EXPLORE_COMMAND_TIMEOUT_MS")? { cfg.command_timeout_ms = v; }
     if let Some(v) = env_f64("LINGTU_EXPLORE_DIRECTED_TARGET_MAX_TTL_S")? { cfg.directed_target_max_ttl_s = v; }
     if let Some(v) = env_f64("LINGTU_NAV_SEGMENT_MAX_DISTANCE_M")? { cfg.segment_max_distance_m = v; }
-    if let Some(v) = env_f64("LINGTU_EXPLORE_DIRECTED_PROGRESS_WEIGHT")? { cfg.policy.directed_progress_weight = v; }
     if let Some(v) = env_f64("LINGTU_EXPLORE_ODOM_MAX_AGE_S")? { cfg.input_gate.odometry_max_age_s = v; }
     if let Some(v) = env_f64("LINGTU_EXPLORE_SNAPSHOT_MAX_AGE_S")? { cfg.input_gate.snapshot_max_age_s = v; }
     if let Some(v) = env_f64("LINGTU_EXPLORE_TF_MAX_AGE_S")? { cfg.input_gate.transform_max_age_s = v; }
     if let Some(v) = env_f64("LINGTU_EXPLORE_FUTURE_TOLERANCE_S")? { cfg.input_gate.future_tolerance_s = v; }
-    if let Some(v) = env_i32("LINGTU_EXPLORE_MIN_FRONTIER_SIZE")? { cfg.policy.min_frontier_size = v; }
-    if let Some(v) = env_f64("LINGTU_EXPLORE_SENSOR_RANGE_M")? { cfg.policy.sensor_range_m = v; }
-    if let Some(v) = env_f64("LINGTU_EXPLORE_CANDIDATE_RADIUS_M")? { cfg.policy.candidate_radius_m = v; }
-    if let Some(v) = env_f64("LINGTU_EXPLORE_MIN_GOAL_DISTANCE_M")? { cfg.policy.min_goal_distance_m = v; }
-    if let Some(v) = env_f64("LINGTU_EXPLORE_NOVELTY_RADIUS_M")? { cfg.policy.novelty_radius_m = v; }
-    if let Some(v) = env_i32("LINGTU_EXPLORE_MAX_CANDIDATES")? { cfg.policy.max_candidates = v; }
-    if let Some(v) = env_f64("LINGTU_EXPLORE_COVERAGE_RESOLUTION_M")? { cfg.policy.coverage_resolution_m = v; }
-    if let Some(v) = env_f64("LINGTU_EXPLORE_LOCAL_ROUTE_RADIUS_M")? { cfg.policy.local_route_radius_m = v; }
-    if let Some(v) = env_f64("LINGTU_EXPLORE_RETURN_HOME_DISTANCE_M")? { cfg.policy.return_home_distance_m = v; }
-    if let Some(v) = env_f64("LINGTU_EXPLORE_KEYPOSE_MIN_DISTANCE_M")? { cfg.policy.keypose_min_distance_m = v; }
-    if let Some(v) = env_f64("LINGTU_EXPLORE_KEYPOSE_CONNECT_DISTANCE_M")? { cfg.policy.keypose_connect_distance_m = v; }
-    if let Some(v) = env_f64("LINGTU_EXPLORE_GAIN_WEIGHT")? { cfg.policy.gain_weight = v; }
-    if let Some(v) = env_f64("LINGTU_EXPLORE_TRAVEL_WEIGHT")? { cfg.policy.travel_weight = v; }
-    if let Some(v) = env_f64("LINGTU_EXPLORE_MOMENTUM_WEIGHT")? { cfg.policy.momentum_weight = v; }
-    if let Some(v) = env_f64("LINGTU_EXPLORE_REVISIT_WEIGHT")? { cfg.policy.revisit_weight = v; }
-    if let Some(v) = env_f64("LINGTU_EXPLORE_MAX_PLAN_TIME_MS")? { cfg.policy.max_plan_time_ms = v; }
-    if let Some(v) = env_i32("LINGTU_EXPLORE_ROUTE_2OPT_ITERATIONS")? { cfg.policy.route_2opt_iterations = v; }
-    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_GRID_CELLS")? {
-        cfg.policy.max_grid_cells = v;
-        cfg.input_gate.max_grid_cells = v;
-    }
-    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_FRONTIER_CELLS")? { cfg.policy.max_frontier_cells = v; }
-    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_FRONTIER_CLUSTERS")? { cfg.policy.max_frontier_clusters = v; }
-    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_COVERAGE_CELLS")? { cfg.policy.max_coverage_cells = v; }
-    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_KEYPOSES")? { cfg.policy.max_keyposes = v; }
-    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_KEYPOSE_EDGES")? { cfg.policy.max_keypose_edges = v; }
-    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_KEYPOSE_NEIGHBOR_LINKS")? { cfg.policy.max_keypose_neighbor_links = v; }
-    if let Some(v) = env_usize("LINGTU_EXPLORE_MAX_ROUTE_TARGETS")? { cfg.policy.max_route_targets = v; }
-    let rh_env = env_str("LINGTU_EXPLORE_RETURN_HOME");
-    if !rh_env.is_empty() {
-        cfg.policy.return_home_when_done = u8::from(parse_bool(&rh_env)?);
-    }
-    if let Some(v) = env_u8("LINGTU_EXPLORE_SURFACE_RISK_LIMIT")? { cfg.policy.surface_risk_limit = v; }
-    if let Some(v) = env_f64("LINGTU_EXPLORE_SURFACE_MAX_STEP_M")? { cfg.policy.surface_max_step_m = v; }
-    let sff_env = env_str("LINGTU_EXPLORE_SAME_FLOOR_FIRST");
-    if !sff_env.is_empty() {
-        cfg.policy.same_floor_first = u8::from(parse_bool(&sff_env)?);
-    }
+    apply_policy_env(&mut cfg.policy, &mut cfg.input_gate, env_str)?;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -304,6 +334,8 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
             "--future-tolerance" => cfg.input_gate.future_tolerance_s = next(&mut i)?.parse().map_err(|_| "invalid --future-tolerance")?,
             "--min-frontier-size" => cfg.policy.min_frontier_size = next(&mut i)?.parse().map_err(|_| "invalid --min-frontier-size")?,
             "--sensor-range" => cfg.policy.sensor_range_m = next(&mut i)?.parse().map_err(|_| "invalid --sensor-range")?,
+            "--sensor-horizontal-fov-rad" => cfg.policy.sensor_horizontal_fov_rad = next(&mut i)?.parse().map_err(|_| "invalid --sensor-horizontal-fov-rad")?,
+            "--sensor-yaw-offset-rad" => cfg.policy.sensor_yaw_offset_rad = next(&mut i)?.parse().map_err(|_| "invalid --sensor-yaw-offset-rad")?,
             "--candidate-radius" => cfg.policy.candidate_radius_m = next(&mut i)?.parse().map_err(|_| "invalid --candidate-radius")?,
             "--min-goal-distance" => cfg.policy.min_goal_distance_m = next(&mut i)?.parse().map_err(|_| "invalid --min-goal-distance")?,
             "--novelty-radius" => cfg.policy.novelty_radius_m = next(&mut i)?.parse().map_err(|_| "invalid --novelty-radius")?,
@@ -327,10 +359,14 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
             "--max-frontier-cells" => cfg.policy.max_frontier_cells = next(&mut i)?.parse().map_err(|_| "invalid --max-frontier-cells")?,
             "--max-frontier-clusters" => cfg.policy.max_frontier_clusters = next(&mut i)?.parse().map_err(|_| "invalid --max-frontier-clusters")?,
             "--max-coverage-cells" => cfg.policy.max_coverage_cells = next(&mut i)?.parse().map_err(|_| "invalid --max-coverage-cells")?,
+            "--max-known-map-candidate-samples" => cfg.policy.max_known_map_candidate_samples = next(&mut i)?.parse().map_err(|_| "invalid --max-known-map-candidate-samples")?,
+            "--max-known-map-gain-checks-per-candidate" => cfg.policy.max_known_map_gain_checks_per_candidate = next(&mut i)?.parse().map_err(|_| "invalid --max-known-map-gain-checks-per-candidate")?,
+            "--max-known-map-visibility-checks" => cfg.policy.max_known_map_visibility_checks = next(&mut i)?.parse().map_err(|_| "invalid --max-known-map-visibility-checks")?,
             "--max-keyposes" => cfg.policy.max_keyposes = next(&mut i)?.parse().map_err(|_| "invalid --max-keyposes")?,
             "--max-keypose-edges" => cfg.policy.max_keypose_edges = next(&mut i)?.parse().map_err(|_| "invalid --max-keypose-edges")?,
             "--max-keypose-neighbor-links" => cfg.policy.max_keypose_neighbor_links = next(&mut i)?.parse().map_err(|_| "invalid --max-keypose-neighbor-links")?,
             "--max-route-targets" => cfg.policy.max_route_targets = next(&mut i)?.parse().map_err(|_| "invalid --max-route-targets")?,
+            "--known-map-require-line-of-sight" => cfg.policy.known_map_require_line_of_sight = u8::from(parse_bool(&next(&mut i)?)?),
             "--return-home" => cfg.policy.return_home_when_done = u8::from(parse_bool(&next(&mut i)?)?),
             "--same-floor-first" => cfg.policy.same_floor_first = u8::from(parse_bool(&next(&mut i)?)?),
             "--surface-risk-limit" => cfg.policy.surface_risk_limit = next(&mut i)?.parse().map_err(|_| "invalid --surface-risk-limit")?,
@@ -3220,5 +3256,68 @@ mod tests {
         assert_eq!(failed_blacklisted.len(), 2);
         assert!((failed_blacklisted[0].x - 4.0).abs() < 1e-9);
         assert!((failed_blacklisted[1].z - 2.4).abs() < 1e-9);
+    }
+
+    // Verify the 6 known-map/sensor env vars and 3D surface env vars populate policy,
+    // and matching CLI flags override them cleanly.
+    #[test]
+    fn policy_env_and_cli_knobs() {
+        let mut policy = LtExploreTareConfig::default();
+        let mut gate = InputGateConfig::default();
+        let vars = [
+            ("LINGTU_EXPLORE_SENSOR_HORIZONTAL_FOV_RAD", "3.14159"),
+            ("LINGTU_EXPLORE_SENSOR_YAW_OFFSET_RAD", "0.25"),
+            ("LINGTU_EXPLORE_MAX_KNOWN_MAP_CANDIDATE_SAMPLES", "64"),
+            ("LINGTU_EXPLORE_MAX_KNOWN_MAP_GAIN_CHECKS_PER_CANDIDATE", "512"),
+            ("LINGTU_EXPLORE_MAX_KNOWN_MAP_VISIBILITY_CHECKS", "4096"),
+            ("LINGTU_EXPLORE_KNOWN_MAP_REQUIRE_LINE_OF_SIGHT", "0"),
+            ("LINGTU_EXPLORE_SURFACE_RISK_LIMIT", "72"),
+            ("LINGTU_EXPLORE_SURFACE_MAX_STEP_M", "0.31"),
+            ("LINGTU_EXPLORE_SAME_FLOOR_FIRST", "0"),
+            ("LINGTU_EXPLORE_MAX_GRID_CELLS", "250000"),
+        ];
+        apply_policy_env(&mut policy, &mut gate, |name| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v).to_owned())
+                .unwrap_or_default()
+        })
+        .unwrap();
+        assert!((policy.sensor_horizontal_fov_rad - 3.14159).abs() < 1e-9);
+        assert!((policy.sensor_yaw_offset_rad - 0.25).abs() < 1e-9);
+        assert_eq!(policy.max_known_map_candidate_samples, 64);
+        assert_eq!(policy.max_known_map_gain_checks_per_candidate, 512);
+        assert_eq!(policy.max_known_map_visibility_checks, 4096);
+        assert_eq!(policy.known_map_require_line_of_sight, 0);
+        assert_eq!(policy.surface_risk_limit, 72);
+        assert!((policy.surface_max_step_m - 0.31).abs() < 1e-9);
+        assert_eq!(policy.same_floor_first, 0);
+        assert_eq!(policy.max_grid_cells, 250_000);
+        assert_eq!(gate.max_grid_cells, 250_000);
+
+        let args: Vec<String> = [
+            "--sensor-horizontal-fov-rad",
+            "1.57",
+            "--sensor-yaw-offset-rad",
+            "-0.5",
+            "--max-known-map-candidate-samples",
+            "32",
+            "--max-known-map-gain-checks-per-candidate",
+            "256",
+            "--max-known-map-visibility-checks",
+            "2048",
+            "--known-map-require-line-of-sight",
+            "false",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = parse_args(&args).unwrap().unwrap();
+        assert!((parsed.policy.sensor_horizontal_fov_rad - 1.57).abs() < 1e-9);
+        assert!((parsed.policy.sensor_yaw_offset_rad + 0.5).abs() < 1e-9);
+        assert_eq!(parsed.policy.max_known_map_candidate_samples, 32);
+        assert_eq!(parsed.policy.max_known_map_gain_checks_per_candidate, 256);
+        assert_eq!(parsed.policy.max_known_map_visibility_checks, 2048);
+        assert_eq!(parsed.policy.known_map_require_line_of_sight, 0);
     }
 }

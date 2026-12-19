@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::types::{
-    safe_field, safe_id, validate_route, validate_task_event, FailurePolicy, Point, Route,
-    RouteSummary, RunState, RunStatus, TaskEvent, TaskEventKind,
+    normalize_loop_mode, safe_field, safe_id, validate_route, validate_task_event, FailurePolicy,
+    Point, Route, RouteSummary, RunState, RunStatus, TaskEvent, TaskEventKind,
 };
 
 const ROUTE_HEADER: &[u8] = b"LINGTU_INSPECTION_ROUTE\t1";
@@ -456,6 +456,11 @@ fn serialize_route_file(route: &Route) -> Vec<u8> {
     out.extend_from_slice(route.max_retries.to_string().as_bytes());
     out.push(b'\t');
     out.extend_from_slice(format_double(route.loop_interval_s).as_bytes());
+    out.push(b'\t');
+    let loop_mode = normalize_loop_mode(&route.loop_mode).unwrap_or(b"once");
+    out.extend_from_slice(loop_mode);
+    out.push(b'\t');
+    out.extend_from_slice(format_double(route.default_speed_mps).as_bytes());
     out.push(b'\n');
 
     for point in &route.points {
@@ -483,6 +488,8 @@ fn serialize_route_file(route: &Route) -> Vec<u8> {
         out.push(if point.enabled { b'1' } else { b'0' });
         out.push(b'\t');
         out.extend_from_slice(&point.action);
+        out.push(b'\t');
+        out.push(if point.pass_through { b'1' } else { b'0' });
         out.push(b'\n');
     }
     out
@@ -494,31 +501,49 @@ fn parse_route_file(bytes: &[u8], expected_map_id: &[u8], expected_route_id: &[u
         return None;
     }
     let route_fields = split_tab(lines[1]);
-    if (route_fields.len() != 9 && route_fields.len() != 10) || route_fields[0] != b"R" {
+    if !(9..=12).contains(&route_fields.len()) || route_fields[0] != b"R" {
         return None;
     }
+    let loop_interval_s = if route_fields.len() >= 10 {
+        parse_route_number::<f64>(route_fields[9])?
+    } else {
+        0.0
+    };
+    let loop_mode = if route_fields.len() >= 11 {
+        normalize_loop_mode(route_fields[10])?.to_vec()
+    } else {
+        b"once".to_vec()
+    };
+    let default_speed_mps = if route_fields.len() >= 12 {
+        parse_route_number::<f64>(route_fields[11])?
+    } else {
+        0.0
+    };
     let mut route = Route {
         id: route_fields[1].to_vec(),
         name: route_fields[2].to_vec(),
         map_id: route_fields[3].to_vec(),
         map_content_epoch: parse_route_number::<i64>(route_fields[4])?,
         revision: parse_route_number::<u64>(route_fields[5])?,
+        loop_mode,
         loop_count: parse_route_number::<u32>(route_fields[6])?,
         failure_policy: FailurePolicy::parse_name(route_fields[7]) as i32,
         max_retries: parse_route_number::<u32>(route_fields[8])?,
-        loop_interval_s: if route_fields.len() == 10 {
-            parse_route_number::<f64>(route_fields[9])?
-        } else {
-            0.0
-        },
+        loop_interval_s,
+        default_speed_mps,
         points: Vec::with_capacity(lines.len().saturating_sub(2)),
     };
 
     for &line in &lines[2..] {
         let fields = split_tab(line);
-        if fields.len() != 13 || fields[0] != b"P" {
+        if (fields.len() != 13 && fields.len() != 14) || fields[0] != b"P" {
             return None;
         }
+        let pass_through = if fields.len() == 14 {
+            parse_route_number::<i32>(fields[13])? != 0
+        } else {
+            false
+        };
         route.points.push(Point {
             id: fields[1].to_vec(),
             frame_id: fields[2].to_vec(),
@@ -532,6 +557,7 @@ fn parse_route_file(bytes: &[u8], expected_map_id: &[u8], expected_route_id: &[u
             dwell_s: parse_route_number::<f64>(fields[10])?,
             enabled: parse_route_number::<i32>(fields[11])? != 0,
             action: fields[12].to_vec(),
+            pass_through,
         });
     }
 
@@ -1016,10 +1042,18 @@ pub fn route_to_json(route: &Route) -> Vec<u8> {
     out.extend_from_slice(route.map_content_epoch.to_string().as_bytes());
     out.extend_from_slice(br#","revision":"#);
     out.extend_from_slice(route.revision.to_string().as_bytes());
-    out.extend_from_slice(br#","loop_count":"#);
+    out.extend_from_slice(br#","loop_mode":""#);
+    out.extend_from_slice(normalize_loop_mode(&route.loop_mode).unwrap_or(b"once"));
+    out.extend_from_slice(br#"","loop_count":"#);
     out.extend_from_slice(route.loop_count.to_string().as_bytes());
     out.extend_from_slice(br#","loop_interval_s":"#);
     out.extend_from_slice(format_double(route.loop_interval_s).as_bytes());
+    out.extend_from_slice(br#","default_speed_mps":"#);
+    if route.default_speed_mps.is_finite() && route.default_speed_mps > 0.0 {
+        out.extend_from_slice(format_double(route.default_speed_mps).as_bytes());
+    } else {
+        out.extend_from_slice(b"null");
+    }
     out.extend_from_slice(br#","failure_policy":""#);
     out.extend_from_slice(FailurePolicy::name_from_i32(route.failure_policy).as_bytes());
     out.extend_from_slice(br#"","max_retries":"#);
@@ -1055,6 +1089,8 @@ pub fn route_to_json(route: &Route) -> Vec<u8> {
         push_escaped_json_string(&mut out, &point.action);
         out.extend_from_slice(br#","enabled":"#);
         out.extend_from_slice(if point.enabled { b"true" } else { b"false" });
+        out.extend_from_slice(br#","pass_through":"#);
+        out.extend_from_slice(if point.pass_through { b"true" } else { b"false" });
         out.push(b'}');
     }
     out.extend_from_slice(b"]}");

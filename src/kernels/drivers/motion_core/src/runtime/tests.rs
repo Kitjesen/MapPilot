@@ -28,8 +28,8 @@ type BoxStream<T> = Pin<Box<dyn tokio_stream::Stream<Item = Result<T, Status>> +
 
 use crate::common::{
     AdapterDiagnostics, BodyAction, BodyResult, BodyState, Capabilities, ControlState,
-    ExternalState, HealthState, Posture, Velocity, CMD_DISABLE_MOTORS, CMD_ENABLE_MOTORS,
-    CMD_STAND, CMD_SWITCH_PROFILE, K_DRIVER_MOTION_PRINCIPAL,
+    ExternalState, HealthState, Posture, Velocity, CMD_DAMP, CMD_DISABLE_MOTORS,
+    CMD_ENABLE_MOTORS, CMD_STAND, CMD_SWITCH_PROFILE, K_DRIVER_MOTION_PRINCIPAL,
 };
 use crate::config::DriverConfig;
 use crate::core::Limits;
@@ -41,18 +41,20 @@ use crate::runtime::body::{
     steady_now_ns, wall_epoch_s, Body, BodyBridge, ExternalFrame, ExternalJointTarget, JointState,
 };
 use crate::runtime::bus::{DriverBus, ExternalRead, ReadResult, TwistSample};
-use crate::runtime::doso::DosoBody;
+use crate::runtime::doso::{estimate_battery_soc_pct, quaternion_to_roll_pitch_deg, DosoBody};
 use crate::runtime::go2::{
     Go2Body, Go2LowSample, Go2SportSample, Go2Telemetry, Go2Transport, GO2_JOINT_NAMES,
     GO2_RPC_TIMEOUT,
 };
 use crate::runtime::proto::{
-    AcquireControlRequest, CmsState, CommandAck, ControlLease, ControlLeaseRequest, ControlStatus,
-    Empty, ExternalEnterRequest, ExternalFrameMsg, ExternalSession, ExternalStatus,
-    Imu as ProtoImu, ProfileInfo, ProfileRequest as ProtoProfileRequest,
-    Quaternion as ProtoQuaternion, WalkRequest, CMS_STATE_DAMPING, CMS_STATE_GROUNDED,
-    CMS_STATE_STANDING, CONTROL_OWNER_GRPC, CONTROL_OWNER_NONE, CONTROL_OWNER_YUNZHUO, REJECT_NONE,
-    REJECT_PREEMPTED,
+    AcquireControlRequest, BodyHeightStatus, CmsState, CommandAck, ControlLease,
+    ControlLeaseRequest, ControlStatus, Empty, ExternalEnterRequest, ExternalFrameMsg,
+    ExternalSession, ExternalStatus, Imu as ProtoImu, MotorState, MotorStatusResponse,
+    ProfileInfo, ProfileRequest as ProtoProfileRequest, Quaternion as ProtoQuaternion,
+    RobotModeCapability, Voltage, WalkRequest, CMS_STATE_DAMPING, CMS_STATE_GROUNDED,
+    CMS_STATE_STANDING, CONTROL_OWNER_GRPC, CONTROL_OWNER_NONE, CONTROL_OWNER_YUNZHUO,
+    REJECT_NONE, REJECT_PREEMPTED, ROBOT_MODE_AVAILABILITY_AVAILABLE,
+    ROBOT_MODE_KIND_LOCOMOTION_PROFILE,
 };
 use crate::runtime::runner::run_driver_loop;
 
@@ -758,6 +760,16 @@ struct MockBrainstemState {
     imu_stream_enabled: bool,
     imu_quat: Option<[f64; 4]>,
     imu_stream_period_ms: u64,
+    telemetry_unimplemented: bool,
+    motor_states: Vec<MotorState>,
+    voltages: Vec<f64>,
+    body_height: Option<BodyHeightStatus>,
+    mode_capabilities: Vec<RobotModeCapability>,
+    active_mode_id: String,
+    allow_standing_profile_switch: bool,
+    require_control_auth_on_disable: bool,
+    last_disable_token: Option<String>,
+    last_disable_client_id: Option<String>,
 }
 
 impl Default for MockBrainstemState {
@@ -802,6 +814,16 @@ impl Default for MockBrainstemState {
             imu_stream_enabled: false,
             imu_quat: None,
             imu_stream_period_ms: 15,
+            telemetry_unimplemented: true,
+            motor_states: Vec::new(),
+            voltages: Vec::new(),
+            body_height: None,
+            mode_capabilities: Vec::new(),
+            active_mode_id: String::new(),
+            allow_standing_profile_switch: false,
+            require_control_auth_on_disable: false,
+            last_disable_token: None,
+            last_disable_client_id: None,
         }
     }
 }
@@ -884,22 +906,32 @@ impl ServerStreamingService<Empty> for ImuStreamSvc {
     fn call(&mut self, _req: Request<Empty>) -> Self::Future {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
-            if !state.lock().unwrap().imu_stream_enabled {
+            let enabled = {
+                let st = state.lock().unwrap();
+                st.imu_stream_enabled || !st.telemetry_unimplemented
+            };
+            if !enabled {
                 return Err(Status::unimplemented("imu disabled"));
             }
             let (tx, rx) = tokio::sync::mpsc::channel(8);
             tokio::spawn(async move {
                 loop {
-                    let (enabled, quat, period_ms) = {
+                    let (still_enabled, quat, period_ms) = {
                         let st = state.lock().unwrap();
-                        (st.imu_stream_enabled, st.imu_quat, st.imu_stream_period_ms)
+                        (
+                            st.imu_stream_enabled || !st.telemetry_unimplemented,
+                            st.imu_quat,
+                            st.imu_stream_period_ms,
+                        )
                     };
-                    if !enabled {
+                    if !still_enabled {
                         break;
                     }
                     let sample = ProtoImu {
                         gyroscope: None,
                         quaternion: quat.map(|[w, x, y, z]| ProtoQuaternion { w, x, y, z }),
+                        timestamp: None,
+                        linear_acceleration: None,
                     };
                     if tx.send(Ok(sample)).await.is_err() {
                         break;
@@ -1005,9 +1037,17 @@ impl Service<http::Request<TonicBody>> for MockRobotControlSvc {
                     grpc.unary(
                         UnaryFn(move |_: Request<Empty>| {
                             let st = state.lock().unwrap();
+                            let mut available = vec!["ordinary".to_string(), "stair-test".to_string()];
+                            for cap in &st.mode_capabilities {
+                                if !cap.profile_id.is_empty() && !available.contains(&cap.profile_id) {
+                                    available.push(cap.profile_id.clone());
+                                }
+                            }
                             Ok(Response::new(ProfileInfo {
                                 current: st.profile.clone(),
-                                available: vec!["ordinary".to_string(), "stair-test".to_string()],
+                                available,
+                                mode_capabilities: st.mode_capabilities.clone(),
+                                active_mode_id: st.active_mode_id.clone(),
                                 ..Default::default()
                             }))
                         }),
@@ -1020,7 +1060,20 @@ impl Service<http::Request<TonicBody>> for MockRobotControlSvc {
                     grpc.unary(
                         UnaryFn(move |r: Request<ProtoProfileRequest>| {
                             let mut st = state.lock().unwrap();
-                            if st.fsm_kind != CMS_STATE_GROUNDED
+                            if st.allow_standing_profile_switch {
+                                if st.query_owner == CONTROL_OWNER_YUNZHUO {
+                                    return Err(Status::failed_precondition(
+                                        "YUNZHUO owns ControlArbiter",
+                                    ));
+                                }
+                                if st.fsm_kind != CMS_STATE_GROUNDED
+                                    && st.fsm_kind != CMS_STATE_STANDING
+                                {
+                                    return Err(Status::failed_precondition(
+                                        "requires Grounded or Standing",
+                                    ));
+                                }
+                            } else if st.fsm_kind != CMS_STATE_GROUNDED
                                 || st.motors_enabled
                                 || st.query_owner != CONTROL_OWNER_NONE
                             {
@@ -1029,9 +1082,26 @@ impl Service<http::Request<TonicBody>> for MockRobotControlSvc {
                                 ));
                             }
                             st.switch_calls += 1;
-                            st.profile = r.into_inner().name;
+                            let req_name = r.into_inner().name;
+                            if let Some(cap) = st
+                                .mode_capabilities
+                                .iter()
+                                .find(|c| c.id == req_name || c.profile_id == req_name)
+                                .cloned()
+                            {
+                                st.profile = if cap.profile_id.is_empty() {
+                                    cap.id.clone()
+                                } else {
+                                    cap.profile_id
+                                };
+                                st.active_mode_id = cap.id;
+                            } else {
+                                st.profile = req_name;
+                            }
                             Ok(Response::new(ProfileInfo {
                                 current: st.profile.clone(),
+                                active_mode_id: st.active_mode_id.clone(),
+                                mode_capabilities: st.mode_capabilities.clone(),
                                 ..Default::default()
                             }))
                         }),
@@ -1055,8 +1125,29 @@ impl Service<http::Request<TonicBody>> for MockRobotControlSvc {
                 "/brainstem.api.v1.RobotControl/Disable" => {
                     let mut grpc = tonic::server::Grpc::new(ProstCodec::<Empty, Empty>::default());
                     grpc.unary(
-                        UnaryFn(move |_: Request<Empty>| {
+                        UnaryFn(move |r: Request<Empty>| {
+                            let tok = r
+                                .metadata()
+                                .get("x-control-token")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let cid = r
+                                .metadata()
+                                .get("x-client-id")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
                             let mut st = state.lock().unwrap();
+                            if st.require_control_auth_on_disable
+                                && st.query_owner == CONTROL_OWNER_GRPC
+                                && (tok.as_deref() != Some("test-token")
+                                    || cid.as_deref() != Some(K_DRIVER_MOTION_PRINCIPAL))
+                            {
+                                return Err(Status::failed_precondition(
+                                    "Disable rejected: active gRPC lease owned by another caller",
+                                ));
+                            }
+                            st.last_disable_token = tok;
+                            st.last_disable_client_id = cid;
                             st.disable_calls += 1;
                             st.motors_enabled = false;
                             st.query_owner = CONTROL_OWNER_NONE;
@@ -1242,9 +1333,69 @@ impl Service<http::Request<TonicBody>> for MockRobotControlSvc {
                     )
                     .await
                 }
+                "/brainstem.api.v1.RobotControl/GetMotorStatus" => {
+                    let mut grpc = tonic::server::Grpc::new(
+                        ProstCodec::<MotorStatusResponse, Empty>::default(),
+                    );
+                    grpc.unary(
+                        UnaryFn(move |_: Request<Empty>| {
+                            let st = state.lock().unwrap();
+                            if st.telemetry_unimplemented {
+                                return Err(Status::unimplemented("GetMotorStatus disabled"));
+                            }
+                            Ok(Response::new(MotorStatusResponse {
+                                motors: st.motor_states.clone(),
+                            }))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                "/brainstem.api.v1.RobotControl/GetVoltage" => {
+                    let mut grpc =
+                        tonic::server::Grpc::new(ProstCodec::<Voltage, Empty>::default());
+                    grpc.unary(
+                        UnaryFn(move |_: Request<Empty>| {
+                            let st = state.lock().unwrap();
+                            if st.telemetry_unimplemented {
+                                return Err(Status::unimplemented("GetVoltage disabled"));
+                            }
+                            Ok(Response::new(Voltage {
+                                values: st.voltages.clone(),
+                            }))
+                        }),
+                        req,
+                    )
+                    .await
+                }
+                "/brainstem.api.v1.RobotControl/GetBodyHeightStatus" => {
+                    let mut grpc = tonic::server::Grpc::new(
+                        ProstCodec::<BodyHeightStatus, Empty>::default(),
+                    );
+                    grpc.unary(
+                        UnaryFn(move |_: Request<Empty>| {
+                            let st = state.lock().unwrap();
+                            if st.telemetry_unimplemented {
+                                return Err(Status::unimplemented("GetBodyHeightStatus disabled"));
+                            }
+                            Ok(Response::new(
+                                st.body_height.clone().unwrap_or_default(),
+                            ))
+                        }),
+                        req,
+                    )
+                    .await
+                }
                 "/brainstem.api.v1.RobotControl/ListenImu" => {
-                    let mut grpc = tonic::server::Grpc::new(ProstCodec::<ProtoImu, Empty>::default());
-                    grpc.server_streaming(ImuStreamSvc { state }, req).await
+                    let mut grpc =
+                        tonic::server::Grpc::new(ProstCodec::<ProtoImu, Empty>::default());
+                    grpc.server_streaming(
+                        ImuStreamSvc {
+                            state: Arc::clone(&state),
+                        },
+                        req,
+                    )
+                    .await
                 }
                 _ => Status::unimplemented(format!("unimplemented {path}")).into_http(),
             };
@@ -2941,4 +3092,272 @@ fn go2_runner_fault_single_stop() {
             "unexpected stop calls for stop_code={stop_code}: {calls:?}"
         );
     }
+}
+
+// ============================================================================
+// Part 4: P0-01 / P0-03 / P0-04 DosoBody telemetry, online switch & CMD_DAMP tests
+// ============================================================================
+
+#[test]
+fn doso_telemetry_math_helpers() {
+    // Pure +15 deg roll around X axis: q = (cos(7.5 deg), sin(7.5 deg), 0, 0).
+    let half = (15.0_f64.to_radians()) * 0.5;
+    let (roll, pitch) = quaternion_to_roll_pitch_deg(half.cos(), half.sin(), 0.0, 0.0).unwrap();
+    assert!((roll - 15.0).abs() < 1e-4, "roll={roll}");
+    assert!(pitch.abs() < 1e-4, "pitch={pitch}");
+
+    // Pure +20 deg pitch around Y axis: q = (cos(10 deg), 0, sin(10 deg), 0).
+    let half_p = (20.0_f64.to_radians()) * 0.5;
+    let (roll2, pitch2) =
+        quaternion_to_roll_pitch_deg(half_p.cos(), 0.0, half_p.sin(), 0.0).unwrap();
+    assert!(roll2.abs() < 1e-4, "roll2={roll2}");
+    assert!((pitch2 - 20.0).abs() < 1e-4, "pitch2={pitch2}");
+    assert!(quaternion_to_roll_pitch_deg(0.0, 0.0, 0.0, 0.0).is_none());
+
+    // 14S battery voltage curve: 43.0V -> 0%, 50.9V -> 50%, 58.8V -> 100%.
+    assert_eq!(estimate_battery_soc_pct(43.0), Some(0.0));
+    assert_eq!(estimate_battery_soc_pct(50.9), Some(50.0));
+    assert_eq!(estimate_battery_soc_pct(58.8), Some(100.0));
+    assert_eq!(estimate_battery_soc_pct(0.0), None);
+}
+
+#[test]
+fn doso_telemetry_pipeline_motors_voltage_imu_height() {
+    let srv = TestBrainstemServer::start(MockBrainstemState {
+        telemetry_unimplemented: false,
+        query_owner: CONTROL_OWNER_NONE,
+        motor_states: vec![
+            MotorState {
+                id: 1,
+                online: true,
+                status_code: 0,
+                temperature: 48.5,
+                voltage: 51.2,
+                ..Default::default()
+            },
+            MotorState {
+                id: 2,
+                online: true,
+                status_code: 0,
+                temperature: 61.0,
+                voltage: 50.9,
+                ..Default::default()
+            },
+            MotorState {
+                id: 3,
+                online: false,
+                status_code: 0x80,
+                temperature: 99.0, // offline motor must be ignored
+                voltage: 0.0,
+                ..Default::default()
+            },
+        ],
+        voltages: vec![51.4, 50.9, 51.2],
+        imu_quat: Some(quat_from_rpy_deg(12.0, 0.0, 0.0)),
+        body_height: Some(BodyHeightStatus {
+            supported: true,
+            current_height_m: 0.34,
+            target_height_m: 0.34,
+            min_height_m: 0.22,
+            max_height_m: 0.44,
+            rate_mps: 0.15,
+        }),
+        ..MockBrainstemState::default()
+    });
+    let mut client = srv.client();
+
+    let dl = Instant::now() + Duration::from_secs(3);
+    loop {
+        let inspected = client.inspect_control();
+        assert!(inspected.ok && inspected.transport_ok);
+        let st = client.state();
+        if st.telemetry.max_motor_temp_c.is_some()
+            && st.telemetry.battery_voltage_v.is_some()
+            && st.telemetry.roll_deg.is_some()
+            && st.height_available
+        {
+            assert!((st.telemetry.max_motor_temp_c.unwrap() - 61.0).abs() < 1e-4);
+            assert!((st.telemetry.battery_voltage_v.unwrap() - 50.9).abs() < 1e-4);
+            assert!((st.telemetry.battery_soc_pct.unwrap() - 50.0).abs() < 0.2);
+            assert!((st.telemetry.roll_deg.unwrap() - 12.0).abs() < 1e-2);
+            assert!(st.telemetry.pitch_deg.unwrap().abs() < 1e-2);
+            assert!((st.height_m - 0.34).abs() < 1e-4);
+            assert_eq!(st.telemetry.hw_estop_active, Some(false));
+            assert_eq!(st.telemetry.fault_recoverable, Some(true));
+            assert!(inspected.state.body_height_active);
+            assert_eq!(inspected.state.body_height_m, Some(0.34));
+            assert!(!inspected.state.critical_fault);
+            assert!(client.health().healthy);
+            break;
+        }
+        assert!(Instant::now() < dl, "timed out waiting for async DosoBody telemetry");
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn doso_telemetry_overtemp_and_fatal_motor_fault() {
+    let srv = TestBrainstemServer::start(MockBrainstemState {
+        telemetry_unimplemented: false,
+        query_owner: CONTROL_OWNER_NONE,
+        motor_states: vec![MotorState {
+            id: 4,
+            online: true,
+            status_code: 0x20, // fatal overcurrent/MOS bit
+            temperature: 86.0, // >= 85 C critical overtemp
+            voltage: 49.0,
+            errors: vec![0x20],
+            ..Default::default()
+        }],
+        ..MockBrainstemState::default()
+    });
+    let mut client = srv.client();
+
+    let dl = Instant::now() + Duration::from_secs(3);
+    loop {
+        let inspected = client.inspect_control();
+        if inspected.state.telemetry.max_motor_temp_c.is_some() {
+            assert!(inspected.state.critical_fault);
+            assert_eq!(inspected.state.telemetry.fault_recoverable, Some(false));
+            let h = client.health();
+            assert!(!h.healthy);
+            assert_eq!(h.reason, "critical_motor_fault");
+            break;
+        }
+        assert!(Instant::now() < dl, "timed out waiting for motor fault telemetry");
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn doso_telemetry_unimplemented_does_not_block_control() {
+    let srv = TestBrainstemServer::start(MockBrainstemState {
+        telemetry_unimplemented: true,
+        query_owner: CONTROL_OWNER_NONE,
+        ..MockBrainstemState::default()
+    });
+    let mut client = srv.client();
+
+    let t0 = Instant::now();
+    let refreshed = client.refresh();
+    assert!(refreshed.ok && refreshed.state.ready);
+    let moved = client.move_vel(Velocity {
+        vx_mps: 0.25,
+        vy_mps: 0.0,
+        yaw_rps: 0.0,
+    });
+    assert!(moved.ok && moved.accepted);
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "telemetry failures must never block control loop"
+    );
+}
+
+#[test]
+fn doso_standing_online_profile_switch_and_cmd_damp() {
+    let srv = TestBrainstemServer::start(MockBrainstemState {
+        telemetry_unimplemented: false,
+        allow_standing_profile_switch: true,
+        fsm_kind: CMS_STATE_STANDING,
+        motors_enabled: true,
+        query_owner: CONTROL_OWNER_NONE,
+        profile: "flat_w5".to_string(),
+        active_mode_id: "flat".to_string(),
+        mode_capabilities: vec![
+            RobotModeCapability {
+                id: "flat".to_string(),
+                kind: ROBOT_MODE_KIND_LOCOMOTION_PROFILE,
+                availability: ROBOT_MODE_AVAILABILITY_AVAILABLE,
+                profile_id: "flat_w5".to_string(),
+                unavailable_reason: String::new(),
+                body_height: None,
+            },
+            RobotModeCapability {
+                id: "stairs".to_string(),
+                kind: ROBOT_MODE_KIND_LOCOMOTION_PROFILE,
+                availability: ROBOT_MODE_AVAILABILITY_AVAILABLE,
+                profile_id: "stairs_cts_v39".to_string(),
+                unavailable_reason: String::new(),
+                body_height: None,
+            },
+        ],
+        ..MockBrainstemState::default()
+    });
+    let mut client = srv.client();
+
+    // 1. Standing zero-speed online switch via ProfileSwitch using slot alias "stairs" -> "stairs_cts_v39"
+    //    without sitting down or disabling motors!
+    let mut ps = ProfileSwitch::new("stairs", "stairs");
+    let mut now_ns = 1_000_000_000_i64;
+    ps.request(
+        &ProfileRequest {
+            task_id: "stair-task-1".to_string(),
+            requirement: "stairs_up".to_string(),
+        },
+        now_ns,
+    );
+    for _ in 0..12 {
+        now_ns += 150_000_000;
+        ps.request(
+            &ProfileRequest {
+                task_id: "stair-task-1".to_string(),
+                requirement: "stairs_up".to_string(),
+            },
+            now_ns,
+        );
+        let mut bridge = BodyBridge::new(&mut client);
+        ps.step(&mut bridge, now_ns, true);
+        if ps.status().phase == "ready" {
+            break;
+        }
+    }
+    assert_eq!(ps.status().phase, "ready", "status={:?}", ps.status());
+    assert_eq!(ps.status().active_profile, "stairs_cts_v39");
+    {
+        let st = srv.state.lock().unwrap();
+        assert_eq!(st.switch_calls, 1);
+        assert_eq!(st.sit_calls, 0, "online switch must not sit down");
+        assert_eq!(st.disable_calls, 0, "online switch must not disable motors");
+    }
+
+    // 2. CMD_DAMP via PostureControl must execute Brainstem Damp even if yunzhuo owns control or profile is busy.
+    srv.state.lock().unwrap().query_owner = CONTROL_OWNER_YUNZHUO;
+    let mut posture = PostureControl::new();
+    let damp_req = PostureRequest {
+        producer_boot_id: "nav-boot".to_string(),
+        client_id: "gateway-estop".to_string(),
+        request_id: "damp-estop-1".to_string(),
+        action: CMD_DAMP,
+        phase: 0,
+        profile_name: String::new(),
+        external_session_id: String::new(),
+    };
+    let reply = posture.request(&damp_req, &mut BodyBridge::new(&mut client), "", false, true);
+    assert!(reply.ack.final_result && reply.ack.accepted);
+    assert_eq!(reply.ack.reason, "motors_damped");
+    assert_eq!(srv.state.lock().unwrap().damp_calls, 1);
+    assert_eq!(client.state().posture, Posture::Damping);
+    assert_eq!(client.state().telemetry.hw_estop_active, Some(true));
+}
+
+#[test]
+fn doso_motor_power_off_sends_lease_auth_headers_without_self_lockout() {
+    let mut init = MockBrainstemState::default();
+    init.query_owner = CONTROL_OWNER_GRPC;
+    init.query_grpc_lease_active = true;
+    init.require_control_auth_on_disable = true;
+    let srv = TestBrainstemServer::start(init);
+    let mut client = srv.client();
+
+    let acquired = client.refresh();
+    assert!(acquired.ok, "acquire failed: {:?}", acquired.error);
+
+    let disabled = client.motor_power(false);
+    assert!(disabled.ok && disabled.accepted && disabled.stop_confirmed, "disable failed: {:?}", disabled.error);
+    let st = srv.state.lock().unwrap();
+    assert_eq!(st.disable_calls, 1);
+    assert_eq!(st.release_calls, 1);
+    assert_eq!(st.last_disable_token.as_deref(), Some("test-token"));
+    assert_eq!(st.last_disable_client_id.as_deref(), Some(K_DRIVER_MOTION_PRINCIPAL));
+    assert!(!st.motors_enabled);
 }

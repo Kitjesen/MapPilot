@@ -35,6 +35,7 @@ _NUMBER_FIELDS = (
     "momentum_weight",
     "revisit_weight",
     "max_plan_time_ms",
+    "surface_max_step_m",
 )
 _INTEGER_FIELDS = (
     "command_timeout_ms",
@@ -52,8 +53,9 @@ _INTEGER_FIELDS = (
     "max_keypose_edges",
     "max_keypose_neighbor_links",
     "max_route_targets",
+    "surface_risk_limit",
 )
-_BOOLEAN_FIELDS = ("known_map_require_line_of_sight", "return_home")
+_BOOLEAN_FIELDS = ("known_map_require_line_of_sight", "return_home", "same_floor_first")
 
 
 def explore_environment(settings: Mapping[str, object]) -> dict[str, str]:

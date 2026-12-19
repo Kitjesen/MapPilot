@@ -11,6 +11,7 @@ use std::time::Duration;
 use http::uri::PathAndQuery;
 use tokio_stream::Stream;
 use tonic::client::Grpc;
+use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status, Streaming};
 use tonic_prost::ProstCodec;
@@ -79,26 +80,6 @@ pub struct Vector3 {
     pub y: f64,
     #[prost(double, tag = "3")]
     pub z: f64,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct Quaternion {
-    #[prost(double, tag = "1")]
-    pub w: f64,
-    #[prost(double, tag = "2")]
-    pub x: f64,
-    #[prost(double, tag = "3")]
-    pub y: f64,
-    #[prost(double, tag = "4")]
-    pub z: f64,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct Imu {
-    #[prost(message, optional, tag = "1")]
-    pub gyroscope: Option<Vector3>,
-    #[prost(message, optional, tag = "2")]
-    pub quaternion: Option<Quaternion>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -194,6 +175,23 @@ pub struct ProfileRequest {
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
+pub struct BodyHeightCapability {
+    #[prost(double, tag = "1")]
+    pub default_height_m: f64,
+    #[prost(double, tag = "2")]
+    pub min_height_m: f64,
+    #[prost(double, tag = "3")]
+    pub max_height_m: f64,
+    #[prost(double, tag = "4")]
+    pub rate_mps: f64,
+}
+
+pub const ROBOT_MODE_KIND_LOCOMOTION_PROFILE: i32 = 1;
+pub const ROBOT_MODE_KIND_RECOVERY_ACTION: i32 = 2;
+pub const ROBOT_MODE_KIND_BODY_HEIGHT_PROFILE: i32 = 3;
+pub const ROBOT_MODE_AVAILABILITY_AVAILABLE: i32 = 1;
+
+#[derive(Clone, PartialEq, prost::Message)]
 pub struct RobotModeCapability {
     #[prost(string, tag = "1")]
     pub id: String,
@@ -205,6 +203,90 @@ pub struct RobotModeCapability {
     pub profile_id: String,
     #[prost(string, tag = "5")]
     pub unavailable_reason: String,
+    #[prost(message, optional, tag = "6")]
+    pub body_height: Option<BodyHeightCapability>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Voltage {
+    #[prost(double, repeated, tag = "1")]
+    pub values: Vec<f64>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct MotorState {
+    #[prost(uint32, tag = "1")]
+    pub id: u32,
+    #[prost(bool, tag = "2")]
+    pub online: bool,
+    #[prost(uint32, tag = "3")]
+    pub status_code: u32,
+    #[prost(double, tag = "4")]
+    pub temperature: f64,
+    #[prost(double, tag = "5")]
+    pub voltage: f64,
+    #[prost(double, tag = "6")]
+    pub position: f64,
+    #[prost(double, tag = "7")]
+    pub velocity: f64,
+    #[prost(double, tag = "8")]
+    pub torque: f64,
+    #[prost(uint32, repeated, tag = "9")]
+    pub errors: Vec<u32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct MotorStatusResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub motors: Vec<MotorState>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Quaternion {
+    #[prost(double, tag = "1")]
+    pub w: f64,
+    #[prost(double, tag = "2")]
+    pub x: f64,
+    #[prost(double, tag = "3")]
+    pub y: f64,
+    #[prost(double, tag = "4")]
+    pub z: f64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ProtoDuration {
+    #[prost(int64, tag = "1")]
+    pub seconds: i64,
+    #[prost(int32, tag = "2")]
+    pub nanos: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Imu {
+    #[prost(message, optional, tag = "1")]
+    pub gyroscope: Option<Vector3>,
+    #[prost(message, optional, tag = "2")]
+    pub quaternion: Option<Quaternion>,
+    #[prost(message, optional, tag = "3")]
+    pub timestamp: Option<ProtoDuration>,
+    #[prost(message, optional, tag = "4")]
+    pub linear_acceleration: Option<Vector3>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct BodyHeightStatus {
+    #[prost(bool, tag = "1")]
+    pub supported: bool,
+    #[prost(double, tag = "2")]
+    pub current_height_m: f64,
+    #[prost(double, tag = "3")]
+    pub target_height_m: f64,
+    #[prost(double, tag = "4")]
+    pub min_height_m: f64,
+    #[prost(double, tag = "5")]
+    pub max_height_m: f64,
+    #[prost(double, tag = "6")]
+    pub rate_mps: f64,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -303,11 +385,36 @@ where
     Req: prost::Message + 'static,
     Resp: prost::Message + Default + 'static,
 {
+    call_unary_authed(grpc, path, msg, timeout, None, None).await
+}
+
+async fn call_unary_authed<Req, Resp>(
+    grpc: &mut Grpc<Channel>,
+    path: &'static str,
+    msg: Req,
+    timeout: Duration,
+    client_id: Option<&str>,
+    control_token: Option<&str>,
+) -> Result<Resp, Status>
+where
+    Req: prost::Message + 'static,
+    Resp: prost::Message + Default + 'static,
+{
     grpc.ready()
         .await
         .map_err(|e| Status::unavailable(format!("channel not ready: {e}")))?;
     let mut req = Request::new(msg);
     req.set_timeout(timeout);
+    if let Some(cid) = client_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(val) = MetadataValue::try_from(cid) {
+            req.metadata_mut().insert("x-client-id", val);
+        }
+    }
+    if let Some(tok) = control_token.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(val) = MetadataValue::try_from(tok) {
+            req.metadata_mut().insert("x-control-token", val);
+        }
+    }
     let codec: ProstCodec<Req, Resp> = ProstCodec::default();
     let resp = grpc
         .unary(req, PathAndQuery::from_static(path), codec)
@@ -318,6 +425,8 @@ where
 pub struct RobotControlClient {
     grpc: Grpc<Channel>,
     timeout: Duration,
+    client_id: String,
+    control_token: String,
 }
 
 impl RobotControlClient {
@@ -325,25 +434,45 @@ impl RobotControlClient {
         Self {
             grpc: Grpc::new(channel),
             timeout,
+            client_id: String::new(),
+            control_token: String::new(),
         }
     }
 
+    pub fn set_control_auth(&mut self, client_id: Option<&str>, control_token: Option<&str>) {
+        self.client_id = client_id.unwrap_or_default().trim().to_string();
+        self.control_token = control_token.unwrap_or_default().trim().to_string();
+    }
+
+    pub fn clear_control_auth(&mut self) {
+        self.client_id.clear();
+        self.control_token.clear();
+    }
+
     pub async fn enable(&mut self) -> Result<Empty, Status> {
-        call_unary(
+        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
+        let tok = (!self.control_token.is_empty()).then_some(self.control_token.as_str());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/Enable",
             Empty {},
             self.timeout,
+            cid,
+            tok,
         )
         .await
     }
 
     pub async fn disable(&mut self) -> Result<Empty, Status> {
-        call_unary(
+        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
+        let tok = (!self.control_token.is_empty()).then_some(self.control_token.as_str());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/Disable",
             Empty {},
             self.timeout,
+            cid,
+            tok,
         )
         .await
     }
@@ -352,11 +481,14 @@ impl RobotControlClient {
         &mut self,
         req: AcquireControlRequest,
     ) -> Result<ControlLease, Status> {
-        call_unary(
+        let cid = (!req.client_id.trim().is_empty()).then_some(req.client_id.clone());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/AcquireControl",
             req,
             self.timeout,
+            cid.as_deref(),
+            None,
         )
         .await
     }
@@ -365,11 +497,19 @@ impl RobotControlClient {
         &mut self,
         req: ControlLeaseRequest,
     ) -> Result<ControlLease, Status> {
-        call_unary(
+        let tok = if !req.token.trim().is_empty() {
+            Some(req.token.clone())
+        } else {
+            (!self.control_token.is_empty()).then(|| self.control_token.clone())
+        };
+        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/RenewControlLease",
             req,
             self.timeout,
+            cid,
+            tok.as_deref(),
         )
         .await
     }
@@ -378,51 +518,79 @@ impl RobotControlClient {
         &mut self,
         req: ControlLeaseRequest,
     ) -> Result<ControlStatus, Status> {
-        call_unary(
+        let tok = if !req.token.trim().is_empty() {
+            Some(req.token.clone())
+        } else {
+            (!self.control_token.is_empty()).then(|| self.control_token.clone())
+        };
+        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/ReleaseControl",
             req,
             self.timeout,
+            cid,
+            tok.as_deref(),
         )
         .await
     }
 
     pub async fn walk_checked(&mut self, req: WalkRequest) -> Result<CommandAck, Status> {
-        call_unary(
+        let tok = if !req.token.trim().is_empty() {
+            Some(req.token.clone())
+        } else {
+            (!self.control_token.is_empty()).then(|| self.control_token.clone())
+        };
+        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/WalkChecked",
             req,
             self.timeout,
+            cid,
+            tok.as_deref(),
         )
         .await
     }
 
     pub async fn stand_up(&mut self) -> Result<Empty, Status> {
-        call_unary(
+        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
+        let tok = (!self.control_token.is_empty()).then_some(self.control_token.as_str());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/StandUp",
             Empty {},
             self.timeout,
+            cid,
+            tok,
         )
         .await
     }
 
     pub async fn sit_down(&mut self) -> Result<Empty, Status> {
-        call_unary(
+        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
+        let tok = (!self.control_token.is_empty()).then_some(self.control_token.as_str());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/SitDown",
             Empty {},
             self.timeout,
+            cid,
+            tok,
         )
         .await
     }
 
     pub async fn damp(&mut self) -> Result<Empty, Status> {
-        call_unary(
+        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
+        let tok = (!self.control_token.is_empty()).then_some(self.control_token.as_str());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/Damp",
             Empty {},
             self.timeout,
+            cid,
+            tok,
         )
         .await
     }
@@ -448,15 +616,48 @@ impl RobotControlClient {
     }
 
     pub async fn switch_profile(&mut self, req: ProfileRequest) -> Result<ProfileInfo, Status> {
-        call_unary(
+        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
+        let tok = (!self.control_token.is_empty()).then_some(self.control_token.as_str());
+        call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/SwitchProfile",
             req,
+            self.timeout,
+            cid,
+            tok,
+        )
+        .await
+    }
+
+    pub async fn get_voltage(&mut self) -> Result<Voltage, Status> {
+        call_unary(
+            &mut self.grpc,
+            "/brainstem.api.v1.RobotControl/GetVoltage",
+            Empty {},
             self.timeout,
         )
         .await
     }
 
+    pub async fn get_motor_status(&mut self) -> Result<MotorStatusResponse, Status> {
+        call_unary(
+            &mut self.grpc,
+            "/brainstem.api.v1.RobotControl/GetMotorStatus",
+            Empty {},
+            self.timeout,
+        )
+        .await
+    }
+
+    pub async fn get_body_height_status(&mut self) -> Result<BodyHeightStatus, Status> {
+        call_unary(
+            &mut self.grpc,
+            "/brainstem.api.v1.RobotControl/GetBodyHeightStatus",
+            Empty {},
+            self.timeout,
+        )
+        .await
+    }
     pub async fn listen_imu(&mut self) -> Result<Response<Streaming<Imu>>, Status> {
         self.grpc
             .ready()

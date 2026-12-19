@@ -18,6 +18,7 @@ pub struct NoGoRegion {
     pub max: [f64; 3],
     pub label: String,
     pub kind: String,
+    pub polygon: Vec<[f64; 2]>,
 }
 
 #[inline]
@@ -157,6 +158,25 @@ pub fn any_swept_cylinder_intersects(
         .any(|r| swept_cylinder_intersects(r, from, to, radius, below, above))
 }
 
+pub fn validate_no_go_polygon(polygon: &[[f64; 2]]) -> MapResult<()> {
+    if polygon.is_empty() {
+        return Ok(());
+    }
+    if polygon.len() < 3 || polygon.len() > 128 {
+        return Err(MapError::invalid_arg(
+            "no-go polygon must have between 3 and 128 vertices",
+        ));
+    }
+    for &[x, y] in polygon {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(MapError::invalid_arg(
+                "no-go polygon vertices must be finite",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_no_go_region(
     id: &str,
     label: &str,
@@ -240,7 +260,42 @@ pub fn parse_no_go_regions_json(text: &str) -> MapResult<Vec<NoGoRegion>> {
                 dst[axis] = vals[axis].as_f64("no-go coordinate")?;
             }
         }
+        let polygon = match entry.get("polygon").or_else(|| entry.get("points")) {
+            Some(v) => {
+                let pts = v.as_array("polygon")?;
+                let mut poly = Vec::with_capacity(pts.len());
+                for pt in pts {
+                    let pair = match pt.as_array("polygon vertex") {
+                        Ok(coords) if coords.len() >= 2 => [
+                            coords[0].as_f64("polygon vertex x")?,
+                            coords[1].as_f64("polygon vertex y")?,
+                        ],
+                        Ok(_) => {
+                            return Err(MapError::invalid_arg(
+                                "no-go polygon vertex needs at least two coordinates",
+                            ));
+                        }
+                        Err(_) => {
+                            let pobj = pt.as_object("polygon vertex")?;
+                            let x = pobj
+                                .get("x")
+                                .ok_or_else(|| MapError::invalid_arg("polygon vertex missing x"))?
+                                .as_f64("polygon vertex x")?;
+                            let y = pobj
+                                .get("y")
+                                .ok_or_else(|| MapError::invalid_arg("polygon vertex missing y"))?
+                                .as_f64("polygon vertex y")?;
+                            [x, y]
+                        }
+                    };
+                    poly.push(pair);
+                }
+                poly
+            }
+            None => Vec::new(),
+        };
         validate_no_go_region(&id, &label, &kind, min, max)?;
+        validate_no_go_polygon(&polygon)?;
         if !ids.insert(id.clone()) {
             return Err(MapError::invalid_arg("duplicate no-go region id"));
         }
@@ -250,6 +305,7 @@ pub fn parse_no_go_regions_json(text: &str) -> MapResult<Vec<NoGoRegion>> {
             max,
             label,
             kind,
+            polygon,
         });
     }
     Ok(regions)
@@ -282,7 +338,22 @@ pub fn serialize_no_go_regions_json(regions: &[NoGoRegion]) -> String {
             }
             format_f64_json(region.max[axis], &mut out);
         }
-        out.push_str("]}");
+        out.push(']');
+        if !region.polygon.is_empty() {
+            out.push_str(",\"polygon\":[");
+            for (vi, &[px, py]) in region.polygon.iter().enumerate() {
+                if vi > 0 {
+                    out.push(',');
+                }
+                out.push('[');
+                format_f64_json(px, &mut out);
+                out.push(',');
+                format_f64_json(py, &mut out);
+                out.push(']');
+            }
+            out.push(']');
+        }
+        out.push('}');
     }
     out.push_str("]}");
     out

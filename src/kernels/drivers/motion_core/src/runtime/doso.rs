@@ -3,6 +3,7 @@
 //! Pure-Rust Brainstem gRPC adapter (`DosoBody`) implementing `Body`.
 
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,18 +17,20 @@ use tonic::{Code, Status};
 
 use crate::common::{
     AdapterDiagnostics, BodyAction, BodyResult, BodyState, Capabilities, ControlState,
-    ExternalState, HealthState, MotionError, Posture, ProfileState, Velocity,
+    ExternalState, HardwareTelemetry, HealthState, MotionError, Posture, ProfileState, Velocity,
     K_DRIVER_MOTION_PRINCIPAL,
 };
 use crate::config::{is_loopback_host, DriverConfig};
 use crate::runtime::body::{steady_now_ns, Body, ExternalFrame};
 use crate::runtime::proto::{
-    control_owner_name, reject_reason_name, AcquireControlRequest, ControlLeaseRequest,
-    ControlStatus, ExternalControlClient, ExternalEnterRequest, ExternalFrameMsg,
-    ExternalJointCmd, ExternalSession, ExternalStatus, Imu as ProtoImu, ProfileRequest,
-    Quaternion as ProtoQuaternion, RobotControlClient, Vector3, WalkRequest, CMS_STATE_DAMPING,
-    CMS_STATE_GROUNDED, CMS_STATE_STANDING, CMS_STATE_TRANSITIONING, CMS_STATE_WALKING,
-    CMS_STATE_ZERO, CONTROL_OWNER_GRPC, REJECT_LEASE_EXPIRED, REJECT_LEASE_MISSING,
+    control_owner_name, reject_reason_name, AcquireControlRequest, BodyHeightStatus,
+    ControlLeaseRequest, ControlStatus, ExternalControlClient, ExternalEnterRequest,
+    ExternalFrameMsg, ExternalJointCmd, ExternalSession, ExternalStatus, MotorStatusResponse,
+    ProfileInfo, ProfileRequest, Quaternion as ProtoQuaternion, RobotControlClient, Vector3,
+    Voltage, WalkRequest, CMS_STATE_DAMPING, CMS_STATE_GROUNDED, CMS_STATE_STANDING,
+    CMS_STATE_TRANSITIONING, CMS_STATE_WALKING, CMS_STATE_ZERO, CONTROL_OWNER_GRPC,
+    REJECT_LEASE_EXPIRED, REJECT_LEASE_MISSING, ROBOT_MODE_AVAILABILITY_AVAILABLE,
+    ROBOT_MODE_KIND_BODY_HEIGHT_PROFILE, ROBOT_MODE_KIND_LOCOMOTION_PROFILE,
 };
 
 // Brainstem enforces an 18 ms minimum gap between checked velocity commands;
@@ -35,7 +38,7 @@ use crate::runtime::proto::{
 const WALK_MIN_SPACING: Duration = Duration::from_millis(19);
 const EXTERNAL_STATUS_POLL_PERIOD: Duration = Duration::from_millis(250);
 const EXTERNAL_STREAM_CAPACITY: usize = 8;
-const DOSO_IMU_MAX_AGE_NS: i64 = 500_000_000;
+const DOSO_IMU_MAX_AGE: Duration = Duration::from_millis(500);
 const IMU_RECONNECT_DELAY: Duration = Duration::from_millis(200);
 
 fn quat_to_roll_pitch_deg(q: &ProtoQuaternion) -> Option<(f64, f64)> {
@@ -65,40 +68,388 @@ fn quat_to_roll_pitch_deg(q: &ProtoQuaternion) -> Option<(f64, f64)> {
     }
 }
 
-#[derive(Default)]
-struct ImuAttitude {
-    roll_deg: Option<f64>,
-    pitch_deg: Option<f64>,
-    received_at_ns: i64,
+const TELEMETRY_POLL_TICK: Duration = Duration::from_millis(100);
+const MOTOR_STATUS_POLL_PERIOD: Duration = Duration::from_millis(400);
+const VOLTAGE_POLL_PERIOD: Duration = Duration::from_millis(1000);
+const BODY_HEIGHT_POLL_PERIOD: Duration = Duration::from_millis(500);
+const PROFILE_POLL_PERIOD: Duration = Duration::from_millis(2000);
+const UNIMPLEMENTED_BACKOFF: Duration = Duration::from_secs(30);
+const ERROR_BACKOFF: Duration = Duration::from_secs(1);
+const TELEMETRY_STALE_TIMEOUT: Duration = Duration::from_secs(5);
+const IMU_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+const FATAL_MOTOR_ERROR_MASK: u32 = 0x08 | 0x20 | 0x80;
+const MOTOR_TEMP_OVERTEMP_C: f64 = 78.0;
+const MOTOR_TEMP_CRITICAL_C: f64 = 85.0;
+const BATTERY_14S_EMPTY_V: f64 = 43.0;
+const BATTERY_14S_FULL_V: f64 = 58.8;
+
+/// Convert a Hamilton quaternion `(w, x, y, z)` into `(roll_deg, pitch_deg)`.
+#[cfg(test)]
+pub(crate) fn quaternion_to_roll_pitch_deg(w: f64, x: f64, y: f64, z: f64) -> Option<(f64, f64)> {
+    if !(w.is_finite() && x.is_finite() && y.is_finite() && z.is_finite()) {
+        return None;
+    }
+    let norm = (w * w + x * x + y * y + z * z).sqrt();
+    if norm < 1e-6 {
+        return None;
+    }
+    let (w, x, y, z) = (w / norm, x / norm, y / norm, z / norm);
+    let sinr_cosp = 2.0 * (w * x + y * z);
+    let cosr_cosp = 1.0 - 2.0 * (x * x + y * y);
+    let roll_deg = sinr_cosp.atan2(cosr_cosp).to_degrees();
+    let sinp = (2.0 * (w * y - z * x)).clamp(-1.0, 1.0);
+    let pitch_deg = sinp.asin().to_degrees();
+    Some((roll_deg, pitch_deg))
 }
 
-impl ImuAttitude {
-    fn update(&mut self, imu: &ProtoImu) {
-        if let Some((roll_deg, pitch_deg)) =
-            imu.quaternion.as_ref().and_then(quat_to_roll_pitch_deg)
-        {
-            self.roll_deg = Some(roll_deg);
-            self.pitch_deg = Some(pitch_deg);
-            self.received_at_ns = steady_now_ns();
+/// Estimate 14S battery state-of-charge (%) from bus voltage.
+pub(crate) fn estimate_battery_soc_pct(voltage_v: f64) -> Option<f64> {
+    if !voltage_v.is_finite() || voltage_v <= 5.0 {
+        return None;
+    }
+    let pct = ((voltage_v - BATTERY_14S_EMPTY_V) / (BATTERY_14S_FULL_V - BATTERY_14S_EMPTY_V)
+        * 100.0)
+        .clamp(0.0, 100.0);
+    Some((pct * 10.0).round() / 10.0)
+}
+
+fn extract_min_valid_voltage(values: &[f64]) -> Option<f64> {
+    values
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 5.0 && *v < 120.0)
+        .fold(None, |acc: Option<f64>, v| {
+            Some(acc.map_or(v, |cur| cur.min(v)))
+        })
+}
+
+fn profile_indicates_body_height(info: &ProfileInfo) -> bool {
+    if info.active_mode_id.eq_ignore_ascii_case("height") {
+        return true;
+    }
+    info.mode_capabilities.iter().any(|cap| {
+        cap.kind == ROBOT_MODE_KIND_BODY_HEIGHT_PROFILE
+            && ((!info.active_mode_id.is_empty() && cap.id == info.active_mode_id)
+                || (!info.current.is_empty() && cap.profile_id == info.current))
+    })
+}
+
+#[derive(Clone, Debug, Default)]
+struct DosoTelemetrySnapshot {
+    roll_deg: Option<f64>,
+    pitch_deg: Option<f64>,
+    imu_updated_at: Option<Instant>,
+    battery_voltage_v: Option<f64>,
+    battery_soc_pct: Option<f64>,
+    voltage_updated_at: Option<Instant>,
+    max_motor_temp_c: Option<f64>,
+    motor_voltage_fallback_v: Option<f64>,
+    motor_critical_fault: bool,
+    motor_fault_recoverable: Option<bool>,
+    motor_updated_at: Option<Instant>,
+    body_height_m: Option<f64>,
+    body_height_active: bool,
+    height_updated_at: Option<Instant>,
+    active_profile: String,
+    profile_height_active: bool,
+    profile_updated_at: Option<Instant>,
+}
+
+impl DosoTelemetrySnapshot {
+    fn apply_motor_status(&mut self, resp: &MotorStatusResponse, now: Instant) {
+        let mut max_temp: Option<f64> = None;
+        let mut min_vbus: Option<f64> = None;
+        let mut any_error = false;
+        let mut any_fatal = false;
+        for m in &resp.motors {
+            if !m.online {
+                continue;
+            }
+            if m.temperature.is_finite() && (-40.0..=200.0).contains(&m.temperature) {
+                max_temp = Some(max_temp.map_or(m.temperature, |cur| cur.max(m.temperature)));
+            }
+            if m.voltage.is_finite() && m.voltage > 5.0 && m.voltage < 120.0 {
+                min_vbus = Some(min_vbus.map_or(m.voltage, |cur| cur.min(m.voltage)));
+            }
+            if m.status_code != 0 && (m.status_code & FATAL_MOTOR_ERROR_MASK) != 0 {
+                any_error = true;
+                any_fatal = true;
+            }
+            for &err in &m.errors {
+                if err != 0 {
+                    any_error = true;
+                    if (err & FATAL_MOTOR_ERROR_MASK) != 0 {
+                        any_fatal = true;
+                    }
+                }
+            }
+        }
+        let critical_overtemp = max_temp.is_some_and(|t| t >= MOTOR_TEMP_CRITICAL_C);
+        self.max_motor_temp_c = max_temp;
+        self.motor_voltage_fallback_v = min_vbus;
+        self.motor_critical_fault = any_fatal || critical_overtemp;
+        self.motor_fault_recoverable = Some(!(any_fatal || critical_overtemp));
+        if any_error && !any_fatal && !critical_overtemp {
+            self.motor_fault_recoverable = Some(true);
+        }
+        self.motor_updated_at = Some(now);
+    }
+
+    fn apply_voltage(&mut self, resp: &Voltage, now: Instant) {
+        if let Some(v) = extract_min_valid_voltage(&resp.values) {
+            self.battery_voltage_v = Some(v);
+            self.battery_soc_pct = estimate_battery_soc_pct(v);
+            self.voltage_updated_at = Some(now);
+        }
+    }
+
+    fn apply_body_height(&mut self, resp: &BodyHeightStatus, now: Instant) {
+        self.body_height_active = resp.supported;
+        self.body_height_m = if resp.current_height_m.is_finite() && resp.current_height_m > 0.0 {
+            Some(resp.current_height_m)
         } else {
-            self.clear();
-        }
+            None
+        };
+        self.height_updated_at = Some(now);
     }
 
-    fn clear(&mut self) {
-        self.roll_deg = None;
-        self.pitch_deg = None;
-        self.received_at_ns = 0;
+    fn apply_profile(&mut self, info: &ProfileInfo, now: Instant) {
+        if !info.current.is_empty() {
+            self.active_profile = info.current.clone();
+        }
+        self.profile_height_active = profile_indicates_body_height(info);
+        self.profile_updated_at = Some(now);
     }
 
-    fn fresh_attitude(&self, now_ns: i64) -> Option<(f64, f64)> {
-        if self.received_at_ns <= 0
-            || now_ns.saturating_sub(self.received_at_ns) > DOSO_IMU_MAX_AGE_NS
-        {
-            return None;
-        }
-        Some((self.roll_deg?, self.pitch_deg?))
+    fn fresh(at: Option<Instant>, now: Instant) -> bool {
+        at.is_some_and(|t| now.saturating_duration_since(t) <= TELEMETRY_STALE_TIMEOUT)
     }
+
+    fn fresh_imu(at: Option<Instant>, now: Instant) -> bool {
+        at.is_some_and(|t| now.saturating_duration_since(t) <= DOSO_IMU_MAX_AGE)
+    }
+
+    fn effective_telemetry(&self, now: Instant, fsm: &str) -> (HardwareTelemetry, Option<f64>, bool, bool, String) {
+        let imu_ok = Self::fresh_imu(self.imu_updated_at, now);
+        let motor_ok = Self::fresh(self.motor_updated_at, now);
+        let voltage_ok = Self::fresh(self.voltage_updated_at, now);
+        let height_ok = Self::fresh(self.height_updated_at, now);
+        let profile_ok = Self::fresh(self.profile_updated_at, now);
+
+        let battery_voltage_v = if voltage_ok {
+            self.battery_voltage_v
+        } else if motor_ok {
+            self.motor_voltage_fallback_v
+        } else {
+            None
+        };
+        let battery_soc_pct = if voltage_ok {
+            self.battery_soc_pct
+        } else {
+            battery_voltage_v.and_then(estimate_battery_soc_pct)
+        };
+        let telemetry = HardwareTelemetry {
+            roll_deg: if imu_ok { self.roll_deg } else { None },
+            pitch_deg: if imu_ok { self.pitch_deg } else { None },
+            battery_soc_pct,
+            battery_voltage_v,
+            battery_current_a: None,
+            max_motor_temp_c: if motor_ok { self.max_motor_temp_c } else { None },
+            hw_estop_active: Some(fsm.eq_ignore_ascii_case("damping")),
+            fault_recoverable: if motor_ok {
+                self.motor_fault_recoverable
+            } else {
+                None
+            },
+        };
+        let height_m = if height_ok { self.body_height_m } else { None };
+        let height_active = (height_ok && self.body_height_active)
+            || (profile_ok && self.profile_height_active);
+        let motor_crit = motor_ok && self.motor_critical_fault;
+        let active_profile = if profile_ok {
+            self.active_profile.clone()
+        } else {
+            String::new()
+        };
+        (telemetry, height_m, height_active, motor_crit, active_profile)
+    }
+}
+
+fn spawn_telemetry_poller(
+    rt: &Runtime,
+    channel: Channel,
+    rpc_timeout: Duration,
+    shared: Arc<Mutex<DosoTelemetrySnapshot>>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    let effective_timeout = rpc_timeout.max(Duration::from_millis(250));
+    rt.spawn(async move {
+        let mut client = RobotControlClient::new(channel, effective_timeout);
+        let mut next_motor = Instant::now();
+        let mut next_voltage = Instant::now();
+        let mut next_height = Instant::now();
+        let mut next_profile = Instant::now();
+
+        while !stop.load(Ordering::Relaxed) {
+            let now = Instant::now();
+
+            if now >= next_motor {
+                match client.get_motor_status().await {
+                    Ok(resp) => {
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.apply_motor_status(&resp, Instant::now());
+                        }
+                        next_motor = Instant::now() + MOTOR_STATUS_POLL_PERIOD;
+                    }
+                    Err(st) => {
+                        let backoff = if st.code() == Code::Unimplemented {
+                            UNIMPLEMENTED_BACKOFF
+                        } else {
+                            ERROR_BACKOFF
+                        };
+                        next_motor = Instant::now() + backoff;
+                    }
+                }
+            }
+
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+
+            if Instant::now() >= next_voltage {
+                match client.get_voltage().await {
+                    Ok(resp) => {
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.apply_voltage(&resp, Instant::now());
+                        }
+                        next_voltage = Instant::now() + VOLTAGE_POLL_PERIOD;
+                    }
+                    Err(st) => {
+                        let backoff = if st.code() == Code::Unimplemented {
+                            UNIMPLEMENTED_BACKOFF
+                        } else {
+                            ERROR_BACKOFF
+                        };
+                        next_voltage = Instant::now() + backoff;
+                    }
+                }
+            }
+
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+
+            if Instant::now() >= next_height {
+                match client.get_body_height_status().await {
+                    Ok(resp) => {
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.apply_body_height(&resp, Instant::now());
+                        }
+                        next_height = Instant::now() + BODY_HEIGHT_POLL_PERIOD;
+                    }
+                    Err(st) => {
+                        let backoff = if st.code() == Code::Unimplemented {
+                            UNIMPLEMENTED_BACKOFF
+                        } else {
+                            ERROR_BACKOFF
+                        };
+                        next_height = Instant::now() + backoff;
+                    }
+                }
+            }
+
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+
+            if Instant::now() >= next_profile {
+                match client.get_profile().await {
+                    Ok(info) => {
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.apply_profile(&info, Instant::now());
+                        }
+                        next_profile = Instant::now() + PROFILE_POLL_PERIOD;
+                    }
+                    Err(st) => {
+                        let backoff = if st.code() == Code::Unimplemented {
+                            UNIMPLEMENTED_BACKOFF
+                        } else {
+                            ERROR_BACKOFF
+                        };
+                        next_profile = Instant::now() + backoff;
+                    }
+                }
+            }
+
+            tokio::time::sleep(TELEMETRY_POLL_TICK).await;
+        }
+    })
+}
+
+fn spawn_imu_listener(
+    rt: &Runtime,
+    stream_channel: Channel,
+    open_timeout: Duration,
+    shared: Arc<Mutex<DosoTelemetrySnapshot>>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    let effective_open_timeout = open_timeout.max(Duration::from_millis(500));
+    rt.spawn(async move {
+        let mut client = RobotControlClient::new(stream_channel, effective_open_timeout);
+        while !stop.load(Ordering::Relaxed) {
+            let open_res = tokio::time::timeout(effective_open_timeout, client.listen_imu()).await;
+            let mut stream = match open_res {
+                Ok(Ok(resp)) => resp.into_inner(),
+                Ok(Err(st)) => {
+                    let backoff = if st.code() == Code::Unimplemented {
+                        UNIMPLEMENTED_BACKOFF
+                    } else {
+                        ERROR_BACKOFF
+                    };
+                    tokio::time::sleep(backoff).await;
+                    continue;
+                }
+                Err(_) => {
+                    tokio::time::sleep(ERROR_BACKOFF).await;
+                    continue;
+                }
+            };
+
+            while !stop.load(Ordering::Relaxed) {
+                match tokio::time::timeout(IMU_READ_TIMEOUT, stream.message()).await {
+                    Ok(Ok(Some(imu))) => {
+                        let attitude = imu.quaternion.as_ref().and_then(quat_to_roll_pitch_deg);
+                        if let Ok(mut guard) = shared.lock() {
+                            match attitude {
+                                Some((roll_deg, pitch_deg)) => {
+                                    guard.roll_deg = Some(roll_deg);
+                                    guard.pitch_deg = Some(pitch_deg);
+                                    guard.imu_updated_at = Some(Instant::now());
+                                }
+                                None => {
+                                    guard.roll_deg = None;
+                                    guard.pitch_deg = None;
+                                    guard.imu_updated_at = None;
+                                }
+                            }
+                        }
+                    }
+                    Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.roll_deg = None;
+                            guard.pitch_deg = None;
+                            guard.imu_updated_at = None;
+                        }
+                        break;
+                    }
+                }
+            }
+            if !stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(IMU_RECONNECT_DELAY).await;
+            }
+        }
+    })
 }
 
 fn format_target(host: &str, port: u16) -> String {
@@ -256,10 +607,12 @@ impl ExternalBridge {
 pub struct DosoBody {
     rt: Runtime,
     target: String,
+    tilt_limit_deg: f64,
     client: RobotControlClient,
     external: Mutex<ExternalBridge>,
-    imu: Arc<Mutex<ImuAttitude>>,
-    imu_task: JoinHandle<()>,
+    telemetry: Arc<Mutex<DosoTelemetrySnapshot>>,
+    telemetry_stop: Arc<AtomicBool>,
+    telemetry_tasks: Vec<JoinHandle<()>>,
     lease_token: String,
     sequence: u64,
     initial_zero_acknowledged: bool,
@@ -270,7 +623,10 @@ pub struct DosoBody {
 
 impl Drop for DosoBody {
     fn drop(&mut self) {
-        self.imu_task.abort();
+        self.telemetry_stop.store(true, Ordering::SeqCst);
+        for task in self.telemetry_tasks.drain(..) {
+            task.abort();
+        }
     }
 }
 
@@ -340,6 +696,8 @@ impl DosoBody {
                 .map_err(|e| MotionError::runtime(format!("invalid Brainstem TLS config: {e}")))?;
         }
 
+        let endpoint = base_endpoint.clone().timeout(timeout);
+
         let rt = RtBuilder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -348,60 +706,43 @@ impl DosoBody {
             .map_err(|e| MotionError::runtime(format!("failed to start gRPC runtime: {e}")))?;
 
         // Keep ListenImu on a channel without the per-request unary timeout so the stream stays open.
-        let (channel, imu_channel) = {
+        let (channel, stream_channel) = {
             let _guard = rt.enter();
-            let imu_ch = base_endpoint.clone().connect_lazy();
-            let ctrl_ch = base_endpoint.timeout(timeout).connect_lazy();
-            (ctrl_ch, imu_ch)
+            (endpoint.connect_lazy(), base_endpoint.connect_lazy())
         };
 
-        let imu = Arc::new(Mutex::new(ImuAttitude::default()));
-        let imu_task = {
-            let imu_state = Arc::clone(&imu);
-            let mut imu_client = RobotControlClient::new(imu_channel, timeout);
-            rt.spawn(async move {
-                loop {
-                    match imu_client.listen_imu().await {
-                        Ok(resp) => {
-                            let mut stream = resp.into_inner();
-                            while let Some(item) = stream.next().await {
-                                match item {
-                                    Ok(sample) => {
-                                        imu_state
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .update(&sample);
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                            imu_state
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clear();
-                        }
-                        Err(status) => {
-                            imu_state
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clear();
-                            if status.code() == Code::Unimplemented {
-                                break;
-                            }
-                        }
-                    }
-                    tokio::time::sleep(IMU_RECONNECT_DELAY).await;
-                }
-            })
+        let telemetry = Arc::new(Mutex::new(DosoTelemetrySnapshot::default()));
+        let telemetry_stop = Arc::new(AtomicBool::new(false));
+        let poller = spawn_telemetry_poller(
+            &rt,
+            channel.clone(),
+            timeout,
+            Arc::clone(&telemetry),
+            Arc::clone(&telemetry_stop),
+        );
+        let imu_listener = spawn_imu_listener(
+            &rt,
+            stream_channel,
+            timeout,
+            Arc::clone(&telemetry),
+            Arc::clone(&telemetry_stop),
+        );
+
+        let tilt_limit_deg = if cfg.tilt_limit_deg.is_finite() && cfg.tilt_limit_deg > 0.0 {
+            cfg.tilt_limit_deg
+        } else {
+            30.0
         };
 
         Ok(Self {
             rt,
             target,
+            tilt_limit_deg,
             client: RobotControlClient::new(channel.clone(), timeout),
             external: Mutex::new(ExternalBridge::new(channel, timeout)),
-            imu,
-            imu_task,
+            telemetry,
+            telemetry_stop,
+            telemetry_tasks: vec![poller, imu_listener],
             lease_token: String::new(),
             sequence: 0,
             initial_zero_acknowledged: false,
@@ -411,9 +752,42 @@ impl DosoBody {
         })
     }
 
+    fn merge_cached_telemetry(&self, body: &mut BodyState, control: &mut ControlState) {
+        let now = Instant::now();
+        let Ok(guard) = self.telemetry.lock() else {
+            return;
+        };
+        let (hw_tel, height_m, height_active, motor_crit, active_profile) =
+            guard.effective_telemetry(now, &control.fsm);
+        body.telemetry = hw_tel;
+        if let Some(h) = height_m {
+            body.height_m = h;
+            body.height_available = true;
+        } else {
+            body.height_available = false;
+        }
+        control.telemetry = hw_tel;
+        control.body_height_m = height_m;
+        control.body_height_active = height_active;
+        if !active_profile.is_empty() {
+            control.active_profile = active_profile;
+        }
+        if motor_crit {
+            control.critical_fault = true;
+            control.ready = false;
+        }
+    }
+
+    fn set_lease(&mut self, token: String) {
+        self.lease_token = token;
+        self.client
+            .set_control_auth(Some(K_DRIVER_MOTION_PRINCIPAL), Some(&self.lease_token));
+    }
+
     fn clear_lease(&mut self) {
         self.lease_token.clear();
         self.initial_zero_acknowledged = false;
+        self.client.clear_control_auth();
     }
 
     fn apply_control_status(&mut self, status: &ControlStatus, stamp_body: bool) -> bool {
@@ -438,9 +812,16 @@ impl DosoBody {
             reason: decision.to_string(),
             owner: owner.to_string(),
             owner_id: status.owner_id.clone(),
+            telemetry: HardwareTelemetry::default(),
+            body_height_m: None,
+            body_height_active: false,
+            active_profile: self.last_control.active_profile.clone(),
         };
+        let mut body = self.last_body;
+        self.merge_cached_telemetry(&mut body, &mut next);
         next.ready = compute_motion_ready(&next, status.ready_for_walk);
         self.last_control = next;
+        self.last_body = body;
 
         let fresh = fsm != "unknown";
         self.last_body.fresh = fresh;
@@ -702,7 +1083,7 @@ impl Body for DosoBody {
                     stop_confirmed: false,
                 };
             }
-            self.lease_token = lease.token;
+            self.set_lease(lease.token);
             self.initial_zero_acknowledged = false;
             if let Some(st) = lease.status.as_ref() {
                 self.apply_control_status(st, false);
@@ -751,7 +1132,7 @@ impl Body for DosoBody {
         }
 
         if !lease.token.is_empty() {
-            self.lease_token = lease.token;
+            self.set_lease(lease.token);
         }
         let server_ready = lease
             .status
@@ -1019,7 +1400,9 @@ impl Body for DosoBody {
                     self.last_control.fsm = "damping".to_string();
                     self.last_control.owner = "none".to_string();
                     self.last_control.owner_id.clear();
+                    self.last_control.telemetry.hw_estop_active = Some(true);
                     self.last_body.posture = Posture::Damping;
+                    self.last_body.telemetry.hw_estop_active = Some(true);
                 } else {
                     self.last_control.fsm = "transitioning".to_string();
                     self.last_body.posture = Posture::Transitioning;
@@ -1063,11 +1446,24 @@ impl Body for DosoBody {
             };
         }
 
+        let mut extra_calls = 0u32;
         let (rpc, resp) = if enabled {
             ("Enable", self.rt.block_on(self.client.enable()))
         } else {
-            self.clear_lease();
-            ("Disable", self.rt.block_on(self.client.disable()))
+            // Send Disable while carrying the active lease token headers so Brainstem
+            // authorizes our own lease; release the lease cleanly right after success.
+            let res = self.rt.block_on(self.client.disable());
+            if res.is_ok() && !self.lease_token.is_empty() {
+                let token = self.lease_token.clone();
+                let _ = self
+                    .rt
+                    .block_on(self.client.release_control(ControlLeaseRequest { token }));
+                extra_calls = 1;
+                self.clear_lease();
+            } else if res.is_ok() {
+                self.clear_lease();
+            }
+            ("Disable", res)
         };
 
         match resp {
@@ -1092,7 +1488,7 @@ impl Body for DosoBody {
                     accepted: true,
                     state: self.last_control.clone(),
                     error: String::new(),
-                    calls: 1,
+                    calls: 1u32.saturating_add(extra_calls),
                     stop_confirmed: !enabled,
                 }
             }
@@ -1113,32 +1509,59 @@ impl Body for DosoBody {
     }
 
     fn state(&self) -> BodyState {
-        let mut out = self.last_body;
-        let fresh_imu = self
-            .imu
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .fresh_attitude(steady_now_ns());
-        match fresh_imu {
-            Some((roll_deg, pitch_deg)) => {
-                out.telemetry.roll_deg = Some(roll_deg);
-                out.telemetry.pitch_deg = Some(pitch_deg);
-            }
-            None => {
-                out.telemetry.roll_deg = None;
-                out.telemetry.pitch_deg = None;
+        let mut body = self.last_body;
+        let mut ctrl = self.last_control.clone();
+        if self.last_control.connected {
+            self.merge_cached_telemetry(&mut body, &mut ctrl);
+        } else if let Ok(guard) = self.telemetry.lock() {
+            let now = Instant::now();
+            if DosoTelemetrySnapshot::fresh_imu(guard.imu_updated_at, now) {
+                body.telemetry.roll_deg = guard.roll_deg;
+                body.telemetry.pitch_deg = guard.pitch_deg;
+            } else {
+                body.telemetry.roll_deg = None;
+                body.telemetry.pitch_deg = None;
             }
         }
-        out
+        body
     }
 
     fn health(&self) -> HealthState {
         let fresh = self.last_control.connected;
-        let healthy = fresh && self.last_control.motors_enabled && !self.last_control.critical_fault;
+        let body = self.state();
+        let overtemp = body
+            .telemetry
+            .max_motor_temp_c
+            .is_some_and(|t| t >= MOTOR_TEMP_OVERTEMP_C);
+        let tilt_exceeded = body
+            .telemetry
+            .roll_deg
+            .zip(body.telemetry.pitch_deg)
+            .is_some_and(|(r, p)| r.abs().max(p.abs()) > self.tilt_limit_deg);
+        let hw_estop = body.telemetry.hw_estop_active.unwrap_or(false)
+            || self.last_control.fsm.eq_ignore_ascii_case("damping");
+        let critical_fault = self.last_control.critical_fault
+            || body
+                .telemetry
+                .max_motor_temp_c
+                .is_some_and(|t| t >= MOTOR_TEMP_CRITICAL_C);
+
+        let healthy = fresh
+            && self.last_control.motors_enabled
+            && !critical_fault
+            && !hw_estop
+            && !overtemp
+            && !tilt_exceeded;
         let reason = if !fresh {
             "not_connected"
-        } else if self.last_control.critical_fault {
+        } else if hw_estop {
+            "hw_estop_active"
+        } else if critical_fault {
             "critical_motor_fault"
+        } else if overtemp {
+            "motor_overtemp"
+        } else if tilt_exceeded {
+            "tilt_exceeded"
         } else if self.last_control.motors_enabled {
             "healthy"
         } else {
@@ -1170,6 +1593,9 @@ impl Body for DosoBody {
             }
         };
         out.supported = true;
+        if let Ok(mut guard) = self.telemetry.lock() {
+            guard.apply_profile(&profile, Instant::now());
+        }
 
         let control = match self.rt.block_on(self.client.get_control_status()) {
             Ok(st) => st,
@@ -1184,13 +1610,31 @@ impl Body for DosoBody {
 
         self.apply_control_status(&control, true);
         let kind = control.fsm.as_ref().map_or(-1, |f| f.kind);
+        let mut available = profile.available;
+        let mut has_online_mode_caps = false;
+        for cap in &profile.mode_capabilities {
+            if cap.kind == ROBOT_MODE_KIND_LOCOMOTION_PROFILE
+                && cap.availability == ROBOT_MODE_AVAILABILITY_AVAILABLE
+                && !cap.id.is_empty()
+            {
+                has_online_mode_caps = true;
+                if !available.iter().any(|p| p == &cap.id) {
+                    available.push(cap.id.clone());
+                }
+            }
+        }
+        // Modern Brainstem advertises locomotion `mode_capabilities` and supports standing
+        // zero-speed online switching; legacy Brainstem requires Grounded + Disabled + tilt gate.
+        out.requires_grounded = !has_online_mode_caps;
+        out.requires_disabled = !has_online_mode_caps;
         out.fresh = true;
         out.grounded = kind == CMS_STATE_GROUNDED;
         out.motors_enabled = Some(control.motor_output_enabled);
         out.control_free = !control.grpc_lease_active && control_owner_name(control.owner) == "none";
-        out.critical_fault = control.critical_motor_fault;
+        out.critical_fault = self.last_control.critical_fault;
         out.current = profile.current;
-        out.available = profile.available;
+        out.active_mode_id = profile.active_mode_id;
+        out.available = available;
         out.reason.clear();
         out
     }
@@ -1200,7 +1644,13 @@ impl Body for DosoBody {
             name: name.to_string(),
         };
         match self.rt.block_on(self.client.switch_profile(req)) {
-            Ok(_) => {
+            Ok(info) => {
+                if let Ok(mut guard) = self.telemetry.lock() {
+                    guard.apply_profile(&info, Instant::now());
+                }
+                if !info.current.is_empty() {
+                    self.last_control.active_profile = info.current;
+                }
                 self.clear_lease();
                 self.last_control.connected = true;
                 self.last_control.ready = false;

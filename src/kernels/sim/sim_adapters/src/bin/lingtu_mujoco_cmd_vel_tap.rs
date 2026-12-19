@@ -87,6 +87,7 @@ fn write_control_state(
         owner: "grpc".to_owned(),
         owner_id: "lingtu-driver@robot".to_owned(),
         reason: String::new(),
+        ..Default::default()
     };
     writer
         .publish(&state)

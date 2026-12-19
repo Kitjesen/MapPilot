@@ -63,6 +63,8 @@ import type {
   MapInfo,
   MapLifecycleResponse,
   MapListResponse,
+  MultiPlanPreviewRequest,
+  MultiPlanPreviewResponse,
   NavigationStatusResponse,
   NavigationDdsSnapshotResponse,
   NavigationTaskStatusQueryResponse,
@@ -84,6 +86,10 @@ import type {
   StateResponse,
   VisualServoMode,
   VisualServoRequest,
+  WaypointItemInput,
+  WaypointMissionCommandResponse,
+  WaypointMissionRequest,
+  WaypointMissionResponse,
 } from '../types'
 import { currentNavigationTaskStore } from './currentNavigationTask.ts'
 
@@ -902,6 +908,76 @@ export async function previewNavigationPlan(
     acceptance_radius_m: acceptanceRadiusM,
   }
   return postJson<PlanPreviewResponse>(apiPath('navigation_plan', '/api/v1/navigation/plan'), body)
+}
+
+export async function previewMultiNavigationPlan(
+  request: MultiPlanPreviewRequest,
+): Promise<MultiPlanPreviewResponse> {
+  return postJson<MultiPlanPreviewResponse>(
+    apiPath('navigation_plan_multi', '/api/v1/navigation/plan/multi'),
+    request,
+  )
+}
+
+export async function fetchWaypointMission(): Promise<WaypointMissionResponse> {
+  return fetchJson<WaypointMissionResponse>(
+    apiPath('navigation_waypoints', '/api/v1/navigation/waypoints'),
+  )
+}
+
+export async function startWaypointMission(
+  request: WaypointMissionRequest,
+): Promise<WaypointMissionCommandResponse> {
+  return postJson<WaypointMissionCommandResponse>(
+    apiPath('navigation_waypoints', '/api/v1/navigation/waypoints'),
+    commandBody('waypoints_start', { ...request }),
+  )
+}
+
+export async function appendWaypointMission(
+  waypoints: WaypointItemInput[],
+): Promise<WaypointMissionCommandResponse> {
+  return postJson<WaypointMissionCommandResponse>(
+    '/api/v1/navigation/waypoints/append',
+    commandBody('waypoints_append', { waypoints }),
+  )
+}
+
+export async function skipWaypointMission(): Promise<WaypointMissionCommandResponse> {
+  return postJson<WaypointMissionCommandResponse>(
+    '/api/v1/navigation/waypoints/skip',
+    commandBody('waypoints_skip', {}),
+  )
+}
+
+export async function jumpWaypointMission(
+  targetIndex: number,
+): Promise<WaypointMissionCommandResponse> {
+  return postJson<WaypointMissionCommandResponse>(
+    '/api/v1/navigation/waypoints/jump',
+    commandBody('waypoints_jump', { target_index: targetIndex }),
+  )
+}
+
+export async function pauseWaypointMission(): Promise<WaypointMissionCommandResponse> {
+  return postJson<WaypointMissionCommandResponse>(
+    '/api/v1/navigation/waypoints/pause',
+    commandBody('waypoints_pause', {}),
+  )
+}
+
+export async function resumeWaypointMission(): Promise<WaypointMissionCommandResponse> {
+  return postJson<WaypointMissionCommandResponse>(
+    '/api/v1/navigation/waypoints/resume',
+    commandBody('waypoints_resume', {}),
+  )
+}
+
+export async function cancelWaypointMission(): Promise<WaypointMissionCommandResponse> {
+  return postJson<WaypointMissionCommandResponse>(
+    '/api/v1/navigation/waypoints/cancel',
+    commandBody('waypoints_cancel', {}),
+  )
 }
 
 export async function sendStop(): Promise<ControlCommandResponse> {

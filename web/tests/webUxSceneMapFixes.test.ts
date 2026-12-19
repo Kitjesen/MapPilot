@@ -186,26 +186,32 @@ test('#16 handleLoadSavedRoute rebinds stale epoch instead of wiping loaded rout
   let draft: routeDraft.RouteDraft = routeDraft.EMPTY_ROUTE_DRAFT
   let savedMarker: unknown = 'unchanged'
   const toasts: Array<[string, string]> = []
+  let loadedLoopMode = 'once'
+  let loadedLoopCount = 1
   const run = evalExpr(cbExpr, ast, {
     ...routeDraft,
     routeDraftIdentity: { mapId: 'hall', contentEpoch: 5 },
     goal: { goalAcceptanceRadius: 0.45 },
     setRouteDraft: (next: routeDraft.RouteDraft) => { draft = next },
     setRouteName() {},
-    setRouteLoopCount() {},
+    setRouteLoopMode: (mode: string) => { loadedLoopMode = mode },
+    setRouteLoopCount: (count: number) => { loadedLoopCount = count },
+    setRouteFailurePolicy() {},
     setSavedDraftRoute: (next: unknown) => { savedMarker = next },
     setRouteStartIntent() {},
     setRouteTaskError() {},
     showToast: (msg: string, kind: string) => toasts.push([msg, kind]),
   }) as (route: unknown) => void
 
-  // Epoch mismatch: rebinds to epoch 5, marks dirty (null), toasts.
+  // Epoch mismatch: rebinds to epoch 5, marks dirty (null), toasts, and preserves infinite loop mode/count.
   run({
-    id: 'r-1', name: '走廊路线', map_id: 'hall', map_content_epoch: 3, revision: 2, loop_count: 1,
+    id: 'r-1', name: '走廊路线', map_id: 'hall', map_content_epoch: 3, revision: 2, loop_mode: 'ping_pong', loop_count: 0,
     points: [{ x: 1, y: 2, z: 0.4 }, { x: 3, y: 4, z: 0.4 }],
   })
   assert.deepEqual(draft.identity, { mapId: 'hall', contentEpoch: 5 })
   assert.equal(draft.points.length, 2)
+  assert.equal(loadedLoopMode, 'ping_pong')
+  assert.equal(loadedLoopCount, 0)
   assert.equal(savedMarker, null)
   assert.deepEqual(toasts, [['地图已更新，请核对点位', 'info']])
 

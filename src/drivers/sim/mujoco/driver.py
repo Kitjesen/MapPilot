@@ -182,6 +182,7 @@ WORLDS = {
     "lift_building": _SIM_ROOT / "compat/engine/worlds/lift_building_scene.xml",
     "lift_building_scene": _SIM_ROOT / "compat/engine/worlds/lift_building_scene.xml",
     "open_field": _SIM_ROOT / "packages/worlds/open_field/physics/open_field.xml",
+    "office_floor_3000m2": _SIM_ROOT / "packages/worlds/office_floor_3000m2/physics/office_floor_3000m2.xml",
     "stair_showcase": _SIM_ROOT / "compat/engine/worlds/thunderv4_stair_showcase.xml",
     "thunderv4_stair_showcase": _SIM_ROOT / "compat/engine/worlds/thunderv4_stair_showcase.xml",
 }

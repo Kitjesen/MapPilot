@@ -23,8 +23,10 @@ use serde_json::{json, Value};
 
 use crate::http_util::unix_now_s;
 use crate::state::{
-    CommandOutcome, GatewayState, GoalDispatch, ImuSample, LiveTelemetry, MapActivationOp,
-    PlanPreviewOutcome, RuntimeBackend, SlamRelocOutcome, DEFAULT_FRESHNESS_SECS,
+    waypoint_loop_mode_name, waypoint_state_name, CommandOutcome, GatewayState, GoalDispatch,
+    ImuSample, LiveTelemetry, MapActivationOp, MultiPlanLegOutcome, MultiPlanPreviewOutcome,
+    PlanPreviewOutcome, RuntimeBackend, SlamRelocOutcome, WaypointCommandOutcome,
+    WaypointDispatchItem, WaypointMissionCommand, WaypointMissionSnapshot, DEFAULT_FRESHNESS_SECS,
 };
 
 /// Recorded teleop sample for deterministic offline verification.
@@ -56,6 +58,10 @@ struct MockState {
     directed_targets: Vec<Option<(f64, f64, f64)>>,
     directed_identities: Vec<(String, String, Option<(f64, f64, f64)>)>,
     inspection_commands: Vec<(i32, String, String)>,
+    waypoint_commands: Vec<WaypointMissionCommand>,
+    active_waypoint_task_id: Option<String>,
+    active_waypoint_count: u32,
+    active_waypoint_index: u32,
     slam_actions: Vec<(String, String)>,
     slam_timeouts: Vec<(String, f64)>,
     map_activations: Vec<(MapActivationOp, String)>,
@@ -74,6 +80,8 @@ struct MockState {
     camera_jpeg: Option<(Vec<u8>, u32, u32)>,
     camera_seq: u64,
     prewarm_calls: Vec<(String, String, i64)>,
+    driver_damp_calls: Vec<String>,
+    fail_driver_damp: bool,
 }
 
 /// Deterministic zero-network backend used by `--no-zenoh` and integration tests.
@@ -143,6 +151,14 @@ impl OfflineMockBackend {
 
     pub fn recorded_prewarm_calls(&self) -> Vec<(String, String, i64)> {
         self.inner.lock().prewarm_calls.clone()
+    }
+
+    pub fn recorded_driver_damp_calls(&self) -> Vec<String> {
+        self.inner.lock().driver_damp_calls.clone()
+    }
+
+    pub fn set_fail_driver_damp(&self, fail: bool) {
+        self.inner.lock().fail_driver_damp = fail;
     }
 
     pub fn recorded_velocities(&self) -> Vec<RecordedVelocity> {
@@ -295,6 +311,26 @@ impl RuntimeBackend for OfflineMockBackend {
             request_id: make_request_id("mock-nav"),
             task_id: task_id.to_owned(),
             reason: "accepted (offline mock)".to_owned(),
+        })
+    }
+
+    fn send_driver_damp(&self, reason: &str) -> Result<CommandOutcome, String> {
+        let mut guard = self.inner.lock();
+        guard.driver_damp_calls.push(reason.to_owned());
+        guard.command_timeline.push("driver:damp".to_owned());
+        if guard.fail_driver_damp {
+            return Ok(CommandOutcome {
+                accepted: false,
+                request_id: make_request_id("mock-damp"),
+                task_id: String::new(),
+                reason: "injected driver damp rejection".to_owned(),
+            });
+        }
+        Ok(CommandOutcome {
+            accepted: true,
+            request_id: make_request_id("mock-damp"),
+            task_id: String::new(),
+            reason: "motors_damped".to_owned(),
         })
     }
 
@@ -739,6 +775,237 @@ impl RuntimeBackend for OfflineMockBackend {
         })
     }
 
+    fn send_waypoint_command(
+        &self,
+        req: &WaypointMissionCommand,
+    ) -> Result<WaypointCommandOutcome, String> {
+        let mut guard = self.inner.lock();
+        guard.waypoint_commands.push(req.clone());
+        match req.kind {
+            enums::WaypointCommandKind::START => {
+                if req.waypoints.is_empty() {
+                    return Ok(WaypointCommandOutcome {
+                        accepted: false,
+                        duplicate: false,
+                        request_id: req.request_id.clone(),
+                        task_id: req.task_id.clone(),
+                        reason: "waypoints_empty".to_owned(),
+                        waypoint_count: 0,
+                        current_index: 0,
+                    });
+                }
+                guard.active_waypoint_task_id = Some(req.task_id.clone());
+                guard.active_waypoint_count = req.waypoints.len() as u32;
+                let start_idx = req
+                    .target_index
+                    .min(guard.active_waypoint_count.saturating_sub(1));
+                guard.active_waypoint_index = start_idx;
+                Ok(WaypointCommandOutcome {
+                    accepted: true,
+                    duplicate: false,
+                    request_id: req.request_id.clone(),
+                    task_id: req.task_id.clone(),
+                    reason: "started (offline mock)".to_owned(),
+                    waypoint_count: guard.active_waypoint_count,
+                    current_index: start_idx,
+                })
+            }
+            enums::WaypointCommandKind::APPEND => {
+                let Some(tid) = guard.active_waypoint_task_id.clone() else {
+                    return Ok(WaypointCommandOutcome {
+                        accepted: false,
+                        duplicate: false,
+                        request_id: req.request_id.clone(),
+                        task_id: req.task_id.clone(),
+                        reason: "waypoint_mission_not_active".to_owned(),
+                        waypoint_count: 0,
+                        current_index: 0,
+                    });
+                };
+                guard.active_waypoint_count =
+                    guard.active_waypoint_count.saturating_add(req.waypoints.len() as u32);
+                Ok(WaypointCommandOutcome {
+                    accepted: true,
+                    duplicate: false,
+                    request_id: req.request_id.clone(),
+                    task_id: tid,
+                    reason: "appended (offline mock)".to_owned(),
+                    waypoint_count: guard.active_waypoint_count,
+                    current_index: guard.active_waypoint_index,
+                })
+            }
+            enums::WaypointCommandKind::SKIP_CURRENT => {
+                let Some(tid) = guard.active_waypoint_task_id.clone() else {
+                    return Ok(WaypointCommandOutcome {
+                        accepted: false,
+                        duplicate: false,
+                        request_id: req.request_id.clone(),
+                        task_id: req.task_id.clone(),
+                        reason: "waypoint_mission_not_active".to_owned(),
+                        waypoint_count: 0,
+                        current_index: 0,
+                    });
+                };
+                if guard.active_waypoint_index + 1 < guard.active_waypoint_count {
+                    guard.active_waypoint_index += 1;
+                }
+                Ok(WaypointCommandOutcome {
+                    accepted: true,
+                    duplicate: false,
+                    request_id: req.request_id.clone(),
+                    task_id: tid,
+                    reason: "skipped (offline mock)".to_owned(),
+                    waypoint_count: guard.active_waypoint_count,
+                    current_index: guard.active_waypoint_index,
+                })
+            }
+            enums::WaypointCommandKind::JUMP_TO => {
+                let Some(tid) = guard.active_waypoint_task_id.clone() else {
+                    return Ok(WaypointCommandOutcome {
+                        accepted: false,
+                        duplicate: false,
+                        request_id: req.request_id.clone(),
+                        task_id: req.task_id.clone(),
+                        reason: "waypoint_mission_not_active".to_owned(),
+                        waypoint_count: 0,
+                        current_index: 0,
+                    });
+                };
+                if req.target_index >= guard.active_waypoint_count {
+                    return Ok(WaypointCommandOutcome {
+                        accepted: false,
+                        duplicate: false,
+                        request_id: req.request_id.clone(),
+                        task_id: tid,
+                        reason: "target_index_out_of_range".to_owned(),
+                        waypoint_count: guard.active_waypoint_count,
+                        current_index: guard.active_waypoint_index,
+                    });
+                }
+                guard.active_waypoint_index = req.target_index;
+                Ok(WaypointCommandOutcome {
+                    accepted: true,
+                    duplicate: false,
+                    request_id: req.request_id.clone(),
+                    task_id: tid,
+                    reason: "jumped (offline mock)".to_owned(),
+                    waypoint_count: guard.active_waypoint_count,
+                    current_index: guard.active_waypoint_index,
+                })
+            }
+            enums::WaypointCommandKind::PAUSE
+            | enums::WaypointCommandKind::RESUME
+            | enums::WaypointCommandKind::CANCEL => {
+                let Some(tid) = guard.active_waypoint_task_id.clone() else {
+                    return Ok(WaypointCommandOutcome {
+                        accepted: false,
+                        duplicate: false,
+                        request_id: req.request_id.clone(),
+                        task_id: req.task_id.clone(),
+                        reason: "waypoint_mission_not_active".to_owned(),
+                        waypoint_count: 0,
+                        current_index: 0,
+                    });
+                };
+                if req.kind == enums::WaypointCommandKind::CANCEL {
+                    guard.active_waypoint_task_id = None;
+                }
+                Ok(WaypointCommandOutcome {
+                    accepted: true,
+                    duplicate: false,
+                    request_id: req.request_id.clone(),
+                    task_id: tid,
+                    reason: "ok (offline mock)".to_owned(),
+                    waypoint_count: guard.active_waypoint_count,
+                    current_index: guard.active_waypoint_index,
+                })
+            }
+            _ => Ok(WaypointCommandOutcome {
+                accepted: false,
+                duplicate: false,
+                request_id: req.request_id.clone(),
+                task_id: req.task_id.clone(),
+                reason: "unknown_waypoint_command".to_owned(),
+                waypoint_count: 0,
+                current_index: 0,
+            }),
+        }
+    }
+
+    fn send_multi_plan_preview(
+        &self,
+        waypoints: &[[f64; 3]],
+        _acceptance_radius_m: f64,
+        optimize_order: bool,
+        closed_loop: bool,
+        _timeout_s: f64,
+    ) -> Result<MultiPlanPreviewOutcome, String> {
+        let start = [0.0, 0.0, 0.0];
+        let mut order: Vec<usize> = (0..waypoints.len()).collect();
+        if optimize_order && waypoints.len() >= 2 {
+            let mut remaining: Vec<usize> = (0..waypoints.len()).collect();
+            order.clear();
+            let mut cur = start;
+            while !remaining.is_empty() {
+                let (pos, &best_i) = remaining
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, &a), (_, &b)| {
+                        let da = (waypoints[a][0] - cur[0]).hypot(waypoints[a][1] - cur[1]);
+                        let db = (waypoints[b][0] - cur[0]).hypot(waypoints[b][1] - cur[1]);
+                        da.total_cmp(&db)
+                    })
+                    .unwrap();
+                remaining.remove(pos);
+                order.push(best_i);
+                cur = waypoints[best_i];
+            }
+        }
+        let mut targets: Vec<[f64; 3]> = order.iter().map(|&i| waypoints[i]).collect();
+        if closed_loop && !targets.is_empty() {
+            targets.push(start);
+        }
+        let mut path = vec![start];
+        let mut legs = Vec::with_capacity(targets.len());
+        let mut prev = start;
+        let mut total = 0.0;
+        for (i, tgt) in targets.into_iter().enumerate() {
+            let dist = ((tgt[0] - prev[0]).powi(2)
+                + (tgt[1] - prev[1]).powi(2)
+                + (tgt[2] - prev[2]).powi(2))
+            .sqrt();
+            let start_idx = path.len() as u32;
+            path.push([
+                0.5 * (prev[0] + tgt[0]),
+                0.5 * (prev[1] + tgt[1]),
+                0.5 * (prev[2] + tgt[2]),
+            ]);
+            path.push(tgt);
+            legs.push(MultiPlanLegOutcome {
+                leg_index: i as u32,
+                feasible: true,
+                reason: "ok".to_owned(),
+                distance_m: dist,
+                path_start_index: start_idx,
+                path_count: 2,
+            });
+            total += dist;
+            prev = tgt;
+        }
+        Ok(MultiPlanPreviewOutcome {
+            feasible: !waypoints.is_empty(),
+            start_valid: true,
+            reason: "preview_ok (offline mock)".to_owned(),
+            elapsed_ms: 0.6,
+            total_distance_m: total,
+            planner: "octoplanner3d_mock".to_owned(),
+            start,
+            ordered_indices: order.into_iter().map(|i| i as u32).collect(),
+            legs,
+            path,
+        })
+    }
+
     fn send_directed_exploration(
         &self,
         exploration_run_id: &str,
@@ -852,6 +1119,8 @@ struct CameraShmState {
 type SlamRpc = PersistentRpc<msg::RelocalizationRequest, msg::RelocalizationResponse>;
 type PlanRpc = PersistentRpc<msg::PlanRequest, msg::PlanResult>;
 type InspRpc = PersistentRpc<msg::InspectionTaskRequest, msg::InspectionTaskAck>;
+type WaypointRpc = PersistentRpc<msg::WaypointMissionRequest, msg::WaypointMissionAck>;
+type MultiPlanRpc = PersistentRpc<msg::MultiPlanRequest, msg::MultiPlanResult>;
 
 /// Live Zenoh + NavClient + Camera SHM backend sharing one Zenoh session and persistent RPCs.
 pub struct ZenohRuntimeBackend {
@@ -863,6 +1132,8 @@ pub struct ZenohRuntimeBackend {
     slam_rpc: Mutex<Option<Arc<SlamRpc>>>,
     plan_rpc: Mutex<Option<Arc<PlanRpc>>>,
     insp_rpc: Mutex<Option<Arc<InspRpc>>>,
+    wp_rpc: Mutex<Option<Arc<WaypointRpc>>>,
+    multi_plan_rpc: Mutex<Option<Arc<MultiPlanRpc>>>,
     camera_shm_name: String,
     camera_state: Mutex<CameraShmState>,
     recording_root: PathBuf,
@@ -910,6 +1181,8 @@ impl ZenohRuntimeBackend {
             slam_rpc: Mutex::new(Some(slam_rpc)),
             plan_rpc: Mutex::new(None),
             insp_rpc: Mutex::new(None),
+            wp_rpc: Mutex::new(None),
+            multi_plan_rpc: Mutex::new(None),
             camera_shm_name,
             camera_state: Mutex::new(CameraShmState::default()),
             recording_root,
@@ -950,6 +1223,42 @@ impl ZenohRuntimeBackend {
             topics::PLAN_RESULT.qos,
             "gw-plan-rpc",
             |r: &msg::PlanResult| r.request_id.as_str(),
+        )?);
+        *slot = Some(Arc::clone(&rpc));
+        Ok(rpc)
+    }
+
+    fn get_wp_rpc(&self) -> Result<Arc<WaypointRpc>, String> {
+        let mut slot = self.wp_rpc.lock();
+        if let Some(rpc) = slot.as_ref() {
+            return Ok(Arc::clone(rpc));
+        }
+        let rpc = Arc::new(PersistentRpc::open(
+            &self.session,
+            topics::NAV_WAYPOINTS_REQUEST.wire_key,
+            topics::NAV_WAYPOINTS_REQUEST.qos,
+            topics::NAV_WAYPOINTS_ACK.wire_key,
+            topics::NAV_WAYPOINTS_ACK.qos,
+            "gw-wp-rpc",
+            |r: &msg::WaypointMissionAck| r.request_id.as_str(),
+        )?);
+        *slot = Some(Arc::clone(&rpc));
+        Ok(rpc)
+    }
+
+    fn get_multi_plan_rpc(&self) -> Result<Arc<MultiPlanRpc>, String> {
+        let mut slot = self.multi_plan_rpc.lock();
+        if let Some(rpc) = slot.as_ref() {
+            return Ok(Arc::clone(rpc));
+        }
+        let rpc = Arc::new(PersistentRpc::open(
+            &self.session,
+            topics::NAV_MULTI_PLAN_REQUEST.wire_key,
+            topics::NAV_MULTI_PLAN_REQUEST.qos,
+            topics::NAV_MULTI_PLAN_RESULT.wire_key,
+            topics::NAV_MULTI_PLAN_RESULT.qos,
+            "gw-mplan-rpc",
+            |r: &msg::MultiPlanResult| r.request_id.as_str(),
         )?);
         *slot = Some(Arc::clone(&rpc));
         Ok(rpc)
@@ -1190,6 +1499,19 @@ impl RuntimeBackend for ZenohRuntimeBackend {
         req.profile_name = profile.to_owned();
         req.reason = reason.to_owned();
         let ack = self.nav.send_nav_command(req, Duration::from_secs(4))?;
+        Ok(CommandOutcome {
+            accepted: ack.accepted,
+            request_id: ack.request_id,
+            task_id: ack.task_id,
+            reason: ack.reason,
+        })
+    }
+
+    fn send_driver_damp(&self, reason: &str) -> Result<CommandOutcome, String> {
+        let mut req = msg::NavigationCommandRequest::default();
+        req.kind = enums::NavigationCommandKind::DAMP;
+        req.reason = reason.to_owned();
+        let ack = self.nav.send_nav_command(req, Duration::from_millis(800))?;
         Ok(CommandOutcome {
             accepted: ack.accepted,
             request_id: ack.request_id,
@@ -1597,6 +1919,137 @@ impl RuntimeBackend for ZenohRuntimeBackend {
         })
     }
 
+    fn send_waypoint_command(
+        &self,
+        req: &WaypointMissionCommand,
+    ) -> Result<WaypointCommandOutcome, String> {
+        let request_id = if req.request_id.trim().is_empty() {
+            make_request_id("gw-wp")
+        } else {
+            req.request_id.clone()
+        };
+        let wire_items: Vec<msg::WaypointItem> = req
+            .waypoints
+            .iter()
+            .map(|w| msg::WaypointItem {
+                id: w.id.clone(),
+                label: w.label.clone(),
+                pose: msg::Pose {
+                    position: msg::Point {
+                        x: w.x,
+                        y: w.y,
+                        z: w.z,
+                    },
+                    orientation: match w.yaw {
+                        Some(y) => quat_from_yaw(y),
+                        None => msg::Quaternion::default(),
+                    },
+                },
+                has_yaw: w.yaw.is_some(),
+                acceptance_radius_m: w.acceptance_radius_m,
+                max_speed_mps: w.max_speed_mps,
+                dwell_s: w.dwell_s,
+                pass_through: w.pass_through,
+            })
+            .collect();
+        let wire_req = msg::WaypointMissionRequest {
+            header: now_header("map"),
+            client_id: req.client_id.clone(),
+            task_id: req.task_id.clone(),
+            request_id: request_id.clone(),
+            kind: req.kind,
+            loop_mode: req.loop_mode,
+            loop_count: req.loop_count,
+            loop_interval_s: req.loop_interval_s,
+            failure_policy: req.failure_policy,
+            max_retries: req.max_retries,
+            default_speed_mps: req.default_speed_mps,
+            default_radius_m: req.default_radius_m,
+            optimize_order: req.optimize_order,
+            target_index: req.target_index,
+            reason: req.reason.clone(),
+            waypoints: wire_items,
+        };
+        let rpc = self.get_wp_rpc()?;
+        let ack = rpc
+            .call(
+                &wire_req,
+                &request_id,
+                Duration::from_secs(5),
+                Duration::from_millis(120),
+                Duration::from_millis(200),
+            )
+            .map_err(|_| "waypoint mission command timed out".to_owned())?;
+        Ok(WaypointCommandOutcome {
+            accepted: ack.accepted,
+            duplicate: ack.duplicate,
+            request_id: ack.request_id,
+            task_id: ack.task_id,
+            reason: ack.reason,
+            waypoint_count: ack.waypoint_count,
+            current_index: ack.current_index,
+        })
+    }
+
+    fn send_multi_plan_preview(
+        &self,
+        waypoints: &[[f64; 3]],
+        acceptance_radius_m: f64,
+        optimize_order: bool,
+        closed_loop: bool,
+        timeout_s: f64,
+    ) -> Result<MultiPlanPreviewOutcome, String> {
+        let request_id = make_request_id("gw-mplan");
+        let req = msg::MultiPlanRequest {
+            header: now_header("map"),
+            request_id: request_id.clone(),
+            acceptance_radius_m: acceptance_radius_m.max(0.0),
+            optimize_order,
+            closed_loop,
+            waypoints: waypoints
+                .iter()
+                .map(|p| msg::Point {
+                    x: p[0],
+                    y: p[1],
+                    z: p[2],
+                })
+                .collect(),
+        };
+        let rpc = self.get_multi_plan_rpc()?;
+        let res = rpc
+            .call(
+                &req,
+                &request_id,
+                Duration::from_secs_f64(timeout_s.clamp(0.5, 20.0)),
+                Duration::from_millis(180),
+                Duration::from_millis(200),
+            )
+            .map_err(|_| "navd multi-leg plan preview timed out".to_owned())?;
+        Ok(MultiPlanPreviewOutcome {
+            feasible: res.feasible,
+            start_valid: res.start_valid,
+            reason: res.reason,
+            elapsed_ms: res.elapsed_ms,
+            total_distance_m: res.total_distance_m,
+            planner: res.planner,
+            start: [res.start.x, res.start.y, res.start.z],
+            ordered_indices: res.ordered_indices,
+            legs: res
+                .legs
+                .into_iter()
+                .map(|l| MultiPlanLegOutcome {
+                    leg_index: l.leg_index,
+                    feasible: l.feasible,
+                    reason: l.reason,
+                    distance_m: l.distance_m,
+                    path_start_index: l.path_start_index,
+                    path_count: l.path_count,
+                })
+                .collect(),
+            path: res.path.into_iter().map(|p| [p.x, p.y, p.z]).collect(),
+        })
+    }
+
     fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.worker.lock().take() {
@@ -1605,6 +2058,8 @@ impl RuntimeBackend for ZenohRuntimeBackend {
         let _ = self.slam_rpc.lock().take();
         let _ = self.plan_rpc.lock().take();
         let _ = self.insp_rpc.lock().take();
+        let _ = self.wp_rpc.lock().take();
+        let _ = self.multi_plan_rpc.lock().take();
     }
 }
 
@@ -2256,6 +2711,12 @@ fn run_subscription_loop(
             topics::INSPECTION_TASK_EVENT.qos,
         )
         .ok();
+    let wp_status_sub = session
+        .declare_typed_subscriber::<msg::WaypointMissionStatus>(
+            topics::NAV_WAYPOINTS_STATUS.wire_key,
+            topics::NAV_WAYPOINTS_STATUS.qos,
+        )
+        .ok();
 
     let mut last_sse_emit = Instant::now();
     let mut last_joint_emit: Option<Instant> = None;
@@ -2458,6 +2919,10 @@ fn run_subscription_loop(
             .as_ref()
             .and_then(|s| s.take_latest().ok().flatten())
             .map(|(ist, _, _)| ist);
+        let wp_upd = wp_status_sub
+            .as_ref()
+            .and_then(|s| s.take_latest().ok().flatten())
+            .map(|(ws, _, _)| ws);
 
         let need_reconcile = nav_upd.is_some()
             || loc_health_upd.is_some()
@@ -2475,14 +2940,19 @@ fn run_subscription_loop(
             || global_path_upd.is_some()
             || local_path_upd.is_some()
             || map_state_upd.is_some();
-        let has_tel_any =
-            has_tel_dirty || imu_upd.is_some() || joints_upd.is_some() || insp_upd.is_some();
+        let has_tel_any = has_tel_dirty
+            || imu_upd.is_some()
+            || joints_upd.is_some()
+            || insp_upd.is_some()
+            || wp_upd.is_some();
 
         let mut nav_status_emit: Option<Value> = None;
         let mut explore_event_emits: Vec<Value> = Vec::new();
         let mut global_path_emit: Option<Value> = None;
         let mut local_path_emit: Option<Value> = None;
         let mut joint_state_emit: Option<(f64, Value)> = None;
+        let mut wp_mission_emit: Option<Value> = None;
+        let mut hw_estop_latched = false;
 
         if has_tel_any {
             any_msg = true;
@@ -2553,15 +3023,10 @@ fn run_subscription_loop(
                 }
             }
             if let Some(drv) = drv_upd {
-                tel.safety.driver_connected = drv.connected;
-                tel.safety.driver_ready = drv.ready;
-                tel.safety.motors_enabled = drv.motors_enabled;
-                tel.safety.critical_fault = drv.critical_fault;
-                tel.safety.zero_output = drv.zero_output;
-                if !drv.fsm.is_empty() {
-                    tel.safety.fsm = drv.fsm;
+                let latched = apply_driver_state_to_telemetry(&mut tel, drv, now);
+                if latched {
+                    hw_estop_latched = true;
                 }
-                tel.safety.updated_at = Some(now);
             }
             if let Some((parsed, raw_state)) = loc_health_upd {
                 if let Some(v) = parsed {
@@ -2685,8 +3150,78 @@ fn run_subscription_loop(
                 tel.inspection.reason = ist.reason;
                 tel.inspection.updated_at = Some(now);
             }
+            if let Some(ws) = wp_upd {
+                let items: Vec<WaypointDispatchItem> = ws
+                    .waypoints
+                    .into_iter()
+                    .map(|w| WaypointDispatchItem {
+                        id: w.id,
+                        label: w.label,
+                        x: w.pose.position.x,
+                        y: w.pose.position.y,
+                        z: w.pose.position.z,
+                        yaw: w.has_yaw.then(|| yaw_from_quat(&w.pose.orientation)),
+                        acceptance_radius_m: w.acceptance_radius_m,
+                        max_speed_mps: w.max_speed_mps,
+                        dwell_s: w.dwell_s,
+                        pass_through: w.pass_through,
+                    })
+                    .collect();
+                let disconnect_policy = state.current_waypoint_disconnect_policy_name();
+                let snap = WaypointMissionSnapshot {
+                    task_id: ws.task_id,
+                    state: ws.state,
+                    state_name: waypoint_state_name(ws.state).to_owned(),
+                    loop_mode: waypoint_loop_mode_name(ws.loop_mode).to_owned(),
+                    current_index: ws.current_index,
+                    waypoint_count: ws.waypoint_count,
+                    completed_waypoints: ws.completed_waypoints,
+                    skipped_waypoints: ws.skipped_waypoints,
+                    current_loop: ws.current_loop,
+                    loop_count: ws.loop_count,
+                    reverse_leg: ws.reverse_leg,
+                    returning_home: ws.returning_home,
+                    remaining_distance_m: ws.remaining_distance_m,
+                    dwell_remaining_s: ws.dwell_remaining_s,
+                    current_waypoint_id: ws.current_waypoint_id,
+                    current_waypoint_label: ws.current_waypoint_label,
+                    reason: ws.reason,
+                    disconnect_policy,
+                    waypoints: items,
+                    updated_at_s: unix_now_s(),
+                };
+                if !snap.is_active() {
+                    state.set_waypoint_disconnect_guard(None);
+                }
+                state.sync_waypoint_checkpoint_from_snapshot(&snap);
+                if has_event_subs {
+                    wp_mission_emit = Some(snap.to_json());
+                }
+                tel.nav.waypoint_mission = Some(snap);
+            }
         }
 
+        if hw_estop_latched {
+            state.yunzhuo.notify_wake();
+            state.runtime_logs.record(
+                "Hardware damping latched E-stop",
+                "warn",
+                "safety",
+                "driver reported hardware damping",
+                "driver_hw_estop",
+            );
+            let safety = state.safety_json();
+            state.emit_event("safety", safety.clone());
+            state.emit_event("estop", safety);
+            let backend = Arc::clone(&state.backend);
+            std::thread::spawn(move || {
+                let _ = backend.send_nav_simple(
+                    enums::NavigationCommandKind::ESTOP,
+                    "",
+                    "hardware_damping",
+                );
+            });
+        }
         if let Some((task_id, request_id, lifecycle, reason)) = nav_task_sync {
             state.sync_nav_task_from_nav_state(&task_id, &request_id, lifecycle, &reason);
         }
@@ -2715,6 +3250,9 @@ fn run_subscription_loop(
             state.emit_event("joint_state", payload);
             last_joint_emit = Some(Instant::now());
             last_joint_stamp_s = stamp_s;
+        }
+        if let Some(payload) = wp_mission_emit {
+            state.emit_event("waypoint_mission", payload);
         }
 
         if let Some(sub) = &map_cloud_sub {
@@ -2815,6 +3353,64 @@ fn run_subscription_loop(
         }
         thread::sleep(Duration::from_millis(idle_sleep_ms));
     }
+}
+
+/// Applies one `DriverControlState` sample into gateway live telemetry.
+/// Returns `true` when hardware damping / hardware E-stop newly latches `estop_latched`.
+pub fn apply_driver_state_to_telemetry(
+    tel: &mut crate::state::LiveTelemetry,
+    drv: msg::DriverControlState,
+    now: Instant,
+) -> bool {
+    let fsm_lower = drv.fsm.trim().to_ascii_lowercase();
+    let hw_estop = drv.connected && (drv.hw_estop_active || fsm_lower == "damping");
+
+    tel.safety.driver_connected = drv.connected;
+    tel.safety.driver_ready = drv.ready;
+    tel.safety.motors_enabled = drv.motors_enabled;
+    tel.safety.critical_fault = drv.critical_fault;
+    tel.safety.zero_output = drv.zero_output;
+    if !drv.fsm.is_empty() {
+        tel.safety.fsm = drv.fsm;
+    }
+    if !drv.owner.is_empty() {
+        tel.safety.driver_owner = drv.owner;
+    }
+    tel.safety.driver_reason = drv.reason.clone();
+    if !drv.active_profile.is_empty() {
+        tel.safety.active_profile = drv.active_profile;
+    }
+    tel.safety.max_motor_temp_c = (drv.motor_temp_valid && drv.max_motor_temp_c.is_finite())
+        .then_some(drv.max_motor_temp_c);
+    tel.safety.battery_voltage_v =
+        (drv.battery_valid && drv.battery_voltage_v.is_finite() && drv.battery_voltage_v > 0.0)
+            .then_some(drv.battery_voltage_v);
+    tel.safety.battery_soc_pct = (drv.battery_valid && drv.battery_soc_pct.is_finite())
+        .then_some(drv.battery_soc_pct);
+    tel.safety.roll_deg =
+        (drv.imu_valid && drv.roll_deg.is_finite()).then_some(drv.roll_deg);
+    tel.safety.pitch_deg =
+        (drv.imu_valid && drv.pitch_deg.is_finite()).then_some(drv.pitch_deg);
+    tel.safety.body_height_m =
+        (drv.body_height_valid && drv.body_height_m.is_finite() && drv.body_height_m > 0.0)
+            .then_some(drv.body_height_m);
+    tel.safety.body_height_active = drv.connected && drv.body_height_active;
+    tel.safety.hw_estop_active = hw_estop;
+    tel.safety.fault_recoverable = drv.fault_recoverable;
+    tel.safety.updated_at = Some(now);
+
+    if hw_estop && !tel.safety.estop_latched {
+        tel.safety.estop_latched = true;
+        tel.safety.estop_reason = if drv.reason.is_empty() {
+            "hardware_damping".to_owned()
+        } else {
+            format!("hardware_damping:{}", drv.reason)
+        };
+        tel.safety.estop_source = "driver_hw_estop".to_owned();
+        tel.safety.zero_output = true;
+        return true;
+    }
+    false
 }
 
 fn encode_raw_frame_png(frame: &ColorFrame) -> Option<Vec<u8>> {

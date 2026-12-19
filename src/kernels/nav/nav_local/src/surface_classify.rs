@@ -377,6 +377,42 @@ impl LocalSurfaceClassifier {
                 q.push_back((ix as u16, iy as u16, cidx as u32));
             }
         };
+        // Reject jittered vertical-wall skirt voxels as ground seeds: any neighbor within 2 cells
+        // carrying measured geometry strictly above legal step height (`> max_step_cells`)
+        // indicates a vertical wall face rather than an open floor or stair tread.
+        let is_wall_skirt = |ix: isize, iy: isize, cz: usize| -> bool {
+            let tall_lo = cz + max_step_cells + 1;
+            if tall_lo >= sz {
+                return false;
+            }
+            let tall_hi = (cz + headroom_cells).min(sz - 1);
+            let width = tall_hi - tall_lo + 1;
+            let tall_mask: u128 = if width >= 128 {
+                all_z_mask
+            } else {
+                (((1u128 << width) - 1) << tall_lo) & all_z_mask
+            };
+            for ny_off in -2_isize..=2 {
+                let ny = iy + ny_off;
+                if ny < 0 || ny >= sy as isize {
+                    continue;
+                }
+                let n_row = (ny as usize) * sx;
+                for nx_off in -2_isize..=2 {
+                    if nx_off == 0 && ny_off == 0 {
+                        continue;
+                    }
+                    let nx = ix + nx_off;
+                    if nx < 0 || nx >= sx as isize {
+                        continue;
+                    }
+                    if (self.meas_cols[n_row + (nx as usize)] & tall_mask) != 0 {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
         let mut best_seed: Option<(isize, usize)> = None;
 
         for dy in -seed_r..=seed_r {
@@ -395,7 +431,7 @@ impl LocalSurfaceClassifier {
                     let c = cur as usize;
                     if self.cand_reached[c] == 0 {
                         let cz = self.cand_z[c] as isize;
-                        if (cz - rz_i).abs() <= seed_tol_cells {
+                        if (cz - rz_i).abs() <= seed_tol_cells && !is_wall_skirt(ix, iy, cz as usize) {
                             let score = dx * dx + dy * dy + (cz - rz_i).abs() * 2;
                             if best_seed.is_none_or(|b| score < b.0) {
                                 best_seed = Some((score, cz as usize));
@@ -413,7 +449,8 @@ impl LocalSurfaceClassifier {
             let fb_r = ((1.20 / res).ceil() as isize).max(4);
             let mut best: Option<(isize, isize, isize, usize)> = None;
             let min_fb_z = (((rz_exp_m - 0.65) - aabb_min[2]) / res - 0.5).floor() as isize;
-            let max_fb_z = (((robot_pos[2] - 0.08) - aabb_min[2]) / res - 0.5).ceil() as isize;
+            let max_fb_z_m = (rz_exp_m + cfg.max_step_height_m).min(robot_pos[2] - 0.08);
+            let max_fb_z = ((max_fb_z_m - aabb_min[2]) / res - 0.5).floor() as isize;
             for dy in -fb_r..=fb_r {
                 let iy = ry_i + dy;
                 if iy < 0 || iy >= sy as isize {
@@ -430,7 +467,10 @@ impl LocalSurfaceClassifier {
                         let c = cur as usize;
                         if self.cand_reached[c] == 0 {
                             let cz = self.cand_z[c] as isize;
-                            if cz >= min_fb_z && cz <= max_fb_z {
+                            if cz >= min_fb_z
+                                && cz <= max_fb_z
+                                && !is_wall_skirt(ix, iy, cz as usize)
+                            {
                                 let score = dx * dx + dy * dy + (cz - rz_i).abs() * 2;
                                 if best.is_none_or(|b| score < b.0) {
                                     best = Some((score, ix, iy, c));
@@ -742,7 +782,8 @@ impl LocalSurfaceClassifier {
                 }
             }
         }
-        if bfs_reached == 0 {
+        let min_support_cells = ((0.04 / (res * res)).ceil() as usize).clamp(4, 16);
+        if bfs_reached < min_support_cells {
             support_out[..req_bytes].fill(0);
             obstacle_out[..req_bytes].fill(0);
             return false;

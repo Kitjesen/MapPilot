@@ -17,6 +17,254 @@ impl NavdRuntime {
             )
     }
 
+    pub(super) fn check_driver_motion_ready(&self, mono_s: f64) -> Result<(), &'static str> {
+        if !(self.driver_state_seen || self.has_driver_pub) {
+            return Ok(());
+        }
+        if self.last_driver_hw_estop || self.last_driver_fsm == "damping" {
+            return Err("driver_hw_estop");
+        }
+        if self.last_driver_critical_fault {
+            return Err("driver_critical_fault");
+        }
+        if self
+            .last_driver_max_motor_temp_c
+            .is_some_and(|t| t >= 78.0)
+        {
+            return Err("driver_overtemp");
+        }
+        if !self.driver_state_seen || !self.last_driver_connected {
+            return Err("driver_disconnected");
+        }
+        let max_age = self.cfg.driver_control_max_age_s.max(1.0);
+        let latest_ts = self
+            .last_driver_state_mono_s
+            .max(self.stop_evidence.driver_state_at_s);
+        if (mono_s - latest_ts) > max_age {
+            return Err("driver_disconnected");
+        }
+        if self.last_driver_owner.eq_ignore_ascii_case("yunzhuo") {
+            return Err("driver_owned_by_yunzhuo");
+        }
+        if self.last_driver_motors_enabled != Some(true) {
+            return Err("driver_motors_disabled");
+        }
+        if self.last_driver_body_height_active {
+            return Err("driver_body_height_active");
+        }
+        if !matches!(
+            self.last_driver_fsm.as_str(),
+            "standing" | "walking" | "stand" | "walk"
+        ) {
+            return Err("driver_not_standing");
+        }
+        Ok(())
+    }
+
+    pub(super) fn cancel_all_motion_tasks(
+        &mut self,
+        reason: &str,
+        now_s: f64,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
+    ) -> bool {
+        let had_active = self.active_goal.is_some()
+            || self.pending_goal.is_some()
+            || self.active_segment.is_some()
+            || self.operator.has_authority
+            || self.inspection_goal_dispatched
+            || self.inspection_exec.active()
+            || self.waypoint_mission.as_ref().is_some_and(|m| m.is_active());
+        if !had_active {
+            return false;
+        }
+        self.cancel_active_goal(reason, goal_pub);
+        self.cancel_active_segment(reason, SEGMENT_STATE_CANCELLED, seg_status_pub);
+        self.cancel_active_inspection(reason, now_s);
+        self.cancel_active_waypoint_mission(reason);
+        self.operator.clear(reason);
+        self.last_teleop_cmd = LtNavTwist::default();
+        self.last_final_cmd = LtNavTwist::default();
+        self.teleop_avoid.reset();
+        self.mppi_local.reset();
+        self.blockage_gate.reset();
+        self.proactive_replan.reset();
+        self.recovery.reset();
+        self.lost_recovery.reset();
+        self.pending_relocalize_request_id = None;
+        self.smoother.reset();
+        self.last_operator_takeover = false;
+        true
+    }
+
+    pub(super) fn check_driver_disconnect_timeout(
+        &mut self,
+        mono_s: f64,
+        now_s: f64,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
+    ) -> bool {
+        if !self.driver_state_seen {
+            return false;
+        }
+        let stale_limit = self.cfg.driver_control_max_age_s.max(1.0);
+        let elapsed_since_rx = (mono_s - self.last_driver_state_mono_s).max(0.0);
+        let disconnected_dur = if !self.last_driver_connected {
+            let since = *self.driver_disconnected_since_mono_s.get_or_insert(mono_s);
+            (mono_s - since).max(0.0)
+        } else if elapsed_since_rx > stale_limit {
+            self.last_driver_connected = false;
+            let since = *self
+                .driver_disconnected_since_mono_s
+                .get_or_insert(self.last_driver_state_mono_s);
+            (mono_s - since).max(0.0)
+        } else {
+            return false;
+        };
+        if disconnected_dur < 1.0 {
+            return false;
+        }
+        self.hold_reason = "driver_disconnected".to_owned();
+        self.cancel_all_motion_tasks("driver_disconnected", now_s, goal_pub, seg_status_pub)
+    }
+
+    pub(super) fn handle_motion_profile_state(
+        &mut self,
+        state: &msg::MotionProfileState,
+        _mono_s: f64,
+    ) {
+        if !state.active_profile.is_empty() {
+            self.last_driver_active_profile = state.active_profile.clone();
+        }
+        self.stair_profile_state = Some(state.clone());
+    }
+
+    pub(super) fn clear_stair_profile_state(&mut self) {
+        self.stair_profile_holding = false;
+        self.stair_profile_requirement = None;
+        self.stair_profile_task_id.clear();
+        self.stair_profile_req_started_mono_s = 0.0;
+        self.stair_profile_was_on_stairs = false;
+    }
+
+    pub(super) fn tick_stair_profile(
+        &mut self,
+        mono_s: f64,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        profile_req_pub: &lingtu_zenoh_bus::TypedPublisher<msg::MotionProfileRequest>,
+    ) {
+        const STAIR_PROFILE_REPUB_S: f64 = 0.20;
+        const STAIR_PROFILE_TIMEOUT_S: f64 = 12.0;
+
+        self.has_profile_sub = profile_req_pub.matched_subscribers() > 0;
+        let profile_controller_active =
+            self.has_profile_sub || self.stair_profile_state.is_some() || self.stair_profile_enforced;
+        if !profile_controller_active {
+            self.stair_profile_holding = false;
+            return;
+        }
+        if self.estop || self.control_mode != enums::NavigationControlMode::AUTONOMY {
+            self.stair_profile_holding = false;
+            return;
+        }
+        let Some((pos, _)) = self.pose else {
+            return;
+        };
+        let Some((task_id, req_opt, on_stair)) = self
+            .active_goal
+            .as_ref()
+            .filter(|g| !g.paused && !g.planning && !g.reference_path_flat.is_empty())
+            .map(|g| {
+                (
+                    g.task_id.clone(),
+                    detect_stair_profile_requirement(pos, &g.reference_path_flat),
+                    ref_route_on_stair(pos, &g.reference_path_flat),
+                )
+            })
+        else {
+            self.stair_profile_holding = false;
+            return;
+        };
+
+        let target_req: Option<&'static str> = if let Some(stair_req) = req_opt {
+            self.stair_profile_was_on_stairs = true;
+            Some(stair_req)
+        } else if self.stair_profile_was_on_stairs && !on_stair {
+            Some("restore")
+        } else {
+            None
+        };
+
+        let Some(requirement) = target_req else {
+            self.stair_profile_holding = false;
+            return;
+        };
+
+        if let Some(st) = self.stair_profile_state.as_ref() {
+            if st.task_id == task_id && st.requirement == requirement {
+                match st.phase.as_str() {
+                    "ready" => {
+                        self.stair_profile_holding = false;
+                        if requirement == "restore" {
+                            self.stair_profile_was_on_stairs = false;
+                            self.stair_profile_requirement = None;
+                        }
+                        return;
+                    }
+                    "failed" | "unsupported" => {
+                        self.stair_profile_holding = false;
+                        if requirement == "restore" {
+                            self.stair_profile_was_on_stairs = false;
+                            self.stair_profile_requirement = None;
+                            return;
+                        }
+                        let reason = if st.phase == "unsupported" {
+                            "stair_profile_unsupported"
+                        } else {
+                            "stair_profile_switch_failed"
+                        };
+                        self.fail_active_goal(reason, goal_pub);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let is_new = self.stair_profile_requirement.as_deref() != Some(requirement)
+            || self.stair_profile_task_id != task_id;
+        if is_new {
+            self.stair_profile_requirement = Some(requirement.to_owned());
+            self.stair_profile_task_id = task_id.clone();
+            self.stair_profile_req_started_mono_s = mono_s;
+            self.last_profile_req_pub_mono_s = -10.0;
+        } else if (mono_s - self.stair_profile_req_started_mono_s) >= STAIR_PROFILE_TIMEOUT_S {
+            self.stair_profile_holding = false;
+            if requirement == "restore" {
+                self.stair_profile_was_on_stairs = false;
+                self.stair_profile_requirement = None;
+            } else {
+                self.fail_active_goal("stair_profile_switch_timeout", goal_pub);
+            }
+            return;
+        }
+
+        self.stair_profile_holding = true;
+        self.hold_reason = if requirement == "restore" {
+            "stair_profile_restoring".to_owned()
+        } else {
+            "stair_profile_switching".to_owned()
+        };
+        if mono_s - self.last_profile_req_pub_mono_s >= STAIR_PROFILE_REPUB_S {
+            let _ = profile_req_pub.publish(&msg::MotionProfileRequest {
+                header: now_header("body"),
+                task_id,
+                requirement: requirement.to_owned(),
+            });
+            self.last_profile_req_pub_mono_s = mono_s;
+        }
+    }
+
     pub(super) fn live_obstacle_columns_for_plan(&self) -> Vec<[f64; 4]> {
         if self.is_grounded_posture() {
             Vec::new()
@@ -182,6 +430,11 @@ impl NavdRuntime {
                 return (false, "cloud_stale", require_loc_health);
             }
         }
+        if self.control_mode == enums::NavigationControlMode::AUTONOMY {
+            if let Err(driver_reason) = self.check_driver_motion_ready(mono_s) {
+                return (false, driver_reason, require_loc_health);
+            }
+        }
         (true, loc_reason, require_loc_health)
     }
 
@@ -325,6 +578,7 @@ impl NavdRuntime {
                     seg_status_pub,
                 );
                 self.cancel_active_inspection("posture_stop_required", now_s);
+                self.cancel_active_waypoint_mission("posture_stop_required");
                 self.operator.clear("posture_stop_required");
                 self.last_teleop_cmd = LtNavTwist::default();
                 self.last_final_cmd = LtNavTwist::default();
@@ -479,45 +733,76 @@ impl NavdRuntime {
         seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
     ) -> bool {
         self.stop_evidence.on_driver_state(ds, mono_s);
+        self.driver_state_seen = true;
+        self.last_driver_state_mono_s = mono_s;
         if !ds.connected {
-            return false;
+            self.last_driver_connected = false;
+            self.driver_disconnected_since_mono_s.get_or_insert(mono_s);
+            return self.check_driver_disconnect_timeout(mono_s, now_s, goal_pub, seg_status_pub);
         }
+        self.last_driver_connected = true;
+        self.driver_disconnected_since_mono_s = None;
+
         let fsm = ds.fsm.trim().to_ascii_lowercase();
+        let owner = ds.owner.trim().to_ascii_lowercase();
+        let yunzhuo_takeover =
+            owner == "yunzhuo" || ds.reason.eq_ignore_ascii_case("preempted_by_yunzhuo");
+        let hw_estop = ds.hw_estop_active || fsm == "damping";
+        let overtemp = ds.motor_temp_valid
+            && ds.max_motor_temp_c.is_finite()
+            && ds.max_motor_temp_c >= 78.0;
+        let body_height_active = ds.body_height_active;
         let motors_dropped = self.last_driver_motors_enabled == Some(true) && !ds.motors_enabled;
         let posture_grounded = matches!(self.last_driver_fsm.as_str(), "standing" | "walking")
-            && matches!(fsm.as_str(), "grounded" | "damping");
+            && matches!(fsm.as_str(), "grounded" | "damping" | "sitting" | "lying");
         let fault_entered = ds.critical_fault;
+
         self.last_driver_motors_enabled = Some(ds.motors_enabled);
         self.last_driver_fsm = fsm;
+        self.last_driver_owner = owner;
+        self.last_driver_critical_fault = ds.critical_fault;
+        self.last_driver_hw_estop = hw_estop;
+        self.last_driver_body_height_active = body_height_active;
+        self.last_driver_max_motor_temp_c =
+            (ds.motor_temp_valid && ds.max_motor_temp_c.is_finite())
+                .then_some(ds.max_motor_temp_c);
+        if !ds.active_profile.is_empty() {
+            self.last_driver_active_profile = ds.active_profile.clone();
+        }
 
-        if !(motors_dropped || posture_grounded || fault_entered) {
+        if hw_estop && !self.estop {
+            self.estop = true;
+            save_estop_latch(self.cfg.estop_latch_file.as_deref(), true);
+            self.hold_reason = "estop_latched".to_owned();
+        }
+
+        if !(hw_estop
+            || fault_entered
+            || overtemp
+            || yunzhuo_takeover
+            || motors_dropped
+            || posture_grounded
+            || body_height_active)
+        {
             return false;
         }
-        let reason = if fault_entered {
+        let reason = if hw_estop {
+            "driver_hw_estop"
+        } else if fault_entered {
             "driver_critical_fault"
+        } else if overtemp {
+            "driver_overtemp"
+        } else if yunzhuo_takeover {
+            "yunzhuo_takeover"
         } else if motors_dropped {
             "driver_motors_disabled"
+        } else if body_height_active {
+            "driver_body_height_active"
         } else {
             "driver_posture_grounded"
         };
-        let had_active = self.active_goal.is_some()
-            || self.pending_goal.is_some()
-            || self.active_segment.is_some()
-            || self.operator.has_authority
-            || self.inspection_goal_dispatched;
-        if !had_active {
-            return false;
-        }
-        self.cancel_active_goal(reason, goal_pub);
-        self.cancel_active_segment(reason, SEGMENT_STATE_CANCELLED, seg_status_pub);
-        self.cancel_active_inspection(reason, now_s);
-        self.operator.clear(reason);
-        self.last_teleop_cmd = LtNavTwist::default();
-        self.last_final_cmd = LtNavTwist::default();
-        self.teleop_avoid.reset();
-        self.smoother.reset();
-        self.last_operator_takeover = false;
-        true
+        let cancelled = self.cancel_all_motion_tasks(reason, now_s, goal_pub, seg_status_pub);
+        cancelled || hw_estop
     }
 
     pub(super) fn clear_local_path(
@@ -582,8 +867,6 @@ impl NavdRuntime {
         self.recovery_state = enums::NavigationRecoveryState::IDLE;
         self.hold_reason.clear();
         if let Some(g) = self.active_goal.take() {
-            self.lifecycle_state = enums::NavigationLifecycle::SUCCESS;
-            self.execution_state = enums::NavigationExecutionState::REACHED;
             self.emit_goal_status(
                 goal_pub,
                 &g.task_id,
@@ -595,6 +878,63 @@ impl NavdRuntime {
             if g.from_inspection {
                 self.inspection_goal_dispatched = false;
                 self.inspection_exec.on_goal_reached(now_s);
+            }
+            if g.from_waypoints {
+                let mono_s = self.start_instant.elapsed().as_secs_f64();
+                let terminal = g
+                    .via_milestones
+                    .last()
+                    .map(|m| m.step.clone())
+                    .or_else(|| g.chunk_steps.last().cloned());
+                let mut mission_action = lingtu_nav_rt::waypoints::MissionAction::Finished;
+                let mut still_active = false;
+                if let Some(m) = self.waypoint_mission.as_mut() {
+                    if g.via_milestones.len() > 1 {
+                        for idx in 0..(g.via_milestones.len() - 1) {
+                            if !g.via_milestones[idx].reached {
+                                let next_step = g.via_milestones.get(idx + 1).map(|m| &m.step);
+                                m.on_via_passed(&g.via_milestones[idx].step, next_step);
+                            }
+                        }
+                    }
+                    if let Some(term) = terminal {
+                        let act = m.on_terminal_reached(&term, mono_s);
+                        if let lingtu_nav_rt::waypoints::MissionAction::DispatchChunk {
+                            continue_motion,
+                        } = act
+                        {
+                            self.waypoint_pending_dispatch = Some(continue_motion);
+                        }
+                        mission_action = act;
+                    }
+                    still_active = m.is_active();
+                }
+                match mission_action {
+                    lingtu_nav_rt::waypoints::MissionAction::Finished => {
+                        self.lifecycle_state = enums::NavigationLifecycle::SUCCESS;
+                        self.execution_state = enums::NavigationExecutionState::REACHED;
+                        self.progress = 1.0;
+                    }
+                    lingtu_nav_rt::waypoints::MissionAction::Failed(reason) => {
+                        self.lifecycle_state = enums::NavigationLifecycle::FAILED;
+                        self.execution_state = enums::NavigationExecutionState::IDLE;
+                        self.failure_code = reason;
+                    }
+                    _ if still_active => {
+                        // Keep mission active during terminal waypoint dwell, loop wait, or next leg dispatch.
+                        self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
+                        self.execution_state = enums::NavigationExecutionState::IDLE;
+                    }
+                    _ => {
+                        self.lifecycle_state = enums::NavigationLifecycle::SUCCESS;
+                        self.execution_state = enums::NavigationExecutionState::REACHED;
+                    }
+                }
+                self.waypoint_status_dirty = true;
+                self.persist_waypoint_checkpoint();
+            } else {
+                self.lifecycle_state = enums::NavigationLifecycle::SUCCESS;
+                self.execution_state = enums::NavigationExecutionState::REACHED;
             }
             true
         } else {
@@ -623,6 +963,9 @@ impl NavdRuntime {
             );
         }
         self.reset_goal_executors();
+        self.lost_recovery.reset();
+        self.pending_relocalize_request_id = None;
+        self.clear_stair_profile_state();
         self.clear_global_path(None);
         self.clear_local_path(None);
         self.lifecycle_state = enums::NavigationLifecycle::CANCELLED;
@@ -638,7 +981,7 @@ impl NavdRuntime {
         goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
     ) {
         self.cancel_pending_goal(reason, goal_pub);
-        let from_insp = if let Some(g) = self.active_goal.take() {
+        let (from_insp, from_wp) = if let Some(g) = self.active_goal.take() {
             g.cancel_flag.store(true, Ordering::SeqCst);
             self.emit_goal_status(
                 goal_pub,
@@ -648,11 +991,14 @@ impl NavdRuntime {
                 enums::NavigationGoalState::FAILED,
                 reason,
             );
-            g.from_inspection
+            (g.from_inspection, g.from_waypoints)
         } else {
-            false
+            (false, false)
         };
         self.reset_goal_executors();
+        self.lost_recovery.reset();
+        self.pending_relocalize_request_id = None;
+        self.clear_stair_profile_state();
         self.clear_global_path(None);
         self.clear_local_path(None);
         self.lifecycle_state = enums::NavigationLifecycle::FAILED;
@@ -664,6 +1010,18 @@ impl NavdRuntime {
             self.inspection_goal_dispatched = false;
             self.inspection_exec
                 .on_navigation_failed(reason.as_bytes(), now_seconds());
+        }
+        if from_wp {
+            let mono_s = self.start_instant.elapsed().as_secs_f64();
+            if let Some(m) = self.waypoint_mission.as_mut() {
+                if let lingtu_nav_rt::waypoints::MissionAction::DispatchChunk {
+                    continue_motion,
+                } = m.on_leg_failed(reason, mono_s)
+                {
+                    self.waypoint_pending_dispatch = Some(continue_motion);
+                }
+            }
+            self.waypoint_status_dirty = true;
         }
     }
 
@@ -704,6 +1062,7 @@ impl NavdRuntime {
                     &dec.reason
                 };
                 self.cancel_active_goal(reason, goal_pub);
+                self.cancel_active_waypoint_mission(reason);
             }
             LT_NAV_ACTION_FAIL => {
                 self.counters.plans_failed += 1;

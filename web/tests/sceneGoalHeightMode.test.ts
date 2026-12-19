@@ -4,7 +4,7 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { sceneGoalHeight, navigationSupportHeightFromRunPlan, navigationPlanEndpoint } from '../src/services/navigationPreview.ts'
-import { appendRouteDraftPoint, EMPTY_ROUTE_DRAFT } from '../src/services/routeDraft.ts'
+import { appendAdhocRouteDraftPoint, EMPTY_ROUTE_DRAFT } from '../src/services/routeDraft.ts'
 
 const source = readFileSync(new URL('../src/components/SceneView.tsx', import.meta.url), 'utf8')
 const goalHookSource = readFileSync(new URL('../src/hooks/useGoalPreview.ts', import.meta.url), 'utf8')
@@ -125,7 +125,7 @@ test('one surface-default picking mode reaches the shared single and route scene
   assert.match(scene.getText(file), /goalPickMode=\{goalPickMode\}/)
   assert.match(
     scene.getText(file),
-    /navigationSelectionMode === 'route'\s*\?\s*\(modeCaps\.canUseRoutes && !routeDraftLocked \? handleRouteDraftPoint : undefined\)\s*:\s*\(canScenePick \? goal\.selectPendingGoal : undefined\)/,
+    /navigationSelectionMode === 'route'\s*\?\s*\(modeCaps\.canUseRoutes && \(!routeDraftLocked \|\| waypointMissionActive\) \? handleRouteDraftPoint : undefined\)\s*:\s*\(canScenePick \? goal\.selectPendingGoal : undefined\)/,
   )
 })
 
@@ -157,12 +157,13 @@ test('single and route callbacks preserve the same selected three-dimensional po
     assert.equal(editing, false, 'a normal click must not enter heading editing')
     let route = EMPTY_ROUTE_DRAFT
     const add = evaluate(routeCb.expr, {
+      waypointMissionActive: false,
       routeDraftLocked: false,
       mapOdom: { z: .42 },
       sceneGoalHeight,
       navigationSupportHeight: .435,
       routeDraftIdentity: { mapId: 'hall', contentEpoch: 1 },
-      appendRouteDraftPoint,
+      appendAdhocRouteDraftPoint,
       setRouteDraft: (update: (draft: typeof route) => typeof route) => { route = update(route) },
       setSavedDraftRoute() { },
       setRouteStartIntent() { },
@@ -192,9 +193,10 @@ test('single and route surface clicks convert to body height once and keep manua
     select(1, 2, 3.6, 'surface')
     let route = EMPTY_ROUTE_DRAFT
     const add = evaluate(routeCb.expr, {
+      waypointMissionActive: false,
       routeDraftLocked: false, routeDraftIdentity: { mapId: 'hall', contentEpoch: 1 },
       sceneGoalHeight, mapOdom: { z: .42 }, navigationSupportHeight: support,
-      appendRouteDraftPoint,
+      appendAdhocRouteDraftPoint,
       setRouteDraft: (update: (draft: typeof route) => typeof route) => { route = update(route) },
       setSavedDraftRoute() { }, setRouteStartIntent() { }, setRouteTaskError() { }, setFollowRobot() { },
       showToast: (message: string) => { warning = message },
@@ -254,9 +256,10 @@ test('route selection cannot replace a missing picked height with the robot heig
   let warnings = 0
   const routeCb = callbackWithFile('handleRouteDraftPoint')
   const add = evaluate(routeCb.expr, {
+    waypointMissionActive: false,
     routeDraftLocked: false, routeDraftIdentity: { mapId: 'hall', contentEpoch: 1 },
     sceneGoalHeight, mapOdom: { z: .42 }, navigationSupportHeight: .435,
-    appendRouteDraftPoint,
+    appendAdhocRouteDraftPoint,
     setRouteDraft: () => assert.fail('a missing picked height cannot add a route point'),
     showToast: () => { warnings++ },
   }, routeCb.ast) as (x: number, y: number, z?: number) => void

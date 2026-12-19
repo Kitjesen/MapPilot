@@ -425,6 +425,18 @@ pub const NAV_GOAL_STATUS: TopicContract = TopicContract {
     idl_type: "lingtu.dds.NavigationGoalStatus",
     qos: QosProfile::CommandAck,
 };
+pub const NAV_MULTI_PLAN_REQUEST: TopicContract = TopicContract {
+    topic: "/nav/multi_plan/request",
+    wire_key: "rt/nav/multi_plan/request",
+    idl_type: "lingtu.dds.MultiPlanRequest",
+    qos: QosProfile::CommandRequest,
+};
+pub const NAV_MULTI_PLAN_RESULT: TopicContract = TopicContract {
+    topic: "/nav/multi_plan/result",
+    wire_key: "rt/nav/multi_plan/result",
+    idl_type: "lingtu.dds.MultiPlanResult",
+    qos: QosProfile::CommandAck,
+};
 pub const NAV_STATE: TopicContract = TopicContract {
     topic: "/nav/state",
     wire_key: "rt/nav/state",
@@ -436,6 +448,24 @@ pub const NAV_WAY_POINT: TopicContract = TopicContract {
     wire_key: "rt/nav/way_point",
     idl_type: "lingtu.dds.PoseStamped",
     qos: QosProfile::ControlCommand,
+};
+pub const NAV_WAYPOINTS_ACK: TopicContract = TopicContract {
+    topic: "/nav/waypoints/ack",
+    wire_key: "rt/nav/waypoints/ack",
+    idl_type: "lingtu.dds.WaypointMissionAck",
+    qos: QosProfile::CommandAck,
+};
+pub const NAV_WAYPOINTS_REQUEST: TopicContract = TopicContract {
+    topic: "/nav/waypoints/request",
+    wire_key: "rt/nav/waypoints/request",
+    idl_type: "lingtu.dds.WaypointMissionRequest",
+    qos: QosProfile::CommandRequest,
+};
+pub const NAV_WAYPOINTS_STATUS: TopicContract = TopicContract {
+    topic: "/nav/waypoints/status",
+    wire_key: "rt/nav/waypoints/status",
+    idl_type: "lingtu.dds.WaypointMissionStatus",
+    qos: QosProfile::SystemStatus,
 };
 pub const ODOM_PRIOR: TopicContract = TopicContract {
     topic: "/slam/odom_prior",
@@ -700,8 +730,13 @@ pub const ALL_TOPICS: &[TopicContract] = &[
     NAV_COMMAND_ACK,
     NAV_COMMAND_REQUEST,
     NAV_GOAL_STATUS,
+    NAV_MULTI_PLAN_REQUEST,
+    NAV_MULTI_PLAN_RESULT,
     NAV_STATE,
     NAV_WAY_POINT,
+    NAV_WAYPOINTS_ACK,
+    NAV_WAYPOINTS_REQUEST,
+    NAV_WAYPOINTS_STATUS,
     ODOM_PRIOR,
     ODOMETRY,
     OPERATOR_MOTION_ACK,

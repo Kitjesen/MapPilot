@@ -28,12 +28,13 @@ const DEFAULT_MAX_TURNS: usize = 8;
 
 const SYSTEM_PROMPT: &str = "\
 你是灵途（LingTu）具身四足机器人导航与巡检决策大脑。\
-你可以调用工具查看机器人当前状态、地图兴趣点（POI）、下发导航目标、停止运动、开启视觉跟随、自主探索或调用摄像头视觉检查。\
+你可以调用工具查看机器人当前状态、地图兴趣点（POI）、下发单点或多点连续导航/循环巡逻/往返/返航任务、跳过阻塞点、停止运动、开启视觉跟随、自主探索或调用摄像头视觉检查。\
 规则：\
-1. 涉及具体地点名称（如厨房、门口、充电桩）时，先调用 list_pois 查询坐标，再调用 navigate_to_poi 或 navigate_to_pose。\
-2. 若急停已触发或用户要求停止，立即调用 stop_robot 并如实反馈。\
-3. 需要看清前方环境或确认物体状态时，调用 inspect_camera。\
-4. 回复简洁直白，不编造未执行的物理动作。";
+1. 涉及具体地点名称（如厨房、门口、充电桩）时，先调用 list_pois 查询坐标，再调用 navigate_to_poi、navigate_to_pose 或 navigate_waypoints。\
+2. 用户要求依次去多个地点、途经多点、循环巡逻、往返或最后返回起点时，直接调用 navigate_waypoints 一次下发完整多点任务。\
+3. 若急停已触发或用户要求停止，立即调用 stop_robot 并如实反馈。\
+4. 需要看清前方环境或确认物体状态时，调用 inspect_camera。\
+5. 回复简洁直白，不编造未执行的物理动作。";
 
 /// Native Rust robot capability boundary wired directly onto `GatewayState`.
 pub trait RobotToolExecutor: Send + Sync + 'static {
@@ -41,6 +42,15 @@ pub trait RobotToolExecutor: Send + Sync + 'static {
     fn list_pois(&self) -> Value;
     fn navigate_to_pose(&self, x: f64, y: f64, yaw: Option<f64>) -> BoxFuture<'_, Result<Value, String>>;
     fn navigate_to_poi(&self, name: &str) -> BoxFuture<'_, Result<Value, String>>;
+    fn navigate_waypoints(&self, _args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async { Err("navigate_waypoints unsupported".to_owned()) })
+    }
+    fn skip_current_waypoint(&self, _reason: &str) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async { Err("skip_current_waypoint unsupported".to_owned()) })
+    }
+    fn waypoint_mission_status(&self) -> Value {
+        json!({"active": false})
+    }
     fn stop_robot(&self, reason: &str) -> BoxFuture<'_, Result<Value, String>>;
     fn start_follow(&self, target: &str) -> BoxFuture<'_, Result<Value, String>>;
     fn stop_follow(&self, reason: &str) -> BoxFuture<'_, Result<Value, String>>;
@@ -392,6 +402,15 @@ impl RobotAgentRuntime {
                     .ok_or("missing 'name'")?;
                 self.executor.navigate_to_poi(poi_name).await
             }
+            "navigate_waypoints" => self.executor.navigate_waypoints(args.clone()).await,
+            "skip_current_waypoint" => {
+                let reason = args
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("agent skipped waypoint");
+                self.executor.skip_current_waypoint(reason).await
+            }
+            "get_waypoint_mission_status" => Ok(self.executor.waypoint_mission_status()),
             "stop_robot" => {
                 let reason = args
                     .get("reason")
@@ -541,6 +560,63 @@ fn robot_tool_definitions() -> Vec<Value> {
                     },
                     "required": ["x", "y"]
                 }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "navigate_waypoints",
+                "description": "下发多点连续导航、循环巡逻、往返折返或返航任务，支持混合指定兴趣点名称(poi)或坐标(x,y)。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "targets": {
+                            "type": "array",
+                            "description": "按顺序经过的目标列表，每项可填 poi 名称或 (x, y) 坐标",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "poi": { "type": "string" },
+                                    "x": { "type": "number" },
+                                    "y": { "type": "number" },
+                                    "z": { "type": "number" },
+                                    "yaw": { "type": "number" },
+                                    "dwell_s": { "type": "number", "description": "到点停留秒数，0 表示连续过点不刹车" },
+                                    "pass_through": { "type": "boolean" }
+                                }
+                            }
+                        },
+                        "loop_mode": {
+                            "type": "string",
+                            "enum": ["once", "loop", "ping_pong", "return_home"]
+                        },
+                        "loop_count": { "type": "integer", "description": "循环次数，0 表示无限巡逻" },
+                        "optimize_order": { "type": "boolean", "description": "是否按最短路径自动重排点序" },
+                        "failure_policy": { "type": "string", "enum": ["stop", "skip", "retry"] }
+                    },
+                    "required": ["targets"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "skip_current_waypoint",
+                "description": "在多点导航执行中跳过当前目标点，继续前往下一个点。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "reason": { "type": "string" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "get_waypoint_mission_status",
+                "description": "查询当前多点导航任务的进度、剩余距离和点位状态。",
+                "parameters": { "type": "object", "properties": {} }
             }
         }),
         json!({

@@ -764,7 +764,7 @@ pub async fn get_exploration_status(State(state): State<Arc<GatewayState>>) -> R
     let explicit_file = std::env::var("LINGTU_EXPLORE_STATUS_FILE")
         .ok()
         .is_some_and(|v| !v.trim().is_empty());
-    let snapshot = if state.backend.is_live_zenoh() || explicit_file {
+    let live_snap = if state.backend.is_live_zenoh() || explicit_file {
         let max_age_s = std::env::var("LINGTU_EXPLORE_STATUS_MAX_AGE_S")
             .ok()
             .and_then(|raw| raw.trim().parse::<f64>().ok())
@@ -780,11 +780,99 @@ pub async fn get_exploration_status(State(state): State<Arc<GatewayState>>) -> R
         None
     };
     let mode = state.mode_controller.current_status();
+    let estop_latched = state.is_estop_latched();
     let tel = state.telemetry.read();
-    json_response(
-        StatusCode::OK,
-        build_explore_status_payload(snapshot.as_ref(), &tel.exploration, &mode),
-    )
+
+    let snap_frontier_clusters = live_snap
+        .as_ref()
+        .and_then(|s| {
+            s.get("frontier_count")
+                .and_then(Value::as_u64)
+                .or_else(|| s.pointer("/planner/frontier_clusters").and_then(Value::as_u64))
+        });
+    let snap_frontier_cells = live_snap
+        .as_ref()
+        .and_then(|s| {
+            s.get("frontier_cells")
+                .and_then(Value::as_u64)
+                .or_else(|| s.pointer("/planner/frontier_cells").and_then(Value::as_u64))
+        });
+    let snap_active = live_snap
+        .as_ref()
+        .map(crate::zenoh_bridge::explore_snapshot_active);
+    let snap_ready = live_snap
+        .as_ref()
+        .and_then(|s| s.get("ready").and_then(Value::as_bool));
+    let snap_reason = live_snap
+        .as_ref()
+        .and_then(|s| s.get("reason").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let snap_state = live_snap
+        .as_ref()
+        .and_then(|s| s.get("state").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let active = tel.exploration.active || snap_active.unwrap_or(false);
+    let state_str = if tel.exploration.active || tel.exploration.state != "idle" {
+        tel.exploration.state.clone()
+    } else {
+        snap_state.unwrap_or_else(|| tel.exploration.state.clone())
+    };
+    let reason = if !tel.exploration.reason.is_empty() {
+        tel.exploration.reason.clone()
+    } else {
+        snap_reason.clone().unwrap_or_default()
+    };
+    let frontier_count = snap_frontier_clusters
+        .or(tel.exploration.frontier_count)
+        .unwrap_or(0);
+    let frontier_cells = snap_frontier_cells
+        .or(tel.exploration.frontier_cells)
+        .unwrap_or(0);
+
+    let mut blockers = tel.exploration.blockers.clone();
+    if estop_latched && !blockers.iter().any(|b| b == "estop_latched") {
+        blockers.push("estop_latched".to_owned());
+    }
+    if snap_ready == Some(false) {
+        let b = snap_reason
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| "exploration_not_ready".to_owned());
+        if !blockers.iter().any(|x| x == &b) {
+            blockers.push(b);
+        }
+    }
+    let can_start = tel
+        .exploration
+        .can_start
+        .unwrap_or(!active && blockers.is_empty());
+
+    let mut payload = build_explore_status_payload(live_snap.as_ref(), &tel.exploration, &mode);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("frontier_count".to_owned(), json!(frontier_count));
+        obj.insert("frontier_cells".to_owned(), json!(frontier_cells));
+        obj.insert("can_start".to_owned(), json!(can_start));
+        obj.insert("blockers".to_owned(), json!(blockers));
+        if active {
+            obj.insert("exploring".to_owned(), json!(true));
+            obj.insert("active".to_owned(), json!(true));
+        }
+        if !state_str.is_empty() && obj.get("state").and_then(Value::as_str).unwrap_or("") == "idle" {
+            obj.insert("state".to_owned(), json!(state_str));
+        }
+        if !reason.is_empty() && obj.get("reason").and_then(Value::as_str).unwrap_or("").is_empty() {
+            obj.insert("reason".to_owned(), json!(reason));
+        }
+        if let Some(tare) = obj.get_mut("tare").and_then(Value::as_object_mut) {
+            tare.insert("frontier_count".to_owned(), json!(frontier_count));
+            tare.insert("frontier_cells".to_owned(), json!(frontier_cells));
+        }
+    }
+    json_response(StatusCode::OK, payload)
 }
 
 fn record_nav_task(state: &GatewayState, record: NavTaskRecord) {

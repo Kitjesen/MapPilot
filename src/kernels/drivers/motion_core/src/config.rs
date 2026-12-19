@@ -28,6 +28,9 @@ impl BrainstemTlsConfig {
     }
 }
 
+pub const DEFAULT_DOSO_STAIRS_UP_PROFILE: &str = "stairs";
+pub const DEFAULT_DOSO_STAIRS_DOWN_PROFILE: &str = "stairs";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DriverConfig {
     pub robot: String,
@@ -335,6 +338,8 @@ where
         help: false,
     };
 
+    let mut stairs_up_explicit = env_nonempty("LINGTU_DRIVER_STAIRS_UP_PROFILE").is_some();
+    let mut stairs_down_explicit = env_nonempty("LINGTU_DRIVER_STAIRS_DOWN_PROFILE").is_some();
     let mut i = 0;
     while i < args.len() {
         let arg = args[i];
@@ -346,8 +351,14 @@ where
             Ok(args[*idx])
         };
         match arg {
-            "--stairs-up-profile" => cfg.stairs_up_profile = next(&mut i)?.to_string(),
-            "--stairs-down-profile" => cfg.stairs_down_profile = next(&mut i)?.to_string(),
+            "--stairs-up-profile" => {
+                cfg.stairs_up_profile = next(&mut i)?.to_string();
+                stairs_up_explicit = true;
+            }
+            "--stairs-down-profile" => {
+                cfg.stairs_down_profile = next(&mut i)?.to_string();
+                stairs_down_explicit = true;
+            }
             "--robot" => cfg.robot = next(&mut i)?.to_string(),
             "--network-interface" => cfg.network_interface = next(&mut i)?.to_string(),
             "--domain-id" => cfg.domain_id = parse_long(next(&mut i)?, "domain id")? as i32,
@@ -384,6 +395,14 @@ where
     }
 
     if !cfg.help {
+        if cfg.robot == "doso" {
+            if !stairs_up_explicit && cfg.stairs_up_profile.is_empty() {
+                cfg.stairs_up_profile = DEFAULT_DOSO_STAIRS_UP_PROFILE.to_string();
+            }
+            if !stairs_down_explicit && cfg.stairs_down_profile.is_empty() {
+                cfg.stairs_down_profile = DEFAULT_DOSO_STAIRS_DOWN_PROFILE.to_string();
+            }
+        }
         validate_config(&cfg)?;
     }
     Ok(cfg)

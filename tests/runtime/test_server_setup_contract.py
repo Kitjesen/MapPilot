@@ -190,8 +190,16 @@ elif (method, path) == ("POST", "/api/v1/goal"):
     payload = {"accepted": True}
 elif (method, path) == ("GET", "/api/v1/explore/status"):
     started = any(row.get("path") == "/api/v1/explore/start" for row in prior)
-    payload = {"available": True, "can_start": os.environ["MOCK_OUTCOME"] == "ready",
-               "backend": "mock-native-explorer", "exploring": started, "frontier_count": 1, "blockers": []}
+    ready = os.environ["MOCK_OUTCOME"] == "ready"
+    payload = {
+        "available": True,
+        "ready": ready,
+        "backend": "mock-native-explorer",
+        "state": "running" if started else "idle",
+        "exploring": started,
+        "planner": {"frontier_clusters": 1} if ready else None,
+        "reason": "" if ready else "waiting_snapshot",
+    }
 elif (method, path) == ("POST", "/api/v1/explore/start"):
     assert body == {}
     payload = {"accepted": True}

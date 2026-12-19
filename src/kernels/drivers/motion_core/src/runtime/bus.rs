@@ -397,6 +397,13 @@ impl DriverBus for ZenohDriverBus {
         zero_output: bool,
         stamp_s: f64,
     ) -> bool {
+        let tel = &state.telemetry;
+        let max_motor_temp_c = tel.max_motor_temp_c.filter(|v| v.is_finite());
+        let battery_voltage_v = tel.battery_voltage_v.filter(|v| v.is_finite());
+        let battery_soc_pct = tel.battery_soc_pct.filter(|v| v.is_finite());
+        let roll_deg = tel.roll_deg.filter(|v| v.is_finite());
+        let pitch_deg = tel.pitch_deg.filter(|v| v.is_finite());
+        let body_height_m = state.body_height_m.filter(|v| v.is_finite());
         let wire = msg::DriverControlState {
             header: fill_header(stamp_s, "body"),
             connected: state.connected,
@@ -412,6 +419,22 @@ impl DriverBus for ZenohDriverBus {
             owner: state.owner.clone(),
             owner_id: state.owner_id.clone(),
             reason: state.reason.clone(),
+            max_motor_temp_c: max_motor_temp_c.unwrap_or(0.0),
+            battery_voltage_v: battery_voltage_v.unwrap_or(0.0),
+            battery_soc_pct: battery_soc_pct.unwrap_or(0.0),
+            roll_deg: roll_deg.unwrap_or(0.0),
+            pitch_deg: pitch_deg.unwrap_or(0.0),
+            body_height_m: body_height_m.unwrap_or(0.0),
+            body_height_active: state.body_height_active,
+            hw_estop_active: tel
+                .hw_estop_active
+                .unwrap_or_else(|| state.fsm.eq_ignore_ascii_case("damping")),
+            fault_recoverable: tel.fault_recoverable.unwrap_or(!state.critical_fault),
+            motor_temp_valid: max_motor_temp_c.is_some(),
+            battery_valid: battery_voltage_v.is_some() || battery_soc_pct.is_some(),
+            imu_valid: roll_deg.is_some() && pitch_deg.is_some(),
+            body_height_valid: body_height_m.is_some(),
+            active_profile: state.active_profile.clone(),
         };
         self.control_pub.publish(&wire).is_ok()
     }

@@ -1079,7 +1079,7 @@ def test_object_no_path_retries_pose(monkeypatch):
     assert math.hypot(pose2[0] - pose1[0], pose2[1] - pose1[1]) >= 0.40
     assert len(mod._failed_approach_poses[oid]) == 1
 
-    # 2nd and 3rd failures exceed retry limit (2) -> demote target and resume search.
+    # 2nd failure on execution_grid_path_blocked also retries before exceeding limit.
     rejected_xy.append(pose2)
     mod._on_navigation_goal_status(NavigationGoalStatus(
         task_id=second_task.task_id,
@@ -1089,7 +1089,7 @@ def test_object_no_path_retries_pose(monkeypatch):
         sequence=2,
         frame_id="map",
         ts=now + 2.0,
-        reason="motion_blocked",
+        reason="execution_grid_path_blocked",
     ))
     _join()
     third_task = mod._active_goal
@@ -1104,7 +1104,7 @@ def test_object_no_path_retries_pose(monkeypatch):
         sequence=3,
         frame_id="map",
         ts=now + 3.0,
-        reason="no_path",
+        reason="motion_blocked",
     ))
     _join()
     assert mod._object_candidates[oid] == "path_blocked"

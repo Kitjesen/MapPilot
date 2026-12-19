@@ -23,6 +23,7 @@ pub const CMD_SWITCH_PROFILE: i32 = 15;
 pub const CMD_ENTER_EXTERNAL: i32 = 16;
 pub const CMD_EXIT_EXTERNAL: i32 = 17;
 pub const CMD_ENABLE_EXTERNAL: i32 = 18;
+pub const CMD_DAMP: i32 = 22;
 
 /// Physical velocity in the robot body frame (never normalized).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -178,7 +179,7 @@ impl Default for HealthState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ControlState {
     pub connected: bool,
     pub ready: bool,
@@ -193,6 +194,10 @@ pub struct ControlState {
     pub reason: String,
     pub owner: String,
     pub owner_id: String,
+    pub telemetry: HardwareTelemetry,
+    pub body_height_m: Option<f64>,
+    pub body_height_active: bool,
+    pub active_profile: String,
 }
 
 impl Default for ControlState {
@@ -211,11 +216,15 @@ impl Default for ControlState {
             reason: "not_connected".to_string(),
             owner: "none".to_string(),
             owner_id: String::new(),
+            telemetry: HardwareTelemetry::default(),
+            body_height_m: None,
+            body_height_active: false,
+            active_profile: String::new(),
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BodyResult {
     pub ok: bool,
     pub transport_ok: bool,
@@ -259,12 +268,21 @@ pub struct ProfileState {
     pub grounded: bool,
     pub requires_grounded: bool,
     pub current: String,
+    pub active_mode_id: String,
     pub available: Vec<String>,
     pub reason: String,
     pub requires_disabled: bool,
     pub motors_enabled: Option<bool>,
     pub control_free: bool,
     pub critical_fault: bool,
+}
+
+impl ProfileState {
+    pub fn matches_profile(&self, target: &str) -> bool {
+        !target.is_empty()
+            && (self.current == target
+                || (!self.active_mode_id.is_empty() && self.active_mode_id == target))
+    }
 }
 
 impl Default for ProfileState {
@@ -275,6 +293,7 @@ impl Default for ProfileState {
             grounded: false,
             requires_grounded: false,
             current: String::new(),
+            active_mode_id: String::new(),
             available: Vec::new(),
             reason: "profile_unsupported".to_string(),
             requires_disabled: false,

@@ -33,8 +33,10 @@ fn make_route() -> Route {
         map_id: b"factory".to_vec(),
         map_content_epoch: 7,
         revision: 3,
+        loop_mode: b"once".to_vec(),
         loop_count: 2,
         loop_interval_s: 0.0,
+        default_speed_mps: 0.0,
         failure_policy: FailurePolicy::Retry as i32,
         max_retries: 1,
         points: vec![
@@ -179,20 +181,25 @@ fn store_crud_legacy_and_json() {
     assert!(as_utf8(&route_list_to_json(&list))
         .contains("\"schema_version\":\"nav.inspection.route-list.v1\""));
 
-    // Legacy 9-field R line without loop_interval_s must load as 0.0.
+    // Legacy 9-field R line without loop_interval_s/loop_mode/default_speed_mps and 13-field P lines must load cleanly.
     let path = store.route_path("factory", "north_loop");
     let raw = fs::read_to_string(&path).unwrap();
     let mut lines = raw.lines();
     let header = lines.next().unwrap();
     let rline = lines.next().unwrap();
-    let rline_legacy = &rline[..rline.rfind('\t').unwrap()];
-    let rest: Vec<&str> = lines.collect();
+    let rline_legacy = rline.split('\t').take(9).collect::<Vec<_>>().join("\t");
+    let rest: Vec<String> = lines
+        .map(|l| l.split('\t').take(13).collect::<Vec<_>>().join("\t"))
+        .collect();
     let rewritten = format!("{header}\n{rline_legacy}\n{}\n", rest.join("\n"));
     fs::write(&path, rewritten).unwrap();
 
     let legacy = store.get(b"factory", b"north_loop").expect("legacy route");
     assert_eq!(legacy.loop_interval_s, 0.0);
+    assert_eq!(legacy.loop_mode, b"once");
+    assert_eq!(legacy.default_speed_mps, 0.0);
     assert_eq!(legacy.points.len(), 2);
+    assert!(!legacy.points[0].pass_through);
 
     assert!(as_utf8(&store.status_json()).contains("\"state\":\"idle\""));
     let mut st = RunStatus {
@@ -478,4 +485,46 @@ fn planning_leg_failure_records_timestamp() {
     let fail_ev = events.last().expect("failure event");
     assert_eq!(fail_ev.status.state, RunState::Failed as i32);
     assert_eq!(fail_ev.timestamp_s, 123.5);
+}
+
+#[test]
+fn route_persists_loop_mode_infinite_loop_speed_and_pass_through() {
+    let root = temp_dir("p1_02_route_persist");
+    let store = Store::new(root.clone());
+
+    let mut route = make_route();
+    route.id = b"patrol_pingpong".to_vec();
+    route.revision = 1;
+    route.loop_mode = b"ping_pong".to_vec();
+    route.loop_count = 0; // infinite loop
+    route.default_speed_mps = 0.65;
+    route.points[0].pass_through = true;
+    route.points[1].pass_through = false;
+
+    assert!(validate_route(&route).ok);
+    assert!(store.put(&route).ok);
+
+    let loaded = store.get(b"factory", b"patrol_pingpong").expect("reloaded");
+    assert_eq!(loaded.loop_mode, b"ping_pong");
+    assert_eq!(loaded.loop_count, 0);
+    assert!((loaded.default_speed_mps - 0.65).abs() < 1e-9);
+    assert!(loaded.points[0].pass_through);
+    assert!(!loaded.points[1].pass_through);
+
+    let json = as_utf8(&route_to_json(&loaded)).to_owned();
+    assert!(json.contains("\"loop_mode\":\"ping_pong\""), "json={json}");
+    assert!(json.contains("\"loop_count\":0"), "json={json}");
+    assert!(json.contains("\"default_speed_mps\":0.65"), "json={json}");
+    assert!(json.contains("\"pass_through\":true"), "json={json}");
+    assert!(json.contains("\"pass_through\":false"), "json={json}");
+
+    // Unknown loop_mode and negative/huge default_speed_mps are rejected.
+    let mut bad = route.clone();
+    bad.loop_mode = b"spiral".to_vec();
+    assert_eq!(validate_route(&bad).reason, "invalid_loop_mode");
+    let mut bad_spd = route.clone();
+    bad_spd.default_speed_mps = -0.2;
+    assert_eq!(validate_route(&bad_spd).reason, "invalid_default_speed");
+
+    let _ = fs::remove_dir_all(&root);
 }

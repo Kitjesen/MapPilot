@@ -97,6 +97,7 @@ unsafe fn to_route(input: &LingtuInspectionRoute) -> Route {
             dwell_s: p.dwell_s,
             action: cstr_bytes(p.action),
             enabled: p.enabled != 0,
+            pass_through: false,
         });
     }
     Route {
@@ -105,8 +106,10 @@ unsafe fn to_route(input: &LingtuInspectionRoute) -> Route {
         map_id: cstr_bytes(input.map_id),
         map_content_epoch: input.map_content_epoch,
         revision: input.revision,
+        loop_mode: b"once".to_vec(),
         loop_count: input.loop_count,
         loop_interval_s: input.loop_interval_s,
+        default_speed_mps: 0.0,
         failure_policy: policy,
         max_retries: input.max_retries,
         points,

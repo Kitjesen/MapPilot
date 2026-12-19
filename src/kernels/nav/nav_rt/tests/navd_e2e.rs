@@ -576,9 +576,10 @@ fn pure_rust_navd_full_stack_e2e() {
     assert_eq!(mode_out["accepted"].as_bool(), Some(true));
     wait_for_cloud_ready(&cloud_pub, &navd_status, Duration::from_secs(4));
 
-    // Drain stale messages before sending goal.
+    // Drain stale messages before sending goal, then refresh live cloud before spawning navctl.
     while let Ok(Some(_)) = goal_status_sub.take() {}
     while let Ok(Some(_)) = global_path_sub.take() {}
+    let _ = cloud_pub.publish(&build_open_floor_cloud());
 
     let goal_out = run_navctl(
         domain,
@@ -711,7 +712,7 @@ fn pure_rust_navd_full_stack_e2e() {
             }
         }
     };
-    for risk in [50, 50, 50, 51] {
+    for risk in [75, 75, 75, 76] {
         for row in exec_grid.terrain_cost.chunks_exact_mut(w as usize) {
             row[25] = risk; // x = 4.0..4.2 m, between the robot and its target
         }
@@ -1050,10 +1051,12 @@ fn navd_swarm_safety_and_state_e2e() {
         map_id: b"test_map".to_vec(),
         map_content_epoch: 1,
         revision: 1,
+        loop_mode: b"once".to_vec(),
         loop_count: 1,
         failure_policy: FailurePolicy::Stop as i32,
         max_retries: 0,
         loop_interval_s: 0.0,
+        default_speed_mps: 0.0,
         points: vec![
             InspPoint {
                 id: b"p1".to_vec(),
@@ -1068,6 +1071,7 @@ fn navd_swarm_safety_and_state_e2e() {
                 dwell_s: 0.0,
                 enabled: true,
                 action: b"none".to_vec(),
+                pass_through: false,
             },
             InspPoint {
                 id: b"p2".to_vec(),
@@ -1082,6 +1086,7 @@ fn navd_swarm_safety_and_state_e2e() {
                 dwell_s: 0.0,
                 enabled: true,
                 action: b"none".to_vec(),
+                pass_through: false,
             },
         ],
     };
@@ -1524,6 +1529,7 @@ fn navd_swarm_safety_and_state_e2e() {
                 ready: true,
                 connected: true,
                 motors_enabled: true,
+                fsm: "standing".into(),
                 zero_output: true,
                 accepted_sequence: seq,
                 ..Default::default()
@@ -1573,15 +1579,27 @@ fn navd_swarm_safety_and_state_e2e() {
     assert_eq!(st_lost["input_gate"]["reason"], "localization_unhealthy");
 
     // Restore TRACKING, inject obstacle cloud + active goal, then trigger 1.5m TF jump (P1 #21).
-    for _ in 0..4 {
+    let obs_dl = Instant::now() + Duration::from_secs(3);
+    let mut drv_seq = 11u64;
+    let st_obs = loop {
         pub_tf(0.0);
         odom.header = now_header("odom");
         odom_pub.publish(&odom).unwrap();
         pub_health("TRACKING");
+        pub_drv(drv_seq);
+        drv_seq += 1;
         cloud_pub.publish(&build_wall_cloud(1.5)).unwrap();
         thread::sleep(Duration::from_millis(50));
-    }
-    let st_obs = read_status();
+        let st = read_status();
+        if st["local_map_occupied_cells"].as_u64().unwrap_or(0) > 0
+            && st["navigation_ready"].as_bool() == Some(true)
+        {
+            break st;
+        }
+        if Instant::now() >= obs_dl {
+            break st;
+        }
+    };
     assert!(
         st_obs["local_map_occupied_cells"].as_u64().unwrap_or(0) > 0,
         "expected obstacles before TF jump: {st_obs}"
@@ -1628,11 +1646,12 @@ fn navd_swarm_safety_and_state_e2e() {
     );
 
     // P0 #4: Start inspection route, then STOP cancels active InspectionExecutor & emits Cancelled event.
-    for _ in 0..3 {
+    for i in 0..3u64 {
         pub_tf(1.5);
         odom.header = now_header("odom");
         odom_pub.publish(&odom).unwrap();
         pub_health("TRACKING");
+        pub_drv(drv_seq + i);
         thread::sleep(Duration::from_millis(40));
     }
     insp_req_pub

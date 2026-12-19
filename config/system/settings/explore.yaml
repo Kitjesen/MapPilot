@@ -80,3 +80,6 @@ explore:
   max_route_targets: 32
   known_map_require_line_of_sight: true
   return_home: true
+  surface_risk_limit: 68
+  surface_max_step_m: 0.28
+  same_floor_first: true

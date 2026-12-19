@@ -132,6 +132,7 @@ pub async fn post_lease(
             }
             *lease_guard = None;
             drop(lease_guard);
+            state.note_lease_released(&holder);
             let payload = json!({
                 "ok": true,
                 "status": "released",
@@ -170,6 +171,7 @@ pub async fn post_lease(
                 ttl_ms,
             });
             drop(lease_guard);
+            state.touch_waypoint_heartbeat(Some(&holder));
             let payload = json!({
                 "ok": true,
                 "status": "renewed",
@@ -205,6 +207,7 @@ pub async fn post_lease(
                 ttl_ms,
             });
             drop(lease_guard);
+            state.touch_waypoint_heartbeat(Some(&holder));
             let status_label = if action == "takeover" {
                 "taken_over"
             } else {

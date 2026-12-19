@@ -68,6 +68,7 @@ const INITIAL_STATE: SSEState = {
   session: null,
   mode: null,
   navigationStatus: null,
+  waypointMission: null,
   inspectionTaskEvent: null,
   lease: null,
   commandAck: null,
@@ -501,6 +502,9 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
       const prevNav = base.navigationStatus
       const nextNav = latestNavigationStatus(prevNav, pending.navigationStatus)
       patch.navigationStatus = nextNav
+      if (nextNav && 'waypoint_mission' in nextNav) {
+        patch.waypointMission = nextNav.waypoint_mission ?? null
+      }
       if (navClearsGlobalPath(prevNav, nextNav)) {
         patch.globalPath = null
       }
@@ -710,6 +714,11 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
             mode: nextMode,
             navigationStatus: nextNav,
             exploring: modeChanged ? null : snapshotExploring(statePayload?.exploration) ?? base.exploring,
+            waypointMission: modeChanged
+              ? null
+              : nextNav && 'waypoint_mission' in nextNav
+                ? (nextNav.waypoint_mission ?? null)
+                : base.waypointMission,
             visualServoStatus: statePayload?.visual_servo ?? base.visualServoStatus,
             robotStatus: statePayload?.robot_status ?? base.robotStatus,
             robotModel: typeof statePayload?.robot_model === 'string' && statePayload.robot_model.trim()
@@ -1190,6 +1199,9 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
                   ? snapshot.navigation
                   : latestNavigationStatus(prevNav, snapshot.navigation)
                 patch.navigationStatus = nextNav
+                if (nextNav && 'waypoint_mission' in nextNav) {
+                  patch.waypointMission = nextNav.waypoint_mission ?? null
+                }
                 if (navClearsGlobalPath(prevNav, nextNav)) {
                   patch.globalPath = null
                 }
@@ -1223,6 +1235,9 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
               const prevNav = curState.navigationStatus
               const nextNav = latestNavigationStatus(prevNav, (evt.data ?? evt) as never)
               patch.navigationStatus = nextNav
+              if (nextNav && 'waypoint_mission' in nextNav) {
+                patch.waypointMission = nextNav.waypoint_mission ?? null
+              }
               if (navClearsGlobalPath(prevNav, nextNav)) {
                 patch.globalPath = null
               }
@@ -1231,6 +1246,9 @@ export function useSSE(url: string = '/api/v1/events', enabled = true) {
               lastNavStatusRef.current = nextNav
               break
             }
+            case 'waypoint_mission':
+              patch.waypointMission = (evt.data ?? evt) as never
+              break
             case 'inspection_task_event':
               patch.inspectionTaskEvent = (isRecord(evt.data) ? { ...event, ...evt.data } : event) as never
               break

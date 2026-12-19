@@ -117,6 +117,7 @@ module NavigationCommandKind {
   const long SELECT_PLANNER = 19;
   const long CONFIGURE_MODE = 20;
   const long PREWARM_MAP = 21;
+  const long DAMP = 22;
 };
 
 module OperatorMotionAction {
@@ -160,6 +161,41 @@ module SensorControlKind {
   const long SET_NOISE_ENABLED = 5;
   const long SET_RECORDING = 6;
   const long SET_GIMBAL = 7;
+};
+
+module WaypointCommandKind {
+  const long START = 1;
+  const long APPEND = 2;
+  const long SKIP_CURRENT = 3;
+  const long JUMP_TO = 4;
+  const long PAUSE = 5;
+  const long RESUME = 6;
+  const long CANCEL = 7;
+};
+
+module WaypointLoopMode {
+  const long ONCE = 0;
+  const long LOOP = 1;
+  const long PING_PONG = 2;
+  const long RETURN_HOME = 3;
+};
+
+module WaypointFailurePolicy {
+  const long STOP = 0;
+  const long SKIP = 1;
+  const long RETRY = 2;
+};
+
+module WaypointMissionState {
+  const long IDLE = 0;
+  const long PLANNING = 1;
+  const long EXECUTING = 2;
+  const long DWELLING = 3;
+  const long PAUSED = 4;
+  const long WAITING_NEXT_LOOP = 5;
+  const long SUCCEEDED = 6;
+  const long FAILED = 7;
+  const long CANCELLED = 8;
 };
 @final
 struct Time {
@@ -486,6 +522,20 @@ struct DriverControlState {
   string owner;
   string owner_id;
   string reason;
+  double max_motor_temp_c;
+  double battery_voltage_v;
+  double battery_soc_pct;
+  double roll_deg;
+  double pitch_deg;
+  double body_height_m;
+  boolean body_height_active;
+  boolean hw_estop_active;
+  boolean fault_recoverable;
+  boolean motor_temp_valid;
+  boolean battery_valid;
+  boolean imu_valid;
+  boolean body_height_valid;
+  string active_profile;
 };
 @final
 struct MotionProfileRequest {
@@ -1090,6 +1140,102 @@ struct NavigationState {
   string hold_reason;
   string failure_code;
   boolean physical_settled;
+};
+@final
+struct WaypointItem {
+  string id;
+  string label;
+  Pose pose;
+  boolean has_yaw;
+  double acceptance_radius_m;
+  double max_speed_mps;
+  double dwell_s;
+  boolean pass_through;
+};
+@final
+struct WaypointMissionRequest {
+  Header header;
+  string client_id;
+  string task_id;
+  string request_id;
+  long kind;
+  long loop_mode;
+  unsigned long loop_count;
+  double loop_interval_s;
+  long failure_policy;
+  unsigned long max_retries;
+  double default_speed_mps;
+  double default_radius_m;
+  boolean optimize_order;
+  unsigned long target_index;
+  string reason;
+  sequence<WaypointItem, 128> waypoints;
+};
+@final
+struct WaypointMissionAck {
+  Header header;
+  string task_id;
+  string request_id;
+  long kind;
+  boolean accepted;
+  boolean duplicate;
+  string reason;
+  unsigned long waypoint_count;
+  unsigned long current_index;
+};
+@final
+struct WaypointMissionStatus {
+  Header header;
+  string task_id;
+  long state;
+  long loop_mode;
+  unsigned long current_index;
+  unsigned long waypoint_count;
+  unsigned long completed_waypoints;
+  unsigned long skipped_waypoints;
+  unsigned long current_loop;
+  unsigned long loop_count;
+  boolean reverse_leg;
+  boolean returning_home;
+  double remaining_distance_m;
+  double dwell_remaining_s;
+  string current_waypoint_id;
+  string current_waypoint_label;
+  string reason;
+  sequence<WaypointItem, 128> waypoints;
+};
+@final
+struct MultiPlanRequest {
+  Header header;
+  string request_id;
+  double acceptance_radius_m;
+  boolean optimize_order;
+  boolean closed_loop;
+  sequence<Point, 128> waypoints;
+};
+@final
+struct MultiPlanLeg {
+  unsigned long leg_index;
+  boolean feasible;
+  string reason;
+  double distance_m;
+  unsigned long path_start_index;
+  unsigned long path_count;
+};
+@final
+struct MultiPlanResult {
+  Header header;
+  string request_id;
+  boolean feasible;
+  boolean start_valid;
+  string reason;
+  double elapsed_ms;
+  double total_distance_m;
+  string planner;
+  Point start;
+  sequence<unsigned long, 128> ordered_indices;
+  sequence<MultiPlanLeg, 128> legs;
+  sequence<Point> path;
 };
 @final
 struct ExplorationCommandRequest {

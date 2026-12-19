@@ -10,7 +10,8 @@ use axum::extract::{Path as AxumPath, Request, State};
 use axum::response::Response;
 use http::{header, HeaderMap, HeaderValue, StatusCode};
 use lingtu_inspection_core_rs::{
-    atomic_publish_file, route_to_json, FailurePolicy, Point, Route, RunState, Store,
+    atomic_publish_file, normalize_loop_mode, route_to_json, FailurePolicy, Point, Route, RunState,
+    Store, MAX_DEFAULT_SPEED_MPS,
 };
 use lingtu_zenoh_bus::generated::enums;
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,8 @@ pub struct RoutePointInput {
     pub action: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default, alias = "passThrough")]
+    pub pass_through: bool,
 }
 
 fn default_frame_map() -> String {
@@ -58,6 +61,9 @@ fn default_true() -> bool {
 }
 fn default_loop_count() -> u32 {
     1
+}
+fn default_loop_mode() -> String {
+    "once".to_owned()
 }
 fn default_failure_policy() -> String {
     "stop".to_owned()
@@ -81,10 +87,14 @@ pub struct InspectionRouteInput {
     pub map_content_epoch: i64,
     #[serde(default)]
     pub revision: u64,
+    #[serde(default = "default_loop_mode", alias = "loopMode")]
+    pub loop_mode: String,
     #[serde(default = "default_loop_count")]
     pub loop_count: u32,
     #[serde(default)]
     pub loop_interval_s: f64,
+    #[serde(default, alias = "defaultSpeedMps", alias = "max_speed_mps")]
+    pub default_speed_mps: Option<f64>,
     #[serde(default = "default_failure_policy")]
     pub failure_policy: String,
     #[serde(default)]
@@ -197,8 +207,15 @@ fn resolve_active_map_blocking(hint: Option<String>, maps_dir: &Path) -> Option<
 }
 
 fn resolve_map_content_epoch_blocking(maps_dir: &Path, map_id: &str) -> i64 {
-    let meta_path = maps_dir.join(map_id).join("metadata.json");
-    fs::read_to_string(meta_path)
+    let map_dir = maps_dir.join(map_id);
+    if let Some(ep) = fs::read_to_string(map_dir.join(".content_epoch"))
+        .ok()
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .filter(|&e| e > 0)
+    {
+        return ep;
+    }
+    fs::read_to_string(map_dir.join("metadata.json"))
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .and_then(|v| v.get("content_epoch").and_then(Value::as_i64))
@@ -659,8 +676,28 @@ async fn upsert_route_inner(
             dwell_s: pt.dwell_s,
             action: pt.action.trim().as_bytes().to_vec(),
             enabled: pt.enabled,
+            pass_through: pt.pass_through,
         });
     }
+
+    let Some(canonical_loop_mode) = normalize_loop_mode(input.loop_mode.trim().as_bytes()) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "inspection_route_invalid",
+            "loop_mode must be one of once, loop, ping_pong, return_home",
+        );
+    };
+    let default_speed_mps = match input.default_speed_mps {
+        Some(v) if !v.is_finite() || v < 0.0 || v > MAX_DEFAULT_SPEED_MPS => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "inspection_route_invalid",
+                "default_speed_mps must be finite and in [0.0, 5.0]",
+            );
+        }
+        Some(v) => v,
+        None => 0.0,
+    };
 
     let name = if input.name.trim().is_empty() {
         route_id.clone()
@@ -673,6 +710,7 @@ async fn upsert_route_inner(
     let dir = state.config.inspection_dir.clone();
     let req_rev = input.revision;
     let req_map_epoch = input.map_content_epoch;
+    let loop_mode_bytes = canonical_loop_mode.to_vec();
     let loop_count = input.loop_count;
     let loop_interval_s = input.loop_interval_s;
     let max_retries = input.max_retries;
@@ -708,8 +746,10 @@ async fn upsert_route_inner(
             map_id: map_id.as_bytes().to_vec(),
             map_content_epoch: map_epoch,
             revision,
+            loop_mode: loop_mode_bytes,
             loop_count,
             loop_interval_s,
+            default_speed_mps,
             failure_policy: policy,
             max_retries,
             points,

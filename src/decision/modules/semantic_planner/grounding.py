@@ -2200,6 +2200,17 @@ class _GroundingMixin:
                     or plan.get("frame_id") != SEMANTIC_PLANNER_MAP_FRAME_ID
                     or not plan.get("path")
                 ):
+                    logger.warning(
+                        "Native semantic preview rejected (%.2f, %.2f, %.2f): feasible=%s start_valid=%s frame=%s reason=%s pts=%d",
+                        coordinates[0],
+                        coordinates[1],
+                        coordinates[2],
+                        plan.get("feasible"),
+                        plan.get("start_valid"),
+                        plan.get("frame_id"),
+                        plan.get("reason"),
+                        len(plan.get("path") or ()),
+                    )
                     search.rejected.append(coordinates)
                     if candidate.get("snapshot_id"):
                         self._scene_memory.record_action(

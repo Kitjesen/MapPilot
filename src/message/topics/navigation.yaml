@@ -511,3 +511,68 @@ topics:
       port: waypoint
       direction: in
       boundary: endpoint
+  nav_waypoints_request:
+    topic: /nav/waypoints/request
+    transport: dds
+    dds_topic: rt/nav/waypoints/request
+    message_type: lingtu.dds.WaypointMissionRequest
+    qos_profile: CommandRequest
+    cpp_name: kNavWaypointsRequest
+    native_contract: true
+    role: native_waypoint_mission_request
+    frame: map
+    producer: native_navigation_command_client
+    consumers:
+    - native_nav_runtime
+  nav_waypoints_ack:
+    topic: /nav/waypoints/ack
+    transport: dds
+    dds_topic: rt/nav/waypoints/ack
+    message_type: lingtu.dds.WaypointMissionAck
+    qos_profile: CommandAck
+    cpp_name: kNavWaypointsAck
+    native_contract: true
+    role: native_waypoint_mission_ack
+    frame: none
+    producer: native_nav_runtime
+    consumers:
+    - persistent_cpp_navigation_client
+  nav_waypoints_status:
+    topic: /nav/waypoints/status
+    transport: dds
+    dds_topic: rt/nav/waypoints/status
+    message_type: lingtu.dds.WaypointMissionStatus
+    qos_profile: SystemStatus
+    cpp_name: kNavWaypointsStatus
+    native_contract: true
+    role: native_waypoint_mission_status
+    frame: map
+    producer: native_nav_runtime
+    consumers:
+    - host_bus
+  nav_multi_plan_request:
+    topic: /nav/multi_plan/request
+    transport: dds
+    dds_topic: rt/nav/multi_plan/request
+    message_type: lingtu.dds.MultiPlanRequest
+    qos_profile: CommandRequest
+    cpp_name: kNavMultiPlanRequest
+    native_contract: true
+    role: native_multi_plan_request
+    frame: map
+    producer: native_navigation_command_client
+    consumers:
+    - native_nav_runtime
+  nav_multi_plan_result:
+    topic: /nav/multi_plan/result
+    transport: dds
+    dds_topic: rt/nav/multi_plan/result
+    message_type: lingtu.dds.MultiPlanResult
+    qos_profile: CommandAck
+    cpp_name: kNavMultiPlanResult
+    native_contract: true
+    role: native_multi_plan_result
+    frame: map
+    producer: native_nav_runtime
+    consumers:
+    - persistent_cpp_navigation_client

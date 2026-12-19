@@ -342,7 +342,7 @@ impl ProfileSwitch {
                 return;
             }
             if self.status.requested_profile.is_empty()
-                || (self.status.requested_profile != observed.current
+                || (!observed.matches_profile(&self.status.requested_profile)
                     && !observed
                         .available
                         .iter()
@@ -360,7 +360,7 @@ impl ProfileSwitch {
             if self.previous_profile.is_empty() && self.status.requirement != "restore" {
                 self.previous_profile = observed.current.clone();
             }
-        let next_inspect = if observed.current == self.status.requested_profile {
+            let next_inspect = if observed.matches_profile(&self.status.requested_profile) {
                 if observed.requires_disabled && !self.initial_motors_enabled.unwrap_or(false) {
                     ProfileStage::Enable
                 } else {
@@ -514,7 +514,7 @@ impl ProfileSwitch {
 
         if self.stage == ProfileStage::Switch {
             self.status.phase = "switching".to_string();
-            if observed.current == self.status.requested_profile {
+            if observed.matches_profile(&self.status.requested_profile) {
                 let next_sw = if observed.requires_disabled {
                     ProfileStage::Enable
                 } else {
@@ -555,7 +555,7 @@ impl ProfileSwitch {
 
         if self.stage == ProfileStage::Confirm {
             self.status.phase = "switching".to_string();
-            if observed.current != self.status.requested_profile {
+            if !observed.matches_profile(&self.status.requested_profile) {
                 self.fail("profile_readback_mismatch".to_string());
                 return;
             }
@@ -574,7 +574,7 @@ impl ProfileSwitch {
                 self.enter_stage(ProfileStage::AwaitEnable, now_ns);
                 return;
             }
-            if observed.current != self.status.requested_profile
+            if !observed.matches_profile(&self.status.requested_profile)
                 || !observed.control_free
                 || (observed.requires_grounded && !observed.grounded)
                 || observed.motors_enabled != Some(false)
@@ -602,7 +602,7 @@ impl ProfileSwitch {
         }
 
         if self.stage == ProfileStage::ConfirmEnabled {
-            if observed.current != self.status.requested_profile
+            if !observed.matches_profile(&self.status.requested_profile)
                 || observed.motors_enabled != Some(true)
                 || !observed.control_free
             {
@@ -614,7 +614,7 @@ impl ProfileSwitch {
 
         if self.stage == ProfileStage::Stand {
             self.status.phase = "standing".to_string();
-            if observed.current != self.status.requested_profile {
+            if !observed.matches_profile(&self.status.requested_profile) {
                 self.fail("profile_readback_mismatch".to_string());
                 return;
             }
@@ -662,7 +662,7 @@ impl ProfileSwitch {
         }
 
         if self.stage == ProfileStage::Ready {
-            if observed.current != self.status.requested_profile {
+            if !observed.matches_profile(&self.status.requested_profile) {
                 self.fail("profile_changed".to_string());
                 return;
             }

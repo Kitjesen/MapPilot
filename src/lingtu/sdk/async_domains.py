@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from lingtu.sdk.client import (
     CommandResult,
@@ -46,6 +46,57 @@ class AsyncNavigationClient:
         return await asyncio.to_thread(self._client.navigation.go_to_click, x, y, yaw, z=z, task_id=task_id, request_id=request_id,
             acceptance_radius_m=acceptance_radius_m, max_speed_mps=max_speed_mps,
             client_id=client_id)
+
+    async def go_waypoints(self, waypoints: Iterable[Any], **kwargs: Any) -> CommandResult:
+        """Navigate continuously through multiple waypoints."""
+        return await asyncio.to_thread(self._client.navigation.go_waypoints, list(waypoints), **kwargs)
+
+    async def patrol(self, waypoints: Iterable[Any], **kwargs: Any) -> CommandResult:
+        """Start a repeating patrol mission."""
+        return await asyncio.to_thread(self._client.navigation.patrol, list(waypoints), **kwargs)
+
+    async def waypoints_status(self) -> dict[str, Any]:
+        """Return active waypoint mission status."""
+        return await asyncio.to_thread(self._client.navigation.waypoints_status)
+
+    async def append_waypoints(self, waypoints: Iterable[Any], **kwargs: Any) -> CommandResult:
+        """Append waypoints onto the active mission."""
+        return await asyncio.to_thread(self._client.navigation.append_waypoints, list(waypoints), **kwargs)
+
+    async def skip_waypoint(self, reason: str = "client_skip", **kwargs: Any) -> CommandResult:
+        """Skip the current waypoint."""
+        return await asyncio.to_thread(self._client.navigation.skip_waypoint, reason, **kwargs)
+
+    async def jump_to_waypoint(self, target_index: int, reason: str = "client_jump", **kwargs: Any) -> CommandResult:
+        """Jump to target_index in the active waypoint mission."""
+        return await asyncio.to_thread(self._client.navigation.jump_to_waypoint, target_index, reason, **kwargs)
+
+    async def pause_waypoints(self, reason: str = "client_pause", **kwargs: Any) -> CommandResult:
+        """Pause the active waypoint mission."""
+        return await asyncio.to_thread(self._client.navigation.pause_waypoints, reason, **kwargs)
+
+    async def resume_waypoints(self, reason: str = "client_resume", **kwargs: Any) -> CommandResult:
+        """Resume a paused waypoint mission."""
+        return await asyncio.to_thread(self._client.navigation.resume_waypoints, reason, **kwargs)
+
+    async def cancel_waypoints(self, reason: str = "client_cancel", **kwargs: Any) -> CommandResult:
+        """Cancel the active waypoint mission."""
+        return await asyncio.to_thread(self._client.navigation.cancel_waypoints, reason, **kwargs)
+
+    async def preview_route(self, waypoints: Iterable[Any], **kwargs: Any) -> dict[str, Any]:
+        """Preview a stitched multi-leg 3D route."""
+        return await asyncio.to_thread(self._client.navigation.preview_route, list(waypoints), **kwargs)
+
+    async def wait_for_waypoints(
+        self, task_id: str | None = None, *, timeout: float = 300.0, poll_interval: float = 0.5,
+    ) -> dict[str, Any]:
+        """Wait until the active waypoint mission finishes."""
+        return await asyncio.to_thread(
+            self._client.navigation.wait_for_waypoints,
+            task_id,
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
 
     async def select_planner(
         self, name: str, *, request_id: str | None = None, client_id: str = "sdk",

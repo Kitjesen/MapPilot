@@ -17,8 +17,9 @@ pub use keypose_graph::{
 };
 pub use surface3d::{
     align_stair_pose, analyze_surfaces_3d, build_surface_columns, filter_same_floor_first,
-    has_surface_los, LtExplorePose3D, SurfaceAnalysis3D, SurfaceCluster3D, SurfaceNode3D,
-    SAME_FLOOR_DZ_M, SURFACE_FLAG_FRONTIER, SURFACE_FLAG_STAIR,
+    for_each_surface_neighbor, has_diagonal_support, has_surface_los, plan_surface_path_3d,
+    surface_path_clear_3d, LtExplorePose3D, SurfaceAnalysis3D, SurfaceCluster3D, SurfaceNode3D,
+    DEFAULT_SURFACE_MAX_STEP_M, SAME_FLOOR_DZ_M, SURFACE_FLAG_FRONTIER, SURFACE_FLAG_STAIR,
 };
 pub use tare_policy::{
     max_3d_segment_path_m, DirectedTarget, ExploreDecision, ExploreDiagnostics, ExploreInput,
@@ -3424,5 +3425,215 @@ mod tests {
                 assert_eq!(d_blk.reason, "return_route_blocked");
             }
         }
+    }
+
+    // Stacked floors share XY without cross-floor edges; 16x28 cm stairs connect cleanly;
+    // missing or vertically separated side cells block diagonal corner cutting in both APIs.
+    #[test]
+    fn surface_3d_shared_rules_parity() {
+        let w = 6;
+        let h = 4;
+        let cells = make_cells(w, h, CELL_FREE);
+        let grid = GridView {
+            width: w,
+            height: h,
+            resolution: 0.28,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            cells: &cells,
+        };
+
+        // 1. Stacked floors at z=0.0 and z=2.5 (no stairs): unreachable in both Dijkstra and A*.
+        let mut stacked = Vec::new();
+        for r in 0..2 {
+            for c in 0..4 {
+                stacked.push(SurfaceNode3D { row: r, col: c, z_m: 0.0, terrain_cost: 0, flags: 0 });
+                stacked.push(SurfaceNode3D { row: r, col: c, z_m: 2.5, terrain_cost: 0, flags: 0 });
+            }
+        }
+        let s_cols = build_surface_columns(&stacked, w, h);
+        let start = cell_to_world(&grid, 0, 0);
+        let goal = cell_to_world(&grid, 0, 3);
+        let s_res = analyze_surfaces_3d(
+            &stacked,
+            &s_cols,
+            &grid,
+            LtExplorePose3D { x: start.0, y: start.1, z: 0.44, yaw: 0.0 },
+            68,
+            DEFAULT_SURFACE_MAX_STEP_M,
+            1,
+        );
+        assert!(s_res.valid);
+        assert_eq!(s_res.reachable_nodes, 8);
+        assert!(
+            stacked
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.z_m > 1.0)
+                .all(|(i, _)| s_res.travel_m[i].is_infinite())
+        );
+        let same_floor = plan_surface_path_3d(
+            &stacked,
+            &s_cols,
+            &grid,
+            [start.0, start.1, 0.44],
+            [goal.0, goal.1, 0.44],
+            68,
+            DEFAULT_SURFACE_MAX_STEP_M,
+            5.0,
+        )
+        .unwrap();
+        assert!(same_floor.iter().all(|p| (p[2] - 0.44).abs() < 1e-6));
+        assert!(surface_path_clear_3d(
+            &stacked,
+            &s_cols,
+            &grid,
+            [start.0, start.1, 0.44],
+            &same_floor[1..],
+            68,
+            DEFAULT_SURFACE_MAX_STEP_M,
+        ));
+        assert_eq!(
+            plan_surface_path_3d(
+                &stacked,
+                &s_cols,
+                &grid,
+                [start.0, start.1, 0.44],
+                [goal.0, goal.1, 2.94],
+                68,
+                DEFAULT_SURFACE_MAX_STEP_M,
+                5.0,
+            )
+            .unwrap_err(),
+            "segment_no_path"
+        );
+        assert!(!surface_path_clear_3d(
+            &stacked,
+            &s_cols,
+            &grid,
+            [start.0, start.1, 0.44],
+            &[[goal.0, goal.1, 2.94]],
+            68,
+            DEFAULT_SURFACE_MAX_STEP_M,
+        ));
+
+        // 2. 16 cm riser x 28 cm tread staircase: climbs cleanly and preserves z_lift = 0.44 m.
+        let mut stair = Vec::new();
+        for c in 0..6 {
+            stair.push(SurfaceNode3D {
+                row: 1,
+                col: c,
+                z_m: c as f32 * 0.16,
+                terrain_cost: 10,
+                flags: SURFACE_FLAG_STAIR,
+            });
+        }
+        let st_cols = build_surface_columns(&stair, w, h);
+        let st0 = cell_to_world(&grid, 1, 0);
+        let st5 = cell_to_world(&grid, 1, 5);
+        let st_res = analyze_surfaces_3d(
+            &stair,
+            &st_cols,
+            &grid,
+            LtExplorePose3D { x: st0.0, y: st0.1, z: 0.44, yaw: 0.0 },
+            68,
+            DEFAULT_SURFACE_MAX_STEP_M,
+            1,
+        );
+        assert_eq!(st_res.reachable_nodes, 6);
+        let st_path = plan_surface_path_3d(
+            &stair,
+            &st_cols,
+            &grid,
+            [st0.0, st0.1, 0.44],
+            [st5.0, st5.1, f64::from(5.0_f32 * 0.16) + 0.44],
+            68,
+            DEFAULT_SURFACE_MAX_STEP_M,
+            5.0,
+        )
+        .unwrap();
+        assert!((st_path.last().unwrap()[2] - (f64::from(5.0_f32 * 0.16) + 0.44)).abs() < 1e-5);
+        assert!(surface_path_clear_3d(
+            &stair,
+            &st_cols,
+            &grid,
+            [st0.0, st0.1, 0.44],
+            &st_path[1..],
+            68,
+            DEFAULT_SURFACE_MAX_STEP_M,
+        ));
+
+        // 3. Diagonal corner blocking: missing/elevated side cell blocks (0,0)->(1,1) in all 3 APIs.
+        let diag = vec![
+            SurfaceNode3D { row: 0, col: 0, z_m: 0.0, terrain_cost: 0, flags: 0 },
+            SurfaceNode3D { row: 1, col: 1, z_m: 0.0, terrain_cost: 0, flags: 0 },
+            SurfaceNode3D { row: 0, col: 1, z_m: 0.0, terrain_cost: 0, flags: 0 },
+            SurfaceNode3D { row: 1, col: 0, z_m: 0.6, terrain_cost: 0, flags: 0 },
+        ];
+        let d_cols = build_surface_columns(&diag, w, h);
+        let d0 = cell_to_world(&grid, 0, 0);
+        let d1 = cell_to_world(&grid, 1, 1);
+        assert!(!has_diagonal_support(
+            &diag,
+            &d_cols,
+            &grid,
+            0,
+            0,
+            0.0,
+            1,
+            1,
+            0.0,
+            68,
+            DEFAULT_SURFACE_MAX_STEP_M,
+        ));
+        let d_res = analyze_surfaces_3d(
+            &diag,
+            &d_cols,
+            &grid,
+            LtExplorePose3D { x: d0.0, y: d0.1, z: 0.44, yaw: 0.0 },
+            68,
+            DEFAULT_SURFACE_MAX_STEP_M,
+            1,
+        );
+        assert_eq!(d_res.parent[1], 2);
+        assert!((d_res.travel_m[1] - 2.0 * grid.resolution).abs() < 1e-6);
+        // A* routes orthogonally through (0,1), never straight across the blocked diagonal.
+        let d_path = plan_surface_path_3d(
+            &diag,
+            &d_cols,
+            &grid,
+            [d0.0, d0.1, 0.44],
+            [d1.0, d1.1, 0.44],
+            68,
+            DEFAULT_SURFACE_MAX_STEP_M,
+            5.0,
+        )
+        .unwrap();
+        let corner = cell_to_world(&grid, 0, 1);
+        assert!(d_path.iter().any(|p| (p[0] - corner.0).hypot(p[1] - corner.1) < 1e-6));
+        assert!(!surface_path_clear_3d(
+            &diag,
+            &d_cols,
+            &grid,
+            [d0.0, d0.1, 0.44],
+            &[[d1.0, d1.1, 0.44]],
+            68,
+            DEFAULT_SURFACE_MAX_STEP_M,
+        ));
+        // Over-limit direct distance check preserved.
+        assert_eq!(
+            plan_surface_path_3d(
+                &diag,
+                &d_cols,
+                &grid,
+                [d0.0, d0.1, 0.44],
+                [d1.0, d1.1, 0.44],
+                68,
+                DEFAULT_SURFACE_MAX_STEP_M,
+                0.1,
+            )
+            .unwrap_err(),
+            "segment_exceeds_max_distance"
+        );
     }
 }

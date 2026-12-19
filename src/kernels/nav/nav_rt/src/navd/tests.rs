@@ -3440,23 +3440,43 @@ fn classify_fail_keeps_unobs_layers() {
         assert!(!v.has_surface_layers(), "unpopulated grid must not enable surface layers");
     });
 
-    // Populated map with vertical walls only (no ground seed anywhere near z = 0).
-    let mut scene = ObstacleScene3D::new(&cfg);
+    // Pure obstacle-only wall cloud (no prior ground and no sub-ground void evidence) falls back
+    // cleanly to 3D obstacle collision instead of fabricating an impassable zero-support void.
+    let mut wall_only_scene = ObstacleScene3D::new(&cfg);
     let mut wall_pts = Vec::new();
     for iy in -12..=12 {
         for iz in 8..=24 {
             wall_pts.push([1.20_f32, iy as f32 * 0.05, iz as f32 * 0.05]);
         }
     }
-    let cloud = make_test_cloud(&wall_pts, 1.0);
+    let wall_cloud = make_test_cloud(&wall_pts, 1.0);
+    wall_only_scene.ingest_cloud(robot_pos, &wall_cloud, 1.0, 1.0);
+    wall_only_scene.with_grid_view(robot_pos, 0.0, &geofence, false, |view| {
+        let v = view.expect("wall-only grid view");
+        assert!(
+            !v.has_surface_layers(),
+            "wall-only cloud without floor history or sub-ground void must fall back to 3D obstacle checks"
+        );
+    });
+
+    // Populated map with vertical walls + sub-ground void returns (no ground seed near z = 0)
+    // must keep surface layers active with empty support so MPPI and SCAN fail closed over the void.
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let mut void_pts = wall_pts.clone();
+    for ix in 46..=56 {
+        for iy in -6..=6 {
+            void_pts.push([ix as f32 * 0.05, iy as f32 * 0.05, -0.80]);
+        }
+    }
+    let cloud = make_test_cloud(&void_pts, 1.0);
     scene.ingest_cloud(robot_pos, &cloud, 1.0, 1.0);
     assert!(scene.occupied_cells() > 0);
 
     scene.with_grid_view(robot_pos, 0.0, &geofence, false, |view| {
-        let v = view.expect("wall-only grid view");
+        let v = view.expect("void-with-wall grid view");
         assert!(
             v.has_surface_layers(),
-            "failed classification on populated map must keep surface layers active"
+            "failed classification with sub-ground void must keep surface layers active"
         );
         assert!(
             v.support_bits.iter().all(|&b| b == 0) && v.support_z_cols.iter().all(|&c| c == 0),
@@ -3486,7 +3506,7 @@ fn classify_fail_keeps_unobs_layers() {
             &mut sup_chk,
             &mut obs_chk,
         );
-        assert!(!ok, "test setup: wall-only scene must fail classification (bfs_reached == 0)");
+        assert!(!ok, "test setup: void-with-wall scene must fail classification (bfs_reached == 0)");
 
         // Wall stays a real full-body obstacle, footing is Unobserved, and SCAN brakes forward drive.
         assert!(

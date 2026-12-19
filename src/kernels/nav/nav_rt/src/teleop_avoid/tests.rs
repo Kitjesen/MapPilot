@@ -1959,15 +1959,17 @@ fn cliff_stops_through_evaluate_safety() {
     let mut planner = TeleopAvoidPlanner::default();
 
     // Case A: open platform (x in [-1.2, 0.55], z = 0.0) with sheer front cliff at x in [0.70, 2.4].
+    // Sample voxel centers `(ix + 0.5) * 0.05` so IEEE-754 f32 boundary rounding (`7 * 0.05 < 0.35`)
+    // does not leave an artificial 1-cell crack in the solid platform.
     let mut pts = Vec::new();
-    for ix in -24..=11 {
+    for ix in -24..=10 {
         for iy in -30..=30 {
-            pts.push([ix as f32 * 0.05, iy as f32 * 0.05, 0.0]);
+            pts.push([(ix as f32 + 0.5) * 0.05, (iy as f32 + 0.5) * 0.05, 0.0]);
         }
     }
     for ix in 14..=48 {
         for iy in -30..=30 {
-            pts.push([ix as f32 * 0.05, iy as f32 * 0.05, -1.20]);
+            pts.push([(ix as f32 + 0.5) * 0.05, (iy as f32 + 0.5) * 0.05, -1.20]);
         }
     }
     scene.ingest_cloud([0.0, 0.0, 0.45], &make_cloud(&pts, 1.0), 1.0, 1.0);

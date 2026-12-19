@@ -18,7 +18,7 @@ export interface ModeCapabilities {
   canPickSingleGoal: boolean
   /** Directed exploration point selection in explore mode. */
   canDirectExplore: boolean
-  /** Multi-point inspection route authoring and execution (nav + loaded map). */
+  /** Multi-point navigation and route authoring in nav mode. */
   canUseRoutes: boolean
   /** Person-following task entry (teleop_avoid standby or nav, or while active). */
   canFollow: boolean
@@ -50,7 +50,7 @@ export function deriveModeCapabilities(input: ModeCapabilityInput): ModeCapabili
     teleopIsTakeover: isNav || isExplore,
     canPickSingleGoal: isNav && !followActive,
     canDirectExplore: isExplore,
-    canUseRoutes: isNav && hasMap,
+    canUseRoutes: isNav && !followActive,
     canFollow: followActive || (hasVisual && (isTeleopAvoid || isNav)),
     canRelocalize: hasMap && relocSupported && (isNav || isExploreMap),
     canSaveLiveMap: isMap || (isExplore && !isExploreMap),

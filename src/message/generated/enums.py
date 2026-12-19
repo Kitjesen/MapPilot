@@ -114,6 +114,7 @@ class NavigationCommandKind(IntEnum):
     SELECT_PLANNER = 19
     CONFIGURE_MODE = 20
     PREWARM_MAP = 21
+    DAMP = 22
 
 
 class OperatorMotionAction(IntEnum):
@@ -156,3 +157,38 @@ class SensorControlKind(IntEnum):
     SET_NOISE_ENABLED = 5
     SET_RECORDING = 6
     SET_GIMBAL = 7
+
+
+class WaypointCommandKind(IntEnum):
+    START = 1
+    APPEND = 2
+    SKIP_CURRENT = 3
+    JUMP_TO = 4
+    PAUSE = 5
+    RESUME = 6
+    CANCEL = 7
+
+
+class WaypointLoopMode(IntEnum):
+    ONCE = 0
+    LOOP = 1
+    PING_PONG = 2
+    RETURN_HOME = 3
+
+
+class WaypointFailurePolicy(IntEnum):
+    STOP = 0
+    SKIP = 1
+    RETRY = 2
+
+
+class WaypointMissionState(IntEnum):
+    IDLE = 0
+    PLANNING = 1
+    EXECUTING = 2
+    DWELLING = 3
+    PAUSED = 4
+    WAITING_NEXT_LOOP = 5
+    SUCCEEDED = 6
+    FAILED = 7
+    CANCELLED = 8

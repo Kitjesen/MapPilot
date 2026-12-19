@@ -68,10 +68,10 @@ STATUS_JSON="$(curl -fsS "${AUTH_ARGS[@]}" \
   http://127.0.0.1:5050/api/v1/explore/status)"
 echo "$STATUS_JSON" | python3 -m json.tool
 AVAILABLE="$(echo "$STATUS_JSON" | json_field available)"
-CAN_START="$(echo "$STATUS_JSON" | json_field can_start)"
+READY="$(echo "$STATUS_JSON" | json_field ready)"
 BACKEND="$(echo "$STATUS_JSON" | json_field backend)"
-if [[ "$AVAILABLE" != "True" || "$CAN_START" != "True" ]]; then
-  echo "FAIL: exploration is not ready (backend=$BACKEND available=$AVAILABLE can_start=$CAN_START)"
+if [[ "$AVAILABLE" != "True" || "$READY" != "True" ]]; then
+  echo "FAIL: exploration is not ready (backend=$BACKEND available=$AVAILABLE ready=$READY)"
   exit 3
 fi
 
@@ -91,12 +91,15 @@ while [[ $SECONDS -lt $DEADLINE ]]; do
 SUMMARY="$(echo "$STATUS_JSON" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
+planner = d.get("planner") if isinstance(d.get("planner"), dict) else {}
 print(
-    "backend={} exploring={} frontier_count={} blockers={}".format(
+    "backend={} state={} exploring={} ready={} frontier_clusters={} reason={}".format(
         d.get("backend"),
+        d.get("state"),
         d.get("exploring"),
-        d.get("frontier_count"),
-        d.get("blockers", []),
+        d.get("ready"),
+        planner.get("frontier_clusters", 0),
+        d.get("reason", ""),
     )
 )
 ')"
