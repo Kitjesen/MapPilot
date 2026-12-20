@@ -40,8 +40,8 @@ Host is still part of the formal Product runtime. The real entry
 [`sim/host.py`](sim/host.py) runs as a direct child. Both load the RunPlan
 published by ProductControl, build and start the selected Module graph, and
 stop it on exit. Host carries Gateway, semantic/Agent tasks, and native-state
-adapters; native C++ services own field LiDAR, SLAM, map state,
-terrain/traversability, navigation, and driver hot paths.
+adapters; native Rust services (`src/kernels/`) own field LiDAR, SLAM, map state,
+terrain/traversability, navigation, exploration, and driver hot paths.
 
 Host module assembly is local to the Python Host. It does not start those native
 services. See [Assembly](assembly/README.md) for the graph, configuration

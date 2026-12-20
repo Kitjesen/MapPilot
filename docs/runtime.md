@@ -17,11 +17,13 @@ Product declarations in `config/system/products/*.yaml` and mappings in
 | `map` | Build a live map and transactionally save persistent artifacts |
 | `explore` | Live mapping without a map, or saved-map localization with a map |
 | `nav` | Saved-map localization, global/local planning, tracking, and control |
-| `tracking` | Host publishes bounded map-frame goals; native navigation owns motion |
-| `inspection` | Execute a persisted, task-addressed multi-point route |
 
-All current field Products use cold restart. `explore --map MAP` is a
-saved-map variant of the same Product, not a separate Product.
+Startup hardware assembly (`standard`, `camera`, `semantic` profiles) stays
+resident via `lingtu up`, and runtime mode transitions run online through
+`RuntimeModeController` (`lingtu mode`) without restarting services.
+`explore --map MAP` is a saved-map variant of `explore`, not a separate Product.
+`tracking` and `inspection` are tasks/skills inside `nav` (enabled by the
+`camera` / `semantic` profile), not separate top-level Products.
 
 Product activation does not itself begin exploration motion. The explicit
 task-start surface owns that action.
@@ -29,7 +31,7 @@ task-start surface owns that action.
 The first product delivery path is:
 
 ```text
-map Product -> durable SaveMap -> stop/restart -> nav Product with that map
+map mode -> durable SaveMap -> online mode switch -> nav mode with that map
   -> localization ready -> goal -> autonomous motion -> terminal result/stop
 ```
 
@@ -285,7 +287,8 @@ not establish navigation readiness.
 
 ## Topics, transport, and frames
 
-Field processes use typed CycloneDDS. Python canonical topic names come from
+Field processes use typed DDS contracts over pure-Rust Zenoh 1.x + SHM
+(`lingtu_zenoh_bus`, OMG XCDR1). Python canonical topic names come from
 `message.topics.TOPICS`; native schemas and topic bindings come from
 `src/message/idl/` and `src/message/topics/`. Products reference this catalogue;
 they do not redefine message types. Frame tools live in `runtime.tf.frames`.
@@ -323,6 +326,13 @@ Use [Testing](./testing.md) for no-motion and supervised-motion evidence rules.
 
 ## Stable commands
 
+Start the resident stack:
+
+```bash
+python -m lingtu.control up \
+  --robot unitree/go2 --env real --profile standard
+```
+
 Read status:
 
 ```bash
@@ -330,24 +340,22 @@ python -m lingtu.control status \
   --robot unitree/go2 --env real --json
 ```
 
-Start mapping:
+Switch to mapping online:
 
 ```bash
-python -m lingtu.control switch map \
-  --robot unitree/go2 --env real
+python -m lingtu.control mode map
 ```
 
-Start saved-map navigation:
+Switch to saved-map navigation online:
 
 ```bash
-python -m lingtu.control switch nav \
-  --robot unitree/go2 --env real --map building_a
+python -m lingtu.control mode nav --map building_a
 ```
 
-Stop the Product:
+Stop the resident stack:
 
 ```bash
-python -m lingtu.control stop \
+python -m lingtu.control down \
   --robot unitree/go2 --env real
 ```
 

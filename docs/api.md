@@ -833,6 +833,17 @@ Each source file has one complete table; the rows are the route contract.
 | `GET /health` | Liveness probe | `LivenessResponse` | `liveness_health` |
 | `GET /ready` | Readiness probe | `ReadinessResponse` | `readiness_ready` |
 
+### src/gateway/routes/mode.py
+
+| Route | Summary | Response model | Handler |
+| --- | --- | --- | --- |
+| `GET /api/v1/exploration/status` | Current native exploration status and progress | `—` | `explore_status` |
+| `GET /api/v1/explore/status` | Current native exploration status and progress | `—` | `explore_status` |
+| `GET /api/v1/mode` | Current runtime mode and capabilities | `—` | `mode_status` |
+| `POST /api/v1/mode/reconcile` | Trigger desired-vs-observed mode reconciliation | `—` | `mode_reconcile` |
+| `POST /api/v1/mode/stop` | Stop active task and return to safe teleop_avoid standby | `—` | `mode_stop` |
+| `POST /api/v1/mode/switch` | Switch active runtime mode online | `—` | `mode_switch` |
+
 ### src/gateway/routes/sensor_control.py
 
 | Route | Summary | Response model | Handler |
@@ -885,11 +896,15 @@ Each source file has one complete table; the rows are the route contract.
 | `GET /api/v1/diagnostics/routecheck/latest` | — | `—` | `diagnostics::get_routecheck_latest` |
 | `POST /api/v1/estop/reset` | — | `—` | `safety::post_estop_release` |
 | `GET /api/v1/events` | — | `—` | `realtime::sse_events` |
+| `POST /api/v1/exploration/pause` | — | `—` | `navigation::post_exploration_pause` |
+| `POST /api/v1/exploration/resume` | — | `—` | `navigation::post_exploration_resume` |
 | `POST /api/v1/exploration/start` | — | `—` | `navigation::post_exploration_start` |
 | `GET /api/v1/exploration/status` | — | `—` | `navigation::get_exploration_status` |
 | `POST /api/v1/exploration/stop` | — | `—` | `navigation::post_exploration_stop` |
 | `POST /api/v1/explore/directed` | — | `—` | `navigation::post_explore_directed` |
 | `POST /api/v1/explore/directed/clear` | — | `—` | `navigation::post_explore_directed_clear` |
+| `POST /api/v1/explore/pause` | — | `—` | `navigation::post_exploration_pause` |
+| `POST /api/v1/explore/resume` | — | `—` | `navigation::post_exploration_resume` |
 | `POST /api/v1/explore/start` | — | `—` | `navigation::post_exploration_start` |
 | `GET /api/v1/explore/status` | — | `—` | `navigation::get_exploration_status` |
 | `POST /api/v1/explore/stop` | — | `—` | `navigation::post_exploration_stop` |
@@ -975,8 +990,10 @@ Each source file has one complete table; the rows are the route contract.
 | `GET /api/v1/maps/{name}/pois` | — | `—` | `maps::get_map_pois` |
 | `POST /api/v1/maps/{name}/pois` | — | `—` | `maps::post_map_poi` |
 | `DELETE /api/v1/maps/{name}/pois/{poi_id}` | — | `—` | `maps::delete_map_poi_by_id` |
+| `GET /api/v1/maps/{name}/preview` | — | `—` | `maps::get_saved_map_preview` |
 | `POST /api/v1/maps/{name}/rename` | — | `—` | `maps::post_rename_map` |
 | `POST /api/v1/maps/{name}/save_as` | — | `—` | `maps::post_save_as` |
+| `GET /api/v1/maps/{name}/scene-assets` | — | `—` | `maps::get_map_scene_assets` |
 | `GET /api/v1/maps/{name}/stairs` | — | `—` | `maps::get_map_stairs` |
 | `DELETE /api/v1/maps/{name}/stairs/{stair_id}` | — | `—` | `maps::delete_map_stair` |
 | `PUT /api/v1/maps/{name}/stairs/{stair_id}` | — | `—` | `maps::put_map_stair` |
@@ -1004,6 +1021,7 @@ Each source file has one complete table; the rows are the route contract.
 | `POST /api/v1/navigation/goal_candidate` | — | `—` | `navigation::post_nav_goal_candidate` |
 | `GET /api/v1/navigation/goals/{request_id}` | — | `—` | `navigation::get_nav_goal_status` |
 | `POST /api/v1/navigation/plan` | — | `—` | `navigation::post_nav_plan` |
+| `POST /api/v1/navigation/plan/multi` | — | `—` | `waypoints::post_nav_plan_multi` |
 | `POST /api/v1/navigation/resume` | — | `—` | `navigation::post_nav_resume` |
 | `GET /api/v1/navigation/status` | — | `—` | `navigation::get_nav_status` |
 | `GET /api/v1/navigation/tasks` | — | `—` | `navigation::get_nav_tasks` |
@@ -1013,6 +1031,19 @@ Each source file has one complete table; the rows are the route contract.
 | `POST /api/v1/navigation/tasks/{task_id}/pause` | — | `—` | `navigation::post_nav_task_pause` |
 | `POST /api/v1/navigation/tasks/{task_id}/resume` | — | `—` | `navigation::post_nav_task_resume` |
 | `POST /api/v1/navigation/tasks/{task_id}/speed-limit` | — | `—` | `navigation::post_nav_task_speed_limit` |
+| `GET /api/v1/navigation/waypoints` | — | `—` | `waypoints::get_nav_waypoints` |
+| `POST /api/v1/navigation/waypoints` | — | `—` | `waypoints::post_nav_waypoints` |
+| `POST /api/v1/navigation/waypoints/append` | — | `—` | `waypoints::post_nav_waypoints_append` |
+| `POST /api/v1/navigation/waypoints/cancel` | — | `—` | `waypoints::post_nav_waypoints_cancel` |
+| `DELETE /api/v1/navigation/waypoints/checkpoint` | — | `—` | `waypoints::delete_nav_waypoints_checkpoint` |
+| `GET /api/v1/navigation/waypoints/checkpoint` | — | `—` | `waypoints::get_nav_waypoints_checkpoint` |
+| `POST /api/v1/navigation/waypoints/checkpoint/resume` | — | `—` | `waypoints::post_nav_waypoints_resume_checkpoint` |
+| `POST /api/v1/navigation/waypoints/heartbeat` | — | `—` | `waypoints::post_nav_waypoints_heartbeat` |
+| `POST /api/v1/navigation/waypoints/jump` | — | `—` | `waypoints::post_nav_waypoints_jump` |
+| `POST /api/v1/navigation/waypoints/pause` | — | `—` | `waypoints::post_nav_waypoints_pause` |
+| `POST /api/v1/navigation/waypoints/resume` | — | `—` | `waypoints::post_nav_waypoints_resume` |
+| `POST /api/v1/navigation/waypoints/resume-checkpoint` | — | `—` | `waypoints::post_nav_waypoints_resume_checkpoint` |
+| `POST /api/v1/navigation/waypoints/skip` | — | `—` | `waypoints::post_nav_waypoints_skip` |
 | `ANY /api/v1/observations` | — | `—` | `realtime::proxy_agent_upstream` |
 | `ANY /api/v1/observations/{*path}` | — | `—` | `realtime::proxy_agent_upstream` |
 | `GET /api/v1/path` | — | `—` | `health::get_path` |
@@ -1074,6 +1105,7 @@ Each source file has one complete table; the rows are the route contract.
 | `POST /api/v1/webrtc/whep` | — | `—` | `realtime::proxy_whep_offer` |
 | `GET /health` | — | `—` | `health::get_health` |
 | `GET /ready` | — | `—` | `health::get_readiness` |
+| `GET /robot/meshes/{filename}` | — | `—` | `serve_robot_mesh` |
 | `GET /ws/camera` | — | `—` | `realtime::ws_camera` |
 | `GET /ws/cloud` | — | `—` | `realtime::ws_cloud` |
 | `GET /ws/events` | — | `—` | `realtime::ws_events` |

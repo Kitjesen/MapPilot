@@ -19,17 +19,18 @@ src/kernels/       = Rust compute kernels and native runtime binaries
 
 | Path | Role |
 | --- | --- |
-| `FILES.md` | Complete crate-by-crate index (mirrors root `Cargo.toml`) |
+| `FILES.md` | Complete crate-by-crate index (mirrors root `Cargo.toml`, 34 crates) |
 | `catalog.py` | Python-facing migration catalog (`KERNEL_TARGETS`) |
 | `CONTRACT.md` | ABI, fixture, and boundary rules |
 | `calibration/` | Camera-LiDAR CT-ICP / CT-GICP optimizer (`camera_lidar_optimizer`) |
+| `decision/` | Cloud AI client (`cloud_ai`) |
 | `drivers/` | GNSS DDS, Livox LiDAR stream, motion core (`gnss`, `livox_lidar`, `motion_core`) |
-| `explore/` | Exploration frontier & DDS service (`explore_core`) |
+| `explore/` | Pure-Rust exploration frontier & coverage core (`explore_core`, used by `lingtu_explore_dds` in `nav/nav_rt`) |
 | `gateway/` | Native Rust gateway/CLI (`gateway_rt`) & PCLD/voxel codec (`pointcloud_codec`) |
-| `maps/` | Map core & `mapd`/`prune` service (`map_core`, `maps_rt`) |
+| `maps/` | Map I/O, DUFOMap cleanup, occupancy, core & `mapd`/`prune` service (`map_io`, `map_dufo`, `map_occ`, `map_core`, `maps_rt`) |
 | `media/` | Camera DDS runtime & WHEP/WebRTC streaming (`camera_rt`, `whep_server`) |
-| `nav/` | Navigation core, MLS planner, inspection, client FFI & `navd` (`nav_core`, `mls_core`, `inspection_core`, `nav_client`, `nav_rt`) |
-| `perception/` | Safe PyO3 zero-copy perception/tracking/scene-graph/goal/frontier kernel (`vision_core`) |
+| `nav/` | Geometry, local map, ESDF-MPPI/FSM control, MLS global planner, inspection, client FFI & runtime (`nav_geom`, `nav_local`, `nav_ctrl`, `nav_core`, `mls_core`, `inspection_core`, `nav_client`, `nav_rt` incl. `navd`, `lingtu_explore_dds`, `lingtu_traversability_dds`) |
+| `perception/` | Follow core/runtime, surface runtime & PyO3 zero-copy perception kernel (`follow_core`, `follow_rt`, `surface_rt`, `vision_core`) |
 | `recording/` | Native MCAP/DDS recording core & CLI (`recording_core`, `recording_cli`) |
 | `sim/` | Simulation adapters (`sim_adapters`) |
 | `slam/` | LiDAR frontend, pose-graph optimization & `slamd`/`slamctl` (`lidar_frontend`, `map_opt_core`, `slam_rt`) |
@@ -49,6 +50,9 @@ CARGO_TARGET_DIR=build/cargo-target cargo test --manifest-path src/kernels/perce
 
 # Build full native field workspace via Makefile
 make build-rust
+
+# Build production binaries with cross-crate ThinLTO + single-CGU codegen
+cargo build --profile field
 ```
 
 ## Boundary Rule

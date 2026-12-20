@@ -99,9 +99,11 @@ and ProductControl alone activates a map. See the
 
 ## Process and data plane
 
-Use direct calls inside one C++ service. Use typed CycloneDDS between native
-Product processes. Use shared memory for declared high-volume same-host
-payloads such as camera frames.
+Use direct calls inside one pure-Rust service under `src/kernels/`. Use typed
+Zenoh 1.x + SHM (`lingtu_zenoh_bus`, OMG XCDR1) between native Product processes;
+historical `dds` contract names are retained, and CycloneDDS is linked only inside
+`lingtu_driver --features go2` for Unitree's `unitree_sdk2`. Use shared memory for
+declared high-volume same-host payloads such as camera frames.
 
 ROS 2, LCM, and Gazebo belong only to explicit compatibility, replay, or
 diagnostic adapters. Product runtime source is ROS-free. A compatibility
@@ -111,8 +113,9 @@ Scene and Console prefer the configured WHEP endpoint and retain Gateway
 JPEG-over-WebSocket as the fallback. Gateway proxies SDP negotiation and session
 deletion, never the video payload. Raw color SHM has one native camera owner;
 `lingtu_camera_webrtc` consumes it without opening another camera device.
-Native `whepserversink` uses GStreamer 1.28 and gst-plugin-webrtc 0.15; the
-GStreamer 1.24 reference publishes fixed-rate H.264 through go2rtc WHEP.
+Native media publishing uses pure-Rust `lingtu_whep` (`src/kernels/media/whep_server`,
+`str0m` + Zenoh, zero GStreamer); external H.264 feeds can also publish through
+go2rtc WHEP.
 go2rtc is an optional machine-level external media sidecar outside ProductControl;
 it is not part of any Product, RunPlan, or Product readiness gate. If WHEP is
 unavailable, each view falls directly back to JPEG. A connected peer is not
@@ -160,7 +163,7 @@ objects, places, relations, and observation history, but it does not duplicate
 occupancy, collision geometry, elevation, traversability, or saved-map
 lifecycle. Store details and current gaps live in [Memory](../src/memory/README.md).
 
-Hot-path native code stays with the functional owner under its `cpp/` tree.
+Hot-path native code lives in pure-Rust crates under `src/kernels/`.
 The package structure is described in [`src/README.md`](../src/README.md).
 
 ### Localization layout
@@ -226,8 +229,8 @@ replacement through the goal lifecycle; a blockage located on the route is passe
 to that search as a request-scoped temporary overlay. Global search does not inspect
 LocalPlanner's private failures, and local planning does not rewrite the saved map.
 
-`LocalPlanner` names the module. SCAN is its default algorithm; CMU remains an
-explicit alternative. The execution layer depends on the module interface.
+`LocalPlanner` names the module. SCAN is its sole local planner algorithm. The
+execution layer depends on the module interface.
 
 See [runtime conditions and parameters](runtime.md#route-trajectory-and-motion-conditions)
 and the [native compute kernels](../src/kernels/README.md).
@@ -278,7 +281,7 @@ PAUSED event.
 | --- | --- |
 | `config/system/` | Product and real/sim declarations used by ProductControl |
 | `src/runtime/` | Shared Python Host Module framework and internal assembly |
-| `src/nav/cpp/endpoint/nav/app/` | navd composition, control loop, and goal/task coordination |
+| `src/kernels/nav/nav_rt/src/bin/navd.rs` and `navd/` | navd composition, control loop, and goal/task coordination |
 
 RunPlan is the private resolved configuration; HostBuilder is Host's internal
 construction helper. Neither is an additional task scheduler or user-facing
@@ -290,8 +293,9 @@ Topic declarations live in [`src/message/topics/`](../src/message/topics/);
 Python uses the generated `message.topics.TOPICS` view. Frame names and transform
 rules live in [`src/runtime/tf/frames.py`](../src/runtime/tf/frames.py).
 Native cross-process truth comes from the owning IDL/schema and runtime graph.
-Wire integer values belong to `src/message/idl/constants.idl`; Python and C++
-enums are generated. Robot mounting values belong only to RobotConfig.
+Wire integer values belong to `src/message/idl/constants.idl`; Python and Rust
+(`src/kernels/transport/zenoh_bus/src/generated/enums.rs`) enums are generated.
+Robot mounting values belong only to RobotConfig.
 `diagnostics/runtime_contract.py` projects diagnostics; it does not redefine
 these sources. Compatibility topic aliases live in `runtime/adapters/topics.py`.
 `message/catalog.py` is the shared catalogue reader for generation and wiring;
@@ -304,7 +308,7 @@ Saved maps and global paths use the `map` frame. Local sensing and control use
 the declared `body` or `odom` contract. `base_link == body` is a compatibility
 alias; ROS TF is not the Product data plane.
 
-Native SLAM resolves map/body/scan poses in `src/localization/slam/cpp/frames.hpp`.
+Native SLAM resolves map/body/scan poses in `src/kernels/slam/slam_rt/src/frames.rs`.
 Its status export supplies Host with `map_odometry` (map pose, body twist) and
 `map_scan_pose` (scan pose, physical ray origin). Host adapters and the browser
 consume these values without composing independently received TF and odometry.
@@ -360,7 +364,7 @@ details live in [`src/README.md`](../src/README.md),
 | Product control | `src/lingtu/` |
 | Host graph | `src/runtime/` |
 | Robot, device, calibration | `config/robots/` and `config/devices.yaml` |
-| Native algorithms and services | Their owning `src/<owner>/cpp/` tree |
+| Native algorithms and services | Their owning crates under `src/kernels/` |
 | Simulation | `sim/` |
 | REST and MCP | `src/gateway/{navigation,maps,routes}/` and Module `@skill` methods |
 | Topics, payloads, wire enums | `src/message/topics/`, `src/message/idl/` |

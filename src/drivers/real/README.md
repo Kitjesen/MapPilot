@@ -46,14 +46,11 @@ in `src/kernels/media/camera_rt/`). Product dataflow selects the canonical
 The Livox MID-360 native service publishes LiDAR and IMU DDS topics from one
 device connection. There is no separate Python IMU Module or second reader.
 
-## `gnss/` - GNSS Native DDS
+## GNSS (`src/kernels/drivers/gnss/`)
 
-- `native/module.hpp` / `module.cpp` - C++ GNSS service boundary.
-- `native/dds_module.hpp` / `dds_module.cpp` - C++ DDS publisher for GNSS
-  topics (`/gnss/fix`, `/gnss/status`, `/gnss/odom`).
-- `native/gnss_dds.cpp` - process entrypoint.
-- `native/sdk.hpp` - C++ `FixSample`, `StatusSample`, and `FixType` types.
-- `impl/wtrtk980/` - WTRTK-980 serial/NMEA backend (`nmea.cpp`, `serial.cpp`).
+- The pure-Rust `lingtu_gnss_dds` executable in `src/kernels/drivers/gnss/`
+  handles serial/NMEA parsing and publishes typed Zenoh/DDS GNSS topics
+  (`/gnss/fix`, `/gnss/status`, `/gnss/odom`).
 - The real GNSS Product uses only this native DDS path.
 
 ## Teleop ownership

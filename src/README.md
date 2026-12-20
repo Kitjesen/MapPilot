@@ -44,8 +44,8 @@ reading aid; do not create wrapper directories such as `capabilities/`,
 | Capability | [`perception/`](perception/README.md) | Detection, encoding, tracking, scene graph, and reconstruction. |
 | Capability | [`decision/`](decision/README.md) | Goal reasoning, semantic planning, task decomposition, and visual servo. |
 | Capability | [`memory/`](memory/README.md) | Semantic, episodic, tagged, vector, temporal, and graph-backed memory. |
-| Shared compute | [`kernels/`](kernels/README.md) | Portable, cross-domain compute kernels implemented in Rust or C++ behind a stable ABI. |
-| Shared native | [`native/`](native/README.md) | Native services that belong to neither one functional domain nor one portable kernel. |
+| Shared compute | [`kernels/`](kernels/README.md) | Pure-Rust workspace crates owning field LiDAR, SLAM, maps, terrain, navigation, exploration, recording, native gateway, perception kernels, and driver hot paths. |
+| Shared native | [`native/`](native/README.md) | Shared native specifications (e.g. recording) spanning multiple functional domains; native runtime implementations live under `src/kernels/`. |
 
 `real/` and `sim/` below an owner describe environment implementations, not
 Product ownership. Navigation and exploration hot paths live in pure-Rust
@@ -61,10 +61,10 @@ source owner. Do not add ambiguous buckets such as `common/`, `misc/`,
 
 ## Source and install boundary
 
-Language does not decide the top-level directory; ownership does. Python owns
-the Host, semantic, and API layers. C++ owns field LiDAR, SLAM, maps, terrain,
-navigation, and driver hot paths. Rust is used for bounded portable kernels
-where it already has a measured or integration-backed reason to exist.
+Language does not decide the top-level directory; ownership does. Pure-Rust
+crates under `src/kernels/` own field LiDAR, SLAM, maps, terrain, navigation,
+exploration, recording, native gateway, and driver hot paths (built from the
+root `Cargo.toml` workspace); Python owns the Host, semantic, and API layers.
 
 ```text
 src/<owner>/                              checked-in source
@@ -75,7 +75,8 @@ src/<owner>/                              checked-in source
 
 Do not add `src/bin/`, a tracked root `bin/`, or production references to
 `build/`. Python user commands come from `pyproject.toml [project.scripts]`;
-native executables are installed by their owning CMake project.
+native executables are built from the root Cargo workspace (`Cargo.toml` /
+`scripts/build/`) and staged into `install/`.
 
 ## Runtime entries
 

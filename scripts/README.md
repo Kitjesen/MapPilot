@@ -9,9 +9,10 @@ offline utilities live with their owning packages.
 Use the installed `lingtu` command or the repository adapter:
 
 ```bash
-scripts/lingtu switch teleop --robot unitree/go2 --env real
+scripts/lingtu up --profile standard --robot unitree/go2 --env real
+scripts/lingtu mode teleop --robot unitree/go2 --env real
 scripts/lingtu status --robot unitree/go2 --env real
-scripts/lingtu stop --robot unitree/go2 --env real
+scripts/lingtu down --robot unitree/go2 --env real
 ```
 
 `scripts/lingtu` only executes `python -m lingtu.control`. It does not contain

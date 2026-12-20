@@ -35,7 +35,7 @@ acceptance criterion.
 | Real/sim implementation mapping | `config/system/envs/` |
 | Product resolution and lifecycle | `src/lingtu/assembly/`, `src/lingtu/control.py` |
 | Host Modules, internal assembly, messages, registry | `src/runtime/` |
-| Planning and motion safety | `src/nav/cpp/` |
+| Planning and motion safety | `src/kernels/nav/` |
 | Maps, localization, drivers | Their matching `src/` package |
 | Perception, decision, memory, Gateway | Their matching `src/` package |
 | Simulation packages and sessions | `sim/` |
@@ -78,9 +78,9 @@ Import direction is enforced by
 
 ## Native code
 
-Python owns Host and semantic/API behavior; C++ owns field sensor, SLAM, map,
-terrain, navigation, and driver hot paths. Portable Rust kernels need an
-explicit owner and build path. Native install rules publish `bin`, `lib`,
+Python owns Host and semantic/API behavior. Pure-Rust crates under `src/kernels/`
+own field sensor, SLAM, map, terrain, navigation, exploration, recording, native
+gateway, and driver hot paths. Native install rules publish `bin`, `lib`,
 `etc/lingtu`, and `share/lingtu`; deployed code must not require build directories.
 Record provenance, license, target, and use when adopting third-party code.
 

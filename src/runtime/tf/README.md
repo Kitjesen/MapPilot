@@ -5,7 +5,7 @@ Frame contracts, diagnostic mirrors, and development transform utilities.
 ## Native ownership
 
 Field map/body/scan poses are resolved in
-`src/localization/slam/cpp/frames.hpp` from one SLAM snapshot. Native DDS map
+`src/kernels/slam/slam_rt/src/frames.rs` from one SLAM snapshot. Native DDS map
 observations and the Host status export use this same resolver. `map_odometry`
 contains a map-frame body pose and the synchronized body-frame linear/angular
 velocity. `map_scan_pose` contains the scan-frame pose and the physical LiDAR

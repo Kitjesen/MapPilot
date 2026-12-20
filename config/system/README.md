@@ -16,7 +16,7 @@ real/sim implementations under `envs/`.
 | 运行期在线模式契约（`teleop` / `teleop_avoid` / `map` / `nav` / `explore`） | `modes/<mode>.yaml` |
 | 模型名称、服务地址、密钥环境变量、请求超时 | `models.yaml`，产品通过 `host.llm` 选择 |
 | 行走速度、加速度、制动 | `settings/limits.yaml` |
-| SCAN 和 CMU 局部规划、动态障碍和碰撞输入 | `settings/local.yaml` |
+| SCAN 局部规划、动态障碍和碰撞输入 | `settings/local.yaml` |
 | 全局规划、地面支撑、目标点吸附 | `settings/global.yaml` |
 | 路线跟踪、到达判断、跟踪增益 | `settings/follower.yaml` |
 | 遥控速度、输入有效期、辅助规划 | `settings/teleop.yaml` |
@@ -119,12 +119,14 @@ The scheduler supports `tick_hz >= 1` and tracking periods of zero (disabled)
 or at least one second. Configuration outside those ranges is rejected at the
 entry point rather than silently raised by the scheduling loop.
 
-Product launch scripts read the resolved settings. Native default values for
-these component parameters are generated from the same YAML files by
+Product launch scripts read the resolved settings. For the retained C++ camera
+capture targets (`src/drivers/real/camera/`), native default values for these
+component parameters are generated from the same YAML files by
 `scripts/build/settings.py`; they are not independently maintained in C++.
 `scripts/build/cmake/settings.cmake` registers the YAML as build dependencies,
-so an ordinary incremental native build regenerates `lingtu/settings.hpp` after
-a source edit. Do not edit or copy values into the generated header.
+so an ordinary incremental build regenerates `lingtu/settings.hpp` after a
+source edit. Do not edit or copy values into the generated header. Rust field
+services under `src/kernels/` build directly via Cargo.
 Direct CLI/library users get the common component defaults too. A caller that
 needs a different experiment setting must pass it explicitly.
 The generated session environment overrides same-named tuning values previously
@@ -209,7 +211,7 @@ native_nav:
 `teleop_local_planner` once. RunPlan, native fields, environment variables and
 status retain their existing names. The environment mapping is in
 `src/lingtu/assembly/config/native_navigation.py`; native nav reads it in
-`src/nav/cpp/endpoint/nav/app/config/parse.cpp`. These are control-mode settings,
+`src/kernels/nav/nav_rt/`. These are control-mode settings,
 not SCAN algorithm parameters.
 
 ## Runtime Control Model

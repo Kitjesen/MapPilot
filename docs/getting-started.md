@@ -12,14 +12,15 @@ system is intended to deliver and what still needs qualification.
 ## Prerequisites
 
 - Git, Python 3.10 or newer, and [uv](https://docs.astral.sh/uv/).
-- CMake and the platform's C++ toolchain when building native components.
+- Rust/Cargo as the primary native build toolchain for `src/kernels/` services.
+- CMake and the platform's C++ toolchain when building retained camera capture adapters.
 - Node.js 24 and npm when building the Web application.
 - MuJoCo and the simulation extras when running simulation.
-- CycloneDDS and the selected robot/device SDKs on the hosts that need them.
+- Selected robot/device SDKs on hosts that need them (CycloneDDS is linked only inside `lingtu_driver --features go2` for Unitree's `unitree_sdk2`).
 
-The current native SLAM backend uses GTSAM and PCL. Preparing the current video
-runtime also builds its WebRTC plugin with Rust/Cargo; the preparation scripts
-select the pinned tools. Native prerequisites are maintained in
+Field LiDAR, SLAM, map, terrain, navigation, recording, media (`lingtu_whep`),
+native gateway, and driver services are built with Rust/Cargo; the preparation
+scripts select the pinned tools. Native prerequisites are maintained in
 [Build](../scripts/build/README.md).
 
 From the repository root, install the locked development environment and
@@ -34,8 +35,9 @@ These commands do not connect to hardware or request motion.
 
 ## Windows native development
 
-For Windows x64 development, use PowerShell 7,
-Visual Studio 2022 C++ Build Tools, Windows SDK, and CMake 3.27 or newer.
+For Windows x64 development, use the Rust/Cargo toolchain, PowerShell 7,
+Visual Studio 2022 C++ Build Tools, Windows SDK, and CMake 3.27 or newer (for
+retained C++ camera capture adapters).
 A new checkout needs:
 
 ```powershell
@@ -84,8 +86,10 @@ The shared delivery workflow uses two Products:
 | `map` | Build the live map and expose durable save | No |
 | `nav` | Reload a selected map, localize, plan, and navigate | Yes |
 
-Other declared Products are `teleop`, `teleop_avoid`, `explore`, `tracking`, and
-`inspection`. A declared mode is not a field acceptance claim. Their
+Other declared Products are `teleop`, `teleop_avoid`, and `explore` (five total
+with `map` and `nav`); `tracking` and `inspection` run as tasks/skills inside
+`nav` rather than separate top-level Products. A declared mode is not a field
+acceptance claim. Their
 capabilities and process roles live in
 [`config/system/`](../config/system/README.md); delivery boundaries live in
 [Product scope](product.md).
@@ -155,35 +159,20 @@ sequence. The installer and ProductControl handle the declared lifecycle.
 
 ### Enable Web mode switching
 
-`lt-control` serves the persistent operator Web/API entry on port `5050` and
-the loopback lifecycle transport on `5051`. The Product Host serves runtime
-HTTP on `5053`, as declared in `config/system/envs/real.yaml`. The entry streams
-runtime HTTP, SSE and WebSockets to Host and keeps the Web and lifecycle APIs
-available when the Product is stopped. Existing gRPC uses port `5052`.
-CLI lifecycle readiness queries use the Host endpoint from the RunPlan directly.
-Set the actual robot in `/etc/lingtu/control.env`:
+The persistent stack (`lt-stack.target`) launches once with the selected hardware
+profile (`standard`, `camera`, or `semantic`) and stays resident. `lt-host.service`
+serves the operator Web UI, Gateway API, and online mode switching directly on port
+`5050` (`/api/v1/mode`), while `lt-agent.service` serves gRPC on port `5053`.
 
-```ini
-LINGTU_ROBOT=unitree/go2
-# Use only when this deployment includes the camera Product variant:
-# LINGTU_CONTROL_VARIANT=camera
-```
-
-For an upgrade from a release where Host owns port `5050`, stop the old Product
-through ProductControl while the robot is stationary before enabling this entry.
-Generate a new RunPlan on the next start so Host uses its declared `5053` port.
 After the release and Python runtime are installed:
 
 ```bash
-sudo bash /opt/lingtu/current/scripts/deploy/thunder/install_catalog_service.sh control
-sudo systemctl enable --now lt-control.service
-curl http://127.0.0.1:5051/status
-curl http://127.0.0.1:5050/api/v1/product-control
+sudo systemctl enable --now lt-stack.target
+curl http://127.0.0.1:5050/api/v1/mode
 ```
 
-Open `http://<robot>:5050/` before starting a Product or after stopping one.
-This starts the management entry. ProductControl starts the requested Product
-when an operator submits a switch.
+Open `http://<robot>:5050/` to view runtime state and switch between `teleop`,
+`teleop_avoid`, `map`, `nav`, and `explore` online without restarting services.
 The deployed machine configuration owns addresses, ports, and credentials.
 For operational Web controls, continue with
 [Web mapping and navigation switches](operations.md#web-mapping-and-navigation-switches).

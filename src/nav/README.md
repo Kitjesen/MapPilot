@@ -1,8 +1,9 @@
 # Navigation
 
-`src/nav/` contains LingTu's navigation command surface and the native C++
-navigation implementation. Current `real` and `sim` Products use the same
-native endpoint shape.
+`src/nav/` contains LingTu's navigation command surface, while native
+navigation, local/global planning, and exploration execution live in pure-Rust
+crates under `src/kernels/nav/` and `src/kernels/explore/explore_core/`.
+Current `real` and `sim` Products use the same native endpoint shape.
 
 ```text
 Gateway / Agent / CLI
@@ -30,9 +31,11 @@ Host-side Python owns:
 - native client adapters;
 - status and telemetry presentation outside this package.
 
-Native C++ `navd` owns:
+Native Rust `navd` (`src/kernels/nav/nav_rt/`) owns:
 
 - saved-map goal admission and global planning;
+- unified `ActiveGoal` execution covering single-goal, multi-point waypoint
+  missions, and exploration segments;
 - local planning through `LocalPlanner`, using SCAN;
 - route execution and path or trajectory tracking;
 - recovery, geofence, obstacle, traversability, and freshness gates;
@@ -51,7 +54,11 @@ to `navd` through typed DDS.
 | `skills/` | Agent/MCP command and status surface. |
 | `inspection/` | Python inspection facade; execution is native. |
 | `adapters/native/` | Native command, operator-motion, exploration, and inspection clients. |
-| `cpp/` | Global/local planning, tracking, safety, DDS endpoint, and native clients. |
+
+Native navigation crates live under `src/kernels/nav/` (`mls_core`,
+`nav_geom`, `nav_local`, `nav_ctrl`, `nav_core`, `inspection_core`,
+`nav_client`, `nav_rt`) and exploration core under
+`src/kernels/explore/explore_core/`.
 
 SCAN is the only local planner. It does not load a path library. The geometric
 path follower remains for recovery polylines; SCAN trajectories use the spline
@@ -68,7 +75,7 @@ remain LingTu-owned.
 - `real` and `sim` differ in endpoints and devices, not in navigation
   ownership. Both use native `navd` rather than a Python planning substitute.
 - `/nav/global_path` and `/nav/local_path` are telemetry. Internal planner-to-
-  tracker handoff is a direct C++ call inside `navd`.
+  tracker handoff is a direct in-process Rust call inside `navd`.
 - Only the driver forwards the final checked command to robot hardware.
 
 Recovery uses the same 3-D collision queries and selected body as LocalPlanner.
@@ -116,6 +123,7 @@ discarding the route. Explicit pause, takeover and E-stop remain independent.
 ## Verification
 
 Python tests cover the retained Host command and facade surfaces under
-`tests/nav/`; exploration tests live under `tests/explore/`. Native planner,
+`tests/nav/`; exploration contract and wiring tests live under
+`tests/runtime/`, `tests/contracts/`, and `tests/sim/`. Native planner,
 tracker, endpoint, and safety tests are run via Cargo across the pure-Rust
 crates under [`src/kernels/nav/`](../kernels/README.md).

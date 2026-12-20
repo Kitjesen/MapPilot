@@ -8,7 +8,7 @@ MCP / Agent
   -> nav.skills.goal_command
   -> nav.goals.goal_command
   -> nav.commands
-  -> native C++ DDS endpoint
+  -> native Rust DDS/Zenoh endpoint (navd)
   <- nav.goals.goal_status
   <- native navigation status
 ```

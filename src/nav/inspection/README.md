@@ -59,7 +59,8 @@ decides execution and retains its live 3-D collision and final-command checks.
 
 ## Transport patterns
 
-The field boundary has one transport: typed CycloneDDS. The inspection topics
+The field boundary has one transport: typed DDS over pure-Rust Zenoh 1.x + SHM
+(`lingtu_zenoh_bus`, OMG XCDR1). The inspection topics
 use three simple message patterns rather than a second ROS-style runtime:
 
 - `task/request` and `task/ack` submit a command and acknowledge admission;

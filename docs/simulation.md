@@ -48,9 +48,10 @@ SDK, and wait for the durable save operation to reach `SUCCEEDED`. Then switch
 directly to `nav` with that exact saved-map identity:
 
 ```powershell
-.venv/Scripts/python.exe -m lingtu.control switch map --robot doso/thunder_v4 --env sim --backend mujoco --viewer
+.venv/Scripts/python.exe -m lingtu.control up --robot doso/thunder_v4 --env sim --backend mujoco --profile standard --viewer
+.venv/Scripts/python.exe -m lingtu.control mode map
 .venv/Scripts/python.exe -m lingtu.control status --robot doso/thunder_v4 --env sim --json
-.venv/Scripts/python.exe -m lingtu.control switch nav --robot doso/thunder_v4 --env sim --backend mujoco --local-planner scan --map MAP_NAME --viewer
+.venv/Scripts/python.exe -m lingtu.control mode nav --map MAP_NAME
 ```
 
 Wait for the selected map, fresh localization, navigation inputs, and control
@@ -65,7 +66,7 @@ evidence:
 
 ```powershell
 .venv/Scripts/python.exe -m lingtu.sdk.cli --host 127.0.0.1 --port 5050 stop
-.venv/Scripts/python.exe -m lingtu.control stop --robot doso/thunder_v4 --env sim
+.venv/Scripts/python.exe -m lingtu.control down --robot doso/thunder_v4 --env sim
 ```
 
 After a failed switch, inspect `status` before retrying; ProductControl either
@@ -111,9 +112,9 @@ contains three points; it checks ordered native completion and one persisted
 RGB evidence record for each point, rather than inferring route completion
 from its last point alone.
 
-Full Gateway inspection is not currently qualified on Windows: the `mapd`
-query server requires Linux AF_UNIX support, and native recording session
-control is Linux-only. A direct typed-DDS inspection experiment can test the
+Full Gateway inspection is not currently qualified on Windows: while `mapd`
+now serves `rt/maps/query` over Zenoh `Queryable` (zero `mapd.sock` / AF_UNIX),
+native recording session control remains Linux-only. A direct typed-DDS inspection experiment can test the
 native executor and evidence capture, but does not qualify Gateway admission,
 task-bound recording, or MCAP. Preserve the public API failure alongside the
 component result.
@@ -249,8 +250,8 @@ ProductControl request (Product + env=sim)
 Preview resolution without starting processes:
 
 ```bash
-python -m lingtu.control switch map \
-  --robot doso/thunder_v4 --env sim --backend mujoco --dry-run --json
+python -m lingtu.control up \
+  --robot doso/thunder_v4 --env sim --backend mujoco --profile standard --dry-run --json
 ```
 
 A component script does not select or qualify a Product. A WSL result does not

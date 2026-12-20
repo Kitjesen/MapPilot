@@ -338,7 +338,7 @@ python sim/scripts/mujoco/native_navigation_acceptance.py `
   --out-dir '\\wsl.localhost\Ubuntu\tmp\lingtu_native_nav_60m'
 ```
 
-Those children are Linux/CycloneDDS binaries. Running them from PowerShell is
+Those children are native Linux Zenoh/DDS binaries. Running them from PowerShell is
 Linux evidence and must never be labeled Windows-native Product evidence.
 Windows-native parity for all Products is the active P0 target and requires a
 RunPlan whose selected native artifacts are PE/DLL-only, including a verified
@@ -353,12 +353,13 @@ For interactive assisted teleoperation with local obstacle avoidance:
 
 ```powershell
 $env:PYTHONPATH = "src;."
-python -m lingtu.control switch teleop_avoid `
+python -m lingtu.control up `
+  --profile standard `
   --env sim `
   --backend mujoco `
   --robot doso/thunder_v4 `
-  --local-planner scan `
   --viewer
+python -m lingtu.control mode teleop_avoid
 ```
 
 ProductControl owns the process graph and opens the MuJoCo viewer. Focus the
@@ -396,7 +397,7 @@ ProductControl resolves a Product inside `env=sim`; the backend is internal
 environment implementation configuration, not a Product or Endpoint:
 
 ```bash
-python -m lingtu.control switch teleop_avoid --robot doso/thunder_v4 --env sim --dry-run --json
+python -m lingtu.control up --profile standard --robot doso/thunder_v4 --env sim --dry-run --json
 python -m sim.scripts.mujoco.product_acceptance \
   --run-plan <published-teleop-avoid-run-plan.json> \
   --runner sim/scripts/mujoco/teleop_avoid_native_acceptance.py \

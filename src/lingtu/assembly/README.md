@@ -65,8 +65,9 @@ RunPlan compilation.
 ## Host is part of the current runtime
 
 Host remains the managed Python application for Gateway, semantic/Agent tasks,
-adapters, and the Modules selected by the Product. Native C++ services own field
-LiDAR, SLAM, map state, terrain/traversability, navigation, and driver hot paths.
+adapters, and the Modules selected by the Product. Native Rust services
+(`src/kernels/`) own field LiDAR, SLAM, map state, terrain/traversability,
+navigation, exploration, and driver hot paths.
 Native navigation owns final motion arbitration; only `lingtu-driver` forwards
 the checked command to Brainstem. Host does not replace that chain.
 
@@ -127,8 +128,10 @@ selected estimator profile and the common settings it references.
 The same schema validates values during compilation and RunPlan export.
 `limits.yaml` supplies the common motion budget. SCAN derives its planner speed
 and acceleration from the resolved follower limits; explicit lower limits
-remain binding. `scripts/build/settings.py` generates the C++ defaults from
-these same YAML files, and CMake regenerates them when the inputs change.
+remain binding. For the retained C++ camera capture adapters (`src/drivers/real/camera/`),
+`scripts/build/settings.py` generates the C++ defaults from these same YAML
+files and CMake regenerates them when the inputs change. Rust field services
+under `src/kernels/` build directly via Cargo.
 The remaining `standalone` entries select actual modes, such as disabled
 recovery without a Product; they do not maintain a separate set of speeds.
 

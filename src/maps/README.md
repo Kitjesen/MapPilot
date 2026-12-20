@@ -7,9 +7,10 @@ storage/RPC services, and DUFOMap cleanup (`prune`) are pure Rust crates under
 - `src/kernels/maps/maps_rt/`: `mapd` daemon, `lingtu-mapctl` CLI, live 3D
   occupancy/collision engine, Zenoh `rt/maps/query` service, `MapStore`,
   `ActivationCoordinator`, and `SaveCoordinator`.
-- `src/kernels/maps/map_core/`: zero-dependency compute kernels (`dufo`,
-  `no_go`, `stairs`, `pcd`, `grids`, `surface`, `voxel`, `rolling_occupancy`,
-  `semantic_occupancy`, `spatial_chunks`, `edit`) and standalone `prune` CLI.
+- `src/kernels/maps/map_core/` (with split crates `map_io/`, `map_dufo/`,
+  `map_occ/`): zero-dependency map/PCD I/O, DUFOMap cleanup (`prune`),
+  occupancy/rolling occupancy, no-go, stairs, surface, voxel, semantic
+  occupancy, spatial chunks, and editing kernels.
 
 Build and test the maps runtime with:
 

@@ -20,11 +20,11 @@ Each device folder maps to a short runtime role:
 
 | Role | Real backend | Sim backend |
 | --- | --- | --- |
-| `driver` | `real/motion/` (`lingtu_driver` with the `Go2` or `Doso` robot implementation, supervised by `lt-driver.service`) | `sim/mujoco/` (MuJoCo in-process driver) |
+| `driver` | `src/kernels/drivers/motion_core/` (`lingtu_driver` with the `Go2` or `Doso` robot implementation, supervised by `lt-driver.service`) | `sim/mujoco/` (MuJoCo in-process driver) |
 | `camera` | `real/camera/` (Orbbec SDK native process + POSIX SHM rings; DDS image publishing is compatibility/diagnostic) | `sim/camera/` (MuJoCo camera) |
-| `lidar` | `real/lidar/` (Livox MID-360 SDK2 + DDS) | `sim/lidar/` (MuJoCo LiDAR ray casting) |
-| `imu` | `real/lidar/` (Livox MID-360 native DDS stream) | native MuJoCo sensor publisher |
-| `gnss` | `real/gnss/` (WTRTK-980 native DDS) | — |
+| `lidar` | `src/kernels/drivers/livox_lidar/` (Livox MID-360 SDK2 + DDS) | `sim/lidar/` (MuJoCo LiDAR ray casting) |
+| `imu` | `src/kernels/drivers/livox_lidar/` (Livox MID-360 native DDS stream) | native MuJoCo sensor publisher |
+| `gnss` | `src/kernels/drivers/gnss/` (WTRTK-980 native DDS) | — |
 
 ## Contract
 

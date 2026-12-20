@@ -8,7 +8,7 @@ messages provide structured, validated data containers.
 
 `runtime.msgs` is the canonical package for in-process Python module message
 contracts. `src/message` is the wire-contract registry for cross-process typed
-DDS topics, including the matching IDL and C++ type names.
+DDS topics, including the matching IDL, Python, and Rust type bindings.
 
 Messages describe data. They do not choose whether data moves by local callback,
 SHM, LCM, DDS, or a future protobuf envelope.
@@ -22,8 +22,8 @@ adapter concern:
 - Dictionary payload checks consume the payload directly; there is no generic
   message envelope or separate envelope schema to maintain.
 - Recording/replay tools use MCAP and do not define a second message model.
-- DDS product topics: use `src/message/topics.py` and native C++ aliases from
-  `src/message/generated/topics.hpp`.
+- DDS product topics: use `src/message/topics.py` and native Rust topic
+  contracts from `src/kernels/transport/zenoh_bus/src/generated/topics.rs`.
 - Native DDS payload conversion: use `runtime.endpoints.dds.adapters`; Module
   implementations must not duplicate field-by-field wire decoding.
 - Protobuf: add only for a real non-Python/non-DDS boundary that needs generated

@@ -9,13 +9,15 @@ On Windows x64, use the same CMake install rules with
 `--prefix install/windows-x64/Release`. The Linux OTA packager does not package
 Windows binaries.
 
-Component defaults come from `config/system/settings/*.yaml`. Native builds
-generate `lingtu/settings.hpp` with `scripts/build/settings.py` using the project's
+Component defaults come from `config/system/settings/*.yaml`. For the retained
+C++ camera capture and MuJoCo physics targets, builds generate
+`lingtu/settings.hpp` with `scripts/build/settings.py` using the project's
 existing Python/PyYAML dependency. CMake tracks both the YAML and generator:
 an ordinary rebuild updates the header after either changes. Generated headers
 stay in the build directory and are installed with public headers; never edit
 them or copy their values into C++ initializers. The direct Orbbec build script
-runs the same generator. No YAML parser is added to the native hot path.
+runs the same generator. Rust field services under `src/kernels/` build
+directly via Cargo. No YAML parser is added to the native hot path.
 
 ## Field runtime
 
@@ -46,10 +48,9 @@ operator UI independently; see [Deployment](../deploy/README.md).
 | Camera DDS endpoint | `bash scripts/build/build_camera_dds.sh` |
 | Camera SHM → H.264 / native WebRTC | `bash scripts/build/build_camera_video.sh` (`video` Product role) |
 | GNSS DDS endpoint | `bash scripts/build/build_gnss_dds.sh` |
-| Gateway point-cloud codec | `cmake -S src/kernels/gateway/pointcloud_codec -B src/kernels/gateway/pointcloud_codec/build && cmake --build src/kernels/gateway/pointcloud_codec/build` |
+| Gateway point-cloud codec | `cargo build --manifest-path src/kernels/gateway/pointcloud_codec/Cargo.toml --release` |
 
-On Windows, configure the same point-cloud codec source with a Visual Studio
-generator, then run `cmake --build src/kernels/gateway/pointcloud_codec/build --config Release`.
+On Windows, run the same Cargo command to build the point-cloud codec.
 
 ### Video runtime
 

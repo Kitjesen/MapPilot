@@ -444,8 +444,9 @@ requests explicitly fail rather than silently omit video.
 
 The local Windows controller candidate is built under
 `build/native-recording/windows-x64/Release`. Set `LINGTU_RECORDING_BIN` to its
-`lingtu_recorder.exe` when using Gateway, and retain the selected CycloneDDS
-runtime directory on `PATH`. Local start/status/stop and MCAP playback tests
+`lingtu_recorder.exe` when using Gateway. Transport uses `lingtu_zenoh_bus`
+(Zenoh 1.x + XCDR1) with no separate DDS runtime directory required on `PATH`.
+Local start/status/stop and MCAP playback tests
 prove this component only; a repeated inspection Product run has separate
 readiness, physics, capture and terminal-stop acceptance.
 
@@ -628,10 +629,8 @@ low-bandwidth Product evidence. Camera recording
 is deliberately a separate SHM-to-segment path and never turns the primary
 camera payload into a DDS topic. DDS recorder capture keeps raw CDR. DDS player
 accepts only unkeyed, little-endian XCDR1 payloads and republishes their raw CDR
-with CycloneDDS `dds_forwardcdr`, preserving the recorded source timestamp.
-Cyclone performs conversion to the writer's generated type. The player does not
-link the non-exported `dds_stream_countops` or `dds_stream_read_sample`
-internals that are unavailable in the pinned 0.8.2 shared library. Record-only
+through `lingtu_zenoh_bus` (Zenoh 1.x + XCDR1), preserving the recorded source
+timestamp without a separate native DDS C runtime library. Record-only
 control and evidence channels are never published. Inspection verification
 parses only its three declared evidence types with a bounded offline XCDR1
 reader, so `record verify` remains non-publishing.

@@ -4,19 +4,17 @@ This is a short index of the current navigation implementation.
 
 | Need | Start here |
 | --- | --- |
-| Product navigation flow | `README.md`, `cpp/endpoint/README.md` |
+| Product navigation flow | `README.md`, `../kernels/nav/nav_rt/src/bin/navd.rs` |
 | Host goal/cancel/stop entry | `services/goals.py`, `commands/module.py` |
 | Agent/MCP navigation surface | `skills/skills_module.py` |
-| Native client boundary | `adapters/native/` |
-| Inspection | `inspection/service.py`, `cpp/inspection/`, `cpp/endpoint/nav/app/inspection/` |
-| Global planning | `cpp/planning/global/` |
-| Local planning | `cpp/planning/local/` |
-| CMU path bank | `cpp/planning/local/cmu/paths/` |
-| Tracking and route execution | `cpp/tracking/`, `cpp/navigation/` |
-| Final safety and authority | `cpp/endpoint/nav/safety/`, `cpp/endpoint/nav/control/` |
-| DDS process boundary | `cpp/endpoint/nav/dds/`, `cpp/endpoint/nav/app/` |
-| Native command client | `cpp/client/` |
-| Tests | `../../tests/nav/`, `../../tests/explore/` |
+| Native client boundary | `adapters/native/`, `../kernels/nav/nav_client/` |
+| Inspection | `inspection/service.py`, `../kernels/nav/inspection_core/` |
+| Global planning (MLS / OctoPlanner3D) | `../kernels/nav/mls_core/` |
+| Geometry & local map / SCAN | `../kernels/nav/nav_geom/`, `../kernels/nav/nav_local/` |
+| Local control (ESDF-MPPI / FSM / tracking / recovery) | `../kernels/nav/nav_ctrl/`, `../kernels/nav/nav_core/` |
+| Exploration core & daemon | `../kernels/explore/explore_core/`, `../kernels/nav/nav_rt/src/bin/lingtu_explore_dds.rs` |
+| Navigation daemon & Zenoh/DDS boundary | `../kernels/nav/nav_rt/src/bin/navd.rs`, `../kernels/nav/nav_rt/src/bin/navd/` |
+| Tests | `../../tests/nav/`, `../../tests/runtime/`, `../../tests/contracts/` (plus Cargo tests under `../kernels/nav/` and `../kernels/explore/explore_core/`) |
 
 ## Runtime split
 

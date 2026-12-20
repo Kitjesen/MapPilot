@@ -46,7 +46,7 @@ Example goal flow:
 
 ```text
 map click
-  -> navigation/routes.py
+  -> navigation/actions.py
   -> navigation/goals.py + commands.py
   -> PoseStamped goal
   -> nav.goals
@@ -105,7 +105,7 @@ deletes locations using HTTP DELETE with an encoded location name.
 
 | Question | Owner |
 | --- | --- |
-| Where are goal, cancel, pause/resume, and status HTTP endpoints? | `navigation/routes.py` |
+| Where are goal, cancel, and pause/resume action handlers? | `navigation/actions.py` |
 | How is a coordinate, map click, or saved location converted to a goal? | `navigation/goals.py` |
 | How do requests reach the assembled navigation capability and validate ACK identity? | `navigation/commands.py` |
 | What does the latest cached navigation status suggest? | `navigation/status.py` |

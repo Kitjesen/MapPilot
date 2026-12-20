@@ -10,9 +10,9 @@
 
 <p align="center">
   <a href="https://github.com/Kitjesen/MapPilot/actions/workflows/test-python.yml"><img src="https://github.com/Kitjesen/MapPilot/actions/workflows/test-python.yml/badge.svg?branch=main" alt="Python Tests and Lint"></a>
-  <a href="https://github.com/Kitjesen/MapPilot/actions/workflows/nav-core-tests.yml"><img src="https://github.com/Kitjesen/MapPilot/actions/workflows/nav-core-tests.yml/badge.svg?branch=main" alt="Navigation C++ Tests"></a>
+  <a href="https://github.com/Kitjesen/MapPilot/actions/workflows/nav-core-tests.yml"><img src="https://github.com/Kitjesen/MapPilot/actions/workflows/nav-core-tests.yml/badge.svg?branch=main" alt="Navigation Native Tests"></a>
   <img src="https://img.shields.io/badge/field%20core-ROS--free-00A67E" alt="ROS-free field core">
-  <img src="https://img.shields.io/badge/transport-CycloneDDS-18232B" alt="CycloneDDS">
+  <img src="https://img.shields.io/badge/transport-Zenoh%201.x%20%2B%20SHM-18232B" alt="Zenoh 1.x + SHM">
 </p>
 
 <p align="center">
@@ -24,13 +24,15 @@
 </p>
 
 LingTu runs LiDAR, SLAM, map services, planning and motion control as **native
-C++ services over CycloneDDS, without a ROS runtime**. Python provides task
-reasoning and external APIs; LingTu's Web console handles maps, goals and robot
-status. ROS adapters are retained for explicit compatibility and replay only.
+Rust services (`src/kernels/`) over pure-Rust Zenoh 1.x + SHM (`lingtu_zenoh_bus`,
+OMG XCDR1), without a ROS runtime**. Python provides task reasoning and external
+APIs; LingTu's Web console handles maps, goals and robot status. ROS adapters are
+retained for explicit compatibility and replay only.
 
 The shared workflow is **mapping → save/reload → localization → autonomous
-navigation → safe stop**, with cancellation and manual takeover. Inspection
-and semantic tasks build on the same navigation core.
+navigation → safe stop**, with cancellation and manual takeover. Multi-point
+waypoint navigation, autonomous exploration, inspection and semantic tasks build
+on the same navigation core (`navd`).
 
 Field qualification is in progress. [Product scope](docs/product.md) and the
 [current roadmap](docs/roadmap.md#current-delivery-cycle) distinguish implemented
@@ -108,24 +110,33 @@ Operator goal → OctoPlanner3D global route → SCAN local trajectory
              → navigation execution / recovery → motion arbitration → driver
 ```
 
-C++ owns the field sensor, SLAM, map, planning and driver hot paths, communicating
-through typed CycloneDDS. Python owns the Host, task reasoning and external APIs.
-ProductControl owns Product lifecycle; native navigation owns final motion
-arbitration. Perception and semantic tasks use these existing interfaces.
-See [Architecture](docs/architecture.md) and [Runtime](docs/runtime.md).
+Pure-Rust workspace crates under `src/kernels/` own the field LiDAR, SLAM
+(`slamd`), map services (`mapd`), terrain/traversability, navigation (`navd`:
+MLS/OctoPlanner3D global route, SCAN/ESDF-MPPI local control, multi-point and
+exploration segment execution), exploration (`lingtu_explore_dds`), recording
+(`lingtu_recorder`), native gateway (`lingtu_gateway`), and driver hot paths,
+communicating through typed Zenoh 1.x + SHM (`lingtu_zenoh_bus`, OMG XCDR1;
+historical `dds` contract names retained). Python owns the Host, task reasoning
+and external APIs. ProductControl owns Product lifecycle; native navigation owns
+final motion arbitration. Perception and semantic tasks use these existing
+interfaces. See [Architecture](docs/architecture.md) and
+[Runtime](docs/runtime.md).
 
 The environments are `real` and `sim`; RobotConfig selects hardware, devices and
 calibration. The [robot catalog](config/robots/README.md) contains `unitree/go2`
 and `doso/thunder_v4`, with availability and validation recorded per environment.
-Field releases target Linux/CycloneDDS. Simulation and physical robot tests
-provide separate evidence.
+Field releases target native Linux binaries over Zenoh/SHM (`CycloneDDS` /
+`libddsc` is linked only inside `lingtu_driver --features go2` for Unitree's
+external `unitree_sdk2`). Simulation and physical robot tests provide separate
+evidence.
 
 ## References
 
 | Project | Role |
 | --- | --- |
 | FAST-LIO2 | Reference for the LingTu LTLIO frontend; original notices are retained. |
-| Livox SDK2 / livox_ros_driver2, CycloneDDS | Sensor integration, compatibility and native transport. |
+| Zenoh 1.x | Pure-Rust native cross-process transport (SHM + OMG XCDR1 via `lingtu_zenoh_bus`). |
+| Livox SDK2 / livox_ros_driver2, CycloneDDS | Sensor integration and Unitree `unitree_sdk2` (`go2`) compatibility. |
 | OctoPlanner3D / OctoMap, DUFOMap | 3D planning, occupancy maps and optional save-time cleanup. |
 | TARE / CMU exploration stack | Exploration reference and compatibility target. |
 | MobileCLIP / CLIP, YOLO-World / YOLOE, Grounding DINO | Registry-selected semantic perception backends. |

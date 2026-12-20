@@ -1,7 +1,8 @@
 # Shared native services
 
-`src/native/` contains C++ support shared by multiple functional domains when
-it is neither a portable compute kernel nor owned by one domain package.
+`src/native/` contains shared native specifications (such as recording) that
+span multiple functional domains; native runtime implementations live in
+pure-Rust crates under `src/kernels/`.
 
 | Path | Owns |
 | --- | --- |

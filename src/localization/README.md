@@ -27,8 +27,8 @@ explained in [Runtime](../../docs/runtime.md).
 - SLAM does not publish navigation paths or velocity commands. Historical pose
   tracks may be saved as `poses.txt`, but `global_path`, `local_path`,
   `waypoint`, and `cmd_vel` belong to `src/nav`.
-- No-ROS localization implementations attach behind `localization/slam/cpp`
-  through the `ISlamBackend` contract.
+- No-ROS localization implementations attach behind `src/kernels/slam/slam_rt/`
+  and `src/kernels/slam/lidar_frontend/`.
 
 ## How to read this directory
 
@@ -41,24 +41,24 @@ service seam around it or separate map and relocalization jobs.
 | `src/kernels/slam/lidar_frontend/` | Rust core crate | LTLIO state estimation, scan/IMU update, elevator transport mode, 3D-BBS, planar ICP | Zenoh I/O, Product lifecycle, navigation decisions |
 | `src/kernels/slam/slam_rt/` | Rust field runtime | `slamd`, `slamctl`, Zenoh input/output, backend lifecycle, status, map/odom, save/load and relocalization wiring | A second filter or an independent pose solver |
 | `src/kernels/slam/map_opt_core/` | Rust core + tools | online keyframe graph, save-time PGO, loop verification (`lt_pgo`, `lt_loop_verify`) and PCD/pose I/O | Zenoh topics, field motion |
-| `leg_odometry/` | local measurement diagnostics | externally supplied leg-chain FK/Jacobian and contact-velocity residuals with explicit point, time and contact assumptions | contact detection, measurement covariance, production filter updates, DDS or another pose estimator |
 | `adapters/` | Python API adapter | normalized localization status and native endpoint calls | estimation, map geometry, or transport policy |
 
 The runtime path is therefore:
 
 ```text
-drivers -> slam/cpp -> ltlio -> localization status -> nav/maps
-                         \-> online_mapping (optional online map correction)
-saved map -> relocalization -> slam/cpp map->odom commit
-saved map -> map_optimization (short-lived save-time job)
+drivers -> slam_rt (slamd) -> lidar_frontend (LTLIO) -> localization status -> nav/maps
+                                  \-> map_opt_core (optional online map correction)
+saved map -> lidar_frontend (BBS3D / MapIcp) -> slam_rt map->odom commit
+saved map -> map_opt_core (lt_pgo save-time job)
 ```
 
-The online scheduler and backend live together in `online_mapping/`. The SLAM
-service keeps the selected, deskewed body-frame keyframes for saving; these are
-pre-graph-correction scans, not unfiltered LiDAR packets. The scheduler holds pending
-work and the backend retains scans needed for loop detection. Replay and the
-offline optimizer share the point-cloud and pose file reader without making the
-offline optimizer depend on the online worker.
+The online scheduler and backend live in `src/kernels/slam/map_opt_core/` and
+`src/kernels/slam/slam_rt/`. The SLAM service keeps the selected, deskewed
+body-frame keyframes for saving; these are pre-graph-correction scans, not
+unfiltered LiDAR packets. The scheduler holds pending work and the backend
+retains scans needed for loop detection. Replay and the offline optimizer share
+the point-cloud and pose file reader without making the offline optimizer depend
+on the online worker.
 
 Saved scan patches require a 0.20 m XYZ translation or 5 degree full-rotation
 threshold, together with `patch_min_interval_s` (default `1.0` s). The interval
@@ -73,21 +73,18 @@ timestamps, graph identities and calibrated scan origins keep the same path.
 These sampling bounds improve retained observations; they do not guarantee that
 every surface in the fused PCD has a saved ray or that a route is navigable.
 
-`slam/cpp` is the field SLAM process boundary. `ltlio` is the production LIO
-frontend; the online graph and relocalization have their own numerical algorithms.
-`online_mapping`, `map_optimization`, and `relocalization` are bounded collaborators with
-different lifetimes; merging them into `ltlio` would make the core own DDS,
-disk, or loop-closure policy and would recreate the coupling this layout is
-meant to remove.
+`src/kernels/slam/slam_rt/` is the field SLAM process boundary.
+`src/kernels/slam/lidar_frontend/` owns the LTLIO frontend and BBS3D/MapIcp
+relocalization algorithms; `src/kernels/slam/map_opt_core/` owns online graph
+optimization and save-time PGO. Keeping these as separate crates prevents the
+frontend from owning Zenoh, disk, or loop-closure policy.
 
 For changes, first decide which question the code answers:
 
-1. How is the pose estimated from a scan and IMU? `ltlio/`.
-2. How does the field process receive and publish typed data? `slam/cpp/`.
-3. How are keyframes and loops optimized while mapping? `online_mapping/`.
-4. How is a saved bundle optimized or audited after capture? `map_optimization/`.
-5. How is an existing map aligned during relocalization? `relocalization/`.
-6. Does a supplied leg model and aligned contact sample imply a consistent body velocity? `leg_odometry/`, currently local validation only; implementation and remaining sensor prerequisites are recorded in [Roadmap](../../docs/roadmap.md#current-delivery-cycle).
+1. How is the pose estimated from a scan and IMU? `src/kernels/slam/lidar_frontend/`.
+2. How does the field process receive and publish typed data? `src/kernels/slam/slam_rt/`.
+3. How are keyframes and loops optimized while mapping or saving? `src/kernels/slam/map_opt_core/`.
+4. How is an existing map aligned during relocalization? `src/kernels/slam/lidar_frontend/` (BBS3D / MapIcp) orchestrated by `src/kernels/slam/slam_rt/`.
 
 If a change answers more than one of these questions, keep the algorithm in
 its owner and connect it through the existing contract instead of moving files
@@ -99,41 +96,42 @@ The product vocabulary uses responsibility names:
 
 | Product name | Current technical path | Rename rule |
 | --- | --- | --- |
-| LTLIO frontend | `ltlio/` | Keep the product algorithm name. |
-| SLAM service | `slam/cpp/` | Keep the native service boundary. |
-| Online mapping | `online_mapping/` | Pinned LIO-SAM-derived graph backend and its online queue/snapshot worker. |
-| Map optimization job | `map_optimization/` | Save-time PGO, loop-verification executables and shared file I/O. |
-| Relocalization library | `relocalization/` | Owns request-scoped BBS3D/ICP alignment and `relocalization_cli`. |
+| LTLIO frontend | `src/kernels/slam/lidar_frontend/` | Keep the product algorithm name. |
+| SLAM service | `src/kernels/slam/slam_rt/` | Keep the native service boundary. |
+| Online mapping & map optimization | `src/kernels/slam/map_opt_core/` | Online graph backend, save-time PGO, loop verification, and shared file I/O. |
+| Relocalization | `src/kernels/slam/lidar_frontend/` | BBS3D/ICP alignment used by `slamd`. |
 
 New files should use these responsibility names in prose and include the
-matching physical path when they link to one of these libraries.
+matching physical path when they link to one of these crates.
 
 ## Main Files
 
 | Path | Category | Role |
 | --- | --- | --- |
 | `service.py` | public API | Backend-neutral relocalization result, protocol, and stable `Localization` capability. |
+| `slam_control.py` | control | Native SLAM control helpers. |
 | `adapters/relocalization.py` | native adapter | Dispatches SLAM relocalization commands over `liblingtu_nav_client` (`lingtu_nav_client_slam_command`), with explicit `LINGTU_SLAM_CONTROL` override fallback for tests; no ROS dependency. |
 | `adapters/status.py` | native adapter | Converts the native SLAM endpoint status stream into localization-domain messages. |
 | `adapters/resolver.py` | composition adapter | Resolves the explicit localization adapter selected by Product/env resolution; it never guesses a transport. |
-| `slam/cpp/` | realtime | ROS-free C++ `ISlamBackend`, DDS runtime, SLAM control, native relocalization hooks. |
-| `ltlio/` | algorithm asset | LTLIO supplies the native Product backend. |
-| `relocalization/` | relocalization | Single ROS-free ICP/BBS3D library and offline `relocalization_cli`; `slamd` owns the live DDS runtime. |
+| `src/kernels/slam/slam_rt/` | realtime | Pure-Rust `slamd`, `slamctl`, Zenoh/DDS runtime, and relocalization wiring. |
+| `src/kernels/slam/lidar_frontend/` | algorithm crate | LTLIO frontend and BBS3D/MapIcp relocalization algorithms. |
+| `src/kernels/slam/map_opt_core/` | optimization crate | Online keyframe graph, save-time PGO (`lt_pgo`), and loop verification (`lt_loop_verify`). |
 
 Product Hosts identify the external runtime as `native_dds`. The algorithm
 backend is `ltlio`; `mapping` versus `localization` comes only from the
 Product's `slam_mode`. Python does not own an in-process SLAM runner or native
 binding. Removed legacy backend names are rejected instead of falling back to a
 contract-only backend. GNSS device access belongs to the native service under
-`src/drivers/real/gnss`; localization consumes its typed DDS output only when a
+`src/kernels/drivers/gnss/`; localization consumes its typed DDS output only when a
 Product explicitly connects GNSS fusion.
 
 ## LTLIO naming
 
 LTLIO is LingTu's native LiDAR-inertial frontend, derived from the Fast-LIO2
-reference. The public backend is `ltlio`; the algorithm and its configuration
-live under `src/localization/ltlio/`. Original upstream notices and licenses
-keep their source names. This rename does not integrate a different estimator.
+reference. The public backend is `ltlio`; the algorithm lives under
+[`src/kernels/slam/lidar_frontend/`](../kernels/slam/lidar_frontend/Cargo.toml).
+Original upstream notices and licenses keep their source names. This rename
+does not integrate a different estimator.
 
 The active product vocabulary is `ltlio` everywhere in source configuration,
 service names, and runtime status. A remaining `fastlio2` spelling is either an
@@ -147,15 +145,10 @@ For locally maintained launch commands or robot catalogs, replace backend and
 `sensors.mid360.fastlio2_config` with `sensors.mid360.ltlio_config`, and sensor
 filename `mid360_fastlio2.yaml` with `mid360_ltlio.yaml`. Custom sensor YAMLs
 use `ltlio_max_pos_cov_trace` and `odom_prior_bypass_ltlio` for the renamed
-frontend settings. Build with environment variable `LINGTU_SLAM_LTLIO` or
-CMake option `LINGTU_SLAM_LTLIO_BACKEND`; removed build options report the new
-name rather than selecting another backend. Re-resolve the Product after
-updating these inputs. Native runtime and Host must be updated together because
-their frontend diagnostic fields and reason codes now use the `ltlio_` prefix.
-
-When reusing a CMake build directory, remove the retired cached option with
-`-U LINGTU_SLAM_FASTLIO2_BACKEND` and set `-DLINGTU_SLAM_LTLIO_BACKEND=ON`.
-The core implementation lives under [`src/kernels/slam/lidar_frontend`](../kernels/slam/lidar_frontend/Cargo.toml).
+frontend settings. Build the Rust SLAM crates via Cargo or
+`scripts/build/build_slam_core.sh`. Re-resolve the Product after updating these
+inputs. Native runtime and Host must be updated together because their frontend
+diagnostic fields and reason codes now use the `ltlio_` prefix.
 
 ## Semantic Occupancy Localization
 
@@ -167,7 +160,7 @@ The current ROS-free path is:
 
 ```text
 semantic_map.bin
-  -> SemanticMapClient (direct C++ persistence reader)
+  -> SemanticMapClient (native semantic map persistence reader)
   -> MapIcp
   -> NativeRelocalizer
   -> LTLIO map->odom commit gate

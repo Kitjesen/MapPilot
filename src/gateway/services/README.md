@@ -44,5 +44,5 @@ and SLAM remain the execution owners.
 | `viewer_events.py` | Viewer SSE serialization for paths and native traversability |
 
 Map state, save coordination, artifact builds, validation, and activation data
-belong to the native C++ `mapd` process. Gateway only validates its HTTP seam and
+belong to the native Rust `mapd` process (`src/kernels/maps/maps_rt/`). Gateway only validates its HTTP seam and
 forwards canonical `mapd` v2 actions; it does not host a Python map manager.

@@ -67,7 +67,7 @@ include services outside the selected Product; it is not a Product startup gate.
 same mode and lifecycle requests; `systemctl` and `journalctl` are diagnostic tools,
 not an alternative startup sequence.
 
-现场生命周期与在线模式入口统一为 **up / mode / status / down**。Web、CLI 和诊断工具可按各自角色独立观测；当前 RunPlan 与 `RuntimeModeController` 统一拥有启动编排、在线切模式和回退结果。不要通过单独启动或重启某个 systemd unit 绕过这条边界。
+现场生命周期与在线模式入口统一为 **up / mode / status / down**。Web、CLI 和诊断工具可按各自角色独立观测；当前 RunPlan 与 ProductControl 统一拥有启动编排、在线切模式（经由 `RuntimeModeController`）和回退结果。不要通过单独启动或重启某个 systemd unit 绕过这条边界。
 
 ### Navigation health issue codes
 
@@ -115,7 +115,7 @@ Native release packaging uses `scripts/deploy/package_native_release.sh`; see
 In the Scene floating controls, choose **开始建图**, or use:
 
 ```bash
-bash /opt/lingtu/current/scripts/lingtu switch map --robot unitree/go2 --env real
+bash /opt/lingtu/current/scripts/lingtu mode map
 bash /opt/lingtu/current/scripts/lingtu status --robot unitree/go2 --env real --json
 ```
 
@@ -166,7 +166,7 @@ In **已存地图**, check that the selected map shows **导航数据齐全** an
 activation blocker, then choose **使用此地图导航**, or switch explicitly:
 
 ```bash
-bash /opt/lingtu/current/scripts/lingtu switch nav --robot unitree/go2 --env real --map MAP_NAME
+bash /opt/lingtu/current/scripts/lingtu mode nav --map MAP_NAME
 bash /opt/lingtu/current/scripts/lingtu status --robot unitree/go2 --env real --json
 ```
 
@@ -301,13 +301,13 @@ Product are different operations:
 | **解除控制暂停** | Releases a control hold after robot confirmation. It does not continue a paused task. |
 | Cancel the task | Requests a terminal cancellation. Wait for the final cancelled state and stop confirmation. |
 | Web **停止** or SDK `stop` | Requests software emergency stop. **解除急停** releases its latch only after confirmation; it does not replay the old task. |
-| ProductControl `stop` | Ends the active Product and its managed processes. Save needed mapping data first. |
+| ProductControl `down` | Stops the resident stack and its managed processes. Save needed mapping data first. |
 
 For emergency stop without changing the Product, or to end the session:
 
 ```bash
 PYTHONPATH=/opt/lingtu/current/src "$LINGTU_PYTHON" -m lingtu.sdk.cli --host 127.0.0.1 --port 5050 stop
-bash /opt/lingtu/current/scripts/lingtu stop --robot unitree/go2 --env real
+bash /opt/lingtu/current/scripts/lingtu down --robot unitree/go2 --env real
 ```
 
 Confirm terminal zero output and driver acknowledgement, and check the robot's
@@ -352,30 +352,27 @@ An old successful receipt does not select a workspace for an obsolete Product.
 Subsequent polls of the same Product session leave the user's workspace choice
 alone. The existing native timeouts and leases determine manual input expiry.
 
-Full Product shutdown also stops its Host and runtime Gateway. The independent
-control service keeps the public Web/API entry and accepted operation results
-available. Runtime APIs return `503 runtime_unavailable` while Host is stopped.
-Use the same `/api/v1/product-control` endpoint to query state or start a Product.
-After a confirmed stop, the Web shows standby and suspends runtime subscriptions
-and polling. Starting a Product restores them. Unexpected disconnections retain
-the existing reconnect behavior.
-The stopped-state Web map catalogue still depends on Host/mapd. An SDK can
-restart navigation with a known saved-map name through ProductControl.
+Full stack shutdown (`lingtu down`) stops the resident Host and Gateway on port
+`5050` together with the managed native services. While the stack is running,
+runtime mode switches happen online through `/api/v1/mode` without stopping
+the Web/API entry. Starting the stack again with `lingtu up` restores the
+default `teleop_avoid` mode and Web subscriptions. Unexpected disconnections
+retain the existing reconnect behavior. An SDK or CLI can enter navigation with
+a known saved-map name via `lingtu mode nav --map MAP_NAME` or `POST /api/v1/mode/switch`.
 Local tests cover manual input expiry, passive
 disconnects, retained operation results and workspace restoration. Forced App
 termination and network loss still require platform-level validation.
 
 ## Web mapping and navigation switches
 
-Web mode switching and persistent remote access require `lt-control` configured at
+Web mode switching runs directly on the persistent Host/Gateway (`lt-host.service`)
+on port `5050` through `/api/v1/mode`, configured at
 [first installation](getting-started.md#enable-web-mode-switching).
-Its public entry calls the same ProductControl operations directly and streams
-runtime traffic to Host. The loopback transport serves cross-process callers.
-ProductControl owns lifecycle
-transactions and the native navigation/driver chain owns motion checks.
-After a disconnect, query the retained request ID before retrying. An interrupted
-request requires a fresh status check. Receipts in `/run/lingtu` do not survive
-a reboot.
+`RuntimeModeController` executes online mode switches (`GET /api/v1/mode`,
+`POST /api/v1/mode/switch`, `POST /api/v1/mode/stop`) and preserves motion-safety
+gates, while the native navigation/driver chain owns motion checks.
+After a disconnect, query the retained request ID or current mode status before
+retrying. Receipts in `/run/lingtu` do not survive a reboot.
 
 ## No-motion diagnosis
 
