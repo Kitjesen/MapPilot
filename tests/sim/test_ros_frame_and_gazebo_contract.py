@@ -71,7 +71,7 @@ def test_docs_delegate_topic_and_frame_values_to_machine_sources():
 def test_simulation_contract_documents_switch_dataflow_and_frame_boundary():
     doc = " ".join(_read("docs/simulation.md").split())
 
-    assert "lingtu.control switch" in doc
+    assert "lingtu.control up" in doc
     assert "synthetic IMU and LiDAR" in doc
     assert "`env=sim`" in doc
     assert "ProductControl" in doc

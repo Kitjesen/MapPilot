@@ -85,7 +85,7 @@ capabilities:
   - native_operator_motion_authority
   - operator_teleop_takeover_with_safety_veto
   - operator_assisted_local_planner_takeover
-summary: Saved-map autonomous navigation through native localization, native DDS SLAM, OctoPlanner3D, C++ LocalPlanner, and gated command output.
+summary: Saved-map autonomous navigation through native localization, native DDS SLAM, OctoPlanner3D, native LocalPlanner, and gated command output.
 operator_switchable: true
 session_mode: navigating
 default_for_session_mode: true

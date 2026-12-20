@@ -521,11 +521,11 @@ topics:
     native_contract: true
     role: native_waypoint_mission_request
     frame: map
-    producer: native_navigation_command_client
+    producer: lingtu_gateway
     consumers:
     - native_nav_runtime
     port_bindings:
-    - owner: persistent_cpp_navigation_client
+    - owner: lingtu_gateway
       port: waypoints_request
       direction: out
       boundary: native
@@ -545,13 +545,13 @@ topics:
     frame: none
     producer: native_nav_runtime
     consumers:
-    - persistent_cpp_navigation_client
+    - lingtu_gateway
     port_bindings:
     - owner: native_nav_runtime
       port: waypoints_ack
       direction: out
       boundary: endpoint
-    - owner: persistent_cpp_navigation_client
+    - owner: lingtu_gateway
       port: waypoints_ack
       direction: in
       boundary: native
@@ -567,13 +567,13 @@ topics:
     frame: map
     producer: native_nav_runtime
     consumers:
-    - host_bus
+    - lingtu_gateway
     port_bindings:
     - owner: native_nav_runtime
       port: waypoints_status
       direction: out
       boundary: endpoint
-    - owner: host_bus
+    - owner: lingtu_gateway
       port: waypoints_status
       direction: in
       boundary: native
@@ -587,11 +587,11 @@ topics:
     native_contract: true
     role: native_multi_plan_request
     frame: map
-    producer: native_navigation_command_client
+    producer: lingtu_gateway
     consumers:
     - native_nav_runtime
     port_bindings:
-    - owner: persistent_cpp_navigation_client
+    - owner: lingtu_gateway
       port: multi_plan_request
       direction: out
       boundary: native
@@ -611,13 +611,13 @@ topics:
     frame: map
     producer: native_nav_runtime
     consumers:
-    - persistent_cpp_navigation_client
+    - lingtu_gateway
     port_bindings:
     - owner: native_nav_runtime
       port: multi_plan_result
       direction: out
       boundary: endpoint
-    - owner: persistent_cpp_navigation_client
+    - owner: lingtu_gateway
       port: multi_plan_result
       direction: in
       boundary: native

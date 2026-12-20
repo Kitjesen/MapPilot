@@ -55,6 +55,7 @@ fn test_no_go_geometry_and_json_roundtrip() {
         max: [2.0, 2.5, 2.2],
         label: "Lobby \"Glass\"".to_string(),
         kind: "glass".to_string(),
+        polygon: Vec::new(),
     }];
     let json = no_go::serialize_no_go_regions_json(&regions);
     let parsed = no_go::parse_no_go_regions_json(&json).expect("parse roundtrip");

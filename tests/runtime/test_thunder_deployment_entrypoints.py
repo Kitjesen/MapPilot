@@ -337,12 +337,12 @@ def test_thunder_slam_dds_service_runs_cpp_runtime() -> None:
     assert "Description=LingTu C++ Zenoh SLAM runtime" in text
     assert "After=network-online.target" in text
     assert "Wants=network-online.target" in text
-    assert "After=network-online.target lt-lidar.service" not in text
+    assert "After=network-online.target lt-lidar.service" in text
+    assert "ConditionPathExists=!/etc/doso/features/lidar.disabled" in text
     assert "Wants=network-online.target lt-lidar.service" not in text
     assert "systemd-time-wait-sync.service" not in text
     assert "wait_for_time_sync.sh" not in text
     assert "time-sync.target" not in text
-    assert "lt-lidar.service" not in text
     assert "robot-lidar.service" not in text
     assert "Environment=LINGTU_SLAM_BIN=" not in text
     assert "LINGTU_SLAM_BACKEND=ltlio" in text
@@ -1132,8 +1132,8 @@ def test_native_dds_build_scripts_check_service_binaries() -> None:
     assert "pure-Rust navigation binary missing" in nav
     assert "LINGTU_NAV_CPP_BUILD_TESTS:-ON" in nav
     assert "LINGTU_NAV_ENDPOINT_RUN_TESTS:-" in nav
-    assert "cargo build -p lingtu_nav_rt --bin navd" in nav
-    assert "cargo build -p lingtu_nav_client -p lingtu_inspection_core_rs --lib" in nav
+    assert "cargo build -p lingtu_nav_rt -p lingtu_nav_client -p lingtu_inspection_core_rs" in nav
+    assert "--bin navd --lib" in nav
     assert "cargo test -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_inspection_core_rs" in nav
     assert "libddsc|libpcl_|libvtk" in nav
     assert not (ROOT / "src/nav/cpp").exists()
@@ -1170,7 +1170,7 @@ def test_nav_control_external_path_is_explicit_legacy_smoke_only() -> None:
     assert "topics::MAP_CLEARING.wire_key" in client
     assert "topics::CLOUD_CLEARING.wire_key" in client
     assert "topics::SEMANTIC_INSTRUCTION.wire_key" in client
-    assert "use lingtu_zenoh_bus::BusSession;" in client
+    assert "use lingtu_zenoh_bus::{BusSession," in client
     assert "dds_qset_reliability" not in text
     assert "dds_qset_reliability" not in client
     assert "client.publish_clear(target)" in text
@@ -1199,7 +1199,7 @@ def test_typed_navigation_client_uses_application_ack_as_authority() -> None:
 
     assert "if ack.request_id == req.request_id" in c_api
     assert "topics::NAV_COMMAND_ACK.wire_key" in c_api
-    assert "if ack.request_id == req.request_id" in client
+    assert "|a: &msg::NavigationCommandAck| a.request_id.as_str()" in client
     assert "topics::NAV_COMMAND_ACK.wire_key" in client
     assert "dds_wait_for_acks" not in c_api
     assert "dds_wait_for_acks" not in client
@@ -1209,7 +1209,7 @@ def test_native_nav_endpoint_uses_shared_dds_qos_catalog() -> None:
     navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
     cargo = _read("src/kernels/nav/nav_rt/Cargo.toml")
 
-    assert "use lingtu_zenoh_bus::BusSession;" in navd_bin
+    assert "use lingtu_zenoh_bus::{BusSession, QosProfile};" in navd_bin
     assert "topics::CMD_VEL.wire_key" in navd_bin
     assert "topics::CMD_VEL.qos" in navd_bin
     assert "dds_qset_reliability" not in navd_bin
@@ -1268,9 +1268,9 @@ def test_scripts_readme_uses_product_control_as_field_entrypoint() -> None:
     text = _read("scripts/README.md")
 
     assert "deploy/deploy_robot.sh" in text
-    assert "scripts/lingtu switch teleop --robot unitree/go2 --env real" in text
+    assert "scripts/lingtu up --profile standard --robot unitree/go2 --env real" in text
     assert "scripts/lingtu status --robot unitree/go2 --env real" in text
-    assert "scripts/lingtu stop --robot unitree/go2 --env real" in text
+    assert "scripts/lingtu down --robot unitree/go2 --env real" in text
     assert "only executes `python -m lingtu.control`" in text
     assert "Build and deploy the old ROS OTA package" not in text
     assert "validate_lcm_jsonl_feed.py" not in text

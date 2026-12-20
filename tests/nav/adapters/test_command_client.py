@@ -26,7 +26,7 @@ from runtime.msgs import (
 
 def test_navigation_task_enums_are_append_only_and_paused_is_not_terminal():
     assert [int(kind) for kind in NavigationCommandKind] == [
-        1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+        1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
     ]
     assert [int(state) for state in NavigationGoalState] == list(range(1, 7))
 

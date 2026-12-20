@@ -36,7 +36,10 @@ def test_driver_status_does_not_interrupt_navigation() -> None:
     assert "DriverAuthorityLost" not in navd_bin + navd_lifecycle + navd_lib
     assert "rt.handle_driver_control_state(" in driver_drain
     assert "self.stop_evidence.on_driver_state(ds, mono_s);" in driver_handler
-    assert "if !(motors_dropped || posture_grounded || fault_entered)" in driver_handler
+    assert (
+        "if !(hw_estop || fault_entered || overtemp || yunzhuo_takeover || motors_dropped || posture_grounded || body_height_active) { return false; }"
+        in " ".join(driver_handler.split())
+    )
     assert "cancel_active_goal" not in driver_drain
     assert "fail_active_goal" not in driver_drain
 

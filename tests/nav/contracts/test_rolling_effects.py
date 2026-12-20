@@ -46,9 +46,11 @@ def test_cargo_manifest_wires_navd_and_rolling_segment_library() -> None:
 def test_native_endpoint_handles_rolling_segments_through_dedicated_methods() -> None:
     source = _read(NAVD_BIN) + "\n" + _read(NAVD_GOAL_FLOW) + "\n" + _read(NAVD_LIFECYCLE)
     assert "fn handle_segment_request(" in source
-    assert "fn cancel_active_segment(" in source
+    assert "fn cancel_active_goal(" in source
+    assert "fn emit_goal_terminal(" in source
+    assert "SEGMENT_STATE_CANCELLED" in source
     assert "rt.handle_segment_request(" in source
-    assert "plan_execution_segment(" in source
+    assert "plan_execution_segment_3d(" in source
     assert "SEGMENT_STATE_STALE_BINDING" in source
 
 

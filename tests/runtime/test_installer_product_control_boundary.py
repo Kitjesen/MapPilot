@@ -207,7 +207,7 @@ def test_gateway_key_helper_points_to_product_switch() -> None:
 def test_deployment_guide_uses_product_lifecycle_commands() -> None:
     guide = _read("docs/operations.md")
 
-    assert "switch / status / stop" in guide
+    assert "up / mode / status / down" in guide
     assert "svc restart" not in guide
     assert "svc reapply" not in guide
 

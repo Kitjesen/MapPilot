@@ -54,7 +54,7 @@ def _command_drain_stage() -> str:
     return _block_after(
         _main_loop(),
         "// 2. Process control commands & queries.",
-        "// 3. Refresh live static-map obstacle clearing, collect planner results, advance inspection.",
+        "// 3. Refresh live static-map obstacle clearing, collect planner results, advance missions.",
     )
 
 
@@ -177,8 +177,7 @@ def test_epoch_reset_keeps_synchronous_external_side_effects_in_main() -> None:
         "enums::NavigationCommandKind::RESUME_AUTONOMY =>",
     )
 
-    assert "self.cancel_active_goal(" in mode_switch
-    assert "self.cancel_active_segment(" in mode_switch
+    assert 'self.cancel_active_goal("mode_switched", goal_pub, seg_status_pub)' in mode_switch
     assert "self.operator.clear(" in mode_switch
     assert "self.smoother.reset()" in mode_switch
     assert "rt.inspection_exec\n" in source or "inspection_exec" in source

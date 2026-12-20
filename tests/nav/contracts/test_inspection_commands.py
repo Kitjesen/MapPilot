@@ -91,14 +91,14 @@ def test_navd_delegates_inspection_lifecycle_to_inspection_executor() -> None:
         "enums::InspectionCommandKind::RESUME",
     )
     assert "self.inspection_exec.request_pause(" in pause_block
-    assert 'self.cancel_active_goal("inspection_paused", goal_pub);' in pause_block
+    assert 'self.cancel_active_goal("inspection_paused", goal_pub, seg_status_pub);' in pause_block
     assert "self.inspection_exec.commit_pause(now_s);" in pause_block
     assert pause_block.index("request_pause") < pause_block.index("cancel_active_goal")
     assert pause_block.index("cancel_active_goal") < pause_block.index("commit_pause")
 
     cancel_block = handler.split("enums::InspectionCommandKind::CANCEL", 1)[1]
     assert "self.inspection_exec.request_cancel(" in cancel_block
-    assert 'self.cancel_active_goal("inspection_cancelled", goal_pub);' in cancel_block
+    assert 'self.cancel_active_goal("inspection_cancelled", goal_pub, seg_status_pub);' in cancel_block
     assert "self.inspection_exec.commit_cancel(now_s);" in cancel_block
     assert cancel_block.index("request_cancel") < cancel_block.index("cancel_active_goal")
     assert cancel_block.index("cancel_active_goal") < cancel_block.index("commit_cancel")

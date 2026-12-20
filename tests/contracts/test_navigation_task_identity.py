@@ -85,6 +85,7 @@ def test_navigation_task_identity_is_distinct_from_command_attempt_identity() ->
             "authority",
             "hold_reason",
             "failure_code",
+            "physical_settled",
         ],
     }
     for name, expected_fields in expected.items():
