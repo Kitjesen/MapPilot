@@ -7,10 +7,11 @@ export tool here, not a dependency of native field navigation.
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from typing import Any
 
 import mujoco
 import numpy as np
@@ -19,9 +20,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
-from tools.bench.body_export import export_body, native_body_text
-from tools.bench.body_model import BodyModel
-from tools.bench.body_physics import export_body as export_mjcf_body
+from tools.robot.body_export import export_body, native_body_text
+from tools.robot.body_model import BodyModel
 
 FEET = tuple(f"{leg}_foot" for leg in ("FL", "FR", "RL", "RR"))
 GO2_BODY = Path("config/robots/unitree/go2/body/go2_raised_nominal.body2")
@@ -137,6 +137,62 @@ def _navigation_box(name: str, parts: list[dict], height_parts: list[dict] | Non
     }
 
 
+def _export_mjcf_parts(
+    model: Any,
+    data: Any,
+    support_bodies: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    """Collect descendant collision geoms of base_link in a yaw-only frame."""
+    mujoco.mj_kinematics(model, data)
+    base = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "base_link")
+    w, x, y, z = data.xquat[base]
+    yaw = math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+    cosine, sine = math.cos(yaw), math.sin(yaw)
+    base_rotation = np.array([[cosine, -sine, 0.0], [sine, cosine, 0.0], [0.0, 0.0, 1.0]])
+    base_position = np.asarray(data.xpos[base])
+    parts: list[dict[str, Any]] = []
+    for geom in range(model.ngeom):
+        body = int(model.geom_bodyid[geom])
+        ancestor = body
+        while ancestor > 0 and ancestor != base:
+            ancestor = int(model.body_parentid[ancestor])
+        if ancestor != base or not (model.geom_contype[geom] or model.geom_conaffinity[geom]):
+            continue
+        kind = int(model.geom_type[geom])
+        size = np.asarray(model.geom_size[geom], dtype=float)
+        rotation = base_rotation.T @ np.asarray(data.geom_xmat[geom]).reshape(3, 3)
+        center = base_rotation.T @ (np.asarray(data.geom_xpos[geom]) - base_position)
+        if kind == mujoco.mjtGeom.mjGEOM_BOX:
+            half = size.copy()
+            source = "box"
+        elif kind == mujoco.mjtGeom.mjGEOM_CYLINDER:
+            half = np.array([size[0], size[0], size[1]])
+            source = "cylinder"
+        elif kind == mujoco.mjtGeom.mjGEOM_SPHERE:
+            half = np.repeat(size[0], 3)
+            rotation = np.eye(3)
+            source = "sphere"
+        elif kind == mujoco.mjtGeom.mjGEOM_CAPSULE:
+            half = np.array([size[0], size[0], size[0] + size[1]])
+            source = "capsule"
+        else:
+            raise ValueError(f"Robot collision geom {geom} has unsupported primitive type {kind}")
+        name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, body)
+        parts.append({
+            "link": f"{name}_{geom}",
+            "body": name,
+            "geom_id": geom,
+            "source_type": source,
+            "center": center.tolist(),
+            "rotation": rotation.tolist(),
+            "half_size": half.tolist(),
+            "radius_m": float(size[0]) if source != "box" else 0.0,
+            "half_length_m": float(size[1]) if source in {"cylinder", "capsule"} else 0.0,
+            "support_contact": name in support_bodies,
+        })
+    return parts
+
+
 def export_thunder(output: Path, sim_output: Path) -> dict:
     """Keep the chassis outline and four nominal leg footprints in eight parts."""
     source = ROOT / "sim/packages/robots/doso/thunder_v4/mjcf/thunderv4.xml"
@@ -147,13 +203,8 @@ def export_thunder(output: Path, sim_output: Path) -> dict:
         raise ValueError("Thunder source has no v4_nominal_stand keyframe")
     mujoco.mj_resetDataKeyframe(model, data, key)
     mujoco.mj_forward(model, data)
-    base = model.body("base_link").id
-    state = SimpleNamespace(position=np.array(data.xpos[base]),
-                            orientation=np.array(data.xquat[base])[[1, 2, 3, 0]])
-    engine = SimpleNamespace(model=model, data=data, sim_time=0., get_robot_state=lambda: state)
     output.parent.mkdir(parents=True, exist_ok=True)
-    exported = export_mjcf_body(engine, output, FEET)
-    source_parts = exported["parts"]
+    source_parts = _export_mjcf_parts(model, data, FEET)
     chassis = [part for part in source_parts if part["body"] == "base_link"]
     # The first three source boxes form the central chassis. Keep the narrow
     # nose, tail and raised sensor separate so their empty corners stay empty.
@@ -175,7 +226,7 @@ def export_thunder(output: Path, sim_output: Path) -> dict:
         source_bounds.append({"link": part["link"], "body": part["body"],
                               "minimum": low.tolist(), "maximum": high.tolist()})
     report = dict(
-        robot=exported["robot"], primitive_count=len(parts), parts=parts,
+        robot="doso/thunder_v4", primitive_count=len(parts), parts=parts,
         source_mjcf=source.relative_to(ROOT).as_posix(), model_name="thunderv4_navigation",
         source_keyframe="v4_nominal_stand", source_qpos=data.qpos.tolist(),
         joint_angles={model.joint(j).name: float(data.qpos[model.jnt_qposadr[j]])

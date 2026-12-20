@@ -174,7 +174,6 @@ WORLDS = {
     "building_scene": _SIM_ROOT / "packages/worlds/building/physics/building_scene.xml",
     "factory": _SIM_ROOT / "compat/engine/worlds/factory_scene.xml",
     "factory_scene": _SIM_ROOT / "compat/engine/worlds/factory_scene.xml",
-    "flat_showcase": _SIM_ROOT / "compat/engine/worlds/flat_showcase.xml",
     "industrial_park": _SIM_ROOT / "packages/worlds/industrial_park/physics/industrial_park_scene.xml",
     "industrial_park_scene": _SIM_ROOT / "packages/worlds/industrial_park/physics/industrial_park_scene.xml",
     "industrial_demo": _SIM_ROOT / "compat/engine/worlds/industrial_demo_scene.xml",

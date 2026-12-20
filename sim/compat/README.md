@@ -6,8 +6,6 @@ and reference assets needed by existing compatibility paths.
 ## Contents
 
 - `engine/`: the legacy in-process Python engine and its direct-engine worlds.
-- `sensors/`: compatibility sensor implementations, including the legacy
-  Mid-360 adapter.
 
 ## Boundary
 

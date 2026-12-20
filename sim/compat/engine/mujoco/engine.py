@@ -1423,7 +1423,7 @@ class MuJoCoEngine(SimEngine):
         """Read current LiDAR point cloud.
 
         Returns:
-            (N, 4) float32 XYZI world frame, or (N, 3) from livox_mid360 module
+            (N, 4) float32 XYZI world frame, or (N, 3) from ray_caster_lidar plugin
         """
         if self._lidar is None:
             return np.zeros((0, 4), dtype=np.float32)

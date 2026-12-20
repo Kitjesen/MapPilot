@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_URDF = ROOT / "tools/assets/robots/go2/urdf/go2_mid360_flatpack.urdf"
 sys.path.insert(0, str(ROOT))
 
-from tools.bench.body_model import BodyModel
+from tools.robot.body_model import BodyModel
 
 
 def native_body_text(parts: list[dict]) -> str:

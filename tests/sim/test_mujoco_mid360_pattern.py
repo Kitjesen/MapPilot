@@ -11,8 +11,7 @@ pytestmark = [pytest.mark.sim]
 
 np = import_numpy_or_skip()
 
-from sim.compat.engine.mujoco.lidar import MuJoCoLidar
-from sim.compat.sensors.livox_mid360 import read_plugin_lidar
+from sim.compat.engine.mujoco.lidar import MuJoCoLidar, read_plugin_lidar
 
 ROOT = Path(__file__).resolve().parents[2]
 MID360_PATTERN = ROOT / "sim/packages/sensors/livox/mid360/assets/mid360.npy"

@@ -8,7 +8,7 @@ import pytest
 
 pytest.importorskip("mujoco")
 
-from tools.bench.body_model import BodyModel
+from tools.robot.body_model import BodyModel
 
 ROOT = Path(__file__).resolve().parents[2]
 URDF = ROOT / "tools/assets/robots/go2/urdf/go2_mid360_flatpack.urdf"

@@ -46,10 +46,7 @@ class CameraConfig:
 
 @dataclass
 class LidarConfig:
-    """LiDAR configuration (Livox MID-360 parameters).
-
-    Reference: sim/compat/sensors/livox_mid360.py parameter definitions.
-    """
+    """LiDAR configuration (Livox MID-360 parameters)."""
 
     body_name: str = _MUJOCO_LIDAR.child  # MuJoCo mounting body name
     sensor_name: str = "lidar_mid360"  # ray_caster plugin sensor name (method A)
