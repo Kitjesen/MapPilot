@@ -144,10 +144,9 @@ impl NavdRuntime {
                                         }
                                     }
                                     let tid = mission.task_id.clone();
-                                    self.cancel_active_goal("preempted_by_waypoints", goal_pub);
-                                    self.cancel_active_segment(
+                                    self.cancel_active_goal(
                                         "preempted_by_waypoints",
-                                        SEGMENT_STATE_CANCELLED,
+                                        goal_pub,
                                         seg_status_pub,
                                     );
                                     self.cancel_active_inspection("preempted_by_waypoints", now_s);
@@ -234,7 +233,11 @@ impl NavdRuntime {
                             self.waypoint_status_dirty = true;
                             if matches!(action, MissionAction::Finished | MissionAction::Failed(_))
                             {
-                                self.cancel_active_goal("waypoint_skipped_end", goal_pub);
+                                self.cancel_active_goal(
+                                    "waypoint_skipped_end",
+                                    goal_pub,
+                                    seg_status_pub,
+                                );
                                 self.smoother.reset();
                             }
                             self.apply_waypoint_action(
@@ -290,7 +293,7 @@ impl NavdRuntime {
                         Ok(()) => {
                             self.waypoint_pending_dispatch = None;
                             self.waypoint_status_dirty = true;
-                            self.cancel_active_goal("waypoint_paused", goal_pub);
+                            self.cancel_active_goal("waypoint_paused", goal_pub, seg_status_pub);
                             self.smoother.reset();
                             self.lifecycle_state = enums::NavigationLifecycle::PAUSED;
                             self.persist_waypoint_checkpoint();
@@ -355,7 +358,7 @@ impl NavdRuntime {
                         m.cancel(&req.reason);
                         self.waypoint_pending_dispatch = None;
                         self.waypoint_status_dirty = true;
-                        self.cancel_active_goal("waypoint_cancelled", goal_pub);
+                        self.cancel_active_goal("waypoint_cancelled", goal_pub, seg_status_pub);
                         self.smoother.reset();
                         self.persist_waypoint_checkpoint();
                         (true, "cancelled".to_owned(), tid)
@@ -693,29 +696,32 @@ impl NavdRuntime {
             self.plan_job_seq + 1
         );
         let keep_running = continue_motion
-            && self.active_goal.as_ref().is_some_and(|g| !g.paused)
+            && self
+                .active_goal
+                .as_ref()
+                .is_some_and(|g| !g.paused && g.segment.is_none())
             && !self.nav_fsm.recovering()
             && self.tracker.has_path();
 
         if self.has_valid_static_map() {
-            self.cancel_active_segment(
-                "preempted_by_waypoints",
-                SEGMENT_STATE_CANCELLED,
-                seg_status_pub,
-            );
             if keep_running {
                 self.cancel_pending_goal("superseded_by_waypoint_chunk", goal_pub);
             } else {
                 self.cancel_pending_goal("superseded_by_waypoint_chunk", goal_pub);
                 if let Some(prev) = self.active_goal.take() {
                     prev.cancel_flag.store(true, Ordering::SeqCst);
-                    self.emit_goal_status(
-                        goal_pub,
-                        &prev.task_id,
-                        &prev.request_id,
-                        prev.goal_epoch,
+                    let reason = if prev.segment.is_some() {
+                        "preempted_by_waypoints"
+                    } else {
+                        "superseded_by_waypoint_chunk"
+                    };
+                    self.emit_goal_terminal(
+                        &prev,
                         enums::NavigationGoalState::CANCELLED,
-                        "superseded_by_waypoint_chunk",
+                        SEGMENT_STATE_CANCELLED,
+                        reason,
+                        goal_pub,
+                        seg_status_pub,
                     );
                 }
                 self.reset_goal_executors();
@@ -779,6 +785,7 @@ impl NavdRuntime {
                 via_milestones: Vec::new(),
                 via_cursor_idx: 0,
                 execution_map: None,
+                segment: None,
                 reference_path: Vec::new(),
                 reference_path_flat: Vec::new(),
                 cancel_flag,
@@ -816,21 +823,21 @@ impl NavdRuntime {
         }
         let actual_terminal = milestones.last().cloned().ok_or("empty_chain_path")?;
 
-        self.cancel_active_segment(
-            "preempted_by_waypoints",
-            SEGMENT_STATE_CANCELLED,
-            seg_status_pub,
-        );
         self.cancel_pending_goal("superseded_by_waypoint_chunk", goal_pub);
         if let Some(prev) = self.active_goal.take() {
             prev.cancel_flag.store(true, Ordering::SeqCst);
-            self.emit_goal_status(
-                goal_pub,
-                &prev.task_id,
-                &prev.request_id,
-                prev.goal_epoch,
+            let reason = if prev.segment.is_some() {
+                "preempted_by_waypoints"
+            } else {
+                "superseded_by_waypoint_chunk"
+            };
+            self.emit_goal_terminal(
+                &prev,
                 enums::NavigationGoalState::CANCELLED,
-                "superseded_by_waypoint_chunk",
+                SEGMENT_STATE_CANCELLED,
+                reason,
+                goal_pub,
+                seg_status_pub,
             );
         }
         if !keep_running {
@@ -869,6 +876,7 @@ impl NavdRuntime {
             via_milestones: milestones,
             via_cursor_idx: 0,
             execution_map: None,
+            segment: None,
             reference_path: Vec::new(),
             reference_path_flat: Vec::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -990,6 +998,7 @@ impl NavdRuntime {
         Ok((stitched, milestones, skipped))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_chain_plan_reply(
         &mut self,
         plan_job_id: u64,
@@ -1000,6 +1009,7 @@ impl NavdRuntime {
         goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
         path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
         local_path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
     ) {
         // 1. Background `continue_motion` replacement chunk.
         if self
@@ -1048,13 +1058,13 @@ impl NavdRuntime {
 
                     if let Some(prev) = self.active_goal.take() {
                         prev.cancel_flag.store(true, Ordering::SeqCst);
-                        self.emit_goal_status(
-                            goal_pub,
-                            &prev.task_id,
-                            &prev.request_id,
-                            prev.goal_epoch,
+                        self.emit_goal_terminal(
+                            &prev,
                             enums::NavigationGoalState::CANCELLED,
+                            SEGMENT_STATE_CANCELLED,
                             "superseded_by_waypoint_chunk",
+                            goal_pub,
+                            seg_status_pub,
                         );
                     }
                     let pts = outcome.path;
@@ -1127,13 +1137,13 @@ impl NavdRuntime {
                             MissionAction::Finished | MissionAction::Failed(_) => {
                                 if let Some(prev) = self.active_goal.take() {
                                     prev.cancel_flag.store(true, Ordering::SeqCst);
-                                    self.emit_goal_status(
-                                        goal_pub,
-                                        &prev.task_id,
-                                        &prev.request_id,
-                                        prev.goal_epoch,
+                                    self.emit_goal_terminal(
+                                        &prev,
                                         enums::NavigationGoalState::CANCELLED,
+                                        SEGMENT_STATE_CANCELLED,
                                         "waypoint_mission_terminated",
+                                        goal_pub,
+                                        seg_status_pub,
                                     );
                                 }
                                 self.reset_goal_executors();
@@ -1288,11 +1298,12 @@ impl NavdRuntime {
                                 mono_s,
                                 goal_pub,
                                 local_path_pub,
+                                seg_status_pub,
                             );
                         }
                     }
                 } else {
-                    self.fail_active_goal(&reason, goal_pub);
+                    self.fail_active_goal(&reason, SEGMENT_STATE_FAILED, goal_pub, seg_status_pub);
                 }
             }
         }

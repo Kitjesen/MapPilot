@@ -70,7 +70,6 @@ impl NavdRuntime {
     ) -> bool {
         let had_active = self.active_goal.is_some()
             || self.pending_goal.is_some()
-            || self.active_segment.is_some()
             || self.operator.has_authority
             || self.inspection_goal_dispatched
             || self.inspection_exec.active()
@@ -78,8 +77,7 @@ impl NavdRuntime {
         if !had_active {
             return false;
         }
-        self.cancel_active_goal(reason, goal_pub);
-        self.cancel_active_segment(reason, SEGMENT_STATE_CANCELLED, seg_status_pub);
+        self.cancel_active_goal(reason, goal_pub, seg_status_pub);
         self.cancel_active_inspection(reason, now_s);
         self.cancel_active_waypoint_mission(reason);
         self.operator.clear(reason);
@@ -151,6 +149,7 @@ impl NavdRuntime {
         &mut self,
         mono_s: f64,
         goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
         profile_req_pub: &lingtu_zenoh_bus::TypedPublisher<msg::MotionProfileRequest>,
     ) {
         const STAIR_PROFILE_REPUB_S: f64 = 0.20;
@@ -223,7 +222,12 @@ impl NavdRuntime {
                         } else {
                             "stair_profile_switch_failed"
                         };
-                        self.fail_active_goal(reason, goal_pub);
+                        self.fail_active_goal(
+                            reason,
+                            SEGMENT_STATE_FAILED,
+                            goal_pub,
+                            seg_status_pub,
+                        );
                         return;
                     }
                     _ => {}
@@ -244,7 +248,12 @@ impl NavdRuntime {
                 self.stair_profile_was_on_stairs = false;
                 self.stair_profile_requirement = None;
             } else {
-                self.fail_active_goal("stair_profile_switch_timeout", goal_pub);
+                self.fail_active_goal(
+                    "stair_profile_switch_timeout",
+                    SEGMENT_STATE_FAILED,
+                    goal_pub,
+                    seg_status_pub,
+                );
             }
             return;
         }
@@ -571,12 +580,7 @@ impl NavdRuntime {
                     .as_ref()
                     .map(|p| p.request_id.clone())
                     .unwrap_or_default();
-                self.cancel_active_goal("posture_stop_required", goal_pub);
-                self.cancel_active_segment(
-                    "posture_stop_required",
-                    SEGMENT_STATE_CANCELLED,
-                    seg_status_pub,
-                );
+                self.cancel_active_goal("posture_stop_required", goal_pub, seg_status_pub);
                 self.cancel_active_inspection("posture_stop_required", now_s);
                 self.cancel_active_waypoint_mission("posture_stop_required");
                 self.operator.clear("posture_stop_required");
@@ -852,12 +856,45 @@ impl NavdRuntime {
         self.proactive_replan.reset();
     }
 
+    pub(super) fn emit_goal_terminal(
+        &mut self,
+        goal: &ActiveGoal,
+        nav_state: i32,
+        seg_state: i32,
+        reason: &str,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
+    ) {
+        if let Some(seg) = goal.segment.as_ref() {
+            let _ = seg_status_pub.publish(&msg::ExplorationSegmentStatus {
+                header: now_header("map"),
+                request_id: seg.request_id.clone(),
+                state: seg_state,
+                session_id: seg.session_id.clone(),
+                reset_epoch: seg.reset_epoch,
+                generation: seg.generation,
+                live: seg.live,
+                reason: reason.to_owned(),
+            });
+        } else {
+            self.emit_goal_status(
+                goal_pub,
+                &goal.task_id,
+                &goal.request_id,
+                goal.goal_epoch,
+                nav_state,
+                reason,
+            );
+        }
+    }
+
     pub(super) fn finish_goal_reached(
         &mut self,
         now_s: f64,
         goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
         global_path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
         local_path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
     ) -> bool {
         self.counters.goals_reached += 1;
         self.progress = 1.0;
@@ -867,13 +904,13 @@ impl NavdRuntime {
         self.recovery_state = enums::NavigationRecoveryState::IDLE;
         self.hold_reason.clear();
         if let Some(g) = self.active_goal.take() {
-            self.emit_goal_status(
-                goal_pub,
-                &g.task_id,
-                &g.request_id,
-                g.goal_epoch,
+            self.emit_goal_terminal(
+                &g,
                 enums::NavigationGoalState::REACHED,
+                SEGMENT_STATE_REACHED,
                 "reached",
+                goal_pub,
+                seg_status_pub,
             );
             if g.from_inspection {
                 self.inspection_goal_dispatched = false;
@@ -946,6 +983,7 @@ impl NavdRuntime {
         &mut self,
         reason: &str,
         goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
     ) {
         self.cancel_pending_goal(reason, goal_pub);
         if let Some(g) = self.active_goal.take() {
@@ -953,13 +991,13 @@ impl NavdRuntime {
             if g.from_inspection {
                 self.inspection_goal_dispatched = false;
             }
-            self.emit_goal_status(
-                goal_pub,
-                &g.task_id,
-                &g.request_id,
-                g.goal_epoch,
+            self.emit_goal_terminal(
+                &g,
                 enums::NavigationGoalState::CANCELLED,
+                SEGMENT_STATE_CANCELLED,
                 reason,
+                goal_pub,
+                seg_status_pub,
             );
         }
         self.reset_goal_executors();
@@ -978,18 +1016,20 @@ impl NavdRuntime {
     pub(super) fn fail_active_goal(
         &mut self,
         reason: &str,
+        seg_state: i32,
         goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
     ) {
         self.cancel_pending_goal(reason, goal_pub);
         let (from_insp, from_wp) = if let Some(g) = self.active_goal.take() {
             g.cancel_flag.store(true, Ordering::SeqCst);
-            self.emit_goal_status(
-                goal_pub,
-                &g.task_id,
-                &g.request_id,
-                g.goal_epoch,
+            self.emit_goal_terminal(
+                &g,
                 enums::NavigationGoalState::FAILED,
+                seg_state,
                 reason,
+                goal_pub,
+                seg_status_pub,
             );
             (g.from_inspection, g.from_waypoints)
         } else {
@@ -1026,6 +1066,7 @@ impl NavdRuntime {
     }
 
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_fsm_decision(
         &mut self,
         dec: &NavDecision,
@@ -1034,15 +1075,21 @@ impl NavdRuntime {
         mono_s: f64,
         goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
         local_path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
     ) {
         match dec.action {
             LT_NAV_ACTION_START_REPLAN => {
-                self.submit_goal_replan(pos, yaw, mono_s, goal_pub, local_path_pub);
+                self.submit_goal_replan(pos, yaw, mono_s, goal_pub, local_path_pub, seg_status_pub);
             }
             LT_NAV_ACTION_START_RECOVERY => {
                 if self.on_steep_stair(pos) {
                     self.counters.plans_failed += 1;
-                    self.fail_active_goal("stair_blocked_no_spin", goal_pub);
+                    self.fail_active_goal(
+                        "stair_blocked_no_spin",
+                        SEGMENT_STATE_FAILED,
+                        goal_pub,
+                        seg_status_pub,
+                    );
                     return;
                 }
                 self.mppi_local.reset();
@@ -1061,39 +1108,14 @@ impl NavdRuntime {
                 } else {
                     &dec.reason
                 };
-                self.cancel_active_goal(reason, goal_pub);
+                self.cancel_active_goal(reason, goal_pub, seg_status_pub);
                 self.cancel_active_waypoint_mission(reason);
             }
             LT_NAV_ACTION_FAIL => {
                 self.counters.plans_failed += 1;
-                self.fail_active_goal(&dec.reason, goal_pub);
+                self.fail_active_goal(&dec.reason, SEGMENT_STATE_FAILED, goal_pub, seg_status_pub);
             }
             _ => {}
-        }
-    }
-
-    pub(super) fn cancel_active_segment(
-        &mut self,
-        reason: &str,
-        state: i32,
-        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
-    ) {
-        if let Some(seg) = self.active_segment.take() {
-            let _ = seg_status_pub.publish(&msg::ExplorationSegmentStatus {
-                header: now_header("map"),
-                request_id: seg.request_id,
-                state,
-                session_id: seg.session_id,
-                reset_epoch: seg.reset_epoch,
-                generation: seg.generation,
-                live: seg.live,
-                reason: reason.to_owned(),
-            });
-            self.tracker.clear();
-            self.mppi_local.reset();
-            if self.active_goal.is_none() {
-                self.clear_global_path(None);
-            }
         }
     }
 

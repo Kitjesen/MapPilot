@@ -133,6 +133,15 @@ fn cstr_str(bytes: &'static [u8]) -> &'static str {
 const SEM_HAZARD_COST_THRESH: f64 = 6.5;
 const SEMANTIC_REPLAN_COOLDOWN_S: f64 = 1.5;
 
+#[derive(Clone)]
+struct SegmentMeta {
+    request_id: String,
+    session_id: String,
+    reset_epoch: u64,
+    generation: u64,
+    live: bool,
+}
+
 struct ActiveGoal {
     task_id: String,
     request_id: String,
@@ -156,6 +165,7 @@ struct ActiveGoal {
     via_milestones: Vec<ViaMilestone>,
     via_cursor_idx: usize,
     execution_map: Option<(String, u64)>,
+    segment: Option<SegmentMeta>,
     reference_path: Vec<[f64; 3]>,
     reference_path_flat: Vec<f64>,
     cancel_flag: Arc<AtomicBool>,
@@ -598,15 +608,6 @@ impl ProactiveReplanGate {
     }
 }
 
-struct ActiveSegment {
-    request_id: String,
-    session_id: String,
-    reset_epoch: u64,
-    generation: u64,
-    live: bool,
-    blocked_since_s: Option<f64>,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PosturePhase {
     Prepare,
@@ -813,7 +814,6 @@ struct NavdRuntime {
     proactive_replan: ProactiveReplanGate,
     active_goal: Option<ActiveGoal>,
     pending_goal: Option<ActiveGoal>,
-    active_segment: Option<ActiveSegment>,
     exec_grid: Option<(msg::ExplorationExecutionGrid, f64)>,
     semantic_view_frame_epoch: u64,
     inspection_store: Option<InspectionStore>,
@@ -1030,7 +1030,6 @@ impl NavdRuntime {
             proactive_replan: ProactiveReplanGate::default(),
             active_goal: None,
             pending_goal: None,
-            active_segment: None,
             exec_grid: None,
             semantic_view_frame_epoch: 1,
             inspection_store,
@@ -1494,12 +1493,7 @@ impl NavdRuntime {
             }
             enums::NavigationCommandKind::TASK_CANCEL => {
                 if req.task_id.is_empty() {
-                    self.cancel_active_goal("cancelled_by_command", goal_pub);
-                    self.cancel_active_segment(
-                        "cancelled_by_command",
-                        SEGMENT_STATE_CANCELLED,
-                        seg_status_pub,
-                    );
+                    self.cancel_active_goal("cancelled_by_command", goal_pub, seg_status_pub);
                     self.cancel_active_inspection("cancelled_by_command", now_s);
                     self.cancel_active_waypoint_mission("cancelled_by_command");
                     self.smoother.reset();
@@ -1515,24 +1509,14 @@ impl NavdRuntime {
                         .is_some_and(|a| a.task_id == req.task_id);
                     let matches_insp = self.inspection_exec.active()
                         && self.inspection_exec.status().task_id == req.task_id.as_bytes();
-                    let matches_seg = self
-                        .active_segment
-                        .as_ref()
-                        .is_some_and(|s| s.request_id == req.task_id);
                     let matches_wp = self
                         .waypoint_mission
                         .as_ref()
                         .is_some_and(|m| m.is_active() && m.task_id == req.task_id);
-                    if !matches_pending
-                        && !matches_active
-                        && !matches_insp
-                        && !matches_seg
-                        && !matches_wp
-                    {
+                    if !matches_pending && !matches_active && !matches_insp && !matches_wp {
                         let reason = if self.active_goal.is_some()
                             || self.pending_goal.is_some()
                             || self.inspection_exec.active()
-                            || self.active_segment.is_some()
                             || self
                                 .waypoint_mission
                                 .as_ref()
@@ -1552,12 +1536,9 @@ impl NavdRuntime {
                         let active_from_wp = matches_active
                             && self.active_goal.as_ref().is_some_and(|g| g.from_waypoints);
                         if matches_active {
-                            self.cancel_active_goal("cancelled_by_command", goal_pub);
-                        }
-                        if matches_seg {
-                            self.cancel_active_segment(
+                            self.cancel_active_goal(
                                 "cancelled_by_command",
-                                SEGMENT_STATE_CANCELLED,
+                                goal_pub,
                                 seg_status_pub,
                             );
                         }
@@ -1573,12 +1554,7 @@ impl NavdRuntime {
                 }
             }
             enums::NavigationCommandKind::STOP => {
-                self.cancel_active_goal("stopped_by_command", goal_pub);
-                self.cancel_active_segment(
-                    "stopped_by_command",
-                    SEGMENT_STATE_CANCELLED,
-                    seg_status_pub,
-                );
+                self.cancel_active_goal("stopped_by_command", goal_pub, seg_status_pub);
                 self.cancel_active_inspection("stopped_by_command", now_s);
                 self.cancel_active_waypoint_mission("stopped_by_command");
                 self.operator.clear("stop_command");
@@ -1598,8 +1574,7 @@ impl NavdRuntime {
                 }) {
                     self.abort_pending_posture("estop_active", posture_req_pub, ack_pub);
                 }
-                self.cancel_active_goal("estop", goal_pub);
-                self.cancel_active_segment("estop", SEGMENT_STATE_CANCELLED, seg_status_pub);
+                self.cancel_active_goal("estop", goal_pub, seg_status_pub);
                 self.cancel_active_inspection("estop", now_s);
                 self.cancel_active_waypoint_mission("estop");
                 self.operator.clear("estop");
@@ -1767,12 +1742,7 @@ impl NavdRuntime {
                             | enums::NavigationControlMode::TELEOP_AVOID
                     ) {
                         // Atomically stop active motion & drop stale spatial state before applying new mode/map bindings.
-                        self.cancel_active_goal("mode_switched", goal_pub);
-                        self.cancel_active_segment(
-                            "mode_switched",
-                            SEGMENT_STATE_CANCELLED,
-                            seg_status_pub,
-                        );
+                        self.cancel_active_goal("mode_switched", goal_pub, seg_status_pub);
                         self.cancel_active_inspection("mode_switched", now_s);
                         self.cancel_active_waypoint_mission("mode_switched");
                         self.operator.clear("mode_switched");
@@ -1913,12 +1883,7 @@ impl NavdRuntime {
                             | enums::NavigationCommandKind::DAMP
                             | enums::NavigationCommandKind::ENTER_EXTERNAL
                     ) {
-                        self.cancel_active_goal("posture_command", goal_pub);
-                        self.cancel_active_segment(
-                            "posture_command",
-                            SEGMENT_STATE_CANCELLED,
-                            seg_status_pub,
-                        );
+                        self.cancel_active_goal("posture_command", goal_pub, seg_status_pub);
                         self.cancel_active_inspection("posture_command", now_s);
                         self.cancel_active_waypoint_mission("posture_command");
                         self.operator.clear("posture_command");
@@ -2033,6 +1998,7 @@ impl NavdRuntime {
         now_s: f64,
         ack_pub: &lingtu_zenoh_bus::TypedPublisher<msg::InspectionTaskAck>,
         goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
     ) {
         let mono_s = self.start_instant.elapsed().as_secs_f64();
         if !req.request_id.is_empty() {
@@ -2114,7 +2080,7 @@ impl NavdRuntime {
                         now_s,
                     );
                     if ok {
-                        self.cancel_active_goal("inspection_paused", goal_pub);
+                        self.cancel_active_goal("inspection_paused", goal_pub, seg_status_pub);
                         self.inspection_goal_dispatched = false;
                         self.inspection_exec.commit_pause(now_s);
                         (true, "paused".to_owned())
@@ -2167,7 +2133,7 @@ impl NavdRuntime {
                         now_s,
                     );
                     if ok {
-                        self.cancel_active_goal("inspection_cancelled", goal_pub);
+                        self.cancel_active_goal("inspection_cancelled", goal_pub, seg_status_pub);
                         self.inspection_goal_dispatched = false;
                         self.inspection_exec.commit_cancel(now_s);
                         (true, "cancelled".to_owned())
@@ -2710,6 +2676,7 @@ impl NavdRuntime {
         mono_s: f64,
         goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
         local_path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
     ) {
         let obs_gen = self.scene.generation().max(1);
         if let Some((fsm_goal, trig_id)) = self
@@ -2735,7 +2702,15 @@ impl NavdRuntime {
                 true,
                 reason,
             );
-            self.apply_fsm_decision(&dec, pos, yaw, mono_s, goal_pub, local_path_pub);
+            self.apply_fsm_decision(
+                &dec,
+                pos,
+                yaw,
+                mono_s,
+                goal_pub,
+                local_path_pub,
+                seg_status_pub,
+            );
         }
     }
 
@@ -2753,15 +2728,13 @@ impl NavdRuntime {
         let now_s = mono_s;
 
         if self.last_global_path_published
-            && ((self.active_goal.is_none() && self.active_segment.is_none())
-                || self.last_global_path.is_empty())
+            && (self.active_goal.is_none() || self.last_global_path.is_empty())
         {
             self.clear_global_path(Some(global_path_pub));
         }
         if self.last_local_path_pub_s >= 0.0
             && !self.teleop_detour_path_active
-            && ((self.active_goal.is_none() && self.active_segment.is_none())
-                || self.last_local_path.is_empty())
+            && (self.active_goal.is_none() || self.last_local_path.is_empty())
         {
             self.clear_local_path(Some(local_path_pub));
         }
@@ -3203,6 +3176,7 @@ impl NavdRuntime {
                         mono_s,
                         goal_pub,
                         local_path_pub,
+                        seg_status_pub,
                     );
                 } else if gate_out.action == LT_BLOCKAGE_ACTION_REPLAN_STUCK {
                     self.proactive_replan.note_replan(mono_s);
@@ -3217,7 +3191,15 @@ impl NavdRuntime {
                             true,
                             "local_stuck",
                         );
-                        self.apply_fsm_decision(&dec, pos, yaw, mono_s, goal_pub, local_path_pub);
+                        self.apply_fsm_decision(
+                            &dec,
+                            pos,
+                            yaw,
+                            mono_s,
+                            goal_pub,
+                            local_path_pub,
+                            seg_status_pub,
+                        );
                     }
                 } else {
                     if decision.stopped == 0 {
@@ -3239,6 +3221,7 @@ impl NavdRuntime {
                             mono_s,
                             goal_pub,
                             local_path_pub,
+                            seg_status_pub,
                         );
                     }
                 }
@@ -3430,9 +3413,7 @@ impl NavdRuntime {
             "prediction_count": self.scene.predicted_volume_count(),
             "reason": self.last_local_reason,
             "tracking": {
-                "active": self.active_goal.is_some()
-                    || self.active_segment.is_some()
-                    || self.teleop_detour_path_active,
+                "active": self.active_goal.is_some() || self.teleop_detour_path_active,
             },
             "cmd_vel": {
                 "vx": self.last_final_cmd.vx,
@@ -3515,7 +3496,7 @@ impl NavdRuntime {
                 "teleop"
             }
         } else if self.control_mode == enums::NavigationControlMode::AUTONOMY
-            && (self.active_goal.is_some() || self.active_segment.is_some())
+            && self.active_goal.is_some()
         {
             "autonomy"
         } else {
@@ -4213,10 +4194,9 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                             rt.last_tf_jump_mono_s = mono_s;
                             status_dirty = true;
                         } else {
-                            rt.cancel_active_goal("map_frame_jump", &goal_status_pub);
-                            rt.cancel_active_segment(
+                            rt.cancel_active_goal(
                                 "map_frame_jump",
-                                SEGMENT_STATE_CANCELLED,
+                                &goal_status_pub,
                                 &seg_status_pub,
                             );
                             rt.cancel_active_inspection("map_frame_jump", now_s);
@@ -4247,12 +4227,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                     rt.last_tf_jump_mono_s = mono_s;
                     status_dirty = true;
                 } else {
-                    rt.cancel_active_goal("map_frame_jump", &goal_status_pub);
-                    rt.cancel_active_segment(
-                        "map_frame_jump",
-                        SEGMENT_STATE_CANCELLED,
-                        &seg_status_pub,
-                    );
+                    rt.cancel_active_goal("map_frame_jump", &goal_status_pub, &seg_status_pub);
                     rt.cancel_active_inspection("map_frame_jump", now_s);
                     rt.cancel_active_waypoint_mission("map_frame_jump");
                     rt.lost_recovery.reset();
@@ -4720,23 +4695,9 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                 status_dirty = true;
             }
             Ok(None) => {}
-            Err(reason) => {
-                rt.fail_active_goal(reason, &goal_status_pub);
+            Err((seg_state, reason)) => {
+                rt.fail_active_goal(&reason, seg_state, &goal_status_pub, &seg_status_pub);
                 rt.smoother.reset();
-                status_dirty = true;
-            }
-        }
-        match rt.refresh_segment(mono_s, grid_updated) {
-            Ok(Some(path)) => rt.install_segment_path(path, &local_path_pub),
-            Ok(None) => {}
-            Err((state, reason)) => {
-                rt.cancel_active_segment(&reason, state, &seg_status_pub);
-                rt.clear_local_path(Some(&local_path_pub));
-                rt.smoother.reset();
-                rt.lifecycle_state = enums::NavigationLifecycle::FAILED;
-                rt.planning_state = enums::NavigationPlanningState::FAILED;
-                rt.execution_state = enums::NavigationExecutionState::IDLE;
-                rt.failure_code = reason;
                 status_dirty = true;
             }
         }
@@ -4839,12 +4800,20 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                 &seg_ack_pub,
                 &seg_status_pub,
                 &goal_status_pub,
+                &global_path_pub,
                 &local_path_pub,
             );
+            status_dirty = true;
         }
 
         while let Ok(Some((req, _))) = insp_req_sub.take() {
-            rt.handle_inspection_request(&req, now_s, &insp_ack_pub, &goal_status_pub);
+            rt.handle_inspection_request(
+                &req,
+                now_s,
+                &insp_ack_pub,
+                &goal_status_pub,
+                &seg_status_pub,
+            );
         }
         while let Ok(Some((res, _))) = insp_evid_sub.take() {
             rt.inspection_exec.on_action_result(
@@ -4881,6 +4850,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             &goal_status_pub,
             &global_path_pub,
             &local_path_pub,
+            &seg_status_pub,
             &plan_result_pub,
             &multi_plan_res_pub,
         );
@@ -4902,7 +4872,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         );
 
         // 4. Advance stair gait profile linkage, compute safe final velocity command & publish `/nav/cmd_vel`.
-        rt.tick_stair_profile(mono_s, &goal_status_pub, &profile_req_pub);
+        rt.tick_stair_profile(mono_s, &goal_status_pub, &seg_status_pub, &profile_req_pub);
         let final_cmd = rt.compute_control(
             now_s,
             actual_period_s.unwrap_or_default(),
@@ -4960,7 +4930,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         }
 
         // Periodically republish active global path at 1 Hz so late/resynced UI subscribers recover it.
-        if (rt.active_goal.is_some() || rt.active_segment.is_some())
+        if rt.active_goal.is_some()
             && !rt.last_global_path.is_empty()
             && last_global_path_repub.elapsed() >= Duration::from_secs(1)
         {
@@ -5518,13 +5488,18 @@ mod tests {
         let target = [0.5625, 0.1875, 0.3];
         rt.pose = Some((start, 0.0));
         rt.tracker.set_path(vec![start, target], 0.05, 0.2);
-        rt.active_segment = Some(ActiveSegment {
-            request_id: "seg".into(),
-            session_id: "a".into(),
-            reset_epoch: 1,
-            generation: 1,
-            live: true,
-            blocked_since_s: None,
+        rt.active_goal = Some(ActiveGoal {
+            goal_xyz: target,
+            requested_goal_xyz: target,
+            execution_map: Some(("a".into(), 1)),
+            segment: Some(SegmentMeta {
+                request_id: "seg".into(),
+                session_id: "a".into(),
+                reset_epoch: 1,
+                generation: 1,
+                live: true,
+            }),
+            ..sample_goal()
         });
         rt.exec_grid = Some((
             msg::ExplorationExecutionGrid {
@@ -5547,29 +5522,32 @@ mod tests {
             1.0,
         ));
         rt.exec_grid.as_mut().unwrap().0.terrain_cost[7] = 50;
-        assert!(rt.refresh_segment(1.1, true).unwrap().is_none());
+        assert!(rt.check_grid_goal(1.1, true).unwrap().is_none());
         rt.exec_grid.as_mut().unwrap().0.terrain_cost[7] = 51;
         rt.cfg.segment_max_waypoints = 3;
         assert_eq!(
-            rt.refresh_segment(1.1, true).unwrap_err().1,
+            rt.check_grid_goal(1.1, true).unwrap_err().1,
             "segment_exceeds_max_waypoints"
         );
         rt.cfg.segment_max_waypoints = 4;
-        let reroute = rt.refresh_segment(1.1, true).unwrap().unwrap();
+        let reroute = rt.check_grid_goal(1.1, true).unwrap().unwrap();
         assert!(reroute.iter().any(|p| p[1] != start[1]));
         assert_eq!(reroute.last(), Some(&target));
         rt.tracker.set_path(reroute, 0.05, 0.2);
         let grid = &mut rt.exec_grid.as_mut().unwrap().0;
         grid.occupancy[2] = 100;
         grid.occupancy[12] = 255;
-        assert_eq!(rt.refresh_segment(1.2, true).unwrap_err().0, SEGMENT_STATE_FAILED);
+        assert_eq!(
+            rt.check_grid_goal(1.2, true).unwrap_err().0,
+            SEGMENT_STATE_FAILED
+        );
         rt.exec_grid.as_mut().unwrap().0.reset_epoch = 2;
         assert_eq!(
-            rt.refresh_segment(1.2, true).unwrap_err().0,
+            rt.check_grid_goal(1.2, true).unwrap_err().0,
             SEGMENT_STATE_STALE_BINDING
         );
         assert_eq!(
-            rt.refresh_segment(1.4, false).unwrap_err().1,
+            rt.check_grid_goal(1.4, false).unwrap_err().1,
             "execution_grid_stale"
         );
     }
@@ -5598,6 +5576,7 @@ mod tests {
             via_milestones: Vec::new(),
             via_cursor_idx: 0,
             execution_map: None,
+            segment: None,
             reference_path: Vec::new(),
             reference_path_flat: Vec::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -5644,10 +5623,19 @@ mod tests {
         rt.exec_grid.as_mut().unwrap().0.terrain_cost[3] = 40;
         assert!(rt.detour_allowed(1.1, pos, &[target]));
         rt.exec_grid.as_mut().unwrap().0.terrain_cost[3] = 51;
-        assert_eq!(rt.check_grid_goal(1.1, true), Err("execution_grid_path_blocked"));
+        assert_eq!(
+            rt.check_grid_goal(1.1, true).unwrap_err().1,
+            "execution_grid_path_blocked"
+        );
         rt.exec_grid.as_mut().unwrap().0.reset_epoch = 3;
-        assert_eq!(rt.check_grid_goal(1.1, true), Err("binding_mismatch"));
-        assert_eq!(rt.check_grid_goal(1.4, false), Err("execution_grid_stale"));
+        assert_eq!(
+            rt.check_grid_goal(1.1, true).unwrap_err().1,
+            "binding_mismatch"
+        );
+        assert_eq!(
+            rt.check_grid_goal(1.4, false).unwrap_err().1,
+            "execution_grid_stale"
+        );
         rt.active_goal.as_mut().unwrap().paused = true;
         assert_eq!(rt.check_grid_goal(1.4, true), Ok(None));
         rt.active_goal.as_mut().unwrap().paused = false;
@@ -6147,6 +6135,7 @@ mod tests {
             via_milestones: Vec::new(),
             via_cursor_idx: 0,
             execution_map: None,
+            segment: None,
             reference_path: Vec::new(),
             reference_path_flat: Vec::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -6538,6 +6527,7 @@ mod tests {
             via_milestones: Vec::new(),
             via_cursor_idx: 0,
             execution_map: None,
+            segment: None,
             reference_path: Vec::new(),
             reference_path_flat: Vec::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -6999,6 +6989,7 @@ mod tests {
             10.0,
             &insp_ack_pub,
             &pubs.goal,
+            &pubs.seg_status,
         );
         let (ack, _) = insp_ack_sub.wait_take(Duration::from_millis(500)).unwrap().unwrap();
         assert!(!ack.accepted);
@@ -7017,6 +7008,7 @@ mod tests {
             11.0,
             &insp_ack_pub,
             &pubs.goal,
+            &pubs.seg_status,
         );
         let (ack, _) = insp_ack_sub.wait_take(Duration::from_millis(500)).unwrap().unwrap();
         assert!(ack.accepted, "start failed: {}", ack.reason);
@@ -7041,6 +7033,7 @@ mod tests {
                 12.0 + i as f64,
                 &insp_ack_pub,
                 &pubs.goal,
+                &pubs.seg_status,
             );
             let (ack, _) = insp_ack_sub.wait_take(Duration::from_millis(500)).unwrap().unwrap();
             assert!(!ack.accepted);
@@ -7442,21 +7435,36 @@ mod tests {
         }
         push_test_cloud(&mut rt.scene, [0.0, 0.0, 0.35], &pts, now_mono);
         assert!(rt.scene.cloud_count() >= 1);
-        rt.tracker.set_path(
-            vec![[0.0, 0.0, 0.35], [1.0, 0.0, 0.35], [2.0, 0.0, 0.35]],
-            0.25,
-            0.75,
-        );
-        rt.active_segment = Some(ActiveSegment {
+        let seg_wps = vec![[0.0, 0.0, 0.35], [1.0, 0.0, 0.35], [2.0, 0.0, 0.35]];
+        rt.tracker.set_path(seg_wps.clone(), 0.25, 0.75);
+        rt.active_goal = Some(ActiveGoal {
+            task_id: "seg-mppi-1".to_owned(),
             request_id: "seg-mppi-1".to_owned(),
-            session_id: "sess".to_owned(),
-            reset_epoch: 1,
-            generation: 1,
-            live: true,
-            blocked_since_s: None,
+            goal_xyz: [2.0, 0.0, 0.35],
+            requested_goal_xyz: [2.0, 0.0, 0.35],
+            acceptance_radius_m: 0.25,
+            requested_acceptance_radius_m: 0.25,
+            execution_map: Some(("sess".to_owned(), 1)),
+            segment: Some(SegmentMeta {
+                request_id: "seg-mppi-1".to_owned(),
+                session_id: "sess".to_owned(),
+                reset_epoch: 1,
+                generation: 1,
+                live: true,
+            }),
+            reference_path_flat: flatten_path_xyz(&seg_wps),
+            reference_path: seg_wps,
+            ..sample_goal()
         });
 
         let pubs = TestNavPubs::new(248);
+        let seg_status_sub = pubs
+            ._session
+            .declare_typed_subscriber::<msg::ExplorationSegmentStatus>(
+                topics::EXPLORATION_SEGMENT_STATUS.wire_key,
+                topics::EXPLORATION_SEGMENT_STATUS.qos,
+            )
+            .unwrap();
         let mut res = rt.step_autonomy_motion(
             1.0,
             now_mono + 0.02,
@@ -7493,8 +7501,15 @@ mod tests {
             &pubs.seg_status,
         );
         assert!(!res_done.using_mppi);
-        assert!(rt.active_segment.is_none());
+        assert!(rt.active_goal.is_none());
         assert_eq!(rt.execution_state, enums::NavigationExecutionState::REACHED);
+        let (st, _) = seg_status_sub.wait_take(Duration::from_millis(500)).unwrap().unwrap();
+        assert_eq!(st.request_id, "seg-mppi-1");
+        assert_eq!(st.state, SEGMENT_STATE_REACHED);
+        assert_eq!(st.session_id, "sess");
+        assert_eq!(st.reset_epoch, 1);
+        assert_eq!(st.generation, 1);
+        assert!(st.live);
     }
 
     // Slow-RTF sim or odom jitter must integrate proprioceptive progress on odom time, not wall time.
@@ -7838,6 +7853,7 @@ mod tests {
             base_mono + 0.5,
             &pubs.goal,
             &pubs.global_path,
+            &pubs.seg_status,
         );
         let g = rt.active_goal.as_ref().expect("active goal preserved");
         assert!(g.from_waypoints);
@@ -8399,16 +8415,7 @@ mod tests {
             &pubs.global_path,
             &pubs.seg_status,
         );
-        rt.active_segment = Some(ActiveSegment {
-            request_id: "seg-yz-1".to_owned(),
-            session_id: "sess-yz".to_owned(),
-            reset_epoch: 1,
-            generation: 1,
-            live: true,
-            blocked_since_s: None,
-        });
         assert!(rt.active_goal.is_some());
-        assert!(rt.active_segment.is_some());
         assert_eq!(
             rt.waypoint_mission.as_ref().unwrap().state,
             enums::WaypointMissionState::EXECUTING
@@ -8433,7 +8440,6 @@ mod tests {
         ));
         assert!(rt.active_goal.is_none());
         assert!(rt.pending_goal.is_none());
-        assert!(rt.active_segment.is_none());
         assert_eq!(
             rt.waypoint_mission.as_ref().unwrap().state,
             enums::WaypointMissionState::CANCELLED
@@ -8458,11 +8464,53 @@ mod tests {
             &pubs.seg_status,
         ));
         assert!(rt.active_goal.is_none());
-        assert!(rt.active_segment.is_none());
         assert_eq!(
             rt.waypoint_mission.as_ref().unwrap().state,
             enums::WaypointMissionState::CANCELLED
         );
+
+        // Active exploration segment goal is also cancelled cleanly on Yunzhuo takeover.
+        let seg_status_sub = pubs
+            ._session
+            .declare_typed_subscriber::<msg::ExplorationSegmentStatus>(
+                topics::EXPLORATION_SEGMENT_STATUS.wire_key,
+                topics::EXPLORATION_SEGMENT_STATUS.qos,
+            )
+            .unwrap();
+        rt.active_goal = Some(ActiveGoal {
+            task_id: "seg-yz-1".to_owned(),
+            request_id: "seg-yz-1".to_owned(),
+            segment: Some(SegmentMeta {
+                request_id: "seg-yz-1".to_owned(),
+                session_id: "sess-yz".to_owned(),
+                reset_epoch: 1,
+                generation: 1,
+                live: true,
+            }),
+            ..sample_goal()
+        });
+        assert!(rt.handle_driver_control_state(
+            &yunzhuo_state,
+            base_mono + 0.4,
+            10.4,
+            &pubs.goal,
+            &pubs.seg_status,
+        ));
+        assert!(rt.active_goal.is_none());
+        let (st, _) = seg_status_sub
+            .wait_take(Duration::from_millis(500))
+            .unwrap()
+            .unwrap();
+        assert_eq!(st.request_id, "seg-yz-1");
+        assert_eq!(st.state, SEGMENT_STATE_CANCELLED);
+        assert_eq!(st.reason, "yunzhuo_takeover");
+        assert!(!rt.handle_driver_control_state(
+            &released,
+            base_mono + 0.5,
+            10.5,
+            &pubs.goal,
+            &pubs.seg_status,
+        ));
 
         // Start a fresh goal, then trigger hardware damping -> estop latches & goal cancels.
         let mono2 = rt.start_instant.elapsed().as_secs_f64();
@@ -8875,7 +8923,7 @@ mod tests {
         g1.reference_path_flat = up_flat.clone();
         rt.active_goal = Some(g1);
         rt.pose = Some(([1.8, 0.0, 0.35], 0.0));
-        rt.tick_stair_profile(base_mono + 0.1, &pubs.goal, &pubs.profile_req);
+        rt.tick_stair_profile(base_mono + 0.1, &pubs.goal, &pubs.seg_status, &pubs.profile_req);
         assert!(rt.stair_profile_holding);
         assert_eq!(rt.stair_profile_requirement.as_deref(), Some("stairs_up"));
         assert_eq!(rt.hold_reason, "stair_profile_switching");
@@ -8902,13 +8950,13 @@ mod tests {
             },
             base_mono + 0.3,
         );
-        rt.tick_stair_profile(base_mono + 0.35, &pubs.goal, &pubs.profile_req);
+        rt.tick_stair_profile(base_mono + 0.35, &pubs.goal, &pubs.seg_status, &pubs.profile_req);
         assert!(!rt.stair_profile_holding);
         assert!(rt.active_goal.is_some());
 
         // After climbing onto flat upper landing -> requests "restore" and clears on ready.
         rt.pose = Some(([6.2, 0.0, 1.15], 0.0));
-        rt.tick_stair_profile(base_mono + 1.0, &pubs.goal, &pubs.profile_req);
+        rt.tick_stair_profile(base_mono + 1.0, &pubs.goal, &pubs.seg_status, &pubs.profile_req);
         assert!(rt.stair_profile_holding);
         assert_eq!(rt.stair_profile_requirement.as_deref(), Some("restore"));
         rt.handle_motion_profile_state(
@@ -8921,7 +8969,7 @@ mod tests {
             },
             base_mono + 1.2,
         );
-        rt.tick_stair_profile(base_mono + 1.25, &pubs.goal, &pubs.profile_req);
+        rt.tick_stair_profile(base_mono + 1.25, &pubs.goal, &pubs.seg_status, &pubs.profile_req);
         assert!(!rt.stair_profile_holding);
         assert!(!rt.stair_profile_was_on_stairs);
 
@@ -8930,7 +8978,7 @@ mod tests {
         g2.reference_path_flat = up_flat;
         rt.active_goal = Some(g2);
         rt.pose = Some(([1.8, 0.0, 0.35], 0.0));
-        rt.tick_stair_profile(base_mono + 2.0, &pubs.goal, &pubs.profile_req);
+        rt.tick_stair_profile(base_mono + 2.0, &pubs.goal, &pubs.seg_status, &pubs.profile_req);
         assert!(rt.stair_profile_holding);
         rt.handle_motion_profile_state(
             &msg::MotionProfileState {
@@ -8942,7 +8990,7 @@ mod tests {
             },
             base_mono + 2.2,
         );
-        rt.tick_stair_profile(base_mono + 2.25, &pubs.goal, &pubs.profile_req);
+        rt.tick_stair_profile(base_mono + 2.25, &pubs.goal, &pubs.seg_status, &pubs.profile_req);
         assert!(rt.active_goal.is_none(), "failed stair profile switch must abort before stairs");
         assert_eq!(rt.failure_code, "stair_profile_switch_failed");
         assert_eq!(rt.lifecycle_state, enums::NavigationLifecycle::FAILED);
@@ -9068,7 +9116,13 @@ mod tests {
         g_wp.chunk_steps = chunk;
         rt.active_goal = Some(g_wp);
 
-        assert!(rt.finish_goal_reached(20.0, &pubs.goal, &pubs.global_path, &pubs.local_path));
+        assert!(rt.finish_goal_reached(
+            20.0,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.local_path,
+            &pubs.seg_status,
+        ));
         assert_eq!(
             rt.waypoint_mission.as_ref().unwrap().state,
             enums::WaypointMissionState::DWELLING
@@ -9262,6 +9316,7 @@ mod tests {
             11.2,
             &insp_ack,
             &pubs.goal,
+            &pubs.seg_status,
         );
         assert!(
             !rt.lost_recovery.is_suspended(),

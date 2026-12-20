@@ -39,8 +39,7 @@ impl NavdRuntime {
             let task_running_for_lost = self
                 .active_goal
                 .as_ref()
-                .is_some_and(|g| !g.paused && !g.planning)
-                || self.active_segment.is_some();
+                .is_some_and(|g| !g.paused && !g.planning);
             let loc_lost_or_degraded = (!gate_ready
                 && matches!(
                     gate_reason,
@@ -152,7 +151,14 @@ impl NavdRuntime {
                                     .as_ref()
                                     .is_some_and(|g| !g.paused && !g.planning)
                             {
-                                self.submit_goal_replan(pos, yaw, mono_s, goal_pub, local_path_pub);
+                                self.submit_goal_replan(
+                                    pos,
+                                    yaw,
+                                    mono_s,
+                                    goal_pub,
+                                    local_path_pub,
+                                    seg_status_pub,
+                                );
                             }
                         }
                         self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
@@ -185,7 +191,7 @@ impl NavdRuntime {
             if let Some(cmd_tuple) = lost_override {
                 cmd_tuple
             } else if !gate_ready {
-                if self.active_goal.is_some() || self.active_segment.is_some() {
+                if self.active_goal.is_some() {
                     self.hold_reason = gate_reason.to_owned();
                     gate_blocked = true;
                 }
@@ -218,7 +224,14 @@ impl NavdRuntime {
                             .as_ref()
                             .is_some_and(|g| !g.paused && !g.planning)
                     {
-                        self.submit_goal_replan(pos, yaw, mono_s, goal_pub, local_path_pub);
+                        self.submit_goal_replan(
+                            pos,
+                            yaw,
+                            mono_s,
+                            goal_pub,
+                            local_path_pub,
+                            seg_status_pub,
+                        );
                     }
                 }
                 // Advance NavFsm backoff timers before stepping motion.
@@ -231,7 +244,14 @@ impl NavdRuntime {
                     let tick_dec = self.nav_fsm.tick_planning(&fsm_goal, mono_s);
                     match tick_dec.action {
                         LT_NAV_ACTION_START_REPLAN => {
-                            self.submit_goal_replan(pos, yaw, mono_s, goal_pub, local_path_pub);
+                            self.submit_goal_replan(
+                                pos,
+                                yaw,
+                                mono_s,
+                                goal_pub,
+                                local_path_pub,
+                                seg_status_pub,
+                            );
                         }
                         LT_NAV_ACTION_CANCEL => {
                             let reason = if tick_dec.reason.is_empty() {
@@ -239,12 +259,17 @@ impl NavdRuntime {
                             } else {
                                 &tick_dec.reason
                             };
-                            self.cancel_active_goal(reason, goal_pub);
+                            self.cancel_active_goal(reason, goal_pub, seg_status_pub);
                             self.cancel_active_waypoint_mission(reason);
                         }
                         LT_NAV_ACTION_FAIL => {
                             self.counters.plans_failed += 1;
-                            self.fail_active_goal(&tick_dec.reason, goal_pub);
+                            self.fail_active_goal(
+                                &tick_dec.reason,
+                                SEGMENT_STATE_FAILED,
+                                goal_pub,
+                                seg_status_pub,
+                            );
                         }
                         _ => {}
                     }
@@ -254,7 +279,6 @@ impl NavdRuntime {
                     .active_goal
                     .as_ref()
                     .is_some_and(|g| !g.paused && !g.planning);
-                let seg_running = self.active_segment.is_some();
 
                 if goal_running && self.nav_fsm.recovering() {
                     let reached_in_recovery = self.active_goal.as_ref().is_some_and(|g| {
@@ -279,7 +303,13 @@ impl NavdRuntime {
                         d_xy <= eff_rad && d_z <= eff_h_tol && yaw_ok
                     });
                     if reached_in_recovery {
-                        self.finish_goal_reached(wall_s, goal_pub, global_path_pub, local_path_pub);
+                        self.finish_goal_reached(
+                            wall_s,
+                            goal_pub,
+                            global_path_pub,
+                            local_path_pub,
+                            seg_status_pub,
+                        );
                         (LtNavTwist::default(), false, false)
                     } else {
                     // Deterministic two-phase 3D RotateRecovery (turn-first + quadruped escape).
@@ -376,32 +406,36 @@ impl NavdRuntime {
                                     mono_s,
                                     goal_pub,
                                     local_path_pub,
+                                    seg_status_pub,
                                 );
                             }
                         } else {
-                            self.fail_active_goal(&reason, goal_pub);
+                            self.fail_active_goal(
+                                &reason,
+                                SEGMENT_STATE_FAILED,
+                                goal_pub,
+                                seg_status_pub,
+                            );
                         }
                         (LtNavTwist::default(), false, false)
                     }
                     }
-                } else if (goal_running || seg_running) && self.tracker.has_path() {
+                } else if goal_running && self.tracker.has_path() {
                     let replan_busy = self
                         .active_goal
                         .as_ref()
                         .is_some_and(|g| g.replan_in_flight)
                         || self.nav_fsm.attempt_active();
-                    if replan_busy && !seg_running {
+                    if replan_busy {
                         (LtNavTwist::default(), false, false)
                     } else {
-                        if goal_running {
-                            self.advance_via_milestones(pos);
-                        }
+                        self.advance_via_milestones(pos);
                         let scan_s = self.scan_clock_s(mono_s);
                         self.scene.ensure_initialized(pos);
                         let map_gen = self.scene.generation();
                         let gf_rev = self.geofence.no_go_revision();
                         let measured_twist = self.measured_twist;
-                        let (goal_xyz, goal_yaw, align_yaw, radius, via_active) = if goal_running {
+                        let (goal_xyz, goal_yaw, align_yaw, radius, via_active) = {
                             let g = self.active_goal.as_ref().unwrap();
                             let (_, eff_goal, via_active) = g.active_mppi_window(pos);
                             if via_active {
@@ -409,15 +443,12 @@ impl NavdRuntime {
                             } else {
                                 (
                                     g.goal_xyz,
-                                    Some(g.goal_yaw),
+                                    g.segment.is_none().then_some(g.goal_yaw),
                                     g.align_terminal_yaw,
                                     g.acceptance_radius_m,
                                     false,
                                 )
                             }
-                        } else {
-                            let seg_goal = self.tracker.waypoints.last().copied().unwrap_or(pos);
-                            (seg_goal, None, false, self.tracker.acceptance_radius_m, false)
                         };
                         let mut mppi_cfg = self.cfg.mppi_config(radius, self.autonomy_speed_limit_at(mono_s));
                         mppi_cfg.loc_uncertainty_m = self.loc_gate.pose_uncertainty_m(mono_s);
@@ -425,14 +456,11 @@ impl NavdRuntime {
                         let mppi_outcome = {
                             let mppi_local = &mut self.mppi_local;
                             let local_esdf = &mut self.local_esdf;
-                            let ref_path: &[[f64; 3]] = if goal_running {
-                                self.active_goal
-                                    .as_ref()
-                                    .map(|g| g.active_mppi_window(pos).0)
-                                    .unwrap_or(&[])
-                            } else {
-                                self.tracker.waypoints.as_slice()
-                            };
+                            let ref_path: &[[f64; 3]] = self
+                                .active_goal
+                                .as_ref()
+                                .map(|g| g.active_mppi_window(pos).0)
+                                .unwrap_or(&[]);
                             self.scene.with_predicted_grid_view(
                                 pos,
                                 yaw,
@@ -483,21 +511,15 @@ impl NavdRuntime {
                                 if prev_detour_side == 0 && self.mppi_local.detour_side() != 0 {
                                     self.counters.local_detours += 1;
                                 }
-                                if let Some(seg) = self.active_segment.as_mut() {
-                                    seg.blocked_since_s = None;
-                                }
-                                let fresh_plan = if goal_running {
-                                    self.active_goal
-                                        .as_mut()
-                                        .map(|g| {
-                                            let was = g.spline_dirty;
-                                            g.spline_dirty = false;
-                                            was
-                                        })
-                                        .unwrap_or(false)
-                                } else {
-                                    false
-                                };
+                                let fresh_plan = self
+                                    .active_goal
+                                    .as_mut()
+                                    .map(|g| {
+                                        let was = g.spline_dirty;
+                                        g.spline_dirty = false;
+                                        was
+                                    })
+                                    .unwrap_or(false);
                                 if fresh_plan {
                                     self.counters.splines_planned += 1;
                                 }
@@ -518,32 +540,17 @@ impl NavdRuntime {
                                 (twist, false, true)
                             }
                             Mppi3dStepOutcome::Reached => {
-                                if goal_running && via_active {
+                                if via_active {
                                     // Never complete the chunk while intermediate via-waypoints remain.
                                     self.force_advance_next_via();
-                                } else if goal_running {
+                                } else {
                                     self.finish_goal_reached(
                                         wall_s,
                                         goal_pub,
                                         global_path_pub,
                                         local_path_pub,
+                                        seg_status_pub,
                                     );
-                                } else if let Some(seg) = self.active_segment.take() {
-                                    self.counters.goals_reached += 1;
-                                    self.lifecycle_state = enums::NavigationLifecycle::SUCCESS;
-                                    self.execution_state =
-                                        enums::NavigationExecutionState::REACHED;
-                                    self.clear_local_path(Some(local_path_pub));
-                                    let _ = seg_status_pub.publish(&msg::ExplorationSegmentStatus {
-                                        header: now_header("map"),
-                                        request_id: seg.request_id,
-                                        state: SEGMENT_STATE_REACHED,
-                                        session_id: seg.session_id,
-                                        reset_epoch: seg.reset_epoch,
-                                        generation: seg.generation,
-                                        live: seg.live,
-                                        reason: "reached".to_owned(),
-                                    });
                                 }
                                 (LtNavTwist::default(), false, false)
                             }
@@ -552,28 +559,6 @@ impl NavdRuntime {
                                 self.execution_state = enums::NavigationExecutionState::BLOCKED;
                                 self.last_local_reason = reason.to_owned();
                                 self.clear_local_path(Some(local_path_pub));
-                                if !goal_running {
-                                    let timed_out = if let Some(seg) = self.active_segment.as_mut() {
-                                        let since = *seg.blocked_since_s.get_or_insert(mono_s);
-                                        mono_s - since
-                                            >= self.cfg.local_block_replan_timeout_s.max(1.0)
-                                    } else {
-                                        false
-                                    };
-                                    if timed_out {
-                                        self.cancel_active_segment(
-                                            "segment_blocked",
-                                            SEGMENT_STATE_FAILED,
-                                            seg_status_pub,
-                                        );
-                                        self.lifecycle_state = enums::NavigationLifecycle::FAILED;
-                                        self.planning_state =
-                                            enums::NavigationPlanningState::FAILED;
-                                        self.execution_state =
-                                            enums::NavigationExecutionState::IDLE;
-                                        self.failure_code = "segment_blocked".to_owned();
-                                    }
-                                }
                                 (LtNavTwist::default(), false, true)
                             }
                         }
