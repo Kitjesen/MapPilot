@@ -72,10 +72,10 @@ analytic XY projection of that leg's hip, thigh, calf and wheel at
 writes the identical simulation copy and records source parts, projection
 bounds and all 16 joint positions in the adjacent JSON.
 
-The raw outer bounds are 0.835000 × 0.598331 × 0.411549 m, with body Z from
--0.186777 to 0.224772 m. `collision_hard_margin=0.08 m` is applied once in
+The raw outer bounds are 0.881320 × 0.606396 × 0.428858 m, with body Z from
+-0.204086 to 0.224772 m. `collision_hard_margin=0.08 m` is applied once in
 world-horizontal axes, giving axis-aligned outer bounds of
-0.995000 × 0.758331 m at zero yaw. Primitive cylinder projections preserve the
+1.041320 × 0.766396 m at zero yaw. Primitive cylinder projections preserve the
 physical nominal footprint without the extra corners of their enclosing boxes.
 The four leg regions reserve horizontal space above the moving lower legs and
 wheels. Low obstacles below their vertical range and moving leg/wheel clearance
@@ -90,7 +90,5 @@ Regenerate both real and sim assets using the existing development MuJoCo enviro
 python tools/robot/export_navigation_bodies.py
 ```
 
-Native field navigation does not load MuJoCo. The articulated `body_physics`
-benchmark can update joint geometry separately; that is a distinct evidence
-level from the default nominal model. See the
+Native field navigation does not load MuJoCo. See the
 [simulation guide](../../../../docs/simulation.md).

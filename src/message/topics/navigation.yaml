@@ -524,6 +524,15 @@ topics:
     producer: native_navigation_command_client
     consumers:
     - native_nav_runtime
+    port_bindings:
+    - owner: persistent_cpp_navigation_client
+      port: waypoints_request
+      direction: out
+      boundary: native
+    - owner: native_nav_runtime
+      port: waypoints_request
+      direction: in
+      boundary: endpoint
   nav_waypoints_ack:
     topic: /nav/waypoints/ack
     transport: dds
@@ -537,6 +546,15 @@ topics:
     producer: native_nav_runtime
     consumers:
     - persistent_cpp_navigation_client
+    port_bindings:
+    - owner: native_nav_runtime
+      port: waypoints_ack
+      direction: out
+      boundary: endpoint
+    - owner: persistent_cpp_navigation_client
+      port: waypoints_ack
+      direction: in
+      boundary: native
   nav_waypoints_status:
     topic: /nav/waypoints/status
     transport: dds
@@ -550,6 +568,15 @@ topics:
     producer: native_nav_runtime
     consumers:
     - host_bus
+    port_bindings:
+    - owner: native_nav_runtime
+      port: waypoints_status
+      direction: out
+      boundary: endpoint
+    - owner: host_bus
+      port: waypoints_status
+      direction: in
+      boundary: native
   nav_multi_plan_request:
     topic: /nav/multi_plan/request
     transport: dds
@@ -563,6 +590,15 @@ topics:
     producer: native_navigation_command_client
     consumers:
     - native_nav_runtime
+    port_bindings:
+    - owner: persistent_cpp_navigation_client
+      port: multi_plan_request
+      direction: out
+      boundary: native
+    - owner: native_nav_runtime
+      port: multi_plan_request
+      direction: in
+      boundary: endpoint
   nav_multi_plan_result:
     topic: /nav/multi_plan/result
     transport: dds
@@ -576,3 +612,12 @@ topics:
     producer: native_nav_runtime
     consumers:
     - persistent_cpp_navigation_client
+    port_bindings:
+    - owner: native_nav_runtime
+      port: multi_plan_result
+      direction: out
+      boundary: endpoint
+    - owner: persistent_cpp_navigation_client
+      port: multi_plan_result
+      direction: in
+      boundary: native

@@ -79,8 +79,8 @@ and passes its resolved path as `LINGTU_NAV_BODY_FILE`. The eight-part compound
 model has four chassis boxes and four leg-clearance boxes. Each leg box retains
 that leg's complete nominal XY footprint from hip, thigh, calf and wheel at
 MJCF `v4_nominal_stand`; its vertical range uses the hip and thigh. The raw outer
-bounds are 0.835000 × 0.598331 × 0.411549 m. The existing 8 cm horizontal margin
-expands the zero-yaw outer footprint to 0.995000 × 0.758331 m. The same export
+bounds are 0.881320 × 0.606396 × 0.428858 m. The existing 8 cm horizontal margin
+expands the zero-yaw outer footprint to 1.041320 × 0.766396 m. The same export
 writes the real platform asset and records source coverage per part in JSON.
 Native navigation places the compound model at the query position and yaw.
 The lower legs and wheels retain their full physical collision geometry in

@@ -206,6 +206,8 @@ endpoints:
       - /slam/relocalization/request
       - /nav/command/request
       - /nav/plan/request
+      - /nav/waypoints/request
+      - /nav/multi_plan/request
       - /nav/operator_motion/control
       - /nav/operator_motion/sample
       - /nav/exploration/command
@@ -255,6 +257,9 @@ endpoints:
       - /nav/command/ack
       - /nav/semantic/views/result
       - /nav/plan/result
+      - /nav/waypoints/ack
+      - /nav/waypoints/status
+      - /nav/multi_plan/result
       - /nav/operator_motion/ack
       - /nav/operator_motion/status
       - /nav/goal/status

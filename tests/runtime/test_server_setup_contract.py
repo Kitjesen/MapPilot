@@ -308,12 +308,16 @@ def test_p0_scripts_use_current_gateway_contracts():
     assert goto_preview_index < goto_confirm_index < goto_post_index
 
     assert "POST /api/v1/stop" in estop
-    assert "GET /api/v1/state" in estop
-    assert "PRE_STOP_SPEED" in estop
+    assert "GET /api/v1/navigation/status" in estop
+    assert "GET /api/v1/state" not in estop
+    assert "PRE_AXES" in estop
     assert "cleanup_stop" in estop
     assert "STOP_ON_EXIT=1" in estop
     assert "p0-estop-cleanup" in estop
-    assert "current_speed_mps" in estop
+    assert 'motion.get("observation")' in estop
+    assert 'motion.get("stop_confirmation")' in estop
+    assert 'motion.get("permission")' in estop
+    assert "current_speed_mps" not in estop
     assert "P0-05 E-stop" in estop
     assert "/api/v1/safety/state" not in estop
     assert "curl -sf http://localhost:5050/api/v1/cmd_vel" not in estop

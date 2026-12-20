@@ -9,8 +9,8 @@ import pytest
 
 pytest.importorskip("mujoco")
 
-from tools.bench.body_export import DEFAULT_URDF, export_body
-from tools.bench.body_model import BodyModel
+from tools.robot.body_export import DEFAULT_URDF, export_body
+from tools.robot.body_model import BodyModel
 
 
 def assert_model_matches(actual, expected, field=""):
@@ -284,7 +284,7 @@ def test_thunder_model_regenerates_identically_for_real_and_sim(tmp_path):
             assert all(sources[link]["body"].endswith(("_hip", "_thigh"))
                        for link in part["height_source_parts"])
     assert sorted(covered) == sorted(sources)
-    assert report["envelope_bounds"]["size"] == pytest.approx([.835, .5983312173, .4115492487])
+    assert report["envelope_bounds"]["size"] == pytest.approx([.8813196781, .6063962555, .4288578018])
     assert report["envelope_bounds"]["minimum"][2] + .435 > .2
     assert set(report["excluded_height_bodies"]) == {
         f"{leg}_{link}" for leg in ("FL", "FR", "RL", "RR") for link in ("calf", "foot")}
