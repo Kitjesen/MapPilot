@@ -620,7 +620,7 @@ pub fn run_driver_loop(
                 }
             }
             let _ = bus.write_posture_ack(&reply.ack, wall_epoch_s());
-            state.next_control_state_ns = now_ns;
+            state.next_control_state_ns = 0;
         }
 
         let held_before = state.profile_switch.holds_motion();
@@ -746,7 +746,7 @@ pub fn run_driver_loop(
                             );
                         }
                         if state.stats.zero_output != was_zero {
-                            state.next_control_state_ns = send_time_ns;
+                            state.next_control_state_ns = 0;
                         }
                     } else {
                         let owner_blocked = state.stats.control.owner == "yunzhuo"
@@ -773,7 +773,7 @@ pub fn run_driver_loop(
                             state.idle_lease_since_ns =
                                 if still_wants_motion { 0 } else { post_ns };
                             state.send(body, bus, &effective, post_ns);
-                            state.next_control_state_ns = post_ns;
+                            state.next_control_state_ns = 0;
                         } else {
                             state.stats.last_reason = action.reason.name().to_string();
                             state.stats.zero_output = state.stats.connected;
@@ -785,12 +785,12 @@ pub fn run_driver_loop(
                                         "preempted".to_string()
                                     };
                             }
-                            state.next_control_state_ns = send_time_ns;
+                            state.next_control_state_ns = 0;
                         }
                     }
                 } else {
                     state.send(body, bus, &action, send_time_ns);
-                    state.next_control_state_ns = send_time_ns;
+                    state.next_control_state_ns = 0;
                     if !state.stats.control.lease_valid || want_motion {
                         state.idle_lease_since_ns = 0;
                     } else {
@@ -807,7 +807,7 @@ pub fn run_driver_loop(
                                 "idle_released",
                                 "idle_stop_unconfirmed",
                             );
-                            state.next_control_state_ns = send_time_ns;
+                            state.next_control_state_ns = 0;
                             state.next_probe_ns = send_time_ns + CONTROL_INSPECT_PERIOD_NS;
                         }
                     }
@@ -817,7 +817,7 @@ pub fn run_driver_loop(
                 && (send_time_ns - state.idle_lease_since_ns) >= IDLE_LEASE_RELEASE_DELAY_NS
             {
                 let _ = state.stop_and_release(body, "idle_released", "idle_stop_unconfirmed");
-                state.next_control_state_ns = send_time_ns;
+                state.next_control_state_ns = 0;
                 state.next_probe_ns = send_time_ns + CONTROL_INSPECT_PERIOD_NS;
             }
         } else {
@@ -832,22 +832,23 @@ pub fn run_driver_loop(
             let send_time_ns = steady_now_ns();
             if let Some(action) = state.core.take(send_time_ns) {
                 state.send(body, bus, &action, send_time_ns);
-                state.next_control_state_ns = send_time_ns;
+                state.next_control_state_ns = 0;
             }
         }
 
-        if now_ns >= next_external_state_ns {
+        let publish_now_ns = steady_now_ns();
+        if publish_now_ns >= next_external_state_ns {
             let _ = bus.write_external_state(&body.external_state(), wall_epoch_s());
-            next_external_state_ns = now_ns + EXTERNAL_STATE_PERIOD_NS;
+            next_external_state_ns = publish_now_ns + EXTERNAL_STATE_PERIOD_NS;
         }
-        if now_ns >= state.next_control_state_ns {
+        if publish_now_ns >= state.next_control_state_ns {
             let _ = state.publish_control_state(bus);
             let _ = bus.write_profile_state(state.profile_switch.status(), wall_epoch_s());
-            state.next_control_state_ns = now_ns + CONTROL_STATE_PERIOD_NS;
+            state.next_control_state_ns = publish_now_ns + CONTROL_STATE_PERIOD_NS;
         }
-        if now_ns >= next_status_ns {
+        if publish_now_ns >= next_status_ns {
             state.write_status(body);
-            next_status_ns = now_ns + SEC_NS;
+            next_status_ns = publish_now_ns + SEC_NS;
         }
 
         next_tick_ns = sleep_until_next_tick(next_tick_ns, period_ns);

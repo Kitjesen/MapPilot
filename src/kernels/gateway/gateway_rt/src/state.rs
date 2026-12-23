@@ -1068,6 +1068,9 @@ pub struct SafetySnapshot {
     pub motors_enabled: bool,
     pub driver_connected: bool,
     pub driver_ready: bool,
+    pub driver_lease_valid: bool,
+    pub driver_owner: String,
+    pub driver_reason: String,
     pub critical_fault: bool,
     pub zero_output: bool,
     pub fsm: String,
@@ -1076,6 +1079,33 @@ pub struct SafetySnapshot {
     pub speed_scale: f64,
     pub speed_limit_mps: f64,
     pub updated_at: Option<Instant>,
+}
+
+impl SafetySnapshot {
+    /// True when the motion driver is connected, enabled, standing/walking, and
+    /// simply awaiting an on-demand motion lease (not faulted, grounded, or preempted).
+    pub fn is_on_demand_idle_standby(&self) -> bool {
+        self.driver_connected
+            && !self.driver_ready
+            && self.motors_enabled
+            && !self.critical_fault
+            && !self.driver_lease_valid
+            && (self.driver_owner.is_empty()
+                || self.driver_owner.eq_ignore_ascii_case("none"))
+            && matches!(
+                self.fsm.trim().to_ascii_lowercase().as_str(),
+                "standing" | "walking"
+            )
+            && matches!(
+                self.driver_reason.trim().to_ascii_lowercase().as_str(),
+                "" | "idle_released" | "stop_confirmed"
+            )
+    }
+
+    /// True when the driver is connected but genuinely not ready for motion.
+    pub fn blocks_motion_not_ready(&self) -> bool {
+        self.driver_connected && !self.driver_ready && !self.is_on_demand_idle_standby()
+    }
 }
 
 impl Default for SafetySnapshot {
@@ -1087,6 +1117,9 @@ impl Default for SafetySnapshot {
             motors_enabled: false,
             driver_connected: false,
             driver_ready: false,
+            driver_lease_valid: false,
+            driver_owner: String::new(),
+            driver_reason: String::new(),
             critical_fault: false,
             zero_output: true,
             fsm: "stand".to_owned(),
@@ -2380,7 +2413,7 @@ impl GatewayState {
                 ("HELD", "operator_takeover".to_owned())
             } else if safety_fresh && tel.safety.critical_fault {
                 ("HELD", "driver_critical_fault".to_owned())
-            } else if safety_fresh && tel.safety.driver_connected && !tel.safety.driver_ready {
+            } else if safety_fresh && tel.safety.blocks_motion_not_ready() {
                 ("HELD", "driver_not_ready".to_owned())
             } else if !nav_fresh {
                 ("UNKNOWN", "navigation_state_unavailable".to_owned())
@@ -2402,7 +2435,7 @@ impl GatewayState {
                 ("BLOCKED", "navigation_session_inactive".to_owned())
             } else if safety_fresh && tel.safety.critical_fault {
                 ("BLOCKED", "driver_critical_fault".to_owned())
-            } else if safety_fresh && tel.safety.driver_connected && !tel.safety.driver_ready {
+            } else if safety_fresh && tel.safety.blocks_motion_not_ready() {
                 ("BLOCKED", "driver_not_ready".to_owned())
             } else {
                 ("ACCEPTING", String::new())
@@ -3523,5 +3556,70 @@ mod tests {
 
         let _ = state.reset_cloud_cache();
         assert_eq!(state.cloud_map_points(), 0);
+    }
+
+    #[test]
+    fn safety_snapshot_on_demand_idle_standby_is_not_blocked() {
+        let mut s = SafetySnapshot::default();
+        s.driver_connected = true;
+        s.driver_ready = false;
+        s.motors_enabled = true;
+        s.critical_fault = false;
+        s.driver_lease_valid = false;
+        s.driver_owner = "none".to_owned();
+        s.fsm = "standing".to_owned();
+        s.driver_reason = String::new();
+        assert!(!s.blocks_motion_not_ready());
+
+        s.driver_owner = String::new();
+        s.fsm = "walking".to_owned();
+        s.driver_reason = "idle_released".to_owned();
+        assert!(!s.blocks_motion_not_ready());
+
+        s.driver_reason = "stop_confirmed".to_owned();
+        assert!(!s.blocks_motion_not_ready());
+    }
+
+    #[test]
+    fn safety_snapshot_genuine_unready_states_remain_blocked() {
+        let base = || SafetySnapshot {
+            driver_connected: true,
+            driver_ready: false,
+            motors_enabled: true,
+            critical_fault: false,
+            driver_lease_valid: false,
+            driver_owner: "none".to_owned(),
+            driver_reason: String::new(),
+            fsm: "standing".to_owned(),
+            ..SafetySnapshot::default()
+        };
+
+        let mut grounded = base();
+        grounded.fsm = "grounded".to_owned();
+        assert!(grounded.blocks_motion_not_ready());
+
+        let mut damping = base();
+        damping.fsm = "damping".to_owned();
+        assert!(damping.blocks_motion_not_ready());
+
+        let mut disabled = base();
+        disabled.motors_enabled = false;
+        assert!(disabled.blocks_motion_not_ready());
+
+        let mut preempted = base();
+        preempted.driver_owner = "yunzhuo".to_owned();
+        assert!(preempted.blocks_motion_not_ready());
+
+        let mut ambiguous = base();
+        ambiguous.driver_reason = "ambiguous_cmd_vel_writers".to_owned();
+        assert!(ambiguous.blocks_motion_not_ready());
+
+        let mut external = base();
+        external.driver_reason = "external_control_selected".to_owned();
+        assert!(external.blocks_motion_not_ready());
+
+        let mut leased_unready = base();
+        leased_unready.driver_lease_valid = true;
+        assert!(leased_unready.blocks_motion_not_ready());
     }
 }

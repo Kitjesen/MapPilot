@@ -2413,6 +2413,9 @@ fn run_subscription_loop(
             if let Some(drv) = drv_upd {
                 tel.safety.driver_connected = drv.connected;
                 tel.safety.driver_ready = drv.ready;
+                tel.safety.driver_lease_valid = drv.lease_valid;
+                tel.safety.driver_owner = drv.owner;
+                tel.safety.driver_reason = drv.reason;
                 tel.safety.motors_enabled = drv.motors_enabled;
                 tel.safety.critical_fault = drv.critical_fault;
                 tel.safety.zero_output = drv.zero_output;

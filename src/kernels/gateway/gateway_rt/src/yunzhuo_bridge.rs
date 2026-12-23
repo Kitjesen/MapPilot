@@ -929,26 +929,39 @@ impl YunzhuoAvoidBridge {
             self.centered_since_mono = None;
             if !self.claimed || (now - self.last_claim_mono) >= self.cfg.claim_renew_s {
                 let seq = self.next_seq();
-                match gw.backend.send_operator_control(
-                    SOURCE_ID,
-                    self.epoch,
-                    seq,
-                    enums::OperatorMotionAction::CLAIM,
-                    self.cfg.delegation_ttl_ms,
-                    "yunzhuo_rc_stick",
-                ) {
-                    Ok(ack) if ack.accepted => {
+                let backend = Arc::clone(&gw.backend);
+                let epoch = self.epoch;
+                let ttl_ms = self.cfg.delegation_ttl_ms;
+                let claim_res = tokio::task::spawn_blocking(move || {
+                    backend.send_operator_control(
+                        SOURCE_ID,
+                        epoch,
+                        seq,
+                        enums::OperatorMotionAction::CLAIM,
+                        ttl_ms,
+                        "yunzhuo_rc_stick",
+                    )
+                })
+                .await;
+                match claim_res {
+                    Ok(Ok(ack)) if ack.accepted => {
                         self.claimed = true;
                         self.last_claim_mono = now;
                     }
-                    Ok(ack) => {
+                    Ok(Ok(ack)) => {
                         tracing::debug!(reason = %ack.reason, "YunzhuoAvoidBridge claim rejected");
                         self.claimed = false;
                         self.record_snapshot(gw, now, Some(&bs_state), self.delegated);
                         return;
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         tracing::debug!(error = %err, "YunzhuoAvoidBridge claim failed");
+                        self.claimed = false;
+                        self.record_snapshot(gw, now, Some(&bs_state), self.delegated);
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "YunzhuoAvoidBridge claim task failed");
                         self.claimed = false;
                         self.record_snapshot(gw, now, Some(&bs_state), self.delegated);
                         return;

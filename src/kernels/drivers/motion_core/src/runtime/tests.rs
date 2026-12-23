@@ -176,6 +176,7 @@ impl Body for MockLoopBody {
                     | "lease_idle"
                     | "lease_preempt"
                     | "lease_release"
+                    | "lease_continuous_motion"
                     | "lease_expired"
                     | "lease_superseded"
             ) {
@@ -204,7 +205,11 @@ impl Body for MockLoopBody {
         let mut r = BodyResult::default();
         if matches!(
             scenario,
-            "lease_preempt" | "lease_release" | "lease_expired" | "lease_superseded"
+            "lease_preempt"
+                | "lease_release"
+                | "lease_continuous_motion"
+                | "lease_expired"
+                | "lease_superseded"
         ) {
             s.simulated_lease = !s.remote_preempted;
             r.transport_ok = true;
@@ -253,6 +258,24 @@ impl Body for MockLoopBody {
                 return r;
             }
             if s.scenario == "lease_release" {
+                let mut r = BodyResult {
+                    ok: true,
+                    transport_ok: true,
+                    accepted: true,
+                    ..BodyResult::default()
+                };
+                r.state.connected = true;
+                r.state.lease_valid = true;
+                r.state.control_assured = true;
+                r.state.ready = true;
+                r.state.motors_enabled = true;
+                r.state.fsm = "standing".to_string();
+                r.state.owner = "grpc".to_string();
+                return r;
+            }
+            if s.scenario == "lease_continuous_motion" {
+                drop(s);
+                thread::sleep(Duration::from_millis(2));
                 let mut r = BodyResult {
                     ok: true,
                     transport_ok: true,
@@ -331,7 +354,12 @@ impl Body for MockLoopBody {
         Capabilities {
             control_lease: matches!(
                 sc,
-                "lease_idle" | "lease_preempt" | "lease_release" | "lease_expired" | "lease_superseded"
+                "lease_idle"
+                    | "lease_preempt"
+                    | "lease_release"
+                    | "lease_continuous_motion"
+                    | "lease_expired"
+                    | "lease_superseded"
             ),
             ..Capabilities::default()
         }
@@ -401,6 +429,15 @@ impl DriverBus for MockLoopBus {
             let vx = if s.reads <= 2 { 0.2 } else { 0.0 };
             return ReadResult {
                 latest: Some(make_sample(sc, &s.host, vx)),
+                valid_samples: 1,
+            };
+        }
+        if sc == "lease_continuous_motion" {
+            if s.sent.len() >= 10 || s.reads >= 40 {
+                s.running.store(false, Ordering::SeqCst);
+            }
+            return ReadResult {
+                latest: Some(make_sample(sc, &s.host, 0.2)),
                 valid_samples: 1,
             };
         }
@@ -634,6 +671,27 @@ fn loop_lease_release_after_idle_zero() {
     assert_eq!(s.stop_calls, 1);
     assert_eq!(s.zero_outputs.last(), Some(&true));
     assert!(!s.control_states.last().expect("control state").lease_valid);
+}
+
+#[test]
+fn loop_lease_continuous_motion_publishes_control_state() {
+    let s = run_loop_scenario("lease_continuous_motion");
+    assert!(
+        s.sent.len() >= 8,
+        "expected continuous motion sends, got {}",
+        s.sent.len()
+    );
+    let active_motion_states = s
+        .control_states
+        .iter()
+        .zip(s.zero_outputs.iter())
+        .filter(|(c, z)| c.connected && c.lease_valid && c.ready && !**z)
+        .count();
+    assert!(
+        active_motion_states >= 5,
+        "expected control_state to keep publishing during continuous motion, got {active_motion_states} (total={})",
+        s.control_states.len()
+    );
 }
 
 #[test]

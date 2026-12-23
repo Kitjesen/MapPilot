@@ -20,7 +20,9 @@ on:
       - 'src/maps/**'
       - 'src/message/**'
       - 'src/kernels/transport/zenoh_bus/**'
+      - 'src/kernels/gateway/gateway_rt/**'
       - 'scripts/build/build_driver.sh'
+      - 'scripts/build/build_gateway_rt.sh'
       - 'scripts/build/build_dds_probe.sh'
       - 'scripts/build/build_nav_endpoint.sh'
       - 'scripts/build/build_nav_endpoint_windows.ps1'
@@ -46,7 +48,9 @@ on:
       - 'src/maps/**'
       - 'src/message/**'
       - 'src/kernels/transport/zenoh_bus/**'
+      - 'src/kernels/gateway/gateway_rt/**'
       - 'scripts/build/build_driver.sh'
+      - 'scripts/build/build_gateway_rt.sh'
       - 'scripts/build/build_dds_probe.sh'
       - 'scripts/build/build_nav_endpoint.sh'
       - 'scripts/build/build_nav_endpoint_windows.ps1'
@@ -128,3 +132,33 @@ jobs:
               liblingtu_inspection_evidence_bridge.so \
               inspection/liblingtu_inspection.so | sort) \
             <(find build/nav_endpoint -type f -printf '%P\n' | sort)
+
+  gateway-build-and-test:
+    name: Gateway native build and tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      LINGTU_BUILD_JOBS: '4'
+      LINGTU_GATEWAY_BUILD_TESTS: 'ON'
+      RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          lfs: true
+          submodules: false
+
+      - name: Configure stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            lld \
+            pkg-config
+
+      - name: Build and test pure-Rust gateway
+        run: bash scripts/build/build_gateway_rt.sh
