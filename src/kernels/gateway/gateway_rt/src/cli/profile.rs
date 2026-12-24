@@ -40,8 +40,8 @@ const NAV_TUNING_FIELDS: &[(&str, &str)] = &[
     ("local_planner_obstacle_height_min_m", "LINGTU_NAV_LOCAL_PLANNER_OBSTACLE_HEIGHT_MIN_M"),
     ("local_planner_obstacle_height_max_m", "LINGTU_NAV_LOCAL_PLANNER_OBSTACLE_HEIGHT_MAX_M"),
     ("max_obstacle_points", "LINGTU_NAV_DDS_MAX_OBSTACLE_POINTS"),
-    ("local_planner_threads", "LINGTU_NAV_LOCAL_PLANNER_THREADS"),
     ("local_map_debug_points", "LINGTU_NAV_LOCAL_MAP_DEBUG_POINTS"),
+    ("obstacle_voxel_size_m", "LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M"),
     ("scan_motion_voxel_size_m", "LINGTU_NAV_SCAN_MOTION_VOXEL_SIZE_M"),
     ("live_obstacle_decay_s", "LINGTU_NAV_LIVE_OBSTACLE_DECAY_S"),
     ("live_obstacle_ray_clearing", "LINGTU_NAV_LIVE_OBSTACLE_RAY_CLEARING"),
@@ -124,6 +124,10 @@ const MAPS_FIELDS: &[(&str, &str, &str)] = &[
     ("save", "dynamic_filter_required", "LINGTU_SAVE_DYNAMIC_FILTER_REQUIRED"),
     ("save", "dynamic_filter_command", "LINGTU_SAVE_DYNAMIC_FILTER_COMMAND"),
     ("save", "dynamic_filter_timeout_s", "LINGTU_MAP_SAVE_DYNAMIC_FILTER_TIMEOUT_SEC"),
+    ("save", "max_xy_m", "LINGTU_MAP_SAVE_MAX_XY_M"),
+    ("save", "z_below_m", "LINGTU_MAP_SAVE_Z_BELOW_M"),
+    ("save", "z_above_m", "LINGTU_MAP_SAVE_Z_ABOVE_M"),
+    ("save", "profile", "LINGTU_MAP_SAVE_PROFILE"),
     ("save", "data_source", "LINGTU_DATA_SOURCE"),
 ];
 
@@ -337,6 +341,22 @@ fn add_driver_env(robot_yaml: &Value, env: &mut BTreeMap<String, String>) -> Res
     env.insert("LINGTU_DRIVER_TLS_SERVER_NAME".into(), get_str(driver, "tls_server_name", "").into());
     env.insert("LINGTU_DRIVER_STAIRS_UP_PROFILE".into(), get_str(driver, "stairs_up_profile", "").into());
     env.insert("LINGTU_DRIVER_STAIRS_DOWN_PROFILE".into(), get_str(driver, "stairs_down_profile", "").into());
+    if backend == "go2" {
+        let iface = net_if.trim();
+        ensure!(
+            !iface.is_empty()
+                && iface
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-')),
+            "Go2 driver network_interface is invalid: '{iface}'"
+        );
+        env.insert(
+            "CYCLONEDDS_URI".into(),
+            format!(
+                "<CycloneDDS><Domain><General><NetworkInterfaceAddress>{iface}</NetworkInterfaceAddress></General></Domain></CycloneDDS>"
+            ),
+        );
+    }
     Ok(())
 }
 
@@ -472,7 +492,7 @@ fn add_maps_env(
             .with_context(|| format!("maps.yaml missing {group}.{field}"))?;
         env.insert((*key).into(), scalar_text(val)?);
     }
-    env.insert("LINGTU_MAPD_EXTENDED_LAYERS".into(), "0".into());
+    env.insert("LINGTU_MAPD_EAGER_LAYERS".into(), "0".into());
     // Leave LINGTU_EXPLORE_ROUTE unset at persistent boot so online mode switches reconfigure route.
     // Expanding obstacles into body-centre coordinates reverses vertical clearances.
     env.insert("LINGTU_MAPD_INFLATION_RADIUS_M".into(), fmt_num(cyl_radius));
@@ -608,13 +628,16 @@ fn add_nav_env(repo: &Path, robot_yaml: &Value, env: &mut BTreeMap<String, Strin
     let wid_m = get_f64(geom, "vehicle_width", Some(0.6))?;
     let h_m = get_f64(geom, "vehicle_height", Some(0.5))?;
     let cyl_r = get_f64(geom, "collision_cylinder_radius", Some((0.25 * len_m).hypot(0.5 * wid_m)))?;
-    let cyl_off = get_f64(geom, "collision_cylinder_offset", Some((0.5 * len_m - cyl_r).max(0.0)))?;
-    let clear_below = get_f64(geom, "collision_clearance_below", Some(0.0))?;
+    let cyl_off = get_f64(geom, "collision_cylinder_offset", Some(0.25 * len_m))?;
+    let clear_below = get_f64(geom, "collision_clearance_below", Some(0.5 * h_m))?;
     let clear_above = get_f64(geom, "collision_clearance_above", Some(0.5 * h_m))?;
-    let hard_margin = get_f64(geom, "collision_hard_margin", Some(0.0))?;
+    let hard_margin = get_f64(geom, "collision_hard_margin", Some(0.08))?;
     let sx = get_f64(lidar, "offset_x", Some(0.0))?;
     let sy = get_f64(lidar, "offset_y", Some(0.0))?;
     let sz = get_f64(lidar, "offset_z", Some(0.0))?;
+    let sroll = get_f64(lidar, "roll", Some(0.0))?;
+    let spitch = get_f64(lidar, "pitch", Some(0.0))?;
+    let syaw = get_f64(lidar, "yaw", Some(0.0))?;
 
     if let Some(v) = geom.and_then(|g| g.get("support_height")) {
         octo.insert("support_height_m".into(), v.clone());
@@ -645,7 +668,9 @@ fn add_nav_env(repo: &Path, robot_yaml: &Value, env: &mut BTreeMap<String, Strin
     let decel = val_num(&flat, "braking_deceleration_mps2")?;
     let rec_speed = val_num(&recovery, "translation_speed_mps")?.min(max_planar);
     let goal_reached = val_num(&flat, "goal_reached_m")?;
-    let smoothing = flat.get("smoothing").and_then(Value::as_bool).unwrap_or(false);
+    // Persistent online stacks switch across teleop/teleop_avoid/map/nav without restarting navd;
+    // navd only engages the velocity smoother on unassisted teleop and operator takeover.
+    let smoothing = true;
 
     let maps_doc = read_yaml(&settings_dir.join("maps.yaml"))?;
     let map_res = get_f64(maps_doc.get("maps").and_then(|m| m.get("occupancy")), "resolution_m", None)?;
@@ -679,11 +704,16 @@ fn add_nav_env(repo: &Path, robot_yaml: &Value, env: &mut BTreeMap<String, Strin
         }
     }
 
+    let goal_height_tol = flat
+        .get("goal_height_tolerance_m")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(goal_reached);
     let pairs: &[(&str, String)] = &[
         ("LINGTU_NAV_DDS_TICK_HZ", fmt_num(val_num(&flat, "tick_hz")?)),
         ("LINGTU_NAV_CORRIDOR_LOOKAHEAD_M", fmt_num(val_num(&flat, "corridor_lookahead_m")?)),
         ("LINGTU_NAV_GOAL_REACHED_M", fmt_num(goal_reached)),
-        ("LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M", fmt_num(goal_reached)),
+        ("LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M", fmt_num(goal_height_tol)),
         ("LINGTU_NAV_WAYPOINT_REACHED_M", fmt_num(val_num(&flat, "waypoint_reached_m")?)),
         ("LINGTU_NAV_DYNAMIC_MIN_CELLS", scalar_text(flat.get("dynamic_min_cells").context("missing dynamic_min_cells")?)?),
         ("LINGTU_NAV_DYNAMIC_MIN_SPEED_MPS", fmt_num(val_num(&flat, "dynamic_min_speed_mps")?)),
@@ -725,10 +755,33 @@ fn add_nav_env(repo: &Path, robot_yaml: &Value, env: &mut BTreeMap<String, Strin
         ("LINGTU_NAV_SENSOR_OFFSET_X_M", fmt_num(sx)),
         ("LINGTU_NAV_SENSOR_OFFSET_Y_M", fmt_num(sy)),
         ("LINGTU_NAV_SENSOR_OFFSET_Z_M", fmt_num(sz)),
+        ("LINGTU_NAV_SENSOR_ROLL_RAD", fmt_num(sroll)),
+        ("LINGTU_NAV_SENSOR_PITCH_RAD", fmt_num(spitch)),
+        ("LINGTU_NAV_SENSOR_YAW_RAD", fmt_num(syaw)),
         ("LINGTU_NAV_SCAN_VOXEL_RESOLUTION_M", fmt_num(map_res)),
     ];
     for (k, v) in pairs {
         env.insert((*k).into(), v.clone());
+    }
+    if let Some(rcam) = map_at(robot_yaml, "camera") {
+        let px = get_f64(Some(rcam), "position_x", Some(0.15))?;
+        let py = get_f64(Some(rcam), "position_y", Some(0.0))?;
+        let pz = get_f64(Some(rcam), "position_z", Some(0.0))?;
+        let rr = get_f64(Some(rcam), "roll", Some(0.0))?;
+        let rp = get_f64(Some(rcam), "pitch", Some(0.0))?;
+        let ry = get_f64(Some(rcam), "yaw", Some(0.0))?;
+        if rr.abs() > 1e-6 || rp.abs() > 1e-6 || ry.abs() > 1e-6 {
+            env.insert(
+                "LINGTU_NAV_CAMERA_TO_BODY".into(),
+                format!("{px:.6},{py:.6},{pz:.6},{rr:.6},{rp:.6},{ry:.6}"),
+            );
+        }
+        env.insert("LINGTU_NAV_DEPTH_SCALE".into(), fmt_num(get_f64(Some(rcam), "depth_scale", Some(0.001))?));
+    }
+    if let Some(spec_min) = lidar.and_then(|l| l.get("glass_spec_intensity_min")).and_then(Value::as_f64) {
+        if spec_min.is_finite() && spec_min >= 0.0 {
+            env.insert("LINGTU_NAV_GLASS_SPEC_INTENSITY_MIN".into(), fmt_num(spec_min));
+        }
     }
     Ok((cyl_r, clear_below, clear_above))
 }
@@ -808,18 +861,6 @@ fn add_camera_env(
     env.insert("LINGTU_CAMERA_PRE_ROTATED".into(), if upright { "1" } else { "0" }.into());
     env.insert("LINGTU_WEBRTC_ROTATION".into(), eff_rot.to_string());
 
-    let px = get_f64(rcam, "position_x", Some(0.15))?;
-    let py = get_f64(rcam, "position_y", Some(0.0))?;
-    let pz = get_f64(rcam, "position_z", Some(0.0))?;
-    let rr = get_f64(rcam, "roll", Some(0.0))?;
-    let rp = get_f64(rcam, "pitch", Some(0.0))?;
-    let ry = get_f64(rcam, "yaw", Some(0.0))?;
-    env.insert(
-        "LINGTU_NAV_CAMERA_TO_BODY".into(),
-        format!("{px:.6},{py:.6},{pz:.6},{rr:.6},{rp:.6},{ry:.6}"),
-    );
-    env.insert("LINGTU_NAV_DEPTH_SCALE".into(), fmt_num(get_f64(rcam, "depth_scale", Some(0.001))?));
-
     if include_video {
         let fps = rcam
             .and_then(|m| m.get("video_fps"))
@@ -896,8 +937,10 @@ pub fn compile_profile(
         ("MKL_NUM_THREADS", "1"),
         ("LINGTU_SLAM_THREADS", "3"),
         ("LINGTU_NAV_THREADS", "3"),
+        ("LINGTU_MLS_THREADS", "2"),
         ("LINGTU_MAP_THREADS", "2"),
         ("LINGTU_GATEWAY_THREADS", "1"),
+        ("LINGTU_GATEWAY_WORKER_THREADS", "2"),
     ] {
         env.insert(k.into(), v.into());
     }
@@ -1016,6 +1059,10 @@ mod tests {
         assert_eq!(env["LINGTU_EXPLORE_REPLAN_PERIOD_S"], "1.5");
         assert_eq!(env["LINGTU_EXPLORE_TICK_HZ"], "2.0");
         assert_eq!(env["LINGTU_EXPLORE_RETURN_HOME"], "1");
+        assert_eq!(env["LINGTU_NAV_SMOOTHER_ENABLED"], "1");
+        assert_eq!(env["LINGTU_NAV_LIVE_OBSTACLE_MIN_HITS"], "2");
+        assert_eq!(env["LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M"], "0.08");
+        assert_eq!(env["LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M"], "0.75");
         assert!(
             !env.contains_key("LINGTU_EXPLORE_ROUTE"),
             "persistent boot must not lock LINGTU_EXPLORE_ROUTE"
@@ -1028,8 +1075,11 @@ mod tests {
         let mut env = BTreeMap::new();
         add_maps_env(&repo(), 0.35, 0.2, 0.4, &mut env).expect("add_maps_env");
         assert!(!env.contains_key("LINGTU_EXPLORE_ROUTE"));
-        assert_eq!(env["LINGTU_MAPD_EXTENDED_LAYERS"], "0");
+        assert_eq!(env["LINGTU_MAPD_EAGER_LAYERS"], "0");
         assert_eq!(env["LINGTU_MAPD_INFLATION_RADIUS_M"], "0.35");
+        assert_eq!(env["LINGTU_MAP_SAVE_MAX_XY_M"], "30");
+        assert_eq!(env["LINGTU_MAP_SAVE_Z_BELOW_M"], "4");
+        assert_eq!(env["LINGTU_MAP_SAVE_Z_ABOVE_M"], "10");
     }
 
     // Verify custom explore.yaml overrides plus hysteresis and missing-replan validation.

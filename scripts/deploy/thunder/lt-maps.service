@@ -11,22 +11,18 @@ Type=simple
 Group=lingtu
 # Zenoh 1.10 POSIX SHM mlocks metadata and pool segments; Ubuntu 20.04 defaults to 64 KiB.
 LimitMEMLOCK=256M
-RuntimeDirectory=lingtu-mapd
-RuntimeDirectoryMode=0770
 UMask=0002
 WorkingDirectory=/opt/lingtu/current
 Environment=LINGTU_REPO=/opt/lingtu/current
 Environment=LINGTU_MAPD_BIN=/opt/lingtu/current/bin/mapd
-Environment=LINGTU_PRUNE_BIN=/opt/lingtu/current/bin/prune
 Environment=LINGTU_MAPD_STATUS_FILE=/dev/shm/lingtu/mapd_status.json
-Environment=LINGTU_MAPD_QUERY_SOCKET=/run/lingtu-mapd/mapd.sock
 Environment=LINGTU_DDS_DOMAIN_ID=0
 EnvironmentFile=-/opt/lingtu/current/etc/lingtu/release-runtime.env
 EnvironmentFile=-/etc/lingtu/stack.env
 EnvironmentFile=-/etc/lingtu/maps.env
 EnvironmentFile=-/run/lingtu/session.env
-ExecStartPre=/bin/rm -f /dev/shm/lingtu/mapd_status.json /run/lingtu-mapd/mapd.sock
-ExecStart=/bin/bash -lc 'source /opt/lingtu/config/thunder-runtime-env.sh; if [ ! -x "$${LINGTU_MAPD_BIN}" ]; then echo "ERROR: native maps runtime is missing or not executable: $${LINGTU_MAPD_BIN}" >&2; echo "Build it with: bash scripts/build/build_mapd.sh" >&2; exit 2; fi; if [ ! -x "$${LINGTU_PRUNE_BIN}" ]; then echo "ERROR: native map prune runtime is missing or not executable: $${LINGTU_PRUNE_BIN}" >&2; echo "Build it with: bash scripts/build/build_mapd.sh" >&2; exit 2; fi; "$${LINGTU_PRUNE_BIN}" --help >/dev/null || exit 2; exec "$${LINGTU_MAPD_BIN}" --domain-id "$${LINGTU_DDS_DOMAIN_ID}" --status-file "$${LINGTU_MAPD_STATUS_FILE}" --query-socket "$${LINGTU_MAPD_QUERY_SOCKET}"'
+ExecStartPre=/bin/rm -f /dev/shm/lingtu/mapd_status.json
+ExecStart=/bin/bash -lc 'source /opt/lingtu/config/thunder-runtime-env.sh; if [ ! -x "$${LINGTU_MAPD_BIN}" ]; then echo "ERROR: native maps runtime is missing or not executable: $${LINGTU_MAPD_BIN}" >&2; echo "Build it with: bash scripts/build/build_mapd.sh" >&2; exit 2; fi; exec "$${LINGTU_MAPD_BIN}" --domain-id "$${LINGTU_DDS_DOMAIN_ID}" --status-file "$${LINGTU_MAPD_STATUS_FILE}"'
 Restart=on-failure
 RestartSec=2
 KillSignal=SIGINT

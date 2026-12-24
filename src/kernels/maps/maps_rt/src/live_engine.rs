@@ -339,7 +339,18 @@ impl LiveMapEngine {
                     column_carving_z_range_enabled: 0,
                     _pad: [0; 7],
                 };
-                match self.voxel.update(&slice, frame, &vox_params, None) {
+                // Keep live preview voxels in a rolling window around the robot so outdoor
+                // loops beyond 40 m never saturate max_voxels and blank out the preview.
+                let vox_window = LtMapVoxelSnapshotRequest {
+                    center_x_m: self.last_sensor_origin[0] as f32,
+                    center_y_m: self.last_sensor_origin[1] as f32,
+                    radius_m: (self.cfg.voxel_snapshot_radius_m + 5.0).max(40.0),
+                    min_z_m: -10_000.0,
+                    max_z_m: 10_000.0,
+                    _pad: 0,
+                    max_points: 0,
+                };
+                match self.voxel.update(&slice, frame, &vox_params, Some(&vox_window)) {
                     Ok(vstats) => self.stats.voxel_cells = vstats.total_voxels as u64,
                     Err(e) => self.stats.last_error = e.message,
                 }

@@ -91,10 +91,8 @@ impl TerrainFollowState {
             if let SupportQuery::Supported(sp) =
                 g.query_4wheel_support_pitched([pos[0], pos[1]], yaw, pos[2], pitch)
             {
-                if sp.wheels_observed >= 3 {
-                    pitch = sp.pitch;
-                    roll = sp.roll;
-                }
+                pitch = sp.pitch;
+                roll = sp.roll;
             }
         }
         Self {
@@ -146,7 +144,7 @@ pub(super) fn step_terrain_follow(
 
     if has_layers {
         match g.query_4wheel_support_pitched([x, y], yaw, state.z, state.pitch) {
-            SupportQuery::Supported(sp) if sp.wheels_observed >= 3 => {
+            SupportQuery::Supported(sp) => {
                 state.z = sp.base_z;
                 state.pitch = sp.pitch;
                 state.roll = sp.roll;
@@ -154,7 +152,7 @@ pub(super) fn step_terrain_follow(
                 state.unobs_dz = 0.0;
                 TerrainStepStatus::Supported
             }
-            SupportQuery::Supported(_) | SupportQuery::Unobserved => {
+            SupportQuery::Unobserved => {
                 apply_unobs(state);
                 TerrainStepStatus::Unobserved
             }
@@ -245,13 +243,9 @@ pub(super) fn pose_occ_pitched(g: &ScanGridView<'_>, pos: [f64; 3], yaw: f64, pi
 }
 
 pub(super) fn pose_clear_pitched(g: &ScanGridView<'_>, pos: [f64; 3], yaw: f64, pitch: f64) -> bool {
-    if g.has_surface_layers() && g.grid.body_profile().is_some() {
-        return g.grid.valid()
-            && pos.iter().all(|v| v.is_finite())
-            && yaw.is_finite()
-            && pose_occ_pitched(g, pos, yaw, pitch) == 0;
-    }
-    if pitch.is_finite() && pitch.abs() > 0.08 {
+    if (g.has_surface_layers() && g.grid.body_profile().is_some())
+        || (pitch.is_finite() && pitch.abs() > 0.08)
+    {
         g.grid.valid()
             && pos.iter().all(|v| v.is_finite())
             && yaw.is_finite()
@@ -259,6 +253,11 @@ pub(super) fn pose_clear_pitched(g: &ScanGridView<'_>, pos: [f64; 3], yaw: f64, 
     } else {
         g.pose_clear(pos, yaw)
     }
+}
+
+#[inline]
+fn step_dz_limit(step_m: f64) -> f64 {
+    0.22_f64.max((step_m * 0.78 + 0.08).min(0.25))
 }
 
 fn step_local_pitch(anchor: [f64; 3], next: [f64; 3], base_pitch: f64) -> f64 {
@@ -281,7 +280,7 @@ pub(super) fn ray_is_clear(
 ) -> bool {
     let steps = ((dist_m / LOOKAHEAD_STEP_M).ceil() as usize).max(1);
     let step_m = LOOKAHEAD_STEP_M.min(dist_m / steps as f64);
-    let max_dz = 0.22_f64.max((step_m * 0.78 + 0.08).min(0.24));
+    let max_dz = step_dz_limit(step_m);
     let has_layers = g.has_surface_layers() && g.grid.body_profile().is_some();
     let c = heading.cos();
     let s = heading.sin();
@@ -378,7 +377,7 @@ fn trace_arc_impl(
     let total_t = (dist_m / speed).clamp(0.2, 3.0);
     let steps = ((total_t / dt).ceil() as usize).clamp(1, 32);
     let step_xy = speed * dt;
-    let max_dz = 0.22_f64.max((step_xy * 0.78 + 0.08).min(0.24));
+    let max_dz = step_dz_limit(step_xy);
     let has_layers = g.has_surface_layers() && g.grid.body_profile().is_some();
     let mut x = pos[0];
     let mut y = pos[1];
@@ -477,7 +476,7 @@ pub(super) fn cmd_braking_safe_pitched(
     let next_yaw = normalize_angle(yaw + cmd.wz * step_dt);
     let nz = if eff_pitch.abs() > 0.08 {
         let step_xy = (nx - pos[0]).hypot(ny - pos[1]);
-        let max_dz = 0.22_f64.max((step_xy * 0.78 + 0.08).min(0.24));
+        let max_dz = step_dz_limit(step_xy);
         g.follow_surface_z_pitched(
             nx,
             ny,
@@ -1096,7 +1095,7 @@ fn rollout_arc_buf(
     };
     let dt = dt_lin.min(dt_ang).clamp(0.04, 0.45);
     let step_xy = speed * dt;
-    let max_dz = 0.22_f64.max((step_xy * 0.78 + 0.08).min(0.24));
+    let max_dz = step_dz_limit(step_xy);
     let mut x = pos[0];
     let mut y = pos[1];
     let mut state = TerrainFollowState::init(g, pos, yaw, pose_pitch);

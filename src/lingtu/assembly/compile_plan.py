@@ -132,7 +132,9 @@ def compile_profile_run_plan(
     teleop_cfg["planner"] = bool(mode_spec.teleop_local_planner)
     teleop_cfg.setdefault("takeover", True)
     native_nav["teleop"] = teleop_cfg
-    native_nav["smoothing"] = mode_spec.nav_control_mode == "teleop"
+    # Persistent online stacks switch across teleop/teleop_avoid/map/nav without restarting navd;
+    # navd only engages the velocity smoother on unassisted teleop and operator takeover.
+    native_nav["smoothing"] = True
     spec["native_nav"] = native_nav
 
     # Persistent stack boots in teleop_avoid (odometry), where mapd.live is False until
@@ -705,7 +707,7 @@ def _nav_camera_environment(
             env_out["LINGTU_NAV_DEPTH_SCALE"] = f"{float(cam.depth_scale):.6g}"
         lidar = getattr(env_spec.robot_config, "lidar", None)
         spec_min = getattr(lidar, "glass_spec_intensity_min", None)
-        if spec_min is not None and math.isfinite(float(spec_min)) and float(spec_min) > 0.0:
+        if spec_min is not None and math.isfinite(float(spec_min)) and float(spec_min) >= 0.0:
             env_out["LINGTU_NAV_GLASS_SPEC_INTENSITY_MIN"] = f"{float(spec_min):.6g}"
         return env_out
     if env_spec.name == "sim" and isinstance(simulation, Mapping):
@@ -850,8 +852,10 @@ def _process_environment(
     environment.setdefault("MKL_NUM_THREADS", "1")
     environment.setdefault("LINGTU_SLAM_THREADS", "3")
     environment.setdefault("LINGTU_NAV_THREADS", "3")
+    environment.setdefault("LINGTU_MLS_THREADS", "2")
     environment.setdefault("LINGTU_MAP_THREADS", "2")
     environment.setdefault("LINGTU_GATEWAY_THREADS", "1")
+    environment.setdefault("LINGTU_GATEWAY_WORKER_THREADS", "2")
     return environment
 
 

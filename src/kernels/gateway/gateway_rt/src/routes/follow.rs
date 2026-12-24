@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::http_util::{
-    caller_client_id, header_client_id, json_response, parse_query_map, JsonBody, OptionalJsonBody,
+    caller_client_id, json_response, parse_query_map, JsonBody, OptionalJsonBody,
 };
 use crate::state::GatewayState;
 
@@ -324,14 +324,8 @@ async fn handle_stop_servo(state: &Arc<GatewayState>, req: VisualServoRequest) -
 
 pub async fn post_follow_stop_active(
     State(state): State<Arc<GatewayState>>,
-    headers: HeaderMap,
     OptionalJsonBody(req): OptionalJsonBody<FollowStopActiveRequest>,
 ) -> Response {
-    let caller = caller_client_id(req.client_id.as_deref(), &headers)
-        .or_else(|| header_client_id(&headers));
-    if let Err(resp) = state.check_control_lease(caller) {
-        return resp;
-    }
     let reason = req.reason.as_deref().unwrap_or("operator_cancel");
     let request_id = req.request_id.as_deref().unwrap_or("");
     stop_active_inner(&state, reason, request_id).await
@@ -507,14 +501,9 @@ pub async fn post_follow_confirm(
 
 pub async fn post_follow_cancel(
     State(state): State<Arc<GatewayState>>,
-    headers: HeaderMap,
     AxumPath(follow_task_id): AxumPath<String>,
     OptionalJsonBody(body): OptionalJsonBody<FollowTaskCancelRequest>,
 ) -> Response {
-    let caller = caller_client_id(body.client_id.as_deref(), &headers);
-    if let Err(resp) = state.check_control_lease(caller) {
-        return resp;
-    }
     let sess = body
         .product_session_id
         .as_deref()

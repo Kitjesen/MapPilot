@@ -14,6 +14,8 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/video_encoder_backend.cpp");
     println!("cargo:rerun-if-changed=cpp/video_encoder_c_api.cpp");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_SYSROOT_DIR");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_ALLOW_CROSS");
     println!("cargo:rerun-if-env-changed=LINGTU_HOBOT_ROOT");
 
     // The C++ H.264 encoder backend (Hobot MediaCodec / V4L2 M2M / libx264) uses Linux APIs.
@@ -30,9 +32,10 @@ fn main() {
         .include("cpp")
         .warnings(true);
 
+    let is_cross = env::var("TARGET").ok() != env::var("HOST").ok();
     let mut links = LinkFlags::default();
-    configure_x264(&mut build, &mut links);
-    configure_hobot(&mut build, &mut links);
+    configure_x264(&mut build, &mut links, is_cross);
+    configure_hobot(&mut build, &mut links, is_cross);
 
     // Emit static archive first so GNU ld resolves downstream shared libraries after it.
     build.compile("lingtu_video_enc_backend");
@@ -50,7 +53,13 @@ fn main() {
     }
 }
 
-fn configure_x264(build: &mut cc::Build, links: &mut LinkFlags) {
+fn configure_x264(build: &mut cc::Build, links: &mut LinkFlags, is_cross: bool) {
+    if is_cross
+        && env::var("PKG_CONFIG_SYSROOT_DIR").ok().filter(|s| !s.trim().is_empty()).is_none()
+        && env::var("PKG_CONFIG_ALLOW_CROSS").as_deref() != Ok("1")
+    {
+        return;
+    }
     if let Some((includes, lib_dirs, libs)) = probe_pkg_config("x264") {
         build.define("LINGTU_HAS_X264", None);
         for inc in includes {
@@ -84,11 +93,14 @@ fn configure_x264(build: &mut cc::Build, links: &mut LinkFlags) {
     }
 }
 
-fn configure_hobot(build: &mut cc::Build, links: &mut LinkFlags) {
-    let root = env::var("LINGTU_HOBOT_ROOT")
+fn configure_hobot(build: &mut cc::Build, links: &mut LinkFlags, is_cross: bool) {
+    let explicit_root = env::var("LINGTU_HOBOT_ROOT")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "/usr/hobot".to_owned());
+        .filter(|s| !s.trim().is_empty());
+    if is_cross && explicit_root.is_none() {
+        return;
+    }
+    let root = explicit_root.unwrap_or_else(|| "/usr/hobot".to_owned());
     let hobot_inc = PathBuf::from(&root).join("include");
     let hobot_lib = PathBuf::from(&root).join("lib");
 

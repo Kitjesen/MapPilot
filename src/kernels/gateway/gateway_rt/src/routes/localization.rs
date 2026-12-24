@@ -5,13 +5,11 @@ use std::time::Instant;
 
 use axum::extract::State;
 use axum::response::Response;
-use http::{HeaderMap, StatusCode};
+use http::StatusCode;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::http_util::{
-    caller_client_id, error_response, header_client_id, json_response, JsonBody, OptionalJsonBody,
-};
+use crate::http_util::{error_response, json_response, JsonBody, OptionalJsonBody};
 use crate::mode_controller::{is_safe_map_name, InitialPoseInput};
 use crate::state::GatewayState;
 
@@ -83,13 +81,8 @@ pub async fn get_localization_status(State(state): State<Arc<GatewayState>>) -> 
 
 pub async fn post_relocalize(
     State(state): State<Arc<GatewayState>>,
-    headers: HeaderMap,
     OptionalJsonBody(req): OptionalJsonBody<RelocalizeRequest>,
 ) -> Response {
-    let caller = caller_client_id(req.client_id.as_deref(), &headers);
-    if let Err(resp) = state.check_control_lease(caller) {
-        return resp;
-    }
     let initial_pose = if let Some(pose_input) = &req.initial_pose {
         match pose_input.to_xyzyaw() {
             Ok(arr) => Some(arr),
@@ -170,13 +163,8 @@ pub async fn post_relocalize(
 
 pub async fn post_initial_pose(
     State(state): State<Arc<GatewayState>>,
-    headers: HeaderMap,
     JsonBody(req): JsonBody<InitialPoseRequest>,
 ) -> Response {
-    let caller = caller_client_id(req.client_id.as_deref(), &headers);
-    if let Err(resp) = state.check_control_lease(caller) {
-        return resp;
-    }
     if !req.x.is_finite() || !req.y.is_finite() || !req.z.is_finite() || !req.yaw.is_finite() {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -209,13 +197,7 @@ pub async fn post_initial_pose(
     .await
 }
 
-pub async fn post_localization_reset(
-    State(state): State<Arc<GatewayState>>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(resp) = state.check_control_lease(header_client_id(&headers)) {
-        return resp;
-    }
+pub async fn post_localization_reset(State(state): State<Arc<GatewayState>>) -> Response {
     let mode = state.mode_controller.current_status();
     if mode.mode == "map" {
         return error_response(
@@ -248,13 +230,8 @@ pub async fn post_localization_reset(
 
 pub async fn post_map_tracking(
     State(state): State<Arc<GatewayState>>,
-    headers: HeaderMap,
     OptionalJsonBody(req): OptionalJsonBody<MapTrackingRequest>,
 ) -> Response {
-    let caller = caller_client_id(req.client_id.as_deref(), &headers);
-    if let Err(resp) = state.check_control_lease(caller) {
-        return resp;
-    }
     let map_path = match req
         .map_name
         .as_deref()

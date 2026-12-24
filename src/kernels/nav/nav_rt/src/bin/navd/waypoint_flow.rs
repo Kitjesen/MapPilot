@@ -885,7 +885,6 @@ impl NavdRuntime {
         self.last_plan_accepted = true;
         self.last_global_path_points = stitched.len();
         self.last_global_path = stitched.clone();
-        self.scene.set_mapped_support_path(&[]);
         let _ = path_pub.publish(&build_path_msg(&stitched, &self.map_frame));
         self.last_global_path_published = true;
         self.tracker.set_path_with_yaw(
@@ -1075,7 +1074,6 @@ impl NavdRuntime {
                     self.proactive_replan.reset();
                     self.last_global_path_points = pts.len();
                     self.last_global_path = pts.clone();
-                    self.scene.set_mapped_support_path(&self.last_global_path);
                     let _ = path_pub.publish(&build_path_msg(&pts, &self.map_frame));
                     self.last_global_path_published = true;
                     self.tracker.set_path_with_yaw(
@@ -1231,7 +1229,6 @@ impl NavdRuntime {
                 self.proactive_replan.clear_pending();
                 self.last_global_path_points = pts.len();
                 self.last_global_path = pts.clone();
-                self.scene.set_mapped_support_path(&self.last_global_path);
                 let _ = path_pub.publish(&build_path_msg(&pts, &self.map_frame));
                 self.last_global_path_published = true;
                 self.tracker.set_path_with_yaw(

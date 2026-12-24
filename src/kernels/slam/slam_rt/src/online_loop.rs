@@ -324,6 +324,8 @@ pub struct SaveArchiveSnapshot {
     optimizations: usize,
     graph_error: f64,
     filtered_point_bytes: usize,
+    dropped_frames: usize,
+    patch_complete: bool,
     dufo_cache: Option<DufoCacheData>,
 }
 
@@ -343,6 +345,8 @@ impl SaveArchiveSnapshot {
             self.optimizations,
             self.graph_error,
             self.filtered_point_bytes,
+            self.dropped_frames,
+            self.patch_complete,
             self.dufo_cache.as_ref(),
             fallback_cloud,
             lidar_origin_in_patch,
@@ -776,6 +780,8 @@ impl OnlineLoopCore {
             optimizations: self.optimizations,
             graph_error: self.backend.error(),
             filtered_point_bytes: self.backend.filtered_point_bytes(),
+            dropped_frames: self.dropped_frames,
+            patch_complete: self.dropped_frames == 0 && self.patch_stride == 1,
             dufo_cache,
         }
     }
@@ -1357,7 +1363,12 @@ impl OnlineLoopBackend {
         if let Some(ref worker) = self.worker {
             let (tx, rx) = mpsc::channel();
             if worker.tx.send(WorkerCmd::Snapshot(tx)).is_ok() {
-                if let Ok(snap) = rx.recv() {
+                if let Ok(mut snap) = rx.recv() {
+                    let dropped_async = worker.dropped_async.load(Ordering::Relaxed);
+                    snap.dropped_frames = snap.dropped_frames.saturating_add(dropped_async);
+                    if dropped_async > 0 {
+                        snap.patch_complete = false;
+                    }
                     return snap;
                 }
             }
@@ -1370,6 +1381,8 @@ impl OnlineLoopBackend {
             optimizations: 0,
             graph_error: 0.0,
             filtered_point_bytes: 0,
+            dropped_frames: 0,
+            patch_complete: true,
             dufo_cache: None,
         }
     }
@@ -1509,6 +1522,8 @@ fn write_archive_parts(
     optimizations: usize,
     graph_error: f64,
     filtered_point_bytes: usize,
+    dropped_frames: usize,
+    patch_complete: bool,
     dufo_cache: Option<&DufoCacheData>,
     fallback_cloud: &[LtMapOptPoint],
     lidar_origin_in_patch: [f64; 3],
@@ -1718,9 +1733,10 @@ fn write_archive_parts(
         let mut w = BufWriter::new(file);
         let patch_count = opt_keyframes.len();
         let last_seq = patch_count.saturating_sub(1);
+        let complete_flag = if patch_complete && dropped_frames == 0 { 1 } else { 0 };
         writeln!(w, "LINGTU_PATCH_BUNDLE_V1")
-            .and_then(|_| writeln!(w, "complete 1"))
-            .and_then(|_| writeln!(w, "dropped_count 0"))
+            .and_then(|_| writeln!(w, "complete {complete_flag}"))
+            .and_then(|_| writeln!(w, "dropped_count {dropped_frames}"))
             .and_then(|_| writeln!(w, "first_sequence 0"))
             .and_then(|_| writeln!(w, "last_sequence {last_seq}"))
             .and_then(|_| writeln!(w, "patch_count {patch_count}"))
@@ -1783,9 +1799,17 @@ fn write_archive_parts(
     )
     .map_err(|e| format!("failed to write sam_loops.json: {e}"))?;
 
+    let performed = accepted_loops > 0 && optimizations > 0;
     fs::write(
         map_dir.join("map_optimization.json"),
         serde_json::to_string_pretty(&json!({
+            "schema": "lingtu.map_optimization.v1",
+            "backend": "online_pgo",
+            "success": true,
+            "performed": performed,
+            "code": if performed { "online_graph_snapshot" } else { "online_no_loops" },
+            "pose_count": opt_keyframes.len(),
+            "loop_count": accepted_loops,
             "keyframes": opt_keyframes.len(),
             "original_keyframes": keyframes.len(),
             "loops": accepted_loops,

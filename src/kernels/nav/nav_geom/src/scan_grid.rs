@@ -217,9 +217,6 @@ pub enum SupportQuery {
 pub struct ScanGridView<'a> {
     pub grid: &'a ScanGrid,
     pub bits: ScanBitmaps<'a>,
-    /// Optional online conformal prediction uncertainty radius [m] (arXiv:2601.02948)
-    /// added to MPPI's soft/future dynamic safety envelopes without bloating `t = 0` hard cores.
-    pub conformal_pad_m: f64,
     pub support_bits: &'a [u8],
     pub obstacle_bits: &'a [u8],
     pub known_free_bits: &'a [u8],
@@ -228,14 +225,6 @@ pub struct ScanGridView<'a> {
 }
 
 impl<'a> ScanGridView<'a> {
-    #[inline]
-    pub fn with_conformal_pad(mut self, pad_m: f64) -> Self {
-        if pad_m.is_finite() && pad_m > 0.0 {
-            self.conformal_pad_m = pad_m.min(0.35);
-        }
-        self
-    }
-
     #[inline]
     pub fn with_surface_layers(
         mut self,
@@ -891,8 +880,9 @@ impl<'a> ScanGridView<'a> {
         self.grid.turn_box.is_some_and(|b| !b.is_offset_xy())
     }
 
-    /// 3D turn clearance check; subdivides twin-cylinder sweeps into `<= 0.25 rad`
-    /// sub-steps so large turns trace the swept circular arc, then checks `turn_box` if set.
+    /// 3D turn clearance check; uses classified 3D full-body obstacle layers when available so
+    /// stair treads in `support_bits` never falsely block turns, falling back to raw twin-cylinder
+    /// and box sweeps otherwise.
     pub fn turn_clear(&self, pos: [f64; 3], yaw: f64, target_yaw: f64) -> bool {
         if !self.grid.valid() || !finite_vec3(pos) || !yaw.is_finite() || !target_yaw.is_finite() {
             return false;
@@ -900,6 +890,38 @@ impl<'a> ScanGridView<'a> {
         let delta = normalize_angle(target_yaw - yaw);
         const MAX_SUBSTEP_RAD: f64 = 0.25;
         let steps = ((delta.abs() / MAX_SUBSTEP_RAD).ceil() as i32).max(1);
+        if self.has_surface_layers() && self.grid.body_profile().is_some() {
+            let mut cur_z = pos[2];
+            let mut cur_pitch = 0.0;
+            let mut cur_roll = 0.0;
+            for i in 0..=steps {
+                let sample_yaw = if i == steps {
+                    target_yaw
+                } else {
+                    yaw + delta * (i as f64) / (steps as f64)
+                };
+                match self.query_4wheel_support_pitched([pos[0], pos[1]], sample_yaw, cur_z, cur_pitch)
+                {
+                    SupportQuery::Supported(sp) => {
+                        cur_z = sp.base_z;
+                        cur_pitch = sp.pitch;
+                        cur_roll = sp.roll;
+                    }
+                    SupportQuery::Unobserved => {}
+                    SupportQuery::Blocked => return false,
+                }
+                if self.full_body_occupancy_3d(
+                    [pos[0], pos[1], cur_z],
+                    sample_yaw,
+                    cur_pitch,
+                    cur_roll,
+                ) != 0
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
         let mut prev_yaw = yaw;
         for i in 1..=steps {
             let next_yaw = if i == steps {
@@ -1235,8 +1257,17 @@ impl<'a> ScanGridView<'a> {
         heading: f64,
         support_height_m: f64,
     ) -> f64 {
-        self.grid
-            .estimate_forward_pitch(self.bits, pos, heading, support_height_m)
+        let raw = self
+            .grid
+            .estimate_forward_pitch(self.bits, pos, heading, support_height_m);
+        if raw.abs() > 1e-6 || !self.has_surface_layers() {
+            return raw;
+        }
+        // Raw measured probing aborts on >= 0.15 m riser shadows; fall back to classified
+        // rising stair support so flat stair approach sees the true uphill pitch.
+        self.rising_tread_ahead(pos, heading, 0.0, 1.15)
+            .filter(|&p| p > 0.08)
+            .unwrap_or(0.0)
     }
 
     #[inline]
@@ -1520,7 +1551,9 @@ impl<'a> ScanGridView<'a> {
             });
             for &(col, wheel_ref_z) in drop_cols.iter().flatten() {
                 let pierced_drop = if obs_under_slab_air {
-                    col_has_kf_band(col, wheel_ref_z - 0.06, wheel_ref_z + 0.04)
+                    // Stay at or below the slab voxel itself so room-air known_free at iz + 1
+                    // above the tread never triggers a false floating-deck block.
+                    col_has_kf_band(col, wheel_ref_z - 0.06, wheel_ref_z)
                 } else {
                     col_has_kf_band(col, wheel_ref_z - max_dz - 0.15, wheel_ref_z - drop_tol)
                 };
@@ -1789,6 +1822,153 @@ impl<'a> ScanGridView<'a> {
         )
     }
 
+    /// Detects a verified rising stair tread strictly ahead along `heading` without
+    /// confirmed drop-off air in the intervening shadow, returning a bounded nose-up pitch.
+    pub fn rising_tread_ahead(
+        &self,
+        pos: [f64; 3],
+        heading: f64,
+        ref_pitch: f64,
+        max_dist_m: f64,
+    ) -> Option<f64> {
+        let profile = self.grid.body_profile?;
+        let g = self.grid;
+        if !self.has_surface_layers()
+            || !g.valid
+            || !finite_vec3(pos)
+            || !heading.is_finite()
+            || !max_dist_m.is_finite()
+            || max_dist_m <= 0.0
+        {
+            return None;
+        }
+        let res = g.resolution.max(0.02);
+        let sx = g.size_x as usize;
+        let sy = g.size_y as usize;
+        let sz = g.size_z as usize;
+        if sx == 0 || sy == 0 || sz == 0 {
+            return None;
+        }
+        let plane = sx * sy;
+        let gp = g.to_grid_point(pos);
+        let gyaw = heading + g.grid_from_planning_yaw;
+        let (sh, ch) = gyaw.sin_cos();
+        let floor_z = gp[2] - profile.support_height_m;
+        let has_kf = self.known_free_bits.len() * 8 >= g.cell_count;
+        let use_sup_cols = sz <= 128 && self.support_z_cols.len() >= plane;
+        let col_has_kf = |ix: usize, iy: usize, z_lo: f64, z_hi: f64| -> bool {
+            if !has_kf {
+                return false;
+            }
+            let r_lo = g.axes[2].index(z_lo);
+            let r_hi = g.axes[2].index(z_hi);
+            if r_hi < 0 || r_lo >= sz as i64 || r_lo > r_hi {
+                return false;
+            }
+            let lo = r_lo.clamp(0, sz as i64 - 1) as usize;
+            let hi = r_hi.clamp(0, sz as i64 - 1) as usize;
+            let col = iy * sx + ix;
+            for iz in lo..=hi {
+                let lin = iz * plane + col;
+                if (self.known_free_bits[lin >> 3] & (1u8 << (lin & 7))) != 0 {
+                    return true;
+                }
+            }
+            false
+        };
+        let min_rise = floor_z + 0.06;
+        let max_rise = floor_z + (profile.max_step_height_m * 2.2).max(0.55);
+        let rise_lo_r = g.axes[2].index(min_rise);
+        let rise_hi_r = g.axes[2].index(max_rise);
+        if rise_hi_r < 0 || rise_lo_r >= sz as i64 || rise_lo_r > rise_hi_r {
+            return None;
+        }
+        let rise_lo = rise_lo_r.clamp(0, sz as i64 - 1) as usize;
+        let rise_hi = rise_hi_r.clamp(0, sz as i64 - 1) as usize;
+        let rise_mask = if use_sup_cols {
+            z_range_mask_u128(rise_lo, rise_hi)
+        } else {
+            0
+        };
+        let sup_rise_z = |ix: usize, iy: usize| -> Option<f64> {
+            let col = iy * sx + ix;
+            if use_sup_cols {
+                let bits = self.support_z_cols[col] & rise_mask;
+                if bits == 0 {
+                    return None;
+                }
+                let iz = bits.trailing_zeros() as usize;
+                return Some(g.aabb_min[2] + (iz as f64 + 0.5) * res);
+            }
+            for iz in rise_lo..=rise_hi {
+                let lin = iz * plane + col;
+                if (self.support_bits[lin >> 3] & (1u8 << (lin & 7))) != 0 {
+                    return Some(g.aabb_min[2] + (iz as f64 + 0.5) * res);
+                }
+            }
+            None
+        };
+        let c_ix = g.axes[0].index(gp[0]);
+        let c_iy = g.axes[1].index(gp[1]);
+        let on_floating_slab = c_ix >= 0
+            && c_ix < sx as i64
+            && c_iy >= 0
+            && c_iy < sy as i64
+            && col_has_kf(c_ix as usize, c_iy as usize, floor_z - 0.30, floor_z - 0.10);
+        // Keep the drop-off known_free band strictly below room air (iz_floor + 1): on solid
+        // ground check below floor_iz; on floating slabs check up to floor_iz itself.
+        let (drop_lo, drop_hi) = if on_floating_slab {
+            (floor_z - 0.06, floor_z)
+        } else {
+            (floor_z - 0.30, floor_z - res)
+        };
+        let lat_off = (0.5 * profile.track_half_m).max(0.08);
+        let step_d = res.max(0.05);
+        let dist_cap = max_dist_m.clamp(0.10, 1.15);
+        let steps = (dist_cap / step_d).ceil() as usize;
+        let pitch_hint = if ref_pitch.is_finite() {
+            ref_pitch.clamp(0.0, 0.65)
+        } else {
+            0.0
+        };
+        for i in 1..=steps {
+            let d = (i as f64 * step_d).min(dist_cap);
+            let fx = gp[0] + d * ch;
+            let fy = gp[1] + d * sh;
+            let ix = g.axes[0].index(fx);
+            let iy = g.axes[1].index(fy);
+            if ix < 0 || ix >= sx as i64 || iy < 0 || iy >= sy as i64 {
+                return None;
+            }
+            if col_has_kf(ix as usize, iy as usize, drop_lo, drop_hi) {
+                return None;
+            }
+            let center_z = sup_rise_z(ix as usize, iy as usize);
+            let side_z = |sgn: f64| -> Option<f64> {
+                let sx_p = fx - sgn * lat_off * sh;
+                let sy_p = fy + sgn * lat_off * ch;
+                let six = g.axes[0].index(sx_p);
+                let siy = g.axes[1].index(sy_p);
+                if six < 0 || six >= sx as i64 || siy < 0 || siy >= sy as i64 {
+                    return None;
+                }
+                sup_rise_z(six as usize, siy as usize)
+            };
+            let hit_z = match (center_z, side_z(1.0), side_z(-1.0)) {
+                (Some(cz), _, _) => Some(cz),
+                (None, Some(lz), Some(rz)) if (lz - rz).abs() <= profile.max_step_height_m => {
+                    Some(0.5 * (lz + rz))
+                }
+                _ => None,
+            };
+            if let Some(hz) = hit_z {
+                let pitch = (hz - floor_z).atan2(d.max(res)).max(pitch_hint).clamp(0.18, 0.65);
+                return Some(pitch);
+            }
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn braking_occupancy_full_body(
         &self,
@@ -1944,24 +2124,76 @@ impl<'a> ScanGridView<'a> {
                     unobs_dz = 0.0;
                     ([nx, ny, sp.base_z], sp.pitch, sp.roll)
                 }
-                // Cap pitched unobserved bridging to one wheelbase-half tread so mountain slopes
-                // cannot brake across an unbounded unobserved cliff void.
-                SupportQuery::Unobserved
-                    if (prev_pitch.abs() > 0.16 || pose_pitch.abs() > 0.16)
-                        && unobs_dist < bridge_m =>
-                {
+                // Cap unobserved bridging so slopes never brake across unbounded cliff voids;
+                // allow short occluded riser shadows only when a verified rising tread sits ahead.
+                SupportQuery::Unobserved => {
                     let step_xy = (nx - prev_pos[0]).hypot(ny - prev_pos[1]);
-                    if unobs_dist + step_xy > bridge_m {
-                        return (1, i32::from(dyn_hit));
-                    }
                     let step_fwd = (nx - prev_pos[0]) * prev_yaw.cos()
                         + (ny - prev_pos[1]) * prev_yaw.sin();
-                    let raw_dz = (step_fwd * prev_pitch.tan().clamp(-0.85, 0.85)).clamp(-0.10, 0.10);
-                    let next_udz = (unobs_dz + raw_dz).clamp(-0.26, 0.26);
-                    let nz = prev_pos[2] + (next_udz - unobs_dz);
-                    unobs_dz = next_udz;
-                    unobs_dist += step_xy;
-                    ([nx, ny, nz], prev_pitch, 0.0)
+                    let pitched_bridge = (prev_pitch.abs() > 0.16 || pose_pitch.abs() > 0.16)
+                        && unobs_dist < bridge_m
+                        && unobs_dist + step_xy <= bridge_m;
+                    let flat_bridge_m = 0.45_f64;
+                    // Bridge flat-ground LiDAR ring shadows only when real floor support resumes
+                    // ahead; an unbounded flat cliff/ledge with no floor beyond stays blocked.
+                    let flat_shadow_bridge = !pitched_bridge
+                        && prev_pitch.abs() <= 0.16
+                        && pose_pitch.abs() <= 0.16
+                        && unobs_dist < flat_bridge_m
+                        && unobs_dist + step_xy <= flat_bridge_m
+                        && step_xy > 1e-6
+                        && {
+                            let inv = 1.0 / step_xy;
+                            let ux = (nx - prev_pos[0]) * inv;
+                            let uy = (ny - prev_pos[1]) * inv;
+                            [0.30_f64, 0.55].iter().any(|&look| {
+                                matches!(
+                                    self.query_4wheel_support_pitched(
+                                        [nx + ux * look, ny + uy * look],
+                                        next_yaw,
+                                        prev_pos[2],
+                                        prev_pitch,
+                                    ),
+                                    SupportQuery::Supported(_)
+                                )
+                            })
+                        };
+                    let stair_bridge_m = (bridge_m + 0.20).min(0.60);
+                    let rising_ahead = if !pitched_bridge
+                        && step_fwd > 0.0
+                        && unobs_dist < stair_bridge_m
+                        && unobs_dist + step_xy <= stair_bridge_m
+                    {
+                        // Scan past the front axle (wheelbase_half_m) plus remaining bridge span.
+                        let scan_dist = (profile.wheelbase_half_m
+                            + (stair_bridge_m - unobs_dist).max(0.25))
+                        .min(1.15);
+                        self.rising_tread_ahead(prev_pos, next_yaw, prev_pitch, scan_dist)
+                    } else {
+                        None
+                    };
+                    if pitched_bridge || rising_ahead.is_some() {
+                        let eff_pitch = rising_ahead
+                            .filter(|_| prev_pitch <= 0.16)
+                            .unwrap_or(prev_pitch);
+                        if rising_ahead.is_some() && eff_pitch > prev_pitch {
+                            prev_pitch = eff_pitch;
+                        }
+                        let raw_dz =
+                            (step_fwd * eff_pitch.tan().clamp(-0.85, 0.85)).clamp(-0.10, 0.10);
+                        let next_udz = (unobs_dz + raw_dz).clamp(-0.26, 0.26);
+                        let nz = prev_pos[2] + (next_udz - unobs_dz);
+                        unobs_dz = next_udz;
+                        unobs_dist += step_xy;
+                        ([nx, ny, nz], eff_pitch, 0.0)
+                    } else if flat_shadow_bridge {
+                        // Bridge short flat-ground LiDAR ring shadows (<= 0.35 m) without
+                        // emergency-braking, while unbounded flat ledges still block past 0.35 m.
+                        unobs_dist += step_xy;
+                        ([nx, ny, prev_pos[2]], prev_pitch, 0.0)
+                    } else {
+                        return (1, i32::from(dyn_hit));
+                    }
                 }
                 _ => return (1, i32::from(dyn_hit)),
             };
@@ -2205,6 +2437,42 @@ impl<'a> ScanGridView<'a> {
         }
         let terrain_target =
             self.follow_surface_endpoint(pos, [target[0], target[1]], support_height_m);
+        if self.has_surface_layers() && self.grid.body_profile().is_some() {
+            if self.prediction_intersects_surface(
+                pos,
+                yaw,
+                terrain_target,
+                yaw,
+                0.0,
+                support_height_m,
+            ) || self.grid.no_go_sweep(pos, yaw, terrain_target, yaw)
+            {
+                return false;
+            }
+            let dist = (terrain_target[0] - pos[0]).hypot(terrain_target[1] - pos[1]);
+            let steps = ((dist / 0.10).ceil() as i32).max(1);
+            let mut cur_z = pos[2];
+            let mut cur_pitch = 0.0;
+            let mut cur_roll = 0.0;
+            for i in 1..=steps {
+                let t = (i as f64) / (steps as f64);
+                let sx = pos[0] + t * (terrain_target[0] - pos[0]);
+                let sy = pos[1] + t * (terrain_target[1] - pos[1]);
+                match self.query_4wheel_support_pitched([sx, sy], yaw, cur_z, cur_pitch) {
+                    SupportQuery::Supported(sp) => {
+                        cur_z = sp.base_z;
+                        cur_pitch = sp.pitch;
+                        cur_roll = sp.roll;
+                    }
+                    SupportQuery::Unobserved => {}
+                    SupportQuery::Blocked => return false,
+                }
+                if self.full_body_occupancy_3d([sx, sy, cur_z], yaw, cur_pitch, cur_roll) != 0 {
+                    return false;
+                }
+            }
+            return true;
+        }
         if self.prediction_intersects_surface(pos, yaw, terrain_target, yaw, 0.0, support_height_m)
             || self.grid.no_go_sweep(pos, yaw, terrain_target, yaw)
             || self.surface_cylinder_occupancy_pitched(terrain_target, yaw, 0.0, support_height_m)
@@ -2514,37 +2782,76 @@ impl<'a> ScanGridView<'a> {
                     || n_dz_f.abs() > 1e-6
                     || n_dz_b.abs() > 1e-6;
                 // Static-only check (includes no_go_sweep, excludes transient dynamic predictions).
-                let state = if has_slope_pitch {
+                let has_layers = self.has_surface_layers();
+                let state = if has_layers && self.grid.body_profile.is_some() {
                     if self.grid.no_go_sweep(prev, yaw, next, yaw) {
                         1
                     } else if !self.grid.check_obstacle {
                         0
                     } else {
-                        let gy = yaw + self.grid.grid_from_planning_yaw;
-                        let ox = off * gy.cos();
-                        let oy = off * gy.sin();
-                        let pg = self.grid.to_grid_point(prev);
-                        let ng = self.grid.to_grid_point(next);
-                        let f_state = self.grid.occupied_grid_segment(
-                            self.bits,
-                            [pg[0] + ox, pg[1] + oy, pg[2] + p_dz_f],
-                            [ng[0] + ox, ng[1] + oy, ng[2] + n_dz_f],
-                            false,
-                        );
-                        if f_state != 0 {
-                            f_state
+                        let rem_fwd = (full_xy - next_s).max(0.0);
+                        let raw_fwd = off.min(rem_fwd) * cur_slope
+                            + (off - rem_fwd).max(0.0) * eff_next_slope;
+                        let rem_back = next_s.max(0.0);
+                        let raw_back = -(off.min(rem_back) * cur_slope
+                            + (off - rem_back).max(0.0) * eff_prev_slope);
+                        let seg_pitch = if off > 1e-6 {
+                            ((raw_fwd - raw_back) / (2.0 * off)).atan().clamp(-0.75, 0.75)
                         } else {
-                            self.grid.occupied_grid_segment(
-                                self.bits,
-                                [pg[0] - ox, pg[1] - oy, pg[2] + p_dz_b],
-                                [ng[0] - ox, ng[1] - oy, ng[2] + n_dz_b],
-                                false,
-                            )
-                        }
+                            cur_slope.atan().clamp(-0.75, 0.75)
+                        };
+                        let (pz, pp, pr) = match self.query_4wheel_support_pitched(
+                            [next[0], next[1]],
+                            yaw,
+                            next[2],
+                            seg_pitch,
+                        ) {
+                            SupportQuery::Supported(sp) => (sp.base_z, sp.pitch, sp.roll),
+                            _ => (next[2], seg_pitch, 0.0),
+                        };
+                        self.full_body_occupancy_3d([next[0], next[1], pz], yaw, pp, pr)
                     }
                 } else {
-                    self.grid
-                        .measured_segment_occupancy(self.bits, prev, yaw, next, yaw)
+                    let check_bits = if has_layers {
+                        ScanBitmaps {
+                            inflated: self.obstacle_bits,
+                            measured: self.bits.measured,
+                        }
+                    } else {
+                        self.bits
+                    };
+                    if has_slope_pitch {
+                        if self.grid.no_go_sweep(prev, yaw, next, yaw) {
+                            1
+                        } else if !self.grid.check_obstacle {
+                            0
+                        } else {
+                            let gy = yaw + self.grid.grid_from_planning_yaw;
+                            let ox = off * gy.cos();
+                            let oy = off * gy.sin();
+                            let pg = self.grid.to_grid_point(prev);
+                            let ng = self.grid.to_grid_point(next);
+                            let f_state = self.grid.occupied_grid_segment(
+                                check_bits,
+                                [pg[0] + ox, pg[1] + oy, pg[2] + p_dz_f],
+                                [ng[0] + ox, ng[1] + oy, ng[2] + n_dz_f],
+                                false,
+                            );
+                            if f_state != 0 {
+                                f_state
+                            } else {
+                                self.grid.occupied_grid_segment(
+                                    check_bits,
+                                    [pg[0] - ox, pg[1] - oy, pg[2] + p_dz_b],
+                                    [ng[0] - ox, ng[1] - oy, ng[2] + n_dz_b],
+                                    false,
+                                )
+                            }
+                        }
+                    } else {
+                        self.grid
+                            .measured_segment_occupancy(check_bits, prev, yaw, next, yaw)
+                    }
                 };
                 if state < 0 {
                     return first_blocked.map(|first| make_span(first, last_blocked));
@@ -2908,7 +3215,6 @@ impl ScanGrid {
         ScanGridView {
             grid: self,
             bits,
-            conformal_pad_m: 0.0,
             support_bits: &[],
             obstacle_bits: &[],
             known_free_bits: &[],
@@ -10170,5 +10476,133 @@ mod tests {
         let mut over_cols = vec![1u128; 16];
         build_z_cols_u128(&nsup, 16, 16, 136, &mut over_cols);
         assert!(over_cols.is_empty(), "sz > 128 must not populate truncated u128 columns");
+    }
+
+    // `blocked_reference_span` uses classified obstacle layers when attached (ignoring raw
+    // inflated tread voxels) while still blocking real obstacles and raw fallback without layers.
+    #[test]
+    fn blocked_ref_span_uses_obs_layers() {
+        let (sx, sy, sz, res) = (80usize, 40usize, 40usize, 0.05);
+        let plane = sx * sy;
+        let bytes = (plane * sz).div_ceil(8);
+        let mut cfg = make_cfg(sx as i32, sy as i32, sz as i32, res);
+        cfg.aabb_min = [-1.0, -1.0, -0.20];
+        cfg.aabb_max = [3.0, 1.0, 1.80];
+        let profile = BodyProfile3d::default();
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
+        let mut inf = vec![0u8; bytes];
+        let meas = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let fz = grid.axes[2].index(0.025) as usize;
+        for ix in 0..sx {
+            for iy in 6..34 {
+                set_bit(&mut sup, sx, sy, ix, iy, fz);
+            }
+        }
+        // Raw inflated block at x=1.0 m representing stair tread smear (absent from obstacle_bits).
+        let bx = grid.axes[0].index(1.0) as usize;
+        for iy in 14..26 {
+            for iz in fz..(fz + 10) {
+                set_bit(&mut inf, sx, sy, bx, iy, iz);
+            }
+        }
+        let bits = ScanBitmaps { inflated: &inf, measured: &meas };
+        let route = [0.0, 0.0, 0.025 + profile.support_height_m, 1.8, 0.0, 0.025 + profile.support_height_m];
+        let raw_view = grid.view(bits);
+        assert!(
+            raw_view.blocked_reference_span([0.0, 0.0, 0.025 + profile.support_height_m], &route, res).is_some(),
+            "raw fallback without surface layers must still flag inflated voxels"
+        );
+        let layer_view = raw_view.with_surface_layers(&sup, &obs, &kf);
+        assert!(
+            layer_view.blocked_reference_span([0.0, 0.0, 0.025 + profile.support_height_m], &route, res).is_none(),
+            "classified clean tread must not trigger blocked_reference_span"
+        );
+        set_bit(&mut obs, sx, sy, bx, 20, fz + 8);
+        let obs_view = raw_view.with_surface_layers(&sup, &obs, &kf);
+        assert!(
+            obs_view.blocked_reference_span([0.0, 0.0, 0.025 + profile.support_height_m], &route, res).is_some(),
+            "real obstacle in obstacle_bits must trigger blocked_reference_span"
+        );
+    }
+
+    // Flat approach into a rising stair bridges a short occluded riser shadow when confirmed
+    // rising support lies ahead, while drop-off air and obstacles strictly stop braking.
+    #[test]
+    fn braking_bridges_rising_stair_shadow() {
+        let (sx, sy, sz, res) = (80usize, 40usize, 40usize, 0.05);
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut cfg = make_cfg(sx as i32, sy as i32, sz as i32, res);
+        cfg.aabb_min = [-1.0, -1.0, -0.20];
+        cfg.aabb_max = [3.0, 1.0, 1.80];
+        let profile = BodyProfile3d::default();
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
+        let inf = vec![0u8; bytes];
+        let meas = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let f0 = grid.axes[2].index(0.025) as usize;
+        let s1 = grid.axes[2].index(0.225) as usize;
+        let s2 = grid.axes[2].index(0.425) as usize;
+        for iy in 8..32 {
+            for ix in 0..=26 {
+                set_bit(&mut sup, sx, sy, ix, iy, f0);
+                // Real LiDAR room air directly above the floor (iz = f0 + 1..) must not veto.
+                for iz in (f0 + 1)..(f0 + 12) {
+                    set_bit(&mut kf, sx, sy, ix, iy, iz);
+                }
+            }
+            // Short occluded riser shadow in x in (0.35, 0.55) before rising treads.
+            for ix in 31..=38 {
+                set_bit(&mut sup, sx, sy, ix, iy, s1);
+                for iz in (s1 + 1)..(s1 + 12) {
+                    set_bit(&mut kf, sx, sy, ix, iy, iz);
+                }
+            }
+            for ix in 39..60 {
+                set_bit(&mut sup, sx, sy, ix, iy, s2);
+            }
+        }
+        let bits = ScanBitmaps { inflated: &inf, measured: &meas };
+        let start = [0.0, 0.0, 0.025 + profile.support_height_m];
+        let v_ok = grid.view(bits).with_surface_layers(&sup, &obs, &kf);
+        assert!(v_ok.rising_tread_ahead(start, 0.0, 0.0, 0.60).is_some());
+        assert_eq!(
+            v_ok.braking_occupancy_full_body(start, 0.0, 0.0, profile.support_height_m, 0.5, 0.0, 0.0, 0.15, 1.0, 2.0),
+            0,
+            "short occluded shadow ahead of verified rising stair must stay clear"
+        );
+
+        // Confirmed known_free drop-off inside the gap must block both helper and braking.
+        for iy in 8..32 {
+            for iz in (f0 - 4)..=f0 {
+                set_bit(&mut kf, sx, sy, 29, iy, iz);
+            }
+        }
+        let v_drop = grid.view(bits).with_surface_layers(&sup, &obs, &kf);
+        assert!(v_drop.rising_tread_ahead(start, 0.0, 0.0, 0.60).is_none());
+        assert_eq!(
+            v_drop.braking_occupancy_full_body(start, 0.0, 0.0, profile.support_height_m, 0.5, 0.0, 0.0, 0.15, 1.0, 2.0),
+            1,
+            "drop-off known_free in riser gap must remain blocked"
+        );
+
+        // Real obstacle voxel on rising tread must also stop braking.
+        kf.fill(0);
+        let wx = grid.axes[0].index(0.70) as usize;
+        for iy in 14..26 {
+            for iz in s1..(s1 + 12) {
+                set_bit(&mut obs, sx, sy, wx, iy, iz);
+            }
+        }
+        let v_wall = grid.view(bits).with_surface_layers(&sup, &obs, &kf);
+        assert_eq!(
+            v_wall.braking_occupancy_full_body(start, 0.0, 0.0, profile.support_height_m, 0.5, 0.0, 0.0, 0.15, 1.0, 2.0),
+            1,
+            "real obstacle on rising stair must still stop braking"
+        );
     }
 }

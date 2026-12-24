@@ -391,13 +391,13 @@ pub async fn post_nav_waypoints(
             let now_mono = Instant::now();
             let (home_xyz, home_yaw) = {
                 let tel = state.telemetry.read();
-                let odom = &tel.odom;
-                let xyz = if odom.x.is_finite() && odom.y.is_finite() && odom.z.is_finite() {
-                    [odom.x, odom.y, odom.z]
+                let (mx, my, mz, myaw, _, _) = GatewayState::resolved_odom_pose(&tel);
+                let xyz = if mx.is_finite() && my.is_finite() && mz.is_finite() {
+                    [mx, my, mz]
                 } else {
                     [0.0, 0.0, 0.0]
                 };
-                let yaw = odom.yaw.is_finite().then_some(odom.yaw);
+                let yaw = myaw.is_finite().then_some(myaw);
                 (xyz, yaw)
             };
             let lease_was_active = state
@@ -604,7 +604,10 @@ async fn handle_waypoint_control(
     check_estop: bool,
 ) -> Response {
     let caller = caller_client_id(req.client_id.as_deref(), &headers);
-    if kind != enums::WaypointCommandKind::CANCEL {
+    if !matches!(
+        kind,
+        enums::WaypointCommandKind::CANCEL | enums::WaypointCommandKind::PAUSE
+    ) {
         if let Err(resp) = state.check_control_lease(caller) {
             return resp;
         }
@@ -651,6 +654,8 @@ async fn handle_waypoint_control(
         Ok(Ok(outcome)) if outcome.accepted => {
             if kind == enums::WaypointCommandKind::CANCEL {
                 state.set_waypoint_disconnect_guard(None);
+            } else if kind == enums::WaypointCommandKind::RESUME {
+                state.rearm_waypoint_disconnect_guard(caller);
             } else {
                 state.touch_waypoint_heartbeat(caller);
             }

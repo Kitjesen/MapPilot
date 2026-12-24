@@ -158,8 +158,10 @@ pub fn select_timed_points(
     }
     if stride == 1 {
         for pt in slice {
+            // Match TGS-Planner Mid-360 intake filter: drop both medium (0x10) and low (0x20)
+            // multipath/atmospheric confidence flags (bits [5:4]).
             if pt.line >= 6
-                || (pt.tag & 0x30) >= 0x20
+                || (pt.tag & 0x30) >= 0x10
                 || (pt.tag & 0x0C) >= 0x08
                 || (pt.tag & 0x03) >= 0x02
             {
@@ -189,10 +191,10 @@ pub fn select_timed_points(
 
     for pt in slice {
         if check_tag {
-            // Keep high (0) and medium (1) confidence across bits [5:4], [3:2], [1:0];
-            // reject low (2) and reserved (3) hardware noise flags (Mid-360 §1.2.1.3.4).
+            // Drop both medium (0x10) and low (0x20) multipath confidence flags on bits [5:4]
+            // (aligned with TGS-Planner Mid-360 filter) alongside low/reserved flags on [3:0].
             if pt.line >= 6
-                || (pt.tag & 0x30) >= 0x20
+                || (pt.tag & 0x30) >= 0x10
                 || (pt.tag & 0x0C) >= 0x08
                 || (pt.tag & 0x03) >= 0x02
             {

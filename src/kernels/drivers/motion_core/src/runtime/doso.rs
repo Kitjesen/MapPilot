@@ -40,6 +40,7 @@ const EXTERNAL_STATUS_POLL_PERIOD: Duration = Duration::from_millis(250);
 const EXTERNAL_STREAM_CAPACITY: usize = 8;
 const DOSO_IMU_MAX_AGE: Duration = Duration::from_millis(500);
 const IMU_RECONNECT_DELAY: Duration = Duration::from_millis(200);
+const DOSO_TRANSIENT_TIMEOUT_LIMIT: u32 = 3;
 
 fn quat_to_roll_pitch_deg(q: &ProtoQuaternion) -> Option<(f64, f64)> {
     if !q.w.is_finite() || !q.x.is_finite() || !q.y.is_finite() || !q.z.is_finite() {
@@ -68,10 +69,11 @@ fn quat_to_roll_pitch_deg(q: &ProtoQuaternion) -> Option<(f64, f64)> {
     }
 }
 
-const TELEMETRY_POLL_TICK: Duration = Duration::from_millis(100);
-const MOTOR_STATUS_POLL_PERIOD: Duration = Duration::from_millis(400);
-const VOLTAGE_POLL_PERIOD: Duration = Duration::from_millis(1000);
-const BODY_HEIGHT_POLL_PERIOD: Duration = Duration::from_millis(500);
+const TELEMETRY_POLL_TICK: Duration = Duration::from_millis(250);
+const MOTOR_STATUS_POLL_PERIOD: Duration = Duration::from_millis(2000);
+const VOLTAGE_POLL_PERIOD: Duration = Duration::from_millis(3000);
+const BODY_HEIGHT_POLL_PERIOD: Duration = Duration::from_millis(2000);
+// Poll strictly faster than TELEMETRY_STALE_TIMEOUT (5 s) so profile/height never flap stale.
 const PROFILE_POLL_PERIOD: Duration = Duration::from_millis(2000);
 const UNIMPLEMENTED_BACKOFF: Duration = Duration::from_secs(30);
 const ERROR_BACKOFF: Duration = Duration::from_secs(1);
@@ -149,7 +151,6 @@ struct DosoTelemetrySnapshot {
     motor_fault_recoverable: Option<bool>,
     motor_updated_at: Option<Instant>,
     body_height_m: Option<f64>,
-    body_height_active: bool,
     height_updated_at: Option<Instant>,
     active_profile: String,
     profile_height_active: bool,
@@ -205,8 +206,10 @@ impl DosoTelemetrySnapshot {
     }
 
     fn apply_body_height(&mut self, resp: &BodyHeightStatus, now: Instant) {
-        self.body_height_active = resp.supported;
-        self.body_height_m = if resp.current_height_m.is_finite() && resp.current_height_m > 0.0 {
+        self.body_height_m = if resp.supported
+            && resp.current_height_m.is_finite()
+            && resp.current_height_m > 0.0
+        {
             Some(resp.current_height_m)
         } else {
             None
@@ -230,7 +233,7 @@ impl DosoTelemetrySnapshot {
         at.is_some_and(|t| now.saturating_duration_since(t) <= DOSO_IMU_MAX_AGE)
     }
 
-    fn effective_telemetry(&self, now: Instant, fsm: &str) -> (HardwareTelemetry, Option<f64>, bool, bool, String) {
+    fn effective_telemetry(&self, now: Instant, _fsm: &str) -> (HardwareTelemetry, Option<f64>, bool, bool, String) {
         let imu_ok = Self::fresh_imu(self.imu_updated_at, now);
         let motor_ok = Self::fresh(self.motor_updated_at, now);
         let voltage_ok = Self::fresh(self.voltage_updated_at, now);
@@ -256,7 +259,8 @@ impl DosoTelemetrySnapshot {
             battery_voltage_v,
             battery_current_a: None,
             max_motor_temp_c: if motor_ok { self.max_motor_temp_c } else { None },
-            hw_estop_active: Some(fsm.eq_ignore_ascii_case("damping")),
+            // DOSO Brainstem has no dedicated hardware E-STOP pin; damping is reported via `fsm`.
+            hw_estop_active: Some(false),
             fault_recoverable: if motor_ok {
                 self.motor_fault_recoverable
             } else {
@@ -264,8 +268,7 @@ impl DosoTelemetrySnapshot {
             },
         };
         let height_m = if height_ok { self.body_height_m } else { None };
-        let height_active = (height_ok && self.body_height_active)
-            || (profile_ok && self.profile_height_active);
+        let height_active = profile_ok && self.profile_height_active;
         let motor_crit = motor_ok && self.motor_critical_fault;
         let active_profile = if profile_ok {
             self.active_profile.clone()
@@ -607,13 +610,13 @@ impl ExternalBridge {
 pub struct DosoBody {
     rt: Runtime,
     target: String,
-    tilt_limit_deg: f64,
     client: RobotControlClient,
     external: Mutex<ExternalBridge>,
     telemetry: Arc<Mutex<DosoTelemetrySnapshot>>,
     telemetry_stop: Arc<AtomicBool>,
     telemetry_tasks: Vec<JoinHandle<()>>,
     lease_token: String,
+    consecutive_rpc_timeouts: u32,
     sequence: u64,
     initial_zero_acknowledged: bool,
     last_walk_at: Option<Instant>,
@@ -705,17 +708,22 @@ impl DosoBody {
             .build()
             .map_err(|e| MotionError::runtime(format!("failed to start gRPC runtime: {e}")))?;
 
-        // Keep ListenImu on a channel without the per-request unary timeout so the stream stays open.
-        let (channel, stream_channel) = {
+        // Keep background telemetry and ListenImu on separate channels so they never contend
+        // with 50 Hz WalkChecked control RPCs.
+        let (channel, telemetry_channel, stream_channel) = {
             let _guard = rt.enter();
-            (endpoint.connect_lazy(), base_endpoint.connect_lazy())
+            (
+                endpoint.connect_lazy(),
+                endpoint.connect_lazy(),
+                base_endpoint.connect_lazy(),
+            )
         };
 
         let telemetry = Arc::new(Mutex::new(DosoTelemetrySnapshot::default()));
         let telemetry_stop = Arc::new(AtomicBool::new(false));
         let poller = spawn_telemetry_poller(
             &rt,
-            channel.clone(),
+            telemetry_channel,
             timeout,
             Arc::clone(&telemetry),
             Arc::clone(&telemetry_stop),
@@ -728,22 +736,16 @@ impl DosoBody {
             Arc::clone(&telemetry_stop),
         );
 
-        let tilt_limit_deg = if cfg.tilt_limit_deg.is_finite() && cfg.tilt_limit_deg > 0.0 {
-            cfg.tilt_limit_deg
-        } else {
-            30.0
-        };
-
         Ok(Self {
             rt,
             target,
-            tilt_limit_deg,
             client: RobotControlClient::new(channel.clone(), timeout),
             external: Mutex::new(ExternalBridge::new(channel, timeout)),
             telemetry,
             telemetry_stop,
             telemetry_tasks: vec![poller, imu_listener],
             lease_token: String::new(),
+            consecutive_rpc_timeouts: 0,
             sequence: 0,
             initial_zero_acknowledged: false,
             last_walk_at: None,
@@ -757,7 +759,7 @@ impl DosoBody {
         let Ok(guard) = self.telemetry.lock() else {
             return;
         };
-        let (hw_tel, height_m, height_active, motor_crit, active_profile) =
+        let (hw_tel, height_m, height_active, _motor_crit, active_profile) =
             guard.effective_telemetry(now, &control.fsm);
         body.telemetry = hw_tel;
         if let Some(h) = height_m {
@@ -772,10 +774,8 @@ impl DosoBody {
         if !active_profile.is_empty() {
             control.active_profile = active_profile;
         }
-        if motor_crit {
-            control.critical_fault = true;
-            control.ready = false;
-        }
+        // Trust Brainstem's authoritative ControlStatus.critical_motor_fault rather than
+        // synthesizing control.critical_fault from polled MotorState bitmasks.
     }
 
     fn set_lease(&mut self, token: String) {
@@ -786,11 +786,13 @@ impl DosoBody {
 
     fn clear_lease(&mut self) {
         self.lease_token.clear();
+        self.consecutive_rpc_timeouts = 0;
         self.initial_zero_acknowledged = false;
         self.client.clear_control_auth();
     }
 
     fn apply_control_status(&mut self, status: &ControlStatus, stamp_body: bool) -> bool {
+        self.consecutive_rpc_timeouts = 0;
         let kind = status.fsm.as_ref().map_or(-1, |f| f.kind);
         let fsm = cms_kind_fsm_name(kind);
         let owner = control_owner_name(status.owner);
@@ -843,12 +845,22 @@ impl DosoBody {
         let code = status.code();
         let transport_ok = !is_transport_error(code);
         let reason = status_reason_slug(code);
-        if !transport_ok && clear_lease_on_transport {
+        let transient_timeout = code == Code::DeadlineExceeded
+            && clear_lease_on_transport
+            && !self.lease_token.is_empty();
+        if transient_timeout {
+            self.consecutive_rpc_timeouts = self.consecutive_rpc_timeouts.saturating_add(1);
+        } else if !transport_ok {
+            self.consecutive_rpc_timeouts = 0;
+        }
+        let keep_lease =
+            transient_timeout && self.consecutive_rpc_timeouts < DOSO_TRANSIENT_TIMEOUT_LIMIT;
+        if !transport_ok && clear_lease_on_transport && !keep_lease {
             self.clear_lease();
         }
-        self.last_control.connected = transport_ok;
+        self.last_control.connected = transport_ok || keep_lease;
         self.last_control.ready = false;
-        if !transport_ok {
+        if !transport_ok && !keep_lease {
             self.last_control.control_assured = false;
             self.last_control.initial_zero_acknowledged = false;
             self.last_body.fresh = false;
@@ -947,10 +959,12 @@ impl DosoBody {
         }
 
         if ack.sequence != sent_seq || status_seq != sent_seq {
-            self.clear_lease();
+            if !self.last_control.lease_valid {
+                self.clear_lease();
+                self.last_control.control_assured = false;
+                self.last_control.initial_zero_acknowledged = false;
+            }
             self.last_control.ready = false;
-            self.last_control.control_assured = false;
-            self.last_control.initial_zero_acknowledged = false;
             self.last_control.reason = "ack_sequence_mismatch".to_string();
             return BodyResult {
                 ok: false,
@@ -1400,9 +1414,7 @@ impl Body for DosoBody {
                     self.last_control.fsm = "damping".to_string();
                     self.last_control.owner = "none".to_string();
                     self.last_control.owner_id.clear();
-                    self.last_control.telemetry.hw_estop_active = Some(true);
                     self.last_body.posture = Posture::Damping;
-                    self.last_body.telemetry.hw_estop_active = Some(true);
                 } else {
                     self.last_control.fsm = "transitioning".to_string();
                     self.last_body.posture = Posture::Transitioning;
@@ -1533,35 +1545,31 @@ impl Body for DosoBody {
             .telemetry
             .max_motor_temp_c
             .is_some_and(|t| t >= MOTOR_TEMP_OVERTEMP_C);
-        let tilt_exceeded = body
-            .telemetry
-            .roll_deg
-            .zip(body.telemetry.pitch_deg)
-            .is_some_and(|(r, p)| r.abs().max(p.abs()) > self.tilt_limit_deg);
-        let hw_estop = body.telemetry.hw_estop_active.unwrap_or(false)
-            || self.last_control.fsm.eq_ignore_ascii_case("damping");
+        let hw_estop = body.telemetry.hw_estop_active.unwrap_or(false);
+        let damped = self.last_control.fsm.eq_ignore_ascii_case("damping");
         let critical_fault = self.last_control.critical_fault
             || body
                 .telemetry
                 .max_motor_temp_c
                 .is_some_and(|t| t >= MOTOR_TEMP_CRITICAL_C);
 
+        // Balance/attitude protection belongs to Brainstem; report IMU tilt as telemetry only.
         let healthy = fresh
             && self.last_control.motors_enabled
             && !critical_fault
             && !hw_estop
-            && !overtemp
-            && !tilt_exceeded;
+            && !damped
+            && !overtemp;
         let reason = if !fresh {
             "not_connected"
         } else if hw_estop {
             "hw_estop_active"
+        } else if damped {
+            "damping"
         } else if critical_fault {
             "critical_motor_fault"
         } else if overtemp {
             "motor_overtemp"
-        } else if tilt_exceeded {
-            "tilt_exceeded"
         } else if self.last_control.motors_enabled {
             "healthy"
         } else {
@@ -1682,13 +1690,23 @@ impl Body for DosoBody {
         let mut guard = self.external.lock().unwrap_or_else(|e| e.into_inner());
         let cached = guard.snapshot();
         let due = guard.next_query.is_none_or(|t| Instant::now() >= t);
+        // Only reconcile synchronously when an external control session is active or
+        // awaiting teardown; never block the 50 Hz WalkChecked loop during normal walking.
         let need_reconcile =
-            guard.session_id.is_empty() || guard.session_token.is_empty() || !cached.fresh;
+            !guard.session_id.is_empty() && (guard.session_token.is_empty() || !cached.fresh);
         if need_reconcile && due {
-            if let Ok(ext) = self.rt.block_on(guard.client.get_status()) {
+            let ok = if let Ok(ext) = self.rt.block_on(guard.client.get_status()) {
                 guard.sync_status(&ext);
-            }
-            guard.next_query = Some(Instant::now() + EXTERNAL_STATUS_POLL_PERIOD);
+                true
+            } else {
+                false
+            };
+            let backoff = if ok {
+                EXTERNAL_STATUS_POLL_PERIOD
+            } else {
+                Duration::from_secs(2)
+            };
+            guard.next_query = Some(Instant::now() + backoff);
         }
         guard.snapshot()
     }

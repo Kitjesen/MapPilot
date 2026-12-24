@@ -1422,6 +1422,7 @@ pub struct SafetySnapshot {
     pub motors_enabled: bool,
     pub driver_connected: bool,
     pub driver_ready: bool,
+    pub driver_lease_valid: bool,
     pub critical_fault: bool,
     pub zero_output: bool,
     pub fsm: String,
@@ -1453,6 +1454,7 @@ impl Default for SafetySnapshot {
             motors_enabled: false,
             driver_connected: false,
             driver_ready: false,
+            driver_lease_valid: false,
             critical_fault: false,
             zero_output: true,
             fsm: "stand".to_owned(),
@@ -1474,6 +1476,31 @@ impl Default for SafetySnapshot {
             speed_limit_mps: 1.0,
             updated_at: None,
         }
+    }
+}
+
+impl SafetySnapshot {
+    /// True when the driver can accept motion — either actively holding a lease (`driver_ready`)
+    /// or in healthy on-demand idle standby (standing, motors enabled, fault-free, unpreempted).
+    pub fn driver_motion_available(&self) -> bool {
+        if self.driver_ready {
+            return true;
+        }
+        let fsm = self.fsm.trim().to_ascii_lowercase();
+        let owner = self.driver_owner.trim().to_ascii_lowercase();
+        let reason = self.driver_reason.trim().to_ascii_lowercase();
+        let idle_owner = owner.is_empty() || owner == "none";
+        self.driver_connected
+            && self.motors_enabled
+            && !self.critical_fault
+            && !self.hw_estop_active
+            && !self.driver_lease_valid
+            && idle_owner
+            && matches!(fsm.as_str(), "standing" | "walking" | "stand")
+            && matches!(
+                reason.as_str(),
+                "" | "idle_released" | "stop_confirmed" | "lease_released"
+            )
     }
 }
 
@@ -2323,6 +2350,25 @@ impl GatewayState {
                 _ => true,
             };
             if matches {
+                g.last_heartbeat_at = now;
+                if self.control_lease.read().as_ref().is_some_and(|l| l.expires_at > now) {
+                    g.lease_was_active = true;
+                }
+            }
+        }
+    }
+
+    pub fn rearm_waypoint_disconnect_guard(&self, caller: Option<&str>) {
+        let now = Instant::now();
+        let mut guard = self.waypoint_disconnect.lock();
+        if let Some(ref mut g) = *guard {
+            let matches = match (g.holder.as_deref(), caller.map(str::trim).filter(|s| !s.is_empty())) {
+                (Some(h), Some(c)) => h == c,
+                _ => true,
+            };
+            if matches {
+                g.triggered = false;
+                g.started_at = now;
                 g.last_heartbeat_at = now;
                 if self.control_lease.read().as_ref().is_some_and(|l| l.expires_at > now) {
                     g.lease_was_active = true;
@@ -3229,7 +3275,10 @@ impl GatewayState {
                 ("HELD", "operator_takeover".to_owned())
             } else if safety_fresh && tel.safety.critical_fault {
                 ("HELD", "driver_critical_fault".to_owned())
-            } else if safety_fresh && tel.safety.driver_connected && !tel.safety.driver_ready {
+            } else if safety_fresh
+                && tel.safety.driver_connected
+                && !tel.safety.driver_motion_available()
+            {
                 ("HELD", "driver_not_ready".to_owned())
             } else if !nav_fresh {
                 ("UNKNOWN", "navigation_state_unavailable".to_owned())
@@ -3251,7 +3300,10 @@ impl GatewayState {
                 ("BLOCKED", "navigation_session_inactive".to_owned())
             } else if safety_fresh && tel.safety.critical_fault {
                 ("BLOCKED", "driver_critical_fault".to_owned())
-            } else if safety_fresh && tel.safety.driver_connected && !tel.safety.driver_ready {
+            } else if safety_fresh
+                && tel.safety.driver_connected
+                && !tel.safety.driver_motion_available()
+            {
                 ("BLOCKED", "driver_not_ready".to_owned())
             } else {
                 ("ACCEPTING", String::new())
@@ -3557,7 +3609,8 @@ impl GatewayState {
             };
 
         let confidence = loc.confidence.unwrap_or(loc.quality);
-        let algorithm_healthy = is_tracking && pose_fresh && (!has_snapshot || confidence >= 0.5);
+        // Trust slamd's Tracking/Mapping state without double-gating on confidence >= 0.5.
+        let algorithm_healthy = is_tracking && pose_fresh;
         let ready = algorithm_healthy && (loc.map_loaded || mode.mode != "nav");
         let stale_rate = |val: Option<f64>| -> Option<f64> {
             if has_snapshot && !snap_fresh {
@@ -4444,5 +4497,70 @@ mod tests {
         assert_eq!(sse["type"], "snapshot");
         assert_eq!(sse["data"]["navigation"]["physical_settled"], true);
         assert_eq!(sse["data"]["navigation"]["motion"]["physical_settled"], true);
+    }
+
+    #[test]
+    fn safety_snapshot_on_demand_idle_standby_is_available() {
+        let mut s = SafetySnapshot::default();
+        s.driver_connected = true;
+        s.driver_ready = false;
+        s.motors_enabled = true;
+        s.critical_fault = false;
+        s.driver_lease_valid = false;
+        s.driver_owner = "none".to_owned();
+        s.fsm = "standing".to_owned();
+        s.driver_reason = String::new();
+        assert!(s.driver_motion_available());
+
+        s.driver_owner = String::new();
+        s.fsm = "walking".to_owned();
+        s.driver_reason = "idle_released".to_owned();
+        assert!(s.driver_motion_available());
+
+        s.driver_reason = "stop_confirmed".to_owned();
+        assert!(s.driver_motion_available());
+    }
+
+    #[test]
+    fn safety_snapshot_genuine_unready_states_remain_blocked() {
+        let base = || SafetySnapshot {
+            driver_connected: true,
+            driver_ready: false,
+            motors_enabled: true,
+            critical_fault: false,
+            driver_lease_valid: false,
+            driver_owner: "none".to_owned(),
+            driver_reason: String::new(),
+            fsm: "standing".to_owned(),
+            ..SafetySnapshot::default()
+        };
+
+        let mut grounded = base();
+        grounded.fsm = "grounded".to_owned();
+        assert!(!grounded.driver_motion_available());
+
+        let mut damping = base();
+        damping.fsm = "damping".to_owned();
+        assert!(!damping.driver_motion_available());
+
+        let mut disabled = base();
+        disabled.motors_enabled = false;
+        assert!(!disabled.driver_motion_available());
+
+        let mut preempted = base();
+        preempted.driver_owner = "yunzhuo".to_owned();
+        assert!(!preempted.driver_motion_available());
+
+        let mut ambiguous = base();
+        ambiguous.driver_reason = "ambiguous_cmd_vel_writers".to_owned();
+        assert!(!ambiguous.driver_motion_available());
+
+        let mut external = base();
+        external.driver_reason = "external_control_selected".to_owned();
+        assert!(!external.driver_motion_available());
+
+        let mut leased_unready = base();
+        leased_unready.driver_lease_valid = true;
+        assert!(!leased_unready.driver_motion_available());
     }
 }

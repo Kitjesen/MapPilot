@@ -411,6 +411,7 @@ fn spawn_slow_worker(cfg: CliConfig) -> (Arc<(Mutex<WorkerSlot>, Condvar)>, thre
                 cfg.terrain_soft_height_m,
                 cfg.terrain_hard_height_m,
             );
+            let canopy_h = (cfg.vehicle_height + 0.15).clamp(0.75, 2.0);
             let (surf, terrain_support_mask) = build_surface_risk_mask(
                 &cres.kept_xyzi,
                 inp.pose,
@@ -422,6 +423,7 @@ fn spawn_slow_worker(cfg: CliConfig) -> (Arc<(Mutex<WorkerSlot>, Condvar)>, thre
                 cfg.terrain_hard_height_m,
                 cfg.terrain_soft_slope_deg,
                 cfg.terrain_hard_slope_deg,
+                canopy_h,
             );
             // Smooth continuous walkable slopes (< 35 deg, thin local cell column) override coarse
             // 1 m patch height flags while walls, boulders, curbs, and steep slopes keep risk >= 80.
@@ -445,6 +447,34 @@ fn spawn_slow_worker(cfg: CliConfig) -> (Arc<(Mutex<WorkerSlot>, Condvar)>, thre
         }
     });
     (slot, handle)
+}
+
+fn resolve_dynamic_exp_identity(
+    nav_map: Option<&(String, i64)>,
+    map_active: Option<&(String, i64)>,
+) -> (bool, String, i64) {
+    // When navd is active with no loaded map (teleop/teleop_avoid/live mapping),
+    // stay in live mode even if mapd advertises a persisted active_map.txt on disk.
+    if let Some((nav_id, nav_epoch)) = nav_map {
+        if nav_id.is_empty() {
+            return (true, String::new(), 0);
+        }
+        if *nav_epoch > 0 {
+            return (false, nav_id.clone(), *nav_epoch);
+        }
+        if let Some((map_id, map_epoch)) = map_active {
+            if map_id == nav_id && *map_epoch > 0 {
+                return (false, map_id.clone(), *map_epoch);
+            }
+        }
+        return (true, String::new(), 0);
+    }
+    if let Some((map_id, map_epoch)) = map_active {
+        if !map_id.is_empty() && *map_epoch > 0 {
+            return (false, map_id.clone(), *map_epoch);
+        }
+    }
+    (true, String::new(), 0)
 }
 
 fn write_status_atomic(path: &Path, body: &serde_json::Value) {
@@ -521,6 +551,8 @@ fn run(cfg: CliConfig) -> Result<(), String> {
         other => return Err(format!("invalid LINGTU_EXPLORE_ROUTE: {other}")),
     };
     let mut exp_reset_epoch = 1u64;
+    let mut nav_state_map: Option<(String, i64)> = None;
+    let mut map_state_active: Option<(String, i64)> = None;
 
     let mut terrain_risk: Option<(SafetyGrid2D, Vec<u8>)> = None;
     let mut last_terrain_stamp_s = 0.0_f64;
@@ -648,25 +680,52 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                 clear_maps(&worker_slot, &mut observed_free, &mut rolling_exp, &mut terrain_risk, slow_gen, &mut slow_reset_gen, &mut exp_reset_epoch);
             }
         }
+        let mut identity_changed = false;
         while let Ok(Some((ms, _))) = map_state_sub.take() {
             if !dynamic_map_identity {
                 continue;
             }
-            if ms.active_map.present && !ms.active_map.map_id.is_empty() && ms.active_map.content_epoch > 0 {
-                if exp_live || exp_map_id != ms.active_map.map_id || exp_map_epoch != ms.active_map.content_epoch {
-                    exp_live = false;
-                    exp_map_id = ms.active_map.map_id;
-                    exp_map_epoch = ms.active_map.content_epoch;
-                    clear_maps(&worker_slot, &mut observed_free, &mut rolling_exp, &mut terrain_risk, slow_gen, &mut slow_reset_gen, &mut exp_reset_epoch);
-                }
-            } else if !ms.active_map.present && (!exp_live || !exp_map_id.is_empty()) {
-                exp_live = true;
-                exp_map_id.clear();
-                exp_map_epoch = 0;
-                clear_maps(&worker_slot, &mut observed_free, &mut rolling_exp, &mut terrain_risk, slow_gen, &mut slow_reset_gen, &mut exp_reset_epoch);
+            let next_active = if ms.active_map.present
+                && !ms.active_map.map_id.is_empty()
+                && ms.active_map.content_epoch > 0
+            {
+                Some((ms.active_map.map_id, ms.active_map.content_epoch))
+            } else {
+                None
+            };
+            if map_state_active != next_active {
+                map_state_active = next_active;
+                identity_changed = true;
             }
         }
-        while let Ok(Some((_, _))) = nav_state_sub.take() {}
+        while let Ok(Some((ns, _))) = nav_state_sub.take() {
+            if !dynamic_map_identity {
+                continue;
+            }
+            let next_nav = Some((ns.map_id, ns.map_content_epoch));
+            if nav_state_map != next_nav {
+                nav_state_map = next_nav;
+                identity_changed = true;
+            }
+        }
+        if dynamic_map_identity && identity_changed {
+            let (next_live, next_id, next_epoch) =
+                resolve_dynamic_exp_identity(nav_state_map.as_ref(), map_state_active.as_ref());
+            if exp_live != next_live || exp_map_id != next_id || exp_map_epoch != next_epoch {
+                exp_live = next_live;
+                exp_map_id = next_id;
+                exp_map_epoch = next_epoch;
+                clear_maps(
+                    &worker_slot,
+                    &mut observed_free,
+                    &mut rolling_exp,
+                    &mut terrain_risk,
+                    slow_gen,
+                    &mut slow_reset_gen,
+                    &mut exp_reset_epoch,
+                );
+            }
+        }
 
         // Pull latest completed slow-terrain result regardless of cloud cadence.
         let slow_ready = {
@@ -1011,4 +1070,39 @@ pub fn run_cli() -> ExitCode {
 #[allow(dead_code)]
 fn main() -> ExitCode {
     run_cli()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Standby navd (empty map_id) keeps live snapshots even when mapd advertises a saved active_map.
+    #[test]
+    fn dynamic_exp_identity_prefers_nav_state() {
+        let saved = ("map_1219_1432".to_owned(), 42);
+        let empty = (String::new(), 0);
+        assert_eq!(
+            resolve_dynamic_exp_identity(Some(&empty), Some(&saved)),
+            (true, String::new(), 0)
+        );
+        assert_eq!(
+            resolve_dynamic_exp_identity(Some(&saved), Some(&saved)),
+            (false, "map_1219_1432".to_owned(), 42)
+        );
+        // Nav map_id with zero epoch resolves epoch from matching mapd state.
+        let nav_no_epoch = ("map_1219_1432".to_owned(), 0);
+        assert_eq!(
+            resolve_dynamic_exp_identity(Some(&nav_no_epoch), Some(&saved)),
+            (false, "map_1219_1432".to_owned(), 42)
+        );
+        // Standalone fallback without navd still follows mapd active_map.
+        assert_eq!(
+            resolve_dynamic_exp_identity(None, Some(&saved)),
+            (false, "map_1219_1432".to_owned(), 42)
+        );
+        assert_eq!(
+            resolve_dynamic_exp_identity(None, None),
+            (true, String::new(), 0)
+        );
+    }
 }

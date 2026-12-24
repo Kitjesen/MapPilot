@@ -15,8 +15,11 @@ native_nav:
     snap_search_radius_cells: 6  # 1.20 m at 0.20 m voxels; prevents cross-wall snapping while keeping local escape.
     # These preparation inputs select/rebuild the saved .nav profile.
     # Inferred support remains separate from measured OctoMap occupancy.
-    search_resolution_m: 0.10  # Nominal XY spacing; exhausted searches retry at map resolution.
-    surface_closing_radius_m: 0.20
+    # 0.40 m (stride=2 on 0.20 m map, matching DimOS sparse Voronoi graph) keeps 100x100 m
+    # outdoor .nav graphs ~4x smaller/faster while preserving exact 0.20 m cell geometry.
+    search_resolution_m: 0.40
+    # 0.40 m (2 cells at 0.20 m) bridges outdoor dark-asphalt LiDAR shadow holes without spanning pits/walls.
+    surface_closing_radius_m: 0.40
 
     # Support, step and slope are encoded once in the prepared surface graph;
     # route queries apply only bounds, no-go and temporary blocks. Exact
@@ -33,10 +36,10 @@ native_nav:
     lowest_traversable_only: false
     # Height-change costs bias routes to stay on the floor without blocking stairs.
     # Upstream DimOS mls_planner uses step_threshold_m=0.16 (0.08 m voxels) and
-    # step_penalty_weight=4.0; 0.23 m fits LingTu's 0.20 m global voxel grid and
+    # step_penalty_weight=4.0; 0.25 m fits LingTu's 0.20 m global voxel grid and
     # stair risers while rejecting >= 0.40 m furniture climbs.
     floor_change_penalty: 4.0
-    max_step_height_m: 0.23
+    max_step_height_m: 0.25
     same_floor_preference: false
     same_floor_z_tolerance_m: 0.75
 

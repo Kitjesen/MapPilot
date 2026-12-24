@@ -103,8 +103,6 @@ native_nav:
   corridor_lookahead_m: 3.5
   goal_reached_m: 0.15
   waypoint_reached_m: 0.2
-  # Match SCAN's upstream 100 Hz FSM and closed-loop controller cadence.
-  tick_hz: 100.0
   local_planner: scan
   local_planners: [scan]
   use_traversability_cost: false

@@ -197,20 +197,6 @@ impl<'a> EsdfFlatPlane<'a> {
         let gy = (a1 - a0) * self.inv_res;
         (d, gx, gy)
     }
-
-    /// Twin-cylinder minimum distance together with the closer cylinder's outward gradient.
-    #[inline(always)]
-    pub fn twin_cylinder_and_grad_local(
-        &self,
-        rx: f32,
-        ry: f32,
-        ox: f32,
-        oy: f32,
-    ) -> (f32, f32, f32) {
-        let f = self.distance_and_grad_local(rx + ox, ry + oy);
-        let r = self.distance_and_grad_local(rx - ox, ry - oy);
-        if f.0 <= r.0 { f } else { r }
-    }
 }
 
 #[inline(always)]

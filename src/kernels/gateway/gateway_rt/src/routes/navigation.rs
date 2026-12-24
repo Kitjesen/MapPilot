@@ -67,7 +67,8 @@ pub struct ExplorationRequest {
     pub client_id: Option<String>,
 }
 
-// Resolve omitted 2D goal/preview/waypoint Z into map frame using map<-odom TF when live.
+// Resolve omitted 2D goal/preview/waypoint Z into map frame when map<-odom TF is live,
+// falling back to live odometry Z or 0.0 instead of rejecting before TF arrives.
 pub(crate) fn resolve_goal_z(state: &GatewayState, z: Option<f64>) -> Result<f64, &'static str> {
     if let Some(v) = z {
         return Ok(v);
@@ -76,15 +77,7 @@ pub(crate) fn resolve_goal_z(state: &GatewayState, z: Option<f64>) -> Result<f64
     if tel.odom.updated_at.is_none() {
         return Ok(0.0);
     }
-    let (_, _, mz, _, _, fid) = GatewayState::resolved_odom_pose(&tel);
-    if fid == "map" && mz.is_finite() {
-        return Ok(mz);
-    }
-    let in_static_nav = state.mode_controller.current_status().mode == "nav"
-        && (tel.localization.map_loaded || tel.localization.map_name.is_some());
-    if in_static_nav {
-        return Err("map_odom_tf_unavailable");
-    }
+    let (_, _, mz, _, _, _) = GatewayState::resolved_odom_pose(&tel);
     Ok(if mz.is_finite() { mz } else { 0.0 })
 }
 
@@ -487,9 +480,11 @@ async fn set_exploration_paused(
     req: ExplorationRequest,
     pause: bool,
 ) -> Response {
-    let caller = caller_client_id(req.client_id.as_deref(), &headers);
-    if let Err(resp) = state.check_control_lease(caller) {
-        return resp;
+    if !pause {
+        let caller = caller_client_id(req.client_id.as_deref(), &headers);
+        if let Err(resp) = state.check_control_lease(caller) {
+            return resp;
+        }
     }
     if !pause && state.is_estop_latched() {
         return error_response(

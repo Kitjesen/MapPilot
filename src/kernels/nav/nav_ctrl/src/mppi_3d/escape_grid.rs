@@ -10,7 +10,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use lingtu_nav_geom::scan_grid::{FlatOccPlane, ScanGridView};
+use lingtu_nav_geom::scan_grid::{FlatOccPlane, ScanGridView, SupportQuery};
 use lingtu_nav_local::esdf_3d::{EsdfFlatPlane, LocalEsdf3d};
 
 use super::rollout::{rect_corners_blocked_3d, rect_corners_blocked_flat};
@@ -336,9 +336,91 @@ impl Mppi3dController {
         let cyl_rad_f = cyl_rad as f32;
         let cyl_cert_f = (cyl_rad + cyl_off + 0.08) as f32;
 
+        let has_layers = grid.has_surface_layers() && grid.grid.body_profile().is_some();
+        let ref_slice = &self.ref_local[..self.ref_len];
+        let layer_reject_r = grid
+            .grid
+            .body_profile()
+            .map_or(cyl_rad_f, |bp| bp.lower_half_width_m.min(bp.upper_half_width_m) as f32)
+            - 0.04;
+        let layer_cert_r = grid
+            .grid
+            .body_profile()
+            .map_or(cyl_cert_f, |bp| {
+                bp.lower_half_length_m
+                    .max(bp.upper_half_length_m)
+                    .hypot(bp.lower_half_width_m.max(bp.upper_half_width_m)) as f32
+                    + 0.08
+            });
         let check_free = |wx: f64, wy: f64| -> (bool, f32) {
             let rx = (wx - origin[0]) as f32;
             let ry = (wy - origin[1]) as f32;
+
+            if has_layers {
+                // Find nearest reference sample Z and slope (stride 2 is exact within 10 cm).
+                let mut z_probe = z0;
+                let mut slope_sin = 0.0_f64;
+                if !self.ref_is_flat && !ref_slice.is_empty() {
+                    let mut best_d2 = f64::INFINITY;
+                    let mut idx = 0usize;
+                    while idx < ref_slice.len() {
+                        let rs = &ref_slice[idx];
+                        let d2 = (wx - rs.pos[0]).powi(2) + (wy - rs.pos[1]).powi(2);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            if rs.pos[2].is_finite() {
+                                z_probe = rs.pos[2];
+                            }
+                            slope_sin = rs.slope_sin;
+                        }
+                        idx += 2;
+                    }
+                }
+                let esdf_d = if let Some(fp) = flat_plane {
+                    fp.distance_local(rx, ry)
+                } else if esdf.valid() {
+                    esdf.distance_m([wx, wy, z_probe])
+                } else {
+                    layer_cert_r + 0.1
+                };
+                // 1-lookup fast-reject deep inside walls/boxes (avoids 8x full_body_occupancy_3d).
+                if esdf.valid() && esdf_d < layer_reject_r {
+                    return (false, 0.0);
+                }
+                let ref_pitch = slope_sin.clamp(-0.78, 0.78).asin();
+                let far_from_obs = esdf.valid() && esdf_d >= layer_cert_r;
+                let mut best_clr = -1.0_f32;
+                let mut any_free = false;
+                for &(ang, _c, _s) in yaws {
+                    let ok = match grid.query_4wheel_support_pitched([wx, wy], ang, z_probe, ref_pitch) {
+                        SupportQuery::Supported(sp) => {
+                            far_from_obs
+                                || grid.full_body_occupancy_3d([wx, wy, sp.base_z], ang, sp.pitch, sp.roll) == 0
+                        }
+                        SupportQuery::Unobserved => {
+                            let climbing_now = self.ref_len > 0 && self.ref_local[0].slope_sin >= 0.14;
+                            let max_unobs_r = if slope_sin >= 0.14 || climbing_now { 1.60 } else { 0.45 };
+                            (wx - origin[0]).hypot(wy - origin[1]) <= max_unobs_r
+                                && (far_from_obs
+                                    || grid.full_body_occupancy_3d([wx, wy, z_probe], ang, ref_pitch, 0.0) == 0)
+                        }
+                        SupportQuery::Blocked => false,
+                    };
+                    if ok {
+                        let d = if far_from_obs || !esdf.valid() {
+                            esdf_d
+                        } else {
+                            esdf.twin_cylinder_distance_m([wx, wy, z_probe], ang, cyl_off)
+                        };
+                        any_free = true;
+                        best_clr = best_clr.max((d - cyl_rad_f).max(0.0));
+                        if far_from_obs || (cyl_off <= 0.06 && rect_corner_guard.is_none()) {
+                            break;
+                        }
+                    }
+                }
+                return (any_free, best_clr.max(0.0));
+            }
 
             // 1-lookup fast-certify / fast-reject on center ESDF (avoids 8x12=96 lookups on ~90% of cells).
             if let Some(fp) = flat_plane {

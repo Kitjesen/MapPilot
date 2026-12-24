@@ -243,12 +243,6 @@ pub fn load_map_no_go_zones(map_path: &Path) -> Result<Vec<MapNoGoZone>, String>
     Ok(out)
 }
 
-pub fn load_map_no_go_regions(map_path: &Path) -> Result<Vec<LtMlsMetricRegion>, String> {
-    Ok(load_map_no_go_zones(map_path)?
-        .into_iter()
-        .map(|z| z.as_metric_region())
-        .collect())
-}
 pub struct GeofenceStore {
     zones: BTreeMap<String, GeofenceZone>,
     revision: u64,

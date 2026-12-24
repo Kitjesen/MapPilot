@@ -66,7 +66,7 @@ impl Default for DriverConfig {
             tilt_limit_deg: 30.0,
             pitch_tilt_limit_deg: None,
             poll_hz: 100.0,
-            rpc_timeout_ms: 100,
+            rpc_timeout_ms: 1000,
             reconnect_delay_ms: 1000,
             status_file: "/dev/shm/lingtu/driver_status.json".to_string(),
             help: false,
@@ -323,7 +323,7 @@ where
         },
         poll_hz: env_double(&mut env_nonempty, "LINGTU_DRIVER_POLL_HZ", 100.0)?,
         rpc_timeout_ms: checked_milliseconds(
-            env_double(&mut env_nonempty, "LINGTU_DRIVER_RPC_TIMEOUT_MS", 100.0)?,
+            env_double(&mut env_nonempty, "LINGTU_DRIVER_RPC_TIMEOUT_MS", 1000.0)?,
             "RPC timeout",
         )?,
         reconnect_delay_ms: checked_milliseconds(
@@ -338,8 +338,6 @@ where
         help: false,
     };
 
-    let mut stairs_up_explicit = env_nonempty("LINGTU_DRIVER_STAIRS_UP_PROFILE").is_some();
-    let mut stairs_down_explicit = env_nonempty("LINGTU_DRIVER_STAIRS_DOWN_PROFILE").is_some();
     let mut i = 0;
     while i < args.len() {
         let arg = args[i];
@@ -351,14 +349,8 @@ where
             Ok(args[*idx])
         };
         match arg {
-            "--stairs-up-profile" => {
-                cfg.stairs_up_profile = next(&mut i)?.to_string();
-                stairs_up_explicit = true;
-            }
-            "--stairs-down-profile" => {
-                cfg.stairs_down_profile = next(&mut i)?.to_string();
-                stairs_down_explicit = true;
-            }
+            "--stairs-up-profile" => cfg.stairs_up_profile = next(&mut i)?.to_string(),
+            "--stairs-down-profile" => cfg.stairs_down_profile = next(&mut i)?.to_string(),
             "--robot" => cfg.robot = next(&mut i)?.to_string(),
             "--network-interface" => cfg.network_interface = next(&mut i)?.to_string(),
             "--domain-id" => cfg.domain_id = parse_long(next(&mut i)?, "domain id")? as i32,
@@ -395,14 +387,6 @@ where
     }
 
     if !cfg.help {
-        if cfg.robot == "doso" {
-            if !stairs_up_explicit && cfg.stairs_up_profile.is_empty() {
-                cfg.stairs_up_profile = DEFAULT_DOSO_STAIRS_UP_PROFILE.to_string();
-            }
-            if !stairs_down_explicit && cfg.stairs_down_profile.is_empty() {
-                cfg.stairs_down_profile = DEFAULT_DOSO_STAIRS_DOWN_PROFILE.to_string();
-            }
-        }
         validate_config(&cfg)?;
     }
     Ok(cfg)

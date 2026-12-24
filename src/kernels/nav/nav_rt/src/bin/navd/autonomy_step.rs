@@ -58,30 +58,6 @@ impl NavdRuntime {
                     || self.lost_recovery.is_suspended());
 
             let lost_override: Option<(LtNavTwist, bool, bool)> = if run_lost_recovery {
-                let yaw_opt = self
-                    .pose
-                    .map(|(_, y)| y)
-                    .or_else(|| self.last_odom_body.map(|tf| tf.to_pose6d().yaw));
-                let on_stair = self.pose.is_some_and(|(pos, _)| {
-                    self.active_goal
-                        .as_ref()
-                        .is_some_and(|g| ref_route_on_stair(pos, &g.reference_path_flat))
-                });
-                let near_field_clear = if let Some((pos, yaw)) = self.pose {
-                    self.scene
-                        .with_predicted_grid_view(pos, yaw, &self.geofence, true, mono_s, |view| {
-                            view.is_none_or(|g| {
-                                (0..8).all(|k| {
-                                    let ang = yaw + (k as f64) * std::f64::consts::FRAC_PI_4;
-                                    g.pose_clear(pos, ang)
-                                })
-                            })
-                        })
-                } else {
-                    // Fail closed when pose is missing: never blind-spin 360 without knowing
-                    // stair-edge proximity or near-field obstacle clearance.
-                    false
-                };
                 let loc_tracking =
                     gate_ready && (!self.loc_gate.seen || self.loc_gate.state == "TRACKING");
                 let meas_lin = self.measured_twist.vx.hypot(self.measured_twist.vy);
@@ -94,11 +70,6 @@ impl NavdRuntime {
                     localization_quality: self.loc_gate.quality,
                     measured_linear_mps: meas_lin,
                     measured_angular_rad_s: meas_ang,
-                    yaw_rad: yaw_opt,
-                    near_field_clear,
-                    near_field_min_clearance_m: None,
-                    on_stair,
-                    max_yaw_rate_rad_s: self.cfg.max_yaw_rate_rad_s,
                 });
                 match act {
                     LostRecoveryAction::Idle => None,
@@ -110,22 +81,6 @@ impl NavdRuntime {
                         gate_blocked = true;
                         self.smoother.reset();
                         Some((LtNavTwist::default(), false, false))
-                    }
-                    LostRecoveryAction::RotateScan { wz_rad_s, .. } => {
-                        recovery_active = true;
-                        self.lifecycle_state = enums::NavigationLifecycle::RECOVERING;
-                        self.recovery_state = enums::NavigationRecoveryState::ACTIVE;
-                        self.execution_state = enums::NavigationExecutionState::BLOCKED;
-                        self.hold_reason = "lost_recovery_scanning_360".to_owned();
-                        Some((
-                            LtNavTwist {
-                                vx: 0.0,
-                                vy: 0.0,
-                                wz: wz_rad_s,
-                            },
-                            false,
-                            false,
-                        ))
                     }
                     LostRecoveryAction::RequestGlobalRelocalize { request_id } => {
                         self.pending_relocalize_request_id = Some(request_id);
@@ -197,16 +152,33 @@ impl NavdRuntime {
                 }
                 self.smoother.reset();
                 (LtNavTwist::default(), false, false)
-            } else if self.stair_profile_holding {
-                self.hold_reason = if self.stair_profile_requirement.as_deref() == Some("restore") {
-                    "stair_profile_restoring".to_owned()
-                } else {
-                    "stair_profile_switching".to_owned()
-                };
-                gate_blocked = true;
-                self.smoother.reset();
-                (LtNavTwist::default(), false, false)
             } else if let Some((pos, yaw)) = self.pose {
+                // Replan smoothly from current pose after a SLAM TF jump without cancelling active missions.
+                if self.replan_after_jump {
+                    if self
+                        .active_goal
+                        .as_ref()
+                        .is_some_and(|g| !g.paused && !g.planning)
+                    {
+                        self.replan_after_jump = false;
+                        self.mppi_local.reset();
+                        self.clear_local_path(Some(local_path_pub));
+                        self.blockage_gate.reset();
+                        self.proactive_replan.reset();
+                        self.smoother.reset();
+                        self.recovery.reset_history();
+                        self.submit_goal_replan(
+                            pos,
+                            yaw,
+                            mono_s,
+                            goal_pub,
+                            local_path_pub,
+                            seg_status_pub,
+                        );
+                    } else if self.active_goal.is_none() {
+                        self.replan_after_jump = false;
+                    }
+                }
                 // Replan smoothly from current pose after a temporary operator nudge ends.
                 if takeover_ended {
                     self.mppi_local.reset();
@@ -294,7 +266,7 @@ impl NavdRuntime {
                             g.acceptance_radius_m
                         };
                         let eff_h_tol = if on_stair {
-                            self.cfg.goal_height_tolerance_m.min(0.10)
+                            self.cfg.goal_height_tolerance_m.min(0.25)
                         } else {
                             self.cfg.goal_height_tolerance_m
                         };
@@ -421,12 +393,11 @@ impl NavdRuntime {
                     }
                     }
                 } else if goal_running && self.tracker.has_path() {
-                    let replan_busy = self
-                        .active_goal
-                        .as_ref()
-                        .is_some_and(|g| g.replan_in_flight)
-                        || self.nav_fsm.attempt_active();
-                    if replan_busy {
+                    // Hold zero only during post-failure FSM backoff; keep MPPI rolling smoothly
+                    // while background replans (e.g. proactive obstacle detours) compute in flight,
+                    // since MPPI and the 3D safety gate verify every command against live voxels.
+                    let replan_backoff = self.nav_fsm.snapshot().backoff_pending;
+                    if replan_backoff {
                         (LtNavTwist::default(), false, false)
                     } else {
                         self.advance_via_milestones(pos);

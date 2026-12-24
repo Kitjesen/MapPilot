@@ -206,8 +206,6 @@ pub struct LtPredictedVolume {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum CellState {
-    #[allow(dead_code)]
-    Unknown = 0,
     Free = 1,
     Occupied = 2,
     Static = 3,
@@ -232,16 +230,6 @@ fn same_frame(a: f64, b: f64) -> bool {
 fn fast_floor_i32(x: f64) -> i32 {
     let i = x as i32;
     i.saturating_sub(i32::from(x < (i as f64)))
-}
-
-#[allow(dead_code)]
-#[inline(always)]
-fn fast_round_i64(x: f64) -> i64 {
-    if x >= 0.0 {
-        (x + 0.5) as i64
-    } else {
-        (x - 0.5) as i64
-    }
 }
 
 #[inline]
@@ -317,10 +305,6 @@ impl Default for SupportProfile {
     }
 }
 
-const CP_TRACK_HIST: usize = 16;
-const CP_WINDOW: usize = 48;
-const DEFAULT_CONFORMAL_MAX_PAD_M: f64 = 0.24;
-
 #[derive(Clone, Default)]
 struct ClusterTrack {
     id: u32,
@@ -347,12 +331,6 @@ struct ClusterTrack {
     min_z: f64,
     max_z: f64,
     support_history: VecDeque<SupportProfile>,
-    /// Fixed-size ring of recent `(stamp_s, x, y, vx, vy)` observations for online
-    /// multi-step conformal prediction residuals (arXiv:2601.02948).
-    pred_hist: [(f64, f64, f64, f64, f64); CP_TRACK_HIST],
-    pred_hist_len: u8,
-    pred_hist_head: u8,
-    conformal_pad_m: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -461,13 +439,6 @@ pub struct MotionLayer {
     pub last_clusters_scratch: Vec<LtDynamicCluster>,
     last_observed_scratch: Vec<LtDynamicCluster>,
     pub last_volumes_scratch: Vec<LtPredictedVolume>,
-    /// Rolling online conformal prediction nonconformity score window (zero heap alloc).
-    cp_scores: [f64; CP_WINDOW],
-    cp_len: usize,
-    cp_head: usize,
-    cp_quantile_m: f64,
-    cp_max_pad_m: f64,
-    last_cp_score_s: f64,
 }
 
 impl MotionLayer {
@@ -518,12 +489,6 @@ impl MotionLayer {
             last_clusters_scratch: Vec::new(),
             last_observed_scratch: Vec::new(),
             last_volumes_scratch: Vec::new(),
-            cp_scores: [0.0; CP_WINDOW],
-            cp_len: 0,
-            cp_head: 0,
-            cp_quantile_m: 0.0,
-            cp_max_pad_m: DEFAULT_CONFORMAL_MAX_PAD_M,
-            last_cp_score_s: -1.0,
         };
         layer.configure(config);
         layer
@@ -1963,7 +1928,6 @@ impl MotionLayer {
                         ls.obstacle_cells += 1;
                     }
                     CellState::Cleared => ls.cleared_cells += 1,
-                    CellState::Unknown => ls.unknown_cells += 1,
                 },
             );
             shard.prune_stats = ls;
@@ -2007,7 +1971,6 @@ impl MotionLayer {
                             s.obstacle_cells += 1;
                         }
                         CellState::Cleared => s.cleared_cells += 1,
-                        CellState::Unknown => s.unknown_cells += 1,
                     }
                     true
                 }
@@ -2094,11 +2057,6 @@ impl MotionLayer {
         self.last_clusters_scratch.clear();
         self.last_observed_scratch.clear();
         self.last_volumes_scratch.clear();
-        self.cp_scores = [0.0; CP_WINDOW];
-        self.cp_len = 0;
-        self.cp_head = 0;
-        self.cp_quantile_m = 0.0;
-        self.last_cp_score_s = -1.0;
         self.last_ray_clearing_s = -1.0;
         self.last_prune_s = -1.0;
         self.current_stamp_s = -1.0;
@@ -2141,51 +2099,6 @@ impl MotionLayer {
         &self.last_volumes_scratch
     }
 
-    /// Current online finite-sample (1 - alpha = 0.90) conformal prediction radius padding [m].
-    #[inline]
-    pub fn conformal_quantile_m(&self) -> f64 {
-        self.cp_quantile_m
-    }
-
-    /// Configure the upper bound for online conformal dynamic radius padding (`0.0` disables).
-    #[inline]
-    pub fn set_conformal_max_pad_m(&mut self, max_pad_m: f64) {
-        self.cp_max_pad_m = if max_pad_m.is_finite() {
-            max_pad_m.clamp(0.0, 0.50)
-        } else {
-            DEFAULT_CONFORMAL_MAX_PAD_M
-        };
-        if self.cp_max_pad_m == 0.0 {
-            self.cp_quantile_m = 0.0;
-        } else {
-            self.cp_quantile_m = self.cp_quantile_m.min(self.cp_max_pad_m);
-        }
-    }
-
-    /// Record one nonconformity residual into the rolling conformal window and recompute the
-    /// finite-sample 90% quantile `q_{1-alpha}` with zero heap allocations.
-    pub(super) fn push_conformal_score(&mut self, score_m: f64, stamp_s: f64) {
-        if self.cp_max_pad_m <= 0.0 || !score_m.is_finite() {
-            return;
-        }
-        if stamp_s.is_finite() {
-            self.last_cp_score_s = stamp_s;
-        }
-        let s = score_m.clamp(0.0, self.cp_max_pad_m * 1.5);
-        self.cp_scores[self.cp_head] = s;
-        self.cp_head = (self.cp_head + 1) % CP_WINDOW;
-        if self.cp_len < CP_WINDOW {
-            self.cp_len += 1;
-        }
-        let n = self.cp_len;
-        let mut buf = [0.0_f64; CP_WINDOW];
-        buf[..n].copy_from_slice(&self.cp_scores[..n]);
-        // Finite-sample conformal quantile index: ceil((n + 1) * (1 - alpha)), alpha = 0.10.
-        let k = (((n + 1) as f64 * 0.90).ceil() as usize).clamp(1, n) - 1;
-        let (_, nth, _) = buf[..n].select_nth_unstable_by(k, |a, b| a.total_cmp(b));
-        self.cp_quantile_m = (*nth).clamp(0.0, self.cp_max_pad_m);
-    }
-
     fn refresh_stats(&mut self) {
         let raycast_rays = self.stats.raycast_rays;
         let raycast_voxels = self.stats.raycast_voxels;
@@ -2212,7 +2125,6 @@ impl MotionLayer {
                 s.obstacle_cells += 1;
             }
             CellState::Cleared => s.cleared_cells += 1,
-            CellState::Unknown => s.unknown_cells += 1,
         };
         for shard in &self.hit_cells.shards {
             for entry in &shard.map.entries {

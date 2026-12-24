@@ -182,49 +182,37 @@ impl<R: Runner> Field<'_, R> {
                 .join(&canon_robot)
                 .join(&a.profile)
                 .join("profile.json");
-            // A field installation may already supply the complete robot environment to its units.
-            if !path.exists()
-                && super::args::env_file(
-                    std::path::Path::new("/etc/lingtu/stack.env"),
-                    "LINGTU_ROBOT",
-                )?
-                .as_ref()
-                    == Some(&canon_robot)
-            {
-                vars.push(("LINGTU_ROBOT", canon_robot));
-            } else {
-                let (plan, compiled_env) = if path.exists() {
-                    let bundle: Value = serde_json::from_slice(&fs::read(&path)?)?;
-                    let plan = bundle["plan"].clone();
-                    let identity = &plan["identity"];
-                    ensure!(
-                        identity["schema"] == "lingtu.run_plan.v11"
-                            && identity["env"] == "real"
-                            && identity["product"] == "teleop_avoid"
-                            && identity["robot"] == canon_robot.as_str()
-                            && identity["product_variant"] == a.profile
-                            && plan["launch"]["controller"] == "systemd",
-                        "prepared RunPlan identity mismatch"
-                    );
-                    let env_map: BTreeMap<String, String> =
-                        serde_json::from_value(bundle["environment"].clone())?;
-                    (plan, env_map)
-                } else {
-                    super::profile::compile_profile(&a.root, &canon_robot, &a.profile)?
-                };
-                values = compiled_env;
-                let id = format!("product-{}", uuid::Uuid::new_v4().simple());
-                let state_dir = a.state.canonicalize()?;
-                let plan_path = state_dir.join(format!("plan-{id}.json"));
-                fs::write(&plan_path, serde_json::to_vec(&plan)?)?;
-                values.insert("LINGTU_PRODUCT_SESSION_ID".into(), id.clone());
-                values.insert("LINGTU_SESSION_ROOT".into(), state_dir.display().to_string());
-                values.insert("LINGTU_RUN_PLAN".into(), plan_path.display().to_string());
-                record = Some(
-                    json!({"schema_version":"lingtu.current.v1","env":"real","product":"teleop_avoid","product_variant":a.profile,"run_plan_path":plan_path,"product_session_id":id,"map_name":null,"committed_at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64()}),
+            let (plan, compiled_env) = if path.exists() {
+                let bundle: Value = serde_json::from_slice(&fs::read(&path)?)?;
+                let plan = bundle["plan"].clone();
+                let identity = &plan["identity"];
+                ensure!(
+                    identity["schema"] == "lingtu.run_plan.v11"
+                        && identity["env"] == "real"
+                        && identity["product"] == "teleop_avoid"
+                        && identity["robot"] == canon_robot.as_str()
+                        && identity["product_variant"] == a.profile
+                        && plan["launch"]["controller"] == "systemd",
+                    "prepared RunPlan identity mismatch"
                 );
-                vars.push(("LINGTU_ROBOT", canon_robot));
-            }
+                let env_map: BTreeMap<String, String> =
+                    serde_json::from_value(bundle["environment"].clone())?;
+                (plan, env_map)
+            } else {
+                super::profile::compile_profile(&a.root, &canon_robot, &a.profile)?
+            };
+            values = compiled_env;
+            let id = format!("product-{}", uuid::Uuid::new_v4().simple());
+            let state_dir = a.state.canonicalize()?;
+            let plan_path = state_dir.join(format!("plan-{id}.json"));
+            fs::write(&plan_path, serde_json::to_vec(&plan)?)?;
+            values.insert("LINGTU_PRODUCT_SESSION_ID".into(), id.clone());
+            values.insert("LINGTU_SESSION_ROOT".into(), state_dir.display().to_string());
+            values.insert("LINGTU_RUN_PLAN".into(), plan_path.display().to_string());
+            record = Some(
+                json!({"schema_version":"lingtu.current.v1","env":"real","product":"teleop_avoid","product_variant":a.profile,"run_plan_path":plan_path,"product_session_id":id,"map_name":null,"committed_at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64()}),
+            );
+            vars.push(("LINGTU_ROBOT", canon_robot));
         }
         let imp = a.implementation.as_deref().unwrap_or("rust");
         vars.push(("LINGTU_GATEWAY_IMPL", imp.into()));

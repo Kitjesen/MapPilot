@@ -5,12 +5,10 @@ use crate::config::*;
 use crate::core::*;
 use crate::freshness::*;
 use crate::posture::*;
-use crate::profile_switch::*;
 use crate::status::*;
 use crate::writer_gate::*;
 
 const MS: i64 = 1_000_000;
-const SEC: i64 = 1_000_000_000;
 
 fn close(actual: f64, expected: f64) {
     assert!(
@@ -254,8 +252,8 @@ fn config_validation_matrix() {
     let cfg = load_config(|k| local.get(k).cloned(), &["--poll-hz", "10"]).unwrap();
     assert!(!cfg.brainstem_tls.enabled());
     close(cfg.poll_hz, 10.0);
-    assert_eq!(cfg.stairs_up_profile, DEFAULT_DOSO_STAIRS_UP_PROFILE);
-    assert_eq!(cfg.stairs_down_profile, DEFAULT_DOSO_STAIRS_DOWN_PROFILE);
+    assert!(cfg.stairs_up_profile.is_empty());
+    assert!(cfg.stairs_down_profile.is_empty());
 
     let custom_stairs = load_config(
         |k| local.get(k).cloned(),
@@ -335,388 +333,6 @@ fn config_pitch_tilt_limit() {
     }
 }
 
-// --- Profile Switch Tests ---
-
-struct MockProfileRobot {
-    posture: Posture,
-    observed: ProfileState,
-    calls: Vec<&'static str>,
-    reject_switch: bool,
-    profile_readback: bool,
-    power_readback: bool,
-    stop_ok: bool,
-    tilt_deg: Option<f64>,
-}
-
-impl MockProfileRobot {
-    fn new() -> Self {
-        Self {
-            posture: Posture::Standing,
-            observed: ProfileState {
-                supported: true,
-                fresh: true,
-                grounded: false,
-                requires_grounded: true,
-                current: "walk-custom".to_string(),
-                active_mode_id: String::new(),
-                available: vec!["walk-custom".to_string(), "stairs-v2".to_string()],
-                reason: String::new(),
-                requires_disabled: true,
-                motors_enabled: Some(true),
-                control_free: false,
-                critical_fault: false,
-            },
-            calls: Vec::new(),
-            reject_switch: false,
-            profile_readback: true,
-            power_readback: true,
-            stop_ok: true,
-            tilt_deg: Some(0.0),
-        }
-    }
-
-    fn set_grounded(&mut self) {
-        self.observed.grounded = true;
-        self.posture = Posture::Sitting;
-    }
-
-    fn set_standing(&mut self) {
-        self.observed.grounded = false;
-        self.posture = Posture::Standing;
-    }
-}
-
-impl ProfileBody for MockProfileRobot {
-    fn read_profile(&mut self) -> ProfileState {
-        self.observed.clone()
-    }
-    fn body_posture(&self) -> Posture {
-        self.posture
-    }
-    fn stop(&mut self) -> BodyResult {
-        self.calls.push("stop");
-        self.observed.control_free = true;
-        BodyResult {
-            ok: self.stop_ok,
-            transport_ok: true,
-            accepted: self.stop_ok,
-            stop_confirmed: self.stop_ok,
-            ..BodyResult::default()
-        }
-    }
-    fn act(&mut self, action: BodyAction) -> BodyResult {
-        match action {
-            BodyAction::Sit => self.calls.push("sit"),
-            BodyAction::Stand => self.calls.push("stand"),
-            _ => {}
-        }
-        self.posture = Posture::Transitioning;
-        BodyResult {
-            ok: true,
-            transport_ok: true,
-            accepted: true,
-            ..BodyResult::default()
-        }
-    }
-    fn motor_power(&mut self, enabled: bool) -> BodyResult {
-        self.calls.push(if enabled { "enable" } else { "disable" });
-        if self.power_readback {
-            self.observed.motors_enabled = Some(enabled);
-        }
-        BodyResult {
-            ok: true,
-            transport_ok: true,
-            accepted: true,
-            ..BodyResult::default()
-        }
-    }
-    fn switch_profile(&mut self, profile: &str) -> BodyResult {
-        self.calls.push("switch");
-        if !self.reject_switch && self.profile_readback {
-            self.observed.current = profile.to_string();
-        }
-        BodyResult {
-            ok: !self.reject_switch,
-            transport_ok: !self.reject_switch,
-            accepted: !self.reject_switch,
-            error: if self.reject_switch {
-                "profile_failure".to_string()
-            } else {
-                "accepted".to_string()
-            },
-            ..BodyResult::default()
-        }
-    }
-    fn refresh(&mut self) -> BodyResult {
-        let ready = self.posture == Posture::Standing;
-        let mut r = BodyResult {
-            ok: ready,
-            transport_ok: ready,
-            accepted: ready,
-            ..BodyResult::default()
-        };
-        r.state.ready = ready;
-        r
-    }
-    fn body_tilt_deg(&self) -> Option<f64> {
-        self.tilt_deg
-    }
-}
-
-#[test]
-fn profile_switch_full_sequence() {
-    let mut robot = MockProfileRobot::new();
-    let mut ps = ProfileSwitch::new("stairs-v2", "stairs-v2");
-    let mut now = 10 * SEC;
-    let tick = |ps: &mut ProfileSwitch, robot: &mut MockProfileRobot, now: &mut i64, req: &str| {
-        *now += 200 * MS;
-        ps.request(
-            &ProfileRequest {
-                task_id: "task".to_string(),
-                requirement: req.to_string(),
-            },
-            *now,
-        );
-        ps.step(robot, *now, true);
-    };
-
-    tick(&mut ps, &mut robot, &mut now, "stairs_up");
-    assert_eq!(robot.calls, vec!["stop", "sit"]);
-    robot.set_grounded();
-    tick(&mut ps, &mut robot, &mut now, "stairs_up");
-    tick(&mut ps, &mut robot, &mut now, "stairs_up");
-    tick(&mut ps, &mut robot, &mut now, "stairs_up");
-    tick(&mut ps, &mut robot, &mut now, "stairs_up");
-    robot.set_standing();
-    tick(&mut ps, &mut robot, &mut now, "stairs_up");
-    assert_eq!(ps.status().phase, "ready");
-    assert!(!ps.holds_motion());
-    assert_eq!(
-        robot.calls,
-        vec!["stop", "sit", "disable", "switch", "enable", "stand"]
-    );
-}
-
-#[test]
-fn profile_switch_initial_disabled() {
-    let mut robot = MockProfileRobot::new();
-    robot.set_grounded();
-    robot.observed.control_free = true;
-    robot.observed.motors_enabled = Some(false);
-    let mut ps = ProfileSwitch::new("stairs-v2", "stairs-v2");
-    let now = 10 * SEC;
-    let req = ProfileRequest {
-        task_id: "task".to_string(),
-        requirement: "stairs_up".to_string(),
-    };
-    ps.request(&req, now);
-    ps.step(&mut robot, now, true);
-    ps.request(&req, now + 200 * MS);
-    ps.step(&mut robot, now + 200 * MS, true);
-    assert!(ps.holds_motion() && ps.needs_command());
-    assert_eq!(ps.status().phase, "waiting");
-    assert_eq!(ps.status().reason, "motors_initially_disabled");
-}
-
-// Steep slope (>12 deg) or missing tilt aborts grounded/disabled profile switches cleanly before
-// mutating motion state, while <=12 deg and non-grounding switches proceed normally.
-#[test]
-fn profile_switch_slope_gate() {
-    let req = ProfileRequest {
-        task_id: "slope-1".to_string(),
-        requirement: "stairs_up".to_string(),
-    };
-    let now = 10 * SEC;
-
-    // Missing or non-finite tilt fails closed before mutating motion state.
-    for missing_tilt in [None, Some(f64::NAN)] {
-        let mut robot = MockProfileRobot::new();
-        robot.tilt_deg = missing_tilt;
-        let mut ps = ProfileSwitch::new("stairs-v2", "stairs-v2");
-        ps.request(&req, now);
-        ps.step(&mut robot, now, true);
-        assert_eq!(ps.stage, ProfileStage::Failed);
-        assert_eq!(ps.status().phase, "failed");
-        assert_eq!(ps.status().reason, "profile_switch_tilt_unknown");
-        assert!(!ps.motion_changed);
-        assert!(!ps.holds_motion());
-        assert!(robot.calls.is_empty());
-    }
-
-    // Grounded/disabled switch on 15 deg slope aborts immediately without cutting motors.
-    for zero_cmd in [true, false] {
-        let mut robot = MockProfileRobot::new();
-        robot.tilt_deg = Some(15.0);
-        let mut ps = ProfileSwitch::new("stairs-v2", "stairs-v2");
-        ps.request(&req, now);
-        ps.step(&mut robot, now, zero_cmd);
-        assert_eq!(ps.stage, ProfileStage::Failed);
-        assert_eq!(ps.status().phase, "failed");
-        assert_eq!(ps.status().reason, "profile_switch_slope_exceeded");
-        assert!(!ps.motion_changed);
-        assert!(!ps.holds_motion());
-        assert!(robot.calls.is_empty());
-    }
-
-    // Disable-only switch on 13 deg slope also aborts before mutating motion state.
-    let mut disable_only = MockProfileRobot::new();
-    disable_only.observed.requires_grounded = false;
-    disable_only.observed.requires_disabled = true;
-    disable_only.tilt_deg = Some(13.0);
-    let mut ps = ProfileSwitch::new("stairs-v2", "stairs-v2");
-    ps.request(&req, now);
-    ps.step(&mut disable_only, now, true);
-    assert_eq!(ps.status().reason, "profile_switch_slope_exceeded");
-    assert!(!ps.holds_motion());
-    assert!(disable_only.calls.is_empty());
-
-    // Boundary 12.0 deg allows grounded switch to proceed.
-    let mut flat = MockProfileRobot::new();
-    flat.tilt_deg = Some(12.0);
-    let mut ps = ProfileSwitch::new("stairs-v2", "stairs-v2");
-    ps.request(&req, now);
-    ps.step(&mut flat, now, true);
-    assert_eq!(flat.calls, vec!["stop", "sit"]);
-    assert!(ps.holds_motion());
-
-    // Non-grounding/non-disabling switch proceeds on steep slope or missing tilt.
-    for hot_tilt in [Some(20.0), None] {
-        let mut hot_swap = MockProfileRobot::new();
-        hot_swap.observed.requires_grounded = false;
-        hot_swap.observed.requires_disabled = false;
-        hot_swap.tilt_deg = hot_tilt;
-        let mut ps = ProfileSwitch::new("stairs-v2", "stairs-v2");
-        ps.request(&req, now);
-        ps.step(&mut hot_swap, now, true);
-        assert_eq!(hot_swap.calls, vec!["stop", "switch"]);
-        ps.request(&req, now + 200 * MS);
-        ps.step(&mut hot_swap, now + 200 * MS, true);
-        assert_eq!(ps.status().phase, "ready");
-        assert!(!ps.holds_motion());
-    }
-}
-
-// Tilt rising (>12 deg) or becoming unknown after Stop aborts before Sit or Disable while
-// preserving the motion_changed safety lock.
-#[test]
-fn profile_switch_mid_tilt() {
-    let req = ProfileRequest {
-        task_id: "mid-1".to_string(),
-        requirement: "stairs_up".to_string(),
-    };
-    let now = 10 * SEC;
-
-    // 1) Tilt exceeds 12 deg after Stop while waiting for zero command -> aborts before Sit.
-    let mut robot = MockProfileRobot::new();
-    let mut ps = ProfileSwitch::new("stairs-v2", "stairs-v2");
-    ps.request(&req, now);
-    ps.step(&mut robot, now, false);
-    assert_eq!(robot.calls, vec!["stop"]);
-    assert!(ps.motion_changed);
-    robot.tilt_deg = Some(15.0);
-    ps.request(&req, now + 1100 * MS);
-    ps.step(&mut robot, now + 1100 * MS, true);
-    assert_eq!(ps.stage, ProfileStage::Failed);
-    assert_eq!(ps.status().reason, "profile_switch_slope_exceeded");
-    assert_eq!(robot.calls, vec!["stop"]);
-    assert!(ps.motion_changed && ps.holds_motion() && ps.needs_command());
-
-    // 2) Tilt lost in Ground stage before Sit is sent -> aborts before Sit with lock kept.
-    let mut robot = MockProfileRobot::new();
-    robot.posture = Posture::Transitioning;
-    let mut ps = ProfileSwitch::new("stairs-v2", "stairs-v2");
-    ps.request(&req, now);
-    ps.step(&mut robot, now, true);
-    assert_eq!(ps.stage, ProfileStage::Ground);
-    assert_eq!(robot.calls, vec!["stop"]);
-    robot.posture = Posture::Standing;
-    robot.tilt_deg = None;
-    ps.request(&req, now + 200 * MS);
-    ps.step(&mut robot, now + 200 * MS, true);
-    assert_eq!(ps.stage, ProfileStage::Failed);
-    assert_eq!(ps.status().reason, "profile_switch_tilt_unknown");
-    assert_eq!(robot.calls, vec!["stop"]);
-    assert!(ps.motion_changed && ps.holds_motion());
-
-    // 3) Tilt exceeds 12 deg or disappears after Sit -> aborts before Disable (motor_power(false)).
-    for (tilt, expected_reason) in [
-        (Some(14.0), "profile_switch_slope_exceeded"),
-        (None, "profile_switch_tilt_unknown"),
-    ] {
-        let mut robot = MockProfileRobot::new();
-        let mut ps = ProfileSwitch::new("stairs-v2", "stairs-v2");
-        ps.request(&req, now);
-        ps.step(&mut robot, now, true);
-        assert_eq!(robot.calls, vec!["stop", "sit"]);
-        robot.set_grounded();
-        robot.tilt_deg = tilt;
-        ps.request(&req, now + 200 * MS);
-        ps.step(&mut robot, now + 200 * MS, true);
-        assert_eq!(ps.stage, ProfileStage::Failed);
-        assert_eq!(ps.status().reason, expected_reason);
-        assert_eq!(robot.calls, vec!["stop", "sit"]);
-        assert!(ps.motion_changed && ps.holds_motion() && ps.needs_command());
-    }
-}
-
-// Mid-switch replacement during an active mutated stage must be rejected so motion_changed
-// stays locked and a subsequent IMU loss aborts before Disable.
-#[test]
-fn profile_switch_no_mid_replace() {
-    let mut robot = MockProfileRobot::new();
-    let mut ps = ProfileSwitch::new("stairs-v2", "stairs-v2");
-    let mut now = 10 * SEC;
-    let req_a = ProfileRequest {
-        task_id: "task-a".to_string(),
-        requirement: "stairs_up".to_string(),
-    };
-    let req_b = ProfileRequest {
-        task_id: "task-b".to_string(),
-        requirement: "stairs_up".to_string(),
-    };
-    let req_restore = ProfileRequest {
-        task_id: "task-a".to_string(),
-        requirement: "restore".to_string(),
-    };
-
-    // Task A enters Ground and mutates motion state (stop + sit).
-    ps.request(&req_a, now);
-    ps.step(&mut robot, now, true);
-    assert_eq!(ps.stage, ProfileStage::Ground);
-    assert_eq!(robot.calls, vec!["stop", "sit"]);
-    assert!(ps.motion_changed && ps.holds_motion());
-
-    // Competing requests (different task or different requirement) are ignored mid-switch.
-    now += 100 * MS;
-    ps.request(&req_b, now);
-    ps.request(&req_restore, now);
-    assert_eq!(ps.status().task_id, "task-a");
-    assert_eq!(ps.status().requirement, "stairs_up");
-    assert_eq!(ps.stage, ProfileStage::Ground);
-    assert!(ps.motion_changed && ps.holds_motion());
-    assert_eq!(ps.last_request_ns, 10 * SEC);
-
-    // Same-request heartbeat still advances Task A; IMU loss aborts before Disable with lock intact.
-    robot.set_grounded();
-    robot.tilt_deg = None;
-    now += 100 * MS;
-    ps.request(&req_a, now);
-    ps.step(&mut robot, now, true);
-    assert_eq!(ps.stage, ProfileStage::Failed);
-    assert_eq!(ps.status().reason, "profile_switch_tilt_unknown");
-    assert_eq!(robot.calls, vec!["stop", "sit"]);
-    assert!(ps.motion_changed && ps.holds_motion() && ps.needs_command());
-
-    // Explicit recovery clears the lock so a subsequent request can proceed.
-    ps.reset_blocked();
-    assert!(!ps.holds_motion());
-    robot.tilt_deg = Some(0.0);
-    now += 200 * MS;
-    ps.request(&req_b, now);
-    assert_eq!(ps.status().task_id, "task-b");
-    assert_eq!(ps.stage, ProfileStage::Inspect);
-}
-
 // --- Posture Control Tests ---
 
 struct MockPostureBody {
@@ -731,6 +347,7 @@ struct MockPostureBody {
     enables: u32,
     switches: u32,
     current_profile: String,
+    damp: bool,
 }
 
 impl MockPostureBody {
@@ -747,6 +364,7 @@ impl MockPostureBody {
             enables: 0,
             switches: 0,
             current_profile: "ordinary".to_string(),
+            damp: false,
         }
     }
 }
@@ -757,7 +375,7 @@ impl PostureBody for MockPostureBody {
             stand: true,
             sit: true,
             recover: false,
-            damp: false,
+            damp: self.damp,
             motor_power: true,
             external_control: true,
             control_lease: false,
@@ -897,6 +515,94 @@ fn posture_stand_replay_and_observe() {
     let replay = ctrl.request(&req, &mut body, "", false, false);
     assert!(replay.ack.accepted && !replay.new_request);
     assert_eq!(body.actions, 1);
+}
+
+// Accepted CMD_SWITCH_PROFILE releases posture hold once a fresh standing+enabled
+// state arrives instead of latching hold forever.
+#[test]
+fn posture_profile_switch_releases_hold() {
+    let mut body = MockPostureBody::new();
+    body.fsm = "standing".to_string();
+    let mut ctrl = PostureControl::new();
+    let req = PostureRequest {
+        producer_boot_id: "nav-boot".to_string(),
+        client_id: "sdk".to_string(),
+        request_id: "prof-1".to_string(),
+        action: CMD_SWITCH_PROFILE,
+        phase: 0,
+        profile_name: "stairs".to_string(),
+        external_session_id: String::new(),
+    };
+    let reply = ctrl.request(&req, &mut body, "", false, false);
+    assert!(reply.ack.final_result && reply.ack.accepted);
+    assert_eq!(body.switches, 1);
+    assert!(ctrl.holds_motion());
+
+    let standing_body = BodyState {
+        fresh: true,
+        observed_at_ns: 1100 * MS,
+        posture: Posture::Standing,
+        ..BodyState::default()
+    };
+    let standing_ctrl = ControlState {
+        connected: true,
+        motors_enabled: true,
+        fsm: "standing".to_string(),
+        ..ControlState::default()
+    };
+    ctrl.observe_control(&standing_body, &standing_ctrl);
+    assert!(!ctrl.holds_motion());
+}
+
+// Accepted CMD_DAMP clears posture hold after observing damping/disabled and then
+// physical recovery to standing with motors enabled.
+#[test]
+fn posture_damp_remote_stand_recovers() {
+    let mut body = MockPostureBody::new();
+    body.damp = true;
+    let mut ctrl = PostureControl::new();
+    let req = PostureRequest {
+        producer_boot_id: "nav-boot".to_string(),
+        client_id: "sdk".to_string(),
+        request_id: "damp-1".to_string(),
+        action: CMD_DAMP,
+        phase: 0,
+        profile_name: String::new(),
+        external_session_id: String::new(),
+    };
+    let reply = ctrl.request(&req, &mut body, "", false, false);
+    assert!(reply.ack.final_result && reply.ack.accepted);
+    assert!(ctrl.holds_motion());
+
+    let damped_body = BodyState {
+        fresh: true,
+        observed_at_ns: 1050 * MS,
+        posture: Posture::Damping,
+        ..BodyState::default()
+    };
+    let damped_ctrl = ControlState {
+        connected: true,
+        motors_enabled: false,
+        fsm: "damping".to_string(),
+        ..ControlState::default()
+    };
+    ctrl.observe_control(&damped_body, &damped_ctrl);
+    assert!(ctrl.holds_motion() && ctrl.saw_non_standing);
+
+    let standing_body = BodyState {
+        fresh: true,
+        observed_at_ns: 1200 * MS,
+        posture: Posture::Standing,
+        ..BodyState::default()
+    };
+    let standing_ctrl = ControlState {
+        connected: true,
+        motors_enabled: true,
+        fsm: "standing".to_string(),
+        ..ControlState::default()
+    };
+    ctrl.observe_control(&standing_body, &standing_ctrl);
+    assert!(!ctrl.holds_motion());
 }
 
 // --- Status Formatting & Telemetry Tests ---

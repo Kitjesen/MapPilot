@@ -15,6 +15,7 @@ struct UnobsRun {
     run_m: f64,
     driven_m: f64,
     steps: u8,
+    stair_verified: bool,
 }
 
 impl UnobsRun {
@@ -26,25 +27,71 @@ impl UnobsRun {
     }
 
     #[inline(always)]
-    fn update(&mut self, unobs: bool, step_xy: f64, u: [f64; 3], bridge_cap: f64) -> bool {
+    fn stair_cap(base_cap: f64) -> f64 {
+        (base_cap + 0.20).min(0.60)
+    }
+
+    #[inline(always)]
+    fn update_stair(
+        &mut self,
+        unobs: bool,
+        step_xy: f64,
+        u: [f64; 3],
+        bridge_cap: f64,
+        stair_verified: bool,
+    ) -> bool {
         if !unobs {
             *self = Self::default();
             return false;
         }
         self.run_m += step_xy;
         self.steps = self.steps.saturating_add(1);
+        self.stair_verified = stair_verified;
         if u[0] * u[0] + u[1] * u[1] > 1e-4 {
             self.driven_m += step_xy;
         }
-        self.run_m > bridge_cap
+        let cap = if stair_verified {
+            Self::stair_cap(bridge_cap)
+        } else {
+            bridge_cap
+        };
+        self.run_m > cap
     }
 
-    /// Reject trajectories that actively drive into an ungrounded void without re-grounding.
+    /// Reject trajectories that actively drive into an ungrounded void without re-grounding;
+    /// allow short occluded shadows only when a verified rising tread sits directly ahead.
     #[inline(always)]
-    fn ungrounded_end(self) -> bool {
+    fn ungrounded_end(self, bridge_cap: f64) -> bool {
+        if self.stair_verified && self.run_m <= Self::stair_cap(bridge_cap) {
+            return false;
+        }
         self.driven_m > 0.0
             && (self.steps >= UNOBS_TAIL_STEPS || self.driven_m > UNOBS_TAIL_DRIVEN_M)
     }
+}
+
+#[inline(always)]
+fn unobs_stair_verified(
+    ctx: &RolloutCtx<'_>,
+    pos: [f64; 3],
+    yaw: f64,
+    pitch_sin: f64,
+    u: [f64; 3],
+    bridge_cap: f64,
+) -> bool {
+    if ctx.in_stair_regime || ctx.on_stair_now {
+        return true;
+    }
+    u[0] > 0.0
+        && ctx
+            .grid
+            .rising_tread_ahead(
+                pos,
+                yaw,
+                pitch_sin.clamp(-0.78, 0.78).asin(),
+                UnobsRun::stair_cap(bridge_cap),
+            )
+            .is_some()
 }
 
 #[inline(always)]
@@ -141,8 +188,6 @@ impl RolloutEval {
         Self {
             feasible: false,
             cost: INFEASIBLE_COST,
-            esdf_soft_cost: 0.0,
-            cvar_cost: 0.0,
             unobs_cost: 0.0,
             pruned_by_cost: false,
             end_s,
@@ -437,7 +482,7 @@ fn rect_guard_blocked(
     false
 }
 
-/// Precomputed branchless deadband-ramp + FDC-MPPI disturbance gain & lateral slip bias.
+/// Precomputed branchless actuator deadband-ramp model.
 #[derive(Clone, Copy)]
 struct ActuatorFast {
     vx_lo: f64,
@@ -446,15 +491,12 @@ struct ActuatorFast {
     vy_inv: f64,
     wz_lo: f64,
     wz_inv: f64,
-    vx_gain: f64,
     vy_gain: f64,
-    wz_gain: f64,
-    vy_bias: f64,
 }
 
 impl ActuatorFast {
     #[inline(always)]
-    fn from_model(m: ActuatorModel, disturb_gain: [f64; 3], disturb_bias_y: f64) -> Self {
+    fn from_model(m: ActuatorModel) -> Self {
         let ramp = |db: f64| -> (f64, f64) {
             if !db.is_finite() || db <= 1e-9 {
                 (-1.0, 1.0)
@@ -466,12 +508,8 @@ impl ActuatorFast {
         let (vx_lo, vx_inv) = ramp(m.vx_deadband);
         let (vy_lo, vy_inv) = ramp(m.vy_deadband);
         let (wz_lo, wz_inv) = ramp(m.wz_deadband);
-        let gx = finite_clamp(disturb_gain[0], 0.25, 1.5, 1.0);
-        let gy_base = if m.vy_gain.is_finite() { m.vy_gain.max(0.0) } else { 0.0 };
-        let gy = gy_base * finite_clamp(disturb_gain[1], 0.5, 1.5, 1.0);
-        let gw = finite_clamp(disturb_gain[2], 0.5, 1.5, 1.0);
-        let by = finite_clamp(disturb_bias_y, -0.38, 0.38, 0.0);
-        Self { vx_lo, vx_inv, vy_lo, vy_inv, wz_lo, wz_inv, vx_gain: gx, vy_gain: gy, wz_gain: gw, vy_bias: by }
+        let vy_gain = if m.vy_gain.is_finite() { m.vy_gain.max(0.0) } else { 0.0 };
+        Self { vx_lo, vx_inv, vy_lo, vy_inv, wz_lo, wz_inv, vy_gain }
     }
 
     #[inline(always)]
@@ -483,11 +521,7 @@ impl ActuatorFast {
         let uw = ((cmd[2].abs() - self.wz_lo) * self.wz_inv).clamp(0.0, 1.0);
         let wz_g = uw * uw * (3.0 - 2.0 * uw);
         let eff_wz_g = wz_g + vx_g.max(vy_g) * (1.0 - wz_g);
-        [
-            cmd[0] * vx_g * self.vx_gain,
-            cmd[1] * vy_g * self.vy_gain + self.vy_bias,
-            cmd[2] * eff_wz_g * self.wz_gain,
-        ]
+        [cmd[0] * vx_g, cmd[1] * vy_g * self.vy_gain, cmd[2] * eff_wz_g]
     }
 }
 
@@ -664,8 +698,6 @@ fn stage_cost_common<const FLAT: bool, const HAS_PREDS: bool, const REVERSE_ALLO
     ry_loc: f32,
     cy: f64,
     sy: f64,
-    tc: f64,
-    ts: f64,
     pitch_sin: f64,
     clr: f64,
     speed_sq: f64,
@@ -677,23 +709,17 @@ fn stage_cost_common<const FLAT: bool, const HAS_PREDS: bool, const REVERSE_ALLO
     align_turn_dir: i8,
     dyn_turn_dir: i8,
     risk_top: &mut [f64; 3],
-    soft_cost: &mut f64,
     cost: &mut f64,
 ) {
     let mut c = *cost;
-    let mut sc = *soft_cost;
     if clr < ctx.eff_esdf_margin {
         let pen = (ctx.eff_esdf_margin - clr) * ctx.inv_margin;
-        let s1 = 6.5 * pen * pen * DT;
-        sc += s1;
-        c += ctx.esdf_soft_scale * s1;
+        c += ctx.esdf_soft_scale * 6.5 * pen * pen * DT;
         if clr < ctx.crit_margin {
             let cpen = (ctx.crit_margin - clr) * ctx.inv_crit;
             let r_crit = cpen * cpen;
             push_top3(risk_top, r_crit);
-            let s2 = 22.0 * r_crit * DT;
-            sc += s2;
-            c += ctx.esdf_soft_scale * s2;
+            c += ctx.esdf_soft_scale * 22.0 * r_crit * DT;
         }
     }
     let prox_w = if HAS_PREDS { 6.5 } else { 12.0 };
@@ -708,9 +734,7 @@ fn stage_cost_common<const FLAT: bool, const HAS_PREDS: bool, const REVERSE_ALLO
             let d_stop_clear = d_stop_esdf - ctx.cyl_rad;
             if d_stop_clear < 0.08 && (d_stop_clear <= 0.02 || d_stop_clear < clr - 0.03) {
                 let bpen = (0.08 - d_stop_clear) * (1.0 / 0.16);
-                let s3 = 18.0 * bpen * bpen * DT;
-                sc += s3;
-                c += ctx.esdf_soft_scale * s3;
+                c += ctx.esdf_soft_scale * 18.0 * bpen * bpen * DT;
             }
         }
         if clr < PROX_DIST {
@@ -727,7 +751,6 @@ fn stage_cost_common<const FLAT: bool, const HAS_PREDS: bool, const REVERSE_ALLO
             c += prox_w * excess * excess * DT;
         }
     }
-    *soft_cost = sc;
 
     let rev_yield = REVERSE_ALLOWED && ctx.reverse_yield;
     let eff_cross_w = if rev_yield {
@@ -745,29 +768,12 @@ fn stage_cost_common<const FLAT: bool, const HAS_PREDS: bool, const REVERSE_ALLO
 
     let yaw_w = if rev_yield && HAS_PREDS {
         0.4
-    } else if ctx.traction_stall > 0.20 {
-        1.0
-    } else if !FLAT && ctx.on_stair_now {
-        3.2
-    } else if !FLAT && ctx.in_stair_regime {
+    } else if !FLAT && (ctx.on_stair_now || ctx.in_stair_regime) {
         3.2
     } else {
         2.2
     };
-    let cos_yaw_cost = if ctx.camber_crab_sin != 0.0 {
-        let tc_c = tc * ctx.camber_crab_cos - ts * ctx.camber_crab_sin;
-        let ts_c = ts * ctx.camber_crab_cos + tc * ctx.camber_crab_sin;
-        (cy * tc_c + sy * ts_c).clamp(-1.0, 1.0)
-    } else {
-        cos_yaw_diff
-    };
-    c += yaw_w * (1.0 - cos_yaw_cost) * DT;
-    if ctx.traction_stall > 0.0 && u[0] > 0.08 && cos_yaw_diff > 0.95 {
-        // Penalize straight-up push along a traction-stalled fall line so oblique switchback
-        // angles (18..38 deg off-axis, cos <= 0.95) win when lateral room exists.
-        let align_frac = ((cos_yaw_diff - 0.95) * (1.0 / 0.05)).clamp(0.0, 1.0);
-        c += 28.0 * ctx.traction_stall * align_frac * u[0] * DT;
-    }
+    c += yaw_w * (1.0 - cos_yaw_diff) * DT;
     if !HAS_PREDS && !ctx.ref_blocked_ahead && cos_yaw_diff < COS_MISALIGN_THR && u[0] > 0.01 {
         let excess = cos_yaw_diff.acos() - 1.02;
         c += 18.0 * excess * u[0] * DT;
@@ -779,8 +785,7 @@ fn stage_cost_common<const FLAT: bool, const HAS_PREDS: bool, const REVERSE_ALLO
     } else {
         0.45
     };
-    let vy_dev = u[1] - ctx.camber_vy_ff;
-    c += effort_scale * (3.5 * (vy_dev * vy_dev) + wz_effort_w * (u[2] * u[2])) * DT;
+    c += effort_scale * (3.5 * (u[1] * u[1]) + wz_effort_w * (u[2] * u[2])) * DT;
     let dvx = u[0] - prev_u[0];
     let dvy = u[1] - prev_u[1];
     let dwz = u[2] - prev_u[2];
@@ -788,11 +793,7 @@ fn stage_cost_common<const FLAT: bool, const HAS_PREDS: bool, const REVERSE_ALLO
         0.40
     } else if HAS_PREDS {
         if t == 0 { 0.85 } else { 0.45 }
-    } else if ctx.ref_blocked_ahead
-        || aligning
-        || ctx.traction_stall > 0.20
-        || ctx.camber_crab_sin != 0.0
-    {
+    } else if ctx.ref_blocked_ahead || aligning {
         if t == 0 { 1.15 } else { 0.65 }
     } else if t == 0 {
         2.8
@@ -875,7 +876,6 @@ fn pruned_by_bound(
 fn terminal_normal_eval(
     ctx: &RolloutCtx<'_>,
     stage_cost: f64,
-    esdf_soft_cost: f64,
     unobs_cost: f64,
     x: f64,
     y: f64,
@@ -904,11 +904,6 @@ fn terminal_normal_eval(
     }
     let (ty_sin, ty_cos) = if ctx.align_terminal_yaw && d_goal_end <= 0.5 * ctx.acc_rad {
         ctx.goal_yaw_sc.unwrap_or((last_ts, last_tc))
-    } else if ctx.camber_crab_sin != 0.0 {
-        (
-            last_ts * ctx.camber_crab_cos + last_tc * ctx.camber_crab_sin,
-            last_tc * ctx.camber_crab_cos - last_ts * ctx.camber_crab_sin,
-        )
     } else {
         (last_ts, last_tc)
     };
@@ -932,8 +927,6 @@ fn terminal_normal_eval(
     RolloutEval {
         feasible: true,
         cost: c,
-        esdf_soft_cost,
-        cvar_cost,
         unobs_cost,
         pruned_by_cost: false,
         end_s: last_s,
@@ -950,9 +943,6 @@ impl Mppi3dController {
         self.feasible[idx] = eval.feasible;
         self.costs[idx] = eval.cost;
         self.lateral_bias[idx] = eval.lateral_bias;
-        if idx < K_MAX_SEEDS {
-            self.seed_evals[idx] = eval;
-        }
         best.record(idx, eval);
     }
 
@@ -977,7 +967,6 @@ impl Mppi3dController {
         let ray_scale = (0.75 * inv_h).clamp(0.4, 1.0);
         let age_hard_pad = (pred_age.max(0.0) * 0.22).min(0.06);
         let age_pad = (pred_age.max(0.0) * 0.20).min(0.10);
-        let cp_pad = finite_clamp(grid.conformal_pad_m, 0.0, 0.30, 0.0);
         let loc_pad = finite_clamp(loc_uncertainty_m, 0.0, 0.25, 0.0);
         let fx0 = start_pos[0] + cyl_off * start_cy;
         let fy0 = start_pos[1] + cyl_off * start_sy;
@@ -990,9 +979,9 @@ impl Mppi3dController {
             let pdy = pred.end_y - pred.start_y;
             let plen_sq = pdx * pdx + pdy * pdy;
             let hard_r = pred.radius + age_hard_pad;
-            let dyn_buf = hard_r + 0.42 + age_pad + cp_pad + loc_pad;
+            let dyn_buf = hard_r + 0.42 + age_pad + loc_pad;
             let stop_r = hard_r + 0.10;
-            let tube_r = hard_r + 0.10 + 0.5 * age_pad + 0.85 * cp_pad + 0.75 * loc_pad;
+            let tube_r = hard_r + 0.10 + 0.5 * age_pad + 0.75 * loc_pad;
             let (has_tube, rdx, rdy, inv_rlen_sq, rlen, inv_rlen) = if plen_sq > 0.04 {
                 let rdx = pdx * ray_scale;
                 let rdy = pdy * ray_scale;
@@ -1025,10 +1014,10 @@ impl Mppi3dController {
             let dyn_span = (dyn_buf - hard_r).max(0.05);
             let dyn_w = (22.0 * (dyn_span / 0.42) * (dyn_span / 0.42)).min(30.0);
             slot.dyn_soft_scale = dyn_w / (dyn_span * dyn_span);
-            let near_span = 0.08 + 0.5 * age_pad + 0.55 * cp_pad;
+            let near_span = 0.08 + 0.5 * age_pad;
             slot.near_r = hard_r + near_span;
             slot.inv_near_span = 1.0 / near_span;
-            slot.near_weight = 60.0 + 48.0 * (cp_pad / 0.20).clamp(0.0, 1.0);
+            slot.near_weight = 60.0;
             slot.stop_r = stop_r;
             slot.stop_r_sq = stop_r * stop_r;
             slot.tube_r = tube_r;
@@ -1080,37 +1069,6 @@ impl Mppi3dController {
         }
     }
 
-    pub(super) fn eval_range_cbf(
-        &mut self,
-        range: std::ops::Range<usize>,
-        max_projected: usize,
-        ctx: &RolloutCtx<'_>,
-        prune_margin: f64,
-        best: &mut EvalBest,
-    ) {
-        let base_k = range.start;
-        let proj_end = (base_k + max_projected).min(range.end);
-        for k in base_k..proj_end {
-            // BR-MPPI multi-rate barrier schedule on a bounded fine subset.
-            let cbf_rate = if ((k - base_k) & 1) == 0 { 2.6 } else { 4.2 };
-            let mut proj_seq = self.candidates[k];
-            let eval = self.evaluate_rollout_impl::<true, false, false, false, true>(
-                &self.candidates[k],
-                Some(&mut proj_seq),
-                cbf_rate,
-                ctx,
-                best.cutoff(prune_margin),
-            );
-            if eval.feasible {
-                self.candidates[k] = proj_seq;
-            }
-            self.record_eval(k, eval, best);
-        }
-        if proj_end < range.end {
-            self.eval_range_spec::<true, false, false>(proj_end..range.end, ctx, prune_margin, best);
-        }
-    }
-
     pub(super) fn eval_range_spec<const FLAT_FAST: bool, const HAS_PREDS: bool, const RELAXED_DYN: bool>(
         &mut self,
         range: std::ops::Range<usize>,
@@ -1156,10 +1114,8 @@ impl Mppi3dController {
             }
         }
         for idx in k..end {
-            let eval = self.evaluate_rollout_impl::<FLAT_FAST, HAS_PREDS, false, RELAXED_DYN, false>(
+            let eval = self.evaluate_rollout_impl::<FLAT_FAST, HAS_PREDS, false, RELAXED_DYN>(
                 &self.candidates[idx],
-                None,
-                0.0,
                 ctx,
                 best.cutoff(prune_margin),
             );
@@ -1198,7 +1154,7 @@ impl Mppi3dController {
     ) -> [RolloutEval; 4] {
         let fp_opt = ctx.flat_plane;
         let focc_opt = if FLAT { ctx.flat_occ_plane } else { None };
-        let act = ActuatorFast::from_model(ctx.actuator, ctx.disturb_gain, ctx.disturb_bias_y);
+        let act = ActuatorFast::from_model(ctx.actuator);
         let lag_alpha = ctx.actuator.lag_alpha(DT);
         let cached_preds = &self.pred_cache[..self.pred_cache_len];
         let start_x = ctx.start_pos[0];
@@ -1232,7 +1188,6 @@ impl Mppi3dController {
         let mut ex_u = [ctx.init_exec_u; 4];
         let mut prev_u = [[self.last_cmd.vx, self.last_cmd.vy, self.last_cmd.wz]; 4];
         let mut cost = [0.0_f64; 4];
-        let mut soft_cost = [0.0_f64; 4];
         let mut unobs_cost = [0.0_f64; 4];
         let mut unobs_run = [UnobsRun::default(); 4];
         let mut pruned = [false; 4];
@@ -1286,7 +1241,7 @@ impl Mppi3dController {
                     u[0]
                 };
                 let tgt = if !FLAT && ctx.in_stair_regime {
-                    [act_vx * act.vx_gain, u[1] * act.vy_gain + act.vy_bias, u[2] * act.wz_gain]
+                    [act_vx, u[1] * act.vy_gain, u[2]]
                 } else {
                     act.effective_twist([act_vx, u[1], u[2]])
                 };
@@ -1525,18 +1480,29 @@ impl Mppi3dController {
                 };
                 if blocked_occ
                     || rect_guard_blocked(
-                        fp_opt, ctx.esdf, ctx, t,
+                        if lane_flat[l] { fp_opt } else { None }, ctx.esdf, ctx, t,
                         [x[l], y[l], z[l]], [prev_x[l], prev_y[l], prev_z[l]],
                         rx_loc[l], ry_loc[l], cy[l], sy[l], mc[l], ms[l],
                         pitch_sin[l], step_esdf[l], speed_sq[l], ex_u[l][2].abs(),
                     )
-                    || (has_full_body
-                        && unobs_run[l].update(
+                    || (has_full_body && {
+                        let stair_ok = step_unobs[l]
+                            && unobs_stair_verified(
+                                ctx,
+                                [x[l], y[l], z[l]],
+                                yaw[l],
+                                pitch_sin[l],
+                                seqs[l][t],
+                                unobs_bridge_m,
+                            );
+                        unobs_run[l].update_stair(
                             step_unobs[l],
                             (x[l] - prev_x[l]).hypot(y[l] - prev_y[l]),
                             seqs[l][t],
                             unobs_bridge_m,
-                        ))
+                            stair_ok,
+                        )
+                    })
                 {
                     alive[l] = false;
                     alive_count -= 1;
@@ -1679,9 +1645,9 @@ impl Mppi3dController {
                 }
                 stage_cost_common::<FLAT, HAS_PREDS, false>(
                     ctx, t, u, prev_u[l], x[l], y[l], z[l], rx_loc[l], ry_loc[l],
-                    cy[l], sy[l], tc, ts, pitch_sin[l], clr, speed_sq[l], cross_sq[l], signed_cross[l],
+                    cy[l], sy[l], pitch_sin[l], clr, speed_sq[l], cross_sq[l], signed_cross[l],
                     cos_yaw_diff, self.aligning_heading, self.detour_side, self.align_turn_dir,
-                    dyn_turn_dir, &mut risk_top[l], &mut soft_cost[l], &mut cost[l],
+                    dyn_turn_dir, &mut risk_top[l], &mut cost[l],
                 );
                 if step_unobs[l] {
                     let uc = unobs_step_cost(
@@ -1706,7 +1672,7 @@ impl Mppi3dController {
 
         let mut out = [RolloutEval::infeasible(ctx.start_s); 4];
         for l in 0..4 {
-            if alive[l] && has_full_body && unobs_run[l].ungrounded_end() {
+            if alive[l] && has_full_body && unobs_run[l].ungrounded_end(unobs_bridge_m) {
                 alive[l] = false;
             }
             if !alive[l] {
@@ -1714,7 +1680,7 @@ impl Mppi3dController {
                 out[l].pruned_by_cost = pruned[l];
             } else {
                 out[l] = terminal_normal_eval(
-                    ctx, cost[l], soft_cost[l], unobs_cost[l], x[l], y[l], cy[l], sy[l],
+                    ctx, cost[l], unobs_cost[l], x[l], y[l], cy[l], sy[l],
                     last_s[l], last_tc[l], last_ts[l],
                     min_clr[l], lat_sum[l], risk_top[l], false,
                 );
@@ -1732,14 +1698,14 @@ impl Mppi3dController {
         relaxed_dyn: bool,
     ) -> RolloutEval {
         match (has_preds, relaxed_dyn) {
-            (false, _) => self.evaluate_rollout_impl::<false, false, true, false, false>(
-                seq, None, 0.0, ctx, INFEASIBLE_COST,
+            (false, _) => self.evaluate_rollout_impl::<false, false, true, false>(
+                seq, ctx, INFEASIBLE_COST,
             ),
-            (true, false) => self.evaluate_rollout_impl::<false, true, true, false, false>(
-                seq, None, 0.0, ctx, INFEASIBLE_COST,
+            (true, false) => self.evaluate_rollout_impl::<false, true, true, false>(
+                seq, ctx, INFEASIBLE_COST,
             ),
-            (true, true) => self.evaluate_rollout_impl::<false, true, true, true, false>(
-                seq, None, 0.0, ctx, INFEASIBLE_COST,
+            (true, true) => self.evaluate_rollout_impl::<false, true, true, true>(
+                seq, ctx, INFEASIBLE_COST,
             ),
         }
     }
@@ -1750,12 +1716,9 @@ impl Mppi3dController {
         const HAS_PREDS: bool,
         const EXACT_OCC: bool,
         const RELAXED_DYN: bool,
-        const CBF_PROJECT: bool,
     >(
         &self,
         seq: &[[f64; 3]; HORIZON_STEPS],
-        mut seq_out: Option<&mut [[f64; 3]; HORIZON_STEPS]>,
-        cbf_rate: f64,
         ctx: &RolloutCtx<'_>,
         cost_cutoff: f64,
     ) -> RolloutEval {
@@ -1768,7 +1731,6 @@ impl Mppi3dController {
         let mut hint = 0usize;
 
         let mut cost = 0.0;
-        let mut esdf_soft_cost = 0.0;
         let mut unobs_cost = 0.0;
         let mut unobs_run = UnobsRun::default();
         let mut max_relaxed_pen = 0.0_f64;
@@ -1779,7 +1741,7 @@ impl Mppi3dController {
         let mut prev_u = [self.last_cmd.vx, self.last_cmd.vy, self.last_cmd.wz];
         let mut exec_u = ctx.init_exec_u;
 
-        let act = ActuatorFast::from_model(ctx.actuator, ctx.disturb_gain, ctx.disturb_bias_y);
+        let act = ActuatorFast::from_model(ctx.actuator);
         let lag_alpha = ctx.actuator.lag_alpha(DT);
         let dyn_turn_dir = if ctx.threat_hits_pos { 0 } else { self.dyn_turn_dir };
         let mut brake_pos = [[ctx.start_pos[0], ctx.start_pos[1]]; 2];
@@ -1830,48 +1792,15 @@ impl Mppi3dController {
         let mut pitch_sin = 0.0_f64;
         let inv_target_w = 1.0 / if ctx.ref_blocked_ahead { 3.5 } else { 6.5 };
 
-        let mut cur_esdf_grad = if CBF_PROJECT {
-            fp_opt.unwrap().twin_cylinder_and_grad_local(
-                0.0, 0.0, (ctx.cyl_off * cy) as f32, (ctx.cyl_off * sy) as f32,
-            )
-        } else {
-            (0.0_f32, 0.0_f32, 0.0_f32)
-        };
-        let cbf_shell_f32 = (ctx.cyl_rad + 0.22) as f32;
-
-        for (t, &u_raw) in seq.iter().enumerate() {
-            let [mut vx, mut vy, wz] = u_raw;
-            // BR-MPPI closed-form barrier-rate translational projection along outward ESDF gradient.
-            if CBF_PROJECT && cur_esdf_grad.0 < cbf_shell_f32 {
-                let gn2 = cur_esdf_grad.1 * cur_esdf_grad.1 + cur_esdf_grad.2 * cur_esdf_grad.2;
-                if gn2 > 1e-4 {
-                    let inv_gn = 1.0 / (gn2 as f64).sqrt();
-                    let (nx, ny) = ((cur_esdf_grad.1 as f64) * inv_gn, (cur_esdf_grad.2 as f64) * inv_gn);
-                    let h = ((cur_esdf_grad.0 as f64) - ctx.cyl_rad - 0.065).max(0.0);
-                    let (wx, wy) = (vx * cy - vy * sy, vx * sy + vy * cy);
-                    let v_n = wx * nx + wy * ny;
-                    let v_n_min = -cbf_rate * h;
-                    if v_n < v_n_min {
-                        let dv = (v_n_min - v_n).min(0.55);
-                        let (wx_p, wy_p) = (wx + dv * nx, wy + dv * ny);
-                        vx = (wx_p * cy + wy_p * sy).clamp(0.0, ctx.v_max);
-                        vy = (-wx_p * sy + wy_p * cy).clamp(-ctx.vy_max, ctx.vy_max);
-                    }
-                }
-            }
-            let u = [vx, vy, wz];
-            if CBF_PROJECT {
-                if let Some(out) = seq_out.as_deref_mut() {
-                    out[t] = u;
-                }
-            }
+        for (t, &u) in seq.iter().enumerate() {
+            let [vx, vy, wz] = u;
             let act_vx = if HAS_PREDS && t == 0 && ctx.delay_frac > 0.0 && ctx.inflight_u[0] > vx + 0.10 {
                 ctx.delay_frac * ctx.inflight_u[0] + (1.0 - ctx.delay_frac) * vx
             } else {
                 vx
             };
             let target_u = if ctx.in_start_margin || ctx.in_stair_regime {
-                [act_vx * act.vx_gain, vy * act.vy_gain + act.vy_bias, wz * act.wz_gain]
+                [act_vx, vy * act.vy_gain, wz]
             } else {
                 act.effective_twist([act_vx, vy, wz])
             };
@@ -1943,16 +1872,7 @@ impl Mppi3dController {
             // 1. ESDF twin-cylinder screening + exact 3D voxel occupancy + rect guard.
             let stay_on_flat = !has_full_body
                 || ((z - ctx.start_pos[2]).abs() <= 0.04 && pitch_sin.abs() <= 0.04);
-            let step_esdf = if CBF_PROJECT {
-                let fp = fp_opt.unwrap();
-                let d_fast = fp.twin_cylinder_local(rx_loc, ry_loc, ox as f32, oy as f32);
-                cur_esdf_grad = if d_fast < cbf_shell_f32 {
-                    fp.twin_cylinder_and_grad_local(rx_loc, ry_loc, ox as f32, oy as f32)
-                } else {
-                    (d_fast, 0.0, 0.0)
-                };
-                d_fast as f64
-            } else if let Some(fp) = fp_opt.filter(|_| stay_on_flat) {
+            let step_esdf = if let Some(fp) = fp_opt.filter(|_| stay_on_flat) {
                 fp.twin_cylinder_local(rx_loc, ry_loc, ox as f32, oy as f32) as f64
             } else if let Some(zs) = ctx.flat_z_slice.filter(|_| stay_on_flat) {
                 ctx.esdf.twin_cylinder_distance_flat(x, y, ox, oy, zs) as f64
@@ -2076,15 +1996,19 @@ impl Mppi3dController {
                 }
             }
             if rect_guard_blocked(
-                fp_opt, ctx.esdf, ctx, t, [x, y, z], prev_pos,
+                if stay_on_flat { fp_opt } else { None }, ctx.esdf, ctx, t, [x, y, z], prev_pos,
                 rx_loc, ry_loc, cy, sy, mc, ms, pitch_sin, step_esdf, speed_sq, exec_u[2].abs(),
-            ) || (has_full_body
-                && unobs_run.update(
+            ) || (has_full_body && {
+                let stair_ok = step_unobs
+                    && unobs_stair_verified(ctx, [x, y, z], yaw, pitch_sin, u, unobs_bridge_m);
+                unobs_run.update_stair(
                     step_unobs,
                     (x - prev_pos[0]).hypot(y - prev_pos[1]),
                     u,
                     unobs_bridge_m,
-                ))
+                    stair_ok,
+                )
+            })
             {
                 return RolloutEval::infeasible(last_s);
             }
@@ -2256,9 +2180,9 @@ impl Mppi3dController {
             // 3-6. Shared stage critics + lossless branch-and-bound pruning.
             stage_cost_common::<FLAT_FAST, HAS_PREDS, true>(
                 ctx, t, u, prev_u, x, y, z, rx_loc, ry_loc,
-                cy, sy, tc, ts, pitch_sin, clr, speed_sq, cross_sq, signed_cross,
+                cy, sy, pitch_sin, clr, speed_sq, cross_sq, signed_cross,
                 cos_yaw_diff, self.aligning_heading, self.detour_side, self.align_turn_dir,
-                dyn_turn_dir, &mut risk_top, &mut esdf_soft_cost, &mut cost,
+                dyn_turn_dir, &mut risk_top, &mut cost,
             );
             if step_unobs {
                 let uc = unobs_step_cost(
@@ -2279,7 +2203,7 @@ impl Mppi3dController {
             }
         }
 
-        if has_full_body && unobs_run.ungrounded_end() {
+        if has_full_body && unobs_run.ungrounded_end(unobs_bridge_m) {
             return RolloutEval::infeasible(last_s);
         }
         if RELAXED_DYN && max_relaxed_pen > 0.0 {
@@ -2293,7 +2217,7 @@ impl Mppi3dController {
 
         if !ctx.reverse_yield {
             return terminal_normal_eval(
-                ctx, cost, esdf_soft_cost, unobs_cost, x, y, cy, sy, last_s, last_tc, last_ts,
+                ctx, cost, unobs_cost, x, y, cy, sy, last_s, last_tc, last_ts,
                 min_clr, lat_sum, risk_top, escaped_margin,
             );
         }
@@ -2352,8 +2276,6 @@ impl Mppi3dController {
         RolloutEval {
             feasible: true,
             cost,
-            esdf_soft_cost,
-            cvar_cost: 0.0,
             unobs_cost,
             pruned_by_cost: false,
             end_s: last_s,
@@ -2477,4 +2399,37 @@ pub(super) fn savitzky_golay_smooth(
         ];
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unobs_run_stair_vs_void() {
+        let base_cap = 0.384;
+        let stair_cap = UnobsRun::stair_cap(base_cap);
+        assert!((stair_cap - 0.584).abs() < 1e-9);
+
+        // Unverified off-stair void still kills past base_cap and on ungrounded end.
+        let mut off_stair = UnobsRun::default();
+        assert!(!off_stair.update_stair(true, 0.10, [0.4, 0.0, 0.0], base_cap, false));
+        assert!(!off_stair.update_stair(true, 0.10, [0.4, 0.0, 0.0], base_cap, false));
+        assert!(off_stair.ungrounded_end(base_cap));
+        assert!(!off_stair.update_stair(true, 0.15, [0.4, 0.0, 0.0], base_cap, false));
+        assert!(off_stair.update_stair(true, 0.05, [0.4, 0.0, 0.0], base_cap, false));
+
+        // Verified ascending stair shadow survives up to stair_cap and rejects beyond it.
+        let mut on_stair = UnobsRun::default();
+        assert!(!on_stair.update_stair(true, 0.25, [0.4, 0.0, 0.0], base_cap, true));
+        assert!(!on_stair.update_stair(true, 0.25, [0.4, 0.0, 0.0], base_cap, true));
+        assert!(!on_stair.ungrounded_end(base_cap));
+        assert!(on_stair.update_stair(true, 0.10, [0.4, 0.0, 0.0], base_cap, true));
+
+        // Dropping stair verification immediately restores strict ungrounded_end rejection.
+        let mut lost_stair = UnobsRun::default();
+        assert!(!lost_stair.update_stair(true, 0.20, [0.4, 0.0, 0.0], base_cap, true));
+        assert!(!lost_stair.update_stair(true, 0.05, [0.4, 0.0, 0.0], base_cap, false));
+        assert!(lost_stair.ungrounded_end(base_cap));
+    }
 }

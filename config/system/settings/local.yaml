@@ -15,14 +15,14 @@ native_nav:
   local_planner_obstacle_height_max_m: 1.20
   max_obstacle_points: 20000
   local_map_debug_points: 0
-  obstacle_voxel_size_m: 0.05
+  obstacle_voxel_size_m: 0.08
   scan_motion_voxel_size_m: 0.08  # SCAN dynamic observations use their own motion layer.
   live_obstacle_decay_s: 0.45
   live_obstacle_ray_clearing: true
   live_obstacle_ray_clear_max_range_m: 5.0
   live_obstacle_ray_clearing_interval_s: 0.10
   live_obstacle_max_clearing_rays: 512
-  live_obstacle_min_hits: 1
+  live_obstacle_min_hits: 2
 parameters:
   # mapd publishes a complete 3D collision snapshot. Keep one publish window
   # available while the native DDS sample is being serialized.

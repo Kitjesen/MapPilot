@@ -120,43 +120,6 @@ impl DepthFrame {
             inline_intrinsics: None,
         })
     }
-
-    /// Sample valid metric depth (meters) at pixel `(u, v)`, returning `None` for invalid/zero/OOB.
-    pub fn sample_depth_m(&self, u: usize, v: usize, fallback_scale: f64) -> Option<f64> {
-        if u >= self.width as usize || v >= self.height as usize {
-            return None;
-        }
-        let scale = self
-            .inline_intrinsics
-            .filter(|i| i.depth_scale.is_finite() && i.depth_scale > 0.0)
-            .map(|i| i.depth_scale)
-            .unwrap_or(fallback_scale);
-        let d = match self.encoding.as_str() {
-            "16UC1" | "mono16" => {
-                if !scale.is_finite() || scale <= 0.0 {
-                    return None;
-                }
-                let off = v.checked_mul(self.step)?.checked_add(u.checked_mul(2)?)?;
-                if off + 2 > self.data.len() {
-                    return None;
-                }
-                let raw = read_u16_le(&self.data, off);
-                if raw == 0 {
-                    return None;
-                }
-                raw as f64 * scale
-            }
-            "32FC1" => {
-                let off = v.checked_mul(self.step)?.checked_add(u.checked_mul(4)?)?;
-                if off + 4 > self.data.len() {
-                    return None;
-                }
-                read_f32_le(&self.data, off)
-            }
-            _ => return None,
-        };
-        (d.is_finite() && (0.10..=15.0).contains(&d)).then_some(d)
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -297,10 +260,6 @@ impl DepthSupplementFilter {
             last_applied_mono_s: None,
             last_source_stamp_s: None,
         }
-    }
-
-    pub fn enabled(&self) -> bool {
-        self.cfg.enabled
     }
 
     pub fn confirmed_points(&self) -> &[[f64; 3]] {
@@ -625,6 +584,7 @@ impl DepthSupplementFilter {
         self.confirmed_points.clear();
         self.frame_counts.clear();
         self.last_applied_mono_s = None;
+        self.last_source_stamp_s = None;
         self.stats.active_voxels = 0;
         self.stats.confirmed_voxels = 0;
         self.stats.last_mono_s = None;

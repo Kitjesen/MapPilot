@@ -80,17 +80,20 @@ fn now_seconds() -> f64 {
 }
 
 fn now_boottime_ns() -> u64 {
-    #[cfg(target_os = "linux")]
-    if let Ok(raw) = fs::read_to_string("/proc/uptime") {
-        if let Some(tok) = raw.split_whitespace().next() {
-            if let Ok(secs) = tok.parse::<f64>() {
-                if secs.is_finite() && secs > 0.0 {
-                    return (secs * 1_000_000_000.0) as u64;
-                }
-            }
-        }
-    }
-    0
+    static ANCHOR: OnceLock<(u64, Instant)> = OnceLock::new();
+    let &(base_ns, t0) = ANCHOR.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        let base = fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|raw| raw.split_whitespace().next()?.parse::<f64>().ok())
+            .filter(|secs| secs.is_finite() && *secs > 0.0)
+            .map(|secs| (secs * 1_000_000_000.0) as u64)
+            .unwrap_or(0);
+        #[cfg(not(target_os = "linux"))]
+        let base = 0u64;
+        (base, Instant::now())
+    });
+    base_ns.saturating_add(t0.elapsed().as_nanos() as u64)
 }
 
 pub fn runtime_instance_id() -> &'static str {
@@ -1529,8 +1532,8 @@ pub fn load_track_seed(path: &str, map_path: &str) -> Option<Pose3d> {
     })
 }
 
-const GLOBAL_RELOC_COOLDOWN_BASE_S: f64 = 30.0;
-const GLOBAL_RELOC_COOLDOWN_MAX_S: f64 = 120.0;
+const GLOBAL_RELOC_COOLDOWN_BASE_S: f64 = 5.0;
+const GLOBAL_RELOC_COOLDOWN_MAX_S: f64 = 20.0;
 
 #[derive(Clone, Debug)]
 struct MapTrackingState {
@@ -3247,6 +3250,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
             let t = mono_s();
             if let Some(completed) = backend.poll_relocalize_async() {
                 let was_global = std::mem::take(&mut tracking.in_flight_global);
+                out = backend.outputs();
                 if completed.ok {
                     tracking.seed = None;
                     tracking.seed_explicit = false;
@@ -3266,7 +3270,15 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     if was_global {
                         tracking.note_global_failure(t);
                     }
-                    eprintln!("track_against_map: {}", completed.message);
+                    eprintln!(
+                        "track_against_map: {} engine={} fitness={:.4} overlap={:.3} inliers={}/{}",
+                        completed.message,
+                        out.relocalization_engine,
+                        out.relocalization_quality,
+                        out.relocalization_refine_overlap_inlier_ratio,
+                        out.relocalization_refine_inliers,
+                        out.relocalization_refine_evaluated_points,
+                    );
                     if should_discard_track_seed(
                         tracking.seed_explicit,
                         tracking.successes,
@@ -3286,7 +3298,6 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                         );
                     }
                 }
-                out = backend.outputs();
                 if completed.ok && !tracking.path.is_empty() {
                     save_track_seed(
                         &cli.track_against_map_seed_file,
@@ -3337,7 +3348,16 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                             if search == RelocalizationSearch::Global {
                                 tracking.note_global_failure(t);
                             }
-                            eprintln!("track_against_map: {}", start_st.message);
+                            out = backend.outputs();
+                            eprintln!(
+                                "track_against_map: {} engine={} fitness={:.4} overlap={:.3} inliers={}/{}",
+                                start_st.message,
+                                out.relocalization_engine,
+                                out.relocalization_quality,
+                                out.relocalization_refine_overlap_inlier_ratio,
+                                out.relocalization_refine_inliers,
+                                out.relocalization_refine_evaluated_points,
+                            );
                             if should_discard_track_seed(
                                 tracking.seed_explicit,
                                 tracking.successes,
@@ -4110,29 +4130,29 @@ mod tests {
         assert!(tracking.attempt_due(6.1, 5.0));
     }
 
-    // Repeated global BBS3D failures back off exponentially (30s -> 60s -> 120s cap) and reset on success.
+    // Repeated global BBS3D failures back off exponentially (5s -> 10s -> 20s cap) and reset on success.
     #[test]
     fn global_reloc_exponential_cooldown() {
         let mut tracking = MapTrackingState::new(true, "/maps/a/map.pcd".into(), None, "");
         assert!(tracking.global_reloc_allowed(10.0));
 
         tracking.note_global_failure(10.0);
-        assert!(!tracking.global_reloc_allowed(39.9));
-        assert!(tracking.global_reloc_allowed(40.0));
+        assert!(!tracking.global_reloc_allowed(14.9));
+        assert!(tracking.global_reloc_allowed(15.0));
 
-        tracking.note_global_failure(40.0);
-        assert!(!tracking.global_reloc_allowed(99.9));
-        assert!(tracking.global_reloc_allowed(100.0));
+        tracking.note_global_failure(15.0);
+        assert!(!tracking.global_reloc_allowed(24.9));
+        assert!(tracking.global_reloc_allowed(25.0));
 
-        tracking.note_global_failure(100.0);
-        assert!(!tracking.global_reloc_allowed(219.9));
-        assert!(tracking.global_reloc_allowed(220.0));
+        tracking.note_global_failure(25.0);
+        assert!(!tracking.global_reloc_allowed(44.9));
+        assert!(tracking.global_reloc_allowed(45.0));
 
-        tracking.note_global_failure(220.0);
-        assert!(!tracking.global_reloc_allowed(339.9));
-        assert!(tracking.global_reloc_allowed(340.0));
+        tracking.note_global_failure(45.0);
+        assert!(!tracking.global_reloc_allowed(64.9));
+        assert!(tracking.global_reloc_allowed(65.0));
 
         tracking.reset_global_cooldown();
-        assert!(tracking.global_reloc_allowed(221.0));
+        assert!(tracking.global_reloc_allowed(46.0));
     }
 }

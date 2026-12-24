@@ -10,7 +10,7 @@ maps:
   input:
     max_points: 300000
     min_range_m: 0.25
-    max_range_m: 30.0
+    max_range_m: 35.0
     stale_ms: 1000
   occupancy:
     resolution_m: 0.05
@@ -44,7 +44,7 @@ maps:
     string_bytes: 4096
     scene_bytes: 33554432
     voxel_snapshot_points: 200000
-    voxel_snapshot_radius_m: 30.0
+    voxel_snapshot_radius_m: 35.0
     voxels: 500000
     accumulated_cells: 2000000
     accumulated_blocks: 4096
@@ -58,5 +58,10 @@ maps:
     # Empty selects the native prune command with the DUFOMap backend.
     dynamic_filter_command: ""
     dynamic_filter_timeout_s: 300.0
+    # Preserve outdoor buildings/trees up to 30 m off the trajectory and 10 m tall for relocalization
+    # while bounding indoor long-range glass ghost rays.
+    max_xy_m: 30.0
+    z_below_m: 4.0
+    z_above_m: 10.0
     profile: native_dds
     data_source: field

@@ -74,18 +74,6 @@ impl MotionLayer {
             now_s,
             is_persistent_static,
         );
-        // Expire stale conformal inflation once no confirmed moving tracks remain for > 8 s
-        // (stopped/unconfirmed bystanders must not freeze a prior juke spike indefinitely).
-        if !self.cluster_tracks.iter().any(|t| t.confirmed)
-            && self.cp_len > 0
-            && self.last_cp_score_s >= 0.0
-            && now_s.is_finite()
-            && (now_s - self.last_cp_score_s) > 8.0
-        {
-            self.cp_len = 0;
-            self.cp_head = 0;
-            self.cp_quantile_m = 0.0;
-        }
         self.last_volumes_scratch.clear();
         let min_speed = self.config.dynamic_min_speed_mps;
         let max_speed = self.config.dynamic_max_speed_mps;
@@ -217,6 +205,10 @@ impl MotionLayer {
         let tan_opp = tan_dir + 8;
         let wall_len = (support.max_proj[tan_dir] + support.max_proj[tan_opp]).max(0.0);
 
+        // A steady walking pedestrian's flank can dwell 3-5 frames in an un-cleared upper ring,
+        // promoting it to CellState::Static at static_min_frames=3. Require >= 6 frames for
+        // overhead superstructure checks so moving actors do not self-cancel on their own top ring.
+        let superstructure_min_frames = self.config.static_min_frames.saturating_mul(2).max(6);
         let members = &self.cluster_members_scratch[member_start..member_start + member_len];
         let mut adj_pure_static = 0usize;
         let mut adj_static_cell = 0usize;
@@ -261,7 +253,10 @@ impl MotionLayer {
                             y: k.y + dy,
                             z: k.z + dz,
                         }) {
-                            if !c.had_free_obs && c.state == CellState::Static {
+                            if !c.had_free_obs
+                                && c.state == CellState::Static
+                                && c.hit_frames >= superstructure_min_frames
+                            {
                                 wall_above = true;
                                 if dz <= 3 {
                                     near_above = true;
@@ -1065,8 +1060,6 @@ impl MotionLayer {
 
         let mut matched = vec![false; self.cluster_tracks.len()];
         let mut next_tracks = Vec::with_capacity(candidates.len() + self.cluster_tracks.len());
-        let mut new_cp_scores = [0.0_f64; 16];
-        let mut new_cp_count = 0usize;
 
         for mut candidate in candidates {
             let below_min_cells = candidate.member_len < raw_min_cells;
@@ -1313,12 +1306,15 @@ impl MotionLayer {
                     confirmed = false;
                 }
                 // Static-wall / hedge sliding guard: once a cluster's centroid has displaced
-                // completely clear of its confirmation start position (`disp > r + 2*voxel`),
-                // that vacated start footprint must not still be solidly hit in the current scan.
+                // completely clear of its confirmation start position (accounting for single-sided
+                // LiDAR crescent under-reporting of ~0.25 m human radius), that vacated start
+                // footprint must not still be solidly hit in the current scan.
                 if confirmed {
                     if let Some(s) = track.support_history.front() {
                         let disp = (cluster.x - s.cx).hypot(cluster.y - s.cy);
-                        if disp > cluster.radius_xy + 2.0 * self.config.voxel_size_m {
+                        let vacate_dist =
+                            cluster.radius_xy.max(0.25) + 2.0 * self.config.voxel_size_m;
+                        if disp > vacate_dist {
                             let base = make_key_for_inv(
                                 s.cx as f32,
                                 s.cy as f32,
@@ -1400,67 +1396,6 @@ impl MotionLayer {
                     }
                 }
                 track.confirmed = confirmed;
-                track.pred_hist = previous.pred_hist;
-                track.pred_hist_len = previous.pred_hist_len;
-                track.pred_hist_head = previous.pred_hist_head;
-                track.conformal_pad_m = previous.conformal_pad_m;
-                let sensor_dist = if self.last_sensor_origin.valid != 0 {
-                    (cluster.x - self.last_sensor_origin.x)
-                        .hypot(cluster.y - self.last_sensor_origin.y)
-                } else {
-                    2.0
-                };
-                let max_cp_range = (self.config.ray_clear_max_range_m - 0.8).max(2.5);
-                if previous.confirmed
-                    && previous.observations >= 6
-                    && sensor_dist >= 1.2
-                    && sensor_dist <= max_cp_range
-                    && self.cp_max_pad_m > 0.0
-                {
-                    // Cross-track multi-step conformal residual over [0.22, 0.65] s lookback
-                    // (arXiv:2601.02948): perpendicular error to prior velocity is immune to
-                    // longitudinal single-sided LiDAR crescent shift on steady walkers while
-                    // spiking immediately on lateral jukes and sudden cut-ins.
-                    let hist_n = (previous.pred_hist_len as usize).min(CP_TRACK_HIST);
-                    let mut best_dt_err = f64::INFINITY;
-                    let mut best_pred_err = None;
-                    for hi in 0..hist_n {
-                        let (hs, hx, hy, hvx, hvy) = previous.pred_hist[hi];
-                        let dt_h = cur_stamp - hs;
-                        let h_spd = hvx.hypot(hvy);
-                        if (0.22..=0.65).contains(&dt_h)
-                            && h_spd >= self.config.dynamic_min_speed_mps * 0.5
-                        {
-                            let d_target = (dt_h - 0.45).abs();
-                            if d_target < best_dt_err {
-                                best_dt_err = d_target;
-                                let ex = cluster.x - (hx + hvx * dt_h);
-                                let ey = cluster.y - (hy + hvy * dt_h);
-                                let lat_err = (ex * (-hvy) + ey * hvx).abs() / h_spd;
-                                let lon_err = (ex * hvx + ey * hvy).abs() / h_spd;
-                                let eff_err = lat_err.max(0.45 * lon_err);
-                                best_pred_err = Some((eff_err, dt_h));
-                            }
-                        }
-                    }
-                    if let Some((err_m, dt_h)) = best_pred_err {
-                        let quant_floor = (1.60 * self.config.voxel_size_m).max(0.13);
-                        let norm_score = ((err_m - quant_floor).max(0.0)
-                            * (0.50 / dt_h).clamp(0.65, 1.45))
-                        .clamp(0.0, self.cp_max_pad_m);
-                        if new_cp_count < new_cp_scores.len() {
-                            new_cp_scores[new_cp_count] = norm_score;
-                            new_cp_count += 1;
-                        }
-                        let prev_pad = previous.conformal_pad_m;
-                        track.conformal_pad_m = if norm_score > prev_pad {
-                            0.65 * norm_score + 0.35 * prev_pad
-                        } else {
-                            0.85 * prev_pad + 0.15 * norm_score
-                        }
-                        .clamp(0.0, self.cp_max_pad_m);
-                    }
-                }
             } else {
                 if below_min_cells {
                     continue;
@@ -1487,16 +1422,6 @@ impl MotionLayer {
             track.vy = cluster.vy;
             track.vz = cluster.vz;
             track.last_seen_s = cur_stamp;
-            // Record prediction history only once the track is confirmed so
-            // pre-confirmation velocity warmup does not emit false conformal pads.
-            if track.confirmed {
-                let ph_idx = (track.pred_hist_head as usize) % CP_TRACK_HIST;
-                track.pred_hist[ph_idx] = (cur_stamp, cluster.x, cluster.y, cluster.vx, cluster.vy);
-                track.pred_hist_head = ((ph_idx + 1) % CP_TRACK_HIST) as u8;
-                if (track.pred_hist_len as usize) < CP_TRACK_HIST {
-                    track.pred_hist_len += 1;
-                }
-            }
             let mut emitted = *cluster;
             if track.confirmed {
                 emitted.confidence = (0.5 * (emitted.cells as f64)
@@ -1681,9 +1606,6 @@ impl MotionLayer {
             }
         }
 
-        for &sc in &new_cp_scores[..new_cp_count] {
-            self.push_conformal_score(sc, cur_stamp);
-        }
         self.cluster_tracks = next_tracks;
         self.last_dynamic_clusters
             .sort_by(|a, b| b.cells.cmp(&a.cells));

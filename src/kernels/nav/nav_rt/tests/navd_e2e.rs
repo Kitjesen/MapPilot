@@ -1617,11 +1617,13 @@ fn navd_swarm_safety_and_state_e2e() {
     });
     assert!(g_ack.accepted, "goal should be accepted when ready: {g_ack:?}");
 
-    // Publish 1.5m map->odom relocalization jump (<10m).
+    // Publish 1.5m map->odom relocalization jump (<10m): clears stale spatial state and
+    // triggers seamless replanning without cancelling the active goal.
     pub_tf(1.5);
     let mut jump_cancelled = false;
+    let mut st_after_jump = read_status();
     let j_dl = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < j_dl && !jump_cancelled {
+    while Instant::now() < j_dl {
         if let Ok(Some((gs, _))) = goal_status_sub.wait_take(Duration::from_millis(30)) {
             if gs.task_id == "g-jump"
                 && gs.state == enums::NavigationGoalState::CANCELLED
@@ -1630,10 +1632,14 @@ fn navd_swarm_safety_and_state_e2e() {
                 jump_cancelled = true;
             }
         }
+        st_after_jump = read_status();
+        if st_after_jump["local_map_occupied_cells"].as_u64().unwrap_or(99) == 0
+            && st_after_jump["global_path_points"].as_u64().unwrap_or(99) == 0
+        {
+            break;
+        }
     }
-    assert!(jump_cancelled, "expected active goal cancelled on 1.5m TF jump");
-    thread::sleep(Duration::from_millis(160));
-    let st_after_jump = read_status();
+    assert!(!jump_cancelled, "1.5m TF relocalization jump must replan instead of cancelling active goal");
     assert_eq!(
         st_after_jump["local_map_occupied_cells"].as_u64().unwrap_or(99),
         0,

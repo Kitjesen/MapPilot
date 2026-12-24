@@ -104,8 +104,10 @@ def build_session_environment(
     environment.setdefault("MKL_NUM_THREADS", "1")
     environment.setdefault("LINGTU_SLAM_THREADS", "3")
     environment.setdefault("LINGTU_NAV_THREADS", "3")
+    environment.setdefault("LINGTU_MLS_THREADS", "2")
     environment.setdefault("LINGTU_MAP_THREADS", "2")
     environment.setdefault("LINGTU_GATEWAY_THREADS", "1")
+    environment.setdefault("LINGTU_GATEWAY_WORKER_THREADS", "2")
     return dict(sorted(environment.items()))
 
 

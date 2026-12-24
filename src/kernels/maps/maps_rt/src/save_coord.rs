@@ -43,6 +43,9 @@ use crate::store::{
 
 pub const PREVIEW_MAX_POINTS: usize = 150_000;
 pub const DEFAULT_SNAPSHOT_TIMEOUT_MS: u64 = 300_000;
+pub const DEFAULT_SAVE_MAX_XY_M: f32 = 30.0;
+pub const DEFAULT_SAVE_Z_BELOW_M: f32 = 4.0;
+pub const DEFAULT_SAVE_Z_ABOVE_M: f32 = 10.0;
 
 static SAVE_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1245,6 +1248,38 @@ fn run_pgo_stage(
                 loop_count,
             });
         }
+        if backend == Some("online_pgo")
+            && performed
+            && success
+            && !force_reoptimize
+            && !has_explicit_constraints
+        {
+            if manifest_path.exists() {
+                let m = opt_map::read_patch_bundle_manifest(&manifest_path)
+                    .map_err(|c| format!("invalid patch_bundle.manifest: {c}"))?;
+                if !m.complete || m.dropped_count != 0 {
+                    return Err("online PGO snapshot patch bundle is incomplete".into());
+                }
+                if let Some(rep_poses) = rep.get("pose_count").and_then(Value::as_u64) {
+                    if rep_poses as usize != m.patch_count {
+                        return Err(
+                            "online PGO snapshot pose_count does not match patch_bundle.manifest"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            let pose_count = rep.get("pose_count").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let loop_count = rep.get("loop_count").and_then(Value::as_u64).unwrap_or(0) as usize;
+            return Ok(PgoOutcome {
+                source_dir: source_work.to_path_buf(),
+                performed: true,
+                code: "online_graph_snapshot".into(),
+                pose_count,
+                sequential_count: pose_count.saturating_sub(1),
+                loop_count,
+            });
+        }
         if success && performed && code == Some("optimized") && !force_reoptimize && !has_explicit_constraints {
             let pose_count = rep.get("pose_count").and_then(Value::as_u64).unwrap_or(0) as usize;
             return Ok(PgoOutcome::skipped(source_work, "already_optimized", pose_count));
@@ -1514,6 +1549,112 @@ fn write_trajectory_from_poses(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn save_env_f32(name: &str, default: f32) -> f32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+}
+
+/// Drops points outside the XY/Z envelope around spatially decimated poses.
+/// Axes with threshold <= 0.0 are disabled; missing poses or empty results keep input.
+pub(crate) fn prune_points_to_trajectory_envelope(
+    pts: &[LtMapPointXyz],
+    poses_path: &Path,
+    max_xy_m: f32,
+    z_below_m: f32,
+    z_above_m: f32,
+) -> (Vec<LtMapPointXyz>, usize) {
+    let use_xy = max_xy_m > 0.0 && max_xy_m.is_finite();
+    let use_z_lo = z_below_m > 0.0 && z_below_m.is_finite();
+    let use_z_hi = z_above_m > 0.0 && z_above_m.is_finite();
+    if pts.is_empty() || (!use_xy && !use_z_lo && !use_z_hi) {
+        return (pts.to_vec(), 0);
+    }
+    let Ok(keyframes) = read_poses(poses_path) else {
+        return (pts.to_vec(), 0);
+    };
+    if keyframes.is_empty() {
+        return (pts.to_vec(), 0);
+    }
+    let mut anchors: Vec<[f32; 3]> = Vec::with_capacity(keyframes.len());
+    let last_idx = keyframes.len() - 1;
+    for (idx, kf) in keyframes.iter().enumerate() {
+        let p = [kf.pose.x as f32, kf.pose.y as f32, kf.pose.z as f32];
+        let keep = idx == 0
+            || idx == last_idx
+            || anchors.last().is_some_and(|prev| {
+                let dx = p[0] - prev[0];
+                let dy = p[1] - prev[1];
+                let dz = p[2] - prev[2];
+                dx * dx + dy * dy + dz * dz >= 1.0
+            });
+        if keep {
+            anchors.push(p);
+        }
+    }
+    let max_xy_sq = max_xy_m * max_xy_m;
+    let check_chunk = |slice: &[LtMapPointXyz]| -> Vec<LtMapPointXyz> {
+        let mut out = Vec::with_capacity(slice.len());
+        for pt in slice {
+            if !(pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite()) {
+                continue;
+            }
+            let inside = anchors.iter().any(|pose| {
+                if use_xy {
+                    let dx = pt.x - pose[0];
+                    let dy = pt.y - pose[1];
+                    if dx * dx + dy * dy > max_xy_sq {
+                        return false;
+                    }
+                }
+                if use_z_lo && pt.z < pose[2] - z_below_m {
+                    return false;
+                }
+                if use_z_hi && pt.z > pose[2] + z_above_m {
+                    return false;
+                }
+                true
+            });
+            if inside {
+                out.push(*pt);
+            }
+        }
+        out
+    };
+    let kept = if pts.len() >= 100_000 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 4);
+        let chunk_len = pts.len().div_ceil(workers);
+        let chunks: Vec<Vec<LtMapPointXyz>> = std::thread::scope(|s| {
+            let handles: Vec<_> = pts
+                .chunks(chunk_len)
+                .map(|c| s.spawn(|| check_chunk(c)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        let mut merged = Vec::with_capacity(total);
+        for c in chunks {
+            merged.extend(c);
+        }
+        merged
+    } else {
+        check_chunk(pts)
+    };
+    if kept.is_empty() {
+        return (pts.to_vec(), 0);
+    }
+    let removed = pts.len() - kept.len();
+    (kept, removed)
+}
+
 /// Atomically commits a captured `map.pcd` using an isolated work copy (running `lingtu_map_opt_core`
 /// PGO loop-closure optimization before pure-Rust DUFOMap dynamic cleanup when `patches/` + `poses.txt`
 /// exist) and a crash-safe staged directory swap into `<root>/<map_id>`.
@@ -1701,7 +1842,7 @@ where
         return Err("cancelled".into());
     }
     on_phase("BUILD_ARTIFACTS", 0.72, "building navigation maps");
-    let pts = match dufo_kept_xyz {
+    let raw_pts = match dufo_kept_xyz {
         Some(kept) => kept,
         None => {
             let processed_pcd = processed_dir.join("map.pcd");
@@ -1709,10 +1850,32 @@ where
                 .map_err(|e| format!("failed to read processed map.pcd: {}", e.message))?
         }
     };
+    let env_max_xy_m = save_env_f32("LINGTU_MAP_SAVE_MAX_XY_M", DEFAULT_SAVE_MAX_XY_M);
+    let env_z_below_m = save_env_f32("LINGTU_MAP_SAVE_Z_BELOW_M", DEFAULT_SAVE_Z_BELOW_M);
+    let env_z_above_m = save_env_f32("LINGTU_MAP_SAVE_Z_ABOVE_M", DEFAULT_SAVE_Z_ABOVE_M);
+    let env_enabled = env_max_xy_m > 0.0 || env_z_below_m > 0.0 || env_z_above_m > 0.0;
+    let pts_before_prune = raw_pts.len();
+    let (pts, env_removed) = prune_points_to_trajectory_envelope(
+        &raw_pts,
+        &processed_dir.join("poses.txt"),
+        env_max_xy_m,
+        env_z_below_m,
+        env_z_above_m,
+    );
+    drop(raw_pts);
     let point_count = pts.len() as u64;
     if point_count == 0 {
         return Err("committed map.pcd has zero finite points".into());
     }
+    let envelope_prune = json!({
+        "enabled": env_enabled,
+        "max_xy_m": env_max_xy_m,
+        "z_below_m": env_z_below_m,
+        "z_above_m": env_z_above_m,
+        "before": pts_before_prune as u64,
+        "after": point_count,
+        "removed": env_removed as u64,
+    });
 
     // 3. Stage ALL artifacts into a sibling directory on the same filesystem.
     let staging = create_staging_dir(store.root_dir(), "save_staging", &id)?;
@@ -1801,6 +1964,7 @@ where
             "under_floor_evaluated": under_floor_evaluated,
             "under_floor_skip_reason": under_floor_skip_reason.as_deref(),
         },
+        "envelope_prune": envelope_prune.clone(),
         "artifacts": artifacts,
     });
     write_text_atomic(&staging_dir.join("metadata.json"), &metadata.to_string())?;
@@ -1831,6 +1995,7 @@ where
             "under_floor_evaluated": under_floor_evaluated,
             "under_floor_skip_reason": under_floor_skip_reason.as_deref(),
         },
+        "envelope_prune": envelope_prune,
     });
     Ok(SaveCommitSummary {
         content_epoch: epoch,
@@ -3506,6 +3671,189 @@ mod tests {
         let loaded = read_terrain_semantics(&map_dir.join(TERRAIN_SEMANTICS_FILENAME)).unwrap();
         let cell = loaded.query_ground(1.0, 0.0, 0.0, 0.2, 32).unwrap();
         assert_eq!(cell.risk, 230);
+        assert_no_temp_dirs(store.root_dir());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Preserves performed online_pgo snapshots and falls through when performed is false.
+    #[test]
+    fn online_pgo_snapshot_policy() {
+        let tmp = temp_root("online_pgo_policy");
+        let patch0 = small_scene_patch(0.0, 0.0);
+
+        let src_ok = tmp.join("src_ok");
+        let opt_ok = tmp.join("opt_ok");
+        fs::create_dir_all(src_ok.join("patches")).unwrap();
+        let mut ok_poses = String::new();
+        for idx in 0..3 {
+            let name = format!("{idx}.pcd");
+            ok_poses.push_str(&format!("{name} {idx} 0 0 1 0 0 0\n"));
+            write_pcd_binary(
+                &src_ok.join("patches").join(&name),
+                &small_scene_patch(idx as f64, idx as f32 * 0.2),
+            )
+            .unwrap();
+        }
+        fs::write(src_ok.join("poses.txt"), &ok_poses).unwrap();
+        write_synthetic_manifest(&src_ok, 3).unwrap();
+        fs::write(
+            src_ok.join("map_optimization.json"),
+            r#"{"schema":"lingtu.map_optimization.v1","backend":"online_pgo","success":true,"performed":true,"code":"online_graph_snapshot","pose_count":3,"loop_count":2}"#,
+        )
+        .unwrap();
+
+        let kept = run_pgo_stage(&src_ok, &opt_ok, false).expect("preserve online_pgo snapshot");
+        assert_eq!(kept.source_dir, src_ok);
+        assert!(kept.performed);
+        assert_eq!(kept.code, "online_graph_snapshot");
+        assert_eq!(kept.pose_count, 3);
+        assert_eq!(kept.sequential_count, 2);
+        assert_eq!(kept.loop_count, 2);
+
+        // Incomplete manifest on a performed online_pgo snapshot must fail.
+        fs::write(
+            src_ok.join("patch_bundle.manifest"),
+            "LINGTU_PATCH_BUNDLE_V1\ncomplete 0\ndropped_count 1\nfirst_sequence 0\nlast_sequence 2\npatch_count 3\n",
+        )
+        .unwrap();
+        assert!(run_pgo_stage(&src_ok, &opt_ok, false).is_err());
+
+        // performed: false (online_no_loops) falls through cleanly to offline PGO.
+        let src_no = tmp.join("src_no");
+        let opt_no = tmp.join("opt_no");
+        fs::create_dir_all(src_no.join("patches")).unwrap();
+        write_pcd_binary(&src_no.join("map.pcd"), &patch0).unwrap();
+        write_pcd_binary(&src_no.join("patches").join("0.pcd"), &patch0).unwrap();
+        write_pcd_binary(&src_no.join("patches").join("1.pcd"), &small_scene_patch(1.0, 0.2))
+            .unwrap();
+        fs::write(
+            src_no.join("poses.txt"),
+            "0.pcd 0 0 0 1 0 0 0\n1.pcd 1 0 0 1 0 0 0\n",
+        )
+        .unwrap();
+        write_synthetic_manifest(&src_no, 2).unwrap();
+        fs::write(
+            src_no.join("map_optimization.json"),
+            r#"{"schema":"lingtu.map_optimization.v1","backend":"online_pgo","success":true,"performed":false,"code":"online_no_loops","pose_count":2,"loop_count":0}"#,
+        )
+        .unwrap();
+
+        let fallback = run_pgo_stage(&src_no, &opt_no, false).expect("online_no_loops fallthrough");
+        assert!(!fallback.performed);
+        assert_ne!(fallback.code, "online_graph_snapshot");
+        assert!(
+            matches!(
+                fallback.code.as_str(),
+                "no_verified_loops" | "sequential_chain_incomplete"
+            ),
+            "unexpected offline fallback code: {}",
+            fallback.code
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Verifies trajectory-envelope pruning drops far XY/Z points, preserves decimated endpoints,
+    // handles missing poses / disabled axes / all-dropped safely, and shrinks 2D grid bounds.
+    #[test]
+    fn envelope_prune_filters_and_shrinks_grid() {
+        let tmp = temp_root("envelope_prune");
+        let poses_path = tmp.join("poses.txt");
+        fs::write(
+            &poses_path,
+            concat!(
+                "0.pcd 0 0 0 1 0 0 0\n",
+                "1.pcd 0.5 0 0 1 0 0 0\n",
+                "2.pcd 2.0 0 0 1 0 0 0\n",
+                "3.pcd 2.4 0 0 1 0 0 0\n",
+            ),
+        )
+        .unwrap();
+        let pts = vec![
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 1.0, y: 1.0, z: 1.5 },
+            // 29.8 m from last pose (2.4, 0, 0), 30.2 m from (2.0, 0, 0): proves last pose kept.
+            LtMapPointXyz { x: 32.2, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 50.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 1.0, y: 0.0, z: 12.0 },
+            LtMapPointXyz { x: 1.0, y: 0.0, z: -6.0 },
+        ];
+        let (pruned, removed) = prune_points_to_trajectory_envelope(
+            &pts,
+            &poses_path,
+            DEFAULT_SAVE_MAX_XY_M,
+            DEFAULT_SAVE_Z_BELOW_M,
+            DEFAULT_SAVE_Z_ABOVE_M,
+        );
+        assert_eq!(removed, 3);
+        assert_eq!(pruned.len(), 3);
+        assert!(pruned.iter().any(|p| (p.x - 32.2).abs() < 1e-4));
+
+        let raw_dir = tmp.join("grid_raw");
+        let pruned_dir = tmp.join("grid_pruned");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&pruned_dir).unwrap();
+        let raw_meta = build_2d_artifacts(&raw_dir, &pts).expect("raw 2d grid");
+        let pruned_meta = build_2d_artifacts(&pruned_dir, &pruned).expect("pruned 2d grid");
+        assert!(
+            pruned_meta.cols < raw_meta.cols,
+            "expected pruned cols {} < raw cols {}",
+            pruned_meta.cols,
+            raw_meta.cols
+        );
+
+        let (miss_pts, miss_rm) = prune_points_to_trajectory_envelope(
+            &pts,
+            &tmp.join("missing.txt"),
+            DEFAULT_SAVE_MAX_XY_M,
+            DEFAULT_SAVE_Z_BELOW_M,
+            DEFAULT_SAVE_Z_ABOVE_M,
+        );
+        assert_eq!(miss_rm, 0);
+        assert_eq!(miss_pts.len(), pts.len());
+
+        let (off_pts, off_rm) =
+            prune_points_to_trajectory_envelope(&pts, &poses_path, 0.0, 0.0, -1.0);
+        assert_eq!(off_rm, 0);
+        assert_eq!(off_pts.len(), pts.len());
+
+        let far_only = vec![LtMapPointXyz { x: 50.0, y: 50.0, z: 20.0 }];
+        let (all_drop_pts, all_drop_rm) = prune_points_to_trajectory_envelope(
+            &far_only,
+            &poses_path,
+            DEFAULT_SAVE_MAX_XY_M,
+            DEFAULT_SAVE_Z_BELOW_M,
+            DEFAULT_SAVE_Z_ABOVE_M,
+        );
+        assert_eq!(all_drop_rm, 0);
+        assert_eq!(all_drop_pts.len(), 1);
+
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let cap_dir = tmp.join("cap");
+        fs::create_dir_all(&cap_dir).unwrap();
+        write_binary_xyz_pcd_file(&cap_dir.join("map.pcd"), &pruned).unwrap();
+        let summary = commit_captured_map_inner(
+            &store,
+            "env_meta_site",
+            &cap_dir,
+            &cap_dir.join("map.pcd"),
+            "map",
+            false,
+            |_, _, _| {},
+        )
+        .expect("commit with envelope_prune metadata");
+        let map_dir = store.map_path("env_meta_site").unwrap();
+        let meta: Value =
+            serde_json::from_str(&fs::read_to_string(map_dir.join("metadata.json")).unwrap())
+                .unwrap();
+        for doc in [&summary.source_report["envelope_prune"], &meta["envelope_prune"]] {
+            assert_eq!(doc["enabled"], true);
+            assert_eq!(doc["before"], pruned.len() as u64);
+            assert_eq!(doc["after"], pruned.len() as u64);
+            assert_eq!(doc["removed"], 0);
+            assert!(doc["max_xy_m"].is_number());
+            assert!(doc["z_below_m"].is_number());
+            assert!(doc["z_above_m"].is_number());
+        }
         assert_no_temp_dirs(store.root_dir());
         let _ = fs::remove_dir_all(&tmp);
     }

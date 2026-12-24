@@ -33,6 +33,9 @@ def test_yaml_values_reach_map_service_environment():
     assert environment["LINGTU_MAPD_OCCUPANCY_RESOLUTION_M"] == "0.1"
     assert environment["LINGTU_MAPD_OCCUPANCY_SIZE_X"] == "80"
     assert environment["LINGTU_SAVE_DYNAMIC_FILTER"] == "0"
+    assert environment["LINGTU_MAP_SAVE_MAX_XY_M"] == "30"
+    assert environment["LINGTU_MAP_SAVE_Z_BELOW_M"] == "4"
+    assert environment["LINGTU_MAP_SAVE_Z_ABOVE_M"] == "10"
     assert environment["LINGTU_MAP_SAVE_PROFILE"] == "native_dds"
     assert "LINGTU_PROFILE" not in environment
     assert environment["LINGTU_MAPD_QUERY_MAX_JSON_BYTES"] == str(4 * 1024 * 1024)

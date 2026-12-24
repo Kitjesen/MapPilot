@@ -9,7 +9,7 @@ use lingtu_nav_geom::scan_grid::{bisect_braking_scale, ScanGridView, SupportQuer
 
 const SMOOTHER_EPSILON: f64 = 1e-9;
 const DIRECT_YAW_MAX_GAP_S: f64 = 0.2;
-const SURFACE_MAX_DZ_M: f64 = 0.23;
+const SURFACE_MAX_DZ_M: f64 = 0.25;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -77,58 +77,6 @@ pub const LT_SMOOTHER_REASON_NO_TIME_ADVANCE: i32 = 11;
 pub const LT_SMOOTHER_REASON_LIMITED: i32 = 12;
 pub const LT_SMOOTHER_REASON_TARGET_REACHED: i32 = 13;
 pub const LT_SMOOTHER_REASON_STOPPED: i32 = 14;
-
-pub fn smoother_error_cstr(code: i32) -> &'static [u8] {
-    match code {
-        LT_SMOOTHER_ERR_OK => b"\0",
-        LT_SMOOTHER_ERR_NOT_CONFIGURED => b"not_configured\0",
-        LT_SMOOTHER_ERR_X_LIMITS_NONFINITE => b"x_limits_nonfinite\0",
-        LT_SMOOTHER_ERR_X_LIMITS_MUST_CONTAIN_ZERO => b"x_limits_must_contain_zero\0",
-        LT_SMOOTHER_ERR_X_RATE_LIMIT_NONPOSITIVE => b"x_rate_limit_nonpositive\0",
-        LT_SMOOTHER_ERR_X_DEADBAND_INVALID => b"x_deadband_invalid\0",
-        LT_SMOOTHER_ERR_Y_LIMITS_NONFINITE => b"y_limits_nonfinite\0",
-        LT_SMOOTHER_ERR_Y_LIMITS_MUST_CONTAIN_ZERO => b"y_limits_must_contain_zero\0",
-        LT_SMOOTHER_ERR_Y_RATE_LIMIT_NONPOSITIVE => b"y_rate_limit_nonpositive\0",
-        LT_SMOOTHER_ERR_Y_DEADBAND_INVALID => b"y_deadband_invalid\0",
-        LT_SMOOTHER_ERR_YAW_LIMITS_NONFINITE => b"yaw_limits_nonfinite\0",
-        LT_SMOOTHER_ERR_YAW_LIMITS_MUST_CONTAIN_ZERO => b"yaw_limits_must_contain_zero\0",
-        LT_SMOOTHER_ERR_YAW_RATE_LIMIT_NONPOSITIVE => b"yaw_rate_limit_nonpositive\0",
-        LT_SMOOTHER_ERR_YAW_DEADBAND_INVALID => b"yaw_deadband_invalid\0",
-        LT_SMOOTHER_ERR_TARGET_TIMEOUT_INVALID => b"target_timeout_invalid\0",
-        LT_SMOOTHER_ERR_FEEDBACK_TIMEOUT_INVALID => b"feedback_timeout_invalid\0",
-        LT_SMOOTHER_ERR_MAX_STEP_INVALID => b"max_step_invalid\0",
-        LT_SMOOTHER_ERR_FUTURE_TOLERANCE_INVALID => b"future_tolerance_invalid\0",
-        LT_SMOOTHER_ERR_TARGET_INVALID => b"target_invalid\0",
-        LT_SMOOTHER_ERR_TARGET_OUT_OF_ORDER => b"target_out_of_order\0",
-        LT_SMOOTHER_ERR_FEEDBACK_INVALID => b"feedback_invalid\0",
-        LT_SMOOTHER_ERR_FEEDBACK_OUT_OF_ORDER => b"feedback_out_of_order\0",
-        LT_SMOOTHER_ERR_APPLIED_INVALID => b"applied_invalid\0",
-        LT_SMOOTHER_ERR_APPLIED_OUT_OF_ORDER => b"applied_out_of_order\0",
-        LT_SMOOTHER_ERR_APPLIED_OUT_OF_BOUNDS => b"applied_out_of_bounds\0",
-        _ => b"unknown_error\0",
-    }
-}
-
-pub fn smoother_reason_cstr(code: i32) -> &'static [u8] {
-    match code {
-        LT_SMOOTHER_REASON_NOT_STARTED => b"not_started\0",
-        LT_SMOOTHER_REASON_NOT_CONFIGURED => b"not_configured\0",
-        LT_SMOOTHER_REASON_TIME_INVALID => b"time_invalid\0",
-        LT_SMOOTHER_REASON_TARGET_MISSING => b"target_missing\0",
-        LT_SMOOTHER_REASON_TARGET_TIMESTAMP_FUTURE => b"target_timestamp_future\0",
-        LT_SMOOTHER_REASON_TARGET_TIMEOUT => b"target_timeout\0",
-        LT_SMOOTHER_REASON_FEEDBACK_MISSING => b"feedback_missing\0",
-        LT_SMOOTHER_REASON_FEEDBACK_TIMESTAMP_FUTURE => b"feedback_timestamp_future\0",
-        LT_SMOOTHER_REASON_FEEDBACK_TIMEOUT => b"feedback_timeout\0",
-        LT_SMOOTHER_REASON_INITIALIZED => b"initialized\0",
-        LT_SMOOTHER_REASON_TIME_REVERSED => b"time_reversed\0",
-        LT_SMOOTHER_REASON_NO_TIME_ADVANCE => b"no_time_advance\0",
-        LT_SMOOTHER_REASON_LIMITED => b"limited\0",
-        LT_SMOOTHER_REASON_TARGET_REACHED => b"target_reached\0",
-        LT_SMOOTHER_REASON_STOPPED => b"stopped\0",
-        _ => b"unknown_reason\0",
-    }
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -1061,6 +1009,7 @@ pub fn evaluate_final_safety_with_grid_pitched(
             || !input.measured.wz.is_finite());
     let measured_moving = linear_speed(input.measured) > MEASURED_SWAY_LINEAR_MPS
         || input.measured.wz.abs() > MEASURED_SWAY_YAW_RPS;
+    let mut init_support_pitch = 0.0_f64;
     let pose_occ = if input.has_pose == 0 {
         1
     } else if has_layers {
@@ -1070,7 +1019,10 @@ pub fn evaluate_final_safety_with_grid_pitched(
             input.pose_pos[2],
             eff_pitch,
         ) {
-            SupportQuery::Supported(sp) => (sp.pitch, sp.roll),
+            SupportQuery::Supported(sp) => {
+                init_support_pitch = sp.pitch;
+                (sp.pitch, sp.roll)
+            }
             _ => (eff_pitch, 0.0),
         };
         g.full_body_occupancy_3d(input.pose_pos, input.pose_yaw, p, r)
@@ -1261,7 +1213,21 @@ pub fn evaluate_final_safety_with_grid_pitched(
         && braking_scale < 1.0
         && (braking_scale <= 0.0 || cmd_linear * braking_scale < min_lin)
     {
-        if decision.cmd.wz.abs() > 0.05 {
+        // Avoid in-place yaw spin fallback when blocked on or approaching stairs.
+        let stair_blocked = eff_pitch.abs() > 0.08
+            || init_support_pitch.abs() > 0.08
+            || (terrain_aware && input.has_pose != 0 && {
+                let move_heading = input.pose_yaw + decision.cmd.vy.atan2(decision.cmd.vx);
+                if has_layers {
+                    g.rising_tread_ahead(input.pose_pos, move_heading, eff_pitch, 0.85)
+                        .is_some()
+                } else {
+                    g.stair_entry_pitch(input.pose_pos, move_heading, support_height_m)
+                        .abs()
+                        > 0.08
+                }
+            });
+        if !stair_blocked && decision.cmd.wz.abs() > 0.05 {
             let turn = LtNavTwist {
                 wz: decision.cmd.wz,
                 ..Default::default()
@@ -3194,5 +3160,110 @@ mod tests {
             dec_cl.stopped, 0,
             "open cliff at short proj_dist must stay blocked: {dec_cl:?}"
         );
+    }
+
+    // Blocked forward+yaw command on or approaching stairs stops cleanly instead of spinning in place.
+    #[test]
+    fn stair_block_stops_without_spin() {
+        use lingtu_nav_geom::scan_grid::{BodyProfile3d, LtScanGridConfig, ScanBitmaps, ScanGrid};
+
+        let (sx, sy, sz, res) = (80usize, 40usize, 40usize, 0.05_f64);
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let inf = vec![0u8; bytes];
+        let meas = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let set_bit = |buf: &mut [u8], ix: usize, iy: usize, iz: usize| {
+            let lin = (iz * sy + iy) * sx + ix;
+            buf[lin >> 3] |= 1u8 << (lin & 7);
+        };
+        let (ox, oy, oz) = (-1.0_f64, -1.0_f64, -0.20_f64);
+        let f0 = ((0.025 - oz) / res).floor() as usize;
+        let s1 = ((0.225 - oz) / res).floor() as usize;
+        let wx = ((0.50 - ox) / res).floor() as usize;
+        for iy in 8..32 {
+            for ix in 0..=26 {
+                set_bit(&mut sup, ix, iy, f0);
+            }
+            for ix in 27..60 {
+                set_bit(&mut sup, ix, iy, s1);
+            }
+            for iz in s1..(s1 + 14) {
+                set_bit(&mut obs, wx, iy, iz);
+            }
+        }
+        let cfg = LtScanGridConfig {
+            valid: 1,
+            check_obstacle: 1,
+            collision_valid: 1,
+            allow_boundary_departure: 0,
+            configured_resolution: res,
+            cylinder_offset: 0.17,
+            cylinder_radius: 0.31,
+            clearance_below: 0.05,
+            clearance_above: 0.35,
+            heading_align_threshold_rad: 0.8,
+            max_departure_yaw_rate_rad_s: 1.0,
+            heading_sweep_padding: 0.0,
+            robot_yaw: 0.0,
+            robot_pos: [-0.02, 0.0, 0.025 + 0.437],
+            prediction_age_s: 0.0,
+            prediction_horizon_s: 0.0,
+            size_x: sx as i32,
+            size_y: sy as i32,
+            size_z: sz as i32,
+            resolution: res,
+            aabb_min: [ox, oy, oz],
+            aabb_max: [ox + sx as f64 * res, oy + sy as f64 * res, oz + sz as f64 * res],
+            grid_from_planning_translation: [0.0; 3],
+            grid_from_planning_yaw: 0.0,
+            grid_from_planning_cos: 1.0,
+            grid_from_planning_sin: 0.0,
+            inflated_bits: inf.as_ptr(),
+            inflated_bytes: inf.len(),
+            measured_bits: meas.as_ptr(),
+            measured_bytes: meas.len(),
+            body_headings: std::ptr::null(),
+            body_headings_count: 0,
+            no_go_boxes: std::ptr::null(),
+            no_go_count: 0,
+            predictions: std::ptr::null(),
+            prediction_count: 0,
+        };
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new())
+            .with_body_profile(BodyProfile3d::default());
+        let view = grid
+            .view(ScanBitmaps { inflated: &inf, measured: &meas })
+            .with_surface_layers(&sup, &obs, &kf);
+        let inp = LtNavFinalEvalInput {
+            params: LtNavFinalSafetyParams {
+                active_max_speed_mps: 0.8,
+                teleop_cmd_max_age_s: 0.50,
+                tick_hz: 20.0,
+                smoother_x_decel: 1.0,
+                smoother_y_decel: 1.0,
+                is_scan_backend: 1,
+                check_obstacle: 1,
+                teleop_local_planner: 1,
+                ..LtNavFinalSafetyParams::default()
+            },
+            base_safety: LtNavCmdSafetyConfig {
+                max_speed_mps: 0.8,
+                max_yaw_rate: 1.0,
+                min_motion_speed_mps: 0.03,
+                max_vx_mps: 0.8,
+                max_vy_mps: 0.4,
+            },
+            command: LtNavTwist { vx: 0.4, vy: 0.0, wz: 0.6 },
+            pose_pos: [-0.02, 0.0, 0.025 + 0.437],
+            pose_yaw: 0.0,
+            yaw_decel: 2.0,
+            has_pose: 1,
+            ..LtNavFinalEvalInput::default()
+        };
+        let dec = evaluate_final_safety_with_grid_pitched(&inp, Some(&view), 0.0, 0.437);
+        assert_eq!(dec.stopped, 1, "stair block must stop cleanly: {dec:?}");
+        assert_eq!(dec.cmd, LtNavTwist::default(), "stair block must not spin in place");
     }
 }

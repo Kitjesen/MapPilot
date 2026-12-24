@@ -143,6 +143,6 @@ mod tests {
         let hdr = generate_header(&settings_dir).expect("generate settings header");
         assert!(hdr.starts_with("// Generated from config/system/settings/*.yaml."));
         assert!(hdr.contains("namespace control {"));
-        assert!(hdr.contains("tick_hz = 100.0;"));
+        assert!(hdr.contains("tick_hz = 50.0;"));
     }
 }

@@ -206,14 +206,6 @@ pub fn load_waypoint_checkpoint(path: &Path) -> Result<Option<WaypointCheckpoint
     }
 }
 
-pub fn clear_waypoint_checkpoint(path: &Path) -> Result<(), String> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("failed to remove waypoint checkpoint: {e}")),
-    }
-}
-
 pub const MAX_WAYPOINTS: usize = 128;
 pub const MAX_CHUNK_WAYPOINTS: usize = 16;
 const FLOOR_Z_ORDER_WEIGHT: f64 = 2.5;

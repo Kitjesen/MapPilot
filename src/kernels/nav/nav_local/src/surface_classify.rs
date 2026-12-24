@@ -23,7 +23,7 @@ impl Default for LocalSurfaceConfig {
             headroom_m: 0.70,
             max_step_height_m: 0.25,
             min_tread_depth_m: 0.20,
-            max_climb_pitch_rad: 0.75,
+            max_climb_pitch_rad: 0.70,
             max_occluded_bridge_m: 0.40,
         }
     }
@@ -159,11 +159,12 @@ impl LocalSurfaceClassifier {
 
         let res = resolution_m.max(0.02);
         let headroom_cells = ((cfg.headroom_m / res).ceil() as usize).clamp(2, sz);
-        // Add 1 cell tolerance only for risers so quantized 24 cm risers stay traversable.
+        // Bound riser quantization slack to +5 cm metric (0.30 m at 5 cm voxels, 0.32 m at 8 cm)
+        // instead of +1 full voxel so 8 cm production voxels do not admit 40 cm vertical drops.
         let max_step_cells = ((cfg.max_step_height_m / res).ceil() as usize).max(1);
-        let riser_tol_cells = max_step_cells + 1;
+        let riser_tol_cells = (((cfg.max_step_height_m + 0.05) / res).ceil() as usize).max(max_step_cells);
         let bridge_cells = ((cfg.max_occluded_bridge_m / res).ceil() as isize).clamp(1, 10);
-        let max_tan = (cfg.max_climb_pitch_rad + 0.08).clamp(0.15, 1.30).tan();
+        let max_tan = (cfg.max_climb_pitch_rad + 0.04).clamp(0.15, 1.30).tan();
 
         self.meas_cols.resize(plane, 0);
         self.kf_cols.resize(plane, 0);
@@ -326,34 +327,164 @@ impl LocalSurfaceClassifier {
             }
         }
 
-        // Pass 1c: exclude obstacle/box tops connected to tall wall rims so BFS cannot climb onto them.
+        // Pass 1c: exclude obstacle/box tops connected to tall wall rims without jumping gaps
+        // or evicting stair treads/landings that connect cleanly to adjacent steps.
         if !self.wall_rims.is_empty() {
             let rim_r = ((0.32 / res).ceil() as isize).clamp(2, 8);
             let rim_r2 = rim_r * rim_r;
+            let tread_r = ((cfg.min_tread_depth_m + 0.22) / res).ceil().clamp(4.0, 10.0) as isize;
+            let mut is_rim_col = vec![false; plane];
+            for &(wx, wy, _) in &self.wall_rims {
+                is_rim_col[(wy as usize) * sx + (wx as usize)] = true;
+            }
+            let is_tread_supported = |ix: isize, iy: isize, cz: u16, bot: u16| -> bool {
+                if (cz - bot) as usize > riser_tol_cells {
+                    return false;
+                }
+                let czi = cz as isize;
+                let mut flat_nb = 0usize;
+                for dy in -1_isize..=1 {
+                    let ny = iy + dy;
+                    if ny < 0 || ny >= sy as isize {
+                        continue;
+                    }
+                    let row = (ny as usize) * sx;
+                    for dx in -1_isize..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nx = ix + dx;
+                        if nx < 0 || nx >= sx as isize {
+                            continue;
+                        }
+                        let mut cur = self.col_head[row + (nx as usize)];
+                        while cur >= 0 {
+                            let c = cur as usize;
+                            let nz = self.cand_z[c];
+                            if (nz as isize - czi).abs() <= 1
+                                && (nz - self.cand_bot[c]) as usize <= riser_tol_cells
+                            {
+                                flat_nb += 1;
+                                break;
+                            }
+                            cur = self.cand_next[c];
+                        }
+                    }
+                }
+                if flat_nb < 2 {
+                    return false;
+                }
+                let blk_lo = (cz as usize) + max_step_cells + 1;
+                let blk_hi = ((cz as usize) + headroom_cells).min(sz - 1);
+                let wall_block_mask: u128 = if blk_lo > blk_hi || blk_lo >= 128 {
+                    0
+                } else {
+                    let w = blk_hi - blk_lo + 1;
+                    (((1u128 << w) - 1) << blk_lo) & all_z_mask
+                };
+                // Rays stop on any wall_rim column (box perimeter wall) or headroom obstacle, so
+                // enclosed box tops can never reach an external step, while open stair treads,
+                // top landings, highest visible steps, and yawed walled flights reach lo or hi.
+                const DIRS8: [(isize, isize); 8] = [
+                    (1, 0),
+                    (-1, 0),
+                    (0, 1),
+                    (0, -1),
+                    (1, 1),
+                    (1, -1),
+                    (-1, 1),
+                    (-1, -1),
+                ];
+                for &(ax, ay) in &DIRS8 {
+                    for k in 1..=tread_r {
+                        let nx = ix + ax * k;
+                        let ny = iy + ay * k;
+                        if nx < 0 || nx >= sx as isize || ny < 0 || ny >= sy as isize {
+                            break;
+                        }
+                        let col = (ny as usize) * sx + (nx as usize);
+                        if is_rim_col[col] || (self.meas_cols[col] & wall_block_mask) != 0 {
+                            break;
+                        }
+                        let mut cur = self.col_head[col];
+                        while cur >= 0 {
+                            let c = cur as usize;
+                            let nz = self.cand_z[c];
+                            if (nz - self.cand_bot[c]) as usize <= riser_tol_cells {
+                                let dz = (nz as isize - czi).unsigned_abs();
+                                if dz >= 2 && dz <= max_step_cells {
+                                    return true;
+                                }
+                            }
+                            cur = self.cand_next[c];
+                        }
+                    }
+                }
+                false
+            };
+            let mut stack = [(0i8, 0i8); 289];
             for &(wx, wy, wz) in &self.wall_rims {
                 let wxi = wx as isize;
                 let wyi = wy as isize;
                 let wzi = wz as isize;
-                for dy in -rim_r..=rim_r {
-                    let cy = wyi + dy;
-                    if cy < 0 || cy >= sy as isize {
-                        continue;
+                let mut cur = self.col_head[(wy as usize) * sx + (wx as usize)];
+                while cur >= 0 {
+                    let c = cur as usize;
+                    if (self.cand_z[c] as isize - wzi).abs() <= 1 {
+                        self.cand_reached[c] = 2;
                     }
-                    for dx in -rim_r..=rim_r {
-                        if dx * dx + dy * dy > rim_r2 {
-                            continue;
-                        }
-                        let cx = wxi + dx;
-                        if cx < 0 || cx >= sx as isize {
-                            continue;
-                        }
-                        let mut cur = self.col_head[(cy as usize) * sx + (cx as usize)];
-                        while cur >= 0 {
-                            let c = cur as usize;
-                            if (self.cand_z[c] as isize - wzi).abs() <= 1 {
-                                self.cand_reached[c] = 2;
+                    cur = self.cand_next[c];
+                }
+                let mut visited = [0u32; 17];
+                visited[8] |= 1u32 << 8;
+                let mut sp = 1usize;
+                stack[0] = (0, 0);
+                while sp > 0 {
+                    sp -= 1;
+                    let (ox, oy) = stack[sp];
+                    for dy in -1_isize..=1 {
+                        for dx in -1_isize..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
                             }
-                            cur = self.cand_next[c];
+                            let nx_off = ox as isize + dx;
+                            let ny_off = oy as isize + dy;
+                            if nx_off.abs() > rim_r
+                                || ny_off.abs() > rim_r
+                                || nx_off * nx_off + ny_off * ny_off > rim_r2
+                            {
+                                continue;
+                            }
+                            let vi = (ny_off + 8) as usize;
+                            let vb = 1u32 << (nx_off + 8);
+                            if (visited[vi] & vb) != 0 {
+                                continue;
+                            }
+                            let cx = wxi + nx_off;
+                            let cy = wyi + ny_off;
+                            if cx < 0 || cx >= sx as isize || cy < 0 || cy >= sy as isize {
+                                continue;
+                            }
+                            let mut should_push = false;
+                            let mut ccur = self.col_head[(cy as usize) * sx + (cx as usize)];
+                            while ccur >= 0 {
+                                let c = ccur as usize;
+                                let cz = self.cand_z[c];
+                                if (cz as isize - wzi).abs() <= 1 {
+                                    if self.cand_reached[c] == 2 {
+                                        should_push = true;
+                                    } else if !is_tread_supported(cx, cy, cz, self.cand_bot[c]) {
+                                        self.cand_reached[c] = 2;
+                                        should_push = true;
+                                    }
+                                }
+                                ccur = self.cand_next[c];
+                            }
+                            if should_push {
+                                visited[vi] |= vb;
+                                stack[sp] = (nx_off as i8, ny_off as i8);
+                                sp += 1;
+                            }
                         }
                     }
                 }
@@ -568,6 +699,96 @@ impl LocalSurfaceClassifier {
             (-1, 1),
             (-1, -1),
         ];
+        // Reject standalone >= 15 cm narrow boxes/pillars (<= 0.85 m wide) from being absorbed
+        // as stair risers, while keeping <= 10-12 cm curbs/grass, wide platforms, and all real
+        // staircases walkable. Checked symmetrically across X/Y against `z2 - low_obs_cells` so
+        // 2-hop climbs via mid-wall LiDAR hits (`0 -> 2 -> 4`) cannot flood a box top.
+        let low_obs_cells = ((0.13 / res).ceil() as isize).max(2);
+        let box_span_cells = ((0.85 / res).ceil() as isize).clamp(6, 20);
+        let min_tread_run_cells = ((0.15 / res).ceil() as isize).clamp(2, 4);
+        let stair_probe_cells = ((0.55 / res).ceil() as isize).clamp(4, 14);
+        let is_isolated_low_box = |col_head: &[i32],
+                                   cand_z: &[u16],
+                                   cand_next: &[i32],
+                                   cand_reached: &[u8],
+                                   tx: isize,
+                                   ty: isize,
+                                   z2: isize|
+         -> bool {
+            let floor_thr = z2 - low_obs_cells;
+            // 1. Sequential-step check FIRST (TGS-Planner rule): any higher step at least
+            //    0.15 m away (past a real tread, not a 1-cell vertical box face) within 0.55 m
+            //    without dropping back to the floor confirms a real multi-step staircase.
+            let min_next_z = z2 + 2;
+            let max_next_z = z2 + max_step_cells as isize;
+            for &(ax, ay) in &DIRS {
+                for k in 1..=stair_probe_cells {
+                    let px = tx + ax * k;
+                    let py = ty + ay * k;
+                    if px < 0 || px >= sx as isize || py < 0 || py >= sy as isize {
+                        break;
+                    }
+                    let mut cur = col_head[(py as usize) * sx + (px as usize)];
+                    let mut dropped = false;
+                    while cur >= 0 {
+                        let c = cur as usize;
+                        if cand_reached[c] != 2 {
+                            let nz = cand_z[c] as isize;
+                            if k >= min_tread_run_cells && nz >= min_next_z && nz <= max_next_z {
+                                return false;
+                            }
+                            if nz <= floor_thr + 1 {
+                                dropped = true;
+                            }
+                        }
+                        cur = cand_next[c];
+                    }
+                    if dropped {
+                        break;
+                    }
+                }
+            }
+            // 2. Symmetric width check across X and Y: if either axis drops >= low_obs_cells
+            //    below z2 on BOTH sides within <= 0.85 m total width, reject as an isolated box.
+            let scan_axis_flank = |sx_d: isize, sy_d: isize| -> Option<isize> {
+                for k in 1..=box_span_cells {
+                    let qx = tx + sx_d * k;
+                    let qy = ty + sy_d * k;
+                    if qx < 0 || qx >= sx as isize || qy < 0 || qy >= sy as isize {
+                        return None;
+                    }
+                    let mut cur = col_head[(qy as usize) * sx + (qx as usize)];
+                    let mut has_elev = false;
+                    let mut has_floor = false;
+                    while cur >= 0 {
+                        let c = cur as usize;
+                        if cand_reached[c] != 2 {
+                            let nz = cand_z[c] as isize;
+                            if nz >= z2 - 1 {
+                                has_elev = true;
+                            } else if nz <= floor_thr {
+                                has_floor = true;
+                            }
+                        }
+                        cur = cand_next[c];
+                    }
+                    if has_floor && !has_elev {
+                        return Some(k - 1);
+                    }
+                }
+                None
+            };
+            for &(ax, ay) in &[(1_isize, 0_isize), (0, 1)] {
+                if let (Some(pos_w), Some(neg_w)) =
+                    (scan_axis_flank(ax, ay), scan_axis_flank(-ax, -ay))
+                {
+                    if pos_w + neg_w + 1 <= box_span_cells {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
         let mut bfs_reached = 0usize;
         while let Some((ux, uy, cidx)) = self.bfs_queue.pop_front() {
             bfs_reached += 1;
@@ -589,6 +810,16 @@ impl LocalSurfaceClassifier {
                 0
             } else {
                 (hr_base_mask << (z1_i + 1)) & all_z_mask
+            };
+            // Headroom strictly above legal step height always stops bridging immediately;
+            // voxels within [z1 + 1, z2] are checked per-candidate so occluded risers do not break uphill steps.
+            let upper_hr_lo = z1_i + max_step_cells + 1;
+            let upper_hr_hi = (z1_i + headroom_cells).min(sz - 1);
+            let upper_hr_mask: u128 = if upper_hr_lo > upper_hr_hi || upper_hr_lo >= 128 {
+                0
+            } else {
+                let w = upper_hr_hi - upper_hr_lo + 1;
+                (((1u128 << w) - 1) << upper_hr_lo) & all_z_mask
             };
             let sub_air_mask: u128 = if z1_i >= 2 {
                 let lo = z1_i.saturating_sub(4);
@@ -626,7 +857,17 @@ impl LocalSurfaceClassifier {
                         if dz.unsigned_abs() <= max_step_cells {
                             // A stair riser from z1 up to z2 never exceeds riser_tol_cells above z1.
                             let local_rise = z2.saturating_sub(bot2.max(z1.saturating_sub(1))) as usize;
-                            if dz <= 1 || local_rise <= riser_tol_cells {
+                            let isolated_box = dz >= 1
+                                && is_isolated_low_box(
+                                    &self.col_head,
+                                    &self.cand_z,
+                                    &self.cand_next,
+                                    &self.cand_reached,
+                                    nx,
+                                    ny,
+                                    z2 as isize,
+                                );
+                            if !isolated_box && (dz <= 1 || local_rise <= riser_tol_cells) {
                                 direct_connected = true;
                                 if self.cand_reached[nc] == 0 {
                                     self.cand_reached[nc] = 1;
@@ -648,26 +889,25 @@ impl LocalSurfaceClassifier {
                 let dir_step_len = if dx != 0 && dy != 0 { std::f64::consts::SQRT_2 * res } else { res };
                 let mut flat_up_sub_air_blocked = false;
                 let mut riser_air_blocked = false;
-                let mut downhill_lip_air_blocked = false;
                 let mut cum_kf_cols: u128 = 0;
+                let mut cum_meas_m: u128 = 0;
                 for k in 2..=bridge_cells {
                     let tx = ix + dx * k;
                     let ty = iy + dy * k;
                     if tx < 0 || tx >= sx as isize || ty < 0 || ty >= sy as isize {
                         break;
                     }
-                    // Verify intermediate column `m = k - 1` has no headroom obstacle.
-                    // For descending stairs, a LiDAR ray from above hitting lower tread `z2 < z1`
-                    // necessarily crosses open air above the 45-deg lip grazing line `z1 - m`
-                    // and above `z2`, whereas air strictly below `z1 - (m + 1)` (under the lip)
-                    // or below `z2 - 1` (under the lower tread) indicates a hollow overhang or drop.
-                    let m = (k - 1) as usize;
+                    // Verify intermediate column `k - 1` has no headroom obstacle above the
+                    // legal step band; descending rays are checked strictly below target `z2`.
                     let mx = (ix + dx * (k - 1)) as usize;
                     let my = (iy + dy * (k - 1)) as usize;
                     let m_col = my * sx + mx;
-                    if (self.meas_cols[m_col] & check_hr_mask) != 0 {
+                    let m_meas = self.meas_cols[m_col];
+                    if (m_meas & upper_hr_mask) != 0 {
                         break;
                     }
+                    cum_meas_m |= m_meas;
+                    let flat_hr_ok = (cum_meas_m & check_hr_mask) == 0;
                     let m_kf = self.kf_cols[m_col];
                     cum_kf_cols |= m_kf;
                     if sub_air_mask != 0 && (m_kf & sub_air_mask) != 0 {
@@ -676,21 +916,14 @@ impl LocalSurfaceClassifier {
                     if riser_air_mask != 0 && (m_kf & riser_air_mask) != 0 {
                         riser_air_blocked = true;
                     }
-                    if z1_i > m {
-                        let hi = z1_i - m - 1;
-                        let lo = hi.saturating_sub(3);
-                        let w = hi - lo + 1;
-                        let lip_under_mask = (((1u128 << w) - 1) << lo) & all_z_mask;
-                        if (m_kf & lip_under_mask) != 0 {
-                            downhill_lip_air_blocked = true;
-                        }
-                    }
                     let t_col = (ty as usize) * sx + (tx as usize);
                     let t_kf = self.kf_cols[t_col];
                     let plane_pierced = (cum_kf_cols & (1u128 << z1_i)) != 0;
                     let mut bridged = false;
                     let mut bridged_up_or_flat = false;
                     let mut min_bridged_z: Option<usize> = None;
+                    let mut bridge_top_z = z1_i;
+                    let mut bridge_bot_z = z1_i;
                     let mut t_cur = self.col_head[t_col];
                     let span_xy = (k as f64) * dir_step_len;
                     while t_cur >= 0 {
@@ -718,32 +951,66 @@ impl LocalSurfaceClassifier {
                             } else {
                                 !flat_up_sub_air_blocked
                             };
-                            let flat_speckle =
-                                flat_air_ok && span_xy <= flat_bridge_m && dz.abs() <= 1;
+                            let flat_speckle = flat_hr_ok
+                                && flat_air_ok
+                                && span_xy <= flat_bridge_m
+                                && dz.abs() <= 1;
                             // On open-underside floating stairs, lower-floor rays can fill room
                             // air all the way up under the upper tread's soffit (`[z1, z2 - 1]`)
                             // without ever piercing the solid upper tread plane itself (`z2` for
                             // uphill, `z1` for downhill); real missing-tread openings seen from
-                            // above pierce that upper plane.
-                            let uphill_air_ok = if slab_over_air {
-                                (cum_kf_cols & (1u128 << (z2 as usize))) == 0
+                            // above pierce that upper plane. On solid stairs, keep `sub_air_mask`
+                            // unconditional while requiring `plane_pierced` for single-cell `z1 - 1`
+                            // grazing rays behind a riser lip.
+                            let z2_i = z2 as usize;
+                            let z2_hr_mask = if z2_i + 1 >= sz || z2_i + 1 >= 128 {
+                                0
                             } else {
-                                !flat_up_sub_air_blocked && !riser_air_blocked
+                                (hr_base_mask << (z2_i + 1)) & all_z_mask
                             };
-                            let uphill_riser = uphill_air_ok
+                            let uphill_hr_ok = (cum_meas_m & z2_hr_mask) == 0;
+                            let uphill_air_ok = if slab_over_air {
+                                (cum_kf_cols & (1u128 << z2_i)) == 0
+                            } else {
+                                !flat_up_sub_air_blocked && !(plane_pierced && riser_air_blocked)
+                            };
+                            let uphill_riser = uphill_hr_ok
+                                && uphill_air_ok
                                 && dz > 0
                                 && (dz as usize) <= max_step_cells
                                 && ((dz as f64) * res <= (span_xy + cfg.min_tread_depth_m) * max_tan)
                                 && (z2.saturating_sub(bot2.max(z1.saturating_sub(1))) as usize)
-                                    <= riser_tol_cells;
-                            let downhill_air_below = if slab_over_air {
-                                plane_pierced
+                                    <= riser_tol_cells
+                                && !(dz >= 1
+                                    && is_isolated_low_box(
+                                        &self.col_head,
+                                        &self.cand_z,
+                                        &self.cand_next,
+                                        &self.cand_reached,
+                                        tx,
+                                        ty,
+                                        z2 as isize,
+                                    ));
+                            // On solid descending stairs, steep downward rays from nose-mounted
+                            // LiDAR pass through open air above z2; only known_free strictly below
+                            // z2 indicates a real drop-off. On floating descending stairs, rays to
+                            // z2 cross z1 naturally, so test whether z2 itself was pierced.
+                            let downhill_below_z2_mask: u128 = if z2_i >= 1 {
+                                let lo = z2_i.saturating_sub(4);
+                                let hi = z2_i - 1;
+                                let w = hi - lo + 1;
+                                (((1u128 << w) - 1) << lo) & all_z_mask
                             } else {
-                                downhill_lip_air_blocked
-                                    || (below_tread_mask != 0
-                                        && (cum_kf_cols & below_tread_mask) != 0)
+                                0
                             };
-                            let downhill_riser = !downhill_air_below
+                            let downhill_air_below = if slab_over_air {
+                                (cum_kf_cols & (1u128 << z2_i)) != 0
+                            } else {
+                                downhill_below_z2_mask != 0
+                                    && (cum_kf_cols & downhill_below_z2_mask) != 0
+                            };
+                            let downhill_riser = flat_hr_ok
+                                && !downhill_air_below
                                 && dz < 0
                                 && ((-dz) as usize) <= max_step_cells
                                 && (((-dz) as f64) * res <= (span_xy + cfg.min_tread_depth_m) * max_tan);
@@ -751,10 +1018,12 @@ impl LocalSurfaceClassifier {
                                 bridged = true;
                                 if dz >= 0 {
                                     bridged_up_or_flat = true;
+                                    bridge_top_z = bridge_top_z.max(z2_i);
                                 } else {
                                     min_bridged_z = Some(
-                                        min_bridged_z.map_or(z2 as usize, |p| p.min(z2 as usize)),
+                                        min_bridged_z.map_or(z2_i, |p| p.min(z2_i)),
                                     );
+                                    bridge_bot_z = bridge_bot_z.min(z2_i);
                                 }
                                 if self.cand_reached[nc] == 0 {
                                     self.cand_reached[nc] = 1;
@@ -765,17 +1034,27 @@ impl LocalSurfaceClassifier {
                         t_cur = self.cand_next[nc];
                     }
                     if bridged {
-                        // Fill occluded intermediate tread cells so 4-wheel support stays continuous.
+                        // Fill occluded intermediate tread cells so 4-wheel support stays continuous,
+                        // and register bridged riser columns in col_sup_head so Pass 4 does not
+                        // dump their riser voxels into obstacle_bits.
                         let fill_z = if bridged_up_or_flat {
                             z1_i
                         } else {
                             min_bridged_z.unwrap_or(z1_i)
                         };
+                        let sup_top = bridge_top_z.max(fill_z) as u16;
+                        let sup_bot = bridge_bot_z.min(fill_z) as u16;
                         for m in 1..k {
                             let fx = (ix + dx * m) as usize;
                             let fy = (iy + dy * m) as usize;
                             let f_col = fy * sx + fx;
                             set_bit(support_out, fill_z * plane + f_col);
+                            let s_idx = self.sup_z.len();
+                            let s_next = self.col_sup_head[f_col];
+                            self.col_sup_head[f_col] = s_idx as i32;
+                            self.sup_z.push(sup_top);
+                            self.sup_bot.push(sup_bot);
+                            self.sup_next.push(s_next);
                         }
                         break;
                     }
@@ -1314,11 +1593,12 @@ mod tests {
             }
         }
 
-        // Confirmed known_free beneath the lip blocks downhill bridging.
+        // Confirmed known_free strictly below the lower tread (real cliff/overhang void)
+        // blocks downhill bridging, whereas open air above s3_iz in front of the riser does not.
         let kf_ix = ((1.61 - aabb_min[0]) / res) as usize;
         for iy in 6..34 {
-            mark_voxel(&mut kf, sx, sy, kf_ix, iy, s4_iz - 1);
-            mark_voxel(&mut kf, sx, sy, kf_ix, iy, s4_iz - 2);
+            mark_voxel(&mut kf, sx, sy, kf_ix, iy, s3_iz - 1);
+            mark_voxel(&mut kf, sx, sy, kf_ix, iy, s3_iz - 2);
         }
         clf.classify(
             sx,
@@ -1369,12 +1649,14 @@ mod tests {
                 mark_voxel(&mut meas, sx, sy, ix, iy, step_iz);
             }
         }
-        // Mark known_free along descending grazing rays above `z1 - m` (`m=1: z1-1`, `m=2: z1-1..z1-2`).
+        // Mark known_free along steep descending nose-LiDAR rays (> 45 deg down) above s3_iz.
         let lip_ix = ((1.69 - aabb_min[0]) / res).ceil() as usize;
         for iy in 6..34 {
             mark_voxel(&mut kf, sx, sy, lip_ix - 1, iy, s4_iz - 1);
+            mark_voxel(&mut kf, sx, sy, lip_ix - 1, iy, s4_iz - 2);
             mark_voxel(&mut kf, sx, sy, lip_ix - 2, iy, s4_iz - 1);
             mark_voxel(&mut kf, sx, sy, lip_ix - 2, iy, s4_iz - 2);
+            mark_voxel(&mut kf, sx, sy, lip_ix - 2, iy, s4_iz - 3);
             mark_voxel(&mut kf, sx, sy, lip_ix - 3, iy, s4_iz - 2);
             mark_voxel(&mut kf, sx, sy, lip_ix - 3, iy, s4_iz - 3);
         }
@@ -1508,6 +1790,91 @@ mod tests {
         assert!(
             !has_voxel(&sup, sx, sy, 42, cy, s5_iz),
             "plane-piercing opening between elevated slabs must stay blocked"
+        );
+    }
+
+    // Stair treads flanked by side-wall rims at tread height stay walkable support, while
+    // occluded uphill treads tolerate riser-height voxels and single-cell grazing air.
+    #[test]
+    fn keeps_walled_treads_and_uphill_riser_noise() {
+        let (sx, sy, sz, res) = (100usize, 50usize, 50usize, 0.05_f64);
+        let aabb_min = [-1.0, -1.25, 0.0];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        for ix in 6..92 {
+            let x = aabb_min[0] + (ix as f64 + 0.5) * res;
+            let z_top = if x < 0.80 {
+                0.0
+            } else {
+                (((x - 0.80) / 0.28).floor() + 1.0) * 0.20
+            };
+            let iz_top = (z_top / res).round().clamp(0.0, (sz - 1) as f64) as usize;
+            let step_idx = if x >= 0.80 { ((x - 0.80) / 0.28).floor() as usize } else { 0 };
+            let shadowed = x >= 0.80 && ((x - 0.80) % 0.28) < 0.06;
+            for iy in 14..36 {
+                if !shadowed {
+                    mark_voxel(&mut meas, sx, sy, ix, iy, iz_top);
+                }
+            }
+            // Side cheek-wall rims at iy=13 and iy=36 flush with each tread's height.
+            if x >= 0.80 && step_idx <= 4 {
+                for iz in 0..=iz_top {
+                    mark_voxel(&mut meas, sx, sy, ix, 13, iz);
+                    mark_voxel(&mut meas, sx, sy, ix, 36, iz);
+                }
+            }
+        }
+        // Tall riser-face column (wall_rim, not a candidate) plus single-cell grazing known_free
+        // at z1-1 before Step 3 (x=1.36) forces Pass 3 bridging past gap_ix.
+        let gap_ix = ((1.36 - aabb_min[0]) / res).floor() as usize;
+        let s2_iz = (0.40_f64 / res).round() as usize;
+        for iy in 14..36 {
+            for iz in 0..=(s2_iz + 2) {
+                mark_voxel(&mut meas, sx, sy, gap_ix, iy, iz);
+            }
+            mark_voxel(&mut kf, sx, sy, gap_ix, iy, s2_iz - 1);
+        }
+
+        let mut clf = LocalSurfaceClassifier::default();
+        let cfg = LocalSurfaceConfig::default();
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, cfg.support_height_m], cfg, &mut sup, &mut obs,
+        ));
+        let s2_ix = ((1.20 - aabb_min[0]) / res) as usize;
+        let s4_ix = ((1.80 - aabb_min[0]) / res) as usize;
+        let s4_iz = (0.80_f64 / res).round() as usize;
+        assert!(
+            has_voxel(&sup, sx, sy, s2_ix, 14, s2_iz) && !has_voxel(&obs, sx, sy, s2_ix, 14, s2_iz),
+            "tread cell right next to flush side wall rim must stay walkable"
+        );
+        assert!(
+            has_voxel(&obs, sx, sy, s2_ix, 13, s2_iz) && !has_voxel(&sup, sx, sy, s2_ix, 13, s2_iz),
+            "side wall rim itself must remain obstacle"
+        );
+        assert!(
+            has_voxel(&sup, sx, sy, s4_ix, 25, s4_iz),
+            "uphill tread behind riser voxel and z1-1 grazing ray must stay connected"
+        );
+        assert!(
+            !has_voxel(&obs, sx, sy, gap_ix, 25, s2_iz + 1)
+                && !has_voxel(&obs, sx, sy, gap_ix, 25, s2_iz + 2),
+            "bridged stair riser voxels must not be dumped into obstacle_bits"
+        );
+
+        // Real overhang above z2 blocks bridging across the gap column.
+        for iy in 14..36 {
+            mark_voxel(&mut meas, sx, sy, gap_ix, iy, s2_iz + 8);
+        }
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, cfg.support_height_m], cfg, &mut sup, &mut obs,
+        ));
+        assert!(
+            !has_voxel(&sup, sx, sy, s4_ix, 25, s4_iz),
+            "genuine overhang above z2 must still block uphill bridging"
         );
     }
 }

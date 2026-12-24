@@ -124,6 +124,7 @@ pub struct NavdConfig {
     pub obstacle_voxel_size_m: f64,
     pub live_obstacle_inflation_radius_m: f64,
     pub live_obstacle_ray_clear_max_range_m: f64,
+    pub live_obstacle_min_hits: u32,
     pub collision_cylinder_radius_m: f64,
     pub collision_cylinder_offset_m: f64,
     /// Half-length and half-width for turns and MPPI, including the platform's XY margin.
@@ -158,13 +159,10 @@ pub struct NavdConfig {
     pub control_loop_p95_utilization_limit: f64,
     pub local_map_debug_points: usize,
     pub depth_supplement: DepthConfig,
-    pub glass_guard_enabled: bool,
-    pub glass_guard_class_id: u32,
     pub glass_spec_intensity_min: f32,
     pub octo_options: LtMlsPlannerConfig,
     pub terrain_semantics_enabled: bool,
     pub terrain_cost_params: TerrainCostParams,
-    pub terrain_semantics_bspline_weight: f64,
 }
 
 impl Default for NavdConfig {
@@ -215,10 +213,11 @@ impl Default for NavdConfig {
             recovery_rotate_speed: 0.85,
             recovery_escape_distance_m: 0.35,
             recovery_timeout_s: 10.0,
-            velocity_smoother_enabled: true,
+            velocity_smoother_enabled: false,
             obstacle_voxel_size_m: 0.05,
             live_obstacle_inflation_radius_m: 0.0,
             live_obstacle_ray_clear_max_range_m: 5.0,
+            live_obstacle_min_hits: 1,
             collision_cylinder_radius_m: 0.28,
             collision_cylinder_offset_m: 0.15,
             turn_half_extents_m: None,
@@ -226,7 +225,7 @@ impl Default for NavdConfig {
             collision_clearance_above_m: 0.80,
             max_step_height_m: 0.25,
             min_tread_depth_m: 0.20,
-            max_climb_pitch_rad: 0.75,
+            max_climb_pitch_rad: 0.70,
             lower_body_half_length_m: 0.0,
             lower_body_half_width_m: 0.0,
             wheelbase_half_length_m: 0.0,
@@ -244,7 +243,7 @@ impl Default for NavdConfig {
             // walkable <= 30.5 deg ramps and 16x28 cm stairs stay executable while >= 35 deg stays blocked.
             segment_risk_stop: 75.0,
             segment_risk_resume: 68.0,
-            segment_map_max_age_s: 0.35,
+            segment_map_max_age_s: 1.5,
             odom_max_age_s: 1.5,
             cloud_max_age_s: 2.0,
             tf_max_age_s: 1.0,
@@ -255,13 +254,10 @@ impl Default for NavdConfig {
             control_loop_p95_utilization_limit: 0.85,
             local_map_debug_points: 0,
             depth_supplement: DepthConfig::default(),
-            glass_guard_enabled: false,
-            glass_guard_class_id: 0,
-            glass_spec_intensity_min: crate::specular_glass::DEFAULT_SPEC_INTENSITY_MIN,
+            glass_spec_intensity_min: crate::glass_barrier::DEFAULT_SPEC_INTENSITY_MIN,
             octo_options: default_planner_config(),
             terrain_semantics_enabled: true,
             terrain_cost_params: TerrainCostParams::default(),
-            terrain_semantics_bspline_weight: 1.5,
         }
     }
 }
@@ -558,6 +554,12 @@ impl NavdConfig {
         if let Some(v) = env_f64("LINGTU_NAV_LIVE_OBSTACLE_RAY_CLEAR_MAX_RANGE_M")? {
             cfg.live_obstacle_ray_clear_max_range_m = v;
         }
+        if let Some(v) = env_opt("LINGTU_NAV_LIVE_OBSTACLE_MIN_HITS") {
+            let parsed = v
+                .parse::<u32>()
+                .map_err(|_| "invalid LINGTU_NAV_LIVE_OBSTACLE_MIN_HITS")?;
+            cfg.live_obstacle_min_hits = parsed.clamp(1, 4);
+        }
         if let Some(v) = env_f64("LINGTU_NAV_ODOM_MAX_AGE_S")? {
             cfg.odom_max_age_s = v;
         }
@@ -587,24 +589,16 @@ impl NavdConfig {
             cfg.depth_supplement.enabled =
                 parse_bool(&v, "LINGTU_NAV_DEPTH_SUPPLEMENT_ENABLED")?;
         }
-        if let Some(v) = env_opt("LINGTU_NAV_GLASS_GUARD_ENABLED") {
-            cfg.glass_guard_enabled = parse_bool(&v, "LINGTU_NAV_GLASS_GUARD_ENABLED")?;
-        }
-        if let Some(v) = env_opt("LINGTU_NAV_GLASS_GUARD_CLASS_ID") {
-            cfg.glass_guard_class_id = v
-                .parse()
-                .map_err(|_| "invalid LINGTU_NAV_GLASS_GUARD_CLASS_ID")?;
-        }
-        if let Some(v) = env_f64("LINGTU_NAV_GLASS_SPEC_INTENSITY_MIN")? {
-            if !v.is_finite() || v <= 0.0 {
-                return Err("invalid LINGTU_NAV_GLASS_SPEC_INTENSITY_MIN".to_owned());
-            }
-            cfg.glass_spec_intensity_min = v.clamp(1.0, 65535.0) as f32;
-        }
         if let Some(v) = env_opt("LINGTU_NAV_CAMERA_TO_BODY") {
             cfg.depth_supplement.camera_to_body =
                 parse_csv_pose6(&v, "LINGTU_NAV_CAMERA_TO_BODY")?;
             cfg.depth_supplement.extrinsic_set = true;
+        }
+        if let Some(v) = env_f64("LINGTU_NAV_GLASS_SPEC_INTENSITY_MIN")? {
+            if !v.is_finite() || v < 0.0 {
+                return Err("invalid LINGTU_NAV_GLASS_SPEC_INTENSITY_MIN".to_owned());
+            }
+            cfg.glass_spec_intensity_min = v as f32;
         }
         if let Some(v) = env_f64("LINGTU_NAV_DEPTH_SCALE")? {
             if !v.is_finite() || v <= 0.0 {
@@ -832,21 +826,6 @@ impl NavdConfig {
                 "--depth-supplement" => {
                     cfg.depth_supplement.enabled = parse_bool(&next(&mut i)?, a)?;
                 }
-                "--glass-guard" => {
-                    cfg.glass_guard_enabled = parse_bool(&next(&mut i)?, a)?;
-                }
-                "--glass-guard-class-id" => {
-                    cfg.glass_guard_class_id = next(&mut i)?
-                        .parse()
-                        .map_err(|_| "--glass-guard-class-id expects unsigned integer")?;
-                }
-                "--glass-spec-intensity-min" => {
-                    let v = parse_f64(&mut i, a)?;
-                    if !v.is_finite() || v <= 0.0 {
-                        return Err("--glass-spec-intensity-min expects positive number".to_owned());
-                    }
-                    cfg.glass_spec_intensity_min = v.clamp(1.0, 65535.0) as f32;
-                }
                 "--max-speed-mps" | "--path-follower-max-speed-mps" => {
                     cfg.max_speed_mps = parse_f64(&mut i, a)?;
                 }
@@ -871,6 +850,9 @@ impl NavdConfig {
                 }
                 "--live-obstacle-ray-clear-max-range-m" => {
                     cfg.live_obstacle_ray_clear_max_range_m = parse_f64(&mut i, a)?;
+                }
+                "--live-obstacle-min-hits" => {
+                    cfg.live_obstacle_min_hits = parse_f64(&mut i, a)?.round().clamp(1.0, 4.0) as u32;
                 }
                 "--vehicle-length-m" => length = Some(parse_f64(&mut i, a)?),
                 "--vehicle-width-m" => width = Some(parse_f64(&mut i, a)?),
@@ -1040,7 +1022,6 @@ impl NavdConfig {
                 | "--live-obstacle-decay-s"
                 | "--live-obstacle-ray-clearing-interval-s"
                 | "--live-obstacle-max-clearing-rays"
-                | "--live-obstacle-min-hits"
                 | "--dynamic-min-cells"
                 | "--dynamic-min-speed-mps"
                 | "--dynamic-confirm-frames"
@@ -1140,9 +1121,6 @@ impl NavdConfig {
             cfg.terrain_cost_params.support_height_m = v.max(0.0);
         } else if cfg.octo_options.support_height_m > 0.0 {
             cfg.terrain_cost_params.support_height_m = cfg.octo_options.support_height_m;
-        }
-        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_BSPLINE_WEIGHT")? {
-            cfg.terrain_semantics_bspline_weight = v.max(0.0);
         }
 
         if cfg.map_id.is_empty() && !cfg.map_path.is_empty() {

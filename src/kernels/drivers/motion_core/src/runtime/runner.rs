@@ -9,13 +9,11 @@ use std::time::Duration;
 use lingtu_zenoh_bus::generated::topics;
 
 use crate::common::{
-    BodyResult, MotionError, Velocity, CMD_DAMP, CMD_DISABLE_MOTORS, K_DRIVER_MOTION_PRINCIPAL,
-    K_LEASE_REFRESH_PERIOD_MS,
+    BodyResult, MotionError, Velocity, K_DRIVER_MOTION_PRINCIPAL, K_LEASE_REFRESH_PERIOD_MS,
 };
 use crate::config::DriverConfig;
 use crate::core::{Action, ActionReason, MotionCore};
 use crate::posture::PostureControl;
-use crate::profile_switch::ProfileSwitch;
 use crate::runtime::body::{steady_now_ns, wall_epoch_s, Body, BodyBridge};
 use crate::runtime::bus::DriverBus;
 use crate::status::{
@@ -29,13 +27,12 @@ const SEC_NS: i64 = 1_000_000_000;
 const CONTROL_STATE_PERIOD_NS: i64 = 50 * MS_NS;
 const JOINT_STATE_PERIOD_NS: i64 = 34 * MS_NS;
 const CONTROL_INSPECT_PERIOD_NS: i64 = 200 * MS_NS;
-// Shorter than navd's 400 ms settled hold so DOSO releases its walking lease into
-// active standing before physical_settled completes.
-const IDLE_LEASE_RELEASE_DELAY_NS: i64 = 300 * MS_NS;
+const IDLE_LEASE_RELEASE_DELAY_NS: i64 = 1000 * MS_NS;
 const EXTERNAL_STATE_PERIOD_NS: i64 = 20 * MS_NS;
 const LEASE_REFRESH_PERIOD_NS: i64 = K_LEASE_REFRESH_PERIOD_MS * MS_NS;
 const POSTURE_INSPECT_PERIOD_NS: i64 = 100 * MS_NS;
 const STOP_LOG_REPEAT_PERIOD_NS: i64 = 5 * SEC_NS;
+const TRANSIENT_RPC_RETRY_NS: i64 = 100 * MS_NS;
 
 fn output_kind(action: &Action) -> &'static str {
     match action.reason {
@@ -60,7 +57,6 @@ struct LoopState<'a> {
     reconnect_delay_ns: i64,
     core: MotionCore,
     writer_gate: CmdVelWriterGate,
-    profile_switch: ProfileSwitch,
     posture_control: PostureControl,
     stats: RuntimeStats,
     last_zero_cmd_ns: i64,
@@ -87,7 +83,6 @@ impl<'a> LoopState<'a> {
             reconnect_delay_ns: cfg.reconnect_delay_ms.saturating_mul(MS_NS),
             core,
             writer_gate: CmdVelWriterGate::new(),
-            profile_switch: ProfileSwitch::new(&cfg.stairs_up_profile, &cfg.stairs_down_profile),
             posture_control: PostureControl::new(),
             stats,
             last_zero_cmd_ns: 0,
@@ -144,13 +139,33 @@ impl<'a> LoopState<'a> {
     }
 
     fn apply_result(&mut self, body: &dyn Body, result: &BodyResult) {
-        self.stats.connected = result.transport_ok && result.state.connected;
+        let transient_timeout = !result.transport_ok
+            && result.state.reason == "rpc_timeout"
+            && result.state.control_assured;
+        self.stats.connected = if transient_timeout {
+            result.state.connected
+        } else {
+            result.transport_ok && result.state.connected
+        };
         self.stats.control = result.state.clone();
         self.stats.body = body.state();
         self.stats.health = body.health();
+        // Backfill hardware telemetry from BodyState when the backend only reports it there (e.g. Go2).
+        let bt = &self.stats.body.telemetry;
+        let ct = &mut self.stats.control.telemetry;
+        ct.battery_soc_pct = ct.battery_soc_pct.or(bt.battery_soc_pct);
+        ct.battery_voltage_v = ct.battery_voltage_v.or(bt.battery_voltage_v);
+        ct.battery_current_a = ct.battery_current_a.or(bt.battery_current_a);
+        ct.max_motor_temp_c = ct.max_motor_temp_c.or(bt.max_motor_temp_c);
+        ct.roll_deg = ct.roll_deg.or(bt.roll_deg);
+        ct.pitch_deg = ct.pitch_deg.or(bt.pitch_deg);
+        ct.fault_recoverable = ct.fault_recoverable.or(bt.fault_recoverable);
+        if self.stats.control.body_height_m.is_none() && self.stats.body.height_available {
+            self.stats.control.body_height_m = Some(self.stats.body.height_m);
+        }
         self.stats.control.connected = self.stats.connected;
         self.stats.ready = result.state.ready;
-        if !result.transport_ok {
+        if !result.transport_ok && !transient_timeout {
             self.stats.control.ready = false;
             self.stats.control.control_assured = false;
             if self.stats.control.reason.is_empty() {
@@ -315,8 +330,22 @@ impl<'a> LoopState<'a> {
         if !result.transport_ok {
             self.stats.backend_errors += 1;
             let reason = self.stats.control.reason.clone();
+            let transient_kept = reason == "rpc_timeout" && self.stats.control.control_assured;
+            if transient_kept {
+                self.stats.last_error = reason;
+                let _ = self.publish_control_state(bus);
+                let after_ns = steady_now_ns();
+                self.next_control_state_ns = after_ns + CONTROL_STATE_PERIOD_NS;
+                self.next_probe_ns = after_ns + self.reconnect_delay_ns.min(TRANSIENT_RPC_RETRY_NS);
+                return;
+            }
+            let retry_ns = if reason == "rpc_timeout" {
+                self.reconnect_delay_ns.min(TRANSIENT_RPC_RETRY_NS)
+            } else {
+                self.reconnect_delay_ns
+            };
             self.stop_output(body, bus, &reason, op, call_ms, false);
-            self.next_probe_ns = now_ns + self.reconnect_delay_ns;
+            self.next_probe_ns = steady_now_ns() + retry_ns;
             return;
         }
         if !result.accepted {
@@ -338,7 +367,8 @@ impl<'a> LoopState<'a> {
             }
             let reason = result.state.reason.clone();
             self.stop_output(body, bus, &reason, op, call_ms, result.stop_confirmed);
-            self.next_probe_ns = now_ns + self.reconnect_delay_ns;
+            let retry_ns = self.reconnect_delay_ns.min(200 * MS_NS);
+            self.next_probe_ns = now_ns + retry_ns;
             self.next_acquire_ns = self.next_probe_ns;
             return;
         }
@@ -362,6 +392,7 @@ impl<'a> LoopState<'a> {
         } else {
             self.stats.zeros_sent += 1;
         }
+        self.next_control_state_ns = now_ns;
     }
 
     fn inspect_control(&mut self, body: &mut dyn Body, now_ns: i64) {
@@ -402,13 +433,24 @@ impl<'a> LoopState<'a> {
 
         if !result.transport_ok {
             self.stats.backend_errors += 1;
-            if !acquiring {
+            let retry_ns = if self.stats.control.reason == "rpc_timeout" {
+                self.reconnect_delay_ns.min(TRANSIENT_RPC_RETRY_NS)
+            } else {
+                self.reconnect_delay_ns
+            };
+            let transient_kept =
+                self.stats.control.reason == "rpc_timeout" && self.stats.control.control_assured;
+            if transient_kept {
+                self.stats.last_error = self.stats.control.reason.clone();
+                let _ = self.publish_control_state(bus);
+                self.next_control_state_ns = steady_now_ns() + CONTROL_STATE_PERIOD_NS;
+            } else if !acquiring {
                 let reason = self.stats.control.reason.clone();
                 self.stop_output(body, bus, &reason, "refresh", call_ms, false);
             } else {
                 self.stats.zero_output = false;
             }
-            self.next_probe_ns = now_ns + self.reconnect_delay_ns;
+            self.next_probe_ns = steady_now_ns() + retry_ns;
             self.next_acquire_ns = self.next_probe_ns;
             return;
         }
@@ -589,16 +631,8 @@ pub fn run_driver_loop(
 
         state.receive_command(bus);
 
-        if let Some(req) = bus.take_profile_request(wall_epoch_s()) {
-            if !state.posture_control.holds_motion() {
-                state.profile_switch.request(&req, now_ns);
-            }
-        }
-
         if let Some(req) = bus.take_posture_request() {
             let fresh_zero = state.fresh_zero(now_ns);
-            let profile_busy =
-                state.profile_switch.holds_motion() && !state.profile_switch.needs_command();
             let reply = {
                 let mut bridge = BodyBridge::new(body);
                 state.posture_control.request(
@@ -606,24 +640,9 @@ pub fn run_driver_loop(
                     &mut bridge,
                     &state.zero_producer,
                     fresh_zero,
-                    profile_busy,
+                    false,
                 )
             };
-            let disable = req.action == CMD_DISABLE_MOTORS;
-            let damp_cmd = req.action == CMD_DAMP;
-            if (disable || damp_cmd) && reply.result.as_ref().is_some_and(|r| r.calls > 0) {
-                state.profile_switch.cancel(if damp_cmd {
-                    "emergency_damp"
-                } else {
-                    "operator_motor_disable"
-                });
-            } else if reply.new_request
-                && !disable
-                && !damp_cmd
-                && (!reply.ack.final_result || reply.ack.accepted)
-            {
-                state.profile_switch.reset_blocked();
-            }
             if let Some(ref res) = reply.result {
                 if res.calls > 0 {
                     state.stats.backend_calls += u64::from(res.calls);
@@ -639,14 +658,7 @@ pub fn run_driver_loop(
             state.next_control_state_ns = now_ns;
         }
 
-        let held_before = state.profile_switch.holds_motion();
         let posture_held_before = state.posture_control.holds_motion();
-        if !body.external_selected() {
-            let fresh_zero = state.fresh_zero(now_ns);
-            let mut bridge = BodyBridge::new(body);
-            state.profile_switch.step(&mut bridge, now_ns, fresh_zero);
-        }
-        let profile_hold = state.profile_switch.holds_motion();
         let external = bus.take_external();
 
         if body.external_selected() {
@@ -683,7 +695,7 @@ pub fn run_driver_loop(
                     state.stats.body = body.state();
                     state.stats.health = body.health();
                 }
-                state.posture_control.observe_body(&body.state());
+                state.posture_control.observe_control(&body.state(), &state.stats.control);
                 state.next_probe_ns = now_ns + POSTURE_INSPECT_PERIOD_NS;
             }
             state.stats.ready = false;
@@ -701,32 +713,9 @@ pub fn run_driver_loop(
                     );
                 }
             }
-            state.posture_control.observe_body(&body.state());
-            state.core.reset();
-        } else if profile_hold {
-            if !held_before {
-                if state.stats.capabilities.control_lease {
-                    let _ = state.stop_and_release(
-                        body,
-                        "profile_transition",
-                        "profile_transition_stop_unconfirmed",
-                    );
-                } else {
-                    state.stats.zero_output = false;
-                    state.stats.zero_output = body.stop().confirms_stop();
-                }
-            }
-            state.stats.ready = false;
-            state.stats.control.ready = false;
-            state.stats.control.control_assured = false;
-            state.stats.control.reason = "profile_transition".to_string();
-            state.stats.body = body.state();
+            state.posture_control.observe_control(&body.state(), &state.stats.control);
             state.core.reset();
         } else if state.stats.capabilities.control_lease {
-            if held_before {
-                state.next_probe_ns = now_ns;
-                state.next_acquire_ns = now_ns;
-            }
             if state.stats.control.control_assured {
                 if now_ns >= state.next_probe_ns {
                     state.refresh_control(body, bus, now_ns, false);
@@ -790,7 +779,6 @@ pub fn run_driver_loop(
                             state.idle_lease_since_ns =
                                 if still_wants_motion { 0 } else { post_ns };
                             state.send(body, bus, &effective, post_ns);
-                            state.next_control_state_ns = post_ns;
                         } else {
                             state.stats.last_reason = action.reason.name().to_string();
                             state.stats.zero_output =
@@ -808,7 +796,6 @@ pub fn run_driver_loop(
                     }
                 } else {
                     state.send(body, bus, &action, send_time_ns);
-                    state.next_control_state_ns = send_time_ns;
                     if !state.stats.control.control_assured || want_motion {
                         state.idle_lease_since_ns = 0;
                     } else {
@@ -839,7 +826,7 @@ pub fn run_driver_loop(
                 state.next_probe_ns = send_time_ns + CONTROL_INSPECT_PERIOD_NS;
             }
         } else {
-            if held_before || posture_held_before {
+            if posture_held_before {
                 state.next_probe_ns = now_ns;
             }
             if now_ns >= state.next_probe_ns {
@@ -850,22 +837,23 @@ pub fn run_driver_loop(
             let send_time_ns = steady_now_ns();
             if let Some(action) = state.core.take(send_time_ns) {
                 state.send(body, bus, &action, send_time_ns);
-                state.next_control_state_ns = send_time_ns;
             }
         }
 
-        if now_ns >= next_external_state_ns {
+        // Re-sample after blocking RPCs so deadlines set from send_time_ns/post_ns
+        // fire on this tick instead of starving behind loop-start now_ns.
+        let post_step_ns = steady_now_ns();
+        if post_step_ns >= next_external_state_ns {
             let _ = bus.write_external_state(&body.external_state(), wall_epoch_s());
-            next_external_state_ns = now_ns + EXTERNAL_STATE_PERIOD_NS;
+            next_external_state_ns = post_step_ns + EXTERNAL_STATE_PERIOD_NS;
         }
-        if now_ns >= state.next_control_state_ns {
+        if post_step_ns >= state.next_control_state_ns {
             let _ = state.publish_control_state(bus);
-            let _ = bus.write_profile_state(state.profile_switch.status(), wall_epoch_s());
-            state.next_control_state_ns = now_ns + CONTROL_STATE_PERIOD_NS;
+            state.next_control_state_ns = post_step_ns + CONTROL_STATE_PERIOD_NS;
         }
-        if now_ns >= next_status_ns {
+        if post_step_ns >= next_status_ns {
             state.write_status(body);
-            next_status_ns = now_ns + SEC_NS;
+            next_status_ns = post_step_ns + SEC_NS;
         }
 
         next_tick_ns = sleep_until_next_tick(next_tick_ns, period_ns);

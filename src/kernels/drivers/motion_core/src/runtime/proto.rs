@@ -189,7 +189,7 @@ pub struct BodyHeightCapability {
 pub const ROBOT_MODE_KIND_LOCOMOTION_PROFILE: i32 = 1;
 pub const ROBOT_MODE_KIND_RECOVERY_ACTION: i32 = 2;
 pub const ROBOT_MODE_KIND_BODY_HEIGHT_PROFILE: i32 = 3;
-pub const ROBOT_MODE_AVAILABILITY_AVAILABLE: i32 = 1;
+pub const ROBOT_MODE_AVAILABILITY_AVAILABLE: i32 = 2;
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct RobotModeCapability {

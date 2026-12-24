@@ -464,33 +464,13 @@ impl SafetyGrid2D {
     /// Merge `other` into `self` with element-wise max, projecting across shifted origins
     /// or differing resolutions. Fast integer-shift path when resolutions match.
     pub fn merge_max(&mut self, other: &Self) -> bool {
-        self.merge_max_impl(other, None)
-    }
-
-    /// Same as `merge_max`, updating only cells where `mask[idx] != 0`.
-    pub fn merge_max_masked(&mut self, other: &Self, mask: &[u8]) -> bool {
-        if mask.len() != self.data.len() {
-            return false;
-        }
-        self.merge_max_impl(other, Some(mask))
-    }
-
-    fn merge_max_impl(&mut self, other: &Self, mask: Option<&[u8]>) -> bool {
         if self.rows == 0 || self.cols == 0 || other.rows == 0 || other.cols == 0 {
             return false;
         }
         if self.same_geometry(other) {
-            if let Some(m) = mask {
-                for ((dst, &src), &obs) in self.data.iter_mut().zip(&other.data).zip(m) {
-                    if obs != 0 && src.is_finite() {
-                        *dst = dst.max(src);
-                    }
-                }
-            } else {
-                for (dst, &src) in self.data.iter_mut().zip(&other.data) {
-                    if src.is_finite() {
-                        *dst = dst.max(src);
-                    }
+            for (dst, &src) in self.data.iter_mut().zip(&other.data) {
+                if src.is_finite() {
+                    *dst = dst.max(src);
                 }
             }
             return true;
@@ -514,9 +494,6 @@ impl SafetyGrid2D {
                     let src_row = sr * other.cols;
                     for c in c_start..c_end {
                         let di = dst_row + c;
-                        if mask.is_some_and(|m| m[di] == 0) {
-                            continue;
-                        }
                         let sc = (c as isize + dx) as usize;
                         let v = other.data[src_row + sc];
                         if v.is_finite() {
@@ -533,9 +510,6 @@ impl SafetyGrid2D {
             let row_off = r * self.cols;
             for c in 0..self.cols {
                 let di = row_off + c;
-                if mask.is_some_and(|m| m[di] == 0) {
-                    continue;
-                }
                 let wx = self.origin_x + (c as f64 + 0.5) * self.resolution;
                 if let Some((sr, sc)) = other.world_to_cell(wx, wy) {
                     overlapped = true;
@@ -782,35 +756,6 @@ pub fn build_height_risk_grid(
     grid
 }
 
-/// Computes local surface slope/step/roughness risk from lowest support returns.
-#[allow(clippy::too_many_arguments)]
-pub fn build_surface_risk_grid(
-    terrain_xyzi: &[f32],
-    pose: Pose6D,
-    radius: f64,
-    resolution: f64,
-    z_min: f64,
-    z_max: f64,
-    soft_height_m: f64,
-    hard_height_m: f64,
-    soft_slope_deg: f64,
-    hard_slope_deg: f64,
-) -> SafetyGrid2D {
-    build_surface_risk_mask(
-        terrain_xyzi,
-        pose,
-        radius,
-        resolution,
-        z_min,
-        z_max,
-        soft_height_m,
-        hard_height_m,
-        soft_slope_deg,
-        hard_slope_deg,
-    )
-    .0
-}
-
 /// Computes local surface slope/step risk alongside a per-cell ground-support mask
 /// (`1` iff continuous ground returns exist with no vertical obstacle or low overhang column).
 #[allow(clippy::too_many_arguments)]
@@ -825,6 +770,7 @@ pub fn build_surface_risk_mask(
     hard_height_m: f64,
     soft_slope_deg: f64,
     hard_slope_deg: f64,
+    canopy_height_m: f64,
 ) -> (SafetyGrid2D, Vec<u8>) {
     let size = ((2.0 * radius) / resolution + 1e-9).floor().max(1.0) as usize;
     let ox = SafetyGrid2D::snapped_origin(pose.x, radius, resolution);
@@ -844,7 +790,24 @@ pub fn build_surface_risk_mask(
         if let Some((r, col)) = grid.world_to_cell(x, y) {
             let idx = grid.index(r, col);
             min_z[idx] = min_z[idx].min(c[2]);
-            max_z[idx] = max_z[idx].max(c[2]);
+        }
+    }
+    // Exclude overhead tree canopies / doorway lintels above robot clearance height.
+    let canopy_limit = if canopy_height_m.is_finite() && canopy_height_m > 0.3 {
+        canopy_height_m as f32
+    } else {
+        0.78_f32
+    };
+    for c in terrain_xyzi.chunks_exact(4) {
+        let (x, y, z, h) = (c[0] as f64, c[1] as f64, c[2] as f64, c[3]);
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() || !h.is_finite() || z <= z_floor || z >= z_ceil {
+            continue;
+        }
+        if let Some((r, col)) = grid.world_to_cell(x, y) {
+            let idx = grid.index(r, col);
+            if min_z[idx].is_finite() && (c[2] - min_z[idx]) <= canopy_limit {
+                max_z[idx] = max_z[idx].max(c[2]);
+            }
         }
     }
 
@@ -1925,7 +1888,7 @@ mod tests {
 
         let mut risk = build_height_risk_grid(&xyzi, pose, 3.0, 0.2, 0.14, 0.25);
         let (surf, support) =
-            build_surface_risk_mask(&xyzi, pose, 3.0, 0.2, -1.5, 1.8, 0.14, 0.25, 20.0, 35.0);
+            build_surface_risk_mask(&xyzi, pose, 3.0, 0.2, -1.5, 1.8, 0.14, 0.25, 20.0, 35.0, 0.78);
         let _ = risk.merge_max(&surf);
 
         let mut rolling = RollingExplorationMap::new(30, 24, 0.2, 8.0, 0.10, 1.80, 0.25).unwrap();
@@ -1995,7 +1958,7 @@ mod tests {
             }
         }
         let (surf, support) =
-            build_surface_risk_mask(&xyzi, pose, 3.0, 0.2, -1.5, 2.5, 0.14, 0.25, 20.0, 35.0);
+            build_surface_risk_mask(&xyzi, pose, 3.0, 0.2, -1.5, 2.5, 0.14, 0.25, 20.0, 35.0, 0.78);
 
         // Mid-staircase cell must keep ground support and risk <= navd resume limit (68).
         let stair_c = surf.world_to_cell(1.1, 0.1).unwrap();

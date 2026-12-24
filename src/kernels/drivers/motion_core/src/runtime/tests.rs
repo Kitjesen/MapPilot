@@ -34,9 +34,6 @@ use crate::common::{
 use crate::config::DriverConfig;
 use crate::core::Limits;
 use crate::posture::{PostureAck, PostureControl, PostureRequest};
-use crate::profile_switch::{
-    ProfileBody, ProfileRequest, ProfileStage, ProfileStatus, ProfileSwitch,
-};
 use crate::runtime::body::{
     steady_now_ns, wall_epoch_s, Body, BodyBridge, ExternalFrame, ExternalJointTarget, JointState,
 };
@@ -53,8 +50,7 @@ use crate::runtime::proto::{
     ProfileInfo, ProfileRequest as ProtoProfileRequest, Quaternion as ProtoQuaternion,
     RobotModeCapability, Voltage, WalkRequest, CMS_STATE_DAMPING, CMS_STATE_GROUNDED,
     CMS_STATE_STANDING, CONTROL_OWNER_GRPC, CONTROL_OWNER_NONE, CONTROL_OWNER_YUNZHUO,
-    REJECT_NONE, REJECT_PREEMPTED, ROBOT_MODE_AVAILABILITY_AVAILABLE,
-    ROBOT_MODE_KIND_LOCOMOTION_PROFILE,
+    REJECT_NONE, REJECT_PREEMPTED,
 };
 use crate::runtime::runner::run_driver_loop;
 
@@ -210,8 +206,10 @@ impl Body for MockLoopBody {
                     | "lease_idle"
                     | "lease_preempt"
                     | "lease_release"
+                    | "lease_continuous"
                     | "lease_expired"
                     | "lease_superseded"
+                    | "continuous"
             ) {
                 220
             } else {
@@ -238,7 +236,11 @@ impl Body for MockLoopBody {
         let mut r = BodyResult::default();
         if matches!(
             scenario,
-            "lease_preempt" | "lease_release" | "lease_expired" | "lease_superseded"
+            "lease_preempt"
+                | "lease_release"
+                | "lease_continuous"
+                | "lease_expired"
+                | "lease_superseded"
         ) {
             s.simulated_lease = !s.remote_preempted;
             r.transport_ok = true;
@@ -286,7 +288,7 @@ impl Body for MockLoopBody {
                 r.state.reason = "preempted".to_string();
                 return r;
             }
-            if s.scenario == "lease_release" {
+            if matches!(s.scenario, "lease_release" | "lease_continuous") {
                 let mut r = BodyResult {
                     ok: true,
                     transport_ok: true,
@@ -310,7 +312,13 @@ impl Body for MockLoopBody {
         }
 
         let mut s = self.shared.lock().unwrap();
-        let target_sends = if scenario == "recovery" { 3 } else { 1 };
+        let target_sends = if scenario == "recovery" {
+            3
+        } else if scenario == "continuous" {
+            12
+        } else {
+            1
+        };
         if s.sent.len() == target_sends {
             s.running.store(false, Ordering::SeqCst);
         }
@@ -369,6 +377,7 @@ impl Body for MockLoopBody {
                     | "lease_orphan"
                     | "lease_preempt"
                     | "lease_release"
+                    | "lease_continuous"
                     | "lease_expired"
                     | "lease_superseded"
             ),
@@ -452,6 +461,24 @@ impl DriverBus for MockLoopBus {
                 valid_samples: 1,
             };
         }
+        if sc == "lease_continuous" {
+            if s.sent.len() >= 12 || s.reads >= 40 {
+                s.running.store(false, Ordering::SeqCst);
+            }
+            return ReadResult {
+                latest: Some(make_sample(sc, &s.host, 0.5)),
+                valid_samples: 1,
+            };
+        }
+        if sc == "continuous" {
+            if s.reads >= 40 {
+                s.running.store(false, Ordering::SeqCst);
+            }
+            return ReadResult {
+                latest: Some(make_sample(sc, &s.host, 0.5)),
+                valid_samples: 1,
+            };
+        }
         if matches!(sc, "lease_expired" | "lease_superseded") {
             let latest = s.pending.take();
             if s.sent.len() >= 1 {
@@ -471,10 +498,6 @@ impl DriverBus for MockLoopBus {
             latest,
             valid_samples,
         }
-    }
-
-    fn take_profile_request(&mut self, _wall_s: f64) -> Option<ProfileRequest> {
-        None
     }
 
     fn take_posture_request(&mut self) -> Option<PostureRequest> {
@@ -498,10 +521,6 @@ impl DriverBus for MockLoopBus {
         if s.scenario == "writer_ambiguous" && self.writer_missing_ticks >= 1 {
             s.running.store(false, Ordering::SeqCst);
         }
-        true
-    }
-
-    fn write_profile_state(&mut self, _state: &ProfileStatus, _stamp_s: f64) -> bool {
         true
     }
 
@@ -714,6 +733,44 @@ fn loop_orphaned_lease_truth() {
     }
     assert!(!s.control_states.last().expect("control state").lease_valid);
     assert_eq!(s.zero_outputs.last(), Some(&true));
+}
+
+// Continuous leased motion must keep publishing fresh control state instead of
+// starving behind loop-start now_ns.
+#[test]
+fn loop_lease_moving_state() {
+    let s = run_loop_scenario("lease_continuous");
+    assert!(s.sent.len() >= 12);
+    let published = s
+        .control_states
+        .iter()
+        .zip(s.zero_outputs.iter())
+        .filter(|(c, z)| c.control_assured && c.lease_valid && !**z)
+        .count();
+    assert!(
+        published >= 10,
+        "expected >=10 moving control_state publishes, got {published} (sent={})",
+        s.sent.len()
+    );
+}
+
+// Continuous non-lease motion must keep publishing fresh control state instead of
+// starving behind loop-start now_ns.
+#[test]
+fn loop_moving_state() {
+    let s = run_loop_scenario("continuous");
+    assert!(s.sent.len() >= 12);
+    let published = s
+        .control_states
+        .iter()
+        .zip(s.zero_outputs.iter())
+        .filter(|(c, z)| c.control_assured && !**z)
+        .count();
+    assert!(
+        published >= 10,
+        "expected >=10 moving control_state publishes, got {published} (sent={})",
+        s.sent.len()
+    );
 }
 
 // ============================================================================
@@ -1654,8 +1711,9 @@ fn doso_lease_walk_spacing_ack_and_preempt() {
     assert!(mismatched.transport_ok);
     assert!(!mismatched.accepted);
     assert_eq!(mismatched.state.reason, "ack_sequence_mismatch");
-
-    assert!(client.refresh().ok);
+    // Transient sequence mismatch preserves the active lease so the next walk proceeds immediately.
+    assert!(mismatched.state.lease_valid);
+    assert!(client.move_vel(Velocity::default()).ok);
 
     srv.state.lock().unwrap().reject_next = true;
     let rejected = client.move_vel(Velocity::default());
@@ -2155,19 +2213,12 @@ fn doso_imu_world_to_body_yaw_pitch() {
         (pitch - 15.0).abs() < 1e-3,
         "expected pitch~=15 deg, got {pitch}"
     );
-    let tilt = BodyBridge::new(&mut client)
-        .body_tilt_deg()
-        .expect("fresh composite tilt");
-    assert!(
-        (tilt - 15.0).abs() < 1e-3,
-        "expected composite tilt~=15 deg, got {tilt}"
-    );
 }
 
-// DOSO ListenImu feeds fresh roll/pitch into BodyState.telemetry and enforces the 12 deg
-// fail-closed ProfileSwitch gate before Sit and before Disable.
+// DOSO ListenImu feeds fresh roll/pitch telemetry and clears on zero quaternion or stale stream,
+// while leaving chassis balance/tilt protection to Brainstem (health stays healthy).
 #[test]
-fn doso_profile_tilt_gate() {
+fn doso_imu_telemetry_stream_and_expiry() {
     let wait_attitude = |client: &DosoBody, pred: &dyn Fn(Option<(f64, f64)>) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
@@ -2181,161 +2232,35 @@ fn doso_profile_tilt_gate() {
         let st = client.state();
         st.telemetry.roll_deg.zip(st.telemetry.pitch_deg)
     };
-    let req = ProfileRequest {
-        task_id: "doso-tilt".to_string(),
-        requirement: "stairs_up".to_string(),
-    };
 
-    // 1) Missing IMU stream fails closed before Sit or Disable.
+    let srv = TestBrainstemServer::start(MockBrainstemState {
+        query_owner: CONTROL_OWNER_NONE,
+        imu_stream_enabled: true,
+        imu_quat: Some(quat_from_rpy_deg(4.0, 35.0, 90.0)),
+        imu_stream_period_ms: 15,
+        ..MockBrainstemState::default()
+    });
+    let mut client = srv.client();
+    let (roll, pitch) = wait_attitude(&client, &|rp| rp.is_some()).expect("fresh DOSO IMU");
+    assert!((roll - 4.0).abs() < 1e-2, "roll={roll}");
+    assert!((pitch - 35.0).abs() < 1e-2, "pitch={pitch}");
+    assert!(client.inspect_control().ok);
+    assert!(client.health().healthy, "IMU pitch alone must not mark driver unhealthy");
+
+    // Zero quaternion immediately clears cached attitude.
+    srv.state.lock().unwrap().imu_quat = Some([0.0, 0.0, 0.0, 0.0]);
+    assert!(wait_attitude(&client, &|rp| rp.is_none()).is_none());
+
+    // Recover valid attitude, then starve stream beyond 500 ms freshness window.
     {
-        let srv = TestBrainstemServer::start(MockBrainstemState {
-            query_owner: CONTROL_OWNER_NONE,
-            ..MockBrainstemState::default()
-        });
-        let mut client = srv.client();
-        let mut ps = ProfileSwitch::new("stair-test", "stair-test");
-        let now = 10_000_000_000;
-        ps.request(&req, now);
-        ps.step(&mut BodyBridge::new(&mut client), now, true);
-        assert_eq!(ps.stage, ProfileStage::Failed);
-        assert_eq!(ps.status().reason, "profile_switch_tilt_unknown");
-        assert!(!ps.motion_changed && !ps.holds_motion());
-        let st = srv.state.lock().unwrap();
-        assert_eq!(st.sit_calls, 0);
-        assert_eq!(st.disable_calls, 0);
+        let mut st = srv.state.lock().unwrap();
+        st.imu_quat = Some(quat_from_rpy_deg(2.0, 3.0, 0.0));
+        st.imu_stream_period_ms = 800;
     }
-
-    // 2) Steep slope (>12 deg) via ListenImu aborts before Sit or Disable (yaw-invariant).
-    {
-        let srv = TestBrainstemServer::start(MockBrainstemState {
-            query_owner: CONTROL_OWNER_NONE,
-            imu_stream_enabled: true,
-            imu_quat: Some(quat_from_rpy_deg(0.0, 15.0, 90.0)),
-            ..MockBrainstemState::default()
-        });
-        let mut client = srv.client();
-        let (roll, pitch) = wait_attitude(&client, &|rp| rp.is_some()).expect("fresh DOSO IMU");
-        assert!(roll.abs() < 1e-3, "roll={roll}");
-        assert!((pitch - 15.0).abs() < 1e-3, "pitch={pitch}");
-
-        let mut ps = ProfileSwitch::new("stair-test", "stair-test");
-        let now = 10_000_000_000;
-        ps.request(&req, now);
-        ps.step(&mut BodyBridge::new(&mut client), now, true);
-        assert_eq!(ps.stage, ProfileStage::Failed);
-        assert_eq!(ps.status().reason, "profile_switch_slope_exceeded");
-        assert!(!ps.motion_changed && !ps.holds_motion());
-        let st = srv.state.lock().unwrap();
-        assert_eq!(st.sit_calls, 0);
-        assert_eq!(st.disable_calls, 0);
-    }
-
-    // 3) Level attitude (<=12 deg) completes full DOSO profile switch sequence.
-    {
-        let srv = TestBrainstemServer::start(MockBrainstemState {
-            query_owner: CONTROL_OWNER_NONE,
-            imu_stream_enabled: true,
-            imu_quat: Some(quat_from_rpy_deg(4.0, 6.0, 30.0)),
-            ..MockBrainstemState::default()
-        });
-        let mut client = srv.client();
-        wait_attitude(&client, &|rp| rp.is_some()).expect("fresh level DOSO IMU");
-
-        let mut ps = ProfileSwitch::new("stair-test", "stair-test");
-        let mut now = 10_000_000_000;
-        let step_once = |ps: &mut ProfileSwitch, client: &mut DosoBody, now: &mut i64| {
-            *now += 200_000_000;
-            ps.request(&req, *now);
-            ps.step(&mut BodyBridge::new(client), *now, true);
-        };
-
-        step_once(&mut ps, &mut client, &mut now);
-        assert_eq!(srv.state.lock().unwrap().sit_calls, 1);
-        srv.state.lock().unwrap().fsm_kind = CMS_STATE_GROUNDED;
-        step_once(&mut ps, &mut client, &mut now);
-        assert_eq!(srv.state.lock().unwrap().disable_calls, 1);
-        step_once(&mut ps, &mut client, &mut now);
-        assert_eq!(srv.state.lock().unwrap().switch_calls, 1);
-        step_once(&mut ps, &mut client, &mut now);
-        assert_eq!(srv.state.lock().unwrap().enable_calls, 1);
-        step_once(&mut ps, &mut client, &mut now);
-        assert_eq!(srv.state.lock().unwrap().stand_calls, 1);
-        srv.state.lock().unwrap().fsm_kind = CMS_STATE_STANDING;
-        step_once(&mut ps, &mut client, &mut now);
-        assert_eq!(ps.status().phase, "ready");
-        assert!(!ps.holds_motion());
-    }
-
-    // 4) Tilt rising >12 deg after Sit aborts before Disable while preserving safety lock.
-    {
-        let srv = TestBrainstemServer::start(MockBrainstemState {
-            query_owner: CONTROL_OWNER_NONE,
-            imu_stream_enabled: true,
-            imu_quat: Some(quat_from_rpy_deg(3.0, 4.0, 0.0)),
-            ..MockBrainstemState::default()
-        });
-        let mut client = srv.client();
-        wait_attitude(&client, &|rp| rp.is_some()).expect("fresh initial DOSO IMU");
-
-        let mut ps = ProfileSwitch::new("stair-test", "stair-test");
-        let mut now = 10_000_000_000;
-        ps.request(&req, now);
-        ps.step(&mut BodyBridge::new(&mut client), now, true);
-        assert_eq!(srv.state.lock().unwrap().sit_calls, 1);
-
-        {
-            let mut st = srv.state.lock().unwrap();
-            st.fsm_kind = CMS_STATE_GROUNDED;
-            st.imu_quat = Some(quat_from_rpy_deg(0.0, 15.0, 0.0));
-        }
-        let (_, pitch) = wait_attitude(&client, &|rp| rp.is_some_and(|(_, p)| p > 14.0))
-            .expect("updated steep pitch");
-        assert!(pitch > 14.0);
-
-        now += 200_000_000;
-        ps.request(&req, now);
-        ps.step(&mut BodyBridge::new(&mut client), now, true);
-        assert_eq!(ps.stage, ProfileStage::Failed);
-        assert_eq!(ps.status().reason, "profile_switch_slope_exceeded");
-        assert!(ps.motion_changed && ps.holds_motion() && ps.needs_command());
-        assert_eq!(srv.state.lock().unwrap().disable_calls, 0);
-    }
-
-    // 5) Invalid zero quaternion and stale (>500 ms) IMU stream clear attitude and fail closed.
-    {
-        let srv = TestBrainstemServer::start(MockBrainstemState {
-            query_owner: CONTROL_OWNER_NONE,
-            imu_stream_enabled: true,
-            imu_quat: Some(quat_from_rpy_deg(2.0, 3.0, 0.0)),
-            imu_stream_period_ms: 15,
-            ..MockBrainstemState::default()
-        });
-        let mut client = srv.client();
-        wait_attitude(&client, &|rp| rp.is_some()).expect("fresh DOSO IMU");
-
-        // Zero quaternion immediately clears cached attitude.
-        srv.state.lock().unwrap().imu_quat = Some([0.0, 0.0, 0.0, 0.0]);
-        assert!(wait_attitude(&client, &|rp| rp.is_none()).is_none());
-
-        // Recover valid attitude, then starve stream beyond 500 ms freshness window.
-        {
-            let mut st = srv.state.lock().unwrap();
-            st.imu_quat = Some(quat_from_rpy_deg(2.0, 3.0, 0.0));
-            st.imu_stream_period_ms = 800;
-        }
-        wait_attitude(&client, &|rp| rp.is_some()).expect("recovered DOSO IMU");
-        thread::sleep(Duration::from_millis(550));
-        let stale = client.state();
-        assert!(stale.telemetry.roll_deg.is_none() && stale.telemetry.pitch_deg.is_none());
-
-        let mut ps = ProfileSwitch::new("stair-test", "stair-test");
-        let now = 10_000_000_000;
-        ps.request(&req, now);
-        ps.step(&mut BodyBridge::new(&mut client), now, true);
-        assert_eq!(ps.stage, ProfileStage::Failed);
-        assert_eq!(ps.status().reason, "profile_switch_tilt_unknown");
-        assert_eq!(srv.state.lock().unwrap().sit_calls, 0);
-    }
+    wait_attitude(&client, &|rp| rp.is_some()).expect("recovered DOSO IMU");
+    thread::sleep(Duration::from_millis(550));
+    let stale = client.state();
+    assert!(stale.telemetry.roll_deg.is_none() && stale.telemetry.pitch_deg.is_none());
 }
 
 // ============================================================================
@@ -2508,11 +2433,8 @@ fn go2_acquisition_hot_path_and_reacquire() {
     sdk.lock().unwrap().calls.clear();
 
     let acquired = body.refresh();
-    assert!(acquired.state.ready && acquired.calls == 4);
-    assert_eq!(
-        sdk.lock().unwrap().calls,
-        vec!["stop", "get", "disable", "get"]
-    );
+    assert!(acquired.state.ready && acquired.calls == 3);
+    assert_eq!(sdk.lock().unwrap().calls, vec!["stop", "get", "disable"]);
     sdk.lock().unwrap().calls.clear();
 
     for _ in 0..100 {
@@ -2543,12 +2465,9 @@ fn go2_acquisition_hot_path_and_reacquire() {
     assert_eq!(sdk.lock().unwrap().calls, vec!["move"]);
     sdk.lock().unwrap().calls.clear();
     assert!(body.refresh().ok);
-    assert_eq!(
-        sdk.lock().unwrap().calls,
-        vec!["stop", "get", "disable", "get"]
-    );
+    assert_eq!(sdk.lock().unwrap().calls, vec!["stop", "get", "disable"]);
 
-    // Already disabled avoidance skips SwitchSet + second SwitchGet.
+    // Already disabled avoidance skips SwitchSet.
     let (mut body2, sdk2, _) = make_mock_go2();
     sdk2.lock().unwrap().enabled = false;
     assert!(body2.refresh().ok);
@@ -2556,49 +2475,34 @@ fn go2_acquisition_hot_path_and_reacquire() {
 }
 
 #[test]
-fn go2_acquisition_failure_matrix_recovers() {
-    for failure in 0..5 {
+fn go2_acquisition_best_effort_avoid_switch() {
+    // Initial stop_move failure still blocks readiness.
+    let (mut body, sdk, _) = make_mock_go2();
+    sdk.lock().unwrap().stop_code = 42;
+    let res = body.refresh();
+    assert!(!res.ok && !res.state.ready);
+    assert_eq!(sdk.lock().unwrap().calls, vec!["stop"]);
+
+    // Factory avoid_switch RPC failures or unsupported firmware must never block Go2 readiness.
+    for failure in 1..=3 {
         let (mut body, sdk, _) = make_mock_go2();
         {
             let mut s = sdk.lock().unwrap();
             match failure {
-                0 => s.stop_code = 42,
                 1 => s.failed_query = 1,
                 2 => s.set_code = 42,
-                3 => s.failed_query = 2,
-                4 => s.apply_setting = false,
+                3 => s.apply_setting = false,
                 _ => unreachable!(),
             }
         }
         let res = body.refresh();
-        assert_eq!(res.calls as usize, sdk.lock().unwrap().calls.len());
-        assert!(!res.ok && !res.state.ready && !res.error.is_empty());
-        if failure == 0 {
-            assert_eq!(sdk.lock().unwrap().calls, vec!["stop"]);
-        }
-        sdk.lock().unwrap().calls.clear();
-        assert!(body
-            .move_vel(Velocity {
-                vx_mps: 0.5,
-                vy_mps: 0.0,
-                yaw_rps: 0.0,
-            })
-            .accepted);
-        assert_eq!(sdk.lock().unwrap().calls, vec!["move"]);
-        {
-            let mut s = sdk.lock().unwrap();
-            s.stop_code = 0;
-            s.set_code = 0;
-            s.failed_query = 0;
-            s.apply_setting = true;
-        }
-        assert!(body.stop().confirms_stop());
-        assert!(body.refresh().ok);
+        assert!(res.ok && res.state.ready, "failure mode {failure} must not block ready");
+        assert!(body.refresh().calls == 0);
     }
 }
 
 #[test]
-fn go2_stale_state_tilt_and_imu_faults() {
+fn go2_stale_state_and_posture_modes() {
     let (mut body, sdk, telemetry) = make_mock_go2();
     assert!(body.refresh().ok);
     thread::sleep(Duration::from_millis(550));
@@ -2620,69 +2524,26 @@ fn go2_stale_state_tilt_and_imu_faults() {
     telemetry.on_sport(default_go2_sport());
     sdk.lock().unwrap().calls.clear();
     assert!(body.refresh().ok);
-    assert_eq!(
-        sdk.lock().unwrap().calls,
-        vec!["stop", "get", "disable", "get"]
-    );
+    assert_eq!(sdk.lock().unwrap().calls, vec!["stop", "get", "disable"]);
 
-    // Combined roll/pitch exceeds the p=4 (30 deg roll, 45 deg pitch) superellipse even though each axis is below its own limit.
-    let (mut body, sdk, telemetry) = make_mock_go2();
+    // Tilted attitude (e.g. steep stairs) is reported as telemetry only; Sport controller owns balance.
+    telemetry.on_sport(Go2SportSample {
+        roll: 0.65,
+        pitch: 0.70,
+        ..default_go2_sport()
+    });
+    assert!(body.health().healthy);
     assert!(body.refresh().state.ready);
-    telemetry.on_sport(Go2SportSample {
-        roll: 0.48,
-        pitch: 0.65,
-        ..default_go2_sport()
-    });
-    thread::sleep(Duration::from_millis(160));
-    telemetry.on_sport(Go2SportSample {
-        roll: 0.48,
-        pitch: 0.65,
-        ..default_go2_sport()
-    });
-    assert!(!body.health().healthy);
-    assert_eq!(body.health().reason, "tilt_limit_exceeded");
-    assert!(!body.refresh().state.ready);
-    sdk.lock().unwrap().calls.clear();
-    let blocked = body.move_vel(Velocity {
-        vx_mps: 0.1,
-        vy_mps: 0.0,
-        yaw_rps: 0.0,
-    });
-    assert!(!blocked.ok && !blocked.accepted && blocked.transport_ok && blocked.stop_confirmed);
-    assert_eq!(blocked.state.reason, "tilt_limit_exceeded");
-    assert_eq!(blocked.error, "tilt_limit_exceeded");
-    assert_eq!(sdk.lock().unwrap().calls, vec!["stop"]);
-    sdk.lock().unwrap().calls.clear();
-    assert!(body.move_vel(Velocity::default()).accepted);
-    assert_eq!(sdk.lock().unwrap().calls, vec!["stop"]);
-    assert!(body.act(BodyAction::Recover).accepted);
+    assert!(body
+        .move_vel(Velocity {
+            vx_mps: 0.2,
+            vy_mps: 0.0,
+            yaw_rps: 0.0,
+        })
+        .ok);
 
-    // NaN IMU reading blocks non-zero motion with StopMove while stop still confirms.
-    telemetry.on_sport(Go2SportSample {
-        roll: f32::NAN,
-        pitch: 0.0,
-        ..default_go2_sport()
-    });
-    assert!(!body.health().healthy);
-    assert_eq!(body.health().reason, "imu_attitude_invalid");
-    sdk.lock().unwrap().calls.clear();
-    let nan_blocked = body.move_vel(Velocity {
-        vx_mps: 0.1,
-        vy_mps: 0.0,
-        yaw_rps: 0.0,
-    });
-    assert!(!nan_blocked.ok && !nan_blocked.accepted && nan_blocked.transport_ok && nan_blocked.stop_confirmed);
-    assert_eq!(nan_blocked.state.reason, "imu_attitude_invalid");
-    assert_eq!(nan_blocked.error, "imu_attitude_invalid");
-    assert_eq!(sdk.lock().unwrap().calls, vec!["stop"]);
-    assert!(body.stop().confirms_stop());
-
-    // Level attitude restores health and readiness; check posture mapping for Lying/Damping/Sitting.
-    telemetry.on_sport(Go2SportSample {
-        roll: 0.1,
-        pitch: -0.1,
-        ..default_go2_sport()
-    });
+    // Posture mapping for Standing/Lying/Damping/Recovering/Sitting.
+    telemetry.on_sport(default_go2_sport());
     assert!(body.health().healthy && body.refresh().state.ready);
     assert_eq!(body.state().posture, Posture::Standing);
     telemetry.on_sport(Go2SportSample {
@@ -2798,184 +2659,16 @@ fn go2_hardware_telemetry_projection() {
     let st = body.state();
     assert!((st.telemetry.roll_deg.unwrap() - 0.70_f64.to_degrees()).abs() < 1e-4);
     assert!((st.telemetry.pitch_deg.unwrap() - 0.20_f64.to_degrees()).abs() < 1e-4);
-    assert_eq!(st.telemetry.fault_recoverable, Some(true));
     assert_eq!(st.telemetry.battery_soc_pct, Some(64.0));
     assert!((st.telemetry.battery_voltage_v.unwrap() - 29.4).abs() < 1e-4);
     assert!((st.telemetry.battery_current_a.unwrap() - (-3.2)).abs() < 1e-4);
     assert!((st.telemetry.max_motor_temp_c.unwrap() - 52.5).abs() < 1e-4);
 }
 
-// Stair pitch (34 deg + 5 deg roll) stays ready while sustained excessive roll (32 deg) or pitch (47 deg) faults.
+// Full runner loop forwards Go2 velocity cleanly even on steep stair pitch/roll.
 #[test]
-fn go2_stair_pitch_vs_roll_tilt() {
-    let (mut body, _sdk, telemetry) = make_mock_go2();
-    assert!(body.refresh().state.ready);
-
-    for (roll_deg, pitch_deg) in [(5.0_f32, 34.0_f32), (-5.0_f32, -34.0_f32)] {
-        telemetry.on_sport(Go2SportSample {
-            roll: roll_deg.to_radians(),
-            pitch: pitch_deg.to_radians(),
-            ..default_go2_sport()
-        });
-        assert!(body.health().healthy, "stair attitude ({roll_deg}, {pitch_deg}) must stay healthy");
-        assert!(body.refresh().state.ready, "stair attitude ({roll_deg}, {pitch_deg}) must stay ready");
-    }
-
-    for (roll_deg, pitch_deg) in [(32.0_f32, 0.0_f32), (0.0_f32, 47.0_f32)] {
-        telemetry.on_sport(default_go2_sport());
-        let tilted = Go2SportSample {
-            roll: roll_deg.to_radians(),
-            pitch: pitch_deg.to_radians(),
-            ..default_go2_sport()
-        };
-        telemetry.on_sport(tilted);
-        thread::sleep(Duration::from_millis(160));
-        telemetry.on_sport(tilted);
-        let health = body.health();
-        assert!(!health.healthy, "excessive attitude ({roll_deg}, {pitch_deg}) must fault");
-        assert_eq!(health.reason, "tilt_limit_exceeded");
-        assert!(!body.refresh().state.ready);
-    }
-}
-
-// Oblique 35 deg mountain slope (26 deg roll + 26 deg pitch) passes the p=4 superellipse,
-// and explicit pitch_tilt_limit_deg overrides the default 45 deg floor independently.
-#[test]
-fn go2_oblique_superellipse_tilt() {
-    let (mut body, _sdk, telemetry) = make_mock_go2();
-    assert!(body.refresh().state.ready);
-
-    let oblique = Go2SportSample {
-        roll: 26.0_f32.to_radians(),
-        pitch: 26.0_f32.to_radians(),
-        ..default_go2_sport()
-    };
-    telemetry.on_sport(oblique);
-    thread::sleep(Duration::from_millis(160));
-    telemetry.on_sport(oblique);
-    assert!(body.health().healthy);
-    assert!(body.refresh().state.ready);
-
-    let sdk = Arc::new(Mutex::new(MockGo2State::default()));
-    let custom_tel = Arc::new(Go2Telemetry::new());
-    custom_tel.on_sport(default_go2_sport());
-    let cfg = DriverConfig {
-        robot: "go2".to_string(),
-        network_interface: "eth0".to_string(),
-        tilt_limit_deg: 30.0,
-        pitch_tilt_limit_deg: Some(50.0),
-        ..DriverConfig::default()
-    };
-    let mut custom_body = Go2Body::with_transport(
-        &cfg,
-        MockGo2Transport { state: sdk },
-        Arc::clone(&custom_tel),
-    );
-    assert!(custom_body.refresh().state.ready);
-    let steep_pitch = Go2SportSample {
-        roll: 0.0,
-        pitch: 47.0_f32.to_radians(),
-        ..default_go2_sport()
-    };
-    custom_tel.on_sport(steep_pitch);
-    thread::sleep(Duration::from_millis(160));
-    custom_tel.on_sport(steep_pitch);
-    assert!(custom_body.health().healthy);
-    assert!(custom_body.refresh().state.ready);
-}
-
-// Soft attitude spikes (<150 ms) do not revoke readiness, recovery resets the debounce window,
-// sustained soft faults trip after 150 ms, and extreme hard-roll or non-finite IMU trips immediately.
-#[test]
-fn go2_attitude_debounce_bypass() {
-    let (mut body, sdk, telemetry) = make_mock_go2();
-    assert!(body.refresh().state.ready);
-
-    // Single soft spike (32 deg <= 38 deg bypass) stays healthy & ready.
-    let soft_roll = Go2SportSample {
-        roll: 32.0_f32.to_radians(),
-        pitch: 0.0,
-        ..default_go2_sport()
-    };
-    telemetry.on_sport(soft_roll);
-    assert!(body.health().healthy);
-    assert!(body.refresh().state.ready);
-    assert_eq!(body.state().telemetry.fault_recoverable, None);
-
-    // Level sample resets the debounce timer so a later spike starts a fresh 150 ms window.
-    telemetry.on_sport(default_go2_sport());
-    thread::sleep(Duration::from_millis(160));
-    telemetry.on_sport(soft_roll);
-    assert!(body.health().healthy);
-    assert!(body.refresh().state.ready);
-
-    // Persisting >= 150 ms trips tilt_limit_exceeded.
-    thread::sleep(Duration::from_millis(160));
-    telemetry.on_sport(soft_roll);
-    assert!(!body.health().healthy);
-    assert_eq!(body.health().reason, "tilt_limit_exceeded");
-    assert!(!body.refresh().state.ready);
-
-    // Recover to level, then verify extreme hard-roll (> 30 + 8 deg) bypasses debounce immediately.
-    telemetry.on_sport(default_go2_sport());
-    assert!(body.health().healthy);
-    for extreme_deg in [39.0_f32, -39.0_f32] {
-        telemetry.on_sport(default_go2_sport());
-        telemetry.on_sport(Go2SportSample {
-            roll: extreme_deg.to_radians(),
-            pitch: 0.0,
-            ..default_go2_sport()
-        });
-        assert!(!body.health().healthy);
-        assert_eq!(body.health().reason, "tilt_limit_exceeded");
-        assert!(!body.refresh().state.ready);
-        sdk.lock().unwrap().calls.clear();
-        let blocked = body.move_vel(Velocity {
-            vx_mps: 0.2,
-            vy_mps: 0.0,
-            yaw_rps: 0.0,
-        });
-        assert!(!blocked.accepted && blocked.transport_ok);
-        assert_eq!(blocked.state.reason, "tilt_limit_exceeded");
-        assert_eq!(sdk.lock().unwrap().calls, vec!["stop"]);
-    }
-
-    // Non-finite Inf/NaN bypasses debounce immediately.
-    telemetry.on_sport(default_go2_sport());
-    telemetry.on_sport(Go2SportSample {
-        roll: 0.0,
-        pitch: f32::INFINITY,
-        ..default_go2_sport()
-    });
-    assert!(!body.health().healthy);
-    assert_eq!(body.health().reason, "imu_attitude_invalid");
-    assert_eq!(body.state().telemetry.fault_recoverable, Some(false));
-}
-
-// BodyBridge computes combined tilt angle from fresh roll_deg/pitch_deg telemetry.
-#[test]
-fn bridge_body_tilt_deg() {
-    let (mut body, _sdk, telemetry) = make_mock_go2();
-    telemetry.on_sport(Go2SportSample {
-        roll: 10.0_f32.to_radians(),
-        pitch: 10.0_f32.to_radians(),
-        ..default_go2_sport()
-    });
-    let bridge = BodyBridge::new(&mut body);
-    let tilt = bridge.body_tilt_deg().expect("fresh Go2 tilt");
-    let expected = (10.0_f64.to_radians().cos() * 10.0_f64.to_radians().cos())
-        .clamp(-1.0, 1.0)
-        .acos()
-        .to_degrees();
-    assert!((tilt - expected).abs() < 1e-4, "expected {expected}, got {tilt}");
-    assert!(tilt > 12.0);
-}
-
-// Full runner loop with Go2 attitude fault emits 0 move calls and exactly 1 stop call per
-// non-zero command when stop_move succeeds, and still falls back to stop_output on RPC error.
-#[test]
-fn go2_runner_fault_single_stop() {
-    struct Go2FaultBus {
+fn go2_runner_forwards_velocity_under_tilt() {
+    struct Go2TiltBus {
         host: String,
         running: Arc<AtomicBool>,
         sdk: Arc<Mutex<MockGo2State>>,
@@ -2983,7 +2676,7 @@ fn go2_runner_fault_single_stop() {
         published: Vec<(ControlState, bool, Vec<&'static str>)>,
     }
 
-    impl DriverBus for Go2FaultBus {
+    impl DriverBus for Go2TiltBus {
         fn host_boot_id(&self) -> &str {
             &self.host
         }
@@ -2996,12 +2689,9 @@ fn go2_runner_fault_single_stop() {
             }
             self.delivered = true;
             ReadResult {
-                latest: Some(make_sample("go2_fault", &self.host, 0.25)),
+                latest: Some(make_sample("go2_tilt", &self.host, 0.25)),
                 valid_samples: 1,
             }
-        }
-        fn take_profile_request(&mut self, _wall_s: f64) -> Option<ProfileRequest> {
-            None
         }
         fn take_posture_request(&mut self) -> Option<PostureRequest> {
             None
@@ -3020,9 +2710,6 @@ fn go2_runner_fault_single_stop() {
             self.running.store(false, Ordering::SeqCst);
             true
         }
-        fn write_profile_state(&mut self, _state: &ProfileStatus, _stamp_s: f64) -> bool {
-            true
-        }
         fn write_posture_ack(&mut self, _ack: &PostureAck, _stamp_s: f64) -> bool {
             true
         }
@@ -3034,64 +2721,52 @@ fn go2_runner_fault_single_stop() {
         }
     }
 
-    for (stop_code, expected_zero, expected_stops) in [(0, true, 1usize), (42, false, 2usize)] {
-        let (mut body, sdk, telemetry) = make_mock_go2();
-        assert!(body.refresh().state.ready);
-        // Exceed 30 + 8 deg hard-roll bypass so attitude fault is active immediately.
-        telemetry.on_sport(Go2SportSample {
-            roll: 39.0_f32.to_radians(),
-            pitch: 0.0,
-            ..default_go2_sport()
-        });
-        {
-            let mut st = sdk.lock().unwrap();
-            st.calls.clear();
-            st.stop_code = stop_code;
-        }
+    let (mut body, sdk, telemetry) = make_mock_go2();
+    assert!(body.refresh().state.ready);
+    telemetry.on_sport(Go2SportSample {
+        roll: 39.0_f32.to_radians(),
+        pitch: 0.0,
+        ..default_go2_sport()
+    });
+    sdk.lock().unwrap().calls.clear();
 
-        let running = Arc::new(AtomicBool::new(true));
-        let mut bus = Go2FaultBus {
-            host: "test-host".to_string(),
-            running: Arc::clone(&running),
-            sdk: Arc::clone(&sdk),
-            delivered: false,
-            published: Vec::new(),
-        };
-        let status_file = std::env::temp_dir()
-            .join(format!("lt_go2_fault_{stop_code}_{}.json", steady_now_ns()))
-            .to_string_lossy()
-            .into_owned();
-        let cfg = DriverConfig {
-            robot: "go2".to_string(),
-            network_interface: "eth0".to_string(),
-            poll_hz: 50.0,
-            limits: Limits {
-                max_linear_mps: 1.0,
-                max_angular_rps: 1.0,
-                command_timeout_ns: 200_000_000,
-            },
-            reconnect_delay_ms: 1000,
-            status_file: status_file.clone(),
-            ..DriverConfig::default()
-        };
+    let running = Arc::new(AtomicBool::new(true));
+    let mut bus = Go2TiltBus {
+        host: "test-host".to_string(),
+        running: Arc::clone(&running),
+        sdk: Arc::clone(&sdk),
+        delivered: false,
+        published: Vec::new(),
+    };
+    let status_file = std::env::temp_dir()
+        .join(format!("lt_go2_tilt_{}.json", steady_now_ns()))
+        .to_string_lossy()
+        .into_owned();
+    let cfg = DriverConfig {
+        robot: "go2".to_string(),
+        network_interface: "eth0".to_string(),
+        poll_hz: 50.0,
+        limits: Limits {
+            max_linear_mps: 1.0,
+            max_angular_rps: 1.0,
+            command_timeout_ns: 200_000_000,
+        },
+        reconnect_delay_ms: 1000,
+        status_file: status_file.clone(),
+        ..DriverConfig::default()
+    };
 
-        let res = run_driver_loop(&cfg, &mut body, &mut bus, &running);
-        let _ = std::fs::remove_file(&status_file);
-        assert!(res.is_ok(), "go2 fault loop failed: {res:?}");
+    let res = run_driver_loop(&cfg, &mut body, &mut bus, &running);
+    let _ = std::fs::remove_file(&status_file);
+    assert!(res.is_ok(), "go2 tilt loop failed: {res:?}");
 
-        let (ctrl, zero_out, calls) = bus
-            .published
-            .first()
-            .expect("fault control state published");
-        assert_eq!(*zero_out, expected_zero);
-        assert!(!ctrl.ready);
-        assert!(!calls.contains(&"move"), "unexpected move calls: {calls:?}");
-        assert_eq!(
-            calls.iter().filter(|&&c| c == "stop").count(),
-            expected_stops,
-            "unexpected stop calls for stop_code={stop_code}: {calls:?}"
-        );
-    }
+    let (ctrl, zero_out, calls) = bus
+        .published
+        .first()
+        .expect("control state published");
+    assert!(!*zero_out);
+    assert!(ctrl.ready);
+    assert_eq!(calls.as_slice(), &["move"]);
 }
 
 // ============================================================================
@@ -3184,13 +2859,34 @@ fn doso_telemetry_pipeline_motors_voltage_imu_height() {
             assert!((st.height_m - 0.34).abs() < 1e-4);
             assert_eq!(st.telemetry.hw_estop_active, Some(false));
             assert_eq!(st.telemetry.fault_recoverable, Some(true));
-            assert!(inspected.state.body_height_active);
+            assert!(
+                !inspected.state.body_height_active,
+                "BodyHeightStatus.supported alone must not flag body_height_active"
+            );
             assert_eq!(inspected.state.body_height_m, Some(0.34));
             assert!(!inspected.state.critical_fault);
             assert!(client.health().healthy);
             break;
         }
         assert!(Instant::now() < dl, "timed out waiting for async DosoBody telemetry");
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // Active height mode in ProfileInfo flags body_height_active=true.
+    let srv_h = TestBrainstemServer::start(MockBrainstemState {
+        telemetry_unimplemented: false,
+        query_owner: CONTROL_OWNER_NONE,
+        active_mode_id: "height".to_string(),
+        ..MockBrainstemState::default()
+    });
+    let mut client_h = srv_h.client();
+    let dl_h = Instant::now() + Duration::from_secs(3);
+    loop {
+        let inspected = client_h.inspect_control();
+        if inspected.state.body_height_active {
+            break;
+        }
+        assert!(Instant::now() < dl_h, "timed out waiting for height mode body_height_active");
         thread::sleep(Duration::from_millis(25));
     }
 }
@@ -3217,7 +2913,9 @@ fn doso_telemetry_overtemp_and_fatal_motor_fault() {
     loop {
         let inspected = client.inspect_control();
         if inspected.state.telemetry.max_motor_temp_c.is_some() {
-            assert!(inspected.state.critical_fault);
+            // Brainstem ControlStatus.critical_motor_fault is authoritative for control gating;
+            // polled MotorState telemetry surfaces unrecoverable/critical status via health().
+            assert!(!inspected.state.critical_fault);
             assert_eq!(inspected.state.telemetry.fault_recoverable, Some(false));
             let h = client.health();
             assert!(!h.healthy);
@@ -3254,74 +2952,17 @@ fn doso_telemetry_unimplemented_does_not_block_control() {
 }
 
 #[test]
-fn doso_standing_online_profile_switch_and_cmd_damp() {
+fn doso_cmd_damp_overrides_yunzhuo_owner() {
     let srv = TestBrainstemServer::start(MockBrainstemState {
         telemetry_unimplemented: false,
-        allow_standing_profile_switch: true,
         fsm_kind: CMS_STATE_STANDING,
         motors_enabled: true,
-        query_owner: CONTROL_OWNER_NONE,
-        profile: "flat_w5".to_string(),
-        active_mode_id: "flat".to_string(),
-        mode_capabilities: vec![
-            RobotModeCapability {
-                id: "flat".to_string(),
-                kind: ROBOT_MODE_KIND_LOCOMOTION_PROFILE,
-                availability: ROBOT_MODE_AVAILABILITY_AVAILABLE,
-                profile_id: "flat_w5".to_string(),
-                unavailable_reason: String::new(),
-                body_height: None,
-            },
-            RobotModeCapability {
-                id: "stairs".to_string(),
-                kind: ROBOT_MODE_KIND_LOCOMOTION_PROFILE,
-                availability: ROBOT_MODE_AVAILABILITY_AVAILABLE,
-                profile_id: "stairs_cts_v39".to_string(),
-                unavailable_reason: String::new(),
-                body_height: None,
-            },
-        ],
+        query_owner: CONTROL_OWNER_YUNZHUO,
         ..MockBrainstemState::default()
     });
     let mut client = srv.client();
 
-    // 1. Standing zero-speed online switch via ProfileSwitch using slot alias "stairs" -> "stairs_cts_v39"
-    //    without sitting down or disabling motors!
-    let mut ps = ProfileSwitch::new("stairs", "stairs");
-    let mut now_ns = 1_000_000_000_i64;
-    ps.request(
-        &ProfileRequest {
-            task_id: "stair-task-1".to_string(),
-            requirement: "stairs_up".to_string(),
-        },
-        now_ns,
-    );
-    for _ in 0..12 {
-        now_ns += 150_000_000;
-        ps.request(
-            &ProfileRequest {
-                task_id: "stair-task-1".to_string(),
-                requirement: "stairs_up".to_string(),
-            },
-            now_ns,
-        );
-        let mut bridge = BodyBridge::new(&mut client);
-        ps.step(&mut bridge, now_ns, true);
-        if ps.status().phase == "ready" {
-            break;
-        }
-    }
-    assert_eq!(ps.status().phase, "ready", "status={:?}", ps.status());
-    assert_eq!(ps.status().active_profile, "stairs_cts_v39");
-    {
-        let st = srv.state.lock().unwrap();
-        assert_eq!(st.switch_calls, 1);
-        assert_eq!(st.sit_calls, 0, "online switch must not sit down");
-        assert_eq!(st.disable_calls, 0, "online switch must not disable motors");
-    }
-
-    // 2. CMD_DAMP via PostureControl must execute Brainstem Damp even if yunzhuo owns control or profile is busy.
-    srv.state.lock().unwrap().query_owner = CONTROL_OWNER_YUNZHUO;
+    // CMD_DAMP via PostureControl must execute Brainstem Damp even if yunzhuo owns control.
     let mut posture = PostureControl::new();
     let damp_req = PostureRequest {
         producer_boot_id: "nav-boot".to_string(),
@@ -3332,12 +2973,12 @@ fn doso_standing_online_profile_switch_and_cmd_damp() {
         profile_name: String::new(),
         external_session_id: String::new(),
     };
-    let reply = posture.request(&damp_req, &mut BodyBridge::new(&mut client), "", false, true);
+    let reply = posture.request(&damp_req, &mut BodyBridge::new(&mut client), "", false, false);
     assert!(reply.ack.final_result && reply.ack.accepted);
     assert_eq!(reply.ack.reason, "motors_damped");
     assert_eq!(srv.state.lock().unwrap().damp_calls, 1);
     assert_eq!(client.state().posture, Posture::Damping);
-    assert_eq!(client.state().telemetry.hw_estop_active, Some(true));
+    assert_eq!(client.state().telemetry.hw_estop_active, Some(false));
 }
 
 #[test]

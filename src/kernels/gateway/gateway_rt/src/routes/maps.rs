@@ -935,8 +935,29 @@ pub async fn post_save_map(
 
 pub async fn post_load_map(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     JsonBody(req): JsonBody<LoadMapRequest>,
 ) -> Response {
+    if let Err(resp) = state.check_control_lease(header_client_id(&headers)) {
+        return resp;
+    }
+    match state.active_save_map_job_async().await {
+        Ok(Some(_)) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "map_save_in_progress",
+                "Cannot load map while SaveMap is active",
+            );
+        }
+        Err(err) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "map_save_status_unavailable",
+                format!("Cannot verify SaveMap status before load: {err}"),
+            );
+        }
+        Ok(None) => {}
+    }
     let name = req.name.trim();
     let dir = match map_dir_checked(&state, name) {
         Ok(d) => d,
@@ -4984,6 +5005,7 @@ mod tests {
 
         let resp = post_load_map(
             State(Arc::clone(&state)),
+            HeaderMap::new(),
             JsonBody(LoadMapRequest {
                 name: "demo_map".to_owned(),
                 relocalize: Some(true),

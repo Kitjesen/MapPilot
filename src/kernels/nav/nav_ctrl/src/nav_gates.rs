@@ -332,8 +332,8 @@ impl Default for ProgressCheckerConfig {
             progress_dist_m: 0.16,
             progress_yaw_rad: 0.25,
             yaw_progress_min_err_rad: 0.55,
-            stall_timeout_s: 2.0,
-            dead_end_timeout_s: 0.80,
+            stall_timeout_s: 4.0,
+            dead_end_timeout_s: 1.50,
             dead_end_speed_mps: 0.15,
             clear_hold_s: 0.30,
         }
@@ -1131,28 +1131,28 @@ mod tests {
         let mut pc_yaw = ProgressChecker::default();
         assert_eq!(pc_yaw.update([0.0, 0.0, 0.4], 0.0, 2.0, 0.0, 0.0, false, false), ProgressStatus::Progressing);
         assert_eq!(pc_yaw.update([0.0, 0.0, 0.4], 0.30, 1.70, 0.0, 1.8, false, false), ProgressStatus::Progressing);
-        assert_eq!(pc_yaw.update([0.0, 0.0, 0.4], 0.30, 1.70, 0.0, 3.5, false, false), ProgressStatus::Progressing);
-        assert_eq!(pc_yaw.update([0.0, 0.0, 0.4], 0.30, 1.70, 0.0, 3.9, false, false), ProgressStatus::Stalled);
+        assert_eq!(pc_yaw.update([0.0, 0.0, 0.4], 0.30, 1.70, 0.0, 5.5, false, false), ProgressStatus::Progressing);
+        assert_eq!(pc_yaw.update([0.0, 0.0, 0.4], 0.30, 1.70, 0.0, 5.9, false, false), ProgressStatus::Stalled);
 
         // Corridor dynamic block pauses timer without resetting prior static elapsed time.
         let mut pc_dyn = ProgressChecker::default();
         assert_eq!(pc_dyn.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, 1.0, false, false), ProgressStatus::Progressing);
-        assert_eq!(pc_dyn.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, 2.5, false, false), ProgressStatus::Progressing);
+        assert_eq!(pc_dyn.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, 3.5, false, false), ProgressStatus::Progressing);
         assert_eq!(pc_dyn.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, 6.0, true, false), ProgressStatus::PausedDynamic);
-        // 1.5 s was accumulated before pause -> needs only 0.5 s more once clear!
-        assert_eq!(pc_dyn.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, 6.3, false, false), ProgressStatus::Progressing);
-        assert_eq!(pc_dyn.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, 6.6, false, false), ProgressStatus::Stalled);
+        // 2.5 s was accumulated before pause -> needs 1.5 s more once clear!
+        assert_eq!(pc_dyn.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, 7.0, false, false), ProgressStatus::Progressing);
+        assert_eq!(pc_dyn.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, 7.6, false, false), ProgressStatus::Stalled);
 
-        // Wall-to-wall dead-end accelerates stall to 0.80 s and debounces 20 ms flicker for 0.30 s.
+        // Wall-to-wall dead-end accelerates stall to 1.50 s and debounces 20 ms flicker for 0.30 s.
         let mut pc_dead = ProgressChecker::default();
         assert_eq!(pc_dead.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.05, 1.00, false, true), ProgressStatus::Progressing);
-        assert_eq!(pc_dead.update([0.02, 0.0, 0.4], 0.0, 0.0, 0.05, 1.70, false, true), ProgressStatus::Progressing);
-        assert_eq!(pc_dead.update([0.02, 0.0, 0.4], 0.0, 0.0, 0.05, 1.82, false, true), ProgressStatus::Stalled);
+        assert_eq!(pc_dead.update([0.02, 0.0, 0.4], 0.0, 0.0, 0.05, 2.40, false, true), ProgressStatus::Progressing);
+        assert_eq!(pc_dead.update([0.02, 0.0, 0.4], 0.0, 0.0, 0.05, 2.52, false, true), ProgressStatus::Stalled);
         // 20 ms flicker where wall_to_wall_blocked momentarily drops false: MUST stay Stalled!
-        assert_eq!(pc_dead.update([0.02, 0.0, 0.4], 0.0, 0.0, 0.05, 1.84, false, false), ProgressStatus::Stalled);
-        assert_eq!(pc_dead.update([0.02, 0.0, 0.4], 0.0, 0.0, 0.05, 1.90, false, false), ProgressStatus::Stalled);
-        // Sustained clear condition >= 0.30 s (while elapsed < 2.0 s) releases stall latch.
-        assert_eq!(pc_dead.update([0.02, 0.0, 0.4], 0.0, 0.0, 0.05, 2.15, false, false), ProgressStatus::Progressing);
+        assert_eq!(pc_dead.update([0.02, 0.0, 0.4], 0.0, 0.0, 0.05, 2.54, false, false), ProgressStatus::Stalled);
+        assert_eq!(pc_dead.update([0.02, 0.0, 0.4], 0.0, 0.0, 0.05, 2.60, false, false), ProgressStatus::Stalled);
+        // Sustained clear condition >= 0.30 s (while elapsed < 4.0 s) releases stall latch.
+        assert_eq!(pc_dead.update([0.02, 0.0, 0.4], 0.0, 0.0, 0.05, 2.85, false, false), ProgressStatus::Progressing);
     }
 
     // Active stall past full stall_timeout_s ignores 1-2 tick clear flicker, yet resumes and
@@ -1161,11 +1161,11 @@ mod tests {
     fn progress_checker_debounced_resume() {
         let mut pc = ProgressChecker::default();
         assert_eq!(pc.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, 1.00, false, false), ProgressStatus::Progressing);
-        assert_eq!(pc.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, 3.10, false, false), ProgressStatus::Stalled);
+        assert_eq!(pc.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, 5.10, false, false), ProgressStatus::Stalled);
         assert!(pc.is_stalled());
 
         // 2x 20 ms clear_opening flicker while still stationary must NOT release the stall latch.
-        let first = 3.12;
+        let first = 5.12;
         let second = first + 0.02;
         assert!(!pc.try_resume(true, first));
         assert_eq!(pc.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, second, false, false), ProgressStatus::Stalled);
@@ -1177,7 +1177,7 @@ mod tests {
         // re-anchors cleanly so the next update returns Progressing (no permanent stair deadlock).
         let mut resumed_at = None;
         for step in 0..25 {
-            let t = 3.20 + (step as f64) * 0.02;
+            let t = 5.20 + (step as f64) * 0.02;
             let st = pc.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, t, false, false);
             assert_eq!(st, ProgressStatus::Stalled);
             if pc.try_resume(true, t) {
@@ -1186,7 +1186,7 @@ mod tests {
             }
         }
         let t_res = resumed_at.expect("sustained clear opening must release stall");
-        assert!(t_res >= 3.50 - 1e-9 && t_res <= 3.54, "expected ~0.30 s hold, got {t_res:.2}");
+        assert!(t_res >= 5.50 - 1e-9 && t_res <= 5.54, "expected ~0.30 s hold, got {t_res:.2}");
         assert!(!pc.is_stalled());
         assert_eq!(pc.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, t_res + 0.02, false, false), ProgressStatus::Progressing);
     }
@@ -1214,7 +1214,7 @@ mod tests {
         // Stationary robot at |yaw_err| = 2.5 must still escalate Stalled after stall_timeout_s.
         let mut pc_stuck = ProgressChecker::default();
         assert_eq!(pc_stuck.update([0.0, 0.0, 0.4], 0.0, 2.5, 0.0, 0.0, false, false), ProgressStatus::Progressing);
-        assert_eq!(pc_stuck.update([0.0, 0.0, 0.4], 0.05, 2.5, 0.0, 2.1, false, false), ProgressStatus::Stalled);
+        assert_eq!(pc_stuck.update([0.0, 0.0, 0.4], 0.05, 2.5, 0.0, 4.1, false, false), ProgressStatus::Stalled);
     }
 
     // CorridorDynamicFilter ignores rear/parallel/other-floor actors and counts forward-corridor actors.
@@ -1342,13 +1342,13 @@ mod tests {
             pc_slow.update_scaled([0.0, 0.0, 0.0], 0.0, 0.0, 0.1, 0.0, false, false, 2.0),
             ProgressStatus::Progressing
         );
-        // Default stall_timeout_s is 2.0 s; 2x scale holds until 4.0 s.
+        // Default stall_timeout_s is 4.0 s; 2x scale holds until 8.0 s.
         assert_eq!(
-            pc_slow.update_scaled([0.0, 0.0, 0.0], 0.0, 0.0, 0.1, 3.0, false, false, 2.0),
+            pc_slow.update_scaled([0.0, 0.0, 0.0], 0.0, 0.0, 0.1, 7.0, false, false, 2.0),
             ProgressStatus::Progressing
         );
         assert_eq!(
-            pc_slow.update_scaled([0.0, 0.0, 0.0], 0.0, 0.0, 0.1, 4.2, false, false, 2.0),
+            pc_slow.update_scaled([0.0, 0.0, 0.0], 0.0, 0.0, 0.1, 8.2, false, false, 2.0),
             ProgressStatus::Stalled
         );
     }

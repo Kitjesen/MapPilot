@@ -1,16 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! Vendor-neutral robot body interface and adapters to `PostureBody` / `ProfileBody`.
+//! Vendor-neutral robot body interface and adapter to `PostureBody`.
 
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::common::{
     AdapterDiagnostics, BodyAction, BodyResult, BodyState, Capabilities, ExternalState,
-    HealthState, Posture, ProfileState, Velocity,
+    HealthState, ProfileState, Velocity,
 };
 use crate::posture::PostureBody;
-use crate::profile_switch::ProfileBody;
 
 pub const EXTERNAL_JOINT_COUNT: usize = 16;
 
@@ -144,7 +143,7 @@ pub trait Body {
     fn diagnostics(&self) -> AdapterDiagnostics;
 }
 
-/// Zero-allocation bridge exposing any `&mut dyn Body` as both `PostureBody` and `ProfileBody`.
+/// Zero-allocation bridge exposing any `&mut dyn Body` as `PostureBody`.
 pub struct BodyBridge<'a> {
     body: &'a mut dyn Body,
 }
@@ -206,50 +205,5 @@ impl PostureBody for BodyBridge<'_> {
 
     fn now_ns(&self) -> i64 {
         steady_now_ns()
-    }
-}
-
-impl ProfileBody for BodyBridge<'_> {
-    fn read_profile(&mut self) -> ProfileState {
-        self.body.read_profile()
-    }
-
-    fn body_posture(&self) -> Posture {
-        self.body.state().posture
-    }
-
-    fn body_tilt_deg(&self) -> Option<f64> {
-        let state = self.body.state();
-        if !state.fresh {
-            return None;
-        }
-        let roll_deg = state.telemetry.roll_deg?;
-        let pitch_deg = state.telemetry.pitch_deg?;
-        if !roll_deg.is_finite() || !pitch_deg.is_finite() {
-            return None;
-        }
-        let cos_tilt =
-            (roll_deg.to_radians().cos() * pitch_deg.to_radians().cos()).clamp(-1.0, 1.0);
-        Some(cos_tilt.acos().to_degrees())
-    }
-
-    fn stop(&mut self) -> BodyResult {
-        self.body.stop()
-    }
-
-    fn act(&mut self, action: BodyAction) -> BodyResult {
-        self.body.act(action)
-    }
-
-    fn motor_power(&mut self, enabled: bool) -> BodyResult {
-        self.body.motor_power(enabled)
-    }
-
-    fn switch_profile(&mut self, profile: &str) -> BodyResult {
-        self.body.switch_profile(profile)
-    }
-
-    fn refresh(&mut self) -> BodyResult {
-        self.body.refresh()
     }
 }

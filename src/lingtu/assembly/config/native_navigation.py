@@ -64,6 +64,7 @@ _TUNING_ENVIRONMENT = {
     "traversability_weight": "LINGTU_NAV_TRAVERSABILITY_WEIGHT",
     "max_obstacle_points": "LINGTU_NAV_DDS_MAX_OBSTACLE_POINTS",
     "local_map_debug_points": "LINGTU_NAV_LOCAL_MAP_DEBUG_POINTS",
+    "obstacle_voxel_size_m": "LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M",
     "live_obstacle_decay_s": "LINGTU_NAV_LIVE_OBSTACLE_DECAY_S",
     "live_obstacle_ray_clearing": "LINGTU_NAV_LIVE_OBSTACLE_RAY_CLEARING",
     "live_obstacle_ray_clear_max_range_m": "LINGTU_NAV_LIVE_OBSTACLE_RAY_CLEAR_MAX_RANGE_M",
@@ -325,6 +326,9 @@ class NativeNavConfig:
             "LINGTU_NAV_SENSOR_OFFSET_X_M": _env_number(parameters["sensor_offset_x_m"]),
             "LINGTU_NAV_SENSOR_OFFSET_Y_M": _env_number(parameters["sensor_offset_y_m"]),
             "LINGTU_NAV_SENSOR_OFFSET_Z_M": _env_number(parameters["sensor_offset_z_m"]),
+            "LINGTU_NAV_SENSOR_ROLL_RAD": _env_number(parameters["sensor_roll_rad"]),
+            "LINGTU_NAV_SENSOR_PITCH_RAD": _env_number(parameters["sensor_pitch_rad"]),
+            "LINGTU_NAV_SENSOR_YAW_RAD": _env_number(parameters["sensor_yaw_rad"]),
             "LINGTU_NAV_WAYPOINT_REACHED_M": _env_number(parameters["waypoint_reached_m"]),
         }
         env.update(_octoplanner_environment(self.native_nav["octoplanner3d"]))
@@ -494,6 +498,9 @@ def compile_native_nav_config(
         "sensor_offset_x_m": _finite_number(config, "sensor_offset_x_m", 0.0, allow_negative=True),
         "sensor_offset_y_m": _finite_number(config, "sensor_offset_y_m", 0.0, allow_negative=True),
         "sensor_offset_z_m": _finite_number(config, "sensor_offset_z_m", 0.0, allow_negative=True),
+        "sensor_roll_rad": _finite_number(config, "sensor_roll_rad", 0.0, allow_negative=True),
+        "sensor_pitch_rad": _finite_number(config, "sensor_pitch_rad", 0.0, allow_negative=True),
+        "sensor_yaw_rad": _finite_number(config, "sensor_yaw_rad", 0.0, allow_negative=True),
     }
     feedback_mode = native_nav_config["smoother_feedback_mode"]
     if feedback_mode not in ("open", "closed"):
@@ -528,12 +535,8 @@ def compile_native_nav_config(
             tuning_environment[env_key] = _env_number(_finite_number(native_nav_config, key))
     if parameters["teleop_planner_horizon_m"] < 0.5:
         raise ValueError("teleop_planner_horizon_m must be at least 0.5")
-    if parameters["tick_hz"] <= 0.0:
-        raise ValueError("native_nav.tick_hz must be positive")
-    if local_planner == "scan" and not math.isclose(
-        parameters["tick_hz"], 100.0, rel_tol=0.0, abs_tol=1e-9
-    ):
-        raise ValueError("native_nav.tick_hz must be 100 when local_planner is scan")
+    if parameters["tick_hz"] <= 0.0 or parameters["tick_hz"] > 100.0:
+        raise ValueError("native_nav.tick_hz must be in (0, 100]")
     if parameters["dynamic_confirm_frames"] < 2:
         raise ValueError("dynamic_confirm_frames must be at least 2")
     if parameters["teleop_planner_max_deviation_deg"] > 90.0:

@@ -30,13 +30,10 @@ const HORIZON_DT_S: f64 = 0.10; // 18 * 0.10 = 1.80 s lookahead (calibrated for 
 const K_FINE_NOISE: usize = 32;
 const K_BROAD_NOISE: usize = 12;
 const K_NOISE_TOTAL: usize = K_FINE_NOISE + K_BROAD_NOISE;
-const K_ANNEAL_NOISE: usize = 12;
-const K_CFREE_SEEDS: usize = 4;
 const K_ESCAPE_SEEDS: usize = 8;
 const K_MAX_SEEDS: usize = 72;
 const K_MAX_REV_SEEDS: usize = 36;
-const K_MAX_TOTAL: usize =
-    K_NOISE_TOTAL + K_MAX_SEEDS + K_MAX_REV_SEEDS + K_ANNEAL_NOISE + K_CFREE_SEEDS + K_ESCAPE_SEEDS;
+const K_MAX_TOTAL: usize = K_NOISE_TOTAL + K_MAX_SEEDS + K_MAX_REV_SEEDS + K_ESCAPE_SEEDS;
 const MAX_FAST_PREDS: usize = 16;
 const INFEASIBLE_COST: f64 = 1.0e18;
 const REF_WINDOW_M: f64 = 3.6;
@@ -45,11 +42,6 @@ const MAX_REF_SAMPLES: usize = 32;
 const MAX_BACK_SAMPLES: usize = 11;
 // cos(1.02 rad) threshold for misaligned forward-motion penalty without acos.
 const COS_MISALIGN_THR: f64 = 0.52336595125165;
-// Cross-slope camber threshold (8.5 deg): strictly above stair sway (<= 3.4 deg)
-// and well below 18-20 deg cambered slopes (ATEC T6/T6c).
-const CAMBER_ROLL_RAD: f64 = 0.148_352_986_419_518;
-// Steep uphill pitch threshold (15 deg) for longitudinal traction-stall detection.
-const STEEP_CLIMB_PITCH_RAD: f64 = 0.261_799_387_799_149;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Mppi3dConfig {
@@ -67,17 +59,9 @@ pub struct Mppi3dConfig {
     pub esdf_margin_m: f64,
     /// Softmax inverse-temperature parameter.
     pub temperature: f64,
-    /// Enable DIAL-MPC 2-stage coarse-to-fine annealed sampling in tight/cluttered scenes.
-    pub dial_anneal_enabled: bool,
-    /// Enable ESDF-guided C-Free medial-axis sampling (CFU-MPPI).
-    pub cfree_sampling_enabled: bool,
-    /// Enable ITAC ESS-adaptive final softmax temperature.
-    pub adaptive_ess_temp_enabled: bool,
     /// Tight-proximity CVaR tail-risk weight (`0.0` disables tail-risk term).
     pub cvar_risk_weight: f64,
-    /// Enable FDC-MPPI online odometry disturbance-gain compensation in rollouts.
-    pub disturbance_comp_enabled: bool,
-    /// DUCCT-MPPI localization pose uncertainty standard deviation (m).
+    /// Localization pose uncertainty standard deviation (m).
     pub loc_uncertainty_m: f64,
     /// Optional exact oriented-rectangle chassis half-extents `[half_length_m, half_width_m]`.
     pub rect_half_extents: Option<[f64; 2]>,
@@ -102,11 +86,7 @@ impl Default for Mppi3dConfig {
             height_tolerance_m: 0.75,
             esdf_margin_m: 0.36,
             temperature: 0.45,
-            dial_anneal_enabled: true,
-            cfree_sampling_enabled: true,
-            adaptive_ess_temp_enabled: false,
             cvar_risk_weight: 0.0,
-            disturbance_comp_enabled: true,
             loc_uncertainty_m: 0.0,
             rect_half_extents: None,
             support_height_m: 0.0,
@@ -198,8 +178,6 @@ impl Default for PrecompPred {
 struct RolloutEval {
     feasible: bool,
     cost: f64,
-    esdf_soft_cost: f64,
-    cvar_cost: f64,
     unobs_cost: f64,
     pruned_by_cost: bool,
     end_s: f64,
@@ -226,7 +204,6 @@ struct RolloutCtx<'a> {
     goal_yaw_sc: Option<(f64, f64)>,
     align_terminal_yaw: bool,
     v_max: f64,
-    vy_max: f64,
     acc_rad: f64,
     cyl_rad: f64,
     cyl_off: f64,
@@ -260,12 +237,6 @@ struct RolloutCtx<'a> {
     flat_occ_plane: Option<FlatOccPlane<'a>>,
     flat_occ_z: Option<usize>,
     actuator: ActuatorModel,
-    disturb_gain: [f64; 3],
-    disturb_bias_y: f64,
-    camber_vy_ff: f64,
-    camber_crab_cos: f64,
-    camber_crab_sin: f64,
-    traction_stall: f64,
     grid: &'a ScanGridView<'a>,
     esdf: &'a LocalEsdf3d,
 }
@@ -302,7 +273,6 @@ pub struct Mppi3dController {
     costs: [f64; K_MAX_TOTAL],
     feasible: [bool; K_MAX_TOTAL],
     lateral_bias: [f64; K_MAX_TOTAL],
-    seed_evals: [RolloutEval; K_MAX_SEEDS],
     pred_cache: [PrecompPred; MAX_FAST_PREDS],
     pred_cache_len: usize,
     ref_local: [RefSample; MAX_REF_SAMPLES],
@@ -336,15 +306,6 @@ pub struct Mppi3dController {
     dyn_turn_dir: i8,
     dyn_turn_hold_until_s: f64,
     consecutive_blocked: u32,
-    disturb_gain: [f64; 3],
-    disturb_steady_s: [f64; 3],
-    disturb_rms: [f64; 3],
-    disturb_bias_y: f64,
-    disturb_bias_steady_s: f64,
-    disturb_bias_sign: i8,
-    traction_stall_s: f64,
-    traction_backoff: f64,
-    nom_vel: [f64; 3],
     escape_scratch: EscapeGridScratch,
 }
 
@@ -363,7 +324,6 @@ impl Mppi3dController {
             costs: [INFEASIBLE_COST; K_MAX_TOTAL],
             feasible: [false; K_MAX_TOTAL],
             lateral_bias: [0.0; K_MAX_TOTAL],
-            seed_evals: [RolloutEval::infeasible(0.0); K_MAX_SEEDS],
             pred_cache: [PrecompPred::default(); MAX_FAST_PREDS],
             pred_cache_len: 0,
             ref_local: [RefSample::default(); MAX_REF_SAMPLES],
@@ -397,29 +357,8 @@ impl Mppi3dController {
             dyn_turn_dir: 0,
             dyn_turn_hold_until_s: -1.0,
             consecutive_blocked: 0,
-            disturb_gain: [1.0; 3],
-            disturb_steady_s: [0.0; 3],
-            disturb_rms: [0.0; 3],
-            disturb_bias_y: 0.0,
-            disturb_bias_steady_s: 0.0,
-            disturb_bias_sign: 0,
-            traction_stall_s: 0.0,
-            traction_backoff: 0.0,
-            nom_vel: [0.0; 3],
             escape_scratch: EscapeGridScratch::new(),
         }
-    }
-
-    fn reset_disturbance(&mut self) {
-        self.disturb_gain = [1.0; 3];
-        self.disturb_steady_s = [0.0; 3];
-        self.disturb_rms = [0.0; 3];
-        self.disturb_bias_y = 0.0;
-        self.disturb_bias_steady_s = 0.0;
-        self.disturb_bias_sign = 0;
-        self.traction_stall_s = 0.0;
-        self.traction_backoff = 0.0;
-        self.nom_vel = [0.0; 3];
     }
 
     pub fn reset(&mut self) {
@@ -452,7 +391,6 @@ impl Mppi3dController {
         self.dyn_turn_dir = 0;
         self.dyn_turn_hold_until_s = -1.0;
         self.consecutive_blocked = 0;
-        self.reset_disturbance();
         self.escape_scratch.clear();
     }
 
@@ -516,10 +454,6 @@ impl Mppi3dController {
     #[inline] pub fn detour_side(&self) -> i8 { self.detour_side }
     /// Lifetime solves, including failed targets. Cached guidance is not a solve.
     #[inline] pub fn escape_searches(&self) -> u64 { self.escape_scratch.searches }
-    #[inline] pub fn disturbance_gain(&self) -> [f64; 3] { self.disturb_gain }
-    #[inline] pub fn disturbance_rms(&self) -> [f64; 3] { self.disturb_rms }
-    #[inline] pub fn disturbance_bias_y(&self) -> f64 { self.disturb_bias_y }
-    #[inline] pub fn traction_backoff(&self) -> f64 { self.traction_backoff }
 
     fn fail_blocked(&mut self, reason: &'static str) -> Mppi3dStepOutcome {
         self.u_seq = [[0.0; 3]; HORIZON_STEPS];
@@ -762,9 +696,9 @@ impl Mppi3dController {
             let lat_ref = -(p.end_xy[0][0] - ref_here_pt[0]) * start_tan_sin
                 + (p.end_xy[0][1] - ref_here_pt[1]) * start_tan_cos;
             if lat_ref.abs() <= 1.35 {
-                if lat_ref * side_f > 0.16 {
+                if lat_ref * side_f > 0.05 {
                     nearest_same = nearest_same.min(fwd);
-                } else if lat_ref * side_f < -0.16 {
+                } else if lat_ref * side_f < -0.05 {
                     nearest_opp = nearest_opp.min(fwd);
                 }
             }
@@ -789,9 +723,7 @@ impl Mppi3dController {
     ) -> usize {
         let best_side = self.lateral_bias[best_idx];
         let best_wz0 = self.candidates[best_idx][0][2];
-        let wz_guard = (has_preds
-            || (filter_align_wz && self.aligning_heading)
-            || self.traction_backoff > 0.20)
+        let wz_guard = (has_preds || (filter_align_wz && self.aligning_heading))
             && best_wz0.abs() > 0.25;
         let mut n = 0usize;
         for k in 0..total_k {
@@ -1400,7 +1332,7 @@ impl Mppi3dController {
                 && (d_goal_xy - best.best_eval.end_goal_dist) < 0.18)
             || self.progress_checker.is_stalled();
         if !has_preds
-            && !in_stair_regime
+            && (!in_stair_regime || ctx.ref_blocked_ahead)
             && !in_start_margin
             && !tight_bay_turn_blocked
             && !non_align_backout_hold
@@ -1494,7 +1426,7 @@ impl Mppi3dController {
                 }
                 *total_k = esc_end;
             }
-        } else if has_preds || in_stair_regime || (best.best_eval.end_s - start_s) >= 0.45 {
+        } else if has_preds || (in_stair_regime && !ctx.ref_blocked_ahead) || (best.best_eval.end_s - start_s) >= 0.45 {
             self.escape_scratch.clear();
         }
 
@@ -1537,91 +1469,16 @@ impl Mppi3dController {
         (escape_path_found, escape_active, best_esc_prog, static_backing_out)
     }
 
-    /// Phase 5c: DIAL-MPC Stage-2 coarse-to-fine annealed refinement.
-    #[allow(clippy::too_many_arguments)]
-    fn run_dial_anneal(
-        &mut self,
-        ctx: &RolloutCtx<'_>,
-        best: &mut EvalBest,
-        best_idx: &mut usize,
-        total_k: &mut usize,
-        eff_temp: &mut f64,
-        side_guard_thr: f64,
-        prune_margin: f64,
-        v_lo: f64,
-        v_max: f64,
-        vy_max: f64,
-        w_max: f64,
-        flat_fast: bool,
-        has_preds: bool,
-        relaxed_dyn: bool,
-        ref_blocked_ahead: bool,
-        in_start_margin: bool,
-        mode_idx: &mut [usize; K_MAX_TOTAL],
-        mode_delta: &mut [f64; K_MAX_TOTAL],
-    ) {
-        let n1 = self.collect_unimodal(
-            *total_k, *best_idx, best.min_cost, side_guard_thr, has_preds, false, mode_idx, mode_delta,
-        );
-        let (mean_opt, ess) =
-            self.softmax_mean(&mode_idx[..n1], &mode_delta[..n1], *eff_temp, best.feasible_count);
-        let anneal_beta = if ref_blocked_ahead {
-            0.45
-        } else if ess <= 2.5 {
-            0.54
-        } else if ess >= 6.5 {
-            0.34
-        } else {
-            0.54 - (ess - 2.5) * (0.20 / 4.0)
-        };
-        let anneal_k = if !ref_blocked_ahead && ess >= 6.0 && best.feasible_count >= 18 {
-            K_ANNEAL_NOISE / 2
-        } else {
-            K_ANNEAL_NOISE
-        };
-        let anneal_center = match mean_opt {
-            Some(s1_mean) => {
-                let m_eval = self.eval_exact(&s1_mean, ctx, has_preds, relaxed_dyn);
-                if m_eval.feasible && m_eval.cost <= best.best_eval.cost + 1.5 {
-                    s1_mean
-                } else {
-                    self.candidates[*best_idx]
-                }
-            }
-            None => self.candidates[*best_idx],
-        };
-        let anneal_start = *total_k;
-        let anneal_end = self.append_annealed_candidates(
-            anneal_start, anneal_k, &anneal_center, anneal_beta, v_lo, v_max, vy_max, w_max,
-        );
-        let anneal_temp = (*eff_temp * 0.65).max(0.10);
-        let anneal_prune = (10.0 * anneal_temp + 1.0).min(prune_margin);
-        if flat_fast && !has_preds && !ctx.reverse_yield && !in_start_margin && !ref_blocked_ahead {
-            self.eval_range_cbf(anneal_start..anneal_end, anneal_k / 2, ctx, anneal_prune, best);
-        } else {
-            self.eval_range(
-                anneal_start..anneal_end, ctx, flat_fast, has_preds, relaxed_dyn, anneal_prune, best,
-            );
-        }
-        if let Some(new_bk) = best.best_k {
-            *best_idx = new_bk;
-        }
-        *total_k = anneal_end;
-        *eff_temp = anneal_temp;
-    }
-
     /// Phase 6: unimodal softmax fusion, Savitzky-Golay filter, exact 3D re-verification, and detour lock.
     #[allow(clippy::too_many_arguments)]
     fn fuse_and_verify_control(
         &mut self,
         ctx: &RolloutCtx<'_>,
-        cfg: &Mppi3dConfig,
         best: &EvalBest,
         best_idx: usize,
         total_k: usize,
         eff_temp: f64,
         side_guard_thr: f64,
-        eff_esdf_margin: f64,
         v_lo: f64,
         v_max: f64,
         vy_max: f64,
@@ -1632,29 +1489,14 @@ impl Mppi3dController {
         reverse_yielding: bool,
         closing_ahead_count: usize,
         threat_hits_pos: bool,
-        ref_blocked_ahead: bool,
-        need_dial_anneal: bool,
         mode_idx: &mut [usize; K_MAX_TOTAL],
         mode_delta: &mut [f64; K_MAX_TOTAL],
     ) -> Option<([[f64; 3]; HORIZON_STEPS], RolloutEval)> {
         let mode_n = self.collect_unimodal(
             total_k, best_idx, best.min_cost, side_guard_thr, has_preds, true, mode_idx, mode_delta,
         );
-        let blend_temp = if cfg.adaptive_ess_temp_enabled
-            && !has_preds
-            && !ref_blocked_ahead
-            && !need_dial_anneal
-            && best.best_eval.min_clearance_m >= eff_esdf_margin * 0.65
-            && mode_n >= 4
-        {
-            let target_ess = (0.18 * (mode_n as f64)).clamp(2.2, 4.5).min(mode_n as f64);
-            solve_ess_temp(&mode_delta[..mode_n], eff_temp, target_ess)
-                .clamp(0.70 * eff_temp, 1.35 * eff_temp)
-        } else {
-            eff_temp
-        };
         let (mean_opt, _) =
-            self.softmax_mean(&mode_idx[..mode_n], &mode_delta[..mode_n], blend_temp, best.feasible_count);
+            self.softmax_mean(&mode_idx[..mode_n], &mode_delta[..mode_n], eff_temp, best.feasible_count);
         let u_blend = mean_opt.unwrap_or(self.candidates[best_idx]);
 
         let sg_anchor = if has_preds
@@ -1829,7 +1671,6 @@ impl Mppi3dController {
                 self.align_turn_dir = 0;
                 self.cmd_hist_len = 0;
                 self.detour_restart = None;
-                self.reset_disturbance();
                 self.escape_scratch.clear();
             }
         }
@@ -1863,9 +1704,11 @@ impl Mppi3dController {
 
         // 1. Local 3D reference polyline first so terminal arrival matches Recovery on stairs.
         let (start_s, progress) = self.extract_local_reference(pos, reference_path, goal_xyz);
+        // Narrow stairs are >= 11.5-35 deg (sin >= 0.20); keep gentle outdoor ramps (< 11.5 deg)
+        // at full speed, avoidance, and arrival tolerance.
         let still_on_stair = (!self.ref_is_flat
             && self.ref_len > 0
-            && self.ref_local[0].slope_sin.abs() >= 0.14)
+            && self.ref_local[0].slope_sin.abs() >= 0.20)
             || (grid.has_surface_layers()
                 && grid.grid.body_profile().is_some()
                 && matches!(
@@ -1875,10 +1718,10 @@ impl Mppi3dController {
                         pos[2],
                         0.0,
                     ),
-                    SupportQuery::Supported(sp) if sp.pitch.abs() > 0.10
+                    SupportQuery::Supported(sp) if sp.pitch.abs() > 0.20
                 ));
         let (term_acc_rad, term_h_tol) = if still_on_stair {
-            (acc_rad.min(0.18), h_tol.min(0.10))
+            (acc_rad.min(0.18), h_tol.min(0.25))
         } else {
             (acc_rad, h_tol)
         };
@@ -1931,13 +1774,14 @@ impl Mppi3dController {
             && approach_stair_slope < 0.42
             && ramp_width_probe >= cyl_rad + 0.72;
         let wide_stair = grid.has_surface_layers() && ramp_width_probe >= cyl_rad + 0.55;
-        let on_stair_now = !self.ref_is_flat && near_stair_slope >= 0.14 && !wide_ramp;
+        let on_stair_now =
+            !wide_ramp && ((!self.ref_is_flat && near_stair_slope >= 0.20) || still_on_stair);
         let on_stair_footing = !self.ref_is_flat
             && !wide_ramp
             && self.ref_len > 0
-            && self.ref_local[0].slope_sin.abs() >= 0.14;
+            && self.ref_local[0].slope_sin.abs() >= 0.20;
         let in_stair_regime =
-            on_stair_now || (!self.ref_is_flat && !wide_ramp && approach_stair_slope >= 0.22);
+            on_stair_now || (!self.ref_is_flat && !wide_ramp && approach_stair_slope >= 0.24);
         let v_max = if in_stair_regime { v_max.min(0.50) } else { v_max };
         let vy_max = if in_stair_regime && !wide_stair {
             vy_max.min(0.22)
@@ -1962,29 +1806,24 @@ impl Mppi3dController {
             0.0
         };
         let start_z_half = cyl_off * start_pitch_sin;
-        let (start_pitch_rad, start_roll_rad, start_occ) =
-            if grid.has_surface_layers() && grid.grid.body_profile().is_some() {
-                let (p, r) = match grid.query_4wheel_support_pitched(
-                    [pos[0], pos[1]],
-                    yaw,
-                    pos[2],
-                    start_pitch_sin.asin(),
-                ) {
-                    SupportQuery::Supported(sp) => (sp.pitch, sp.roll),
-                    _ => (start_pitch_sin.asin(), 0.0),
-                };
-                (p, r, grid.full_body_occupancy_3d(pos, yaw, p, r))
-            } else {
-                (
-                    start_pitch_sin.asin(),
-                    0.0,
-                    grid.cylinder_occupancy_pitched(pos, yaw, start_cy, start_sy, start_z_half),
-                )
+        let start_occ = if grid.has_surface_layers() && grid.grid.body_profile().is_some() {
+            let (p, r) = match grid.query_4wheel_support_pitched(
+                [pos[0], pos[1]],
+                yaw,
+                pos[2],
+                start_pitch_sin.asin(),
+            ) {
+                SupportQuery::Supported(sp) => (sp.pitch, sp.roll),
+                _ => (start_pitch_sin.asin(), 0.0),
             };
+            grid.full_body_occupancy_3d(pos, yaw, p, r)
+        } else {
+            grid.cylinder_occupancy_pitched(pos, yaw, start_cy, start_sy, start_z_half)
+        };
         let start_esdf = esdf.twin_cylinder_distance_pitched(pos, start_cy, start_sy, cyl_off, start_z_half) as f64;
         let base_in_start_margin = start_occ != 0;
 
-        // 4. Command-delay feedforward, disturbance gain, prediction cache, and flat-floor slices.
+        // 4. Command-delay feedforward, prediction cache, and flat-floor slices.
         let init_exec_u = if measured_vel.vx.is_finite() && measured_vel.vy.is_finite() && measured_vel.wz.is_finite() {
             [measured_vel.vx, measured_vel.vy, measured_vel.wz]
         } else {
@@ -1994,80 +1833,6 @@ impl Mppi3dController {
             self.inflight_feedforward(init_exec_u)
         } else {
             (init_exec_u, 0.0)
-        };
-        let camber_roll = start_roll_rad.is_finite() && start_roll_rad.abs() >= CAMBER_ROLL_RAD;
-        let suppress_bias_y = in_stair_regime && !camber_roll;
-        let (disturb_gain, disturb_bias_y, traction_backoff) = if cfg.disturbance_comp_enabled {
-            let g = self.update_disturbance_with_attitude(
-                measured_vel,
-                dt_ctrl,
-                cfg.actuator,
-                in_stair_regime,
-                start_pitch_rad,
-                start_roll_rad,
-            );
-            (
-                g,
-                if suppress_bias_y { 0.0 } else { self.disturb_bias_y },
-                self.traction_backoff,
-            )
-        } else {
-            ([1.0; 3], 0.0, 0.0)
-        };
-        // Keep full configured lateral authority on steep cross-slope camber to arrest downhill slip.
-        let vy_max = if camber_roll && raw_vy_max >= 0.19 && v_max >= 0.19 {
-            raw_vy_max.min(v_max)
-        } else {
-            vy_max
-        };
-        // Steep-incline slip-ratio backoff softens speed & accel caps without crushing lateral authority.
-        let v_max = if traction_backoff > 1e-3 {
-            (v_max * (1.0 - 0.55 * traction_backoff)).max(0.20_f64.min(v_max))
-        } else {
-            v_max
-        };
-        let acc_max = if traction_backoff > 1e-3 {
-            (acc_max * (1.0 - 0.55 * traction_backoff)).max(0.30_f64.min(acc_max))
-        } else {
-            acc_max
-        };
-        let camber_active = cfg.disturbance_comp_enabled
-            && camber_roll
-            && disturb_bias_y.abs() >= 0.035
-            && disturb_bias_y * start_roll_rad < 0.0;
-        let (camber_vy_ff, camber_crab_rad) = if cfg.disturbance_comp_enabled
-            && disturb_bias_y.abs() >= 0.035
-            && !suppress_bias_y
-            && (!camber_roll || camber_active)
-        {
-            let gy = (cfg.actuator.vy_gain * disturb_gain[1]).max(0.15);
-            let want_vy = if vy_max >= 0.19 {
-                let raw = (-disturb_bias_y / gy).clamp(-vy_max, vy_max);
-                let min_clear = (1.16 * cfg.actuator.vy_deadband).min(vy_max);
-                if camber_active && raw.abs() < min_clear {
-                    min_clear.copysign(raw)
-                } else {
-                    raw
-                }
-            } else {
-                0.0
-            };
-            let eff_vy = cfg.actuator.effective_twist([0.0, want_vy, 0.0])[1] * disturb_gain[1];
-            let v_rem = -disturb_bias_y - eff_vy;
-            let crab = if camber_active && v_rem.abs() > 0.015 && v_rem * (-disturb_bias_y) > 0.0 {
-                let v_ref = (v_max * disturb_gain[0].clamp(0.35, 1.0)).max(0.25);
-                (v_rem / v_ref).clamp(-0.42, 0.42).asin()
-            } else {
-                0.0
-            };
-            (want_vy, crab)
-        } else {
-            (0.0, 0.0)
-        };
-        let (camber_crab_sin, camber_crab_cos) = if camber_crab_rad != 0.0 {
-            camber_crab_rad.sin_cos()
-        } else {
-            (0.0, 1.0)
         };
 
         let max_step_disp = (v_max.max(init_exec_u[0].abs()).max(inflight_u[0].abs())
@@ -2092,13 +1857,6 @@ impl Mppi3dController {
             None
         };
 
-        let v_max = if cfg.dial_anneal_enabled && !in_stair_regime && self.pred_cache_len == 0 && esdf.valid() {
-            v_max.min(self.blind_corner_vis_speed(
-                pos, start_s, cyl_rad, cyl_off, acc_max, v_max, flat_plane, esdf,
-            ))
-        } else {
-            v_max
-        };
         let goal_yaw_sc = goal_yaw.filter(|g| g.is_finite()).map(|g| g.sin_cos());
         // Keep target_s at least 1.2 m ahead even at 0.50 m/s so target_pt lies past a
         // near-field box/pillar and pulls MPPI cleanly around it instead of parking in front.
@@ -2141,14 +1899,15 @@ impl Mppi3dController {
             cfg, flat_plane, esdf, esdf_res_m, pos, start_cy, start_sy,
             start_tan_cos, start_tan_sin, start_slope_sin, start_esdf,
         );
-        let (ref_blocked_ahead, bypass_lat) = if !in_stair_regime || wide_stair {
-            self.find_bypass_lane(
-                pos, start_s, z_ref_offset, start_cross, cyl_off,
-                rect_corner_guard, esdf_exact_rect, flat_plane, flat_occ_plane, grid, esdf,
-            )
+        let (ref_blocked_ahead, bypass_lat) = self.find_bypass_lane(
+            pos, start_s, z_ref_offset, start_cross, cyl_off, on_stair_now,
+            rect_corner_guard, esdf_exact_rect, flat_plane, flat_occ_plane, grid, esdf,
+        );
+        let wide_stair = wide_stair || (ref_blocked_ahead && bypass_lat.abs() > 0.15);
+        let vy_max = if wide_stair && in_stair_regime {
+            raw_vy_max.min(0.35)
         } else {
-            self.last_bypass_lat = 0.0;
-            (false, 0.0)
+            vy_max
         };
         let lookahead_pt = self.sample_ref_at_s(start_s + 0.45_f64.min(d_goal_3d.max(0.15)));
         // When a static obstacle blocks the reference centerline and the robot still faces
@@ -2202,7 +1961,7 @@ impl Mppi3dController {
             // Gate goal-yaw cost on 3D goal distance (Nav2 MPPI GoalAngleCritic) so walking
             // beneath an upper-floor goal never activates terminal yaw cost early.
             align_terminal_yaw: align_terminal_yaw && d_goal_3d <= 2.0 * acc_rad,
-            v_max, vy_max, acc_rad, cyl_rad, cyl_off, rect_corner_guard, esdf_exact_rect,
+            v_max, acc_rad, cyl_rad, cyl_off, rect_corner_guard, esdf_exact_rect,
             in_start_margin, on_stair_now, in_stair_regime, ref_blocked_ahead, bypass_lat,
             reverse_yield: false, threat_hits_pos, start_esdf, departure_floor,
             esdf_valid: esdf.valid(),
@@ -2216,11 +1975,7 @@ impl Mppi3dController {
                 finite_clamp(cfg.cvar_risk_weight, 0.0, 2.0, 0.0)
             },
             wasserstein_eps: 0.15 + if in_stair_regime { 0.25 } else { 0.0 },
-            cross_w: if camber_active {
-                6.5
-            } else if traction_backoff > 0.20 && !has_preds && !ref_blocked_ahead {
-                1.2
-            } else if in_stair_regime {
+            cross_w: if in_stair_regime && !(wide_stair && ref_blocked_ahead) {
                 5.0
             } else if has_preds {
                 1.4
@@ -2234,13 +1989,10 @@ impl Mppi3dController {
             inv_two_acc: 1.0 / (2.0 * acc_max.max(0.40)),
             end_goal_s_thr: self.ref_total_s - 0.35,
             v_bound_dt: (v_max.max(init_exec_u[0].abs() + init_exec_u[1].abs())
-                + vy_max * cfg.actuator.vy_gain.clamp(0.0, 2.0).max(1.0)
-                + disturb_bias_y.abs())
+                + vy_max * cfg.actuator.vy_gain.clamp(0.0, 2.0).max(1.0))
                 * HORIZON_DT_S,
             flat_plane, flat_z_slice, flat_occ_plane, flat_occ_z,
-            actuator: cfg.actuator, disturb_gain, disturb_bias_y,
-            camber_vy_ff, camber_crab_cos, camber_crab_sin,
-            traction_stall: traction_backoff,
+            actuator: cfg.actuator,
             grid, esdf,
         };
         let flat_fast = flat_plane.is_some() && flat_occ_plane.is_some();
@@ -2251,115 +2003,30 @@ impl Mppi3dController {
         let prune_margin = 14.0 * init_eff_temp + 0.5;
         self.eval_range(0..core_k, &ctx, flat_fast, has_preds, false, prune_margin, &mut best);
 
-        let cp_pad = finite_clamp(grid.conformal_pad_m, 0.0, 0.30, 0.0);
         let need_phase2 = has_preds
             || ref_blocked_ahead
             || in_start_margin
             || self.aligning_heading
-            || camber_vy_ff.abs() > 1e-3
-            || camber_crab_rad.abs() > 1e-3
-            || traction_backoff > 0.20
             || best.best_k.is_none()
             || best.best_eval.unobs_cost > 0.0
             || best.best_eval.min_clearance_m < eff_esdf_margin * 0.75
             || (best.best_eval.end_s - start_s) < 0.65 * horizon_reach.min(self.ref_total_s - start_s);
         let mut total_k = core_k;
         if need_phase2 {
-            let after_extra = self.append_extra_seeds(
+            let seed_end = self.append_extra_seeds(
                 total_k, pos, start_cy, start_sy, init_exec_u, start_cross, start_tan_cos, start_tan_sin,
                 v_max, vy_max, w_max, on_stair_footing, bypass_lat, start_esdf, ref_here_esdf,
-                cyl_rad, cp_pad, loc_u, threat_hits_pos, fwd_shoulder_lat,
+                cyl_rad, loc_u, threat_hits_pos, fwd_shoulder_lat,
             );
-            let after_slip = self.append_terrain_slip_seeds(
-                after_extra, pos, start_cy, start_sy, v_max, vy_max, w_max,
-                camber_vy_ff, camber_crab_rad, disturb_bias_y, traction_backoff,
-                start_roll_rad, camber_active,
-            );
-            self.eval_range(total_k..after_slip, &ctx, flat_fast, has_preds, false, prune_margin, &mut best);
-            let mut seed_end = after_slip;
-            let need_cfree = cfg.cfree_sampling_enabled
-                && !has_preds
-                && !in_stair_regime
-                && !self.aligning_heading
-                && esdf.valid()
-                && (ref_blocked_ahead
-                    || best.best_k.is_none()
-                    || best.best_eval.min_clearance_m < eff_esdf_margin * 0.75
-                    || (best.best_eval.end_s - start_s)
-                        < 0.72 * horizon_reach.min(self.ref_total_s - start_s));
-            if need_cfree {
-                let (after_cfree, max_ridge_clr) = self.append_cfree_ridge_seeds(
-                    seed_end, pos, start_cy, start_sy, start_s, z_ref_offset, cyl_rad, cyl_off,
-                    v_max, vy_max, w_max, flat_plane, flat_occ_plane, grid, esdf,
-                );
-                if let Some(ridge_clr) = max_ridge_clr {
-                    if ridge_clr < 0.085 {
-                        let old_scale = ctx.esdf_soft_scale;
-                        let old_cvar_w = ctx.cvar_w;
-                        ctx.esdf_soft_scale = (ridge_clr / 0.085).clamp(0.18, 1.0);
-                        if ctx.esdf_soft_scale < 0.70 {
-                            ctx.cvar_w = 0.0;
-                        }
-                        let new_scale = ctx.esdf_soft_scale;
-                        let new_cvar_w = ctx.cvar_w;
-                        // O(K) exact cost rescaling for already-evaluated feasible seeds;
-                        // re-rollout only cost-pruned seeds or seeds past K_MAX_SEEDS.
-                        best = EvalBest::new(start_s, d_goal_xy);
-                        let mut pruned_indices = [0usize; K_MAX_TOTAL];
-                        let mut pruned_len = 0usize;
-                        for k in 0..seed_end {
-                            if k >= K_MAX_SEEDS {
-                                pruned_indices[pruned_len] = k;
-                                pruned_len += 1;
-                            } else if self.feasible[k] {
-                                let mut ev = self.seed_evals[k];
-                                let base = ev.cost
-                                    - old_scale * ev.esdf_soft_cost
-                                    - (old_cvar_w * old_scale) * ev.cvar_cost;
-                                let new_c = base
-                                    + new_scale * ev.esdf_soft_cost
-                                    + (new_cvar_w * new_scale) * ev.cvar_cost;
-                                ev.cost = new_c;
-                                self.seed_evals[k] = ev;
-                                self.costs[k] = new_c;
-                                best.record(k, ev);
-                            } else if self.seed_evals[k].pruned_by_cost {
-                                pruned_indices[pruned_len] = k;
-                                pruned_len += 1;
-                            }
-                        }
-                        for &k in &pruned_indices[..pruned_len] {
-                            self.eval_range(k..(k + 1), &ctx, flat_fast, false, false, prune_margin, &mut best);
-                        }
-                    }
-                }
-                if after_cfree > seed_end {
-                    self.eval_range(seed_end..after_cfree, &ctx, flat_fast, false, false, prune_margin, &mut best);
-                    seed_end = after_cfree;
-                }
-            }
+            self.eval_range(total_k..seed_end, &ctx, flat_fast, has_preds, false, prune_margin, &mut best);
             let noise_center = match best.best_k {
                 Some(bk) if !has_preds && bk != 0 && (!self.feasible[0] || self.costs[0] > best.min_cost + 3.0) => {
                     self.candidates[bk]
                 }
                 _ => self.u_seq,
             };
-            let after_noise = if cfg.dial_anneal_enabled && !has_preds && !in_stair_regime {
-                self.append_dial_stage1_noise(seed_end, &noise_center, v_max, vy_max, w_max)
-            } else {
-                self.append_noise_candidates(seed_end, K_NOISE_TOTAL, &noise_center, v_max, vy_max, w_max)
-            };
-            if cfg.dial_anneal_enabled
-                && flat_fast
-                && !has_preds
-                && !in_start_margin
-                && !ref_blocked_ahead
-                && best.best_eval.min_clearance_m < eff_esdf_margin
-            {
-                self.eval_range_cbf(seed_end..after_noise, 8, &ctx, prune_margin, &mut best);
-            } else {
-                self.eval_range(seed_end..after_noise, &ctx, flat_fast, has_preds, false, prune_margin, &mut best);
-            }
+            let after_noise = self.append_noise_candidates(seed_end, K_NOISE_TOTAL, &noise_center, v_max, vy_max, w_max);
+            self.eval_range(seed_end..after_noise, &ctx, flat_fast, has_preds, false, prune_margin, &mut best);
             total_k = after_noise;
         } else {
             let noise_center = self.u_seq;
@@ -2403,7 +2070,7 @@ impl Mppi3dController {
                 flat_occ_plane, grid, esdf, &mut best, &mut total_k,
             );
 
-        let Some(mut best_idx) = best.best_k else {
+        let Some(best_idx) = best.best_k else {
             return self.fail_blocked("mppi_no_feasible_rollout");
         };
         if relaxed_dyn
@@ -2416,42 +2083,15 @@ impl Mppi3dController {
         }
         let v_lo = if reverse_yielding { -v_rev_max } else if static_backing_out { -v_back_max } else { 0.0 };
 
-        // 5c. DIAL-MPC Stage-2 coarse-to-fine annealed refinement.
-        let mut eff_temp = if has_preds { (temp * 0.55).max(0.12) } else { temp };
+        // 6. Softmax control fusion + Savitzky-Golay filter + exact 3D collision re-verification.
+        let eff_temp = if has_preds { (temp * 0.55).max(0.12) } else { temp };
         let side_guard_thr = if has_preds { 0.04 } else { 0.14 };
-        let stage1_moving = (best.best_eval.end_s - start_s) > 0.06
-            || (d_goal_xy - best.best_eval.end_goal_dist) > 0.06
-            || best.best_eval.escaped_margin;
-        let need_dial_anneal = cfg.dial_anneal_enabled
-            && !has_preds
-            && need_phase2
-            && stage1_moving
-            && !in_stair_regime
-            && !reverse_yielding
-            && !static_backing_out
-            && !self.aligning_heading
-            && total_k + K_ANNEAL_NOISE <= K_MAX_TOTAL
-            && (ref_blocked_ahead
-                || best.feasible_count <= 14
-                || best.best_eval.unobs_cost > 0.0
-                || best.best_eval.min_clearance_m < eff_esdf_margin * 0.70
-                || (best.best_eval.end_s - start_s) < 0.78 * horizon_reach.min(self.ref_total_s - start_s));
         let mut mode_idx = [0usize; K_MAX_TOTAL];
         let mut mode_delta = [0.0_f64; K_MAX_TOTAL];
-        if need_dial_anneal {
-            self.run_dial_anneal(
-                &ctx, &mut best, &mut best_idx, &mut total_k, &mut eff_temp,
-                side_guard_thr, prune_margin, v_lo, v_max, vy_max, w_max,
-                flat_fast, has_preds, relaxed_dyn, ref_blocked_ahead, in_start_margin,
-                &mut mode_idx, &mut mode_delta,
-            );
-        }
-
-        // 6. Softmax control fusion + Savitzky-Golay filter + exact 3D collision re-verification.
         let Some((mut u_star, mut star_eval)) = self.fuse_and_verify_control(
-            &ctx, cfg, &best, best_idx, total_k, eff_temp, side_guard_thr, eff_esdf_margin,
+            &ctx, &best, best_idx, total_k, eff_temp, side_guard_thr,
             v_lo, v_max, vy_max, w_max, now_s, has_preds, relaxed_dyn, reverse_yielding,
-            closing_ahead_count, threat_hits_pos, ref_blocked_ahead, need_dial_anneal,
+            closing_ahead_count, threat_hits_pos,
             &mut mode_idx, &mut mode_delta,
         ) else {
             return self.fail_blocked("mppi_no_feasible_rollout");
@@ -2542,17 +2182,6 @@ impl Mppi3dController {
                 raw_cmd.vy *= sc;
             }
         }
-        // High-speed narrow-gap governor: scale `wz` identically so verified arc curvature stays unchanged.
-        if !has_preds && !in_start_margin && v_max > 0.85 && star_eval.min_clearance_m < 0.10 {
-            let clr_cap = (0.45 + (star_eval.min_clearance_m.max(0.0) / 0.10) * (v_max - 0.45)).min(v_max);
-            let lin = raw_cmd.vx.hypot(raw_cmd.vy);
-            if lin > clr_cap && lin > 1e-6 {
-                let sc = clr_cap / lin;
-                raw_cmd.vx *= sc;
-                raw_cmd.vy *= sc;
-                raw_cmd.wz *= sc;
-            }
-        }
         let execution_frozen = self.aligning_heading && raw_cmd.vx.hypot(raw_cmd.vy) < 0.05 && raw_cmd.wz.abs() >= 0.08;
         if execution_frozen {
             let min_align_wz = cfg.actuator.min_turn_rate(w_max);
@@ -2574,8 +2203,30 @@ impl Mppi3dController {
             acc_max
         };
         let urgent_dyn_brake = has_preds && raw_cmd.vx < self.last_cmd.vx - 0.15;
+        // Clear actuator deadband on static launch from rest when MPPI requests real motion
+        // (never override dynamic pedestrian yielding or reverse backout).
+        let launch_floor = if !has_preds
+            && !execution_frozen
+            && !reverse_yielding
+            && !static_backing_out
+            && self.last_cmd.vx.hypot(self.last_cmd.vy) < 0.06
+        {
+            let raw_lin = raw_cmd.vx.hypot(raw_cmd.vy);
+            if raw_lin >= cfg.actuator.vx_deadband {
+                let db = if raw_cmd.vy.abs() > raw_cmd.vx.abs() {
+                    cfg.actuator.vy_deadband
+                } else {
+                    cfg.actuator.vx_deadband
+                };
+                v_min.max((1.05 * db).min(raw_lin))
+            } else {
+                v_min
+            }
+        } else {
+            v_min
+        };
         let cmd = self.shape_command_impl(
-            raw_cmd, dt_ctrl, v_lo, v_max, vy_max, w_max, v_min, eff_acc, eff_w_acc,
+            raw_cmd, dt_ctrl, v_lo, v_max, vy_max, w_max, launch_floor, eff_acc, eff_w_acc,
             execution_frozen, urgent_dyn_brake,
         );
         if !has_active_threat
@@ -2839,79 +2490,6 @@ impl Mppi3dController {
         Some(self.ref_back_z[idx] + frac * (self.ref_back_z[idx + 1] - self.ref_back_z[idx]))
     }
 
-    /// OA-MPPI pure-LiDAR 3D line-of-sight blind-corner visibility speed cap.
-    #[allow(clippy::too_many_arguments)]
-    fn blind_corner_vis_speed(
-        &self,
-        pos: [f64; 3],
-        start_s: f64,
-        cyl_rad: f64,
-        cyl_off: f64,
-        acc_max: f64,
-        v_max: f64,
-        flat_plane: Option<EsdfFlatPlane<'_>>,
-        esdf: &LocalEsdf3d,
-    ) -> f64 {
-        if self.ref_len < 3 || self.ref_total_s <= start_s + 0.90 {
-            return v_max;
-        }
-        let s0 = self.ref_local[0].s;
-        let idx_at = |s: f64| -> usize {
-            (((s - s0) * (1.0 / REF_SAMPLE_STEP_M)).floor() as isize).clamp(0, (self.ref_len - 1) as isize) as usize
-        };
-        let r0 = self.ref_local[idx_at(start_s)];
-        let rf = self.ref_local[idx_at((start_s + 2.40).min(self.ref_total_s))];
-        if r0.tan_cos * rf.tan_cos + r0.tan_sin * rf.tan_sin >= 0.45 {
-            return v_max;
-        }
-        let (cdx, cdy) = (rf.pos[0] - r0.pos[0], rf.pos[1] - r0.pos[1]);
-        let clen = cdx.hypot(cdy);
-        if clen < 0.35 {
-            return v_max;
-        }
-        let turn_sign = if (cdy * r0.tan_cos - cdx * r0.tan_sin) >= 0.0 { 1.0 } else { -1.0 };
-        let query_esdf = |px: f64, py: f64, pz: f64| -> f64 {
-            if let Some(fp) = flat_plane {
-                fp.distance_local((px - pos[0]) as f32, (py - pos[1]) as f32) as f64
-            } else {
-                esdf.distance_m([px, py, pz]) as f64
-            }
-        };
-
-        let mut min_corner_d = f64::INFINITY;
-        for &d_s in &[1.05_f64, 1.45, 1.85, 2.25, 2.65] {
-            if start_s + d_s > self.ref_total_s {
-                break;
-            }
-            let rq = self.ref_local[idx_at(start_s + d_s)];
-            let p_ref = rq.pos;
-            let p_in = [p_ref[0] - 0.38 * turn_sign * rq.tan_sin, p_ref[1] + 0.38 * turn_sign * rq.tan_cos, p_ref[2]];
-            for q in [p_ref, p_in] {
-                if query_esdf(q[0], q[1], q[2]) < cyl_rad * 0.65 {
-                    continue;
-                }
-                let (rdx, rdy, rdz) = (q[0] - pos[0], q[1] - pos[1], q[2] - pos[2]);
-                let rlen = rdx.hypot(rdy);
-                if rlen < 0.65 {
-                    continue;
-                }
-                for &u in &[0.22_f64, 0.36, 0.50, 0.64, 0.78, 0.88] {
-                    if query_esdf(pos[0] + u * rdx, pos[1] + u * rdy, pos[2] + u * rdz) < 0.14 {
-                        min_corner_d = min_corner_d.min(u * rlen);
-                        break;
-                    }
-                }
-            }
-        }
-        if !min_corner_d.is_finite() {
-            return v_max;
-        }
-        let d_brake = (min_corner_d - cyl_off - cyl_rad - 0.25).max(0.06);
-        let a = acc_max.max(0.50);
-        let lag = 0.26 * a;
-        ((lag * lag + 2.0 * a * d_brake).sqrt() - lag).max(0.42).min(v_max)
-    }
-
     #[inline]
     fn sample_ref_at_s(&self, s_query: f64) -> [f64; 3] {
         if self.ref_len == 0 {
@@ -3046,209 +2624,6 @@ impl Mppi3dController {
         } else {
             (fallback_u, 0.0)
         }
-    }
-
-    /// FDC-MPPI moving-horizon disturbance-gain & cross-slope slip-bias estimator (flat-attitude wrapper).
-    #[cfg(test)]
-    fn update_disturbance_gain(
-        &mut self,
-        measured_vel: LtNavTwist,
-        dt_ctrl: f64,
-        actuator: ActuatorModel,
-        in_stair_regime: bool,
-    ) -> [f64; 3] {
-        self.update_disturbance_with_attitude(
-            measured_vel, dt_ctrl, actuator, in_stair_regime, 0.0, 0.0,
-        )
-    }
-
-    /// FDC-MPPI moving-horizon disturbance-gain, cross-slope camber slip-bias, and
-    /// steep-incline longitudinal traction-stall estimator.
-    fn update_disturbance_with_attitude(
-        &mut self,
-        measured_vel: LtNavTwist,
-        dt_ctrl: f64,
-        actuator: ActuatorModel,
-        in_stair_regime: bool,
-        pitch_rad: f64,
-        roll_rad: f64,
-    ) -> [f64; 3] {
-        let camber_roll = roll_rad.is_finite() && roll_rad.abs() >= CAMBER_ROLL_RAD;
-        // Clear stale lateral bias immediately when camber roll flips sign so residual
-        // compensation never pushes downhill into the new cross-slope.
-        if camber_roll && self.disturb_bias_y * roll_rad > 0.0 {
-            self.disturb_bias_y = 0.0;
-            self.disturb_rms[1] = 0.0;
-            if (self.disturb_bias_sign as f64) * roll_rad > 0.0 {
-                self.disturb_bias_steady_s = 0.0;
-                self.disturb_bias_sign = 0;
-            }
-        }
-        if dt_ctrl <= 0.0
-            || !measured_vel.vx.is_finite()
-            || !measured_vel.vy.is_finite()
-            || !measured_vel.wz.is_finite()
-        {
-            return self.disturb_gain;
-        }
-        let target = actuator.effective_twist([self.last_cmd.vx, self.last_cmd.vy, self.last_cmd.wz]);
-        let lag = actuator.lag_alpha(dt_ctrl);
-        for ax in 0..3 {
-            self.nom_vel[ax] += lag * (target[ax] - self.nom_vel[ax]);
-        }
-        if self.cmd_hist_len < 3 {
-            return self.disturb_gain;
-        }
-        let meas = [measured_vel.vx, measured_vel.vy, measured_vel.wz];
-        const MIN_EXP: [f64; 3] = [0.22, 0.08, 0.25];
-        const MIN_MEAS: [f64; 3] = [0.08, 0.04, 0.08];
-        const LO: [f64; 3] = [0.72, 0.65, 0.75];
-        const HI: [f64; 3] = [1.20, 1.35, 1.20];
-
-        let vx_quasi = (target[0] - self.nom_vel[0]).abs() <= 0.18 * self.nom_vel[0].abs().max(0.25);
-        let vy_quasi = (target[1] - self.nom_vel[1]).abs() <= 0.06;
-        let straight_walk = target[2].abs() <= 0.18 && meas[2].abs() <= 0.22;
-        let drift_y = meas[1] - self.nom_vel[1];
-        let res_y = drift_y.abs();
-        // Positive roll = left (+y) higher -> downhill slip is -y, so downhill satisfies drift_y * roll < 0.
-        let downhill_camber = camber_roll && drift_y * roll_rad < 0.0;
-
-        if in_stair_regime && !camber_roll {
-            self.disturb_rms[1] *= 0.94;
-            self.disturb_bias_steady_s = 0.0;
-            self.disturb_bias_sign = 0;
-            self.disturb_bias_y *= 0.90;
-        } else if downhill_camber
-            && vy_quasi
-            && target[2].abs() <= 0.50
-            && meas[2].abs() <= 0.50
-            && (meas[0].abs() >= 0.15 || self.nom_vel[0].abs() >= 0.15 || res_y >= 0.08)
-        {
-            self.disturb_rms[1] =
-                (self.disturb_rms[1] + 0.18 * (res_y - self.disturb_rms[1])).clamp(0.0, 0.55);
-            if res_y >= 0.035 {
-                let sgn = if drift_y > 0.0 { 1 } else { -1 };
-                if sgn == self.disturb_bias_sign {
-                    self.disturb_bias_steady_s = (self.disturb_bias_steady_s + dt_ctrl).min(1.0);
-                } else {
-                    self.disturb_bias_sign = sgn;
-                    self.disturb_bias_steady_s = dt_ctrl;
-                }
-                if self.disturb_bias_steady_s >= 0.12 {
-                    self.disturb_bias_y = (self.disturb_bias_y
-                        + 0.20 * (drift_y.clamp(-0.35, 0.35) - self.disturb_bias_y))
-                        .clamp(-0.35, 0.35);
-                }
-            } else {
-                self.disturb_bias_steady_s = 0.0;
-                self.disturb_bias_sign = 0;
-                self.disturb_bias_y *= 0.90;
-            }
-        } else if !camber_roll && vx_quasi && vy_quasi && straight_walk && meas[0].abs() >= 0.20 {
-            self.disturb_rms[1] =
-                (self.disturb_rms[1] + 0.12 * (res_y - self.disturb_rms[1])).clamp(0.0, 0.45);
-            if res_y >= 0.045 {
-                let sgn = if drift_y > 0.0 { 1 } else { -1 };
-                if sgn == self.disturb_bias_sign {
-                    self.disturb_bias_steady_s = (self.disturb_bias_steady_s + dt_ctrl).min(1.0);
-                } else {
-                    self.disturb_bias_sign = sgn;
-                    self.disturb_bias_steady_s = dt_ctrl;
-                }
-                if self.disturb_bias_steady_s >= 0.24 {
-                    self.disturb_bias_y = (self.disturb_bias_y
-                        + 0.12 * (drift_y.clamp(-0.18, 0.18) - self.disturb_bias_y))
-                        .clamp(-0.18, 0.18);
-                }
-            } else {
-                self.disturb_bias_steady_s = 0.0;
-                self.disturb_bias_sign = 0;
-                self.disturb_bias_y *= 0.90;
-            }
-        } else {
-            let (rms_decay, bias_decay) = if camber_roll && res_y < 0.035 {
-                (0.92, 0.90)
-            } else if meas[0].abs() >= 0.15 || downhill_camber {
-                (0.97, 0.995)
-            } else {
-                (0.94, 0.94)
-            };
-            self.disturb_rms[1] *= rms_decay;
-            self.disturb_bias_steady_s = 0.0;
-            self.disturb_bias_sign = 0;
-            self.disturb_bias_y *= bias_decay;
-        }
-
-        // Steep-incline longitudinal traction-stall detection (ATEC T3_wet30 / T6c_cam_wet):
-        // climbing > 15 deg with sustained forward drive yet severely degraded v_meas / v_cmd.
-        let steep_uphill = pitch_rad.is_finite() && pitch_rad > STEEP_CLIMB_PITCH_RAD;
-        let cmd_ref_x = self.nom_vel[0].max(self.last_cmd.vx);
-        let stall_enter = steep_uphill
-            && self.last_cmd.vx > 0.25
-            && self.nom_vel[0] > 0.25
-            && meas[0] < 0.25 * cmd_ref_x;
-        let stall_hold = steep_uphill
-            && self.traction_backoff > 0.0
-            && self.last_cmd.vx > 0.12
-            && self.nom_vel[0] > 0.12
-            && meas[0] < 0.45 * cmd_ref_x;
-        let traction_recovered = !steep_uphill
-            || (self.nom_vel[0] > 0.12 && meas[0] >= 0.65 * self.nom_vel[0] && meas[0] >= 0.12);
-
-        let mut steep_stall_ax0 = false;
-        if stall_enter || stall_hold {
-            self.traction_stall_s = (self.traction_stall_s + dt_ctrl).min(1.5);
-            if self.traction_stall_s >= 0.30 || self.traction_backoff > 0.0 {
-                steep_stall_ax0 = true;
-                self.traction_backoff = (self.traction_backoff + dt_ctrl * 4.0).min(1.0);
-                let ratio = (meas[0] / self.nom_vel[0].max(0.20)).clamp(0.30, 1.0);
-                self.disturb_gain[0] = (self.disturb_gain[0]
-                    + 0.15 * (ratio - self.disturb_gain[0]))
-                    .clamp(0.30, HI[0]);
-                let res0 = (meas[0] - self.nom_vel[0] * self.disturb_gain[0]).abs();
-                self.disturb_rms[0] =
-                    (self.disturb_rms[0] + 0.15 * (res0 - self.disturb_rms[0])).clamp(0.0, 0.60);
-            }
-        } else if traction_recovered {
-            self.traction_stall_s = 0.0;
-            let decay = if steep_uphill { dt_ctrl / 0.80 } else { dt_ctrl / 0.35 };
-            self.traction_backoff = (self.traction_backoff - decay).max(0.0);
-        } else {
-            self.traction_stall_s = (self.traction_stall_s - dt_ctrl).max(0.0);
-            self.traction_backoff = (self.traction_backoff - dt_ctrl / 2.5).max(0.0);
-        }
-
-        for ax in 0..3 {
-            if ax == 0 && steep_stall_ax0 {
-                self.disturb_steady_s[0] = 0.0;
-                continue;
-            }
-            let (e, m) = (self.nom_vel[ax], meas[ax]);
-            let quasi_steady = (target[ax] - e).abs() <= 0.18 * e.abs().max(0.25);
-            if quasi_steady && e.abs() >= MIN_EXP[ax] && m.abs() >= MIN_MEAS[ax] && e * m > 0.0 {
-                if ax != 1 {
-                    let res = (m - e * self.disturb_gain[ax]).abs();
-                    self.disturb_rms[ax] = (self.disturb_rms[ax] + 0.15 * (res - self.disturb_rms[ax])).clamp(0.0, 0.45);
-                }
-                self.disturb_steady_s[ax] = (self.disturb_steady_s[ax] + dt_ctrl).min(1.0);
-                if self.disturb_steady_s[ax] >= 0.14 {
-                    let ratio = (m / e).clamp(LO[ax], HI[ax]);
-                    if (ratio - 1.0).abs() >= 0.08 {
-                        self.disturb_gain[ax] =
-                            (self.disturb_gain[ax] + 0.08 * (ratio - self.disturb_gain[ax])).clamp(LO[ax], HI[ax]);
-                    } else {
-                        self.disturb_gain[ax] += 0.04 * (1.0 - self.disturb_gain[ax]);
-                    }
-                }
-            } else {
-                self.disturb_steady_s[ax] = 0.0;
-                self.disturb_gain[ax] += 0.01 * (1.0 - self.disturb_gain[ax]);
-                if ax != 1 {
-                    self.disturb_rms[ax] *= 0.94;
-                }
-            }
-        }
-        self.disturb_gain
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3448,6 +2823,7 @@ impl Mppi3dController {
         z_ref_offset: f64,
         start_cross: f64,
         cyl_off: f64,
+        on_stair_now: bool,
         rect_corner_guard: Option<(f64, f64, f64, f64)>,
         esdf_exact_rect: bool,
         flat_plane: Option<EsdfFlatPlane<'_>>,
@@ -3476,9 +2852,14 @@ impl Mppi3dController {
                         sp.pitch,
                         sp.roll,
                     ),
-                    // Only tolerate unobserved far centerline probes; off-centerline bypass lanes
-                    // must have observed ground support so detours never steer over a cliff.
-                    SupportQuery::Unobserved if s_val > start_s + 0.65 && lat.abs() <= 0.10 => {
+                    // Tolerate unobserved centerline probes on stairs, cresting onto a top landing,
+                    // or far ahead, and allow riser-shadowed uphill stair treads (`slope_sin >= 0.14`)
+                    // within a 1.2 m lateral detour band when `full_body_occupancy_3d` confirms no wall/box.
+                    SupportQuery::Unobserved
+                        if ((s_val > start_s + 0.65 || slope_sin.abs() >= 0.14 || on_stair_now)
+                            && lat.abs() <= 0.10)
+                            || (slope_sin >= 0.14 && lat.abs() <= 1.20) =>
+                    {
                         grid.full_body_occupancy_3d([px, py, z_probe], yaw_probe, ref_pitch, 0.0)
                     }
                     _ => 1,
@@ -3657,7 +3038,7 @@ impl Mppi3dController {
             }
         }
         if let Some((sk, _)) = best_same {
-            // Always re-evaluate reverse candidates directly (seed_evals holds forward-pass cache).
+            // Always re-evaluate reverse candidates directly.
             let ev = self.eval_exact(&self.candidates[sk], ctx, has_preds, relaxed_dyn);
             if ev.feasible {
                 best.best_k = Some(sk);
@@ -3735,33 +3116,4 @@ fn closest_segment(pos: [f64; 3], pts: &[[f64; 3]], lo: usize, hi: usize) -> (us
         }
     }
     (best_seg, best_t, best_d2)
-}
-
-/// ITAC ESS-adaptive temperature bisection within `[base_temp, max(1.80, base_temp)]`.
-pub(super) fn solve_ess_temp(deltas: &[f64], base_temp: f64, target_ess: f64) -> f64 {
-    if deltas.len() < 3 || !base_temp.is_finite() || base_temp <= 0.0 {
-        return base_temp;
-    }
-    let ess_at = |temp: f64| -> f64 {
-        let inv = 1.0 / temp;
-        let (mut s1, mut s2) = (0.0_f64, 0.0_f64);
-        for &d in deltas {
-            let w = (-(d * inv).min(40.0)).exp();
-            s1 += w;
-            s2 += w * w;
-        }
-        if s2 > 1e-18 { (s1 * s1) / s2 } else { 1.0 }
-    };
-    if ess_at(base_temp) >= 0.80 * target_ess {
-        return base_temp;
-    }
-    let (mut lo, mut hi) = (base_temp, 1.80_f64.max(base_temp));
-    if hi - lo < 1e-4 {
-        return base_temp;
-    }
-    for _ in 0..5 {
-        let mid = (lo * hi).sqrt();
-        if ess_at(mid) < target_ess { lo = mid; } else { hi = mid; }
-    }
-    (lo * hi).sqrt()
 }

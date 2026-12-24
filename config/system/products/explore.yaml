@@ -34,7 +34,6 @@ variants:
     native_nav:
       local_planner: scan
       local_planners: [scan]
-      tick_hz: 100.0
       follower:
         max_yaw_rate_rad_s: 1.0
       use_traversability_cost: false
@@ -79,7 +78,6 @@ variants:
     native_nav:
       local_planner: scan
       local_planners: [scan]
-      tick_hz: 100.0
       follower:
         max_yaw_rate_rad_s: 1.0
       use_traversability_cost: false

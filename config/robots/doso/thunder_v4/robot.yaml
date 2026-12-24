@@ -18,8 +18,6 @@ geometry:
   # Field-measured standing body-origin-to-floor height on THUNDER-DEV-003 (floor median -0.39 m, std 0.012 m).
   support_height: 0.39
   support_height_tolerance: 0.10
-  sensor_offset_x: 0.3
-  sensor_offset_y: 0.0
 
 speed:
   max_linear: 1.0
@@ -51,8 +49,8 @@ driver:
   tls_cert_file: ""
   tls_key_file: ""
   tls_server_name: ""
-  stairs_up_profile: "stairs"
-  stairs_down_profile: "stairs"
+  stairs_up_profile: ""
+  stairs_down_profile: ""
 
 lidar:
   network_interface: eth1

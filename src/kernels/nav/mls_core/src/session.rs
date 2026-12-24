@@ -31,7 +31,7 @@ const METRIC_TOLERANCE_EPSILON_M: f64 = 1e-6;
 const DEFAULT_MAX_ITERATIONS: i32 = 500_000;
 const DEFAULT_ROBOT_RADIUS_FALLBACK_M: f64 = 0.20;
 const DEFAULT_FLOOR_CHANGE_PENALTY: f64 = 4.0;
-const DEFAULT_MAX_STEP_HEIGHT_M: f64 = 0.23;
+const DEFAULT_MAX_STEP_HEIGHT_M: f64 = 0.25;
 const DEFAULT_SAME_FLOOR_Z_TOLERANCE_M: f64 = 0.75;
 const DEFAULT_OBSTACLE_CLEARANCE_WEIGHT: f64 = 0.5;
 
@@ -369,12 +369,10 @@ pub fn profile_slot_path(
     cache_dir.join(format!("profile-{h:016x}.bin"))
 }
 
-pub fn pcd_voxel_resolution(cfg: &LtMlsPlannerConfig) -> f64 {
-    if cfg.search_resolution_m.is_finite() && cfg.search_resolution_m >= 0.20 {
-        cfg.search_resolution_m
-    } else {
-        0.20
-    }
+pub fn pcd_voxel_resolution(_cfg: &LtMlsPlannerConfig) -> f64 {
+    // Keep PCD voxelization fixed at 0.20 m so stairs and narrow doorways stay crisp;
+    // `search_resolution_m` controls sparse Voronoi node spacing (`stride`), matching DimOS.
+    0.20
 }
 
 pub fn is_pcd_map_path(path: &Path) -> bool {
@@ -1787,7 +1785,7 @@ mod tests {
         assert_eq!(s.support_height_m, 0.0);
         assert_eq!(s.support_height_tolerance_m, 0.0);
         assert_eq!(s.floor_change_penalty, 4.0);
-        assert_eq!(s.max_step_height, 0.23);
+        assert_eq!(s.max_step_height, 0.25);
         assert_eq!(s.same_floor_z_tolerance, 0.75);
         assert_eq!(s.obstacle_clearance_weight, 0.5);
         assert_eq!(s.max_iterations, 500_000);

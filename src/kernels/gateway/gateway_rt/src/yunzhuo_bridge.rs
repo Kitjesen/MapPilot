@@ -639,41 +639,47 @@ impl YunzhuoAvoidBridge {
         }
     }
 
-    fn release_navd(&mut self, gw: &GatewayState, reason: &str) {
+    async fn release_navd(&mut self, gw: &GatewayState, reason: &str) {
         if !self.claimed {
             self.centered_since_mono = None;
             return;
         }
         let seq_zero = self.next_seq();
-        let _ = gw.backend.send_operator_sample(
-            SOURCE_ID,
-            self.epoch,
-            seq_zero,
-            0.0,
-            0.0,
-            0.0,
-            false,
-            false,
-            350,
-        );
         let seq_hold = self.next_seq();
-        let _ = gw.backend.send_operator_control(
-            SOURCE_ID,
-            self.epoch,
-            seq_hold,
-            enums::OperatorMotionAction::HOLD,
-            500,
-            reason,
-        );
         let seq_rel = self.next_seq();
-        let _ = gw.backend.send_operator_control(
-            SOURCE_ID,
-            self.epoch,
-            seq_rel,
-            enums::OperatorMotionAction::RELEASE,
-            500,
-            reason,
-        );
+        let epoch = self.epoch;
+        let reason_owned = reason.to_owned();
+        let backend = Arc::clone(&gw.backend);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = backend.send_operator_sample(
+                SOURCE_ID,
+                epoch,
+                seq_zero,
+                0.0,
+                0.0,
+                0.0,
+                false,
+                false,
+                350,
+            );
+            let _ = backend.send_operator_control(
+                SOURCE_ID,
+                epoch,
+                seq_hold,
+                enums::OperatorMotionAction::HOLD,
+                500,
+                &reason_owned,
+            );
+            let _ = backend.send_operator_control(
+                SOURCE_ID,
+                epoch,
+                seq_rel,
+                enums::OperatorMotionAction::RELEASE,
+                500,
+                &reason_owned,
+            );
+        })
+        .await;
         {
             let mut tel = gw.telemetry.write();
             if tel.teleop.active_source_id.as_deref() == Some(SOURCE_ID) {
@@ -696,7 +702,7 @@ impl YunzhuoAvoidBridge {
 
         if !want_delegated {
             if self.claimed {
-                self.release_navd(gw, "mode_teleop");
+                self.release_navd(gw, "mode_teleop").await;
             }
             self.await_center_unlock = false;
             self.last_motion_allowed = false;
@@ -764,7 +770,7 @@ impl YunzhuoAvoidBridge {
                     self.delegation_degraded = true;
                 }
                 if self.claimed {
-                    self.release_navd(gw, "brainstem_unreachable");
+                    self.release_navd(gw, "brainstem_unreachable").await;
                 }
                 self.record_snapshot(gw, now, None, false);
                 return;
@@ -810,7 +816,7 @@ impl YunzhuoAvoidBridge {
                     self.delegation_degraded = true;
                 }
                 if self.claimed {
-                    self.release_navd(gw, "brainstem_unreachable");
+                    self.release_navd(gw, "brainstem_unreachable").await;
                 }
                 self.record_snapshot(gw, now, None, self.delegated);
                 return;
@@ -818,7 +824,7 @@ impl YunzhuoAvoidBridge {
             if resp.get("delegated") == Some(&Value::Bool(false)) {
                 if self.delegation_refused {
                     if self.claimed {
-                        self.release_navd(gw, "delegation_inactive");
+                        self.release_navd(gw, "delegation_inactive").await;
                     }
                     self.record_snapshot(gw, now, Some(&resp), false);
                     return;
@@ -830,7 +836,7 @@ impl YunzhuoAvoidBridge {
                 self.delegation_reason = "delegation_lost".to_owned();
                 self.delegation_degraded = true;
                 if self.claimed {
-                    self.release_navd(gw, "delegation_lost");
+                    self.release_navd(gw, "delegation_lost").await;
                 }
                 self.record_snapshot(gw, now, Some(&resp), false);
                 return;
@@ -849,7 +855,7 @@ impl YunzhuoAvoidBridge {
         if switching {
             self.last_motion_allowed = false;
             if self.claimed {
-                self.release_navd(gw, "mode_switching");
+                self.release_navd(gw, "mode_switching").await;
             }
             self.record_snapshot(gw, now, Some(&bs_state), self.delegated);
             return;
@@ -858,7 +864,7 @@ impl YunzhuoAvoidBridge {
         if gw.is_estop_latched() {
             self.last_motion_allowed = false;
             if self.claimed {
-                self.release_navd(gw, "estop_latched");
+                self.release_navd(gw, "estop_latched").await;
             }
             self.record_snapshot(gw, now, Some(&bs_state), self.delegated);
             return;
@@ -871,7 +877,7 @@ impl YunzhuoAvoidBridge {
         {
             self.last_motion_allowed = false;
             if self.claimed {
-                self.release_navd(gw, "delegation_inactive");
+                self.release_navd(gw, "delegation_inactive").await;
             }
             self.record_snapshot(gw, now, Some(&bs_state), false);
             return;
@@ -900,7 +906,7 @@ impl YunzhuoAvoidBridge {
         if !motion_allowed {
             self.last_motion_allowed = false;
             if self.claimed {
-                self.release_navd(gw, "robot_not_ready");
+                self.release_navd(gw, "robot_not_ready").await;
             }
             self.record_snapshot(gw, now, Some(&bs_state), self.delegated);
             return;
@@ -918,7 +924,7 @@ impl YunzhuoAvoidBridge {
                 self.await_center_unlock = false;
             } else {
                 if self.claimed {
-                    self.release_navd(gw, "await_center_unlock");
+                    self.release_navd(gw, "await_center_unlock").await;
                 }
                 self.record_snapshot(gw, now, Some(&bs_state), self.delegated);
                 return;
@@ -929,26 +935,39 @@ impl YunzhuoAvoidBridge {
             self.centered_since_mono = None;
             if !self.claimed || (now - self.last_claim_mono) >= self.cfg.claim_renew_s {
                 let seq = self.next_seq();
-                match gw.backend.send_operator_control(
-                    SOURCE_ID,
-                    self.epoch,
-                    seq,
-                    enums::OperatorMotionAction::CLAIM,
-                    self.cfg.delegation_ttl_ms,
-                    "yunzhuo_rc_stick",
-                ) {
-                    Ok(ack) if ack.accepted => {
+                let epoch = self.epoch;
+                let ttl_ms = self.cfg.delegation_ttl_ms;
+                let backend = Arc::clone(&gw.backend);
+                let claim_res = tokio::task::spawn_blocking(move || {
+                    backend.send_operator_control(
+                        SOURCE_ID,
+                        epoch,
+                        seq,
+                        enums::OperatorMotionAction::CLAIM,
+                        ttl_ms,
+                        "yunzhuo_rc_stick",
+                    )
+                })
+                .await;
+                match claim_res {
+                    Ok(Ok(ack)) if ack.accepted => {
                         self.claimed = true;
                         self.last_claim_mono = now;
                     }
-                    Ok(ack) => {
+                    Ok(Ok(ack)) => {
                         tracing::debug!(reason = %ack.reason, "YunzhuoAvoidBridge claim rejected");
                         self.claimed = false;
                         self.record_snapshot(gw, now, Some(&bs_state), self.delegated);
                         return;
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         tracing::debug!(error = %err, "YunzhuoAvoidBridge claim failed");
+                        self.claimed = false;
+                        self.record_snapshot(gw, now, Some(&bs_state), self.delegated);
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "YunzhuoAvoidBridge claim task failed");
                         self.claimed = false;
                         self.record_snapshot(gw, now, Some(&bs_state), self.delegated);
                         return;
@@ -987,7 +1006,7 @@ impl YunzhuoAvoidBridge {
             }
         } else if self.claimed {
             if !active {
-                self.release_navd(gw, "yunzhuo_inactive");
+                self.release_navd(gw, "yunzhuo_inactive").await;
                 self.record_snapshot(gw, now, Some(&bs_state), self.delegated);
                 return;
             }
@@ -1008,7 +1027,7 @@ impl YunzhuoAvoidBridge {
             }
             if let Some(since) = self.centered_since_mono {
                 if (now - since) >= self.cfg.center_release_s {
-                    self.release_navd(gw, "yunzhuo_centered");
+                    self.release_navd(gw, "yunzhuo_centered").await;
                 }
             }
         }
@@ -1018,7 +1037,7 @@ impl YunzhuoAvoidBridge {
 
     /// Cleanly releases `navd` authority and immediately disables Brainstem delegation.
     pub async fn stop_and_release(&mut self, gw: &GatewayState) {
-        self.release_navd(gw, "bridge_stop");
+        self.release_navd(gw, "bridge_stop").await;
         if self.delegated {
             let _ = self
                 .client

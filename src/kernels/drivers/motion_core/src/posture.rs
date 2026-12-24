@@ -5,9 +5,10 @@
 use std::collections::VecDeque;
 
 use crate::common::{
-    BodyAction, BodyResult, BodyState, Capabilities, ExternalState, Posture, ProfileState,
-    CMD_DAMP, CMD_DISABLE_MOTORS, CMD_ENABLE_EXTERNAL, CMD_ENABLE_MOTORS, CMD_ENTER_EXTERNAL,
-    CMD_EXIT_EXTERNAL, CMD_SIT, CMD_STAND, CMD_SWITCH_PROFILE, K_DRIVER_MOTION_PRINCIPAL,
+    BodyAction, BodyResult, BodyState, Capabilities, ControlState, ExternalState, Posture,
+    ProfileState, CMD_DAMP, CMD_DISABLE_MOTORS, CMD_ENABLE_EXTERNAL, CMD_ENABLE_MOTORS,
+    CMD_ENTER_EXTERNAL, CMD_EXIT_EXTERNAL, CMD_SIT, CMD_STAND, CMD_SWITCH_PROFILE,
+    K_DRIVER_MOTION_PRINCIPAL,
 };
 
 const MAX_COMPLETED_ACKS: usize = 32;
@@ -70,6 +71,7 @@ pub struct PostureControl {
     pub completed: VecDeque<PostureAck>,
     pub hold: bool,
     pub resume_when_standing: bool,
+    pub saw_non_standing: bool,
     pub accepted_at_ns: i64,
 }
 
@@ -90,6 +92,32 @@ impl PostureControl {
         {
             self.hold = false;
             self.resume_when_standing = false;
+            self.saw_non_standing = false;
+        }
+    }
+
+    pub fn observe_control(&mut self, body: &BodyState, ctrl: &ControlState) {
+        if !(self.hold && body.fresh && body.observed_at_ns > self.accepted_at_ns) {
+            return;
+        }
+        let hw_estop = ctrl.telemetry.hw_estop_active.unwrap_or(false)
+            || ctrl.fsm.eq_ignore_ascii_case("damping");
+        let standing_ready = body.posture == Posture::Standing
+            && ctrl.connected
+            && ctrl.motors_enabled
+            && !ctrl.critical_fault
+            && !hw_estop;
+        if self.resume_when_standing {
+            if standing_ready {
+                self.hold = false;
+                self.resume_when_standing = false;
+                self.saw_non_standing = false;
+            }
+        } else if !standing_ready {
+            self.saw_non_standing = true;
+        } else if self.saw_non_standing {
+            self.hold = false;
+            self.saw_non_standing = false;
         }
     }
 
@@ -106,8 +134,10 @@ impl PostureControl {
         reply.ack.reason = reason.into();
         if motion_changed {
             self.hold = true;
+            // Non-grounding commands may still leave the robot standing safely.
             self.resume_when_standing =
-                accepted && (req_action == CMD_STAND || req_action == CMD_ENABLE_MOTORS);
+                matches!(req_action, CMD_STAND | CMD_ENABLE_MOTORS | CMD_SWITCH_PROFILE);
+            self.saw_non_standing = false;
             self.accepted_at_ns = now_ns;
         }
         if self
@@ -360,7 +390,7 @@ impl PostureControl {
             }
             if !ok_accepted {
                 let now = body.now_ns();
-                return self.finish(reply, true, now, reason, false);
+                return self.finish(reply, false, now, reason, false);
             }
             let observed = body.external_state();
             if body.aborted() {
@@ -391,7 +421,7 @@ impl PostureControl {
                     return self.finish(reply, true, now, "posture_action_ack_unknown", false);
                 }
                 if !ok_accepted {
-                    return self.finish(reply, true, now, reason, false);
+                    return self.finish(reply, false, now, reason, false);
                 }
                 return self.finish(reply, true, now, "motors_damped", true);
             }
@@ -428,7 +458,7 @@ impl PostureControl {
             }
             if !ok_accepted {
                 let now = body.now_ns();
-                return self.finish(reply, true, now, reason, false);
+                return self.finish(reply, false, now, reason, false);
             }
             let observed = body.inspect_control();
             if body.aborted() {
@@ -526,7 +556,7 @@ impl PostureControl {
             }
             if !ok_accepted {
                 let now = body.now_ns();
-                return self.finish(reply, true, now, reason, false);
+                return self.finish(reply, false, now, reason, false);
             }
             let confirmed = body.read_profile();
             if body.aborted() {
@@ -605,7 +635,7 @@ impl PostureControl {
             reply.result = Some(stopped);
             if !confirmed {
                 let now = body.now_ns();
-                return self.finish(reply, true, now, "posture_stop_unconfirmed", false);
+                return self.finish(reply, false, now, "posture_stop_unconfirmed", false);
             }
         }
 
@@ -654,6 +684,7 @@ impl PostureControl {
         } else {
             state_reason
         };
-        self.finish(reply, true, now, reason, accepted)
+        // Explicit Brainstem rejection did not mutate physical posture.
+        self.finish(reply, accepted, now, reason, accepted)
     }
 }

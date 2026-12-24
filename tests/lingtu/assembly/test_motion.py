@@ -117,7 +117,7 @@ def test_teleop_avoid_compiles_native_motion_settings() -> None:
     assert {key: compiled.native_nav[key] for key in expected_native} == expected_native
     assert compiled.parameters["teleop_planner_horizon_m"] == 3.5
     assert compiled.parameters["teleop_planner_max_deviation_deg"] == 90.0
-    assert compiled.native_nav["smoothing"] is False
+    assert compiled.native_nav["smoothing"] is True
     assert "traversability" not in product["processes"]
     assert OPERATOR_MOTION_CAPABILITIES <= set(contract["capabilities"])
     assert OPERATOR_MOTION_TOPICS <= set(contract["topics"])
@@ -129,10 +129,12 @@ def test_only_raw_operator_motion_uses_native_velocity_smoothing() -> None:
     teleop = compile_run_plan("teleop", "real", robot="unitree/go2")
     mapping = compile_run_plan("map", "real", robot="unitree/go2")
     assisted = compile_run_plan("teleop_avoid", "real", robot="unitree/go2")
+    nav = compile_run_plan("nav", "real", robot="unitree/go2")
 
     assert teleop.native_process_environment["LINGTU_NAV_SMOOTHER_ENABLED"] == "1"
     assert mapping.native_process_environment["LINGTU_NAV_SMOOTHER_ENABLED"] == "1"
-    assert assisted.native_process_environment["LINGTU_NAV_SMOOTHER_ENABLED"] == "0"
+    assert assisted.native_process_environment["LINGTU_NAV_SMOOTHER_ENABLED"] == "1"
+    assert nav.native_process_environment["LINGTU_NAV_SMOOTHER_ENABLED"] == "0"
 
 
 def test_nav_uses_practical_terminal_tolerances(monkeypatch) -> None:

@@ -92,6 +92,8 @@ impl BitBuffers {
 fn close_layer(
     z: i32,
     layer: &[(i32, i32)],
+    adj_lo: &[(i32, i32)],
+    adj_hi: &[(i32, i32)],
     passes: usize,
     columns: &ColumnGrid<i32>,
     known_free_set: &FastHashSet<SurfaceCell>,
@@ -110,10 +112,18 @@ fn close_layer(
         max_y = max_y.max(y);
     }
     let pad = passes as i32;
-    let gx0 = min_x - pad;
-    let gy0 = min_y - pad;
-    let span_x = i64::from(max_x) - i64::from(min_x) + 1 + 2 * i64::from(pad);
-    let span_y = i64::from(max_y) - i64::from(min_y) + 1 + 2 * i64::from(pad);
+    let emit_x0 = min_x - pad;
+    let emit_x1 = max_x + pad;
+    let emit_y0 = min_y - pad;
+    let emit_y1 = max_y + pad;
+    // Extra `pad` halo lets adjacent z +- 1 slope anchors survive `passes` rounds of border erosion.
+    let buf_pad = (2 * passes + 1) as i32;
+    let gx0 = min_x - buf_pad;
+    let gy0 = min_y - buf_pad;
+    let gx1 = max_x + buf_pad;
+    let gy1 = max_y + buf_pad;
+    let span_x = i64::from(max_x) - i64::from(min_x) + 1 + 2 * i64::from(buf_pad);
+    let span_y = i64::from(max_y) - i64::from(min_y) + 1 + 2 * i64::from(buf_pad);
     let area = span_x.saturating_mul(span_y);
 
     // Density-gated choice: bit-packed dense processes 64 cells per word, so it
@@ -187,6 +197,22 @@ fn close_layer(
             std::mem::swap(&mut buffers.buf_a, &mut buffers.buf_b);
         }
 
+        // Anchor adjacent z +- 1 slope cells AFTER dilation (never dilated) so <= passes-wide
+        // ramp quantization seams survive erosion without bridging 2*passes-wide open trenches.
+        for adj in [adj_lo, adj_hi] {
+            for &(x, y) in adj {
+                if x < gx0 || x > gx1 || y < gy0 || y > gy1 {
+                    continue;
+                }
+                let row = (y - gy0) as usize;
+                let col = (x - gx0) as usize;
+                let wi = row * words_per_row + (col >> 6);
+                let bit = 1u64 << (col & 63);
+                buffers.buf_a[wi] |= bit;
+                buffers.orig_mask[wi] |= bit;
+            }
+        }
+
         // Erode `passes` rounds (4-connected). Border rows 0 and h-1 stay zero;
         // border cols 0 and w-1 are cleared automatically by shift-in zeros and
         // the zero-padding invariant on bits >= w.
@@ -234,6 +260,9 @@ fn close_layer(
                     diff &= diff - 1;
                     let col = col_base + bit;
                     let x = gx0 + col as i32;
+                    if x < emit_x0 || x > emit_x1 || y < emit_y0 || y > emit_y1 {
+                        continue;
+                    }
                     let candidate = SurfaceCell::new(x, y, z);
                     if (!known_free_set.is_empty() && known_free_set.contains(&candidate))
                         || !is_standable(candidate, columns, clearance_cells)
@@ -251,10 +280,10 @@ fn close_layer(
         for &xy in layer {
             original.insert(xy);
         }
-        let min_bx = min_x - pad;
-        let max_bx = max_x + pad;
-        let min_by = min_y - pad;
-        let max_by = max_y + pad;
+        let min_bx = min_x - buf_pad;
+        let max_bx = max_x + buf_pad;
+        let min_by = min_y - buf_pad;
+        let max_by = max_y + buf_pad;
         let mut closed = original.clone();
         for _ in 0..passes {
             let mut next = closed.clone();
@@ -267,6 +296,14 @@ fn close_layer(
             }
             closed = next;
         }
+        for adj in [adj_lo, adj_hi] {
+            for &(x, y) in adj {
+                if x >= min_bx && x <= max_bx && y >= min_by && y <= max_by {
+                    original.insert((x, y));
+                    closed.insert((x, y));
+                }
+            }
+        }
         for _ in 0..passes {
             let mut next = fast_set_with_capacity(closed.len());
             for &(x, y) in &closed {
@@ -277,6 +314,9 @@ fn close_layer(
             closed = next;
         }
         for (x, y) in closed.difference(&original) {
+            if *x < emit_x0 || *x > emit_x1 || *y < emit_y0 || *y > emit_y1 {
+                continue;
+            }
             let candidate = SurfaceCell::new(*x, *y, z);
             if (!known_free_set.is_empty() && known_free_set.contains(&candidate))
                 || !is_standable(candidate, columns, clearance_cells)
@@ -310,15 +350,19 @@ fn close_holes(
         set.extend(known_free.iter().copied());
         set
     };
-    let mut layers: Vec<(i32, &[(i32, i32)])> = by_z
+    let mut layers: Vec<(i32, &[(i32, i32)], &[(i32, i32)], &[(i32, i32)])> = by_z
         .iter()
         .filter(|(_, layer)| layer.len() >= 2)
-        .map(|(&z, layer)| (z, layer.as_slice()))
+        .map(|(&z, layer)| {
+            let adj_lo = by_z.get(&(z - 1)).map_or(&[][..], Vec::as_slice);
+            let adj_hi = by_z.get(&(z + 1)).map_or(&[][..], Vec::as_slice);
+            (z, layer.as_slice(), adj_lo, adj_hi)
+        })
         .collect();
     if layers.is_empty() {
         return Vec::new();
     }
-    let total_cells: usize = layers.iter().map(|(_, l)| l.len()).sum();
+    let total_cells: usize = layers.iter().map(|(_, l, _, _)| l.len()).sum();
     let threads = if layers.len() >= 2 && total_cells >= PARALLEL_CLOSE_CELLS {
         let hw = std::thread::available_parallelism().map_or(1, |n| n.get());
         let env_val = std::env::var(MLS_THREADS_ENV).ok();
@@ -332,10 +376,12 @@ fn close_holes(
     let mut inferred = if threads <= 1 {
         let mut buffers = BitBuffers::new();
         let mut out = Vec::new();
-        for (z, layer) in layers {
+        for (z, layer, adj_lo, adj_hi) in layers {
             close_layer(
                 z,
                 layer,
+                adj_lo,
+                adj_hi,
                 passes,
                 columns,
                 &known_free_set,
@@ -359,10 +405,12 @@ fn close_holes(
                     let mut out = Vec::new();
                     let mut idx = tid;
                     while idx < layers_ref.len() {
-                        let (z, layer) = layers_ref[idx];
+                        let (z, layer, adj_lo, adj_hi) = layers_ref[idx];
                         close_layer(
                             z,
                             layer,
+                            adj_lo,
+                            adj_hi,
                             passes,
                             columns,
                             known_ref,

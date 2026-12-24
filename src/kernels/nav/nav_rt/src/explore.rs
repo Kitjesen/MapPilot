@@ -239,25 +239,6 @@ fn identity_quat(q: &msg::Quaternion) -> bool {
     x.abs() <= 1e-6 && y.abs() <= 1e-6 && z.abs() <= 1e-6 && (w.abs() - 1.0).abs() <= 1e-6
 }
 
-pub fn extract_map_odom_tf(tf: &msg::TFMessage) -> Option<Rigid2D> {
-    for t in &tf.transforms {
-        if t.header.frame_id == "map" && t.child_frame_id == "odom" {
-            let yaw = quat_yaw(&t.transform.rotation)?;
-            let tx = t.transform.translation.x;
-            let ty = t.transform.translation.y;
-            if tx.is_finite() && ty.is_finite() {
-                return Some(Rigid2D {
-                    x: tx,
-                    y: ty,
-                    yaw,
-                    stamp_s: stamp_seconds(&t.header.stamp),
-                });
-            }
-        }
-    }
-    None
-}
-
 // Freshness uses local monotonic receipt time (matching navd) so NTP wall-clock steps
 // against LiDAR FallbackTimestampClock do not permanently reject live odometry or TF.
 pub fn map_pose_from_odometry(

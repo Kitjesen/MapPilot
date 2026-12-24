@@ -399,6 +399,7 @@ pub struct NativeRelocalizerConfig {
     pub recenter_distance_m: f64,
     pub global_max_fitness: f64,
     pub global_min_overlap: f64,
+    pub scan_max_range_m: f64,
 }
 
 impl Default for NativeRelocalizerConfig {
@@ -412,7 +413,30 @@ impl Default for NativeRelocalizerConfig {
             recenter_distance_m: 15.0,
             global_max_fitness: 0.12 * 0.12,
             global_min_overlap: 0.80,
+            scan_max_range_m: 0.0,
         }
+    }
+}
+
+fn filter_scan_by_range(scan_body: &[ChunkPoint], max_range_m: f64) -> Option<Vec<ChunkPoint>> {
+    if max_range_m <= 0.0 || !max_range_m.is_finite() {
+        return None;
+    }
+    let max_sq = max_range_m * max_range_m;
+    let filtered: Vec<ChunkPoint> = scan_body
+        .iter()
+        .copied()
+        .filter(|p| {
+            let x = p.x as f64;
+            let y = p.y as f64;
+            let z = p.z as f64;
+            x * x + y * y + z * z <= max_sq
+        })
+        .collect();
+    if filtered.len() >= 50 {
+        Some(filtered)
+    } else {
+        None
     }
 }
 
@@ -906,11 +930,13 @@ impl NativeRelocalizer {
         };
         let gen = self.map_icp.generation();
 
+        let filtered = filter_scan_by_range(scan_body, self.cfg.scan_max_range_m);
+        let icp_scan = filtered.as_deref().unwrap_or(scan_body);
         let icp = if refine_prediction {
-            self.map_icp.refine(scan_body, &seed_mat, Some(gen))
+            self.map_icp.refine(icp_scan, &seed_mat, Some(gen))
         } else {
             self.progress.set(RELOC_PHASE_ICP_REFINE, 600);
-            let res = self.map_icp.verify_seed(scan_body, &seed_mat, Some(gen));
+            let res = self.map_icp.verify_seed(icp_scan, &seed_mat, Some(gen));
             self.progress.set(RELOC_PHASE_ICP_REFINE, 950);
             res
         };
@@ -974,6 +1000,8 @@ impl NativeRelocalizer {
         }
         self.progress.reset();
         let odom_lt = pose_to_lt(odom_body);
+        let filtered = filter_scan_by_range(scan_body, self.cfg.scan_max_range_m);
+        let icp_scan = filtered.as_deref().unwrap_or(scan_body);
 
         // Phase 1: Saved-pose endpoint verification (`poses.txt`).
         let mut last_saved_icp = MapIcpResult::default();
@@ -988,7 +1016,7 @@ impl NativeRelocalizer {
                 let _ = self.ensure_local_map_around(cand.x, cand.y);
                 let gen = self.map_icp.generation();
                 let seed_mat = with_measured_tilt(&pose_to_matrix(cand), &odom_lt);
-                let res = self.map_icp.verify_seed(scan_body, &seed_mat, Some(gen));
+                let res = self.map_icp.verify_seed(icp_scan, &seed_mat, Some(gen));
                 self.progress.set(
                     RELOC_PHASE_SAVED_POSE,
                     100 + ((cand_idx as u32 + 1) * 100) / total_cands,
@@ -1052,15 +1080,18 @@ impl NativeRelocalizer {
                     };
                 }
                 LT_SLAM_SAVED_SELECT_AMBIGUOUS => {
-                    return RelocalizeOutcome {
-                        ok: false,
-                        cancelled: false,
-                        ambiguous: true,
-                        engine: "saved_pose_icp".to_owned(),
-                        message: "saved_pose_ambiguous".to_owned(),
-                        icp: last_saved_icp,
-                        ..RelocalizeOutcome::default()
-                    };
+                    // Fall through to Phase 2 global BBS3D when available instead of aborting early.
+                    if !(self.global_localizer.available() && self.global_localizer.has_map()) {
+                        return RelocalizeOutcome {
+                            ok: false,
+                            cancelled: false,
+                            ambiguous: true,
+                            engine: "saved_pose_icp".to_owned(),
+                            message: "saved_pose_ambiguous".to_owned(),
+                            icp: last_saved_icp,
+                            ..RelocalizeOutcome::default()
+                        };
+                    }
                 }
                 _ => {}
             }
@@ -1107,7 +1138,7 @@ impl NativeRelocalizer {
             let gen = self.map_icp.generation();
             let refined = self
                 .map_icp
-                .refine(scan_body, &gl_res.pose_col_major, Some(gen));
+                .refine(icp_scan, &gl_res.pose_col_major, Some(gen));
             self.progress.set(RELOC_PHASE_ICP_REFINE, 970);
             if refined.cancelled {
                 return RelocalizeOutcome {
@@ -1284,6 +1315,40 @@ mod tests {
         assert!(reloc3.load_map(&dir).is_ok());
         assert!(cache_path.is_file());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_range_filter_behavior() {
+        let mk_pts = |near: usize, far: usize| -> Vec<ChunkPoint> {
+            let mut pts = Vec::with_capacity(near + far);
+            for i in 0..near {
+                pts.push(ChunkPoint {
+                    x: 1.0 + (i as f32) * 0.05,
+                    y: 0.0,
+                    z: 0.0,
+                    intensity: 0.0,
+                });
+            }
+            for i in 0..far {
+                pts.push(ChunkPoint {
+                    x: 15.0 + (i as f32) * 0.05,
+                    y: 0.0,
+                    z: 0.0,
+                    intensity: 0.0,
+                });
+            }
+            pts
+        };
+
+        let pts = mk_pts(55, 10);
+        assert!(filter_scan_by_range(&pts, 0.0).is_none());
+        assert!(filter_scan_by_range(&pts, -5.0).is_none());
+        let kept = filter_scan_by_range(&pts, 12.0).expect("filtered scan");
+        assert_eq!(kept.len(), 55);
+        assert!(kept.iter().all(|p| p.x <= 12.0));
+
+        let too_few = mk_pts(49, 20);
+        assert!(filter_scan_by_range(&too_few, 12.0).is_none());
     }
 
     // Release benchmark measuring PCD load, cold/warm BBS3D pyramid setup, and localize parity.

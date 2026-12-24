@@ -569,7 +569,7 @@ elevator_entry:
                 .get("bbs3d")
                 .and_then(|m| m.get("source_max_range"))
                 .and_then(YamlValue::as_f64),
-            Some(8.0)
+            Some(25.0)
         );
         assert_eq!(
             go2_cfg

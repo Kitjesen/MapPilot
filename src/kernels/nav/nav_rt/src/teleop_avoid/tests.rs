@@ -2749,7 +2749,8 @@ fn wide_stair_realigns_after_detour() {
     );
     assert!(out0.active && planner.anchor_pos.is_some() && planner.anchor_yaw.is_some());
 
-    // Steeply angled mid-stair detour must stay with MPPI instead of hijacking into realign.
+    // Once clear on stairs, pass through operator commands directly instead of hijacking into
+    // realign or pulling sideways back to a stale pre-stair anchor.
     let stair_pos = [2.25, 0.90, 1.25];
     let out_oblique = planner.assist_pitched(
         op, stair_pos, 0.50, 0.40, op, true, 1.05, &cfg, &mut scene, &geofence, None,
@@ -2758,69 +2759,20 @@ fn wide_stair_realigns_after_detour() {
         out_oblique.reason, "teleop_3d_realign",
         "steep oblique stair climb must not hijack into realign"
     );
-    let _ = planner.assist_pitched(
+    let out_clear = planner.assist_pitched(
         op, stair_pos, 0.50, 0.40, op, true, 1.45, &cfg, &mut scene, &geofence, None,
     );
     assert!(
-        planner.anchor_pos.is_some() && planner.anchor_yaw.is_some(),
-        "anchor must remain intact while angled on stairs"
+        !out_clear.active && planner.anchor_pos.is_none() && planner.anchor_yaw.is_none(),
+        "clear stair climb must release stale pre-stair anchor and pass operator input through: {out_clear:?}"
     );
-
-    // Once straightened on upper stairs with unobserved landing ahead, keep anchor and hold heading.
-    let _ = planner.assist_pitched(
-        op, stair_pos, 0.0, 0.40, op, true, 1.50, &cfg, &mut scene, &geofence, None,
-    );
-    let out_hold = planner.assist_pitched(
+    let out_straight = planner.assist_pitched(
         op, stair_pos, 0.0, 0.40, op, true, 1.90, &cfg, &mut scene, &geofence, None,
     );
     assert!(
-        planner.anchor_pos.is_some() && planner.anchor_yaw.is_some(),
-        "anchor must not be wiped while off-corridor on stairs"
+        !out_straight.active && out_straight.cmd.vx > 0.45 && out_straight.cmd.wz.abs() < 1e-6,
+        "straight clear stair climb must stay pure passthrough without twisting: {out_straight:?}"
     );
-    assert_eq!(out_hold.reason, "teleop_3d_realign");
-
-    // Once the upper landing is observed, Stanley rejoin pulls back to centerline and exits cleanly.
-    let mut landing_pts = pts;
-    for ix in 61..=145 {
-        let x = ix as f32 * 0.05;
-        for iy in -44..=44 {
-            landing_pts.push([x, iy as f32 * 0.05, 1.28]);
-        }
-    }
-    scene.ingest_cloud([3.30, 0.90, 1.71], &make_cloud(&landing_pts, 2.0), 2.0, 2.0);
-
-    let mut pos = [3.30_f64, 0.90, 1.71];
-    let mut yaw = 0.0_f64;
-    let mut measured = op;
-    let mut saw_realign = false;
-    let mut saw_inward_turn = false;
-    let mut last_active = true;
-    for step in 0..110 {
-        let t = 2.05 + (step as f64) * 0.1;
-        let out = planner.assist_pitched(
-            op, pos, yaw, 0.0, measured, true, t, &cfg, &mut scene, &geofence, None,
-        );
-        if out.reason == "teleop_3d_realign" {
-            saw_realign = true;
-            if out.cmd.wz < -0.15 {
-                saw_inward_turn = true;
-            }
-        }
-        last_active = out.active;
-        let c = yaw.cos();
-        let s = yaw.sin();
-        pos[0] += (c * out.cmd.vx - s * out.cmd.vy) * 0.1;
-        pos[1] += (s * out.cmd.vx + c * out.cmd.vy) * 0.1;
-        yaw = normalize_angle(yaw + out.cmd.wz * 0.1);
-        measured = out.cmd;
-        if pos[0] > 4.2 && !out.active {
-            break;
-        }
-    }
-    assert!(saw_realign && saw_inward_turn, "expected inward teleop_3d_realign on landing");
-    assert!(pos[1].abs() <= 0.22, "expected centerline rejoin, pos={pos:?}");
-    assert!(yaw.abs() <= 0.10, "expected aligned exit heading, yaw={yaw:.3}");
-    assert!(!last_active, "expected passthrough exit after landing rejoin, pos={pos:?}");
 }
 
 // Clear stair crest passthrough emits a 3D preview that levels on unobserved landing ground.

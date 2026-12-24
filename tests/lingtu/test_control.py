@@ -138,7 +138,7 @@ def test_compile_profile_run_plan_real_includes_full_persistent_stack(profile: s
     assert plan.native_process_environment["LINGTU_NAV_THREADS"] == "3"
     assert plan.native_process_environment["LINGTU_MAP_THREADS"] == "2"
     assert plan.native_process_environment["LINGTU_GATEWAY_THREADS"] == "1"
-    assert plan.native_process_environment["LINGTU_NAV_SMOOTHER_ENABLED"] == "0"
+    assert plan.native_process_environment["LINGTU_NAV_SMOOTHER_ENABLED"] == "1"
     assert plan.native_process_environment["LINGTU_MAP_SAVE_PROFILE"] == "native_dds"
     assert "LINGTU_PROFILE" not in plan.native_process_environment
     assert "LINGTU_NAV_LOCAL_PLANNER_THREADS" not in plan.native_process_environment

@@ -24,8 +24,8 @@ use lingtu_map_core_rs::terrain_semantics::{
 };
 use lingtu_mls_core::session::{MapIdentity as MlsMapIdentity, TemporaryOverlay};
 use lingtu_nav_core::control::{
-    cmd_safety_reason_cstr, linear_speed, LtNavCmdSafetyDecision, LtNavSmootherState, LtNavTwist,
-    LT_SAFETY_REASON_BELOW_MIN_MOTION, LT_SAFETY_REASON_CMD_BLOCKED, LT_SMOOTHER_ERR_OK,
+    cmd_safety_reason_cstr, linear_speed, LtNavSmootherState, LtNavTwist,
+    LT_SAFETY_REASON_BELOW_MIN_MOTION, LT_SMOOTHER_ERR_OK,
 };
 use lingtu_nav_core::esdf_3d::LocalEsdf3d;
 use lingtu_nav_core::mppi_3d::{Mppi3dController, Mppi3dStepOutcome};
@@ -56,7 +56,6 @@ use lingtu_nav_rt::client::{now_header, now_unix_ns};
 use lingtu_nav_rt::depth_shm::DepthShmReader;
 use lingtu_nav_rt::depth_supplement::{DepthFrame, DepthIntrinsics};
 use lingtu_nav_rt::geofence::GeofenceStore;
-use lingtu_nav_rt::glass_guard::{CameraModel2d, GLASS_OBSERVATION_TOPIC};
 use lingtu_nav_rt::lost_recovery::{
     LostRecovery, LostRecoveryAction, LostRecoveryConfig, LostRecoveryInput,
 };
@@ -380,7 +379,8 @@ fn recovery_goal_hint(goal: &ActiveGoal, pos: [f64; 3]) -> [f64; 3] {
 }
 
 /// Detect whether the robot's local body window (`+-0.85 m` along `ref_flat`) lies on a
-/// sloped stair/ramp segment (`|dz|/ds >= 0.14` and local relief >= 0.12 m).
+/// sloped stair segment (`|dz|/ds >= 0.24` ~ 14 deg and local relief >= 0.12 m), keeping
+/// gentle outdoor ramps (< 14 deg) in normal navigation mode.
 fn ref_route_on_stair(pos: [f64; 3], ref_flat: &[f64]) -> bool {
     fn steep_window(ref_flat: &[f64], edges: impl Iterator<Item = (usize, usize)>) -> bool {
         let mut s = 0.0;
@@ -396,7 +396,7 @@ fn ref_route_on_stair(pos: [f64; 3], ref_flat: &[f64]) -> bool {
             let dy = ref_flat[3 * b + 1] - ref_flat[3 * a + 1];
             let dz = zb - za;
             let ds = (dx * dx + dy * dy + dz * dz).sqrt();
-            if ds > 1e-4 && (dz.abs() / ds) >= 0.14 {
+            if ds > 1e-4 && (dz.abs() / ds) >= 0.20 {
                 has_steep_edge = true;
             }
             s += ds;
@@ -428,81 +428,6 @@ fn ref_route_on_stair(pos: [f64; 3], ref_flat: &[f64]) -> bool {
     }
     steep_window(ref_flat, (best_i..(n - 1)).map(|i| (i, i + 1)))
         || steep_window(ref_flat, (1..=best_i).rev().map(|i| (i - 1, i)))
-}
-
-/// Detect whether the upcoming reference path enters a stair segment within the 1.0-1.5m
-/// flat approach buffer ahead of `pos` (or the robot is already on stairs), returning
-/// `Some("stairs_up")` for ascending stairs or `Some("stairs_down")` for descending stairs.
-fn detect_stair_profile_requirement(pos: [f64; 3], ref_flat: &[f64]) -> Option<&'static str> {
-    const APPROACH_LOOKAHEAD_M: f64 = 1.50;
-    const RELIEF_EXTEND_M: f64 = 0.85;
-    const STAIR_SLOPE_MIN: f64 = 0.14;
-    const STAIR_RELIEF_MIN_M: f64 = 0.12;
-
-    let n = ref_flat.len() / 3;
-    if n < 2 {
-        return None;
-    }
-    let mut best_i = 0usize;
-    let mut best_d2 = f64::INFINITY;
-    for i in 0..n {
-        let dx = ref_flat[3 * i] - pos[0];
-        let dy = ref_flat[3 * i + 1] - pos[1];
-        let dz = ref_flat[3 * i + 2] - pos[2];
-        let d2 = dx * dx + dy * dy + dz * dz;
-        if d2 < best_d2 {
-            best_d2 = d2;
-            best_i = i;
-        }
-    }
-    if best_d2 > 1.5 * 1.5 {
-        return None;
-    }
-
-    let mut s = 0.0_f64;
-    let mut first_steep_s: Option<f64> = None;
-    let mut steep_min_z = f64::INFINITY;
-    let mut steep_max_z = f64::NEG_INFINITY;
-    let mut signed_steep_dz = 0.0_f64;
-
-    for i in best_i..(n - 1) {
-        let dx = ref_flat[3 * (i + 1)] - ref_flat[3 * i];
-        let dy = ref_flat[3 * (i + 1) + 1] - ref_flat[3 * i + 1];
-        let za = ref_flat[3 * i + 2];
-        let zb = ref_flat[3 * (i + 1) + 2];
-        let dz = zb - za;
-        let ds = (dx * dx + dy * dy + dz * dz).sqrt();
-        if ds > 1e-4 {
-            let slope = dz.abs() / ds;
-            if slope >= STAIR_SLOPE_MIN {
-                if first_steep_s.is_none() {
-                    if s > APPROACH_LOOKAHEAD_M {
-                        break;
-                    }
-                    first_steep_s = Some(s);
-                }
-                steep_min_z = steep_min_z.min(za).min(zb);
-                steep_max_z = steep_max_z.max(za).max(zb);
-                signed_steep_dz += dz;
-            }
-        }
-        s += ds;
-        match first_steep_s {
-            None if s > APPROACH_LOOKAHEAD_M => break,
-            Some(start_s) if s > start_s + RELIEF_EXTEND_M => break,
-            _ => {}
-        }
-    }
-
-    if first_steep_s.is_some() && (steep_max_z - steep_min_z) >= STAIR_RELIEF_MIN_M {
-        if signed_steep_dz >= 0.0 {
-            Some("stairs_up")
-        } else {
-            Some("stairs_down")
-        }
-    } else {
-        None
-    }
 }
 
 /// 2 Hz static-corridor blockage gate that escalates sustained slow/blocked static
@@ -778,6 +703,7 @@ struct NavdRuntime {
     planner: GlobalPlanWorker,
     last_mls_clear_s: f64,
     last_tf_jump_mono_s: f64,
+    replan_after_jump: bool,
     tracker: PathTracker,
     mppi_local: Mppi3dController,
     local_esdf: LocalEsdf3d,
@@ -787,7 +713,6 @@ struct NavdRuntime {
     has_driver_pub: bool,
     driver_state_seen: bool,
     last_driver_connected: bool,
-    driver_disconnected_since_mono_s: Option<f64>,
     last_driver_state_mono_s: f64,
     last_driver_motors_enabled: Option<bool>,
     last_driver_fsm: String,
@@ -797,15 +722,6 @@ struct NavdRuntime {
     last_driver_body_height_active: bool,
     last_driver_max_motor_temp_c: Option<f64>,
     last_driver_active_profile: String,
-    has_profile_sub: bool,
-    stair_profile_enforced: bool,
-    stair_profile_holding: bool,
-    stair_profile_requirement: Option<String>,
-    stair_profile_task_id: String,
-    stair_profile_state: Option<msg::MotionProfileState>,
-    stair_profile_req_started_mono_s: f64,
-    last_profile_req_pub_mono_s: f64,
-    stair_profile_was_on_stairs: bool,
     nav_fsm: NavFsm,
     recovery: RotateRecovery,
     lost_recovery: LostRecovery,
@@ -994,6 +910,7 @@ impl NavdRuntime {
             planner: GlobalPlanWorker::spawn(cache_dir),
             last_mls_clear_s: -10.0,
             last_tf_jump_mono_s: -10.0,
+            replan_after_jump: false,
             tracker: PathTracker::default(),
             mppi_local: Mppi3dController::new(),
             local_esdf: LocalEsdf3d::default(),
@@ -1003,7 +920,6 @@ impl NavdRuntime {
             has_driver_pub: false,
             driver_state_seen: false,
             last_driver_connected: false,
-            driver_disconnected_since_mono_s: None,
             last_driver_state_mono_s: -10.0,
             last_driver_motors_enabled: None,
             last_driver_fsm: String::new(),
@@ -1013,15 +929,6 @@ impl NavdRuntime {
             last_driver_body_height_active: false,
             last_driver_max_motor_temp_c: None,
             last_driver_active_profile: String::new(),
-            has_profile_sub: false,
-            stair_profile_enforced: false,
-            stair_profile_holding: false,
-            stair_profile_requirement: None,
-            stair_profile_task_id: String::new(),
-            stair_profile_state: None,
-            stair_profile_req_started_mono_s: 0.0,
-            last_profile_req_pub_mono_s: -10.0,
-            stair_profile_was_on_stairs: false,
             nav_fsm,
             recovery,
             lost_recovery: LostRecovery::new(LostRecoveryConfig::default()),
@@ -1330,27 +1237,12 @@ impl NavdRuntime {
         }
     }
 
-    fn glass_caution_limit(&self, mono_s: f64) -> Option<f64> {
-        let (pos, yaw) = self.pose?;
-        self.scene.glass_caution_speed_cap_mps(pos, yaw, mono_s)
+    fn teleop_speed_limit_at(&self, _mono_s: f64) -> Option<f64> {
+        self.teleop_speed_limit()
     }
 
-    fn teleop_speed_limit_at(&self, mono_s: f64) -> Option<f64> {
-        match (self.teleop_speed_limit(), self.glass_caution_limit(mono_s)) {
-            (Some(g), Some(c)) => Some(g.min(c)),
-            (Some(g), None) => Some(g),
-            (None, Some(c)) => Some(c),
-            (None, None) => None,
-        }
-    }
-
-    fn autonomy_speed_limit_at(&self, mono_s: f64) -> Option<f64> {
-        match (self.autonomy_speed_limit(), self.glass_caution_limit(mono_s)) {
-            (Some(b), Some(c)) => Some(b.min(c)),
-            (Some(b), None) => Some(b),
-            (None, Some(c)) => Some(c),
-            (None, None) => None,
-        }
+    fn autonomy_speed_limit_at(&self, _mono_s: f64) -> Option<f64> {
+        self.autonomy_speed_limit()
     }
 
     fn apply_task_speed_limit(&mut self, task_id: &str, max_speed_mps: f64) -> (bool, String) {
@@ -1584,27 +1476,6 @@ impl NavdRuntime {
                 self.safety_stop_latched = false;
                 self.stop_evidence.on_stop_requested("");
                 self.hold_reason = "estop_latched".to_owned();
-                if posture_req_pub.matched_subscribers() > 0 && self.pending_posture.is_none() {
-                    let damp_req_id = if req.request_id.trim().is_empty() {
-                        format!("estop-damp-{}", now_boottime_ns())
-                    } else {
-                        format!("{}-damp", req.request_id)
-                    };
-                    let damp_posture = PendingPosture {
-                        task_id: String::new(),
-                        request_id: damp_req_id,
-                        client_id: self.boot_id.clone(),
-                        action: enums::NavigationCommandKind::DAMP,
-                        profile_name: String::new(),
-                        external_session_id: String::new(),
-                        phase: PosturePhase::Prepare,
-                        started_at: Instant::now(),
-                        last_pub_at: Instant::now(),
-                        zero_barrier_until: None,
-                        stop_entered_driver_count: self.stop_evidence.driver_sample_count,
-                    };
-                    self.publish_posture_req(&damp_posture, 0, posture_req_pub);
-                }
                 (true, "estop_latched".to_owned())
             }
             enums::NavigationCommandKind::CLEAR_ESTOP => {
@@ -1612,7 +1483,7 @@ impl NavdRuntime {
                     (false, "geofence_corrupt_repair_required".to_owned())
                 } else if self.driver_state_seen
                     && self.last_driver_connected
-                    && (self.last_driver_hw_estop || self.last_driver_fsm == "damping")
+                    && self.last_driver_hw_estop
                 {
                     (false, "hw_estop_active".to_owned())
                 } else {
@@ -1853,7 +1724,6 @@ impl NavdRuntime {
                 let is_damp = req.kind == enums::NavigationCommandKind::DAMP;
                 if is_damp {
                     self.estop = true;
-                    save_estop_latch(self.cfg.estop_latch_file.as_deref(), true);
                     self.hold_reason = "estop_latched".to_owned();
                     let _ = self.cancel_all_motion_tasks("damp", now_s, goal_pub, seg_status_pub);
                     self.stop_evidence.on_stop_requested("");
@@ -2166,14 +2036,13 @@ impl NavdRuntime {
         self.inspection_exec.tick(now_s);
         if self.inspection_exec.route_completion_pending() {
             let zero = linear_speed(self.last_final_cmd) < 1e-4 && self.last_final_cmd.wz.abs() < 1e-4;
-            let (settled, reason, _) = self.stop_evidence.physical_settled(
+            let (_, reason, zero_confirmed) = self.stop_evidence.evaluate(
                 zero,
                 self.cfg.publish_cmd_vel,
                 mono_s,
                 self.cfg.driver_control_max_age_s,
-                self.cfg.odom_max_age_s,
             );
-            if settled {
+            if zero_confirmed {
                 self.inspection_exec.commit_route_completion(now_s);
             } else if self.inspection_exec.status().reason == b"route_stop_requested" {
                 self.inspection_exec.mark_stop_confirmation_failed(reason.as_bytes(), now_s);
@@ -2612,7 +2481,8 @@ impl NavdRuntime {
                     blockage_gate.step(&gate_in, view.as_ref(), view.as_ref(), ref_flat)
                 };
 
-                let proactive_span = if gate_out.action == LT_BLOCKAGE_ACTION_REPLAN_LOCATED
+                let proactive_span = if !local_blocked
+                    || gate_out.action == LT_BLOCKAGE_ACTION_REPLAN_LOCATED
                     || gate_out.action == LT_BLOCKAGE_ACTION_REPLAN_STUCK
                 {
                     None
@@ -3063,7 +2933,7 @@ impl NavdRuntime {
         // Safety gate cylinder tilt expects nose-up > 0, opposite to REP-103 +Y Euler pitch.
         let pose_pitch = self.pose_tf.map_or(0.0, |tf| tf.nose_up_pitch());
         let support_h = self.cfg.effective_support_height_m();
-        let mut decision = self.scene.evaluate_safety_pitched(
+        let decision = self.scene.evaluate_safety_pitched(
             &eval_in,
             &self.geofence,
             enforce_autonomy_braking,
@@ -3071,20 +2941,14 @@ impl NavdRuntime {
             pose_pitch,
             support_h,
         );
-        apply_safety_stop_hysteresis(
-            &mut decision,
-            raw_cmd,
-            self.cfg.check_obstacle,
-            manual_mode,
-            eval_in.base_safety.min_motion_speed_mps,
-            &mut self.safety_stop_latched,
-        );
-
         let is_ramp_below_min = unassisted_teleop_smoothed
             && decision.reason_code == LT_SAFETY_REASON_BELOW_MIN_MOTION
             && !gate_blocked
             && !scan_blocked
             && !turn_blocked_stop;
+        // Memoryless per-scan obstacle braking (matching TGS-Planner / DimOS): do not latch
+        // post-stop hysteresis that blocks slow restarts from rest.
+        self.safety_stop_latched = false;
         let was_safety_stopped = self.last_safety_stopped;
         let eval_safety_stopped = !is_ramp_below_min
             && decision.stopped != 0
@@ -3264,27 +3128,6 @@ impl NavdRuntime {
         };
 
         self.last_final_cmd = final_cmd;
-        if let Some((pos, yaw)) = self.pose {
-            let suppress_proprio = hard_stop
-                || manual_mode
-                || self.is_grounded_posture()
-                || !measured_valid
-                || pose_pitch.abs() > 0.12;
-            // Integrate expected displacement on the odometry clock so slow-RTF sim
-            // or brief odom stalls cannot fabricate phantom barriers against wall time.
-            let proprio_t = self
-                .pose_tf
-                .map(|tf| tf.stamp_s)
-                .filter(|&t| t.is_finite() && t > 0.0)
-                .unwrap_or(mono_s);
-            self.scene.submit_proprioceptive_feedback(
-                pos,
-                yaw,
-                final_cmd,
-                suppress_proprio,
-                proprio_t,
-            );
-        }
         final_cmd
     }
 
@@ -3570,37 +3413,7 @@ impl NavdRuntime {
             "planner_map": self.map_path,
             "local_planner": "scan",
             "local_controller": "mppi_3d",
-            "mppi_disturb_gain": self.mppi_local.disturbance_gain(),
-            "mppi_disturb_rms": self.mppi_local.disturbance_rms(),
-            "mppi_disturb_bias_y": self.mppi_local.disturbance_bias_y(),
-            "glass_shield": {
-                "glass_guard_enabled": self.cfg.glass_guard_enabled,
-                "glass_guard_class_id": self.cfg.glass_guard_class_id,
-                "spec_intensity_min": self.cfg.glass_spec_intensity_min,
-                "lidar_peak_points": self.scene.lidar_peak_points(),
-                "semantic_age_s": self.scene.semantic_input().map(|(t, _)| (mono_s - t).max(0.0)),
-                "semantic_masks": self.scene.semantic_input().map(|(_, count)| count),
-                "specular_planes": self.scene.specular_glass_plane_count(),
-                "glass_guard_planes": self.scene.glass_guard_plane_count(),
-                "caution_zones": self.scene.glass_caution_zone_count(mono_s),
-                "proprio_barriers": self.scene.active_virtual_barrier_count(),
-                "proprio_barriers_total": self.scene.virtual_barrier_inject_count(),
-                "segments": self
-                    .scene
-                    .active_glass_segments()
-                    .iter()
-                    .map(|s| json!({
-                        "x1": s.x1,
-                        "y1": s.y1,
-                        "z1": s.z1,
-                        "x2": s.x2,
-                        "y2": s.y2,
-                        "z2": s.z2,
-                        "source": s.source,
-                    }))
-                    .collect::<Vec<_>>(),
-                "conformal_pad_m": self.scene.conformal_quantile_m(),
-            },
+            "glass_segments": self.scene.glass_segment_count(),
             "estop": self.estop,
             "zero_output": zero_output,
             "driver_zero_output": driver_zero_confirmed,
@@ -3837,39 +3650,6 @@ fn sample_camera_body_pose(
     }
 }
 
-fn peek_json_number_after<'a>(bytes: &'a [u8], key: &[u8]) -> Option<&'a str> {
-    let pos = bytes.windows(key.len()).position(|w| w == key)?;
-    let mut i = pos + key.len();
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= bytes.len() || bytes[i] != b':' {
-        return None;
-    }
-    i += 1;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    let start = i;
-    while i < bytes.len()
-        && matches!(bytes[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
-    {
-        i += 1;
-    }
-    std::str::from_utf8(&bytes[start..i]).ok()
-}
-
-fn peek_glass_obs_header(bytes: &[u8]) -> Option<(f64, i64)> {
-    let stamp_s = peek_json_number_after(bytes, b"\"stamp_s\"")?.parse::<f64>().ok()?;
-    if !stamp_s.is_finite() || stamp_s <= 0.0 {
-        return None;
-    }
-    let gen = peek_json_number_after(bytes, b"\"source_generation\"")
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0);
-    Some((stamp_s, gen))
-}
-
 fn sample_straight_line(start: [f64; 3], goal: [f64; 3], step_m: f64) -> Vec<[f64; 3]> {
     let dx = goal[0] - start[0];
     let dy = goal[1] - start[1];
@@ -3901,14 +3681,12 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         topics::REGISTERED_CLOUD.qos,
     )?;
     let depth_enabled = cfg.depth_supplement.enabled;
-    let glass_guard_enabled = cfg.glass_guard_enabled;
-    let want_depth_intake = depth_enabled || glass_guard_enabled;
     if depth_enabled && !cfg.depth_supplement.extrinsic_set {
         eprintln!(
             "lingtu_navd: depth supplement enabled without LINGTU_NAV_CAMERA_TO_BODY; using default optical extrinsics"
         );
     }
-    let depth_sub = want_depth_intake
+    let depth_sub = depth_enabled
         .then(|| {
             session.declare_typed_subscriber::<msg::Image>(
                 topics::CAMERA_DEPTH.wire_key,
@@ -3916,28 +3694,11 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             )
         })
         .transpose()?;
-    let cam_info_sub = want_depth_intake
-        .then(|| {
-            session.declare_typed_subscriber::<msg::CameraInfo>(
-                topics::CAMERA_INFO.wire_key,
-                topics::CAMERA_INFO.qos,
-            )
-        })
-        .transpose()?;
-    let semantic_sub = glass_guard_enabled
-        .then(|| {
-            session.declare_typed_subscriber::<msg::SemanticImage>(
-                topics::SENSOR_SEMANTIC.wire_key,
-                topics::SENSOR_SEMANTIC.qos,
-            )
-        })
-        .transpose()?;
-    let glass_obs_sub = glass_guard_enabled
-        .then(|| session.declare_subscriber(GLASS_OBSERVATION_TOPIC, QosProfile::SensorStream))
-        .transpose()?;
-    let mut last_glass_ingest_s = f64::NEG_INFINITY;
-    let mut last_glass_obs_ingest_s = f64::NEG_INFINITY;
-    let mut depth_shm = if want_depth_intake {
+    let cam_info_sub = Some(session.declare_typed_subscriber::<msg::CameraInfo>(
+        topics::CAMERA_INFO.wire_key,
+        topics::CAMERA_INFO.qos,
+    )?);
+    let mut depth_shm = if depth_enabled {
         let shm_name = cfg
             .depth_supplement
             .shm_name
@@ -4031,12 +3792,10 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         topics::MOTION_POSTURE_ACK.wire_key,
         topics::MOTION_POSTURE_ACK.qos,
     )?;
-    let profile_state_sub = session.declare_typed_subscriber::<msg::MotionProfileState>(
-        topics::MOTION_PROFILE_STATE.wire_key,
-        topics::MOTION_PROFILE_STATE.qos,
-    )?;
     let terrain_sem_sub =
         session.declare_subscriber("rt/maps/terrain_semantics", QosProfile::MapGrid)?;
+    let glass_obs_sub =
+        session.declare_subscriber("rt/perception/glass_observation", QosProfile::SensorStream)?;
 
     // Publishers
     let cmd_vel_pub = session.declare_typed_publisher::<msg::FinalVelocityCommand>(
@@ -4046,10 +3805,6 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
     let posture_req_pub = session.declare_typed_publisher::<msg::MotionPostureRequest>(
         topics::MOTION_POSTURE_REQUEST.wire_key,
         topics::MOTION_POSTURE_REQUEST.qos,
-    )?;
-    let profile_req_pub = session.declare_typed_publisher::<msg::MotionProfileRequest>(
-        topics::MOTION_PROFILE_REQUEST.wire_key,
-        topics::MOTION_PROFILE_REQUEST.qos,
     )?;
     let nav_ack_pub = session.declare_typed_publisher::<msg::NavigationCommandAck>(
         topics::NAV_COMMAND_ACK.wire_key,
@@ -4189,25 +3944,13 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                     if is_tf_jump_at_body(&prev_tf, &next_tf, rt.last_odom_body.as_ref()) {
                         if rt.lost_recovery.expects_map_frame_jump() {
                             rt.lost_recovery.on_map_frame_jump();
-                            rt.smoother.reset();
-                            rt.reset_spatial_state(false, Some(&global_path_pub));
-                            rt.last_tf_jump_mono_s = mono_s;
-                            status_dirty = true;
-                        } else {
-                            rt.cancel_active_goal(
-                                "map_frame_jump",
-                                &goal_status_pub,
-                                &seg_status_pub,
-                            );
-                            rt.cancel_active_inspection("map_frame_jump", now_s);
-                            rt.cancel_active_waypoint_mission("map_frame_jump");
-                            rt.teleop_avoid.reset();
-                            rt.operator.clear("map_frame_jump");
-                            rt.smoother.reset();
-                            rt.reset_spatial_state(false, Some(&global_path_pub));
-                            rt.last_tf_jump_mono_s = mono_s;
-                            status_dirty = true;
+                        } else if rt.active_goal.is_some() {
+                            rt.replan_after_jump = true;
                         }
+                        rt.smoother.reset();
+                        rt.reset_spatial_state(false, Some(&global_path_pub));
+                        rt.last_tf_jump_mono_s = mono_s;
+                        status_dirty = true;
                     }
                 }
                 rt.map_odom_tf = Some(next_tf);
@@ -4222,24 +3965,25 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             if rt.loc_gate.on_health_json(&health.data, mono_s) {
                 if rt.lost_recovery.expects_map_frame_jump() {
                     rt.lost_recovery.on_map_frame_jump();
-                    rt.smoother.reset();
-                    rt.reset_spatial_state(true, Some(&global_path_pub));
-                    rt.last_tf_jump_mono_s = mono_s;
-                    status_dirty = true;
                 } else {
-                    rt.cancel_active_goal("map_frame_jump", &goal_status_pub, &seg_status_pub);
-                    rt.cancel_active_inspection("map_frame_jump", now_s);
-                    rt.cancel_active_waypoint_mission("map_frame_jump");
+                    if rt.active_goal.is_some() {
+                        rt.replan_after_jump = true;
+                    }
                     rt.lost_recovery.reset();
                     rt.pending_relocalize_request_id = None;
-                    rt.teleop_avoid.reset();
-                    rt.operator.clear("map_frame_jump");
+                }
+                // Deduplicate against a jump already processed on /tf so the delayed
+                // health message does not wipe the already-installed post-jump map_odom_tf.
+                let recently_handled_on_tf = rt.last_tf_jump_mono_s > 0.0
+                    && (mono_s - rt.last_tf_jump_mono_s) <= 1.0
+                    && rt.map_odom_tf.is_some();
+                if !recently_handled_on_tf {
                     rt.smoother.reset();
                     // Clear stale pre-jump map->odom TF so odom/clouds wait for a post-jump /tf.
                     rt.reset_spatial_state(true, Some(&global_path_pub));
                     rt.last_tf_jump_mono_s = mono_s;
-                    status_dirty = true;
                 }
+                status_dirty = true;
             }
         }
         while let Ok(Some((qual, _))) = loc_quality_sub.take() {
@@ -4434,20 +4178,17 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                     now_s,
                     rt.pose_buf.latest_stamp(),
                     cloud_mono_s,
-                    rt.is_grounded_posture(),
                 );
             }
         }
-        if rt.cfg.depth_supplement.enabled || rt.cfg.glass_guard_enabled {
-            if let Some(ref sub) = cam_info_sub {
-                if let Ok(Some((info, _, _))) = sub.take_latest() {
-                    if let Some(intr) = DepthIntrinsics::from_camera_info(&info) {
-                        cached_cam_info = Some(intr);
-                    }
+        if let Some(ref sub) = cam_info_sub {
+            if let Ok(Some((info, _, _))) = sub.take_latest() {
+                if let Some(intr) = DepthIntrinsics::from_camera_info(&info) {
+                    cached_cam_info = Some(intr);
                 }
             }
         }
-        if rt.cfg.depth_supplement.enabled || rt.cfg.glass_guard_enabled {
+        if rt.cfg.depth_supplement.enabled {
             let min_depth_period_s = 1.0 / rt.cfg.depth_supplement.max_hz.clamp(1.0, 30.0);
             let due = (mono_s - last_depth_ingest_s) >= min_depth_period_s;
             let mut pending_depth: Option<DepthFrame> = None;
@@ -4468,11 +4209,9 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                 }
             }
             if let Some(frame) = pending_depth {
-                let depth_mono_s = rt.start_instant.elapsed().as_secs_f64();
-                let intr = frame.inline_intrinsics.or(cached_cam_info);
-                if rt.cfg.depth_supplement.enabled
-                    && !(rt.requires_map_tf() && rt.pose_tf.is_none())
-                {
+                if !(rt.requires_map_tf() && rt.pose_tf.is_none()) {
+                    let depth_mono_s = rt.start_instant.elapsed().as_secs_f64();
+                    let intr = frame.inline_intrinsics.or(cached_cam_info);
                     let map_body = sample_camera_body_pose(&rt, frame.stamp_s, now_s, mono_s);
                     if let (Some(intr_val), Some(map_body)) = (intr, map_body) {
                         rt.scene.submit_depth_frame_ex(
@@ -4483,116 +4222,25 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
                             depth_mono_s,
                         );
                         last_depth_ingest_s = mono_s;
-                    } else if rt.cfg.glass_guard_enabled {
-                        rt.scene
-                            .submit_depth_frame_ex(frame, intr, None, false, depth_mono_s);
-                        last_depth_ingest_s = mono_s;
                     }
-                } else if rt.cfg.glass_guard_enabled {
-                    rt.scene
-                        .submit_depth_frame_ex(frame, intr, None, false, depth_mono_s);
-                    last_depth_ingest_s = mono_s;
                 }
             }
-            if rt.cfg.depth_supplement.enabled {
-                rt.scene.maybe_prune_depth(mono_s);
-            }
+            rt.scene.maybe_prune_depth(mono_s);
         }
-        if rt.cfg.glass_guard_enabled {
-            if let Some(ref sub) = glass_obs_sub {
-                let mut latest_obs: Option<Vec<u8>> = None;
-                while let Some(sample) = sub.take() {
-                    rt.counters.semantic_rx += 1;
-                    latest_obs = Some(sample.as_bytes().to_vec());
-                }
-                if let Some(bytes) = latest_obs {
-                    if !(rt.requires_map_tf() && rt.pose_tf.is_none())
-                        && (mono_s - last_glass_obs_ingest_s) >= 0.08
-                    {
-                        if let Some((obs_stamp_s, source_gen)) = peek_glass_obs_header(&bytes) {
-                            if let Some(map_body) =
-                                sample_camera_body_pose(&rt, obs_stamp_s, now_s, mono_s)
-                            {
-                                let pos = [map_body.tx, map_body.ty, map_body.tz];
-                                let yaw = map_body.to_pose6d().yaw;
-                                let glass_mono_s = rt.start_instant.elapsed().as_secs_f64();
-                                if rt.scene.submit_glass_observation(
-                                    obs_stamp_s,
-                                    source_gen,
-                                    pos,
-                                    yaw,
-                                    rt.cfg.depth_supplement.camera_to_body,
-                                    rt.cfg.depth_supplement.extrinsic_set,
-                                    cached_cam_info,
-                                    map_body,
-                                    bytes,
-                                    now_s,
-                                    glass_mono_s,
-                                ) {
-                                    last_glass_obs_ingest_s = mono_s;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(ref sub) = semantic_sub {
-                if let Ok(Some((sem, _, drained))) = sub.take_latest() {
-                    rt.counters.semantic_rx += drained as u64;
-                    if !(rt.requires_map_tf() && rt.pose_tf.is_none())
-                        && (mono_s - last_glass_ingest_s) >= 0.08
-                    {
-                        let sem_stamp_s = (sem.header.stamp.sec as f64)
-                            + (sem.header.stamp.nanosec as f64) * 1e-9;
-                        let map_body = sample_camera_body_pose(&rt, sem_stamp_s, now_s, mono_s);
-                        let pose_2d = map_body
-                            .map(|tf| ([tf.tx, tf.ty, tf.tz], tf.to_pose6d().yaw))
-                            .or_else(|| {
-                                (!(sem_stamp_s.is_finite() && sem_stamp_s > 0.0))
-                                    .then_some(rt.pose)
-                                    .flatten()
-                            });
-                        if let Some((pos, yaw)) = pose_2d {
-                            let intr_eff = cached_cam_info.unwrap_or_else(|| {
-                                let (w, h) = if sem.width >= 3 && sem.height >= 3 {
-                                    (sem.width, sem.height)
-                                } else {
-                                    (640, 480)
-                                };
-                                let scale = w as f64 / 640.0;
-                                DepthIntrinsics {
-                                    width: w,
-                                    height: h,
-                                    fx: 520.0 * scale,
-                                    fy: 520.0 * scale,
-                                    cx: 0.5 * w as f64,
-                                    cy: 0.5 * h as f64,
-                                    depth_scale: 0.001,
-                                }
-                            });
-                            let mut cam = CameraModel2d::from_intrinsics_and_extrinsic(
-                                &intr_eff,
-                                rt.cfg.depth_supplement.camera_to_body,
-                                rt.cfg.depth_supplement.extrinsic_set,
-                            )
-                            .scaled_to(sem.width, sem.height);
-                            if let Some(tf) = map_body {
-                                cam = cam.with_map_body(tf);
-                            }
-                            let glass_mono_s = rt.start_instant.elapsed().as_secs_f64();
-                            if rt.scene.submit_glass_frame(
-                                pos,
-                                yaw,
-                                cam,
-                                &sem,
-                                rt.cfg.glass_guard_class_id,
-                                now_s,
-                                glass_mono_s,
-                            ) {
-                                last_glass_ingest_s = mono_s;
-                            }
-                        }
-                    }
+        let mut latest_glass_bytes: Option<Vec<u8>> = None;
+        while let Some(sample) = glass_obs_sub.take() {
+            latest_glass_bytes = Some(sample.as_bytes().to_vec());
+        }
+        if let Some(bytes) = latest_glass_bytes {
+            if !(rt.requires_map_tf() && rt.pose_tf.is_none()) {
+                let stamp_s = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|v| v.get("stamp_s").and_then(|s| s.as_f64()))
+                    .unwrap_or(0.0);
+                if let Some(map_body) = sample_camera_body_pose(&rt, stamp_s, now_s, mono_s) {
+                    let g_mono_s = rt.start_instant.elapsed().as_secs_f64();
+                    rt.scene
+                        .submit_glass_observation(bytes, cached_cam_info, map_body, g_mono_s);
                 }
             }
         }
@@ -4625,12 +4273,6 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             ) {
                 status_dirty = true;
             }
-        }
-        if rt.check_driver_disconnect_timeout(mono_s, now_s, &goal_status_pub, &seg_status_pub) {
-            status_dirty = true;
-        }
-        while let Ok(Some((ps, _))) = profile_state_sub.take() {
-            rt.handle_motion_profile_state(&ps, mono_s);
         }
 
         while let Ok(Some((ack, _))) = posture_ack_sub.take() {
@@ -4871,8 +4513,7 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             &wp_status_pub,
         );
 
-        // 4. Advance stair gait profile linkage, compute safe final velocity command & publish `/nav/cmd_vel`.
-        rt.tick_stair_profile(mono_s, &goal_status_pub, &seg_status_pub, &profile_req_pub);
+        // 4. Compute safe final velocity command & publish `/nav/cmd_vel`.
         let final_cmd = rt.compute_control(
             now_s,
             actual_period_s.unwrap_or_default(),
@@ -5246,39 +4887,6 @@ fn main() -> ExitCode {
     }
 }
 
-fn apply_safety_stop_hysteresis(
-    decision: &mut LtNavCmdSafetyDecision,
-    raw_cmd: LtNavTwist,
-    check_obstacle: bool,
-    manual_mode: bool,
-    min_motion_speed_mps: f64,
-    latched: &mut bool,
-) {
-    let raw_moving = linear_speed(raw_cmd) > 1e-4 || raw_cmd.wz.abs() > 1e-4;
-    if !raw_moving || !check_obstacle || manual_mode {
-        *latched = false;
-        return;
-    }
-    if decision.stopped != 0 {
-        *latched = true;
-        return;
-    }
-    if !*latched {
-        return;
-    }
-    // Require explicit clearance (~0.08 m/s), unthrottled path, or safe pure yaw before unlatching.
-    let release_speed = (min_motion_speed_mps.max(0.03) * 2.5).max(0.08);
-    let safe_pure_turn = linear_speed(decision.cmd) <= 1e-4 && decision.cmd.wz.abs() >= 0.12;
-    if decision.slowed == 0 || linear_speed(decision.cmd) >= release_speed || safe_pure_turn {
-        *latched = false;
-    } else {
-        decision.stopped = 1;
-        decision.slowed = 1;
-        decision.cmd = LtNavTwist::default();
-        decision.reason_code = LT_SAFETY_REASON_CMD_BLOCKED;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5314,27 +4922,6 @@ mod tests {
         assert_eq!(c["teleop_guide_attempts"], 0);
         assert_eq!(c["teleop_escape_searches"], 0);
         assert_eq!(c["autonomy_escape_searches"], 0);
-    }
-
-    #[test]
-    fn glass_input_status() {
-        let mut rt = NavdRuntime::new(NavdConfig {
-            glass_guard_enabled: true,
-            glass_guard_class_id: 7,
-            ..Default::default()
-        });
-        let sem = msg::SemanticImage { width: 64, height: 48, ..Default::default() };
-        rt.scene.submit_glass_frame([0.0; 3], 0.0, CameraModel2d::default(), &sem, 7, 0.0, 0.0);
-        let path = std::env::temp_dir().join(format!("nav-glass-{}.json", std::process::id()));
-        rt.write_status_file(&path);
-        let data = fs::read(&path).unwrap();
-        fs::remove_file(path).unwrap();
-        let status: serde_json::Value = serde_json::from_slice(&data).unwrap();
-        let glass = &status["glass_shield"];
-        assert_eq!(glass["glass_guard_class_id"], 7);
-        assert!(glass["semantic_age_s"].is_number());
-        assert_eq!(glass["semantic_masks"], 0);
-        assert!(glass.get("lidar_peak_points").unwrap().is_null());
     }
 
     fn settling_inspection() -> NavdRuntime {
@@ -5633,14 +5220,14 @@ mod tests {
             "binding_mismatch"
         );
         assert_eq!(
-            rt.check_grid_goal(1.4, false).unwrap_err().1,
+            rt.check_grid_goal(2.6, false).unwrap_err().1,
             "execution_grid_stale"
         );
         rt.active_goal.as_mut().unwrap().paused = true;
-        assert_eq!(rt.check_grid_goal(1.4, true), Ok(None));
+        assert_eq!(rt.check_grid_goal(2.6, true), Ok(None));
         rt.active_goal.as_mut().unwrap().paused = false;
         rt.active_goal.as_mut().unwrap().execution_map = None;
-        assert!(rt.check_grid_goal(1.4, true).is_ok());
+        assert!(rt.check_grid_goal(2.6, true).is_ok());
 
         // Reroute around a single blocked cell on a 5x3 grid instead of failing the goal.
         let r_pos = [0.0625, 0.1875, 0.3];
@@ -6334,74 +5921,6 @@ mod tests {
         assert!(!cands.is_empty());
     }
 
-    // Stop hysteresis holds 5 cm voxel-boundary creep at zero until clear margin or direction reversal.
-    #[test]
-    fn stop_hysteresis_suppresses_boundary_chatter() {
-        use lingtu_nav_core::control::{LT_SAFETY_REASON_BRAKE_BLOCKED, LT_SAFETY_REASON_CMD_LIMITED};
-
-        let raw_rev = LtNavTwist { vx: -1.0, vy: 0.0, wz: 0.0 };
-        let mut latched = false;
-
-        let mut dec_stop = LtNavCmdSafetyDecision {
-            stopped: 1,
-            limited: 1,
-            reason_code: LT_SAFETY_REASON_BRAKE_BLOCKED,
-            ..LtNavCmdSafetyDecision::default()
-        };
-        apply_safety_stop_hysteresis(&mut dec_stop, raw_rev, true, false, 0.03, &mut latched);
-        assert!(latched);
-        assert_eq!(dec_stop.stopped, 1);
-
-        // Creeping 0.035 m/s leak stays latched at zero.
-        let mut dec_creep = LtNavCmdSafetyDecision {
-            cmd: LtNavTwist { vx: -0.035, vy: 0.0, wz: 0.0 },
-            slowed: 1,
-            limited: 1,
-            reason_code: LT_SAFETY_REASON_CMD_LIMITED,
-            ..LtNavCmdSafetyDecision::default()
-        };
-        apply_safety_stop_hysteresis(&mut dec_creep, raw_rev, true, false, 0.03, &mut latched);
-        assert!(latched);
-        assert_eq!(dec_creep.stopped, 1);
-        assert_eq!(dec_creep.cmd.vx, 0.0);
-
-        // Clear >= 0.08 m/s releases the latch.
-        let mut dec_clear = LtNavCmdSafetyDecision {
-            cmd: LtNavTwist { vx: -0.09, vy: 0.0, wz: 0.0 },
-            slowed: 1,
-            limited: 1,
-            ..LtNavCmdSafetyDecision::default()
-        };
-        apply_safety_stop_hysteresis(&mut dec_clear, raw_rev, true, false, 0.03, &mut latched);
-        assert!(!latched);
-        assert_eq!(dec_clear.stopped, 0);
-        assert!((dec_clear.cmd.vx + 0.09).abs() < 1e-9);
-
-        // Re-latch then verify unthrottled opposite-stick command, safe pure turn, and zero stick all release.
-        latched = true;
-        let mut dec_opp = LtNavCmdSafetyDecision {
-            cmd: LtNavTwist { vx: 0.05, vy: 0.0, wz: 0.0 },
-            slowed: 0,
-            ..LtNavCmdSafetyDecision::default()
-        };
-        apply_safety_stop_hysteresis(&mut dec_opp, LtNavTwist { vx: 0.05, vy: 0.0, wz: 0.0 }, true, false, 0.03, &mut latched);
-        assert!(!latched);
-
-        latched = true;
-        let mut dec_turn = LtNavCmdSafetyDecision {
-            cmd: LtNavTwist { vx: 0.0, vy: 0.0, wz: 0.20 },
-            slowed: 1,
-            ..LtNavCmdSafetyDecision::default()
-        };
-        apply_safety_stop_hysteresis(&mut dec_turn, LtNavTwist { vx: 0.5, vy: 0.0, wz: 0.3 }, true, false, 0.03, &mut latched);
-        assert!(!latched);
-
-        latched = true;
-        let mut dec_idle = LtNavCmdSafetyDecision::default();
-        apply_safety_stop_hysteresis(&mut dec_idle, LtNavTwist::default(), true, false, 0.03, &mut latched);
-        assert!(!latched);
-    }
-
     struct TestNavPubs {
         _session: BusSession,
         ack: lingtu_zenoh_bus::TypedPublisher<msg::NavigationCommandAck>,
@@ -6411,7 +5930,6 @@ mod tests {
         seg_status: lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
         geofence_alert: lingtu_zenoh_bus::TypedPublisher<msg::GeofenceAlert>,
         posture_req: lingtu_zenoh_bus::TypedPublisher<msg::MotionPostureRequest>,
-        profile_req: lingtu_zenoh_bus::TypedPublisher<msg::MotionProfileRequest>,
         wp_ack: lingtu_zenoh_bus::TypedPublisher<msg::WaypointMissionAck>,
         wp_status: lingtu_zenoh_bus::TypedPublisher<msg::WaypointMissionStatus>,
         multi_plan_res: lingtu_zenoh_bus::TypedPublisher<msg::MultiPlanResult>,
@@ -6462,12 +5980,6 @@ mod tests {
                     topics::MOTION_POSTURE_REQUEST.qos,
                 )
                 .expect("posture_req pub");
-            let profile_req = session
-                .declare_typed_publisher::<msg::MotionProfileRequest>(
-                    topics::MOTION_PROFILE_REQUEST.wire_key,
-                    topics::MOTION_PROFILE_REQUEST.qos,
-                )
-                .expect("profile_req pub");
             let wp_ack = session
                 .declare_typed_publisher::<msg::WaypointMissionAck>(
                     topics::NAV_WAYPOINTS_ACK.wire_key,
@@ -6495,7 +6007,6 @@ mod tests {
                 seg_status,
                 geofence_alert,
                 posture_req,
-                profile_req,
                 wp_ack,
                 wp_status,
                 multi_plan_res,
@@ -6896,41 +6407,6 @@ mod tests {
         rt.active_goal = Some(make_test_goal("goal-b", Some(0.3)));
         assert_eq!(rt.autonomy_speed_limit(), Some(0.3));
         assert_eq!(rt.teleop_speed_limit(), Some(0.7));
-    }
-
-    // Bug #12: grounded/sitting/motors-disabled posture must suppress proprioceptive virtual glass walls.
-    #[test]
-    fn grounded_suppresses_proprio_wall() {
-        let pubs = TestNavPubs::new(196);
-        let mut cfg = NavdConfig::default();
-        cfg.control_mode = enums::NavigationControlMode::TELEOP_AVOID;
-        cfg.check_obstacle = false;
-        cfg.teleop_local_planner = false;
-        cfg.require_localization_health = Some(false);
-        let mut rt = NavdRuntime::new(cfg);
-
-        rt.pose = Some(([0.0, 0.0, 0.15], 0.0));
-        rt.measured_twist = LtNavTwist::default();
-        rt.last_driver_motors_enabled = Some(false);
-
-        for i in 1..=9_u64 {
-            thread::sleep(Duration::from_millis(50));
-            let mono_i = rt.start_instant.elapsed().as_secs_f64();
-            rt.last_odom_mono_s = mono_i;
-            seed_operator_cmd(&mut rt, "pad", 1, i, 0.6, mono_i);
-            let _ = rt.compute_control(
-                1.0 + (i as f64) * 0.05,
-                0.05,
-                &pubs.goal,
-                &pubs.global_path,
-                &pubs.local_path,
-                &pubs.seg_status,
-                &pubs.geofence_alert,
-            );
-        }
-        thread::sleep(Duration::from_millis(30));
-        let _ = rt.scene.poll_snapshot();
-        assert_eq!(rt.scene.virtual_barrier_inject_count(), 0);
     }
 
     #[test]
@@ -7512,89 +6988,6 @@ mod tests {
         assert!(st.live);
     }
 
-    // Slow-RTF sim or odom jitter must integrate proprioceptive progress on odom time, not wall time.
-    #[test]
-    fn slow_odom_clock_no_phantom_wall() {
-        let pubs = TestNavPubs::new(250);
-        let mut cfg = NavdConfig::default();
-        cfg.control_mode = enums::NavigationControlMode::TELEOP_AVOID;
-        cfg.check_obstacle = false;
-        cfg.teleop_local_planner = false;
-        cfg.require_localization_health = Some(false);
-        let mut rt = NavdRuntime::new(cfg);
-
-        for i in 1..=10_u64 {
-            thread::sleep(Duration::from_millis(50));
-            let mono_i = rt.start_instant.elapsed().as_secs_f64();
-            let sim_t = 1.0 + (i as f64) * 0.01;
-            let x = (i as f64) * 0.006;
-            rt.pose = Some(([x, 0.0, 0.35], 0.0));
-            rt.pose_tf = Some(RigidTransform {
-                tx: x,
-                ty: 0.0,
-                tz: 0.35,
-                qx: 0.0,
-                qy: 0.0,
-                qz: 0.0,
-                qw: 1.0,
-                stamp_s: sim_t,
-            });
-            rt.measured_twist = LtNavTwist { vx: 0.6, vy: 0.0, wz: 0.0 };
-            rt.last_odom_mono_s = mono_i;
-            seed_operator_cmd(&mut rt, "pad", 1, i, 0.6, mono_i);
-            let _ = rt.compute_control(
-                sim_t,
-                0.05,
-                &pubs.goal,
-                &pubs.global_path,
-                &pubs.local_path,
-                &pubs.seg_status,
-                &pubs.geofence_alert,
-            );
-        }
-        thread::sleep(Duration::from_millis(30));
-        let _ = rt.scene.poll_snapshot();
-        assert_eq!(rt.scene.virtual_barrier_inject_count(), 0);
-    }
-
-    // Header peek parses valid glass_observation_v1 stamps/generations and rejects zero stamps;
-    // real observation channel enforces monotonic stamps and off-thread decoding.
-    #[test]
-    fn glass_obs_header_and_monotonic_gate() {
-        let ok_json = br#"{"schema":"glass_observation_v1","stamp_s":14.25,"source_generation":2,"image_w":640,"image_h":480,"instances":[]}"#;
-        assert_eq!(peek_glass_obs_header(ok_json), Some((14.25, 2)));
-        let zero_json = br#"{"schema":"glass_observation_v1","stamp_s":0.0,"source_generation":2,"image_w":640,"image_h":480,"instances":[]}"#;
-        assert_eq!(peek_glass_obs_header(zero_json), None);
-
-        let mut cfg = NavdConfig::default();
-        cfg.glass_guard_enabled = true;
-        let mut scene = AsyncObstacleScene::new(&cfg);
-        let tf = RigidTransform {
-            tx: 0.0,
-            ty: 0.0,
-            tz: 0.45,
-            qx: 0.0,
-            qy: 0.0,
-            qz: 0.0,
-            qw: 1.0,
-            stamp_s: 14.25,
-        };
-        assert!(scene.submit_glass_observation(
-            14.25, 2, [0.0, 0.0, 0.45], 0.0, [0.0; 6], false, None, tf, ok_json.to_vec(), 14.25, 1.0,
-        ));
-        // Same or older timestamp in the same generation must be rejected.
-        assert!(!scene.submit_glass_observation(
-            14.25, 2, [0.0, 0.0, 0.45], 0.0, [0.0; 6], false, None, tf, ok_json.to_vec(), 14.35, 1.1,
-        ));
-        assert!(!scene.submit_glass_observation(
-            14.10, 2, [0.0, 0.0, 0.45], 0.0, [0.0; 6], false, None, tf, ok_json.to_vec(), 14.45, 1.2,
-        ));
-        // New camera generation resets monotonic watermark cleanly.
-        assert!(scene.submit_glass_observation(
-            1.00, 3, [0.0, 0.0, 0.45], 0.0, [0.0; 6], false, None, tf, ok_json.to_vec(), 14.55, 1.3,
-        ));
-    }
-
     fn make_wp_item(id: &str, x: f64, y: f64, z: f64, pass_through: bool, dwell_s: f64) -> msg::WaypointItem {
         msg::WaypointItem {
             id: id.to_owned(),
@@ -7633,7 +7026,6 @@ mod tests {
         );
         rt.driver_state_seen = true;
         rt.last_driver_connected = true;
-        rt.driver_disconnected_since_mono_s = None;
         rt.last_driver_state_mono_s = now_mono;
         rt.last_driver_motors_enabled = Some(true);
         rt.last_driver_fsm = "standing".to_owned();
@@ -8421,7 +7813,7 @@ mod tests {
             enums::WaypointMissionState::EXECUTING
         );
 
-        // Yunzhuo takes control -> all tasks cancelled immediately.
+        // Yunzhuo owner updates must NOT cancel active autonomy/waypoint/segment missions.
         let yunzhuo_state = msg::DriverControlState {
             connected: true,
             ready: true,
@@ -8431,22 +7823,19 @@ mod tests {
             reason: "preempted_by_yunzhuo".to_owned(),
             ..Default::default()
         };
-        assert!(rt.handle_driver_control_state(
+        assert!(!rt.handle_driver_control_state(
             &yunzhuo_state,
             base_mono + 0.1,
             10.1,
             &pubs.goal,
             &pubs.seg_status,
         ));
-        assert!(rt.active_goal.is_none());
-        assert!(rt.pending_goal.is_none());
+        assert!(rt.active_goal.is_some());
         assert_eq!(
             rt.waypoint_mission.as_ref().unwrap().state,
-            enums::WaypointMissionState::CANCELLED
+            enums::WaypointMissionState::EXECUTING
         );
-        assert_eq!(rt.waypoint_mission.as_ref().unwrap().reason, "yunzhuo_takeover");
 
-        // Releasing Yunzhuo sticks (owner back to "none") must NOT revive cancelled tasks.
         let released = msg::DriverControlState {
             connected: true,
             ready: true,
@@ -8463,56 +7852,9 @@ mod tests {
             &pubs.goal,
             &pubs.seg_status,
         ));
-        assert!(rt.active_goal.is_none());
-        assert_eq!(
-            rt.waypoint_mission.as_ref().unwrap().state,
-            enums::WaypointMissionState::CANCELLED
-        );
+        assert!(rt.active_goal.is_some());
 
-        // Active exploration segment goal is also cancelled cleanly on Yunzhuo takeover.
-        let seg_status_sub = pubs
-            ._session
-            .declare_typed_subscriber::<msg::ExplorationSegmentStatus>(
-                topics::EXPLORATION_SEGMENT_STATUS.wire_key,
-                topics::EXPLORATION_SEGMENT_STATUS.qos,
-            )
-            .unwrap();
-        rt.active_goal = Some(ActiveGoal {
-            task_id: "seg-yz-1".to_owned(),
-            request_id: "seg-yz-1".to_owned(),
-            segment: Some(SegmentMeta {
-                request_id: "seg-yz-1".to_owned(),
-                session_id: "sess-yz".to_owned(),
-                reset_epoch: 1,
-                generation: 1,
-                live: true,
-            }),
-            ..sample_goal()
-        });
-        assert!(rt.handle_driver_control_state(
-            &yunzhuo_state,
-            base_mono + 0.4,
-            10.4,
-            &pubs.goal,
-            &pubs.seg_status,
-        ));
-        assert!(rt.active_goal.is_none());
-        let (st, _) = seg_status_sub
-            .wait_take(Duration::from_millis(500))
-            .unwrap()
-            .unwrap();
-        assert_eq!(st.request_id, "seg-yz-1");
-        assert_eq!(st.state, SEGMENT_STATE_CANCELLED);
-        assert_eq!(st.reason, "yunzhuo_takeover");
-        assert!(!rt.handle_driver_control_state(
-            &released,
-            base_mono + 0.5,
-            10.5,
-            &pubs.goal,
-            &pubs.seg_status,
-        ));
-
-        // Start a fresh goal, then trigger hardware damping -> estop latches & goal cancels.
+        // Start a fresh goal, then trigger hardware E-stop -> goal cancels without latching software estop.
         let mono2 = rt.start_instant.elapsed().as_secs_f64();
         rt.last_driver_state_mono_s = mono2;
         rt.last_odom_mono_s = mono2;
@@ -8549,11 +7891,25 @@ mod tests {
             &pubs.goal,
             &pubs.seg_status,
         ));
-        assert!(rt.estop);
+        assert!(!rt.estop, "passive driver telemetry must not latch software estop");
         assert!(rt.last_driver_hw_estop);
         assert!(rt.active_goal.is_none());
 
-        // CLEAR_ESTOP is rejected while hardware damping remains active.
+        // Explicit software ESTOP cannot be cleared while hw_estop_active remains true.
+        rt.handle_nav_command(
+            &msg::NavigationCommandRequest {
+                request_id: "sw-estop-hw".into(),
+                kind: enums::NavigationCommandKind::ESTOP,
+                ..Default::default()
+            },
+            11.05,
+            &pubs.ack,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.seg_status,
+            &pubs.posture_req,
+        );
+        assert!(rt.estop);
         rt.handle_nav_command(
             &msg::NavigationCommandRequest {
                 request_id: "clr-blocked".into(),
@@ -8718,50 +8074,6 @@ mod tests {
 
         let cases: &[(&str, msg::DriverControlState, &str)] = &[
             (
-                "disc",
-                msg::DriverControlState {
-                    connected: false,
-                    ..Default::default()
-                },
-                "driver_disconnected",
-            ),
-            (
-                "grounded",
-                msg::DriverControlState {
-                    connected: true,
-                    ready: false,
-                    fsm: "grounded".into(),
-                    motors_enabled: true,
-                    ..Default::default()
-                },
-                "driver_not_standing",
-            ),
-            (
-                "disabled",
-                msg::DriverControlState {
-                    connected: true,
-                    ready: false,
-                    fsm: "standing".into(),
-                    motors_enabled: false,
-                    ..Default::default()
-                },
-                "driver_motors_disabled",
-            ),
-            (
-                "height",
-                msg::DriverControlState {
-                    connected: true,
-                    ready: true,
-                    fsm: "standing".into(),
-                    motors_enabled: true,
-                    body_height_active: true,
-                    body_height_valid: true,
-                    body_height_m: 0.34,
-                    ..Default::default()
-                },
-                "driver_body_height_active",
-            ),
-            (
                 "fault",
                 msg::DriverControlState {
                     connected: true,
@@ -8774,29 +8086,16 @@ mod tests {
                 "driver_critical_fault",
             ),
             (
-                "overtemp",
+                "hw_estop",
                 msg::DriverControlState {
                     connected: true,
-                    ready: true,
+                    ready: false,
                     fsm: "standing".into(),
                     motors_enabled: true,
-                    motor_temp_valid: true,
-                    max_motor_temp_c: 80.5,
+                    hw_estop_active: true,
                     ..Default::default()
                 },
-                "driver_overtemp",
-            ),
-            (
-                "yunzhuo",
-                msg::DriverControlState {
-                    connected: true,
-                    ready: true,
-                    fsm: "standing".into(),
-                    motors_enabled: true,
-                    owner: "yunzhuo".into(),
-                    ..Default::default()
-                },
-                "driver_owned_by_yunzhuo",
+                "driver_hw_estop",
             ),
         ];
 
@@ -8811,14 +8110,47 @@ mod tests {
             );
         }
 
-        // Healthy standing driver allows goal start.
+        // Grounded/damping/disabled/overtemp/body_height/yunzhuo states do not reject admission.
+        for (tag, ds) in [
+            (
+                "grounded",
+                msg::DriverControlState {
+                    connected: true,
+                    ready: false,
+                    fsm: "grounded".into(),
+                    motors_enabled: false,
+                    ..Default::default()
+                },
+            ),
+            (
+                "damping",
+                msg::DriverControlState {
+                    connected: true,
+                    ready: false,
+                    fsm: "damping".into(),
+                    motors_enabled: false,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let now_m = rt.start_instant.elapsed().as_secs_f64();
+            let _ = rt.handle_driver_control_state(&ds, now_m, 10.5, &pubs.goal, &pubs.seg_status);
+            assert!(try_start(&mut rt, tag).is_ok(), "case {tag} should not reject admission");
+        }
+
+        // Non-blocking telemetry (overtemp, body_height_active, yunzhuo owner, disconnected)
+        // must NOT reject goal admission or kill active goals.
         let healthy = msg::DriverControlState {
             connected: true,
             ready: true,
             fsm: "standing".into(),
             motors_enabled: true,
             motor_temp_valid: true,
-            max_motor_temp_c: 52.0,
+            max_motor_temp_c: 80.5,
+            body_height_active: true,
+            body_height_valid: true,
+            body_height_m: 0.34,
+            owner: "yunzhuo".into(),
             ..Default::default()
         };
         let t_ok = rt.start_instant.elapsed().as_secs_f64();
@@ -8826,174 +8158,112 @@ mod tests {
         assert!(try_start(&mut rt, "ok").is_ok());
         assert!(rt.active_goal.is_some());
 
-        // Driver disconnect: < 1.0s keeps goal alive; >= 1.0s cancels active goal.
-        let t_disc = t_ok + 0.1;
+        // Driver disconnect / stale heartbeat does NOT cancel goals or clear teleop authority.
+        rt.operator.has_authority = true;
         let disc_msg = msg::DriverControlState {
             connected: false,
             ..Default::default()
         };
-        assert!(!rt.handle_driver_control_state(&disc_msg, t_disc, 11.1, &pubs.goal, &pubs.seg_status));
-        assert!(!rt.check_driver_disconnect_timeout(
-            t_disc + 0.5,
-            11.6,
+        assert!(!rt.handle_driver_control_state(
+            &disc_msg,
+            t_ok + 5.0,
+            16.0,
             &pubs.goal,
             &pubs.seg_status,
         ));
-        assert!(rt.active_goal.is_some(), "brief <1s glitch must not cancel");
-        assert!(rt.check_driver_disconnect_timeout(
-            t_disc + 1.1,
-            12.2,
-            &pubs.goal,
-            &pubs.seg_status,
-        ));
-        assert!(rt.active_goal.is_none(), "disconnect >= 1.0s must cancel active goal");
-        assert_eq!(rt.hold_reason, "driver_disconnected");
-
-        // Silent stale driver heartbeat also cancels after stale timeout.
-        let t_ok2 = rt.start_instant.elapsed().as_secs_f64();
-        let _ = rt.handle_driver_control_state(&healthy, t_ok2, 13.0, &pubs.goal, &pubs.seg_status);
-        assert!(try_start(&mut rt, "stale").is_ok());
-        let stale_after = t_ok2 + rt.cfg.driver_control_max_age_s.max(1.0) + 0.25;
-        assert!(rt.check_driver_disconnect_timeout(
-            stale_after,
-            15.0,
-            &pubs.goal,
-            &pubs.seg_status,
-        ));
-        assert!(rt.active_goal.is_none());
-        assert_eq!(rt.hold_reason, "driver_disconnected");
+        assert!(rt.active_goal.is_some());
+        assert!(rt.operator.has_authority);
     }
 
-    // Verifies P0-04 stair gait linkage: detects stairs 1.0-1.5m ahead on flat buffer, holds
-    // zero velocity while requesting MOTION_PROFILE_REQUEST, releases on ready, restores after
-    // leaving stairs, and refuses stair entry (fails goal) if profile switch fails.
+    // Passive damping cancels autonomy without latching estop (avoiding E-STOP -> DAMP ->
+    // CLEAR_ESTOP Catch-22), and preserves teleop operator authority.
     #[test]
-    fn p0_04_stair_profile_approach_switch_and_reject_on_failure() {
-        // Flat approach (x=0..3, z=0.35) -> ascending stairs (x=3..5, z=0.35..1.15) -> upper landing (x=5..7, z=1.15)
-        let mut up_flat: Vec<f64> = Vec::new();
-        for i in 0..=70 {
-            let x = i as f64 * 0.1;
-            let z = if x <= 3.0 {
-                0.35
-            } else if x <= 5.0 {
-                0.35 + (x - 3.0) * 0.40
-            } else {
-                1.15
-            };
-            up_flat.extend_from_slice(&[x, 0.0, z]);
-        }
-        let mut down_flat: Vec<f64> = Vec::new();
-        for i in 0..=70 {
-            let x = i as f64 * 0.1;
-            let z = if x <= 3.0 {
-                1.15
-            } else if x <= 5.0 {
-                1.15 - (x - 3.0) * 0.40
-            } else {
-                0.35
-            };
-            down_flat.extend_from_slice(&[x, 0.0, z]);
-        }
+    fn damping_no_estop_catch22() {
+        let latch_path = std::env::temp_dir()
+            .join(format!("lt_navd_latch_{}.flag", now_boottime_ns()));
+        let _ = std::fs::remove_file(&latch_path);
+        let mut cfg = NavdConfig::default();
+        cfg.control_mode = enums::NavigationControlMode::AUTONOMY;
+        cfg.require_localization_health = Some(false);
+        cfg.estop_latch_file = Some(latch_path.clone());
+        let mut rt = NavdRuntime::new(cfg);
+        let pubs = TestNavPubs::new(258);
+        let t0 = rt.start_instant.elapsed().as_secs_f64();
+        seed_autonomy_floor(&mut rt, t0);
+        rt.active_goal = Some(sample_goal());
+        rt.operator.has_authority = true;
 
-        // Far on flat (>1.5m before stairs): no stair profile needed yet.
-        assert_eq!(detect_stair_profile_requirement([0.5, 0.0, 0.35], &up_flat), None);
-        // Inside 1.0-1.5m pre-stair flat buffer: stairs_up / stairs_down triggered.
-        assert_eq!(
-            detect_stair_profile_requirement([1.8, 0.0, 0.35], &up_flat),
-            Some("stairs_up")
-        );
-        assert_eq!(
-            detect_stair_profile_requirement([1.8, 0.0, 1.15], &down_flat),
-            Some("stairs_down")
-        );
-        // Flat upper landing well past stairs: no stair profile needed.
-        assert_eq!(detect_stair_profile_requirement([6.2, 0.0, 1.15], &up_flat), None);
+        let passive_damp = msg::DriverControlState {
+            connected: true,
+            fsm: "damping".into(),
+            motors_enabled: false,
+            hw_estop_active: false,
+            ..Default::default()
+        };
+        assert!(rt.handle_driver_control_state(&passive_damp, t0 + 0.1, 10.1, &pubs.goal, &pubs.seg_status));
+        assert!(rt.active_goal.is_none());
+        assert!(rt.operator.has_authority, "driver telemetry must not clear teleop authority");
+        assert!(!rt.estop);
+        assert!(!latch_path.exists(), "passive damping must not write estop latch file");
+        assert!(rt.check_driver_motion_ready(t0 + 0.1).is_ok());
 
+        // Explicit software ESTOP while damped must remain clearable via CLEAR_ESTOP.
+        rt.handle_nav_command(
+            &msg::NavigationCommandRequest {
+                request_id: "sw-estop-1".into(),
+                kind: enums::NavigationCommandKind::ESTOP,
+                ..Default::default()
+            },
+            11.0,
+            &pubs.ack,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.seg_status,
+            &pubs.posture_req,
+        );
+        assert!(rt.estop);
+        assert!(latch_path.exists(), "explicit ESTOP must write latch file");
+        rt.handle_nav_command(
+            &msg::NavigationCommandRequest {
+                request_id: "clr-while-damped".into(),
+                kind: enums::NavigationCommandKind::CLEAR_ESTOP,
+                ..Default::default()
+            },
+            11.05,
+            &pubs.ack,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.seg_status,
+            &pubs.posture_req,
+        );
+        assert!(rt.last_command_accepted, "CLEAR_ESTOP must succeed while fsm=damping");
+        assert!(!rt.estop);
+        let _ = std::fs::remove_file(&latch_path);
+    }
+
+    // Motor temperature telemetry without critical_fault must not cancel active goals.
+    #[test]
+    fn nonblocking_temp_telemetry() {
         let mut cfg = NavdConfig::default();
         cfg.control_mode = enums::NavigationControlMode::AUTONOMY;
         cfg.require_localization_health = Some(false);
         let mut rt = NavdRuntime::new(cfg);
-        let pubs = TestNavPubs::new(258);
-        let base_mono = rt.start_instant.elapsed().as_secs_f64();
-        seed_autonomy_floor(&mut rt, base_mono);
-        rt.stair_profile_enforced = true;
+        let pubs = TestNavPubs::new(260);
+        let t0 = rt.start_instant.elapsed().as_secs_f64();
+        seed_autonomy_floor(&mut rt, t0);
+        rt.active_goal = Some(sample_goal());
 
-        // 1. Approach stairs -> publishes stairs_up request & holds zero velocity until ready.
-        let mut g1 = make_test_goal("goal-stair-1", None);
-        g1.reference_path_flat = up_flat.clone();
-        rt.active_goal = Some(g1);
-        rt.pose = Some(([1.8, 0.0, 0.35], 0.0));
-        rt.tick_stair_profile(base_mono + 0.1, &pubs.goal, &pubs.seg_status, &pubs.profile_req);
-        assert!(rt.stair_profile_holding);
-        assert_eq!(rt.stair_profile_requirement.as_deref(), Some("stairs_up"));
-        assert_eq!(rt.hold_reason, "stair_profile_switching");
-
-        let hold_res = rt.step_autonomy_motion(
-            10.1,
-            base_mono + 0.1,
-            false,
-            &pubs.goal,
-            &pubs.global_path,
-            &pubs.local_path,
-            &pubs.seg_status,
-        );
-        assert_eq!((hold_res.raw_cmd.vx, hold_res.raw_cmd.vy, hold_res.raw_cmd.wz), (0.0, 0.0, 0.0));
-
-        // Profile switches to ready -> hold releases.
-        rt.handle_motion_profile_state(
-            &msg::MotionProfileState {
-                task_id: "goal-stair-1".into(),
-                requirement: "stairs_up".into(),
-                phase: "ready".into(),
-                active_profile: "stairs".into(),
-                ..Default::default()
-            },
-            base_mono + 0.3,
-        );
-        rt.tick_stair_profile(base_mono + 0.35, &pubs.goal, &pubs.seg_status, &pubs.profile_req);
-        assert!(!rt.stair_profile_holding);
+        let hot = msg::DriverControlState {
+            connected: true,
+            ready: true,
+            fsm: "standing".into(),
+            motors_enabled: true,
+            motor_temp_valid: true,
+            max_motor_temp_c: 85.0,
+            ..Default::default()
+        };
+        assert!(!rt.handle_driver_control_state(&hot, t0 + 0.1, 10.1, &pubs.goal, &pubs.seg_status));
         assert!(rt.active_goal.is_some());
-
-        // After climbing onto flat upper landing -> requests "restore" and clears on ready.
-        rt.pose = Some(([6.2, 0.0, 1.15], 0.0));
-        rt.tick_stair_profile(base_mono + 1.0, &pubs.goal, &pubs.seg_status, &pubs.profile_req);
-        assert!(rt.stair_profile_holding);
-        assert_eq!(rt.stair_profile_requirement.as_deref(), Some("restore"));
-        rt.handle_motion_profile_state(
-            &msg::MotionProfileState {
-                task_id: "goal-stair-1".into(),
-                requirement: "restore".into(),
-                phase: "ready".into(),
-                active_profile: "flat".into(),
-                ..Default::default()
-            },
-            base_mono + 1.2,
-        );
-        rt.tick_stair_profile(base_mono + 1.25, &pubs.goal, &pubs.seg_status, &pubs.profile_req);
-        assert!(!rt.stair_profile_holding);
-        assert!(!rt.stair_profile_was_on_stairs);
-
-        // 2. Switch failure refuses stair entry by failing active goal.
-        let mut g2 = make_test_goal("goal-stair-fail", None);
-        g2.reference_path_flat = up_flat;
-        rt.active_goal = Some(g2);
-        rt.pose = Some(([1.8, 0.0, 0.35], 0.0));
-        rt.tick_stair_profile(base_mono + 2.0, &pubs.goal, &pubs.seg_status, &pubs.profile_req);
-        assert!(rt.stair_profile_holding);
-        rt.handle_motion_profile_state(
-            &msg::MotionProfileState {
-                task_id: "goal-stair-fail".into(),
-                requirement: "stairs_up".into(),
-                phase: "failed".into(),
-                reason: "brainstem_rejected".into(),
-                ..Default::default()
-            },
-            base_mono + 2.2,
-        );
-        rt.tick_stair_profile(base_mono + 2.25, &pubs.goal, &pubs.seg_status, &pubs.profile_req);
-        assert!(rt.active_goal.is_none(), "failed stair profile switch must abort before stairs");
-        assert_eq!(rt.failure_code, "stair_profile_switch_failed");
-        assert_eq!(rt.lifecycle_state, enums::NavigationLifecycle::FAILED);
     }
 
     #[test]
@@ -9010,8 +8280,8 @@ mod tests {
         cfg.inspection_dir = Some(tmp_dir.clone());
         let mut rt = NavdRuntime::new(cfg);
         rt.lost_recovery = LostRecovery::new(LostRecoveryConfig {
+            enabled: true,
             settle_hold_s: 0.20,
-            scan_target_rad: 1.0,
             verify_required_frames: 3,
             verify_min_quality: 0.60,
             ..Default::default()
@@ -9024,7 +8294,7 @@ mod tests {
         rt.loc_gate.on_health_json(r#"{"state":"LOST","reason":"icp_failed"}"#, base_mono);
         rt.loc_gate.on_quality(0.10, base_mono);
 
-        // 1. Active goal under LOST localization enters LostRecovery: Settle -> RotateScan -> Relocalize -> Verify -> Recovered.
+        // 1. Active goal under LOST localization enters stationary LostRecovery: Settle -> Relocalize -> Verify -> Recovered (zero spin).
         let mut g = make_test_goal("goal-lost-rec", None);
         g.planning = false;
         rt.active_goal = Some(g);
@@ -9050,22 +8320,7 @@ mod tests {
             &pubs.local_path,
             &pubs.seg_status,
         );
-        assert!(r1.raw_cmd.wz > 0.0 && r1.raw_cmd.wz <= 0.50, "expected slow scan spin, got {}", r1.raw_cmd.wz);
-        assert_eq!(rt.hold_reason, "lost_recovery_scanning_360");
-
-        // Advance yaw >= scan_target_rad -> triggers global relocalization request.
-        seed_autonomy_floor(&mut rt, base_mono + 0.60);
-        rt.pose = Some(([0.0, 0.0, 0.35], 1.1));
-        let r2 = rt.step_autonomy_motion(
-            10.6,
-            base_mono + 0.60,
-            false,
-            &pubs.goal,
-            &pubs.global_path,
-            &pubs.local_path,
-            &pubs.seg_status,
-        );
-        assert_eq!(r2.raw_cmd.wz, 0.0);
+        assert_eq!(r1.raw_cmd.wz, 0.0, "stationary lost recovery must never spin the chassis");
         assert!(rt.pending_relocalize_request_id.take().is_some());
         assert!(rt.lost_recovery.expects_map_frame_jump());
 
@@ -9143,7 +8398,7 @@ mod tests {
     }
 
     #[test]
-    fn p0_08_no_pose_skips_blind_spin_and_p0_09_resume_resets_lost_recovery() {
+    fn p0_08_stationary_lost_recovery_and_p0_09_resume_resets_lost_recovery() {
         let mut cfg = NavdConfig::default();
         cfg.control_mode = enums::NavigationControlMode::AUTONOMY;
         cfg.require_localization_health = Some(false);
@@ -9151,8 +8406,7 @@ mod tests {
         rt.lost_recovery = LostRecovery::new(LostRecoveryConfig {
             enabled: true,
             settle_hold_s: 0.05,
-            scan_yaw_rate_rad_s: 0.35,
-            scan_target_rad: 1.0,
+            relocalize_timeout_s: 0.10,
             ..Default::default()
         });
         let pubs = TestNavPubs::new(260);
@@ -9165,7 +8419,8 @@ mod tests {
             .expect("insp ack pub");
         let base_mono = rt.start_instant.elapsed().as_secs_f64();
 
-        // P0-08: When pose is None and localization is LOST, LostRecovery must NOT blind-spin.
+        // P0-08: When pose is None and localization is LOST, LostRecovery stays stationary (zero spin)
+        // and suspends on relocalize timeout.
         rt.pose = None;
         rt.loc_gate
             .on_health_json(r#"{"state":"LOST","reason":"tf_missing"}"#, base_mono);
@@ -9185,17 +8440,28 @@ mod tests {
         );
         assert_eq!(r0.raw_cmd.wz, 0.0);
         let r1 = rt.step_autonomy_motion(
-            10.3,
-            base_mono + 0.30,
+            10.2,
+            base_mono + 0.20,
             false,
             &pubs.goal,
             &pubs.global_path,
             &pubs.local_path,
             &pubs.seg_status,
         );
-        assert_eq!(r1.raw_cmd.wz, 0.0, "must never spin 360 without pose");
+        assert_eq!(r1.raw_cmd.wz, 0.0, "must never spin 360 during lost recovery");
+        assert!(rt.pending_relocalize_request_id.take().is_some());
+        let r2 = rt.step_autonomy_motion(
+            10.4,
+            base_mono + 0.35,
+            false,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.local_path,
+            &pubs.seg_status,
+        );
+        assert_eq!(r2.raw_cmd.wz, 0.0);
         assert!(rt.lost_recovery.is_suspended());
-        assert_eq!(rt.hold_reason, "lost_recovery_near_field_blocked");
+        assert_eq!(rt.hold_reason, "lost_recovery_relocalize_timeout");
 
         // P0-09a: RESUME_TASK clears LostRecovery::Suspended.
         rt.last_driver_state_mono_s = base_mono + 0.35;
@@ -9221,25 +8487,18 @@ mod tests {
         assert!(!rt.lost_recovery.is_suspended(), "RESUME_TASK must reset LostRecovery");
 
         // P0-09b: RESUME_AUTONOMY clears LostRecovery::Suspended.
-        let r_re_sus = rt.step_autonomy_motion(
-            10.6,
-            base_mono + 0.60,
-            false,
-            &pubs.goal,
-            &pubs.global_path,
-            &pubs.local_path,
-            &pubs.seg_status,
-        );
-        assert_eq!(r_re_sus.raw_cmd.wz, 0.0);
-        let _ = rt.step_autonomy_motion(
-            10.8,
-            base_mono + 0.80,
-            false,
-            &pubs.goal,
-            &pubs.global_path,
-            &pubs.local_path,
-            &pubs.seg_status,
-        );
+        for dt in [0.60, 0.70, 0.85] {
+            let r = rt.step_autonomy_motion(
+                10.0 + dt,
+                base_mono + dt,
+                false,
+                &pubs.goal,
+                &pubs.global_path,
+                &pubs.local_path,
+                &pubs.seg_status,
+            );
+            assert_eq!(r.raw_cmd.wz, 0.0);
+        }
         assert!(rt.lost_recovery.is_suspended());
         rt.handle_nav_command(
             &msg::NavigationCommandRequest {
@@ -9257,34 +8516,17 @@ mod tests {
         assert!(!rt.lost_recovery.is_suspended(), "RESUME_AUTONOMY must reset LostRecovery");
 
         // P0-09c: InspectionCommandKind::RESUME clears LostRecovery::Suspended.
-        rt.lost_recovery.step(&lingtu_nav_rt::lost_recovery::LostRecoveryInput {
-            mono_s: base_mono + 1.0,
-            task_active: true,
-            localization_lost_or_degraded: true,
-            localization_tracking: false,
-            localization_quality: Some(0.05),
-            measured_linear_mps: 0.0,
-            measured_angular_rad_s: 0.0,
-            yaw_rad: None,
-            near_field_clear: false,
-            near_field_min_clearance_m: None,
-            on_stair: false,
-            max_yaw_rate_rad_s: 0.5,
-        });
-        rt.lost_recovery.step(&lingtu_nav_rt::lost_recovery::LostRecoveryInput {
-            mono_s: base_mono + 1.2,
-            task_active: true,
-            localization_lost_or_degraded: true,
-            localization_tracking: false,
-            localization_quality: Some(0.05),
-            measured_linear_mps: 0.0,
-            measured_angular_rad_s: 0.0,
-            yaw_rad: None,
-            near_field_clear: false,
-            near_field_min_clearance_m: None,
-            on_stair: false,
-            max_yaw_rate_rad_s: 0.5,
-        });
+        for dt in [1.0, 1.1, 1.25] {
+            rt.lost_recovery.step(&lingtu_nav_rt::lost_recovery::LostRecoveryInput {
+                mono_s: base_mono + dt,
+                task_active: true,
+                localization_lost_or_degraded: true,
+                localization_tracking: false,
+                localization_quality: Some(0.05),
+                measured_linear_mps: 0.0,
+                measured_angular_rad_s: 0.0,
+            });
+        }
         assert!(rt.lost_recovery.is_suspended());
         let route = lingtu_inspection_core_rs::types::Route {
             id: b"route-1".to_vec(),

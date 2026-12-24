@@ -67,6 +67,9 @@ _FIELDS = {
         "dynamic_filter_required": "LINGTU_SAVE_DYNAMIC_FILTER_REQUIRED",
         "dynamic_filter_command": "LINGTU_SAVE_DYNAMIC_FILTER_COMMAND",
         "dynamic_filter_timeout_s": "LINGTU_MAP_SAVE_DYNAMIC_FILTER_TIMEOUT_SEC",
+        "max_xy_m": "LINGTU_MAP_SAVE_MAX_XY_M",
+        "z_below_m": "LINGTU_MAP_SAVE_Z_BELOW_M",
+        "z_above_m": "LINGTU_MAP_SAVE_Z_ABOVE_M",
         "profile": "LINGTU_MAP_SAVE_PROFILE",
         "data_source": "LINGTU_DATA_SOURCE",
     },
@@ -78,7 +81,7 @@ _INTEGER = {
     "cloud_bytes", "point_fields", "point_step", "string_bytes", "scene_bytes",
     "voxel_snapshot_points", "voxels", "accumulated_cells", "accumulated_blocks", "query_json_bytes",
 }
-_NONNEGATIVE = {"min_range_m", "decay_after_s", "radius_m", "z_up_m", "z_down_m"}
+_NONNEGATIVE = {"min_range_m", "decay_after_s", "radius_m", "z_up_m", "z_down_m", "max_xy_m", "z_below_m", "z_above_m"}
 
 
 def default_map_settings(directory: Path = SYSTEM_SETTINGS_DIR) -> Mapping[str, Any]:

@@ -909,8 +909,6 @@ impl NavdRuntime {
             self.proactive_replan.reset();
             self.last_global_path_points = waypoints.len();
             self.last_global_path = waypoints.clone();
-            // Never stamp an unverified mapless line into mapped floor support.
-            self.scene.set_mapped_support_path(&[]);
             self.last_local_path_points = self.last_local_path_points.max(waypoints.len());
             if self.last_local_path.is_empty() {
                 self.last_local_path = waypoints.clone();
@@ -1031,8 +1029,6 @@ impl NavdRuntime {
         self.proactive_replan.clear_pending();
         self.last_global_path_points = waypoints.len();
         self.last_global_path = waypoints.clone();
-        // Never stamp an unverified mapless line into mapped floor support.
-        self.scene.set_mapped_support_path(&[]);
         self.last_local_path_points = waypoints.len();
         self.last_local_path = waypoints.clone();
         let path_msg = build_path_msg(&waypoints, &self.map_frame);
@@ -1216,7 +1212,6 @@ impl NavdRuntime {
                 self.cancel_active_waypoint_mission("preempted_by_segment");
                 self.lost_recovery.reset();
                 self.pending_relocalize_request_id = None;
-                self.clear_stair_profile_state();
                 // Keep MPPI/smoother warm when rolling-replacing an active segment; reset FSM
                 // and recovery gates so the new segment starts with clean counters.
                 if replacing_segment {
@@ -1544,7 +1539,6 @@ impl NavdRuntime {
                                 self.proactive_replan.reset();
                                 self.last_global_path_points = pts.len();
                                 self.last_global_path = pts.clone();
-                                self.scene.set_mapped_support_path(&self.last_global_path);
                                 let _ = path_pub.publish(&build_path_msg(&pts, &self.map_frame));
                                 self.last_global_path_published = true;
                                 self.tracker.set_path_with_yaw(
@@ -1666,7 +1660,6 @@ impl NavdRuntime {
                             self.proactive_replan.clear_pending();
                             self.last_global_path_points = pts.len();
                             self.last_global_path = pts.clone();
-                            self.scene.set_mapped_support_path(&self.last_global_path);
                             let _ = path_pub.publish(&build_path_msg(&pts, &self.map_frame));
                             self.last_global_path_published = true;
                             self.tracker.set_path_with_yaw(

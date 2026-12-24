@@ -231,11 +231,13 @@ class GlassObservationPublisher:
         try:
             from transport.zenoh_client import QosProfile, shared_session
 
-            domain = (
-                int(self._domain_id)
-                if self._domain_id is not None
-                else int(os.getenv("LINGTU_DDS_DOMAIN_ID", "0"))
+            domain_raw = (
+                os.getenv("LINGTU_DDS_DOMAIN_ID")
+                or os.getenv("LINGTU_DDS_DOMAIN")
+                or os.getenv("CYCLONEDDS_DOMAIN_ID")
+                or "0"
             )
+            domain = int(self._domain_id) if self._domain_id is not None else int(domain_raw)
             session = shared_session(domain)
             self._publisher = session.declare_publisher(
                 GLASS_OBSERVATION_TOPIC,

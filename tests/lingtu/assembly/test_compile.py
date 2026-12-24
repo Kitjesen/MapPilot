@@ -115,7 +115,7 @@ def test_real_support_height_reaches_run_plan(product, robot, height, tolerance)
 
     assert float(environment["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M"]) == height
     assert float(environment["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_TOLERANCE_M"]) == tolerance
-    assert float(environment["LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M"]) == .2
+    assert float(environment["LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M"]) == .4
     assert "LINGTU_NAV_OCTO_SURFACE_MAX_HOLE_AREA_M2" not in environment
     assert "LINGTU_NAV_OCTO_SURFACE_MAX_SLOPE" not in environment
 
@@ -517,9 +517,9 @@ def test_nav_semantic_uses_scan_at_required_control_cadence() -> None:
         "GatewayModule",
     }
     assert default.native_nav["local_planner"] == "scan"
-    assert default.native_process_environment["LINGTU_NAV_DDS_TICK_HZ"] == "100"
+    assert default.native_process_environment["LINGTU_NAV_DDS_TICK_HZ"] == "50"
     assert scan.native_nav["local_planner"] == "scan"
-    assert scan.native_process_environment["LINGTU_NAV_DDS_TICK_HZ"] == "100"
+    assert scan.native_process_environment["LINGTU_NAV_DDS_TICK_HZ"] == "50"
     assert default.lifecycle["requires_map"] is True
     assert scan.lifecycle["requires_map"] is True
     assert expected_critical_modules <= set(default.critical_modules)
@@ -1161,7 +1161,7 @@ def test_sim_mujoco_process_catalog_declares_exact_native_platform_paths() -> No
     canonical_native_paths = {
         "map_runtime": (
             "build/maps-windows/Release/mapd.exe",
-            ("build/map_optimization/Release/lt_pgo.exe",),
+            (),
         ),
         "traversability_runtime": (
             "build/nav-cpp/windows-x64-nav-endpoint/Release/lingtu_traversability_dds.exe",
@@ -1644,8 +1644,9 @@ def test_sim_mujoco_windows_slam_selected_artifact_paths_are_required(
 
     windows_slam = baseline.process("slam").command
     assert windows_slam.dependencies == ()
-    selected_dependency = tmp_path / baseline.process("maps").command.dependencies[0].path
-    selected_dependency.write_bytes(b"changed-selected-windows-maps-dependency")
+    assert baseline.process("maps").command.dependencies == ()
+    selected_dependency = tmp_path / baseline.process("host").command.dependencies[0].path
+    selected_dependency.write_bytes(b"changed-selected-windows-host-dependency")
     changed = compile_run_plan(
         resolved.product,
         resolved.env,
@@ -1663,7 +1664,7 @@ def test_sim_mujoco_windows_slam_selected_artifact_paths_are_required(
             graph=graph,
         )
 
-    selected_dependency.write_bytes(b"restored-selected-windows-maps-dependency")
+    selected_dependency.write_bytes(b"restored-selected-windows-host-dependency")
     selected_artifact = tmp_path / windows_slam.artifact.path
     selected_artifact.unlink()
     with pytest.raises(ValueError, match="direct process artifact does not exist"):
@@ -1773,7 +1774,7 @@ def test_mujoco_run_plan_selects_physical_clock_without_changing_slam_owner() ->
     sim_plan = compile_run_plan(
         "nav", "sim", env_config={"backend": "mujoco"}, local_planner="scan",
     )
-    assert dict(sim_plan.process("nav").command.env)["LINGTU_NAV_EXECUTION_CLOCK"] == "simulation"
+    assert "LINGTU_NAV_EXECUTION_CLOCK" not in dict(sim_plan.process("nav").command.env)
     assert sim_plan.process("slam").name != "imu_publisher"
     assert sim_plan.process("imu").provides == ("imu",)
 
@@ -2077,7 +2078,7 @@ def test_sim_mujoco_saved_map_navigation_products_compile_exact_native_chain(
     assert "--path-library" not in nav_argv
     assert selected_local_planner == "scan"
     assert "LINGTU_LOCAL_PLANNER_PATHS" not in plan.native_process_environment
-    assert "LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M" not in plan.native_process_environment
+    assert plan.native_process_environment["LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M"] == "0.08"
     assert plan.native_process_environment["LINGTU_MAPD_OCCUPANCY_RESOLUTION_M"] == "0.05"
     assert plan.native_process_environment["LINGTU_MAPD_OCCUPANCY_SIZE_X"] == "200"
     assert plan.native_process_environment["LINGTU_MAPD_OCCUPANCY_SIZE_Y"] == "200"

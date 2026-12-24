@@ -575,6 +575,9 @@ fn parse_profile_configs(
     if let Some(v) = yaml_f64(doc, "track_against_map_max_tilt_deg") {
         track_gate.max_alignment_tilt_rad = v.to_radians();
     }
+    if let Some(v) = yaml_bool(doc, "track_against_map_require_degeneracy_metrics") {
+        track_gate.require_alignment_degeneracy_metrics = v;
+    }
 
     if let Some(v) = yaml_f64(doc, "rough_map_resolution") {
         reloc.map_icp.rough_map_resolution = v;
@@ -599,6 +602,11 @@ fn parse_profile_configs(
     if let Some(v) = yaml_f64(doc, "global_relocalization_min_overlap") {
         if (0.0..=1.0).contains(&v) {
             reloc.global_min_overlap = v;
+        }
+    }
+    if let Some(v) = yaml_f64(doc, "relocalization_scan_max_range_m") {
+        if v >= 0.0 && v.is_finite() {
+            reloc.scan_max_range_m = v;
         }
     }
     if let Some(sec) = doc.get("bbs3d") {
@@ -647,6 +655,15 @@ fn parse_profile_configs(
         if let Some(v) = yaml_i64(sec, "num_threads") {
             if v >= 1 {
                 reloc.bbs3d.num_threads = (v as usize).min(16);
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var("LINGTU_SLAM_THREADS") {
+        if let Ok(cap) = raw.trim().parse::<usize>() {
+            if cap >= 1 {
+                let capped = cap.min(16);
+                reloc.bbs3d.num_threads = reloc.bbs3d.num_threads.min(capped);
+                reloc.map_icp.num_threads = reloc.map_icp.num_threads.min(capped as i32);
             }
         }
     }
@@ -3291,6 +3308,44 @@ mod tests {
         assert!(backend.configure(&slam_cfg).ok);
         assert_eq!(backend.online_loop().config().max_patch_snapshots, 16);
         assert!(!backend.online_loop().config().enable_online_dufo);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Parses relocalization_scan_max_range_m and verifies shipped slam.yaml thresholds.
+    #[test]
+    fn reloc_scan_range_and_yaml() {
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu-ltlio-scan-range-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let cfg_path = dir.join("custom.yaml");
+        fs::write(&cfg_path, "relocalization_scan_max_range_m: 9.5\n").expect("write yaml");
+        let doc = read_profile(&cfg_path).expect("read yaml");
+        let (_, _, reloc, _, _, _) = parse_profile_configs(&doc);
+        assert!((reloc.scan_max_range_m - 9.5).abs() < 1e-9);
+
+        fs::write(&cfg_path, "relocalization_scan_max_range_m: -3.0\n").expect("write neg yaml");
+        let neg_doc = read_profile(&cfg_path).expect("read neg yaml");
+        let (_, _, neg_reloc, _, _, _) = parse_profile_configs(&neg_doc);
+        assert_eq!(neg_reloc.scan_max_range_m, 0.0);
+
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../config/system/settings/slam.yaml");
+        let shipped_raw = read_profile(&shipped).expect("read slam.yaml");
+        let shipped_doc = shipped_raw.get("slam").expect("slam section");
+        let (_, _, s_reloc, _, s_track, _) = parse_profile_configs(shipped_doc);
+        assert!((s_track.max_alignment_translation_m - 1.50).abs() < 1e-9);
+        assert!((s_reloc.global_max_fitness - 0.045).abs() < 1e-9);
+        assert!((s_reloc.global_min_overlap - 0.62).abs() < 1e-9);
+        assert!((s_reloc.scan_max_range_m - 25.0).abs() < 1e-9);
+        assert!((s_reloc.bbs3d.source_max_range - 25.0).abs() < 1e-9);
+        assert!((s_reloc.bbs3d.score_threshold - 0.60).abs() < 1e-9);
+        assert!((s_reloc.bbs3d.roll_pitch_margin - 0.08).abs() < 1e-9);
+        assert_eq!(s_reloc.bbs3d.num_threads, 3);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,7 +1,6 @@
 //! Pure-Rust Unitree Go2 motion safety adapter (`Go2Body`) with an optional
 //! `--features go2` C-ABI transport bridge to `unitree_sdk2`.
 
-use std::f64::consts::PI;
 use std::sync::{Arc, Mutex};
 
 use crate::common::{
@@ -86,40 +85,6 @@ fn posture_for_mode(mode: u8) -> Posture {
     }
 }
 
-// Minimum longitudinal pitch allowance so standard 30-35 deg stairs plus gait sway
-// do not trip attitude faults while lateral roll stays bounded by tilt_limit_deg.
-const MIN_PITCH_TILT_LIMIT_DEG: f64 = 45.0;
-const ATTITUDE_FAULT_DEBOUNCE_NS: i64 = 150_000_000;
-const HARD_ROLL_BYPASS_MARGIN_DEG: f64 = 8.0;
-
-fn attitude_fault(
-    roll: f32,
-    pitch: f32,
-    roll_limit_rad: f64,
-    pitch_limit_rad: f64,
-) -> Option<&'static str> {
-    if !roll.is_finite() || !pitch.is_finite() {
-        return Some("imu_attitude_invalid");
-    }
-    if !roll_limit_rad.is_finite()
-        || roll_limit_rad <= 0.0
-        || !pitch_limit_rad.is_finite()
-        || pitch_limit_rad <= 0.0
-    {
-        return Some("tilt_limit_exceeded");
-    }
-    let rn = f64::from(roll) / roll_limit_rad;
-    let pn = f64::from(pitch) / pitch_limit_rad;
-    let rn2 = rn * rn;
-    let pn2 = pn * pn;
-    // p=4 superellipse keeps pure-axis limits exact while allowing oblique mountain slopes.
-    if rn2 * rn2 + pn2 * pn2 > 1.0 {
-        Some("tilt_limit_exceeded")
-    } else {
-        None
-    }
-}
-
 fn failure_reason(code: i32, state_fresh: bool, mode_ready: bool, fallback: &str) -> String {
     if code == GO2_RPC_TIMEOUT {
         return format!("rpc_timeout:code={code}");
@@ -147,9 +112,6 @@ struct SportSnapshot {
     roll: f32,
     pitch: f32,
     received_at_ns: i64,
-    fault_since_ns: i64,
-    roll_limit_rad: Option<f64>,
-    pitch_limit_rad: Option<f64>,
 }
 
 impl Default for SportSnapshot {
@@ -165,9 +127,6 @@ impl Default for SportSnapshot {
             roll: 0.0,
             pitch: 0.0,
             received_at_ns: 0,
-            fault_since_ns: 0,
-            roll_limit_rad: None,
-            pitch_limit_rad: None,
         }
     }
 }
@@ -208,30 +167,6 @@ impl Go2Telemetry {
         s.roll = sample.roll;
         s.pitch = sample.pitch;
         s.received_at_ns = now_ns;
-        if let (Some(rl), Some(pl)) = (s.roll_limit_rad, s.pitch_limit_rad) {
-            if attitude_fault(s.roll, s.pitch, rl, pl).is_some() {
-                if s.fault_since_ns == 0 {
-                    s.fault_since_ns = now_ns;
-                }
-            } else {
-                s.fault_since_ns = 0;
-            }
-        }
-    }
-
-    fn set_attitude_limits(&self, roll_limit_rad: f64, pitch_limit_rad: f64) {
-        let mut s = self.sport.lock().unwrap_or_else(|e| e.into_inner());
-        s.roll_limit_rad = Some(roll_limit_rad);
-        s.pitch_limit_rad = Some(pitch_limit_rad);
-        if s.received {
-            s.fault_since_ns = if attitude_fault(s.roll, s.pitch, roll_limit_rad, pitch_limit_rad)
-                .is_some()
-            {
-                s.received_at_ns
-            } else {
-                0
-            };
-        }
     }
 
     pub fn on_low(&self, sample: Go2LowSample) {
@@ -299,12 +234,10 @@ pub trait Go2Transport {
 
 pub struct Go2Body<T: Go2Transport> {
     target: String,
-    roll_limit_rad: f64,
-    pitch_limit_rad: f64,
     transport: T,
     telemetry: Arc<Go2Telemetry>,
     initial_zero_acknowledged: bool,
-    factory_avoidance_disabled: bool,
+    factory_avoidance_attempted: bool,
 }
 
 impl<T: Go2Transport> Go2Body<T> {
@@ -313,46 +246,12 @@ impl<T: Go2Transport> Go2Body<T> {
         transport: T,
         telemetry: Arc<Go2Telemetry>,
     ) -> Self {
-        let roll_limit_deg = cfg.tilt_limit_deg;
-        let pitch_limit_deg = cfg
-            .pitch_tilt_limit_deg
-            .unwrap_or_else(|| cfg.tilt_limit_deg.max(MIN_PITCH_TILT_LIMIT_DEG));
-        let roll_limit_rad = roll_limit_deg * PI / 180.0;
-        let pitch_limit_rad = pitch_limit_deg * PI / 180.0;
-        telemetry.set_attitude_limits(roll_limit_rad, pitch_limit_rad);
         Self {
             target: format!("dds://{}/rt/api/sport/request", cfg.network_interface),
-            roll_limit_rad,
-            pitch_limit_rad,
             transport,
             telemetry,
             initial_zero_acknowledged: false,
-            factory_avoidance_disabled: false,
-        }
-    }
-
-    fn active_attitude_fault(&self, s: &mut SportSnapshot, now_ns: i64) -> Option<&'static str> {
-        let Some(fault) =
-            attitude_fault(s.roll, s.pitch, self.roll_limit_rad, self.pitch_limit_rad)
-        else {
-            s.fault_since_ns = 0;
-            return None;
-        };
-        let immediate = fault == "imu_attitude_invalid"
-            || !self.roll_limit_rad.is_finite()
-            || self.roll_limit_rad <= 0.0
-            || f64::from(s.roll).abs()
-                > self.roll_limit_rad + HARD_ROLL_BYPASS_MARGIN_DEG.to_radians();
-        if immediate {
-            return Some(fault);
-        }
-        if s.fault_since_ns == 0 {
-            s.fault_since_ns = s.received_at_ns.max(1);
-        }
-        if now_ns.saturating_sub(s.fault_since_ns) >= ATTITUDE_FAULT_DEBOUNCE_NS {
-            Some(fault)
-        } else {
-            None
+            factory_avoidance_attempted: false,
         }
     }
 
@@ -364,36 +263,31 @@ impl<T: Go2Transport> Go2Body<T> {
         calls: u32,
     ) -> BodyResult {
         let now_ns = steady_now_ns();
-        let (received, mode, received_at_ns, fault) = {
-            let mut s = self
+        let (received, mode, received_at_ns) = {
+            let s = self
                 .telemetry
                 .sport
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let fault = if s.received {
-                self.active_attitude_fault(&mut s, now_ns)
-            } else {
-                None
-            };
-            (s.received, s.mode, s.received_at_ns, fault)
+            (s.received, s.mode, s.received_at_ns)
         };
         let state_fresh =
             received && now_ns.saturating_sub(received_at_ns) <= GO2_STATE_MAX_AGE_NS;
         let transport_ok = code == 0;
         let mode_ready = ready_mode(mode);
 
+        // Chassis balance/attitude protection stays with Unitree Sport; SLAM driver only
+        // gates on transport, fresh state, motion-ready sport mode, and initial zero stop.
         let ok = accepted
             && transport_ok
             && state_fresh
             && mode_ready
-            && self.initial_zero_acknowledged
-            && self.factory_avoidance_disabled
-            && fault.is_none();
+            && self.initial_zero_acknowledged;
 
         let state_reason = if ok {
             reason.to_string()
         } else {
-            failure_reason(code, state_fresh, mode_ready, fault.unwrap_or(reason))
+            failure_reason(code, state_fresh, mode_ready, reason)
         };
 
         let mut res = BodyResult {
@@ -443,69 +337,29 @@ impl<T: Go2Transport> Body for Go2Body<T> {
                 return self.result_for_code(rc, false, "initial_stop_rejected", calls);
             }
         }
-        if !self.factory_avoidance_disabled {
-            // Configure only after the acquisition stop, never in the motion hot path.
+        if !self.factory_avoidance_attempted {
+            // Best-effort disable once per acquisition; never block readiness if unsupported.
+            self.factory_avoidance_attempted = true;
             calls += 1;
-            let (rc, mut enabled) = self.transport.avoid_switch_get();
-            if rc != 0 {
-                return self.result_for_code(rc, false, "factory_avoidance_query_failed", calls);
-            }
-            if enabled {
+            let (rc, enabled) = self.transport.avoid_switch_get();
+            if rc == 0 && enabled {
                 calls += 1;
                 let set_rc = self.transport.avoid_switch_set(false);
-                if set_rc != 0 {
-                    return self.result_for_code(
-                        set_rc,
-                        false,
-                        "factory_avoidance_disable_failed",
-                        calls,
+                if set_rc == 0 {
+                    eprintln!("lingtu_driver: Go2 factory avoidance disabled");
+                } else {
+                    eprintln!(
+                        "lingtu_driver: Go2 factory avoidance disable skipped (code={set_rc})"
                     );
                 }
-                calls += 1;
-                let (rb_rc, readback) = self.transport.avoid_switch_get();
-                if rb_rc != 0 {
-                    return self.result_for_code(
-                        rb_rc,
-                        false,
-                        "factory_avoidance_readback_failed",
-                        calls,
-                    );
-                }
-                enabled = readback;
             }
-            if enabled {
-                return self.result_for_code(0, false, "factory_avoidance_still_enabled", calls);
-            }
-            self.factory_avoidance_disabled = true;
-            eprintln!("lingtu_driver: Go2 factory avoidance disabled (confirmed)");
         }
         self.result_for_code(0, true, "ready", calls)
     }
 
     fn move_vel(&mut self, vel: Velocity) -> BodyResult {
         let zero = vel.is_zero();
-        // Active attitude faults block non-zero velocity commands and issue StopMove before reaching the SDK.
-        if !zero {
-            let fault = {
-                let now_ns = steady_now_ns();
-                let mut s = self
-                    .telemetry
-                    .sport
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if s.received {
-                    self.active_attitude_fault(&mut s, now_ns)
-                } else {
-                    None
-                }
-            };
-            if let Some(reason) = fault {
-                let rc = self.transport.stop_move();
-                let mut resp = self.result_for_code(rc, false, reason, 1);
-                resp.stop_confirmed = rc == 0;
-                return resp;
-            }
-        }
+        // Configuration and attitude remain diagnostics; the SDK decides command acceptance.
         let rc = if zero {
             self.transport.stop_move()
         } else {
@@ -533,7 +387,7 @@ impl<T: Go2Transport> Body for Go2Body<T> {
         let mode = self.telemetry.sport_mode();
         let stopped = rc == 0;
         self.initial_zero_acknowledged = false;
-        self.factory_avoidance_disabled = false;
+        self.factory_avoidance_attempted = false;
 
         let reason = if stopped {
             "stop_confirmed".to_string()
@@ -570,7 +424,7 @@ impl<T: Go2Transport> Body for Go2Body<T> {
     fn act(&mut self, action: BodyAction) -> BodyResult {
         // Re-verify zero-stop and factory obstacle avoidance after every posture action.
         self.initial_zero_acknowledged = false;
-        self.factory_avoidance_disabled = false;
+        self.factory_avoidance_attempted = false;
         let rc = match action {
             BodyAction::Stand => self.transport.stand_up(),
             BodyAction::Sit => self.transport.sit(),
@@ -611,7 +465,7 @@ impl<T: Go2Transport> Body for Go2Body<T> {
 
     fn state(&self) -> BodyState {
         let now_ns = steady_now_ns();
-        let mut s = self
+        let s = self
             .telemetry
             .sport
             .lock()
@@ -645,9 +499,6 @@ impl<T: Go2Transport> Body for Go2Body<T> {
             out.height_available = true;
             out.telemetry.roll_deg = s.roll.is_finite().then(|| f64::from(s.roll).to_degrees());
             out.telemetry.pitch_deg = s.pitch.is_finite().then(|| f64::from(s.pitch).to_degrees());
-            if let Some(fault) = self.active_attitude_fault(&mut s, now_ns) {
-                out.telemetry.fault_recoverable = Some(fault == "tilt_limit_exceeded");
-            }
         }
         drop(s);
         let j = self
@@ -668,26 +519,19 @@ impl<T: Go2Transport> Body for Go2Body<T> {
 
     fn health(&self) -> HealthState {
         let now_ns = steady_now_ns();
-        let mut s = self
+        let s = self
             .telemetry
             .sport
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let fresh = s.received
             && now_ns.saturating_sub(s.received_at_ns) <= GO2_STATE_MAX_AGE_NS;
-        let fault = if fresh {
-            self.active_attitude_fault(&mut s, now_ns)
-        } else {
-            None
-        };
         HealthState {
             fresh,
-            healthy: fresh && fault.is_none(),
+            healthy: fresh,
             fault_code: 0,
             reason: if !fresh {
                 "sport_state_stale".to_string()
-            } else if let Some(f) = fault {
-                f.to_string()
             } else {
                 "sport_state_available".to_string()
             },

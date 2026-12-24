@@ -1184,7 +1184,7 @@ fn topic_gateway_channels(topic: &str) -> Vec<Value> {
             json!({"transport": "gateway_sse", "path": "/api/v1/events", "event_type": "global_path"}),
             json!({"transport": "gateway_rest", "path": "/api/v1/path"}),
         ],
-        "/slam/localization/health" | "/slam/localization/quality" => vec![
+        "/slam/localization_health" | "/slam/localization_quality" => vec![
             json!({"transport": "gateway_sse", "path": "/api/v1/events", "event_type": "slam_diag"}),
             json!({"transport": "gateway_rest", "path": "/api/v1/localization/status"}),
         ],
@@ -1200,13 +1200,13 @@ fn topic_observed_fresh(state: &GatewayState, topic: &str) -> (bool, Option<u64>
     let max_age = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
     let stamp = match topic {
         "/slam/odometry" | "/driver/odometry" => tel.odom.updated_at,
-        "/slam/localization/health" | "/slam/localization/quality" => tel.localization.updated_at,
+        "/slam/localization_health" | "/slam/localization_quality" => tel.localization.updated_at,
         "/nav/state" | "/nav/global_path" | "/nav/local_path" => tel.nav.nav_state_updated_at,
         "/driver/control_state" => tel.safety.updated_at,
         "/maps/state" | "/maps/scene" => tel.map_runtime.updated_at,
-        "/imu/data" | "/imu/body" => tel.imu.updated_at,
+        "/imu/raw" | "/imu/body" => tel.imu.updated_at,
         "/robot/joint_states" => tel.joints.updated_at,
-        "/inspection/status" => tel.inspection.updated_at,
+        "/nav/inspection/status" => tel.inspection.updated_at,
         _ => None,
     };
     match stamp {
@@ -1216,7 +1216,11 @@ fn topic_observed_fresh(state: &GatewayState, topic: &str) -> (bool, Option<u64>
 }
 
 fn runtime_run_plan_json() -> Value {
-    if let Ok(path) = std::env::var("LINGTU_RUN_PLAN_PATH") {
+    let plan_path = std::env::var("LINGTU_RUN_PLAN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("LINGTU_RUN_PLAN_PATH").ok());
+    if let Some(path) = plan_path {
         let trimmed = path.trim();
         if !trimmed.is_empty() {
             if let Ok(raw) = fs::read_to_string(trimmed) {

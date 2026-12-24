@@ -6718,7 +6718,7 @@ async fn explore_pause_resume_guards() {
     assert_eq!(start_ev.event, "exploration");
     assert_eq!(start_ev.data["state"], "running");
 
-    // Control lease held by another client blocks pause and resume.
+    // Control lease held by another client blocks resume (pause remains unblocked for safety).
     let (st, _) = http_json(
         srv.addr,
         Method::POST,
@@ -6728,18 +6728,16 @@ async fn explore_pause_resume_guards() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    for path in ["/api/v1/explore/pause", "/api/v1/explore/resume"] {
-        let (st, err) = http_json(
-            srv.addr,
-            Method::POST,
-            path,
-            &[("x-client-id", "op-b")],
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "{path}: {err}");
-        assert_eq!(err["code"], "control_lease");
-    }
+    let (st, err) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/explore/resume",
+        &[("x-client-id", "op-b")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "/api/v1/explore/resume: {err}");
+    assert_eq!(err["code"], "control_lease");
 
     // Pause rejection leaves state running.
     srv.mock
@@ -7400,7 +7398,7 @@ async fn p0_01_p0_03_bidirectional_estop_and_driver_telemetry() {
 
     let srv = spawn_server("p0_01_03", |_, _| {}).await;
 
-    // 1. Gateway E-stop dispatches navd ESTOP first AND driver Damp second.
+    // 1. Gateway software E-stop dispatches navd ESTOP without automatically dropping motor torque via Damp.
     let (st, estop_res) = http_json(
         srv.addr,
         Method::POST,
@@ -7411,13 +7409,11 @@ async fn p0_01_p0_03_bidirectional_estop_and_driver_telemetry() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(estop_res["estop_latched"], true);
-    assert_eq!(estop_res["driver_damped"], true);
-    assert_eq!(srv.mock.recorded_driver_damp_calls(), vec!["panel_estop".to_owned()]);
+    assert_eq!(estop_res["driver_damped"], false);
+    assert!(srv.mock.recorded_driver_damp_calls().is_empty());
     let timeline = srv.mock.recorded_command_timeline();
     let nav_tag = format!("nav:{}", enums::NavigationCommandKind::ESTOP);
-    let nav_idx = timeline.iter().position(|e| e == &nav_tag).unwrap();
-    let damp_idx = timeline.iter().position(|e| e == "driver:damp").unwrap();
-    assert!(nav_idx < damp_idx, "expected nav ESTOP before driver:damp: {timeline:?}");
+    assert!(timeline.iter().any(|e| e == &nav_tag), "expected nav ESTOP: {timeline:?}");
 
     // Release software E-stop cleanly before testing reverse hardware latch.
     let (st, rel_res) = http_json(
@@ -7546,6 +7542,92 @@ async fn p0_01_p0_03_bidirectional_estop_and_driver_telemetry() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(rel_ok["estop_latched"], false);
+
+    // Passive damping (hw_estop_active=false) must NOT latch estop and must NOT block release.
+    let passive_damped = msg::DriverControlState {
+        connected: true,
+        fsm: "damping".to_owned(),
+        motors_enabled: false,
+        hw_estop_active: false,
+        ..Default::default()
+    };
+    assert!(!apply_driver_state_to_telemetry(
+        &mut srv.state.telemetry.write(),
+        passive_damped.clone(),
+        std::time::Instant::now(),
+    ));
+    assert!(!srv.state.is_estop_latched());
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/safety/estop",
+        &[],
+        Some(json!({"reason": "sw_while_damped"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = apply_driver_state_to_telemetry(
+        &mut srv.state.telemetry.write(),
+        passive_damped,
+        std::time::Instant::now(),
+    );
+    let (st, rel_damped) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/safety/estop/release",
+        &[],
+        Some(json!({"reason": "clear_while_damped"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rel_damped["estop_latched"], false);
+
+    // True hw_estop_active latch auto-clears once the robot stands back up with motors enabled.
+    let hw_damped_again = msg::DriverControlState {
+        connected: true,
+        fsm: "damping".to_owned(),
+        motors_enabled: false,
+        hw_estop_active: true,
+        ..Default::default()
+    };
+    assert!(apply_driver_state_to_telemetry(
+        &mut srv.state.telemetry.write(),
+        hw_damped_again,
+        std::time::Instant::now(),
+    ));
+    assert!(srv.state.is_estop_latched());
+    let hw_standing = msg::DriverControlState {
+        connected: true,
+        ready: true,
+        fsm: "standing".to_owned(),
+        motors_enabled: true,
+        hw_estop_active: false,
+        ..Default::default()
+    };
+    assert!(!apply_driver_state_to_telemetry(
+        &mut srv.state.telemetry.write(),
+        hw_standing.clone(),
+        std::time::Instant::now(),
+    ));
+    assert!(!srv.state.is_estop_latched());
+
+    // Explicit software E-stop is NOT auto-cleared by standing with motors enabled.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/safety/estop",
+        &[],
+        Some(json!({"reason": "sw_hold"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = apply_driver_state_to_telemetry(
+        &mut srv.state.telemetry.write(),
+        hw_standing,
+        std::time::Instant::now(),
+    );
+    assert!(srv.state.is_estop_latched());
 }
 
 struct LiveNoGoMockBackend {
@@ -8269,7 +8351,8 @@ async fn safety_bleeding_fixes_p1_05_p1_10_p1_11() {
     assert_eq!(st, StatusCode::OK, "goal={goal_resp}");
     assert!((goal_resp["goal"]["z"].as_f64().unwrap() - 3.75).abs() < 1e-6);
 
-    // 3. P1-11 follow, localization write, and maps write/delete routes enforce control lease.
+    // 3. Motion-start follow and maps write/delete routes enforce control lease, while
+    //    stop/cancel and localization recovery routes stay unblocked.
     let (st, _) = http_json(
         srv.addr,
         Method::POST,
@@ -8283,13 +8366,7 @@ async fn safety_bleeding_fixes_p1_05_p1_10_p1_11() {
 
     for (method, path, body) in [
         (Method::POST, "/api/v1/visual_servo", Some(json!({"mode": "find", "target": "person"}))),
-        (Method::POST, "/api/v1/follow/stop_active", Some(json!({}))),
         (Method::POST, "/api/v1/follow/ft-1/confirm", Some(json!({"target_id": "t1"}))),
-        (Method::POST, "/api/v1/follow/ft-1/cancel", Some(json!({}))),
-        (Method::POST, "/api/v1/localization/relocalize", Some(json!({"mode": "global"}))),
-        (Method::POST, "/api/v1/localization/initial-pose", Some(json!({"x": 0.0, "y": 0.0}))),
-        (Method::POST, "/api/v1/localization/reset", Some(json!({}))),
-        (Method::POST, "/api/v1/localization/map-tracking", Some(json!({"enabled": true}))),
         (Method::POST, "/api/v1/maps/other_site/rename", Some(json!({"new_name": "renamed"}))),
         (Method::DELETE, "/api/v1/maps/other_site", None),
         (Method::PUT, "/api/v1/maps/other_site/no_go", Some(json!({"region_id": "r1", "min": [0,0,0], "max": [1,1,1]}))),
@@ -8298,6 +8375,14 @@ async fn safety_bleeding_fixes_p1_05_p1_10_p1_11() {
         let (st, resp) = http_json(srv.addr, method.clone(), path, &intruder, body).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{method} {path} must reject non-lease holder: {resp}");
         assert_eq!(resp["error"], "control_lease");
+    }
+    for (method, path, body) in [
+        (Method::POST, "/api/v1/follow/stop_active", Some(json!({}))),
+        (Method::POST, "/api/v1/follow/ft-1/cancel", Some(json!({}))),
+        (Method::POST, "/api/v1/localization/relocalize", Some(json!({"mode": "global"}))),
+    ] {
+        let (st, resp) = http_json(srv.addr, method.clone(), path, &intruder, body).await;
+        assert_ne!(st, StatusCode::FORBIDDEN, "{method} {path} must not be blocked by lease: {resp}");
     }
 
     // 4. P1-05 live PUT /no_go forwards polygon and derived AABB + finite Z bounds.

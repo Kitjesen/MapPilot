@@ -293,7 +293,7 @@ def resolve_product_host_runtime(
                 f"Product {resolved_product_name!r} does not support local planner {selected!r}"
             )
         if selected == "scan" and native_nav.get("tick_hz", 20.0) == 20.0:
-            native_nav = {**native_nav, "tick_hz": 100.0}
+            native_nav = {**native_nav, "tick_hz": 50.0}
         resolved_product_spec["native_nav"] = {
             **native_nav,
             "local_planner": selected,
@@ -407,6 +407,9 @@ def resolve_product_host_runtime(
                 "sensor_offset_x_m": lidar.offset_x,
                 "sensor_offset_y_m": lidar.offset_y,
                 "sensor_offset_z_m": lidar.offset_z,
+                "sensor_roll_rad": lidar.roll,
+                "sensor_pitch_rad": lidar.pitch,
+                "sensor_yaw_rad": lidar.yaw,
                 "camera_rotate": int(camera.rotate),
             }
         )

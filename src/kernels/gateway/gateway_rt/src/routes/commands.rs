@@ -929,13 +929,7 @@ pub async fn post_motors_enable(
     dispatch_posture_action(&state, "enable_motors", Some("operator enable motors")).await
 }
 
-pub async fn post_motors_disable(
-    State(state): State<Arc<GatewayState>>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(resp) = state.check_control_lease(header_client_id(&headers)) {
-        return resp;
-    }
+pub async fn post_motors_disable(State(state): State<Arc<GatewayState>>) -> Response {
     dispatch_posture_action(&state, "disable_motors", Some("operator disable motors")).await
 }
 

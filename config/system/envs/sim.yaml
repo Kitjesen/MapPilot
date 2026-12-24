@@ -206,10 +206,7 @@ backends:
             cwd: .
             env:
               LINGTU_DDS_DOMAIN_ID: "17"
-              LINGTU_PGO_BIN: build/map_optimization/Release/lt_pgo.exe
             artifact: {path: build/maps-windows/Release/mapd.exe}
-            dependencies:
-              - path: build/map_optimization/Release/lt_pgo.exe
             readiness: {kind: file, target: mapd.status.json}
             shutdown: {kind: process}
           linux:
@@ -227,14 +224,14 @@ backends:
         provides: [traversability]
         platforms:
           windows:
-            argv: [build/nav-cpp/windows-x64-nav-endpoint/Release/lingtu_traversability_dds.exe, --domain-id, "17", --observed-free-ttl-s, "0.60", --observed-free-inflation-radius-m, "0.75"]
+            argv: [build/nav-cpp/windows-x64-nav-endpoint/Release/lingtu_traversability_dds.exe, --domain-id, "17", --observed-free-ttl-s, "0.60"]
             cwd: .
             env: {LINGTU_DDS_DOMAIN_ID: "17"}
             artifact: {path: build/nav-cpp/windows-x64-nav-endpoint/Release/lingtu_traversability_dds.exe}
             readiness: {kind: file, target: traversability.status.json}
             shutdown: {kind: process}
           linux:
-            argv: [build/nav_endpoint/lingtu_traversability_dds, --domain-id, "231", --observed-free-ttl-s, "0.60", --observed-free-inflation-radius-m, "0.75"]
+            argv: [build/nav_endpoint/lingtu_traversability_dds, --domain-id, "231", --observed-free-ttl-s, "0.60"]
             cwd: .
             env: {LINGTU_DDS_DOMAIN_ID: "231"}
             artifact: {path: build/nav_endpoint/lingtu_traversability_dds}
@@ -254,7 +251,6 @@ backends:
             env:
               LINGTU_DDS_DOMAIN_ID: "17"
               LINGTU_NAV_LOCAL_MAP_DEBUG_POINTS: "600"
-              LINGTU_NAV_EXECUTION_CLOCK: simulation
               LINGTU_NAV_ODOM_MAX_AGE_S: "0.60"
               LINGTU_NAV_CLOUD_MAX_AGE_S: "0.60"
             artifact: {path: build/nav-cpp/windows-x64-nav-endpoint/Release/navd.exe}
@@ -266,7 +262,6 @@ backends:
             env:
               LINGTU_DDS_DOMAIN_ID: "231"
               LINGTU_NAV_LOCAL_MAP_DEBUG_POINTS: "600"
-              LINGTU_NAV_EXECUTION_CLOCK: simulation
               LINGTU_NAV_ODOM_MAX_AGE_S: "0.60"
               LINGTU_NAV_CLOUD_MAX_AGE_S: "0.60"
             artifact: {path: build/nav_endpoint/navd}

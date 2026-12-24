@@ -2228,7 +2228,7 @@ fn make_raw_pt(x: f32, line: u8, tag: u8) -> LtSlamRawTimedPoint {
 fn livox_tag_accepts_high_medium() {
     let mut raw = Vec::new();
     for hi in [0x00_u8, 0x40, 0x80, 0xC0] {
-        for ret in [0x00_u8, 0x10] {
+        for ret in [0x00_u8] {
             for spatial in [0x00_u8, 0x04] {
                 for edge in [0x00_u8, 0x01] {
                     let tag = hi | ret | spatial | edge;
@@ -2267,12 +2267,12 @@ fn livox_tag_rejects_low_reserved() {
 
     let kept: Vec<u8> = out[..n].iter().map(|p| p.intensity as u8).collect();
     let expected: Vec<u8> = (0u8..=255)
-        .filter(|&t| (t & 0x30) < 0x20 && (t & 0x0C) < 0x08 && (t & 0x03) < 0x02)
+        .filter(|&t| (t & 0x30) < 0x10 && (t & 0x0C) < 0x08 && (t & 0x03) < 0x02)
         .collect();
     assert_eq!(kept, expected);
 
-    // Explicit checks for spatial dust/rain (0x08/0x0C) and edge-dragging (0x02/0x03).
-    for bad in [0x02_u8, 0x03, 0x08, 0x0C, 0x12, 0x13, 0x18, 0x1C, 0x20, 0x30] {
+    // Explicit checks for multipath (0x10/0x20/0x30), spatial dust/rain (0x08/0x0C), and edge-dragging (0x02/0x03).
+    for bad in [0x02_u8, 0x03, 0x08, 0x0C, 0x10, 0x12, 0x13, 0x18, 0x1C, 0x20, 0x30] {
         assert!(!kept.contains(&bad), "tag 0x{bad:02X} must be rejected");
     }
 
@@ -2282,7 +2282,7 @@ fn livox_tag_rejects_low_reserved() {
         make_raw_pt(2.0, 0, 0x08), // low spatial confidence
         make_raw_pt(2.0, 0, 0x02), // low edge confidence
         make_raw_pt(2.0, 0, 0x00), // valid #1 (dropped by stride=2)
-        make_raw_pt(5.0, 1, 0x15), // valid #2 (kept by stride=2)
+        make_raw_pt(5.0, 1, 0x05), // valid #2 (kept by stride=2)
     ];
     let stride_cfg = LtSlamDeskewConfig {
         stride: 2,
@@ -2294,7 +2294,7 @@ fn livox_tag_rejects_low_reserved() {
     let sn = deskew::select_timed_points(&strided_raw, &stride_cfg, &mut strided_out).unwrap();
     assert_eq!(sn, 1);
     assert_eq!(strided_out[0].x, 5.0);
-    assert_eq!(strided_out[0].intensity, 0x15 as f32);
+    assert_eq!(strided_out[0].intensity, 0x05 as f32);
 }
 
 // Disabling check_livox_tag bypasses all tag and line filters.

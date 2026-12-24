@@ -1213,9 +1213,10 @@ impl TeleopAvoidPlanner {
             let dy = end_pos[1] - pos[1];
             let fwd = dx * anchor.cos() + dy * anchor.sin();
             let lat_mag = (-dx * anchor.sin() + dy * anchor.cos()).abs();
+            // Never reverse straight back at a dead end, or reverse diagonally down stairs.
             if (probe.has_layers || probe.eff_pitch.abs() > 0.08)
                 && fwd < -0.05
-                && lat_mag < 0.08
+                && (lat_mag < 0.08 || probe.eff_pitch.abs() > 0.08)
                 && !probe.anchor_clear
             {
                 if near_stationary {
@@ -1323,12 +1324,11 @@ impl TeleopAvoidPlanner {
         let aligned_with_anchor = yaw_err.abs() <= CLEAR_ALIGN_TOL_RAD;
         let on_corridor = lat_err.abs() <= CORRIDOR_REJOIN_TOL_M;
         let on_stairs = probe.eff_pitch.abs() > 0.16 || probe.detour_pitch.abs() > 0.16;
-        let stair_hold_anchor = probe.has_layers && on_stairs && !on_corridor;
-        let stair_straight_hold = stair_hold_anchor && yaw_err.abs() <= 0.16;
+        // On stairs with clear forward path, pass through operator input directly instead of
+        // pulling sideways or twisting back toward a stale pre-stair anchor.
         if clear_ok
             && clear_settled
-            && aligned_with_anchor
-            && (on_corridor || (!rejoin_clear && !stair_hold_anchor))
+            && (on_stairs || (aligned_with_anchor && (on_corridor || !rejoin_clear)))
         {
             self.clear_anchor_state();
             self.last_cmd = Some(op_cmd);
@@ -1455,23 +1455,19 @@ impl TeleopAvoidPlanner {
 
         if clear_ok
             && clear_settled
-            && (!(aligned_with_anchor || (probe.has_layers && on_stairs)) || stair_straight_hold)
-            && (on_corridor || !rejoin_clear || stair_straight_hold)
+            && !aligned_with_anchor
+            && !on_stairs
+            && (on_corridor || !rejoin_clear)
         {
             let align_slow = if on_corridor && yaw_err.abs() > 0.25 {
                 (1.0 - 1.1 * yaw_err.abs()).clamp(0.15, 1.0)
             } else {
                 yaw_err.cos().clamp(0.35, 1.0)
             };
-            let (wz_gain, wz_cap) = if stair_straight_hold {
-                (1.4, max_wz.min(0.25))
-            } else {
-                (2.4, max_wz)
-            };
             let raw_realign = LtNavTwist {
                 vx: (cmd_speed * align_slow).min(max_vx),
                 vy: 0.0,
-                wz: (wz_gain * yaw_err).clamp(-wz_cap, wz_cap),
+                wz: (2.4 * yaw_err).clamp(-max_wz, max_wz),
             };
             let realign_cmd = scene.with_predicted_grid_view(pos, yaw, geofence, false, mono_s, |view| {
                 let g = view?;
@@ -1487,7 +1483,8 @@ impl TeleopAvoidPlanner {
                     linear_decel,
                     yaw_decel,
                 )?;
-                (linear_speed(cmd) >= min_motion_speed_mps || cmd.wz.abs() >= 0.08).then(|| {
+                let allow_turn = probe.eff_pitch.abs() <= 0.08 && cmd.wz.abs() >= 0.08;
+                (linear_speed(cmd) >= min_motion_speed_mps || allow_turn).then(|| {
                     (
                         cmd,
                         build_motion_preview(
@@ -1694,12 +1691,16 @@ impl TeleopAvoidPlanner {
                                 yaw_decel,
                             ) {
                                 let look = (linear_speed(fitted) * 0.45).clamp(0.16, 0.35);
+                                let stair_blocked = probe.eff_pitch.abs() > 0.08
+                                    || (probe.has_layers
+                                        && g.rising_tread_ahead(pos, anchor, probe.eff_pitch, 0.80)
+                                            .is_some());
                                 let ok = if !scaled {
                                     true
                                 } else if linear_speed(fitted) >= safety.min_motion_speed_mps {
                                     arc_is_clear(&g, pos, yaw, probe.eff_pitch, fitted, look, support_h)
                                 } else {
-                                    fitted.wz.abs() >= 0.20
+                                    !stair_blocked && fitted.wz.abs() >= 0.20
                                 };
                                 ok.then_some(fitted)
                             } else {

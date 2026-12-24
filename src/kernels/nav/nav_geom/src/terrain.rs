@@ -878,11 +878,11 @@ impl TerrainAnalysisCore {
                 self.planar_grad_x[index] = gx;
                 self.planar_grad_y[index] = gy;
             } else {
-                self.bfs_queue.push(index);
+                // Match CMU terrain_analysis: keep quantile planar_elev with zero slope on
+                // sparse/collinear outer rings instead of wiping the cell to NaN obstacle.
+                self.planar_grad_x[index] = 0.0;
+                self.planar_grad_y[index] = 0.0;
             }
-        }
-        for &failed in &self.bfs_queue {
-            self.planar_elev[failed] = f32::NAN;
         }
         self.compute_connectivity();
     }

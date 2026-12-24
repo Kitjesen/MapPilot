@@ -59,7 +59,7 @@ def test_component_settings_reach_exploration_launch(tmp_path):
     assert float(environment["LINGTU_NAV_SMOOTHER_FEEDBACK_TIMEOUT_S"]) == 0.4
     assert float(environment["LINGTU_TELEOP_CMD_MAX_AGE_S"]) == 0.5
     assert float(environment["LINGTU_NAV_INPUT_FUTURE_TOLERANCE_S"]) == 0.07
-    assert "LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M" not in environment
+    assert environment["LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M"] == "0.06"
     assert environment["LINGTU_NAV_SCAN_MOTION_VOXEL_SIZE_M"] == "0.09"
     assert environment["LINGTU_NAV_LOCAL_PLANNER_OBSTACLE_HEIGHT_MIN_M"] == "0.1"
     assert environment["LINGTU_NAV_LOCAL_PLANNER_OBSTACLE_HEIGHT_MAX_M"] == "0.8"
@@ -70,7 +70,7 @@ def test_component_settings_reach_exploration_launch(tmp_path):
     assert scan.native_process_environment["LINGTU_NAV_SCAN_MOTION_VOXEL_SIZE_M"] == "0.09"
     assert scan.native_process_environment["LINGTU_MAPD_OCCUPANCY_RESOLUTION_M"] == "0.1"
     assert scan.native_process_environment["LINGTU_NAV_SCAN_VOXEL_RESOLUTION_M"] == "0.1"
-    assert "LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M" not in scan.native_process_environment
+    assert scan.native_process_environment["LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M"] == "0.06"
 
     for invalid_min, message in ((-0.1, "must be non-negative"), (0.9, "maximum must be at least")):
         with pytest.raises(ValueError, match=message):
@@ -129,7 +129,7 @@ def test_nav_product_compiles_native_endpoint_motion_parameters() -> None:
         "teleop_max_yaw_rate_rad_s": 1.0,
         "teleop_planner_horizon_m": 3.5,
         "teleop_planner_max_deviation_deg": 55.0,
-        "tick_hz": 100.0,
+        "tick_hz": 50.0,
         "vehicle_length_m": 0.76,
         "vehicle_width_m": 0.31,
         "sensor_offset_x_m": 0.24,
@@ -206,8 +206,8 @@ def test_go2_collision_hard_margin_reaches_native_endpoint() -> None:
 def test_go2_standing_height_reaches_native_planner() -> None:
     compiled = compile_native_nav_config("nav", _compiled_product_config("nav"))
 
-    assert compiled.environment["LINGTU_NAV_OCTO_SEARCH_RESOLUTION_M"] == "0.1"
-    assert compiled.environment["LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M"] == "0.2"
+    assert compiled.environment["LINGTU_NAV_OCTO_SEARCH_RESOLUTION_M"] == "0.4"
+    assert compiled.environment["LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M"] == "0.4"
     assert compiled.environment["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M"] == "0.35"
     assert compiled.environment["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_TOLERANCE_M"] == "0.05"
     assert compiled.environment["LINGTU_NAV_OCTO_DIRECT_SUPPORT_ONLY"] == "0"
@@ -365,12 +365,12 @@ def test_native_nav_config_accepts_scan_as_second_local_backend() -> None:
     assert compiled.native_nav["use_traversability_cost"] is False
 
 
-    with pytest.raises(ValueError, match="tick_hz must be 100"):
+    with pytest.raises(ValueError, match="tick_hz must be in"):
         compile_native_nav_config(
             "nav",
             {
                 "native_control_mode": "autonomy",
-                "native_nav": {"local_planner": "scan", "tick_hz": 20.0},
+                "native_nav": {"local_planner": "scan", "tick_hz": 0.0},
             },
         )
 
@@ -529,7 +529,7 @@ def test_bare_native_config_uses_shared_motion_defaults(mode, path_speed) -> Non
     assert float(compiled.environment["LINGTU_TELEOP_MAX_SPEED_MPS"]) == 1.0
     assert float(compiled.environment["LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS"]) == pytest.approx(path_speed)
     assert compiled.environment["LINGTU_NAV_SCAN_MOTION_VOXEL_SIZE_M"] == "0.08"
-    assert "LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M" not in compiled.environment
+    assert compiled.environment["LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M"] == "0.08"
 
 
 def test_velocity_smoother_is_left_to_the_native_endpoint() -> None:

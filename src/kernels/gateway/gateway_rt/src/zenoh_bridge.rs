@@ -2354,7 +2354,8 @@ pub fn resolve_recording_root() -> PathBuf {
 }
 
 /// Inspects the `lingtu_recorder` catalog via `lingtu_recording_core_rs`.
-/// Fails closed if any active session exists or if multiple active sessions are reported.
+/// Blocks when an active session (or multiple active sessions) is running; ignores
+/// unreadable historical manifests so a stale corrupt file cannot brick mode switches.
 pub fn check_recording_catalog_active(root: &Path) -> Option<String> {
     match inspect_recording_catalog(root, 4096, 8192) {
         Ok(snap) => snap.selected.and_then(|sel| {
@@ -2362,12 +2363,15 @@ pub fn check_recording_catalog_active(root: &Path) -> Option<String> {
         }),
         Err(err) => {
             let code = err.catalog_code().unwrap_or("recording_catalog_unreadable");
+            if code == "multiple_recordings_active" {
+                return Some(code.to_owned());
+            }
             tracing::warn!(
                 code = code,
                 message = %err.message(),
-                "recording catalog check failed closed"
+                "recording catalog unreadable; ignoring non-active historical error"
             );
-            Some(code.to_owned())
+            None
         }
     }
 }
@@ -2952,6 +2956,7 @@ fn run_subscription_loop(
         let mut local_path_emit: Option<Value> = None;
         let mut joint_state_emit: Option<(f64, Value)> = None;
         let mut wp_mission_emit: Option<Value> = None;
+        let mut wp_checkpoint_sync: Option<WaypointMissionSnapshot> = None;
         let mut hw_estop_latched = false;
 
         if has_tel_any {
@@ -3193,12 +3198,18 @@ fn run_subscription_loop(
                 if !snap.is_active() {
                     state.set_waypoint_disconnect_guard(None);
                 }
-                state.sync_waypoint_checkpoint_from_snapshot(&snap);
+                wp_checkpoint_sync = Some(snap.clone());
                 if has_event_subs {
                     wp_mission_emit = Some(snap.to_json());
                 }
                 tel.nav.waypoint_mission = Some(snap);
             }
+        }
+
+        // Sync checkpoint outside telemetry write lock to avoid RwLock self-deadlock
+        // when active_map_name_for_checkpoint() acquires telemetry.read().
+        if let Some(snap) = wp_checkpoint_sync {
+            state.sync_waypoint_checkpoint_from_snapshot(&snap);
         }
 
         if hw_estop_latched {
@@ -3213,14 +3224,6 @@ fn run_subscription_loop(
             let safety = state.safety_json();
             state.emit_event("safety", safety.clone());
             state.emit_event("estop", safety);
-            let backend = Arc::clone(&state.backend);
-            std::thread::spawn(move || {
-                let _ = backend.send_nav_simple(
-                    enums::NavigationCommandKind::ESTOP,
-                    "",
-                    "hardware_damping",
-                );
-            });
         }
         if let Some((task_id, request_id, lifecycle, reason)) = nav_task_sync {
             state.sync_nav_task_from_nav_state(&task_id, &request_id, lifecycle, &reason);
@@ -3363,10 +3366,11 @@ pub fn apply_driver_state_to_telemetry(
     now: Instant,
 ) -> bool {
     let fsm_lower = drv.fsm.trim().to_ascii_lowercase();
-    let hw_estop = drv.connected && (drv.hw_estop_active || fsm_lower == "damping");
+    let hw_estop = drv.connected && drv.hw_estop_active;
 
     tel.safety.driver_connected = drv.connected;
     tel.safety.driver_ready = drv.ready;
+    tel.safety.driver_lease_valid = drv.lease_valid;
     tel.safety.motors_enabled = drv.motors_enabled;
     tel.safety.critical_fault = drv.critical_fault;
     tel.safety.zero_output = drv.zero_output;
@@ -3409,6 +3413,16 @@ pub fn apply_driver_state_to_telemetry(
         tel.safety.estop_source = "driver_hw_estop".to_owned();
         tel.safety.zero_output = true;
         return true;
+    } else if !hw_estop
+        && drv.connected
+        && drv.motors_enabled
+        && matches!(fsm_lower.as_str(), "standing" | "walking")
+        && tel.safety.estop_latched
+        && tel.safety.estop_source == "driver_hw_estop"
+    {
+        tel.safety.estop_latched = false;
+        tel.safety.estop_reason.clear();
+        tel.safety.estop_source.clear();
     }
     false
 }

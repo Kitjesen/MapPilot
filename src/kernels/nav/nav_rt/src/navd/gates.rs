@@ -371,16 +371,14 @@ impl LocalizationGate {
         !self.seen || self.state == "TRACKING"
     }
 
-    /// DUCCT-MPPI (arXiv:2605.28330): derive conservative 1-sigma horizontal pose uncertainty (m)
-    /// from `/slam/localization_health` degradation age, IMU-bridge state, and quality score.
-    /// Returns `0.0` when SLAM health is absent or healthy `TRACKING` / `MAPPING`.
+    /// Derive conservative horizontal pose uncertainty (m) strictly while SLAM is actively
+    /// `DEGRADED`, IMU-bridging, or severely degenerate (`quality < 0.35`). Normal outdoor
+    /// `TRACKING` / `MAPPING` (`quality >= 0.35`) returns `0.0` (matching DimOS / TGS-Planner).
     pub fn pose_uncertainty_m(&self, mono_s: f64) -> f64 {
         if !self.seen {
             return 0.0;
         }
         if self.state == "DEGRADED" {
-            // `slamd` projects `localization_quality = 0.0` whenever degraded; drive the tube
-            // from map-tracking staleness age directly instead of double-counting quality.
             let age = self.map_track_age_s.unwrap_or(0.0).clamp(0.0, 35.0);
             return (0.05 + 0.004 * age).clamp(0.05, 0.20);
         }
@@ -390,20 +388,9 @@ impl LocalizationGate {
             0.0
         };
         if let Some(q) = self.quality {
-            if q.is_finite() && (mono_s - self.quality_at_s) <= 3.0 {
-                let is_mapping =
-                    self.state == "MAPPING" || self.mode.as_deref() == Some("mapping");
-                if is_mapping {
-                    // In mapping mode `quality` is LIO `effective_ratio`; only flag geometric
-                    // degeneracy (< 0.35), not normal open-space sky/far-range returns.
-                    if q < 0.35 {
-                        let q_pen = ((0.35 - q as f64) * 0.35).clamp(0.0, 0.12);
-                        u = u.max(q_pen);
-                    }
-                } else if q < 0.75 {
-                    let q_pen = ((0.75 - q as f64) * 0.24).clamp(0.0, 0.14);
-                    u = u.max(q_pen);
-                }
+            if q.is_finite() && (mono_s - self.quality_at_s) <= 3.0 && q < 0.35 {
+                let q_pen = ((0.35 - q as f64) * 0.35).clamp(0.0, 0.12);
+                u = u.max(q_pen);
             }
         }
         u.clamp(0.0, 0.20)

@@ -6,7 +6,7 @@ topics:
   - /nav/state
   - /nav/cmd_vel
 native_nav:
-  tick_hz: 100.0  # SCAN's closed-loop controller cadence.
+  tick_hz: 50.0  # Aligned with hardware driver control_rate (50 Hz); doubles per-tick CPU budget vs 100 Hz.
   publish_cmd_vel: true
   status_s: 0.2  # Keep native snapshots fresh within Gateway's 1 s status window.
   stop_confirmation_timeout_s: 4.0

@@ -1192,6 +1192,10 @@ impl RuntimeModeController {
                     } else {
                         tel.exploration.active = false;
                         tel.exploration.state = "idle".to_owned();
+                        if tel.exploration.route == "map" {
+                            tel.exploration.route = "live".to_owned();
+                            tel.exploration.map_id.clear();
+                        }
                     }
                 }
                 let payload = state.mode_status_json();
@@ -1445,6 +1449,8 @@ impl RuntimeModeController {
         let backend = Arc::clone(&state.backend);
         let product_session_id = state.product_session_id.clone();
         let skip_map_and_slam = avoid_toggle_in_place || preserve_odometry;
+        let reset_explore_route =
+            mode_name != "explore" && state.telemetry.read().exploration.route == "map";
 
         tokio::task::spawn_blocking(move || {
             let mut active_epoch: i64 = 0;
@@ -1589,6 +1595,17 @@ impl RuntimeModeController {
                         mutated_runtime,
                     ));
                 }
+            } else if reset_explore_route {
+                let _ = backend.send_explore_route(
+                    enums::ExplorationCommandKind::CONFIGURE_ROUTE,
+                    "",
+                    &product_session_id,
+                    "live",
+                    "",
+                    0,
+                    "",
+                    &reason_owned,
+                );
             }
             Ok::<(), (String, bool)>(())
         })

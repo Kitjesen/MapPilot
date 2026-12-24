@@ -38,18 +38,6 @@ const START_MARGIN_M: f64 = 0.45;
 const BLOCK_HALF_HEIGHT_M: f64 = 1.0;
 const MERGE_DISTANCE_M: f64 = 0.15;
 
-pub fn nav_state_cstr(state: i32) -> &'static [u8] {
-    match state {
-        LT_NAV_STATE_IDLE => b"Idle\0",
-        LT_NAV_STATE_PLANNING => b"Planning\0",
-        LT_NAV_STATE_CONTROLLING => b"Controlling\0",
-        LT_NAV_STATE_RECOVERING => b"Recovering\0",
-        LT_NAV_STATE_PAUSED => b"Paused\0",
-        LT_NAV_STATE_CANCELLED => b"Cancelled\0",
-        _ => b"Unknown\0",
-    }
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct LtNavFsmConfig {
@@ -265,10 +253,6 @@ impl NavFsm {
         self.state == LT_NAV_STATE_RECOVERING
     }
 
-    pub fn recovery_enabled(&self) -> bool {
-        self.config.max_recoveries > 0
-    }
-
     pub fn attempt_active(&self) -> bool {
         self.state == LT_NAV_STATE_RECOVERING
             || (self.state == LT_NAV_STATE_PLANNING
@@ -297,6 +281,9 @@ impl NavFsm {
         self.reason.clear();
         self.reason.push_str(reason);
         if prev != next && self.config.max_recoveries > 0 {
+            if self.transitions.len() >= 64 {
+                self.transitions.remove(0);
+            }
             self.transitions.push(NavTransitionLog {
                 prev_state: prev,
                 next_state: next,

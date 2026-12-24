@@ -321,9 +321,9 @@ install_gateway_sidecar_entrypoints() {
   local thunder_dir="${stage_root}/scripts/deploy/thunder"
   local systemd_dir="${LINGTU_SYSTEMD_DIR:-/etc/systemd/system}"
   local launcher
-  for launcher in run_gateway_rust.sh run_agent_sidecar.sh; do
-    if [[ -f "${thunder_dir}/${launcher}" ]]; then
-      chmod 0755 "${thunder_dir}/${launcher}"
+  for launcher in "${thunder_dir}"/*.sh; do
+    if [[ -f "${launcher}" ]]; then
+      chmod 0755 "${launcher}"
     fi
   done
   if [[ -f "${thunder_dir}/lt-agent.service" ]]; then
