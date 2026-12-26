@@ -15,7 +15,8 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lingtu_map_core_rs::pcd::validate_pcd_file;
 use serde_json::Value;
@@ -29,6 +30,10 @@ const CONTENT_EPOCH_LOCK_ID: &str = "__content_epoch__";
 const DELETED_MAPS_DIR: &str = ".deleted";
 const MAX_EXACT_JSON_INT: i64 = 9_007_199_254_740_991;
 const MAX_SMALL_TEXT_BYTES: u64 = 4 * 1024 * 1024;
+const MAP_LOCK_MAX_ATTEMPTS: usize = 5;
+const MAP_LOCK_RETRY_BACKOFF: Duration = Duration::from_millis(20);
+#[cfg(any(not(unix), test))]
+const WINDOWS_STALE_LOCK_TTL_SECS: u64 = 600;
 
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -225,32 +230,38 @@ impl MapLock {
         fs::create_dir_all(&locks_dir).ok()?;
         let lock_dir = locks_dir.join(lock_id);
 
-        for attempt in 0..2 {
+        for attempt in 0..MAP_LOCK_MAX_ATTEMPTS {
             match fs::create_dir(&lock_dir) {
-                Ok(()) => {
-                    let nonce = new_nonce();
-                    let state_path = lock_dir.join("owner.state");
-                    let content = format!(
-                        "pid={}\nnonce={nonce}\nreason={reason}\n",
-                        std::process::id()
-                    );
-                    let _ = fs::write(&state_path, content);
-                    return Some(Self {
-                        path: lock_dir,
-                        nonce,
-                    });
-                }
-                Err(_) if attempt == 0 => {
+                Ok(()) => return Some(Self::finalize(lock_dir, reason)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || lock_dir.exists() => {
                     if is_stale_lock(&lock_dir) {
                         let _ = fs::remove_dir_all(&lock_dir);
-                        continue;
+                        if fs::create_dir(&lock_dir).is_ok() {
+                            return Some(Self::finalize(lock_dir, reason));
+                        }
                     }
-                    return None;
+                    if attempt + 1 < MAP_LOCK_MAX_ATTEMPTS {
+                        thread::sleep(MAP_LOCK_RETRY_BACKOFF);
+                    }
                 }
                 Err(_) => return None,
             }
         }
         None
+    }
+
+    fn finalize(lock_dir: PathBuf, reason: &str) -> Self {
+        let nonce = new_nonce();
+        let state_path = lock_dir.join("owner.state");
+        let content = format!(
+            "pid={}\nnonce={nonce}\nreason={reason}\n",
+            std::process::id()
+        );
+        let _ = fs::write(&state_path, content);
+        Self {
+            path: lock_dir,
+            nonce,
+        }
     }
 }
 
@@ -276,26 +287,23 @@ fn new_nonce() -> String {
     format!("{nanos:016x}{:08x}{seq:08x}", std::process::id())
 }
 
+fn lock_age_secs(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 fn is_stale_lock(lock_dir: &Path) -> bool {
     let state_path = lock_dir.join("owner.state");
     let Ok(text) = fs::read_to_string(&state_path) else {
         // Recover locks poisoned by crash/ENOSPC between create_dir and writing owner.state.
-        let age_s = fs::metadata(lock_dir)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| SystemTime::now().duration_since(t).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        return age_s >= 10;
+        return lock_age_secs(lock_dir) >= 10;
     };
     let Some(pid_line) = text.lines().find(|l| l.starts_with("pid=")) else {
-        let age_s = fs::metadata(&state_path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| SystemTime::now().duration_since(t).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        return age_s >= 10;
+        return lock_age_secs(&state_path) >= 10;
     };
     let Ok(pid) = pid_line[4..].trim().parse::<u32>() else {
         return true;
@@ -303,7 +311,14 @@ fn is_stale_lock(lock_dir: &Path) -> bool {
     if pid == 0 {
         return true;
     }
-    !process_alive(pid)
+    #[cfg(unix)]
+    {
+        !process_alive(pid)
+    }
+    #[cfg(not(unix))]
+    {
+        !process_alive_with_age(pid, lock_age_secs(&state_path))
+    }
 }
 
 #[cfg(unix)]
@@ -316,11 +331,14 @@ fn process_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(unix))]
-fn process_alive(pid: u32) -> bool {
-    // On Windows without extra FFI crates, treat own PID as alive and avoid
-    // aggressively reaping unknown PIDs unless they are obviously invalid.
-    pid == std::process::id() || pid > 0
+#[cfg(any(not(unix), test))]
+fn process_alive_with_age(pid: u32, age_secs: u64) -> bool {
+    // On Windows without extra FFI crates, treat own PID as alive and recover
+    // foreign-PID locks older than the stale TTL instead of deadlocking forever.
+    if pid == std::process::id() {
+        return true;
+    }
+    age_secs <= WINDOWS_STALE_LOCK_TTL_SECS
 }
 
 pub fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
@@ -435,19 +453,53 @@ fn sync_path_best_effort(path: &Path) {
 }
 
 pub fn sync_tree(root: &Path) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            sync_tree(&path);
-        } else if path.is_file() {
-            sync_path_best_effort(&path);
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    collect_sync_targets(root, &mut files, &mut dirs);
+    if files.len() >= 2 {
+        let workers = files.len().min(8);
+        let chunk = files.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            for slice in files.chunks(chunk) {
+                s.spawn(move || {
+                    for p in slice {
+                        sync_path_best_effort(p);
+                    }
+                });
+            }
+        });
+    } else {
+        for p in &files {
+            sync_path_best_effort(p);
         }
     }
     #[cfg(unix)]
-    sync_path_best_effort(root);
+    for d in &dirs {
+        sync_path_best_effort(d);
+    }
+    #[cfg(not(unix))]
+    let _ = dirs;
+}
+
+fn collect_sync_targets(dir: &Path, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        // Skip regenerable cache directories (.chunks, .nav, .builds) so large maps
+        // do not stall commit with hundreds of unnecessary per-tile fsyncs.
+        if name == ".chunks" || name == ".nav" || name == ".builds" {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_sync_targets(&path, files, dirs);
+        } else if path.is_file() {
+            files.push(path);
+        }
+    }
+    dirs.push(dir.to_path_buf());
 }
 
 /// Hard-links a regular file on the same filesystem, falling back to a full copy across filesystems.
@@ -975,15 +1027,8 @@ impl MapStore {
                 ..Default::default()
             };
         };
-        let Some(_lock) = MapLock::try_acquire(&self.root_dir, &id, "check-map-activation") else {
-            return ValidationResult {
-                map_id: id.clone(),
-                map_found: self.root_dir.join(&id).is_dir(),
-                expected_frame_id: "map".into(),
-                blockers: vec![format!("map write in progress: {id}")],
-                ..Default::default()
-            };
-        };
+        // Read-only check: rely on atomic swap + content_epoch verification inside
+        // get_map_record instead of acquiring an exclusive write MapLock.
         self.check_map_activation_unlocked(&id, read_contents)
     }
 
@@ -1015,15 +1060,7 @@ impl MapStore {
                 ..Default::default()
             };
         };
-        let Some(_lock) = MapLock::try_acquire(&self.root_dir, &id, "validate-artifacts") else {
-            return ValidationResult {
-                map_id: id.clone(),
-                map_found: self.root_dir.join(&id).is_dir(),
-                expected_frame_id: opts.expected_frame_id.clone(),
-                blockers: vec![format!("map write in progress: {id}")],
-                ..Default::default()
-            };
-        };
+        // Read-only artifact validation must not contend with exclusive write MapLocks.
         self.validate_artifacts_unlocked(&id, opts)
     }
 
@@ -1343,5 +1380,91 @@ impl MapStore {
         }
         write_text_atomic(&dir.join(LIFECYCLE_STATE_FILENAME), "RETIRED\n")?;
         Ok(self.scan_record(&id, MapState::Retired))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lingtu_map_core_rs::common::LtMapPointXyz;
+    use lingtu_map_core_rs::pcd::write_binary_xyz_pcd_file;
+
+    fn temp_store_root(tag: &str) -> PathBuf {
+        let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu_store_test_{tag}_{}_{seq}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp store dir");
+        dir
+    }
+
+    // Read-only check_map_activation and validate_artifacts must succeed while a writer
+    // holds MapLock, without returning spurious map_write_in_progress blockers.
+    #[test]
+    fn readonly_checks_ignore_write_lock() {
+        let root = temp_store_root("readonly_checks");
+        let store = MapStore::new(&root).unwrap();
+        let map_dir = store.map_path("site_ro").unwrap();
+        fs::create_dir_all(&map_dir).unwrap();
+        write_binary_xyz_pcd_file(
+            &map_dir.join("map.pcd"),
+            &[LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 }],
+        )
+        .unwrap();
+        fs::write(map_dir.join(".content_epoch"), "7\n").unwrap();
+        fs::write(
+            map_dir.join("metadata.json"),
+            r#"{"frame_id":"map","data_source":"test","source_profile":"unit"}"#,
+        )
+        .unwrap();
+
+        let _lock = MapLock::try_acquire(&root, "site_ro", "writer").expect("acquire lock");
+        let act = store.check_map_activation("site_ro", true);
+        assert!(act.ok, "check_map_activation blocked under write lock: {:?}", act.blockers);
+        let val = store.validate_artifacts(
+            "site_ro",
+            &ValidationOptions {
+                expected_frame_id: "map".into(),
+                read_contents: true,
+                ..Default::default()
+            },
+        );
+        assert!(val.ok, "validate_artifacts blocked under write lock: {:?}", val.blockers);
+
+        drop(_lock);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Brief transient contention (< 80 ms) succeeds via bounded backoff retry inside try_acquire.
+    #[test]
+    fn map_lock_retries_transient_contention() {
+        let root = temp_store_root("lock_retry");
+        let held = MapLock::try_acquire(&root, "site_tx", "first").expect("first lock");
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            drop(held);
+        });
+        let second = MapLock::try_acquire(&root, "site_tx", "second");
+        releaser.join().unwrap();
+        assert!(second.is_some(), "expected retry to acquire lock after 30 ms release");
+        drop(second);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Windows stale lock helper keeps own PID alive, keeps fresh foreign PID alive,
+    // and expires foreign PIDs past WINDOWS_STALE_LOCK_TTL_SECS.
+    #[test]
+    fn windows_stale_pid_ttl_policy() {
+        let self_pid = std::process::id();
+        let foreign_pid = self_pid.wrapping_add(1).max(1);
+        assert!(process_alive_with_age(self_pid, WINDOWS_STALE_LOCK_TTL_SECS + 1000));
+        assert!(process_alive_with_age(foreign_pid, 0));
+        assert!(process_alive_with_age(foreign_pid, WINDOWS_STALE_LOCK_TTL_SECS));
+        assert!(!process_alive_with_age(foreign_pid, WINDOWS_STALE_LOCK_TTL_SECS + 1));
     }
 }

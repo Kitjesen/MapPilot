@@ -24,10 +24,13 @@ use lingtu_slam_core::elevator::{
 };
 use lingtu_slam_core::esekf::{
     joseph_update, pose6_finalize_cov, pose6_iter_step, quat_conj, quat_mul, quat_normalize,
-    LtSlamEskfState, POSE_DIM, STATE_DIM, STATE_P, STATE_V,
+    LtSlamEskfState, POSE_DIM, STATE_AZ, STATE_BA, STATE_BW, STATE_DIM, STATE_G, STATE_P, STATE_R,
+    STATE_V, STATE_VZ, STATE_Z,
 };
 use lingtu_slam_core::ikd_map::{IkdMap, LtSlamIkdMapConfig};
-use lingtu_slam_core::math::{add3, mat3_vec, norm3, quat_wxyz_to_rot, row_major_to_mat3, sub3};
+use lingtu_slam_core::math::{
+    add3, mat3_vec, norm3, quat_wxyz_to_rot, row_major_to_mat3, scale3, sub3, sym_eigen,
+};
 use lingtu_slam_core::voxel_map::VoxelMapConfig;
 use lingtu_slam_core::voxelizer::{
     adaptive_voxel_step, voxel_centroid_filter, LtSlamAdaptiveVoxelConfig, LtSlamScaleVoxelConfig,
@@ -40,6 +43,112 @@ use crate::types::{
 };
 
 const STOP_CHECK_ZUPT_SCANS: i32 = 3;
+const MAPPING_LOCKOUT_RECOVERY_REJECTIONS: u64 = 10;
+const DEGEN_POSE6_REL_EIGEN_THRESH: f64 = 1.0e-3;
+
+fn build_block_damping_projector(block: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let (evals, evecs) = sym_eigen::<3>(block)?;
+    let max_eval = evals[2];
+    if !max_eval.is_finite() || !(max_eval > 0.0) {
+        return None;
+    }
+    let thresh = DEGEN_POSE6_REL_EIGEN_THRESH * max_eval;
+    if evals[0] >= thresh {
+        return None;
+    }
+    let mut proj = [[0.0_f64; 3]; 3];
+    for mode in 0..3 {
+        let alpha = (evals[mode].max(0.0) / thresh).clamp(0.0, 1.0);
+        if alpha <= 0.0 {
+            continue;
+        }
+        let u = [evecs[0][mode], evecs[1][mode], evecs[2][mode]];
+        for r in 0..3 {
+            for c in 0..3 {
+                proj[r][c] += alpha * u[r] * u[c];
+            }
+        }
+    }
+    Some(proj)
+}
+
+/// Softly projects out degenerate rotation/translation directions (`lambda < 1e-3 * lambda_max`)
+/// before `pose6_iter_step` so noisy grazing returns in open outdoor scenes or featureless
+/// corridors cannot drive spurious updates along unobservable DOFs.
+fn damp_degenerate_pose6(hth_rm: &[f64; 36], htr: &[f64; 6]) -> ([f64; 36], [f64; 6]) {
+    let mut h_rr = [[0.0_f64; 3]; 3];
+    let mut h_tt = [[0.0_f64; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            h_rr[r][c] = 0.5 * (hth_rm[r * 6 + c] + hth_rm[c * 6 + r]);
+            h_tt[r][c] = 0.5 * (hth_rm[(r + 3) * 6 + (c + 3)] + hth_rm[(c + 3) * 6 + (r + 3)]);
+        }
+    }
+    let pr = build_block_damping_projector(&h_rr);
+    let pt = build_block_damping_projector(&h_tt);
+    if pr.is_none() && pt.is_none() {
+        return (*hth_rm, *htr);
+    }
+    let eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let pr = pr.unwrap_or(eye);
+    let pt = pt.unwrap_or(eye);
+    let mut p6 = [[0.0_f64; 6]; 6];
+    for r in 0..3 {
+        for c in 0..3 {
+            p6[r][c] = pr[r][c];
+            p6[r + 3][c + 3] = pt[r][c];
+        }
+    }
+    let mut ph = [[0.0_f64; 6]; 6];
+    for r in 0..6 {
+        for c in 0..6 {
+            let mut acc = 0.0;
+            for k in 0..6 {
+                acc += p6[r][k] * hth_rm[k * 6 + c];
+            }
+            ph[r][c] = acc;
+        }
+    }
+    let mut out_h = [0.0_f64; 36];
+    for r in 0..6 {
+        for c in 0..6 {
+            let mut acc = 0.0;
+            for k in 0..6 {
+                acc += ph[r][k] * p6[k][c];
+            }
+            out_h[r * 6 + c] = acc;
+        }
+    }
+    let mut out_b = [0.0_f64; 6];
+    for r in 0..6 {
+        let mut acc = 0.0;
+        for k in 0..6 {
+            acc += p6[r][k] * htr[k];
+        }
+        out_b[r] = acc;
+    }
+    (out_h, out_b)
+}
+
+fn bounded_recovery_covariance() -> [f64; STATE_DIM * STATE_DIM] {
+    let mut cov = [0.0_f64; STATE_DIM * STATE_DIM];
+    let set_block = |cov: &mut [f64; STATE_DIM * STATE_DIM], start: usize, len: usize, val: f64| {
+        for i in 0..len {
+            let idx = start + i;
+            cov[idx * STATE_DIM + idx] = val;
+        }
+    };
+    set_block(&mut cov, STATE_R, 3, 1.0e-2);
+    set_block(&mut cov, STATE_P, 3, 2.5e-1);
+    set_block(&mut cov, STATE_V, 3, 1.0e-1);
+    set_block(&mut cov, STATE_BW, 3, 1.0e-4);
+    set_block(&mut cov, STATE_BA, 3, 1.0e-2);
+    set_block(&mut cov, STATE_G, 3, 1.0e-3);
+    set_block(&mut cov, STATE_Z, 1, 1.0e-3);
+    set_block(&mut cov, STATE_VZ, 1, 1.0e-2);
+    set_block(&mut cov, STATE_AZ, 1, 1.0e-1);
+    cov
+}
 
 #[derive(Clone, Debug)]
 pub struct LtlioFrontendConfig {
@@ -273,6 +382,7 @@ pub struct LtlioFrontend {
     attempt_sequence: u64,
     consecutive_rejections: u64,
     previous_rejection_reason: String,
+    lockout_recovery_enabled: bool,
     last_insert_pos: Option<[f64; 3]>,
     last_insert_q: Option<[f64; 4]>,
     static_frame_count: usize,
@@ -291,22 +401,33 @@ pub struct LtlioFrontend {
     last_lidar_update: LtlioLidarUpdateDiagnostics,
 }
 
+fn build_voxel_map_config(cfg: &LtlioFrontendConfig) -> VoxelMapConfig {
+    let max_layer = cfg.voxel_map_max_layer.clamp(1, 5);
+    let root_voxel_size_m = if cfg.voxel_map_enabled {
+        cfg.voxel_map_root_size_m
+    } else if cfg.map_resolution.is_finite() && cfg.map_resolution > 0.0 {
+        let scale = (1usize << ((max_layer - 1) as u32)) as f64;
+        (cfg.map_resolution * scale).max(0.5)
+    } else {
+        cfg.voxel_map_root_size_m
+    };
+    VoxelMapConfig {
+        root_voxel_size_m,
+        max_layer,
+        max_points_per_cell: cfg.voxel_map_max_points_per_cell,
+        plane_fit_rmse_threshold: cfg.plane_fit_rmse_threshold,
+        hybrid_enabled: cfg.hybrid_enabled,
+        ..VoxelMapConfig::default()
+    }
+}
+
 impl LtlioFrontend {
     pub fn new(mut cfg: LtlioFrontendConfig) -> Self {
         Self::sync_elevator_flags(&mut cfg);
         let mut ikd_map = IkdMap::new(cfg.ikd_map)
             .unwrap_or_else(|| IkdMap::new(LtSlamIkdMapConfig::default()).expect("default ikd map"));
         let _ = ikd_map.init(cfg.map_resolution);
-        if cfg.voxel_map_enabled {
-            let _ = ikd_map.enable_voxel_map(VoxelMapConfig {
-                root_voxel_size_m: cfg.voxel_map_root_size_m,
-                max_layer: cfg.voxel_map_max_layer,
-                max_points_per_cell: cfg.voxel_map_max_points_per_cell,
-                plane_fit_rmse_threshold: cfg.plane_fit_rmse_threshold,
-                hybrid_enabled: cfg.hybrid_enabled,
-                ..VoxelMapConfig::default()
-            });
-        }
+        let _ = ikd_map.enable_voxel_map(build_voxel_map_config(&cfg));
         let scale_voxelizer = ScaleAwareVoxelizer::new(cfg.scale_voxel)
             .unwrap_or_else(|| ScaleAwareVoxelizer::new(LtSlamScaleVoxelConfig::default()).expect("default scale voxelizer"));
         let adaptive_voxel_size = if cfg.scan_resolution > 0.0 {
@@ -337,6 +458,7 @@ impl LtlioFrontend {
             attempt_sequence: 0,
             consecutive_rejections: 0,
             previous_rejection_reason: "none".to_owned(),
+            lockout_recovery_enabled: true,
             last_insert_pos: None,
             last_insert_q: None,
             static_frame_count: 0,
@@ -377,21 +499,16 @@ impl LtlioFrontend {
         self.t_bl = t_bl;
     }
 
+    pub fn set_lockout_recovery_enabled(&mut self, enabled: bool) {
+        self.lockout_recovery_enabled = enabled;
+    }
+
     pub fn reset(&mut self) {
         self.imu.configure(self.cfg.imu);
         self.ikd_map = IkdMap::new(self.cfg.ikd_map)
             .unwrap_or_else(|| IkdMap::new(LtSlamIkdMapConfig::default()).expect("default ikd map"));
         let _ = self.ikd_map.init(self.cfg.map_resolution);
-        if self.cfg.voxel_map_enabled {
-            let _ = self.ikd_map.enable_voxel_map(VoxelMapConfig {
-                root_voxel_size_m: self.cfg.voxel_map_root_size_m,
-                max_layer: self.cfg.voxel_map_max_layer,
-                max_points_per_cell: self.cfg.voxel_map_max_points_per_cell,
-                plane_fit_rmse_threshold: self.cfg.plane_fit_rmse_threshold,
-                hybrid_enabled: self.cfg.hybrid_enabled,
-                ..VoxelMapConfig::default()
-            });
-        }
+        let _ = self.ikd_map.enable_voxel_map(build_voxel_map_config(&self.cfg));
         self.match_cache = ScanMatchCache::new();
         let _ = self.scale_voxelizer.configure(self.cfg.scale_voxel);
         self.scale_voxelizer.reset();
@@ -607,6 +724,73 @@ impl LtlioFrontend {
         self.last_insert_q = Some(state.q_wxyz);
     }
 
+    fn is_imu_quiet_window(&self, scan_start_s: f64, scan_end_s: f64) -> bool {
+        let acc_thresh = if self.cfg.imu.static_acc_thresh > 0.0 {
+            self.cfg.imu.static_acc_thresh
+        } else {
+            self.cfg.zupt_max_acc_dev_mps2
+        };
+        let gyro_thresh = if self.cfg.imu.static_gyro_thresh > 0.0 {
+            self.cfg.imu.static_gyro_thresh
+        } else {
+            self.cfg.zupt_max_gyro_rad_s
+        };
+        let window = self.imu.entries_in_range(scan_start_s - 0.1, scan_end_s);
+        !window.is_empty()
+            && window.iter().all(|(s, raw)| {
+                let gyr_unbiased = sub3(raw.gyr, s.bw);
+                let gyr_ok = norm3(gyr_unbiased) <= gyro_thresh;
+                let acc_unbiased = sub3(raw.acc, s.ba);
+                let g_norm = norm3(s.g).max(1.0e-3);
+                let acc_dev = (norm3(acc_unbiased) - g_norm).abs();
+                gyr_ok && acc_dev <= acc_thresh
+            })
+    }
+
+    /// Bounded recovery after sustained rejections in Mapping mode when the 200 Hz IMU
+    /// proves the body is quiet/stationary: damp diverged velocity, bound exploded
+    /// covariance, and softly re-anchor the local rolling map so updates resume cleanly.
+    fn apply_quiet_lockout_recovery(
+        &mut self,
+        state_t: f64,
+        final_state: &mut LtSlamEskfState,
+        mapping_pts: &[LtSlamPoint],
+    ) {
+        let v_norm = norm3(final_state.v);
+        if !v_norm.is_finite() {
+            final_state.v = [0.0; 3];
+        } else if v_norm > 0.25 {
+            let target = (v_norm * 0.1).min(0.20);
+            final_state.v = scale3(final_state.v, target / v_norm);
+        }
+        let (fin, pos_d, trace) = cov_checks(&final_state.cov);
+        if !fin
+            || !pos_d
+            || (self.cfg.max_pos_cov_trace > 0.0 && trace > 0.5 * self.cfg.max_pos_cov_trace)
+        {
+            final_state.cov = bounded_recovery_covariance();
+        }
+        let mut h = [0.0_f64; 3 * STATE_DIM];
+        h[STATE_V] = 1.0;
+        h[STATE_DIM + STATE_V + 1] = 1.0;
+        h[2 * STATE_DIM + STATE_V + 2] = 1.0;
+        let r_vec = [-final_state.v[0], -final_state.v[1], -final_state.v[2]];
+        let sigma_v = self.cfg.zupt_vel_sigma_mps.max(0.05);
+        let var = sigma_v * sigma_v;
+        let r_cov = [var, 0.0, 0.0, 0.0, var, 0.0, 0.0, 0.0, var];
+        let _ = joseph_update(final_state, 3, &h, &r_vec, &r_cov);
+        let _ = self.imu.set_state_at_t(state_t, *final_state, false);
+
+        let reanchor_window = self.cfg.init_lidar_accum_frames.clamp(2, 5) as u64;
+        let offset = (self.consecutive_rejections - MAPPING_LOCKOUT_RECOVERY_REJECTIONS)
+            % MAPPING_LOCKOUT_RECOVERY_REJECTIONS;
+        if offset < reanchor_window && mapping_pts.len() >= self.cfg.min_effective_points {
+            self.last_insert_pos = None;
+            self.last_insert_q = None;
+            self.insert_into_map(mapping_pts, final_state);
+        }
+    }
+
     fn observe_ground_zupt(
         &mut self,
         scan_start_s: f64,
@@ -635,11 +819,6 @@ impl LtlioFrontend {
         self.last_scan_q = Some(state.q_wxyz);
         self.last_scan_end_s = Some(scan_end_s);
 
-        let acc_thresh = if self.cfg.imu.static_acc_thresh > 0.0 {
-            self.cfg.imu.static_acc_thresh
-        } else {
-            self.cfg.zupt_max_acc_dev_mps2
-        };
         let gyro_thresh = if self.cfg.imu.static_gyro_thresh > 0.0 {
             self.cfg.imu.static_gyro_thresh
         } else {
@@ -650,17 +829,7 @@ impl LtlioFrontend {
         let vel_ok = norm3(state.v) <= (3.0 * self.cfg.zupt_vel_sigma_mps).max(0.25);
         let disp_limit = (self.cfg.zupt_vel_sigma_mps * dt_scan).max(self.cfg.zupt_max_disp_m);
         let ang_limit = (gyro_thresh * dt_scan).max(0.005);
-
-        let window = self.imu.entries_in_range(scan_start_s - 0.1, scan_end_s);
-        let imu_quiet = !window.is_empty()
-            && window.iter().all(|(s, raw)| {
-                let gyr_unbiased = sub3(raw.gyr, s.bw);
-                let gyr_ok = norm3(gyr_unbiased) <= gyro_thresh;
-                let acc_unbiased = sub3(raw.acc, s.ba);
-                let g_norm = norm3(s.g).max(1.0e-3);
-                let acc_dev = (norm3(acc_unbiased) - g_norm).abs();
-                gyr_ok && acc_dev <= acc_thresh
-            });
+        let imu_quiet = self.is_imu_quiet_window(scan_start_s, scan_end_s);
 
         if vel_ok && disp <= disp_limit && ang_disp <= ang_limit && imu_quiet {
             self.static_frame_count += 1;
@@ -958,8 +1127,8 @@ impl LtlioFrontend {
             let mut last_k_x = [0.0_f64; STATE_DIM * POSE_DIM];
             let mut last_iter_p = s_next.cov;
             let mut last_full_p = s_next.cov;
-            let mut converge_count = 0usize;
             let mut ran_any_step = false;
+            converged = false;
 
             if self.match_cache.prepare(&est_pts, &ext).is_err()
                 || self
@@ -997,11 +1166,12 @@ impl LtlioFrontend {
                     }
 
                     let step_res = if self.cfg.use_pose6_update {
+                        let (damped_hth, damped_htr) = damp_degenerate_pose6(&eval.hth_rm, &eval.htr);
                         pose6_iter_step(
                             &prior,
                             &mut s_next,
-                            &eval.hth_rm,
-                            &eval.htr,
+                            &damped_hth,
+                            &damped_htr,
                             self.cfg.lidar_prior_scale,
                             &mut last_update_x,
                             &mut last_k_x,
@@ -1026,20 +1196,15 @@ impl LtlioFrontend {
                     let max_pose_delta = last_update_x[..POSE_DIM]
                         .iter()
                         .fold(0.0_f64, |acc, v| acc.max(v.abs()));
+                    // Accept IESKF convergence as soon as max pose step < converge_eps
+                    // (aligned with FAST-LIO2 use-ikfom.hpp).
                     if max_pose_delta < self.cfg.converge_eps {
-                        converge_count += 1;
-                        if converge_count > 1 || max_iters == 1 {
-                            converged = true;
-                            break;
-                        }
-                        match_params.kd_research_en = 1;
-                        converged = false;
-                    } else {
-                        converge_count = 0;
-                        converged = false;
-                        match_params.kd_research_en =
-                            u8::from(self.cfg.ieskf_rematch_every_iter || iter + 2 >= max_iters);
+                        converged = true;
+                        break;
                     }
+                    converged = false;
+                    match_params.kd_research_en =
+                        u8::from(self.cfg.ieskf_rematch_every_iter || iter + 2 >= max_iters);
                 }
             }
 
@@ -1122,6 +1287,13 @@ impl LtlioFrontend {
                 update_accepted = false;
                 final_state = prior;
                 self.consecutive_rejections += 1;
+                if self.lockout_recovery_enabled
+                    && self.consecutive_rejections >= MAPPING_LOCKOUT_RECOVERY_REJECTIONS
+                    && final_state.in_elevator == 0
+                    && self.is_imu_quiet_window(scan_start_s, scan_end_s)
+                {
+                    self.apply_quiet_lockout_recovery(state_t, &mut final_state, mapping_pts);
+                }
                 diag.accepted = false;
                 diag.rejection_reason = reason.to_owned();
                 diag.consecutive_rejections = self.consecutive_rejections;
@@ -1226,5 +1398,195 @@ impl LtlioFrontend {
             elevator: self.last_elevator.clone(),
             map_point_count: self.ikd_map.valid_num(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::PointXyzit;
+
+    // Well-conditioned 6-DoF HTH is untouched; Z-only open-plaza HTH damps degenerate X/Y noise.
+    #[test]
+    fn degenerate_pose6_damping() {
+        let mut healthy_h = [0.0_f64; 36];
+        for i in 0..6 {
+            healthy_h[i * 6 + i] = 100.0;
+        }
+        let b = [1.0, -2.0, 3.0, 4.0, -5.0, 6.0];
+        let (h_out, b_out) = damp_degenerate_pose6(&healthy_h, &b);
+        assert_eq!(h_out, healthy_h);
+        assert_eq!(b_out, b);
+
+        // Open plaza: strong Z plane (1000) and roll/pitch (500), tiny noisy grazing X (0.1), 0 Y/yaw.
+        let mut degen_h = [0.0_f64; 36];
+        degen_h[0] = 500.0;
+        degen_h[7] = 500.0;
+        degen_h[14] = 0.0; // unobservable yaw
+        degen_h[21] = 0.1; // weak grazing X (< 1e-3 * 1000)
+        degen_h[28] = 0.0; // unobservable Y
+        degen_h[35] = 1000.0; // strong ground Z
+        let degen_b = [2.0, -3.0, 5.0, 8.0, 7.0, 9.0];
+        let (dh, db) = damp_degenerate_pose6(&degen_h, &degen_b);
+        assert!((db[0] - 2.0).abs() < 1e-12);
+        assert!((db[1] + 3.0).abs() < 1e-12);
+        assert!(db[2].abs() < 1e-12, "unobservable yaw must be zeroed");
+        assert!((db[3] - 0.8).abs() < 1e-12, "weak X damped 10x: {}", db[3]);
+        assert!(db[4].abs() < 1e-12, "unobservable Y must be zeroed");
+        assert!((db[5] - 9.0).abs() < 1e-12, "observable Z must stay exact");
+        assert!((dh[35] - 1000.0).abs() < 1e-12);
+        assert!(dh[21] < 0.01);
+    }
+
+    fn room_frame(stamp_s: f64) -> LidarFrame {
+        let mut points = Vec::new();
+        for ix in -4..=4 {
+            for iy in -4..=4 {
+                points.push(PointXyzit {
+                    x: ix as f32 * 0.6,
+                    y: iy as f32 * 0.6,
+                    z: 0.0,
+                    intensity: 10.0,
+                    offset_time_ns: 0,
+                    line: 0,
+                    tag: 0,
+                });
+            }
+        }
+        for iz in 1..=4 {
+            for k in -4..=4 {
+                points.push(PointXyzit {
+                    x: 2.5,
+                    y: k as f32 * 0.5,
+                    z: iz as f32 * 0.5,
+                    intensity: 10.0,
+                    offset_time_ns: 0,
+                    line: 0,
+                    tag: 0,
+                });
+                points.push(PointXyzit {
+                    x: k as f32 * 0.5,
+                    y: 2.5,
+                    z: iz as f32 * 0.5,
+                    intensity: 10.0,
+                    offset_time_ns: 0,
+                    line: 0,
+                    tag: 0,
+                });
+            }
+        }
+        LidarFrame {
+            stamp_s,
+            frame_id: "lidar".to_owned(),
+            points,
+        }
+    }
+
+    // Sustained Mapping rejections with diverged velocity & escaped map recover cleanly when IMU is quiet.
+    #[test]
+    fn mapping_lockout_recovery() {
+        let mut cfg = LtlioFrontendConfig::default();
+        cfg.imu.imu_init_samples = 5;
+        cfg.init_lidar_accum_frames = 2;
+        cfg.check_livox_tag = false;
+        cfg.skip_first = false;
+        cfg.use_deskew = false;
+        cfg.max_update_velocity_mps = 5.0;
+        let mut fe = LtlioFrontend::new(cfg);
+
+        let mut t = 1.0_f64;
+        for _ in 0..10 {
+            let _ = fe.feed_imu(&ImuSample {
+                stamp_s: t,
+                az: 9.80665,
+                ..Default::default()
+            });
+            t += 0.01;
+        }
+        assert!(fe.is_imu_initialized());
+
+        for _ in 0..3 {
+            let out = fe.process_scan(&room_frame(t - 0.005)).unwrap();
+            assert!(out.update_accepted);
+            for _ in 0..10 {
+                let _ = fe.feed_imu(&ImuSample {
+                    stamp_s: t,
+                    az: 9.80665,
+                    ..Default::default()
+                });
+                t += 0.01;
+            }
+        }
+        assert!(fe.is_map_ready());
+
+        // Inject diverged state far from the initial map with runaway velocity (12 m/s).
+        let mut diverged = fe.latest_state().unwrap();
+        diverged.p = [30.0, 30.0, 0.0];
+        diverged.v = [12.0, 0.0, 0.0];
+        let latest_t = fe.imu_process().latest_time().unwrap();
+        assert!(fe.imu.set_state_at_t(latest_t, diverged, false));
+
+        // Feed quiet stationary IMU + room scans: first 10 reject, 10th triggers bounded recovery,
+        // and the next scan accepts cleanly with near-zero velocity.
+        let mut recovered = false;
+        for _ in 0..14 {
+            for _ in 0..10 {
+                let _ = fe.feed_imu(&ImuSample {
+                    stamp_s: t,
+                    az: 9.80665,
+                    ..Default::default()
+                });
+                t += 0.01;
+            }
+            let out = fe.process_scan(&room_frame(t - 0.005)).unwrap();
+            if out.update_accepted {
+                recovered = true;
+                assert!(norm3(out.state.v) < 0.5, "velocity stayed diverged: {:?}", out.state.v);
+                break;
+            }
+        }
+        assert!(recovered, "frontend stayed permanently locked out in Mapping mode");
+    }
+
+    // Stationary scan on an existing room map converges on the first < converge_eps step.
+    #[test]
+    fn ieskf_single_step_convergence() {
+        let mut cfg = LtlioFrontendConfig::default();
+        cfg.imu.imu_init_samples = 5;
+        cfg.init_lidar_accum_frames = 2;
+        cfg.check_livox_tag = false;
+        cfg.skip_first = false;
+        cfg.use_deskew = false;
+        let mut fe = LtlioFrontend::new(cfg);
+
+        let mut t = 1.0_f64;
+        for _ in 0..10 {
+            let _ = fe.feed_imu(&ImuSample {
+                stamp_s: t,
+                az: 9.80665,
+                ..Default::default()
+            });
+            t += 0.01;
+        }
+        assert!(fe.is_imu_initialized());
+
+        for _ in 0..2 {
+            let out = fe.process_scan(&room_frame(t - 0.005)).unwrap();
+            assert!(out.update_accepted);
+            for _ in 0..10 {
+                let _ = fe.feed_imu(&ImuSample {
+                    stamp_s: t,
+                    az: 9.80665,
+                    ..Default::default()
+                });
+                t += 0.01;
+            }
+        }
+        assert!(fe.is_map_ready());
+
+        let out = fe.process_scan(&room_frame(t - 0.005)).unwrap();
+        assert!(out.update_accepted);
+        assert!(out.converged, "expected convergence on single < converge_eps step");
+        assert_eq!(out.iter_num, 1, "should break immediately once max_pose_delta < converge_eps");
     }
 }

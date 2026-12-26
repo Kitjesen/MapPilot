@@ -548,7 +548,7 @@ elevator_entry:
         );
         assert_eq!(
             go2_cfg.get("imu_init_num").and_then(YamlValue::as_i64),
-            Some(400)
+            Some(100)
         );
         assert_eq!(
             go2_cfg

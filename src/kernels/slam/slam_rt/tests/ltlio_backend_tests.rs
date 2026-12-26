@@ -22,9 +22,6 @@ use lingtu_slam_rt::map_icp::{MapIcp, MapIcpConfig};
 use lingtu_slam_rt::mode_switch::{execute_slam_mode_command, SlamModeRuntimeState};
 use lingtu_slam_rt::native_relocalizer::{GlobalLocalizationResult, GlobalLocalizer};
 use lingtu_slam_rt::relocalization_gate::RelocalizationGateConfig;
-use lingtu_slam_rt::semantic_map_client::{
-    write_semantic_map_binary_atomic, SemanticMapBinaryChunk, SEMANTIC_MAP_ARTIFACT_FILENAME,
-};
 use lingtu_slam_rt::types::{
     ImuSample, LidarFrame, PointXyzit, Pose3d, RelocalizationSearch, SlamBackend, SlamConfig,
     SlamMode, SlamState,
@@ -991,53 +988,7 @@ fn occluded_seed_passes_verification() {
 }
 
 #[test]
-fn semantic_map_icp_and_profiles() {
-    // 1) SemanticMapClient -> MapIcp loading & generation tracking.
-    let dir = temp_dir("lingtu-sem-icp");
-    let sem_path = dir.join(SEMANTIC_MAP_ARTIFACT_FILENAME);
-    let mut chunk = SemanticMapBinaryChunk {
-        generation: 42,
-        voxel_size_m: 0.2,
-        frame_id: "map".to_owned(),
-        taxonomy: "lingtu-room".to_owned(),
-        taxonomy_version: 1,
-        ..SemanticMapBinaryChunk::default()
-    };
-    let world_pts = build_synthetic_room_world();
-    for (idx, p) in world_pts.iter().take(400).enumerate() {
-        chunk.index_x.push(idx as i32);
-        chunk.index_y.push(0);
-        chunk.index_z.push(0);
-        chunk.center_x_m.push(p[0] as f32);
-        chunk.center_y_m.push(p[1] as f32);
-        chunk.center_z_m.push(p[2] as f32);
-        chunk.occupancy_probability.push(0.9);
-        chunk.hit_count.push(3);
-        chunk.miss_count.push(0);
-        chunk.point_count.push(3);
-        chunk.mean_x_m.push(p[0] as f32);
-        chunk.mean_y_m.push(p[1] as f32);
-        chunk.mean_z_m.push(p[2] as f32);
-        chunk.covariance_xx.push(0.0);
-        chunk.covariance_xy.push(0.0);
-        chunk.covariance_xz.push(0.0);
-        chunk.covariance_yy.push(0.0);
-        chunk.covariance_yz.push(0.0);
-        chunk.covariance_zz.push(0.0);
-        chunk.dominant_label.push(1);
-        chunk.semantic_confidence.push(0.85);
-    }
-    write_semantic_map_binary_atomic(&sem_path, &chunk).expect("write semantic_map.bin");
-
-    let icp = MapIcp::new(MapIcpConfig::default());
-    let (gen, snap) = icp.load_semantic_map(&sem_path).expect("load semantic map");
-    assert_eq!(gen, 1);
-    assert_eq!(snap.generation, 42);
-    assert_eq!(icp.semantic_generation(), 42);
-    assert!(icp.has_map());
-    assert_eq!(icp.metadata().point_count, 400);
-
-    // 2) Load real repository YAML profiles directly via `LtlioBackend::configure`.
+fn real_repository_slam_profiles_configure() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(4)
@@ -1055,8 +1006,6 @@ fn semantic_map_icp_and_profiles() {
         assert!(st.ok, "profile configure failed for {rel}: {}", st.message);
         assert_eq!(backend.state(), SlamState::Initializing);
     }
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 // Thunder V4 upside-down 45 deg pitched MID-360 must output a level anchored body pose

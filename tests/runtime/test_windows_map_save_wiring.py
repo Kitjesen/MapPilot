@@ -1,7 +1,11 @@
 """Offline map-save process wiring; no Product or map identity is fabricated."""
 
+from pathlib import Path
+
 from lingtu.assembly.graph import load_runtime_graph, resolve_processes
 from lingtu.assembly.graph.processes import ProcessArtifact
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_windows_mapd_exposes_existing_query_endpoint():
@@ -17,19 +21,25 @@ def test_resolved_map_command_keeps_query_without_inheriting_shell_pgo(monkeypat
     monkeypatch.setenv("LINGTU_PGO_BIN", "unrelated-shell-pgo.exe")
     selected, _, _, _ = resolve_processes("map", "sim", env_config={"backend": "mujoco"})
     command = next(p.command for p in selected if p.name == "map_runtime")
-    assert dict(command.env).get("LINGTU_PGO_BIN") != "unrelated-shell-pgo.exe"
+    assert "LINGTU_PGO_BIN" not in dict(command.env)
     assert "--disable-query" not in command.argv
 
 
-def test_windows_map_save_uses_declared_current_optimizer(monkeypatch):
+def test_windows_map_save_uses_in_process_optimizer(monkeypatch):
     monkeypatch.setattr("lingtu.assembly.graph.processes._host_process_platform", lambda: "windows")
     monkeypatch.setattr(ProcessArtifact, "from_repository_path", classmethod(lambda cls, root, path: cls(str(path))))
     selected, _, _, _ = resolve_processes("map", "sim", env_config={"backend": "mujoco"})
     command = next(p.command for p in selected if p.name == "map_runtime")
-    expected = "build/map_optimization/Release/lt_pgo.exe"
-    assert dict(command.env)["LINGTU_PGO_BIN"] == expected
-    assert expected in {artifact.path for artifact in command.dependencies}
-    assert "PATH" not in dict(command.env)
+    env = dict(command.env)
+    assert env == {"LINGTU_DDS_DOMAIN_ID": "17"}
+    assert command.dependencies == ()
+    assert "PATH" not in env
+
+    maps_rt_cargo = (ROOT / "src/kernels/maps/maps_rt/Cargo.toml").read_text(encoding="utf-8")
+    save_coord = (ROOT / "src/kernels/maps/maps_rt/src/save_coord.rs").read_text(encoding="utf-8")
+    assert "lingtu_map_opt_core" in maps_rt_cargo
+    assert "lingtu_map_opt_core::pipeline" in save_coord
+    assert "LINGTU_PGO_BIN" not in save_coord
 
 
 def test_linux_map_command_is_unchanged():

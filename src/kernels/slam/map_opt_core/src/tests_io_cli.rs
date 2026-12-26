@@ -1,10 +1,8 @@
-use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::cli::{run_loop_cli, run_pgo_cli};
 use crate::cloud_io::{
     read_point_cloud, read_poses, sorted_point_cloud_files, write_pcd_binary, Keyframe,
 };
@@ -273,27 +271,10 @@ fn test_map_helpers_manifest_and_constraints_roundtrip() {
 }
 
 #[test]
-fn test_pgo_and_loop_cli_help_auto_and_shadow_report() {
-    let dir = temp_test_dir("cli-e2e");
+fn test_pgo_and_loop_pipeline() {
+    let dir = temp_test_dir("pipeline-e2e");
 
-    // --help exits 0 for both CLIs.
-    let mut pgo_help = Vec::new();
-    assert_eq!(run_pgo_cli(&[OsString::from("--help")], &mut pgo_help), 0);
-    let pgo_help_str = String::from_utf8(pgo_help).unwrap();
-    assert!(pgo_help_str.contains("usage: lt_pgo"));
-
-    let mut loop_help = Vec::new();
-    let mut loop_err = Vec::new();
-    assert_eq!(
-        run_loop_cli(&[OsString::from("--help")], &mut loop_help, &mut loop_err),
-        0
-    );
-    assert!(String::from_utf8(loop_help)
-        .unwrap()
-        .contains("usage: lt_loop_verify"));
-    assert!(loop_err.is_empty());
-
-    // Build closed-trajectory fixture and run assembly + lt_pgo + lt_loop_verify.
+    // Build closed-trajectory fixture and run constraint assembly + PGO + loop verification.
     let map_dir = dir.join("closed-map");
     let count = write_closed_map(&map_dir, true);
 
@@ -305,52 +286,22 @@ fn test_pgo_and_loop_cli_help_auto_and_shadow_report() {
     assert_eq!(assembly.sequential_count, count - 1);
     assert!(assembly.loop_count >= 1);
 
-    // Run lt_pgo --auto-constraints.
+    // Run in-process PGO with assembled constraints.
     let out_dir = dir.join("optimized-out");
-    let mut pgo_stdout = Vec::new();
-    let rc = run_pgo_cli(
-        &[
-            OsString::from("--map"),
-            map_dir.as_os_str().to_os_string(),
-            OsString::from("--out"),
-            out_dir.as_os_str().to_os_string(),
-            OsString::from("--auto-constraints"),
-        ],
-        &mut pgo_stdout,
+    let opt_res = pgo(&files(&map_dir, Some(&out_dir)), assembly.constraints);
+    assert!(
+        opt_res.ok && opt_res.changed && opt_res.code == "optimized",
+        "pgo failed: {} {}",
+        opt_res.code,
+        opt_res.message
     );
-    let pgo_json = String::from_utf8(pgo_stdout).unwrap();
-    assert_eq!(rc, 0, "lt_pgo failed: {pgo_json}");
-    assert!(pgo_json.contains("\"ok\":true"));
-    assert!(pgo_json.contains("\"performed\":true"));
-    assert!(pgo_json.contains("\"code\":\"optimized\""));
     assert!(out_dir.join("map_optimization.json").is_file());
     assert!(out_dir.join("map.pcd").is_file());
     assert!(out_dir.join("poses.txt").is_file());
     assert!(!out_dir.join("pose_graph.constraints").exists());
 
-    // Run lt_loop_verify in shadow mode.
+    // Direct library loop verification + atomic report write and overwrite refusal.
     let report_path = dir.join("loop-audit.json");
-    let mut loop_stdout = Vec::new();
-    let mut loop_stderr = Vec::new();
-    let lrc = run_loop_cli(
-        &[
-            OsString::from("--map"),
-            map_dir.as_os_str().to_os_string(),
-            OsString::from("--report"),
-            report_path.as_os_str().to_os_string(),
-        ],
-        &mut loop_stdout,
-        &mut loop_stderr,
-    );
-    let loop_json = String::from_utf8(loop_stdout).unwrap();
-    assert_eq!(lrc, 0, "lt_loop_verify failed: {loop_json}");
-    assert!(loop_json.contains("\"ok\":true"));
-    assert!(loop_json.contains("\"mode\":\"shadow\""));
-    assert!(report_path.is_file());
-    let report_body = fs::read_to_string(&report_path).unwrap();
-    assert!(report_body.contains("\"schema_version\":\"lingtu.loop_constraints.v4\""));
-
-    // Direct library loop verification + atomic report refusal to overwrite existing file.
     let kfs: Vec<Keyframe> = read_poses(&map_dir.join("poses.txt")).unwrap();
     let loop_res = generate_loop_constraints_for_map(
         &files(&map_dir, None),
@@ -358,6 +309,10 @@ fn test_pgo_and_loop_cli_help_auto_and_shadow_report() {
         &LtMapOptLoopOptions::default(),
     );
     assert!(loop_res.ok);
+    write_loop_constraints_report(&report_path, &loop_res).unwrap();
+    assert!(report_path.is_file());
+    let report_body = fs::read_to_string(&report_path).unwrap();
+    assert!(report_body.contains("\"schema_version\":\"lingtu.loop_constraints.v4\""));
     assert!(write_loop_constraints_report(&report_path, &loop_res).is_err());
 
     // Direct library pgo skip on empty constraints.

@@ -10,6 +10,7 @@
 //! and supports deterministic binary serialization and JSON preview output.
 
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 use lingtu_map_io::common::{
     fast_map_with_capacity, fast_set_with_capacity, format_f64_json, json_escape_into,
@@ -471,12 +472,326 @@ struct ObservedBand {
     cells: Vec<(i32, i32)>,
 }
 
+impl ObservedBand {
+    #[inline]
+    fn push(&mut self, x: i32, y: i32) {
+        if self.cells.is_empty() {
+            self.min_x = x;
+            self.max_x = x;
+            self.min_y = y;
+            self.max_y = y;
+        } else {
+            if x < self.min_x { self.min_x = x; }
+            if x > self.max_x { self.max_x = x; }
+            if y < self.min_y { self.min_y = y; }
+            if y > self.max_y { self.max_y = y; }
+        }
+        self.cells.push((x, y));
+    }
+
+    fn new(z: i32) -> Self {
+        Self {
+            z,
+            min_x: i32::MAX,
+            max_x: i32::MIN,
+            min_y: i32::MAX,
+            max_y: i32::MIN,
+            cells: Vec::new(),
+        }
+    }
+}
+
+fn merge_band_maps(maps: Vec<FastHashMap<i32, ObservedBand>>) -> Vec<ObservedBand> {
+    let mut totals: FastHashMap<i32, usize> = fast_map_with_capacity(64);
+    for m in &maps {
+        for (&z, b) in m {
+            *totals.entry(z).or_insert(0) += b.cells.len();
+        }
+    }
+    let mut merged: FastHashMap<i32, ObservedBand> = fast_map_with_capacity(totals.len());
+    for (z, cap) in totals {
+        let mut b = ObservedBand::new(z);
+        b.cells.reserve(cap);
+        merged.insert(z, b);
+    }
+    for m in maps {
+        for (z, b) in m {
+            if b.cells.is_empty() {
+                continue;
+            }
+            let dst = merged.get_mut(&z).unwrap();
+            if b.min_x < dst.min_x { dst.min_x = b.min_x; }
+            if b.max_x > dst.max_x { dst.max_x = b.max_x; }
+            if b.min_y < dst.min_y { dst.min_y = b.min_y; }
+            if b.max_y > dst.max_y { dst.max_y = b.max_y; }
+            dst.cells.extend_from_slice(&b.cells);
+        }
+    }
+    let mut bands: Vec<ObservedBand> = merged
+        .into_values()
+        .filter(|b| !b.cells.is_empty())
+        .collect();
+    bands.sort_unstable_by_key(|b| b.z);
+    bands
+}
+
+const TILE_EMPTY: u32 = u32::MAX;
+const CELL_EMPTY: u8 = 0;
+const CELL_OCC: u8 = 1;
+const CELL_CUR: u8 = 2;
+const CELL_DONE: u8 = 3;
+const CELL_REJ: u8 = 4;
+// Cap dense tile directory to 1 MiB per worker; wider outlier-stretched slices fall back to a map.
+const SPARSE_DIR_MAX_SLOTS: usize = 262_144;
+
+// 2-level sparse 16x16 tiled slice grid: keeps active BFS states in a compact
+// 256-byte/tile SoA pool and switches to a sparse tile directory when outliers widen XY bounds.
+struct SparseSliceGrid {
+    dir: Vec<u32>,
+    dir_map: FastHashMap<u64, u32>,
+    used_slots: Vec<usize>,
+    used_tiles: usize,
+    use_map: bool,
+    states: Vec<[u8; 256]>,
+    dz: Vec<[i8; 256]>,
+    pz: Vec<[i32; 256]>,
+    t_cols: usize,
+    use_compact_dz: bool,
+}
+
+impl SparseSliceGrid {
+    fn new(use_compact_dz: bool) -> Self {
+        Self {
+            dir: Vec::new(),
+            dir_map: FastHashMap::default(),
+            used_slots: Vec::new(),
+            used_tiles: 0,
+            use_map: false,
+            states: Vec::new(),
+            dz: Vec::new(),
+            pz: Vec::new(),
+            t_cols: 0,
+            use_compact_dz,
+        }
+    }
+
+    #[inline(always)]
+    fn tile_key(tx: usize, ty: usize) -> u64 {
+        ((ty as u64) << 32) | (tx as u64)
+    }
+
+    fn reset(&mut self, t_cols: usize, t_rows: usize) -> MapResult<()> {
+        if self.use_map {
+            self.dir_map.clear();
+            if self.dir_map.capacity() > 65_536 {
+                self.dir_map.shrink_to(4096);
+            }
+        } else {
+            for &slot in &self.used_slots {
+                self.dir[slot] = TILE_EMPTY;
+            }
+            self.used_slots.clear();
+        }
+        self.used_tiles = 0;
+        match t_cols.checked_mul(t_rows) {
+            Some(dir_size) if dir_size <= SPARSE_DIR_MAX_SLOTS => {
+                self.use_map = false;
+                if self.dir.len() < dir_size {
+                    self.dir.resize(dir_size, TILE_EMPTY);
+                }
+            }
+            _ => {
+                self.use_map = true;
+            }
+        }
+        self.t_cols = t_cols;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn lookup_tile(&self, tx: usize, ty: usize) -> u32 {
+        if self.use_map {
+            self.dir_map
+                .get(&Self::tile_key(tx, ty))
+                .copied()
+                .unwrap_or(TILE_EMPTY)
+        } else {
+            self.dir[ty * self.t_cols + tx]
+        }
+    }
+
+    #[inline]
+    fn get_or_alloc_tile(&mut self, tx: usize, ty: usize) -> usize {
+        if self.use_map {
+            let key = Self::tile_key(tx, ty);
+            if let Some(&tid) = self.dir_map.get(&key) {
+                return tid as usize;
+            }
+            let new_tid = self.used_tiles;
+            self.used_tiles += 1;
+            self.dir_map.insert(key, new_tid as u32);
+            self.init_tile_slot(new_tid);
+            new_tid
+        } else {
+            let d_idx = ty * self.t_cols + tx;
+            let tid = self.dir[d_idx];
+            if tid != TILE_EMPTY {
+                return tid as usize;
+            }
+            let new_tid = self.used_tiles;
+            self.used_tiles += 1;
+            self.dir[d_idx] = new_tid as u32;
+            self.used_slots.push(d_idx);
+            self.init_tile_slot(new_tid);
+            new_tid
+        }
+    }
+
+    #[inline]
+    fn init_tile_slot(&mut self, new_tid: usize) {
+        if new_tid == self.states.len() {
+            self.states.push([CELL_EMPTY; 256]);
+            if self.use_compact_dz {
+                self.dz.push([0i8; 256]);
+            } else {
+                self.pz.push([0i32; 256]);
+            }
+        } else {
+            self.states[new_tid].fill(CELL_EMPTY);
+        }
+    }
+
+    #[inline(always)]
+    fn state_at(&self, x: usize, y: usize) -> u8 {
+        let tid = self.lookup_tile(x >> 4, y >> 4);
+        if tid == TILE_EMPTY {
+            CELL_EMPTY
+        } else {
+            self.states[tid as usize][((y & 15) << 4) | (x & 15)]
+        }
+    }
+
+    #[inline(always)]
+    fn set_state(&mut self, x: usize, y: usize, st: u8) {
+        let tid = self.get_or_alloc_tile(x >> 4, y >> 4);
+        self.states[tid][((y & 15) << 4) | (x & 15)] = st;
+    }
+
+    #[inline(always)]
+    fn set_state_existing(&mut self, x: usize, y: usize, st: u8) {
+        let tid = self.lookup_tile(x >> 4, y >> 4) as usize;
+        self.states[tid][((y & 15) << 4) | (x & 15)] = st;
+    }
+
+    #[inline(always)]
+    fn set_occupied(&mut self, x: usize, y: usize, pz: i32, z: i32) {
+        let tid = self.get_or_alloc_tile(x >> 4, y >> 4);
+        let local = ((y & 15) << 4) | (x & 15);
+        if self.use_compact_dz {
+            let dz = (pz - z) as i8;
+            if self.states[tid][local] != CELL_OCC {
+                self.states[tid][local] = CELL_OCC;
+                self.dz[tid][local] = dz;
+            } else if (dz as i32).abs() < (self.dz[tid][local] as i32).abs() {
+                self.dz[tid][local] = dz;
+            }
+        } else {
+            let abs_dz = (pz as i64 - z as i64).abs();
+            if self.states[tid][local] != CELL_OCC {
+                self.states[tid][local] = CELL_OCC;
+                self.pz[tid][local] = pz;
+            } else if abs_dz < (self.pz[tid][local] as i64 - z as i64).abs() {
+                self.pz[tid][local] = pz;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn pz_at(&self, x: usize, y: usize, z: i32) -> i32 {
+        let tid = self.lookup_tile(x >> 4, y >> 4) as usize;
+        let local = ((y & 15) << 4) | (x & 15);
+        if self.use_compact_dz {
+            z + self.dz[tid][local] as i32
+        } else {
+            self.pz[tid][local]
+        }
+    }
+}
+
+fn build_blocks(occupied: &ColumnStore) -> FastHashMap<u64, Vec<OccupiedLevel>> {
+    let mut blocks: FastHashMap<u64, Vec<OccupiedLevel>> =
+        fast_map_with_capacity((occupied.column_count() / 32).max(16));
+    let mut last_bkey: Option<u64> = None;
+    let mut cached_block: Vec<OccupiedLevel> = Vec::new();
+    for (x, y, column) in occupied.iter() {
+        let bkey = pack_xy(block_coord(x), block_coord(y));
+        if last_bkey != Some(bkey) {
+            if let Some(prev) = last_bkey {
+                blocks
+                    .entry(prev)
+                    .or_default()
+                    .extend_from_slice(&cached_block);
+                cached_block.clear();
+            }
+            last_bkey = Some(bkey);
+        }
+        let bit = (((y & 7) << 3) | (x & 7)) as u32;
+        let xy_mask = 1u64 << bit;
+        for &z in column {
+            cached_block.push(OccupiedLevel { z, xy: xy_mask });
+        }
+    }
+    if let Some(prev) = last_bkey {
+        if !cached_block.is_empty() {
+            blocks
+                .entry(prev)
+                .or_default()
+                .extend_from_slice(&cached_block);
+        }
+    }
+    for levels in blocks.values_mut() {
+        levels.sort_unstable_by_key(|l| l.z);
+        let mut size = 0usize;
+        for i in 0..levels.len() {
+            let level = levels[i];
+            if size > 0 && levels[size - 1].z == level.z {
+                levels[size - 1].xy |= level.xy;
+            } else {
+                levels[size] = level;
+                size += 1;
+            }
+        }
+        levels.truncate(size);
+    }
+    blocks
+}
+
+#[inline]
+fn clearance_voxels(headroom: f64, resolution: f64) -> i64 {
+    let clearance_f = (headroom / resolution).ceil();
+    if clearance_f >= i32::MAX as f64 {
+        i32::MAX as i64
+    } else {
+        clearance_f as i64
+    }
+}
+
+#[inline]
+fn hole_max_cells(options: &LtMapSurfaceBuildOptions) -> usize {
+    if options.radius <= 0.0 || options.max_hole_area_m2 <= 0.0 {
+        return 0;
+    }
+    (options.max_hole_area_m2 / (options.resolution * options.resolution) + 1e-7)
+        .floor()
+        .max(0.0) as usize
+}
+
 /// Immutable observed occupancy and inferred hole-completed surface support.
 #[derive(Clone, Debug)]
 pub struct SurfaceIndex {
     occupied: ColumnStore,
     inferred: ColumnStore,
-    blocks: FastHashMap<u64, Vec<OccupiedLevel>>,
+    blocks: OnceLock<FastHashMap<u64, Vec<OccupiedLevel>>>,
     observed_surfaces: usize,
     inferred_surfaces: usize,
     resolution: f64,
@@ -506,6 +821,30 @@ fn validate_build_options(options: &LtMapSurfaceBuildOptions) -> MapResult<()> {
     Ok(())
 }
 
+const PACK_BIAS: i64 = 1 << 20;
+const PACK_LIMIT: i64 = 1 << 21;
+const PACK_MASK: u64 = (1 << 21) - 1;
+
+#[inline(always)]
+fn try_pack_xyz(x: i32, y: i32, z: i32) -> Option<u64> {
+    let bx = (x as i64).wrapping_add(PACK_BIAS);
+    let by = (y as i64).wrapping_add(PACK_BIAS);
+    let bz = (z as i64).wrapping_add(PACK_BIAS);
+    if (bx | by | bz) >= 0 && bx < PACK_LIMIT && by < PACK_LIMIT && bz < PACK_LIMIT {
+        Some(((bx as u64) << 42) | ((by as u64) << 21) | (bz as u64))
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn unpack_xyz(key: u64) -> (i32, i32, i32) {
+    let x = (((key >> 42) & PACK_MASK) as i64 - PACK_BIAS) as i32;
+    let y = (((key >> 21) & PACK_MASK) as i64 - PACK_BIAS) as i32;
+    let z = ((key & PACK_MASK) as i64 - PACK_BIAS) as i32;
+    (x, y, z)
+}
+
 impl SurfaceIndex {
     /// Build a `SurfaceIndex` directly from a 3D point cloud (zero-OctoMap path).
     pub fn build_from_points(
@@ -515,7 +854,212 @@ impl SurfaceIndex {
         validate_build_options(options)?;
         let inv = 1.0 / options.resolution;
 
-        // Small direct-mapped voxel dedup cache removes spatial repeats before hashing.
+        if points.len() >= 65_536 {
+            let workers = std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .clamp(2, 8);
+            let chunk_len = points.len().div_ceil(workers);
+            // Parallel packed-u64 voxel dedup into `workers` XY-sharded buckets (preserving
+            // strict `(x, y, z)` ordering within each shard after sort) eliminates single-
+            // threaded 1.5M-point HashMap inserts and `ColumnStore::from_entries` remapping.
+            let sample_step = (points.len() / 2048).max(1);
+            let mut samples: Vec<u64> = Vec::with_capacity(2048);
+            let mut si = 0usize;
+            while si < points.len() && samples.len() < 2048 {
+                let pt = points[si];
+                let (px, py, pz) = (pt.x as f64, pt.y as f64, pt.z as f64);
+                if px.is_finite() && py.is_finite() && pz.is_finite() {
+                    let (fx, fy, fz) = ((px * inv).floor(), (py * inv).floor(), (pz * inv).floor());
+                    if (COORD_MIN_F64..=COORD_LIMIT_F64).contains(&fx)
+                        && (COORD_MIN_F64..=COORD_LIMIT_F64).contains(&fy)
+                        && (COORD_MIN_F64..=COORD_LIMIT_F64).contains(&fz)
+                    {
+                        if let Some(k) = try_pack_xyz(fx as i32, fy as i32, fz as i32) {
+                            samples.push(k & !PACK_MASK);
+                        }
+                    }
+                }
+                si += sample_step;
+            }
+            samples.sort_unstable();
+            let mut pivots: Vec<u64> = Vec::with_capacity(workers - 1);
+            if !samples.is_empty() {
+                for p in 1..workers {
+                    let piv = samples[p * samples.len() / workers];
+                    if pivots.last() != Some(&piv) {
+                        pivots.push(piv);
+                    }
+                }
+            }
+            let num_shards = pivots.len() + 1;
+            let pivots_ref = pivots.as_slice();
+            let per_worker: Vec<(Vec<Vec<u64>>, Vec<(i32, i32, i32)>)> = std::thread::scope(|s| {
+                let handles: Vec<_> = points
+                    .chunks(chunk_len)
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            const CACHE_LEN: usize = 2048;
+                            let mut cache = [(0u64, false); CACHE_LEN];
+                            let mut buckets: Vec<Vec<u64>> = (0..num_shards)
+                                .map(|_| Vec::with_capacity(chunk.len() / (num_shards * 2) + 32))
+                                .collect();
+                            let mut overflow = Vec::new();
+                            for pt in chunk {
+                                let (px, py, pz) = (pt.x as f64, pt.y as f64, pt.z as f64);
+                                if !px.is_finite() || !py.is_finite() || !pz.is_finite() {
+                                    continue;
+                                }
+                                let fx = (px * inv).floor();
+                                let fy = (py * inv).floor();
+                                let fz = (pz * inv).floor();
+                                if !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&fx)
+                                    || !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&fy)
+                                    || !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&fz)
+                                {
+                                    continue;
+                                }
+                                let (x, y, z) = (fx as i32, fy as i32, fz as i32);
+                                if let Some(key) = try_pack_xyz(x, y, z) {
+                                    let slot = &mut cache
+                                        [((key.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 53) as usize];
+                                    if slot.1 && slot.0 == key {
+                                        continue;
+                                    }
+                                    *slot = (key, true);
+                                    let xy_hi = key & !PACK_MASK;
+                                    let shard = pivots_ref.partition_point(|&piv| piv <= xy_hi);
+                                    buckets[shard].push(key);
+                                } else {
+                                    overflow.push((x, y, z));
+                                }
+                            }
+                            (buckets, overflow)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+
+            let mut shard_inputs: Vec<Vec<u64>> = (0..num_shards).map(|_| Vec::new()).collect();
+            let mut all_overflow: Vec<(i32, i32, i32)> = Vec::new();
+            for (mut buckets, ov) in per_worker {
+                for (si, b) in buckets.drain(..).enumerate() {
+                    shard_inputs[si].extend_from_slice(&b);
+                }
+                all_overflow.extend_from_slice(&ov);
+            }
+
+            if all_overflow.is_empty() {
+                let clearance = clearance_voxels(options.headroom, options.resolution);
+                let collect_bands = hole_max_cells(options) > 0;
+                // Sort, dedup, unpack columns, and extract per-Z observed surfaces in parallel
+                // across disjoint XY shards while each shard stays hot in cache.
+                let shard_outputs: Vec<(
+                    Vec<(i32, i32)>,
+                    Vec<u32>,
+                    Vec<i32>,
+                    FastHashMap<i32, ObservedBand>,
+                    usize,
+                )> = std::thread::scope(|s| {
+                    let handles: Vec<_> = shard_inputs
+                        .into_iter()
+                        .map(|mut buf| {
+                            s.spawn(move || {
+                                buf.sort_unstable();
+                                buf.dedup();
+                                let est_cols = (buf.len() / 2).max(16);
+                                let mut s_coords = Vec::with_capacity(est_cols);
+                                let mut s_lens = Vec::with_capacity(est_cols);
+                                let mut s_z = Vec::with_capacity(buf.len());
+                                let mut s_bands: FastHashMap<i32, ObservedBand> = if collect_bands {
+                                    fast_map_with_capacity(64)
+                                } else {
+                                    FastHashMap::default()
+                                };
+                                let mut s_obs = 0usize;
+                                let mut i = 0usize;
+                                while i < buf.len() {
+                                    let xy_hi = buf[i] & !PACK_MASK;
+                                    let (x, y, _) = unpack_xyz(buf[i]);
+                                    let start = s_z.len();
+                                    while i < buf.len() && (buf[i] & !PACK_MASK) == xy_hi {
+                                        let z = ((buf[i] & PACK_MASK) as i64 - PACK_BIAS) as i32;
+                                        s_z.push(z);
+                                        i += 1;
+                                    }
+                                    let col = &s_z[start..];
+                                    for ci in 0..col.len() {
+                                        let z = col[ci];
+                                        if ci + 1 == col.len()
+                                            || (col[ci + 1] as i64 - z as i64) > clearance
+                                        {
+                                            if collect_bands {
+                                                s_bands
+                                                    .entry(z)
+                                                    .or_insert_with(|| ObservedBand::new(z))
+                                                    .push(x, y);
+                                            }
+                                            s_obs += 1;
+                                        }
+                                    }
+                                    s_coords.push((x, y));
+                                    s_lens.push(col.len() as u32);
+                                }
+                                (s_coords, s_lens, s_z, s_bands, s_obs)
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                let total_z: usize = shard_outputs.iter().map(|o| o.2.len()).sum();
+                if total_z > u32::MAX as usize {
+                    return Err(MapError::overflow("surface column storage exceeds u32"));
+                }
+                let total_cols: usize = shard_outputs.iter().map(|o| o.0.len()).sum();
+                let mut coords: Vec<(i32, i32)> = Vec::with_capacity(total_cols);
+                let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(total_cols);
+                let mut z_values: Vec<i32> = Vec::with_capacity(total_z);
+                let mut band_maps = Vec::with_capacity(shard_outputs.len());
+                let mut observed_surfaces = 0usize;
+                for (s_coords, s_lens, s_z, s_bands, s_obs) in shard_outputs {
+                    let mut z_cursor = z_values.len() as u32;
+                    coords.extend_from_slice(&s_coords);
+                    for len in s_lens {
+                        ranges.push((z_cursor, len));
+                        z_cursor += len;
+                    }
+                    z_values.extend_from_slice(&s_z);
+                    if collect_bands {
+                        band_maps.push(s_bands);
+                    }
+                    observed_surfaces += s_obs;
+                }
+                let mut index: FastHashMap<u64, u32> = fast_map_with_capacity(coords.len());
+                for (cid, &(x, y)) in coords.iter().enumerate() {
+                    index.insert(pack_xy(x, y), cid as u32);
+                }
+                let occupied = ColumnStore {
+                    index,
+                    coords,
+                    ranges,
+                    z_values,
+                };
+                let bands = if collect_bands {
+                    merge_band_maps(band_maps)
+                } else {
+                    Vec::new()
+                };
+                return Self::finish_build_from_bands(
+                    occupied,
+                    bands,
+                    observed_surfaces,
+                    &[],
+                    options,
+                );
+            }
+        }
+
+        // Small-cloud or extreme-coordinate fallback.
         const CACHE_LEN: usize = 4096;
         let mut cache = vec![(0u64, 0i32, false); CACHE_LEN];
         let est_cols = (points.len() / 16).clamp(64, 1 << 18);
@@ -571,149 +1115,124 @@ impl SurfaceIndex {
         Self::build_from_occupied(occupied, &[], options)
     }
 
-    /// Build a `SurfaceIndex` from occupied voxel spans and optional known-free spans.
-    pub fn build_from_voxels(
-        occupied_spans: &[LtMapSurfaceVoxelSpan],
-        free_spans: &[LtMapSurfaceVoxelSpan],
-        options: &LtMapSurfaceBuildOptions,
-    ) -> MapResult<Self> {
-        validate_build_options(options)?;
-        for b in occupied_spans {
-            if b.span <= 0 {
-                return Err(MapError::invalid_arg("occupied voxel span must be positive"));
-            }
-            let _ = b
-                .x0
-                .checked_add(b.span)
-                .ok_or_else(|| MapError::overflow("occupied span x overflow"))?;
-            let _ = b
-                .y0
-                .checked_add(b.span)
-                .ok_or_else(|| MapError::overflow("occupied span y overflow"))?;
-            let _ = b
-                .z0
-                .checked_add(b.span)
-                .ok_or_else(|| MapError::overflow("occupied span z overflow"))?;
-        }
-        for b in free_spans {
-            if b.span <= 0 {
-                return Err(MapError::invalid_arg("free voxel span must be positive"));
-            }
-            let _ = b
-                .x0
-                .checked_add(b.span)
-                .ok_or_else(|| MapError::overflow("free span x overflow"))?;
-            let _ = b
-                .y0
-                .checked_add(b.span)
-                .ok_or_else(|| MapError::overflow("free span y overflow"))?;
-            let _ = b
-                .z0
-                .checked_add(b.span)
-                .ok_or_else(|| MapError::overflow("free span z overflow"))?;
-        }
-
-        let est_cols = occupied_spans.len().clamp(64, 1 << 18);
-        let mut col_map: FastHashMap<u64, u32> = fast_map_with_capacity(est_cols);
-        let mut col_coords: Vec<(i32, i32)> = Vec::with_capacity(est_cols);
-        let mut col_counts: Vec<u32> = Vec::with_capacity(est_cols);
-        let mut entries: Vec<(u32, i32)> = Vec::with_capacity(occupied_spans.len());
-
-        for b in occupied_spans {
-            if b.span == 1 {
-                let xy = pack_xy(b.x0, b.y0);
-                let col_id = match col_map.get(&xy) {
-                    Some(&id) => id,
-                    None => {
-                        let id = col_coords.len() as u32;
-                        col_map.insert(xy, id);
-                        col_coords.push((b.x0, b.y0));
-                        col_counts.push(0);
-                        id
-                    }
-                };
-                col_counts[col_id as usize] += 1;
-                entries.push((col_id, b.z0));
-            } else {
-                for x in b.x0..(b.x0 + b.span) {
-                    for y in b.y0..(b.y0 + b.span) {
-                        let xy = pack_xy(x, y);
-                        let col_id = match col_map.get(&xy) {
-                            Some(&id) => id,
-                            None => {
-                                let id = col_coords.len() as u32;
-                                col_map.insert(xy, id);
-                                col_coords.push((x, y));
-                                col_counts.push(0);
-                                id
-                            }
-                        };
-                        col_counts[col_id as usize] += b.span as u32;
-                        for z in b.z0..(b.z0 + b.span) {
-                            entries.push((col_id, z));
-                        }
-                    }
-                }
-            }
-        }
-
-        let occupied = ColumnStore::from_entries(col_map, col_coords, &col_counts, &entries)?;
-        Self::build_from_occupied(occupied, free_spans, options)
-    }
-
     fn build_from_occupied(
         occupied: ColumnStore,
         free_spans: &[LtMapSurfaceVoxelSpan],
         options: &LtMapSurfaceBuildOptions,
     ) -> MapResult<Self> {
-        let resolution = options.resolution;
-        let clearance_f = (options.headroom / resolution).ceil();
-        let clearance = if clearance_f >= i32::MAX as f64 {
-            i32::MAX as i64
+        let clearance = clearance_voxels(options.headroom, options.resolution);
+        let collect_bands = hole_max_cells(options) > 0;
+        let num_cols = occupied.column_count();
+
+        let (bands, observed_surfaces) = if num_cols >= 16_384 {
+            let workers = std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .clamp(2, 8);
+            let chunk_len = num_cols.div_ceil(workers);
+            let coords_ref = occupied.coords.as_slice();
+            let ranges_ref = occupied.ranges.as_slice();
+            let z_ref = occupied.z_values.as_slice();
+            let parts: Vec<(FastHashMap<i32, ObservedBand>, usize)> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..num_cols)
+                    .step_by(chunk_len)
+                    .map(|start| {
+                        let end = (start + chunk_len).min(num_cols);
+                        s.spawn(move || {
+                            let mut map: FastHashMap<i32, ObservedBand> = if collect_bands {
+                                fast_map_with_capacity(64)
+                            } else {
+                                FastHashMap::default()
+                            };
+                            let mut obs = 0usize;
+                            for ci in start..end {
+                                let (x, y) = coords_ref[ci];
+                                let (off, len) = ranges_ref[ci];
+                                let col = &z_ref[off as usize..off as usize + len as usize];
+                                for i in 0..col.len() {
+                                    let z = col[i];
+                                    if i + 1 == col.len()
+                                        || (col[i + 1] as i64 - z as i64) > clearance
+                                    {
+                                        if collect_bands {
+                                            map.entry(z)
+                                                .or_insert_with(|| ObservedBand::new(z))
+                                                .push(x, y);
+                                        }
+                                        obs += 1;
+                                    }
+                                }
+                            }
+                            (map, obs)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut total_obs = 0usize;
+            let mut maps = Vec::with_capacity(parts.len());
+            for (m, obs) in parts {
+                total_obs += obs;
+                if collect_bands {
+                    maps.push(m);
+                }
+            }
+            let bands = if collect_bands {
+                merge_band_maps(maps)
+            } else {
+                Vec::new()
+            };
+            (bands, total_obs)
         } else {
-            clearance_f as i64
+            let mut map: FastHashMap<i32, ObservedBand> = if collect_bands {
+                fast_map_with_capacity(64)
+            } else {
+                FastHashMap::default()
+            };
+            let mut obs = 0usize;
+            for (x, y, column) in occupied.iter() {
+                for i in 0..column.len() {
+                    let z = column[i];
+                    if i + 1 == column.len() || (column[i + 1] as i64 - z as i64) > clearance {
+                        if collect_bands {
+                            map.entry(z)
+                                .or_insert_with(|| ObservedBand::new(z))
+                                .push(x, y);
+                        }
+                        obs += 1;
+                    }
+                }
+            }
+            let bands = if collect_bands {
+                let mut v: Vec<ObservedBand> = map
+                    .into_values()
+                    .filter(|b| !b.cells.is_empty())
+                    .collect();
+                v.sort_unstable_by_key(|b| b.z);
+                v
+            } else {
+                Vec::new()
+            };
+            (bands, obs)
         };
 
-        let mut blocks: FastHashMap<u64, Vec<OccupiedLevel>> =
-            fast_map_with_capacity((occupied.column_count() / 32).max(16));
-        let mut observed_by_z: FastHashMap<i32, Vec<(i32, i32)>> = fast_map_with_capacity(64);
-        let mut observed_surfaces = 0usize;
+        Self::finish_build_from_bands(occupied, bands, observed_surfaces, free_spans, options)
+    }
 
-        for (x, y, column) in occupied.iter() {
-            let bx = block_coord(x);
-            let by = block_coord(y);
-            let bit = (((y & 7) << 3) | (x & 7)) as u32;
-            let xy_mask = 1u64 << bit;
-            let block_levels = blocks.entry(pack_xy(bx, by)).or_default();
-            for i in 0..column.len() {
-                let z = column[i];
-                block_levels.push(OccupiedLevel { z, xy: xy_mask });
-                if i + 1 == column.len() || (column[i + 1] as i64 - z as i64) > clearance {
-                    observed_by_z.entry(z).or_default().push((x, y));
-                    observed_surfaces += 1;
-                }
-            }
-        }
-
-        for levels in blocks.values_mut() {
-            levels.sort_unstable_by_key(|l| l.z);
-            let mut size = 0usize;
-            for i in 0..levels.len() {
-                let level = levels[i];
-                if size > 0 && levels[size - 1].z == level.z {
-                    levels[size - 1].xy |= level.xy;
-                } else {
-                    levels[size] = level;
-                    size += 1;
-                }
-            }
-            levels.truncate(size);
-        }
+    fn finish_build_from_bands(
+        occupied: ColumnStore,
+        bands: Vec<ObservedBand>,
+        observed_surfaces: usize,
+        free_spans: &[LtMapSurfaceVoxelSpan],
+        options: &LtMapSurfaceBuildOptions,
+    ) -> MapResult<Self> {
+        let resolution = options.resolution;
+        let clearance = clearance_voxels(options.headroom, resolution);
+        let max_cells = hole_max_cells(options);
 
         let mut index = Self {
             occupied,
             inferred: ColumnStore::default(),
-            blocks,
+            blocks: OnceLock::new(),
             observed_surfaces,
             inferred_surfaces: 0,
             resolution,
@@ -722,53 +1241,20 @@ impl SurfaceIndex {
             free_rejected: 0,
         };
 
-        if options.radius <= 0.0 || options.max_hole_area_m2 <= 0.0 || observed_by_z.is_empty() {
+        if max_cells == 0 || bands.is_empty() {
             return Ok(index);
         }
 
-        let max_cells = (options.max_hole_area_m2 / (resolution * resolution) + 1e-7)
-            .floor()
-            .max(0.0) as usize;
-        if max_cells == 0 {
-            return Ok(index);
-        }
-
-        let mut bands: Vec<ObservedBand> = Vec::with_capacity(observed_by_z.len());
         let mut global_min_x = i32::MAX;
         let mut global_max_x = i32::MIN;
         let mut global_min_y = i32::MAX;
         let mut global_max_y = i32::MIN;
-        for (bz, cells) in observed_by_z {
-            if cells.is_empty() {
-                continue;
-            }
-            let mut min_x = cells[0].0;
-            let mut max_x = min_x;
-            let mut min_y = cells[0].1;
-            let mut max_y = min_y;
-            for &(cx, cy) in &cells[1..] {
-                if cx < min_x { min_x = cx; }
-                if cx > max_x { max_x = cx; }
-                if cy < min_y { min_y = cy; }
-                if cy > max_y { max_y = cy; }
-            }
-            if min_x < global_min_x { global_min_x = min_x; }
-            if max_x > global_max_x { global_max_x = max_x; }
-            if min_y < global_min_y { global_min_y = min_y; }
-            if max_y > global_max_y { global_max_y = max_y; }
-            bands.push(ObservedBand {
-                z: bz,
-                min_x,
-                max_x,
-                min_y,
-                max_y,
-                cells,
-            });
+        for b in &bands {
+            if b.min_x < global_min_x { global_min_x = b.min_x; }
+            if b.max_x > global_max_x { global_max_x = b.max_x; }
+            if b.min_y < global_min_y { global_min_y = b.min_y; }
+            if b.max_y > global_max_y { global_max_y = b.max_y; }
         }
-        if bands.is_empty() {
-            return Ok(index);
-        }
-        bands.sort_unstable_by_key(|b| b.z);
 
         let z_first = bands.first().unwrap().z;
         let z_last = bands.last().unwrap().z;
@@ -789,6 +1275,7 @@ impl SurfaceIndex {
         let band = ((options.radius * options.max_slope / resolution).ceil() as i64)
             .saturating_add(1);
         let max_span = 2.0 * options.radius + 1e-7;
+        let use_compact_dz = band <= 127;
 
         // Merge active [z - band, z + band] intervals clamped to observed Z range.
         let mut active_intervals: Vec<(i32, i32)> = Vec::with_capacity(bands.len());
@@ -806,24 +1293,9 @@ impl SurfaceIndex {
             active_intervals.push((lo_z, hi_z));
         }
 
-        let mut grid_val: Vec<i32> = Vec::new();
-        // Combined generation state: `slice_occ = 2*g` means observed in slice `g`,
-        // `slice_vis = 2*g + 1` means visited empty cell in slice `g`.
-        let mut cell_state: Vec<u32> = Vec::new();
-        let mut rim_gen: Vec<u32> = Vec::new();
-        let mut slice_occ: u32 = 0;
-        let mut hole_gen: u32 = 0;
-
-        let mut hole: Vec<[i32; 2]> = Vec::new();
-        let mut rim: Vec<[i32; 2]> = Vec::new();
-        let mut boundary: Vec<BoundaryPoint> = Vec::new();
-        let mut edt_scratch = EdtScratch::default();
-
-        let mut inf_map: FastHashMap<u64, u32> = fast_map_with_capacity(64);
-        let mut inf_coords: Vec<(i32, i32)> = Vec::new();
-        let mut inf_counts: Vec<u32> = Vec::new();
-        let mut inf_entries: Vec<(u32, i32)> = Vec::new();
-
+        // Collect all active Z slices upfront so hole-closing can execute in parallel
+        // across slices without scanning empty exterior grid cells or draining exterior voids.
+        let mut z_slices: Vec<(i32, usize, usize)> = Vec::new();
         let mut lo = 0usize;
         let mut hi = 0usize;
         for (interval_start, interval_end) in active_intervals {
@@ -840,7 +1312,6 @@ impl SurfaceIndex {
                 if lo >= hi {
                     continue;
                 }
-
                 let min_sz = bands[lo].z;
                 let max_sz = bands[hi - 1].z;
                 if min_sz == max_sz && z != min_sz {
@@ -849,7 +1320,27 @@ impl SurfaceIndex {
                 if (z as i64) < (min_sz as i64) - 1 || (z as i64) > (max_sz as i64) + 1 {
                     continue;
                 }
+                z_slices.push((z, lo, hi));
+            }
+        }
 
+        let process_slice_batch = |batch: &[(i32, usize, usize)],
+                                   bands: &[ObservedBand],
+                                   index: &SurfaceIndex,
+                                   free_evidence: Option<&FreeEvidence>|
+         -> MapResult<(Vec<(i32, i32, i32)>, usize, usize, usize)> {
+            let mut grid = SparseSliceGrid::new(use_compact_dz);
+            let mut hole: Vec<[i32; 2]> = Vec::new();
+            let mut rim: Vec<[i32; 2]> = Vec::new();
+            let mut boundary: Vec<BoundaryPoint> = Vec::new();
+            let mut edt_scratch = EdtScratch::default();
+
+            let mut local_inf: Vec<(i32, i32, i32)> = Vec::new();
+            let mut local_bounded = 0usize;
+            let mut local_filled = 0usize;
+            let mut local_free_rej = 0usize;
+
+            for &(z, lo, hi) in batch {
                 let mut min_x = bands[lo].min_x;
                 let mut max_x = bands[lo].max_x;
                 let mut min_y = bands[lo].min_y;
@@ -866,58 +1357,43 @@ impl SurfaceIndex {
                 max_y += 1;
                 let cols = (max_x as i64 - min_x as i64 + 1) as usize;
                 let rows = (max_y as i64 - min_y as i64 + 1) as usize;
-                let grid_size = cols
-                    .checked_mul(rows)
-                    .ok_or_else(|| MapError::overflow("surface slice grid size overflow"))?;
-
-                if grid_val.len() < grid_size {
-                    grid_val.resize(grid_size, 0);
-                    cell_state.resize(grid_size, 0);
-                    rim_gen.resize(grid_size, 0);
-                }
-                if slice_occ >= u32::MAX - 2 {
-                    cell_state.fill(0);
-                    slice_occ = 2;
-                } else {
-                    slice_occ += 2;
-                }
-                let slice_vis = slice_occ + 1;
+                grid.reset(cols.div_ceil(16), rows.div_ceil(16))?;
 
                 for b in &bands[lo..hi] {
                     let pz = b.z;
-                    let abs_dz = (pz as i64 - z as i64).abs();
                     for &(px, py) in &b.cells {
-                        let idx = (py - min_y) as usize * cols + (px - min_x) as usize;
-                        if cell_state[idx] != slice_occ {
-                            cell_state[idx] = slice_occ;
-                            grid_val[idx] = pz;
-                        } else if abs_dz < (grid_val[idx] as i64 - z as i64).abs() {
-                            grid_val[idx] = pz;
-                        }
+                        grid.set_occupied(
+                            (px as i64 - min_x as i64) as usize,
+                            (py as i64 - min_y as i64) as usize,
+                            pz,
+                            z,
+                        );
                     }
                 }
 
-                for sy in 0..rows {
-                    let row_base = sy * cols;
-                    for sx in 0..cols {
-                        let start_idx = row_base + sx;
-                        if cell_state[start_idx] >= slice_occ {
+                // Every bounded hole's lexicographically first cell `(sx, sy)` has both
+                // `(sx - 1, sy)` and `(sx, sy - 1)` occupied; seeding directly from occupied
+                // cells skips scanning empty exterior regions completely.
+                for b in &bands[lo..hi] {
+                    for &(px, py) in &b.cells {
+                        let sx = (px as i64 - min_x as i64) as usize + 1;
+                        let sy = (py as i64 - min_y as i64) as usize;
+                        if sx + 1 >= cols || sy == 0 || sy + 1 >= rows {
                             continue;
                         }
+                        if grid.state_at(sx, sy) != CELL_EMPTY
+                            || grid.state_at(sx, sy - 1) != CELL_OCC
+                        {
+                            continue;
+                        }
+
                         hole.clear();
                         rim.clear();
                         hole.push([sx as i32, sy as i32]);
-                        cell_state[start_idx] = slice_vis;
+                        grid.set_state(sx, sy, CELL_CUR);
 
-                        hole_gen = hole_gen.wrapping_add(1);
-                        if hole_gen == 0 {
-                            rim_gen.fill(0);
-                            hole_gen = 1;
-                        }
-
-                        let mut outside =
-                            sx == 0 || sy == 0 || sx + 1 == cols || sy + 1 == rows;
-                        let mut reject = outside || hole.len() > max_cells;
+                        let mut outside = false;
+                        let mut reject = hole.len() > max_cells;
                         let mut low_x = sx as i32;
                         let mut high_x = sx as i32;
                         let mut low_y = sy as i32;
@@ -942,69 +1418,40 @@ impl SurfaceIndex {
                                 || (high_y - low_y + 1) as f64 * resolution > max_span
                             {
                                 reject = true;
+                                break;
                             }
                             let neighbors = [
-                                (cx.wrapping_sub(1), cy, cx > 0),
-                                (cx + 1, cy, cx + 1 < cols),
-                                (cx, cy.wrapping_sub(1), cy > 0),
-                                (cx, cy + 1, cy + 1 < rows),
+                                (cx - 1, cy),
+                                (cx + 1, cy),
+                                (cx, cy - 1),
+                                (cx, cy + 1),
                             ];
-                            for (nx, ny, in_bounds) in neighbors {
-                                if !in_bounds {
-                                    continue;
-                                }
-                                let ni = ny * cols + nx;
-                                let st = cell_state[ni];
-                                if st == slice_occ {
-                                    if !reject && rim_gen[ni] != hole_gen {
-                                        rim_gen[ni] = hole_gen;
-                                        rim.push([nx as i32, ny as i32]);
-                                    }
-                                } else if st < slice_occ {
-                                    cell_state[ni] = slice_vis;
+                            for (nx, ny) in neighbors {
+                                let st = grid.state_at(nx, ny);
+                                if st == CELL_OCC {
+                                    rim.push([nx as i32, ny as i32]);
+                                } else if st == CELL_REJ {
+                                    reject = true;
+                                    break;
+                                } else if st == CELL_EMPTY {
+                                    grid.set_state(nx, ny, CELL_CUR);
                                     hole.push([nx as i32, ny as i32]);
                                 }
                             }
                         }
 
-                        // Drain rejected/exterior component so it is marked visited in this slice.
                         if reject {
-                            while next < hole.len() {
-                                let [cx_i, cy_i] = hole[next];
-                                next += 1;
-                                let cx = cx_i as usize;
-                                let cy = cy_i as usize;
-                                let row_off = cy * cols;
-                                if cx > 0 {
-                                    let ni = row_off + cx - 1;
-                                    if cell_state[ni] < slice_occ {
-                                        cell_state[ni] = slice_vis;
-                                        hole.push([(cx - 1) as i32, cy_i]);
-                                    }
-                                }
-                                if cx + 1 < cols {
-                                    let ni = row_off + cx + 1;
-                                    if cell_state[ni] < slice_occ {
-                                        cell_state[ni] = slice_vis;
-                                        hole.push([(cx + 1) as i32, cy_i]);
-                                    }
-                                }
-                                if cy > 0 {
-                                    let ni = row_off - cols + cx;
-                                    if cell_state[ni] < slice_occ {
-                                        cell_state[ni] = slice_vis;
-                                        hole.push([cx_i, (cy - 1) as i32]);
-                                    }
-                                }
-                                if cy + 1 < rows {
-                                    let ni = row_off + cols + cx;
-                                    if cell_state[ni] < slice_occ {
-                                        cell_state[ni] = slice_vis;
-                                        hole.push([cx_i, (cy + 1) as i32]);
-                                    }
-                                }
+                            // Mark only the <= max_cells+1 explored cells as `CELL_REJ` instead
+                            // of flood-filling millions of exterior cells; any later seed touching
+                            // these cells rejects in O(1).
+                            for &p in &hole {
+                                grid.set_state_existing(p[0] as usize, p[1] as usize, CELL_REJ);
                             }
                             continue;
+                        }
+
+                        for &p in &hole {
+                            grid.set_state_existing(p[0] as usize, p[1] as usize, CELL_DONE);
                         }
 
                         if outside
@@ -1016,16 +1463,17 @@ impl SurfaceIndex {
                         }
 
                         rim.sort_unstable();
+                        rim.dedup();
                         let center_x = 0.5 * (low_x + high_x) as f64;
                         let center_y = 0.5 * (low_y + high_y) as f64;
                         boundary.clear();
                         boundary.reserve(rim.len());
                         for p in &rim {
-                            let idx = (p[1] as usize) * cols + (p[0] as usize);
                             boundary.push(BoundaryPoint {
                                 x: (p[0] as f64 - center_x) * resolution,
                                 y: (p[1] as f64 - center_y) * resolution,
-                                z: (grid_val[idx] as f64 + 0.5) * resolution,
+                                z: (grid.pz_at(p[0] as usize, p[1] as usize, z) as f64 + 0.5)
+                                    * resolution,
                             });
                         }
 
@@ -1084,9 +1532,9 @@ impl SurfaceIndex {
                             }
                             let wx = p[0] + min_x;
                             let wy = p[1] + min_y;
-                            if let Some(ref free) = free_evidence {
+                            if let Some(free) = free_evidence {
                                 if free.is_known_free(wx, wy, level) {
-                                    index.free_rejected += 1;
+                                    local_free_rej += 1;
                                     continue;
                                 }
                             }
@@ -1095,30 +1543,71 @@ impl SurfaceIndex {
                             {
                                 continue;
                             }
-                            let xy = pack_xy(wx, wy);
-                            let col_id = match inf_map.get(&xy) {
-                                Some(&id) => id,
-                                None => {
-                                    let id = inf_coords.len() as u32;
-                                    inf_map.insert(xy, id);
-                                    inf_coords.push((wx, wy));
-                                    inf_counts.push(0);
-                                    id
-                                }
-                            };
-                            inf_counts[col_id as usize] += 1;
-                            inf_entries.push((col_id, level));
+                            local_inf.push((wx, wy, level));
                             filled = true;
                         }
 
                         if matched {
-                            index.bounded_holes += 1;
+                            local_bounded += 1;
                         }
                         if filled {
-                            index.filled_holes += 1;
+                            local_filled += 1;
                         }
                     }
                 }
+            }
+            Ok((local_inf, local_bounded, local_filled, local_free_rej))
+        };
+
+        let slice_results = if z_slices.len() >= 2 && index.observed_surfaces >= 16_384 {
+            let workers = std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .clamp(1, 8)
+                .min(z_slices.len());
+            let mut buckets: Vec<Vec<(i32, usize, usize)>> =
+                (0..workers).map(|_| Vec::new()).collect();
+            for (i, &sl) in z_slices.iter().enumerate() {
+                buckets[i % workers].push(sl);
+            }
+            let bands_ref = bands.as_slice();
+            let index_ref = &index;
+            let free_ref = free_evidence.as_ref();
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = buckets
+                    .into_iter()
+                    .map(|b| scope.spawn(move || process_slice_batch(&b, bands_ref, index_ref, free_ref)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("surface slice worker panicked"))
+                    .collect::<MapResult<Vec<_>>>()
+            })?
+        } else {
+            vec![process_slice_batch(&z_slices, &bands, &index, free_evidence.as_ref())?]
+        };
+
+        let mut inf_map: FastHashMap<u64, u32> = fast_map_with_capacity(64);
+        let mut inf_coords: Vec<(i32, i32)> = Vec::new();
+        let mut inf_counts: Vec<u32> = Vec::new();
+        let mut inf_entries: Vec<(u32, i32)> = Vec::new();
+        for (local_inf, b_cnt, f_cnt, rej_cnt) in slice_results {
+            index.bounded_holes += b_cnt;
+            index.filled_holes += f_cnt;
+            index.free_rejected += rej_cnt;
+            for (wx, wy, level) in local_inf {
+                let xy = pack_xy(wx, wy);
+                let col_id = match inf_map.get(&xy) {
+                    Some(&id) => id,
+                    None => {
+                        let id = inf_coords.len() as u32;
+                        inf_map.insert(xy, id);
+                        inf_coords.push((wx, wy));
+                        inf_counts.push(0);
+                        id
+                    }
+                };
+                inf_counts[col_id as usize] += 1;
+                inf_entries.push((col_id, level));
             }
         }
 
@@ -1194,6 +1683,11 @@ impl SurfaceIndex {
         !self.occupied(x, y, min_z, max_z)
     }
 
+    #[inline]
+    fn get_blocks(&self) -> &FastHashMap<u64, Vec<OccupiedLevel>> {
+        self.blocks.get_or_init(|| build_blocks(&self.occupied))
+    }
+
     pub fn region_occupied(
         &self,
         min_x: i32,
@@ -1206,6 +1700,7 @@ impl SurfaceIndex {
         if min_x > max_x || min_y > max_y || min_z > max_z {
             return false;
         }
+        let blocks = self.get_blocks();
         let bx0 = block_coord(min_x);
         let bx1 = block_coord(max_x);
         let by0 = block_coord(min_y);
@@ -1215,7 +1710,7 @@ impl SurfaceIndex {
             let x1 = (max_x as i64 - (bx as i64) * 8).min(7) as u32;
             let row = ((1u64 << (x1 - x0 + 1)) - 1) << x0;
             for by in by0..=by1 {
-                let Some(levels) = self.blocks.get(&pack_xy(bx, by)) else {
+                let Some(levels) = blocks.get(&pack_xy(bx, by)) else {
                     continue;
                 };
                 let mut idx = levels.partition_point(|l| l.z < min_z);
@@ -1339,180 +1834,6 @@ impl SurfaceIndex {
         points
     }
 
-    /// Encode using the exact `SurfaceIndex::write` / `BinaryWriter` little-endian layout.
-    pub fn encode_binary(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&self.resolution.to_le_bytes());
-        out.extend_from_slice(&(self.observed_surfaces as u64).to_le_bytes());
-        out.extend_from_slice(&(self.inferred_surfaces as u64).to_le_bytes());
-        out.extend_from_slice(&(self.bounded_holes as u64).to_le_bytes());
-        out.extend_from_slice(&(self.filled_holes as u64).to_le_bytes());
-        out.extend_from_slice(&(self.free_rejected as u64).to_le_bytes());
-
-        for columns in [&self.occupied, &self.inferred] {
-            let mut order: Vec<usize> = (0..columns.coords.len()).collect();
-            order.sort_unstable_by_key(|&i| columns.coords[i]);
-            out.extend_from_slice(&(order.len() as u64).to_le_bytes());
-            for i in order {
-                let (x, y) = columns.coords[i];
-                let (off, len) = columns.ranges[i];
-                let start = off as usize;
-                let levels = &columns.z_values[start..start + len as usize];
-                out.extend_from_slice(&x.to_le_bytes());
-                out.extend_from_slice(&y.to_le_bytes());
-                out.extend_from_slice(&(levels.len() as u64).to_le_bytes());
-                for &z in levels {
-                    out.extend_from_slice(&z.to_le_bytes());
-                }
-            }
-        }
-
-        let mut block_keys: Vec<(i32, i32, u64)> = self
-            .blocks
-            .keys()
-            .map(|&k| ((k >> 32) as u32 as i32, k as u32 as i32, k))
-            .collect();
-        block_keys.sort_unstable_by_key(|&(bx, by, _)| (bx, by));
-        out.extend_from_slice(&(block_keys.len() as u64).to_le_bytes());
-        for (bx, by, key) in block_keys {
-            let levels = &self.blocks[&key];
-            out.extend_from_slice(&bx.to_le_bytes());
-            out.extend_from_slice(&by.to_le_bytes());
-            out.extend_from_slice(&(levels.len() as u64).to_le_bytes());
-            for l in levels {
-                out.extend_from_slice(&l.z.to_le_bytes());
-                out.extend_from_slice(&l.xy.to_le_bytes());
-            }
-        }
-        out
-    }
-
-    /// Decode from the exact `SurfaceIndex::write` / `BinaryReader` little-endian layout.
-    pub fn decode_binary(bytes: &[u8]) -> MapResult<Self> {
-        let mut pos = 0usize;
-        let read_u64 = |pos: &mut usize| -> MapResult<u64> {
-            let slice = bytes
-                .get(*pos..*pos + 8)
-                .ok_or_else(|| MapError::format("truncated prepared surface"))?;
-            *pos += 8;
-            Ok(u64::from_le_bytes(slice.try_into().unwrap()))
-        };
-        let read_f64 = |pos: &mut usize| -> MapResult<f64> {
-            let slice = bytes
-                .get(*pos..*pos + 8)
-                .ok_or_else(|| MapError::format("truncated prepared surface"))?;
-            *pos += 8;
-            Ok(f64::from_le_bytes(slice.try_into().unwrap()))
-        };
-        let read_i32 = |pos: &mut usize| -> MapResult<i32> {
-            let slice = bytes
-                .get(*pos..*pos + 4)
-                .ok_or_else(|| MapError::format("truncated prepared surface"))?;
-            *pos += 4;
-            Ok(i32::from_le_bytes(slice.try_into().unwrap()))
-        };
-        let read_count = |pos: &mut usize, min_bytes: usize| -> MapResult<usize> {
-            let count = read_u64(pos)?;
-            let remaining = bytes.len() - *pos;
-            if count > (remaining / min_bytes) as u64 {
-                return Err(MapError::format("truncated prepared surface"));
-            }
-            Ok(count as usize)
-        };
-
-        let resolution = read_f64(&mut pos)?;
-        if !resolution.is_finite() || resolution <= 0.0 {
-            return Err(MapError::format("invalid prepared surface resolution"));
-        }
-        let observed_surfaces = read_u64(&mut pos)? as usize;
-        let inferred_surfaces = read_u64(&mut pos)? as usize;
-        let bounded_holes = read_u64(&mut pos)? as usize;
-        let filled_holes = read_u64(&mut pos)? as usize;
-        let free_rejected = read_u64(&mut pos)? as usize;
-
-        let mut read_columns = || -> MapResult<ColumnStore> {
-            let count = read_count(&mut pos, 16)?;
-            let mut index = fast_map_with_capacity(count);
-            let mut coords = Vec::with_capacity(count);
-            let mut ranges = Vec::with_capacity(count);
-            let mut z_values = Vec::new();
-            for _ in 0..count {
-                let x = read_i32(&mut pos)?;
-                let y = read_i32(&mut pos)?;
-                let len = read_count(&mut pos, 4)?;
-                let start = z_values.len();
-                if start + len > u32::MAX as usize {
-                    return Err(MapError::overflow("prepared surface columns overflow"));
-                }
-                z_values.reserve(len);
-                let mut prev: Option<i32> = None;
-                for _ in 0..len {
-                    let z = read_i32(&mut pos)?;
-                    if let Some(p) = prev {
-                        if z < p {
-                            return Err(MapError::format("invalid prepared surface columns"));
-                        }
-                    }
-                    prev = Some(z);
-                    z_values.push(z);
-                }
-                let id = coords.len() as u32;
-                if index.insert(pack_xy(x, y), id).is_some() {
-                    return Err(MapError::format("invalid prepared surface columns"));
-                }
-                coords.push((x, y));
-                ranges.push((start as u32, len as u32));
-            }
-            Ok(ColumnStore {
-                index,
-                coords,
-                ranges,
-                z_values,
-            })
-        };
-
-        let occupied = read_columns()?;
-        let inferred = read_columns()?;
-
-        let block_count = read_count(&mut pos, 16)?;
-        let mut blocks = fast_map_with_capacity(block_count);
-        for _ in 0..block_count {
-            let bx = read_i32(&mut pos)?;
-            let by = read_i32(&mut pos)?;
-            let level_count = read_count(&mut pos, 12)?;
-            let mut levels: Vec<OccupiedLevel> = Vec::with_capacity(level_count);
-            for _ in 0..level_count {
-                let z = read_i32(&mut pos)?;
-                let xy = read_u64(&mut pos)?;
-                if let Some(last) = levels.last() {
-                    if z <= last.z {
-                        return Err(MapError::format("invalid prepared occupancy levels"));
-                    }
-                }
-                levels.push(OccupiedLevel { z, xy });
-            }
-            if blocks.insert(pack_xy(bx, by), levels).is_some() {
-                return Err(MapError::format("duplicate prepared occupancy block"));
-            }
-        }
-
-        if pos != bytes.len() {
-            return Err(MapError::format("unexpected trailing bytes in prepared surface"));
-        }
-
-        Ok(Self {
-            occupied,
-            inferred,
-            blocks,
-            observed_surfaces,
-            inferred_surfaces,
-            resolution,
-            bounded_holes,
-            filled_holes,
-            free_rejected,
-        })
-    }
-
     /// Serialize a `lingtu.surface_map.v1` JSON preview response matching `GetSurfaceMapJson`.
     pub fn preview_json(
         &self,
@@ -1537,11 +1858,34 @@ impl SurfaceIndex {
         } else {
             options.max_points
         };
-        let all_surfaces = self.surfaces(options.headroom_m)?;
-        let observed: Vec<LtMapSurfaceCell> = all_surfaces
-            .into_iter()
-            .filter(|c| !self.inferred(c.x, c.y, c.z, c.z))
-            .collect();
+        let clearance_f = (options.headroom_m / self.resolution).ceil();
+        let clearance = if clearance_f >= i32::MAX as f64 {
+            i32::MAX as i64
+        } else {
+            clearance_f as i64
+        };
+        // Observed surfaces are disjoint from `self.inferred` by construction; extract directly
+        // from `self.occupied` without merging + sorting + hash-filtering `self.surfaces()`.
+        let mut observed = Vec::with_capacity(self.observed_surfaces);
+        let mut obs_sorted = true;
+        let mut prev_obs: Option<LtMapSurfaceCell> = None;
+        for (x, y, levels) in self.occupied.iter() {
+            for i in 0..levels.len() {
+                if i + 1 == levels.len() || (levels[i + 1] as i64 - levels[i] as i64) > clearance {
+                    let cell = LtMapSurfaceCell { x, y, z: levels[i] };
+                    if let Some(p) = prev_obs {
+                        if cell < p {
+                            obs_sorted = false;
+                        }
+                    }
+                    prev_obs = Some(cell);
+                    observed.push(cell);
+                }
+            }
+        }
+        if !obs_sorted {
+            observed.sort_unstable();
+        }
         let inferred = self.inferred_points();
         let resolution = self.resolution;
         let inferred_area = inferred.len() as f64 * resolution * resolution;
@@ -1610,7 +1954,7 @@ impl SurfaceIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtu_map_io::common::{parse_json, LT_MAP_ERR_FORMAT, LT_MAP_ERR_INVALID_ARG};
+    use lingtu_map_io::common::{parse_json, LT_MAP_ERR_INVALID_ARG};
 
     fn voxel_center(x: i32, y: i32, z: i32, res: f64) -> LtMapPointXyz {
         LtMapPointXyz {
@@ -1757,47 +2101,6 @@ mod tests {
     }
 
     #[test]
-    fn known_free_evidence_coarse_spans_and_headroom() {
-        let mut occ = Vec::new();
-        for x in -12i32..=12 {
-            for y in -12i32..=12 {
-                if x.abs() > 1 || y.abs() > 1 {
-                    occ.push(LtMapSurfaceVoxelSpan { x0: x, y0: y, z0: -1, span: 1 });
-                    occ.push(LtMapSurfaceVoxelSpan { x0: x, y0: y, z0: 39, span: 1 });
-                }
-            }
-        }
-        // Free air above ground does not suppress ground; free voxel at upper floor suppresses only upper floor.
-        let free = vec![
-            LtMapSurfaceVoxelSpan { x0: 0, y0: 0, z0: 4, span: 1 },
-            LtMapSurfaceVoxelSpan { x0: 0, y0: 0, z0: 38, span: 2 }, // aligned coarse span covering z=38,39
-        ];
-        let idx = SurfaceIndex::build_from_voxels(&occ, &free, &default_opts(0.05, 0.2)).unwrap();
-        assert!(idx.inferred(0, 0, -1, -1));
-        assert!(!idx.inferred(0, 0, 39, 39));
-        assert!(idx.stats().free_rejected > 0);
-
-        // Occupied headroom above (0, 0, -1) blocks inference at lower floor.
-        let mut blocked_occ = occ;
-        blocked_occ.push(LtMapSurfaceVoxelSpan { x0: 0, y0: 0, z0: 5, span: 1 });
-        let blocked =
-            SurfaceIndex::build_from_voxels(&blocked_occ, &[], &default_opts(0.05, 0.2)).unwrap();
-        assert!(!blocked.inferred(0, 0, -1, -1));
-
-        // Coarse occupied span expands every constituent cell.
-        let coarse = SurfaceIndex::build_from_voxels(
-            &[LtMapSurfaceVoxelSpan { x0: -2, y0: -2, z0: -2, span: 2 }],
-            &[],
-            &default_opts(0.1, 0.0),
-        )
-        .unwrap();
-        assert!(coarse.occupied(-2, -2, -2, -2));
-        assert!(coarse.occupied(-1, -1, -1, -1));
-        assert!(!coarse.occupied(0, 0, -1, -1));
-        assert!(coarse.region_occupied(-1, -1, -1, -1, -1, -1));
-    }
-
-    #[test]
     fn large_hole_edt_diagonal_threshold() {
         let make_two_floor = |pillar: Option<(i32, i32)>| {
             let mut pts = Vec::new();
@@ -1840,35 +2143,6 @@ mod tests {
             SurfaceIndex::build_from_points(&make_two_floor(Some((4, 3))), &opts(0.225)).unwrap();
         assert!(!diag_out.inferred(0, 0, -1, -1) && !diag_out.inferred(0, 0, 119, 119));
         assert_eq!(diag_out.inferred_surfaces(), 158);
-    }
-
-    #[test]
-    fn binary_roundtrip_and_corrupt_rejection() {
-        let pts = flat_floor_points(0.05, 1, 8);
-        let original = SurfaceIndex::build_from_points(&pts, &default_opts(0.05, 0.2)).unwrap();
-        let bytes = original.encode_binary();
-        let decoded = SurfaceIndex::decode_binary(&bytes).unwrap();
-
-        assert_eq!(decoded.stats(), original.stats());
-        assert_eq!(decoded.surfaces(0.6).unwrap(), original.surfaces(0.6).unwrap());
-        assert_eq!(decoded.inferred_points(), original.inferred_points());
-        assert_eq!(
-            decoded.height([0.025, 0.025, 0.0], 0.05).unwrap(),
-            original.height([0.025, 0.025, 0.0], 0.05).unwrap()
-        );
-        assert!(decoded.region_occupied(-3, -3, 3, 3, -1, -1));
-
-        // Truncated payload and invalid resolution must fail cleanly.
-        assert_eq!(
-            SurfaceIndex::decode_binary(&bytes[..16]).unwrap_err().code,
-            LT_MAP_ERR_FORMAT
-        );
-        let mut bad_res = bytes.clone();
-        bad_res[..8].copy_from_slice(&(-1.0f64).to_le_bytes());
-        assert_eq!(
-            SurfaceIndex::decode_binary(&bad_res).unwrap_err().code,
-            LT_MAP_ERR_FORMAT
-        );
     }
 
     #[test]
@@ -1926,16 +2200,6 @@ mod tests {
             SurfaceIndex::build_from_points(&[], &nan_opts).unwrap_err().code,
             LT_MAP_ERR_INVALID_ARG
         );
-        assert_eq!(
-            SurfaceIndex::build_from_voxels(
-                &[LtMapSurfaceVoxelSpan { x0: 0, y0: 0, z0: 0, span: 0 }],
-                &[],
-                &default_opts(0.1, 0.2),
-            )
-            .unwrap_err()
-            .code,
-            LT_MAP_ERR_INVALID_ARG
-        );
 
         // Empty cloud and non-finite points produce a valid empty index.
         let pts = [LtMapPointXyz {
@@ -1950,5 +2214,101 @@ mod tests {
         assert!(empty.height([0.0, 0.0, 0.0], -0.1).is_err());
         assert!(empty.surfaces(-0.1).is_err());
         assert!(!empty.region_occupied(5, 5, 1, 1, 0, 1));
+    }
+
+    // Bounded 18x18 hole spans an entire unallocated 16x16 interior tile; also tests band > 127.
+    #[test]
+    fn sparse_tile_boundary_and_wide_band() {
+        let mut pts = Vec::new();
+        for x in 0..=36 {
+            for y in 0..=36 {
+                // Local coords shift by +1 (min_x = -1), so x/y in 15..=32 covers local 16..=33,
+                // leaving tile (1, 1) = local [16..32) x [16..32) with zero occupied cells.
+                if (15..=32).contains(&x) && (15..=32).contains(&y) {
+                    continue;
+                }
+                pts.push(voxel_center(x, y, 0, 0.1));
+            }
+        }
+        let opts = LtMapSurfaceBuildOptions {
+            resolution: 0.1,
+            headroom: 0.6,
+            radius: 1.0,
+            max_hole_area_m2: 4.0,
+            max_slope: 0.6,
+        };
+        let idx = SurfaceIndex::build_from_points(&pts, &opts).unwrap();
+        assert_eq!(idx.inferred_surfaces(), 18 * 18);
+        assert!(idx.inferred(24, 24, 0, 0));
+        assert!(idx.inferred(15, 15, 0, 0));
+        assert!(idx.inferred(32, 32, 0, 0));
+
+        // Force band > 127 (ceil(1.0 * 20.0 / 0.1) + 1 = 201) to exercise i32 pz fallback.
+        let wide_opts = LtMapSurfaceBuildOptions {
+            max_slope: 20.0,
+            ..opts
+        };
+        let wide = SurfaceIndex::build_from_points(&pts, &wide_opts).unwrap();
+        assert_eq!(wide.inferred_surfaces(), 18 * 18);
+        assert_eq!(wide.inferred_points(), idx.inferred_points());
+    }
+
+    // Parallel shard path (>= 65_536 pts) keeps blocks lazy and closes bounded holes.
+    #[test]
+    fn parallel_shard_and_lazy_blocks() {
+        let mut pts = Vec::with_capacity(70_000);
+        // Two floors (z = 0, z = 40) across 190x185 with a 3x3 bounded hole straddling x=16, y=16.
+        for z in [0, 40] {
+            for x in 0..190 {
+                for y in 0..185 {
+                    if (15..=17).contains(&x) && (15..=17).contains(&y) {
+                        continue;
+                    }
+                    pts.push(voxel_center(x, y, z, 0.05));
+                }
+            }
+        }
+        assert!(pts.len() >= 65_536);
+
+        let opts = default_opts(0.05, 0.2);
+        let from_pts = SurfaceIndex::build_from_points(&pts, &opts).unwrap();
+        assert!(from_pts.blocks.get().is_none(), "blocks must stay lazy after build");
+        assert_eq!(from_pts.inferred_surfaces(), 18);
+
+        let preview_opts = LtMapSurfacePreviewOptions {
+            headroom_m: 0.6,
+            radius_m: 0.2,
+            max_hole_area_m2: 0.25,
+            max_slope: 0.6,
+            content_epoch: 1,
+            max_points: 500,
+        };
+        let _ = from_pts.preview_json("p", "pcd", "map", &preview_opts).unwrap();
+        assert!(from_pts.blocks.get().is_none(), "preview_json must not materialize blocks");
+
+        let cloned = from_pts.clone();
+        assert!(cloned.region_occupied(14, 14, 18, 18, 0, 0));
+        assert!(!cloned.region_occupied(15, 15, 17, 17, 0, 0));
+        assert!(cloned.blocks.get().is_some());
+    }
+
+    // Single stray 20 km outlier in the floor Z band switches SparseSliceGrid to its
+    // HashMap directory instead of allocating a multi-GB dense tile array.
+    #[test]
+    fn outlier_no_oom() {
+        let mut grid = SparseSliceGrid::new(true);
+        grid.reset(25_001, 25_001).unwrap();
+        assert!(grid.use_map);
+        assert!(grid.dir.is_empty());
+
+        let mut pts = flat_floor_points(0.05, 1, 12);
+        pts.push(LtMapPointXyz {
+            x: 20_000.0,
+            y: 20_000.0,
+            z: -0.025,
+        });
+        let filled = SurfaceIndex::build_from_points(&pts, &default_opts(0.05, 0.2)).unwrap();
+        assert_eq!(filled.inferred_surfaces(), 9);
+        assert!(filled.inferred(0, 0, -1, -1));
     }
 }

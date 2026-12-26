@@ -1,4 +1,4 @@
-# Build and test the pure-Rust saved-map optimizer tools (lt_pgo, lt_loop_verify) on Windows.
+# Build and test the pure-Rust saved-map optimization library (lingtu_map_opt_core) on Windows.
 param(
     [ValidateRange(1, 16)][int]$Jobs = 4,
     [switch]$SkipTests
@@ -6,7 +6,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
-$outDir = Join-Path $repo 'build/map_optimization/Release'
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'build/cargo-target' }
 
 $cargoCmd = Get-Command cargo -ErrorAction SilentlyContinue
@@ -15,7 +14,7 @@ if (-not $cargoCmd) {
     if (Test-Path $defaultCargo) {
         $env:PATH = "$(Split-Path $defaultCargo);$env:PATH"
     } else {
-        throw 'cargo is required to build lt_pgo and lt_loop_verify.'
+        throw 'cargo is required to build lingtu_map_opt_core.'
     }
 }
 
@@ -24,7 +23,7 @@ $env:CARGO_BUILD_JOBS = "$Jobs"
 
 Push-Location $repo
 try {
-    & cargo build --release -p lingtu_map_opt_core --bin lt_pgo --bin lt_loop_verify
+    & cargo build --release -p lingtu_map_opt_core --lib
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build (lingtu_map_opt_core) failed with exit code $LASTEXITCODE"
     }
@@ -36,15 +35,7 @@ try {
         }
     }
 
-    New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-    foreach ($name in @('lt_pgo.exe', 'lt_loop_verify.exe')) {
-        $src = Join-Path $targetDir "release/$name"
-        if (-not (Test-Path $src)) {
-            throw "Expected binary missing after build: $src"
-        }
-        Copy-Item -Force $src (Join-Path $outDir $name)
-    }
-    Write-Output "Pure-Rust saved-map tools ready: $outDir"
+    Write-Output "Pure-Rust map optimization library ready: lingtu_map_opt_core"
 } finally {
     Pop-Location
 }

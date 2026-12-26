@@ -4,7 +4,6 @@
 #![forbid(unsafe_code)]
 
 pub mod assembly;
-pub mod cli;
 pub mod cloud_io;
 pub mod constraints;
 pub mod loop_icp;

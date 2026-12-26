@@ -15,7 +15,6 @@ if (-not [Environment]::Is64BitProcess) {
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $MapsRtManifest = Join-Path $Root "src\kernels\maps\maps_rt\Cargo.toml"
 $MapCoreManifest = Join-Path $Root "src\kernels\maps\map_core\Cargo.toml"
-$MapOptManifest = Join-Path $Root "src\kernels\slam\map_opt_core\Cargo.toml"
 
 if (-not (Test-Path -LiteralPath $MapsRtManifest -PathType Leaf)) {
     throw "Pure-Rust maps runtime manifest is missing: $MapsRtManifest"
@@ -29,8 +28,6 @@ if (-not [System.IO.Path]::IsPathRooted($BuildDirectory)) {
 }
 $StageDir = Join-Path $BuildDirectory $Configuration
 $PruneStageDir = Join-Path (Join-Path $Root "build\prune") $Configuration
-$PgoStageDir = Join-Path (Join-Path $Root "build\map_optimization") $Configuration
-$PgoTarget = Join-Path $PgoStageDir "lt_pgo.exe"
 
 $CargoLookup = if ([string]::IsNullOrWhiteSpace($CargoExecutable)) { "cargo" } else { $CargoExecutable }
 $CargoCommand = Get-Command $CargoLookup -ErrorAction SilentlyContinue
@@ -102,24 +99,6 @@ try {
     Copy-Item -LiteralPath $PruneSrc -Destination (Join-Path $PruneStageDir "prune.exe") -Force
     Copy-Item -LiteralPath $PruneSrc -Destination (Join-Path $StageDir "prune.exe") -Force
 
-    if ((-not (Test-Path -LiteralPath $PgoTarget -PathType Leaf)) -and (Test-Path -LiteralPath $MapOptManifest -PathType Leaf)) {
-        $PgoBuildArgs = @(
-            "build",
-            "-p", "lingtu_map_opt_core",
-            "--bin", "lt_pgo"
-        ) + $CargoProfileArgs
-        & $CargoCommand.Source @PgoBuildArgs
-        if ($LASTEXITCODE -ne 0) {
-            throw "cargo build (lt_pgo) failed with exit code $LASTEXITCODE"
-        }
-        $PgoSrc = Join-Path $OutDir "lt_pgo.exe"
-        if (-not (Test-Path -LiteralPath $PgoSrc -PathType Leaf)) {
-            throw "Pure-Rust lt_pgo binary missing after build: $PgoSrc"
-        }
-        New-Item -ItemType Directory -Force -Path $PgoStageDir | Out-Null
-        Copy-Item -LiteralPath $PgoSrc -Destination $PgoTarget -Force
-    }
-
     $RunTests = (-not $SkipTests) -and ($env:LINGTU_SKIP_TESTS -ne "1")
     if ($RunTests) {
         $TestArgs = @(
@@ -135,9 +114,6 @@ try {
     Write-Output (Join-Path $StageDir "mapd.exe")
     Write-Output (Join-Path $StageDir "lingtu-mapctl.exe")
     Write-Output (Join-Path $PruneStageDir "prune.exe")
-    if (Test-Path -LiteralPath $PgoTarget -PathType Leaf) {
-        Write-Output $PgoTarget
-    }
 }
 finally {
     Pop-Location

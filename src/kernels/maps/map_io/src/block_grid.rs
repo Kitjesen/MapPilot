@@ -4,14 +4,6 @@ use crate::common::{
     fast_map_with_capacity, fast_set_with_capacity, FastHashMap, FastHashSet, MapError, MapResult,
 };
 
-const MAGIC: [u8; 8] = *b"LTBGRID\0";
-const SCHEMA_VERSION: u32 = 1;
-const ENDIAN_MARKER: u32 = 0x0102_0304;
-const HEADER_SIZE: u32 = 96;
-const PERSISTED_CELL_SIZE: usize = 20;
-const FNV_OFFSET: u64 = 14_695_981_039_346_656_037;
-const FNV_PRIME: u64 = 1_099_511_628_211;
-
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LtMapBlockGridConfig {
@@ -103,8 +95,6 @@ pub struct PersistentBlockGrid {
     config: LtMapBlockGridConfig,
     blocks: Vec<Block>,
     block_index: FastHashMap<BlockKey, usize>,
-    // Secondary (bx, by) -> block indices map for O(touched_blocks) column clears.
-    xy_blocks: FastHashMap<(i32, i32), Vec<usize>>,
     scratch_free_keys: Vec<CellKey>,
     scratch_new_blocks: FastHashSet<BlockKey>,
     frame_id: String,
@@ -112,16 +102,6 @@ pub struct PersistentBlockGrid {
     generation: u64,
     live_cell_count: usize,
     last_stats: LtMapBlockGridStats,
-}
-
-#[inline]
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash = FNV_OFFSET;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
 }
 
 #[inline]
@@ -301,7 +281,6 @@ impl PersistentBlockGrid {
             config,
             blocks: Vec::new(),
             block_index: fast_map_with_capacity(64),
-            xy_blocks: fast_map_with_capacity(64),
             scratch_free_keys: Vec::new(),
             scratch_new_blocks: fast_set_with_capacity(16),
             frame_id: "map".to_string(),
@@ -315,7 +294,6 @@ impl PersistentBlockGrid {
     pub fn reset(&mut self) {
         self.blocks.clear();
         self.block_index.clear();
-        self.xy_blocks.clear();
         self.live_cell_count = 0;
         self.generation += 1;
         self.last_stats = LtMapBlockGridStats::default();
@@ -415,10 +393,6 @@ impl PersistentBlockGrid {
                 live_count: 0,
             });
             self.block_index.insert(block_key, idx);
-            self.xy_blocks
-                .entry((block_key.x, block_key.y))
-                .or_default()
-                .push(idx);
             idx
         };
         let bs64 = block_size as i64;
@@ -712,105 +686,6 @@ impl PersistentBlockGrid {
         Ok(stats)
     }
 
-    pub fn clear_columns(
-        &mut self,
-        columns_xy: &[f32],
-        column_count: usize,
-        min_z_m: f32,
-        max_z_m: f32,
-    ) -> MapResult<usize> {
-        if column_count == 0 {
-            return Ok(0);
-        }
-        if columns_xy.len() < column_count * 2
-            || !min_z_m.is_finite()
-            || !max_z_m.is_finite()
-            || min_z_m > max_z_m
-        {
-            return Err(MapError::invalid_arg("ClearColumns arguments are invalid"));
-        }
-        let bs = self.config.block_size;
-        let bsu = bs as usize;
-        let plane = bsu * bsu;
-        let cell_size = self.config.cell_size_m;
-
-        // Group unique requested (gx, gy) columns by (bx, by) so only matching block stacks are visited.
-        let mut seen_cols: FastHashSet<u64> = fast_set_with_capacity(column_count);
-        let mut by_block_xy: FastHashMap<(i32, i32), Vec<(usize, usize)>> =
-            fast_map_with_capacity(column_count.min(64));
-        for i in 0..column_count {
-            let x_m = columns_xy[i * 2];
-            let y_m = columns_xy[i * 2 + 1];
-            if !x_m.is_finite() || !y_m.is_finite() {
-                continue;
-            }
-            let key = to_cell_key(x_m, y_m, 0.0, cell_size);
-            let col_key = ((key.x as u32 as u64) << 32) | (key.y as u32 as u64);
-            if !seen_cols.insert(col_key) {
-                continue;
-            }
-            let bx = key.x.div_euclid(bs);
-            let by = key.y.div_euclid(bs);
-            let lx = (key.x - bx * bs) as usize;
-            let ly = (key.y - by * bs) as usize;
-            by_block_xy.entry((bx, by)).or_default().push((lx, ly));
-        }
-        if by_block_xy.is_empty() {
-            return Ok(0);
-        }
-
-        let gz_lo = ((min_z_m / cell_size).floor() as i64).saturating_sub(1);
-        let gz_hi = ((max_z_m / cell_size).ceil() as i64).saturating_add(1);
-        let mut cleared = 0usize;
-
-        for ((bx, by), local_cols) in by_block_xy {
-            let Some(block_indices) = self.xy_blocks.get(&(bx, by)) else {
-                continue;
-            };
-            for &b_idx in block_indices {
-                let block = &mut self.blocks[b_idx];
-                if block.live_count == 0 {
-                    continue;
-                }
-                let base_z = block.key.z as i64 * (bs as i64);
-                let top_z = base_z + (bs as i64) - 1;
-                if top_z < gz_lo || base_z > gz_hi {
-                    continue;
-                }
-                let lz_start = (gz_lo.max(base_z) - base_z) as usize;
-                let lz_end = (gz_hi.min(top_z) - base_z) as usize;
-                for lz in lz_start..=lz_end {
-                    let gz = (base_z as i32) + (lz as i32);
-                    let center_z = (gz as f32 + 0.5) * cell_size;
-                    if center_z < min_z_m || center_z > max_z_m {
-                        continue;
-                    }
-                    let z_off = lz * plane;
-                    for &(lx, ly) in &local_cols {
-                        let offset = z_off + ly * bsu + lx;
-                        if block.occupied[offset] != 0 {
-                            block.occupied[offset] = 0;
-                            block.cells[offset] = Cell::default();
-                            block.live_count -= 1;
-                            self.live_cell_count -= 1;
-                            cleared += 1;
-                        }
-                    }
-                }
-            }
-        }
-        if cleared > 0 {
-            self.prune_empty_blocks();
-            self.generation += 1;
-        }
-        self.last_stats = LtMapBlockGridStats {
-            cleared_cells: cleared,
-            total_cells: self.live_cell_count,
-            ..Default::default()
-        };
-        Ok(cleared)
-    }
-
     pub fn decay(&mut self, factor: f32) -> MapResult<usize> {
         if !factor.is_finite() || !(0.0..=1.0).contains(&factor) {
             return Err(MapError::invalid_arg("Decay factor must be in [0, 1]"));
@@ -859,24 +734,11 @@ impl PersistentBlockGrid {
             if self.blocks[i].live_count == 0 {
                 let removed_key = self.blocks[i].key;
                 self.block_index.remove(&removed_key);
-                if let Some(col_vec) = self.xy_blocks.get_mut(&(removed_key.x, removed_key.y)) {
-                    if let Some(pos) = col_vec.iter().position(|&idx| idx == i) {
-                        col_vec.swap_remove(pos);
-                    }
-                    if col_vec.is_empty() {
-                        self.xy_blocks.remove(&(removed_key.x, removed_key.y));
-                    }
-                }
                 let last_idx = self.blocks.len() - 1;
                 if i != last_idx {
                     self.blocks.swap(i, last_idx);
                     let moved_key = self.blocks[i].key;
                     self.block_index.insert(moved_key, i);
-                    if let Some(col_vec) = self.xy_blocks.get_mut(&(moved_key.x, moved_key.y)) {
-                        if let Some(slot) = col_vec.iter_mut().find(|&&mut idx| idx == last_idx) {
-                            *slot = i;
-                        }
-                    }
                 }
                 self.blocks.pop();
             } else {
@@ -1091,218 +953,5 @@ impl PersistentBlockGrid {
             hit_count,
             miss_count,
         })
-    }
-
-    pub fn encode_binary(&self) -> MapResult<Vec<u8>> {
-        if (self.live_cell_count as u64) > self.config.max_persisted_cells {
-            return Err(MapError::capacity(
-                "block grid cell count exceeds persisted artifact limit",
-            ));
-        }
-
-        let mut sorted: Vec<(i32, i32, i32, Cell)> = Vec::with_capacity(self.live_cell_count);
-        let bs = self.config.block_size;
-        let bsu = bs as usize;
-        let plane = bsu * bsu;
-        for block in &self.blocks {
-            if block.live_count == 0 {
-                continue;
-            }
-            let base_x = block.key.x * bs;
-            let base_y = block.key.y * bs;
-            let base_z = block.key.z * bs;
-            for offset in 0..block.occupied.len() {
-                if block.occupied[offset] == 0 {
-                    continue;
-                }
-                let lx = (offset % bsu) as i32;
-                let ly = ((offset / bsu) % bsu) as i32;
-                let lz = (offset / plane) as i32;
-                sorted.push((base_x + lx, base_y + ly, base_z + lz, block.cells[offset]));
-            }
-        }
-        sorted.sort_unstable_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
-
-        let frame_bytes = self.frame_id.as_bytes();
-        let body_len = frame_bytes.len() + sorted.len() * PERSISTED_CELL_SIZE;
-        let mut body = Vec::with_capacity(body_len);
-        body.extend_from_slice(frame_bytes);
-        for (ix, iy, iz, cell) in &sorted {
-            body.extend_from_slice(&ix.to_le_bytes());
-            body.extend_from_slice(&iy.to_le_bytes());
-            body.extend_from_slice(&iz.to_le_bytes());
-            body.extend_from_slice(&cell.log_odds.to_le_bytes());
-            body.extend_from_slice(&cell.hits.to_le_bytes());
-            body.extend_from_slice(&cell.misses.to_le_bytes());
-        }
-        let checksum = fnv1a(&body);
-
-        let mut out = Vec::with_capacity((HEADER_SIZE as usize) + body.len());
-        out.extend_from_slice(&MAGIC);
-        out.extend_from_slice(&SCHEMA_VERSION.to_le_bytes());
-        out.extend_from_slice(&ENDIAN_MARKER.to_le_bytes());
-        out.extend_from_slice(&HEADER_SIZE.to_le_bytes());
-        out.extend_from_slice(&(frame_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.config.cell_size_m.to_le_bytes());
-        out.extend_from_slice(&self.config.block_size.to_le_bytes());
-        out.extend_from_slice(&self.config.hit_log_odds.to_le_bytes());
-        out.extend_from_slice(&self.config.miss_log_odds.to_le_bytes());
-        out.extend_from_slice(&self.config.min_log_odds.to_le_bytes());
-        out.extend_from_slice(&self.config.max_log_odds.to_le_bytes());
-        out.extend_from_slice(&self.config.occupied_threshold.to_le_bytes());
-        out.extend_from_slice(&self.config.prune_abs_log_odds_below.to_le_bytes());
-        out.extend_from_slice(&self.generation.to_le_bytes());
-        out.extend_from_slice(&self.stamp_ns.to_le_bytes());
-        out.extend_from_slice(&(sorted.len() as u64).to_le_bytes());
-        out.extend_from_slice(&(body.len() as u64).to_le_bytes());
-        out.extend_from_slice(&checksum.to_le_bytes());
-        debug_assert_eq!(out.len(), HEADER_SIZE as usize);
-        out.extend_from_slice(&body);
-        Ok(out)
-    }
-
-    pub fn decode_binary(bytes: &[u8], limits: &LtMapBlockGridConfig) -> MapResult<Self> {
-        if bytes.len() < HEADER_SIZE as usize {
-            return Err(MapError::format(
-                "block grid binary is smaller than its header",
-            ));
-        }
-        let r_u32 = |off: usize| -> u32 {
-            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-        };
-        let r_i32 = |off: usize| -> i32 {
-            i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-        };
-        let r_f32 = |off: usize| -> f32 { f32::from_bits(r_u32(off)) };
-        let r_u64 = |off: usize| -> u64 {
-            u64::from_le_bytes([
-                bytes[off],
-                bytes[off + 1],
-                bytes[off + 2],
-                bytes[off + 3],
-                bytes[off + 4],
-                bytes[off + 5],
-                bytes[off + 6],
-                bytes[off + 7],
-            ])
-        };
-        let r_i64 = |off: usize| -> i64 { r_u64(off) as i64 };
-
-        if bytes[0..8] != MAGIC {
-            return Err(MapError::format("block grid binary magic mismatch"));
-        }
-        let schema_version = r_u32(8);
-        if schema_version != SCHEMA_VERSION {
-            return Err(MapError::format(
-                "unsupported block grid binary schema version",
-            ));
-        }
-        let endian_marker = r_u32(12);
-        let header_size = r_u32(16);
-        if endian_marker != ENDIAN_MARKER || header_size != HEADER_SIZE {
-            return Err(MapError::format("unsupported block grid binary layout"));
-        }
-        let frame_id_size = r_u32(20) as u64;
-        let cell_size_m = r_f32(24);
-        let block_size = r_i32(28);
-        let hit_log_odds = r_f32(32);
-        let miss_log_odds = r_f32(36);
-        let min_log_odds = r_f32(40);
-        let max_log_odds = r_f32(44);
-        let occupied_threshold = r_f32(48);
-        let prune_abs_log_odds_below = r_f32(52);
-        let generation = r_u64(56);
-        let stamp_ns = r_i64(64);
-        let cell_count = r_u64(72);
-        let body_size = r_u64(80);
-        let checksum = r_u64(88);
-
-        if cell_count > limits.max_persisted_cells {
-            return Err(MapError::format("block grid binary cell count exceeds limit"));
-        }
-        if cell_count > limits.max_runtime_cells {
-            return Err(MapError::format(
-                "block grid binary exceeds runtime cell capacity",
-            ));
-        }
-        let expected_body = cell_count
-            .checked_mul(PERSISTED_CELL_SIZE as u64)
-            .and_then(|v| v.checked_add(frame_id_size))
-            .ok_or_else(|| MapError::format("block grid binary body size overflow"))?;
-        if body_size != expected_body {
-            return Err(MapError::format(
-                "block grid binary body size does not match header fields",
-            ));
-        }
-        let total_expected = (header_size as u64)
-            .checked_add(body_size)
-            .ok_or_else(|| MapError::format("block grid binary file size overflow"))?;
-        if (bytes.len() as u64) != total_expected {
-            return Err(MapError::format(
-                "block grid binary file size does not match header",
-            ));
-        }
-
-        let body = &bytes[HEADER_SIZE as usize..];
-        if fnv1a(body) != checksum {
-            return Err(MapError::format("block grid binary checksum mismatch"));
-        }
-
-        let mut config = *limits;
-        config.cell_size_m = cell_size_m;
-        config.block_size = block_size;
-        config.hit_log_odds = hit_log_odds;
-        config.miss_log_odds = miss_log_odds;
-        config.min_log_odds = min_log_odds;
-        config.max_log_odds = max_log_odds;
-        config.occupied_threshold = occupied_threshold;
-        config.prune_abs_log_odds_below = prune_abs_log_odds_below;
-        Self::validate_config(&config)?;
-
-        let mut grid = Self::new(config)?;
-        let fid_len = frame_id_size as usize;
-        grid.frame_id = String::from_utf8_lossy(&body[..fid_len]).into_owned();
-        grid.stamp_ns = stamp_ns;
-        grid.generation = generation;
-
-        let mut cursor = fid_len;
-        let mut cache = None;
-        for _ in 0..cell_count {
-            if cursor + PERSISTED_CELL_SIZE > body.len() {
-                return Err(MapError::format("block grid binary payload is truncated"));
-            }
-            let c = &body[cursor..cursor + PERSISTED_CELL_SIZE];
-            let ix = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-            let iy = i32::from_le_bytes([c[4], c[5], c[6], c[7]]);
-            let iz = i32::from_le_bytes([c[8], c[9], c[10], c[11]]);
-            let lo = f32::from_le_bytes([c[12], c[13], c[14], c[15]]);
-            let hits = u16::from_le_bytes([c[16], c[17]]);
-            let misses = u16::from_le_bytes([c[18], c[19]]);
-            cursor += PERSISTED_CELL_SIZE;
-
-            if !lo.is_finite() {
-                return Err(MapError::format(
-                    "block grid binary contains non-finite log odds",
-                ));
-            }
-            let Some((b_idx, off)) =
-                grid.ensure_cell_with_cache(CellKey { x: ix, y: iy, z: iz }, &mut cache)
-            else {
-                return Err(MapError::format(
-                    "block grid binary exceeds runtime block capacity",
-                ));
-            };
-            let cell = &mut grid.blocks[b_idx].cells[off];
-            cell.log_odds = lo.clamp(config.min_log_odds, config.max_log_odds);
-            cell.hits = hits;
-            cell.misses = misses;
-        }
-        if cursor != body.len() {
-            return Err(MapError::format(
-                "block grid binary has trailing payload bytes",
-            ));
-        }
-        grid.last_stats.total_cells = grid.live_cell_count;
-        Ok(grid)
     }
 }

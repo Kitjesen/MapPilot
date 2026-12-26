@@ -158,10 +158,11 @@ pub fn select_timed_points(
     }
     if stride == 1 {
         for pt in slice {
-            // Match TGS-Planner Mid-360 intake filter: drop both medium (0x10) and low (0x20)
-            // multipath/atmospheric confidence flags (bits [5:4]).
+            // Align Mid-360 bits [5:4] with FAST-LIO2 (`preprocess.cpp:168`): keep both
+            // high (0x00) and medium (0x10) confidence returns, rejecting only low/reserved
+            // (>= 0x20), alongside low/reserved flags on spatial [3:2] and edge [1:0].
             if pt.line >= 6
-                || (pt.tag & 0x30) >= 0x10
+                || (pt.tag & 0x30) >= 0x20
                 || (pt.tag & 0x0C) >= 0x08
                 || (pt.tag & 0x03) >= 0x02
             {
@@ -191,10 +192,10 @@ pub fn select_timed_points(
 
     for pt in slice {
         if check_tag {
-            // Drop both medium (0x10) and low (0x20) multipath confidence flags on bits [5:4]
-            // (aligned with TGS-Planner Mid-360 filter) alongside low/reserved flags on [3:0].
+            // Align Mid-360 bits [5:4] with FAST-LIO2 (`preprocess.cpp:168`): keep high (0x00)
+            // and medium (0x10) returns, rejecting only low/reserved (>= 0x20) and [3:0] lows.
             if pt.line >= 6
-                || (pt.tag & 0x30) >= 0x10
+                || (pt.tag & 0x30) >= 0x20
                 || (pt.tag & 0x0C) >= 0x08
                 || (pt.tag & 0x03) >= 0x02
             {
@@ -706,4 +707,67 @@ pub fn undistort_scan_raw(
     }
 
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_pt(x: f32, line: u8, tag: u8) -> LtSlamRawTimedPoint {
+        LtSlamRawTimedPoint {
+            x,
+            y: 0.0,
+            z: 0.0,
+            intensity: tag as f32,
+            offset_ns: 2_000_000,
+            line,
+            tag,
+            _pad: [0; 6],
+        }
+    }
+
+    // Mid-360 tag filter accepts both high (0x00) and medium (0x10) return confidence,
+    // matching FAST-LIO2 preprocess.cpp:168, while rejecting low/reserved (>= 0x20, [3:2], [1:0]).
+    #[test]
+    fn fastlio_mid360_tag_filter() {
+        let raw: Vec<LtSlamRawTimedPoint> = (0u8..=255).map(|tag| raw_pt(4.0, 0, tag)).collect();
+        let expected: Vec<u8> = (0u8..=255)
+            .filter(|&t| (t & 0x30) < 0x20 && (t & 0x0C) < 0x08 && (t & 0x03) < 0x02)
+            .collect();
+
+        // stride == 1 fast path
+        let cfg1 = LtSlamDeskewConfig {
+            stride: 1,
+            skip_first: 0,
+            check_livox_tag: 1,
+            ..LtSlamDeskewConfig::default()
+        };
+        let mut out1 = vec![LtSlamPoint::default(); raw.len()];
+        let n1 = select_timed_points(&raw, &cfg1, &mut out1).unwrap();
+        let kept1: Vec<u8> = out1[..n1].iter().map(|p| p.intensity as u8).collect();
+        assert_eq!(kept1, expected);
+        assert!(kept1.contains(&0x00));
+        assert!(kept1.contains(&0x10));
+        assert!(kept1.contains(&0x15));
+        for bad in [0x02_u8, 0x03, 0x08, 0x0C, 0x20, 0x30] {
+            assert!(!kept1.contains(&bad), "tag 0x{bad:02X} must be rejected");
+        }
+
+        // stride > 1 general path must apply identical tag acceptance
+        let strided = [
+            raw_pt(3.0, 0, 0x20), // rejected low confidence
+            raw_pt(3.0, 0, 0x00), // valid #1 (skipped by stride=2)
+            raw_pt(5.0, 1, 0x10), // valid #2 medium confidence (kept by stride=2)
+        ];
+        let cfg2 = LtSlamDeskewConfig {
+            stride: 2,
+            skip_first: 0,
+            check_livox_tag: 1,
+            ..LtSlamDeskewConfig::default()
+        };
+        let mut out2 = vec![LtSlamPoint::default(); strided.len()];
+        let n2 = select_timed_points(&strided, &cfg2, &mut out2).unwrap();
+        assert_eq!(n2, 1);
+        assert_eq!(out2[0].intensity as u8, 0x10);
+    }
 }

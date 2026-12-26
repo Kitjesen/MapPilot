@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use lingtu_zenoh_bus::generated::messages as msg;
 
-use crate::save_coord::ensure_preview_pcd;
+use crate::save_coord::{ensure_preview_pcd, PREVIEW_MAX_POINTS};
 use crate::store::{ArtifactType, MapLock, MapStore};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -561,7 +561,7 @@ impl ActivationCoordinator {
         }
         if actual_previous == actual_target {
             if let Ok(map_dir) = self.store.map_path(&req.target.map_id) {
-                let _ = ensure_preview_pcd(&map_dir);
+                spawn_preview_backfill_if_needed(map_dir);
             }
             return ActivationResult {
                 request_id: req.request_id.clone(),
@@ -597,7 +597,7 @@ impl ActivationCoordinator {
         }
         self.staged_identity = actual_target.clone();
         if let Ok(map_dir) = self.store.map_path(&req.target.map_id) {
-            let _ = ensure_preview_pcd(&map_dir);
+            spawn_preview_backfill_if_needed(map_dir);
         }
         let active = self.active_identity();
         if active != actual_target {
@@ -761,6 +761,31 @@ impl ActivationCoordinator {
             producer_boot_id: String::new(),
         }
     }
+}
+
+fn spawn_preview_backfill_if_needed(map_dir: std::path::PathBuf) {
+    let map_pcd = map_dir.join("map.pcd");
+    let Ok(map_meta) = std::fs::metadata(&map_pcd) else {
+        return;
+    };
+    if map_meta.len() <= (PREVIEW_MAX_POINTS as u64) * 12 {
+        return;
+    }
+    let preview_path = map_dir.join("preview.pcd");
+    if let Ok(prev_meta) = std::fs::metadata(&preview_path) {
+        if prev_meta.len() > 0 {
+            if let (Ok(map_m), Ok(prev_m)) = (map_meta.modified(), prev_meta.modified()) {
+                if prev_m >= map_m {
+                    return;
+                }
+            }
+        }
+    }
+    let _ = std::thread::Builder::new()
+        .name("lt-preview-backfill".into())
+        .spawn(move || {
+            let _ = ensure_preview_pcd(&map_dir);
+        });
 }
 
 fn artifact_identity_type(kind: ArtifactType) -> &'static str {

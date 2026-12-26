@@ -12,7 +12,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use lingtu_slam_core::bbs3d::{Bbs3dConfig, Bbs3dLocalizer};
+use lingtu_map_core_rs::common::LtMapPointXyz;
+use lingtu_slam_core::bbs3d::{
+    Bbs3dConfig, Bbs3dLocalizer, Bbs3dResult, DEFAULT_LOCAL_TILE_HALF_EXTENTS_M,
+};
+use lingtu_slam_core::icp_core::PreparedTargetCloud;
 use lingtu_slam_core::math::row_major_to_mat3;
 use lingtu_slam_core::reloc_core::{
     body_to_gravity_frame, compose_map_odom, load_saved_pose_candidates, pose_to_matrix,
@@ -24,7 +28,6 @@ use lingtu_slam_core::reloc_core::{
 
 use crate::map_chunks::{ChunkPoint, SpatialChunkStore};
 use crate::map_icp::{MapIcp, MapIcpConfig, MapIcpResult};
-use crate::semantic_map_client::SEMANTIC_MAP_ARTIFACT_FILENAME;
 use crate::types::{LoadedMapMetadata, Pose3d};
 
 const IDENTITY_COL_MAJOR: [f32; 16] = [
@@ -100,6 +103,83 @@ impl RelocalizationProgress {
 }
 
 const BBS3D_CACHE_FILENAME: &str = "bbs3d.cache.bin";
+const PHASE1_PRESCREEN_MIN_SCORE: f64 = 0.35;
+const BBS3D_RUNNER_UP_SCORE_MARGIN: f64 = 0.08;
+const AMBIGUITY_SEP_XY_M: f64 = 0.75;
+const AMBIGUITY_SEP_Z_M: f64 = 0.30;
+const AMBIGUITY_SEP_YAW_RAD: f64 = 15.0 * std::f64::consts::PI / 180.0;
+const LOCAL_RECOVERY_HALF_XY_M: f64 = 8.0;
+const LOCAL_RECOVERY_HALF_Z_M: f64 = 2.0;
+const MAX_PREPARED_CHUNK_CACHE: usize = 8;
+const LOCAL_CROP_POINT_THRESHOLD: usize = 60_000;
+const LOCAL_TILE_RECENTER_Z_M: f64 = 4.0;
+
+struct CachedPreparedChunk {
+    center: [f64; 3],
+    has_z_crop: bool,
+    prepared: Arc<PreparedTargetCloud>,
+    metadata: LoadedMapMetadata,
+}
+
+fn chunk_covers_query(
+    center: [f64; 3],
+    has_z_crop: bool,
+    x: f64,
+    y: f64,
+    z: Option<f64>,
+    recenter_xy: f64,
+) -> bool {
+    if (x - center[0]).hypot(y - center[1]) >= recenter_xy {
+        return false;
+    }
+    if !has_z_crop {
+        return true;
+    }
+    match z {
+        Some(qz) => (qz - center[2]).abs() < LOCAL_TILE_RECENTER_Z_M,
+        None => false,
+    }
+}
+
+fn cache_path_for_source(source_path: &Path) -> PathBuf {
+    source_path.with_file_name(BBS3D_CACHE_FILENAME)
+}
+
+fn bbs3d_result_to_candidates(
+    res: Bbs3dResult,
+) -> (GlobalLocalizationResult, Vec<([f32; 16], f64)>) {
+    let pose_col_major = res.pose_to_col_major_f32();
+    let runner_ups = res
+        .runner_ups
+        .iter()
+        .map(|c| (c.pose_to_col_major_f32(), c.score_percentage))
+        .collect();
+    (
+        GlobalLocalizationResult {
+            success: res.success,
+            pose_col_major,
+            score_percentage: res.score_percentage,
+            elapsed_ms: res.elapsed_ms,
+            message: res.message,
+        },
+        runner_ups,
+    )
+}
+
+fn poses_ambiguous_separated(a: &[f32; 16], b: &[f32; 16]) -> bool {
+    let dxy = ((a[12] - b[12]) as f64).hypot((a[13] - b[13]) as f64);
+    if dxy > AMBIGUITY_SEP_XY_M {
+        return true;
+    }
+    let dz = ((a[14] - b[14]) as f64).abs();
+    if dz > AMBIGUITY_SEP_Z_M {
+        return true;
+    }
+    // Relative yaw from R_a * R_b^T:
+    let r00 = (a[0] * b[0] + a[4] * b[4] + a[8] * b[8]) as f64;
+    let r10 = (a[1] * b[0] + a[5] * b[4] + a[9] * b[8]) as f64;
+    r10.atan2(r00).abs() > AMBIGUITY_SEP_YAW_RAD
+}
 
 /// Pluggable 3D global localizer interface.
 ///
@@ -108,6 +188,19 @@ const BBS3D_CACHE_FILENAME: &str = "bbs3d.cache.bin";
 pub trait GlobalLocalizer: Send + Sync {
     fn available(&self) -> bool;
     fn set_map(&mut self, points: &[ChunkPoint]) -> Result<(), String>;
+    fn set_map_xyz(&mut self, points: &[LtMapPointXyz]) -> Result<(), String> {
+        let chunks: Vec<ChunkPoint> = points
+            .iter()
+            .filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+            .map(|p| ChunkPoint {
+                x: p.x,
+                y: p.y,
+                z: p.z,
+                intensity: 0.0,
+            })
+            .collect();
+        self.set_map(&chunks)
+    }
     fn load_map_from_pcd(&mut self, _pcd_path: &Path) -> Result<bool, String> {
         Ok(false)
     }
@@ -116,6 +209,9 @@ pub trait GlobalLocalizer: Send + Sync {
     }
     fn save_map_cache_for_pcd(&self, _pcd_path: &Path) {}
     fn has_map(&self) -> bool;
+    fn score_pose(&self, _scan_body: &[ChunkPoint], _pose_col_major: &[f32; 16]) -> Option<f64> {
+        None
+    }
     fn localize(
         &self,
         scan_body: &[ChunkPoint],
@@ -128,6 +224,30 @@ pub trait GlobalLocalizer: Send + Sync {
         _progress: Option<&AtomicU32>,
     ) -> GlobalLocalizationResult {
         self.localize(scan_body, body_to_level_row_major)
+    }
+    fn localize_candidates_with_progress(
+        &self,
+        scan_body: &[ChunkPoint],
+        body_to_level_row_major: &[f64; 9],
+        progress: Option<&AtomicU32>,
+    ) -> (GlobalLocalizationResult, Vec<([f32; 16], f64)>) {
+        (
+            self.localize_with_progress(scan_body, body_to_level_row_major, progress),
+            Vec::new(),
+        )
+    }
+    fn localize_in_range_with_progress(
+        &mut self,
+        _scan_body: &[ChunkPoint],
+        _body_to_level_row_major: &[f64; 9],
+        _min_xyz: [f64; 3],
+        _max_xyz: [f64; 3],
+        _progress: Option<&AtomicU32>,
+    ) -> Option<(GlobalLocalizationResult, Vec<([f32; 16], f64)>)> {
+        None
+    }
+    fn trans_search_range(&self) -> Option<([f64; 3], [f64; 3])> {
+        None
     }
     fn clear_map(&mut self) {}
     fn cancel(&self) {}
@@ -183,8 +303,23 @@ impl GlobalLocalizer for Bbs3dLocalizer {
         }
     }
 
+    fn set_map_xyz(&mut self, points: &[LtMapPointXyz]) -> Result<(), String> {
+        if Bbs3dLocalizer::set_map_from_slice(self, points, |p| {
+            [p.x as f64, p.y as f64, p.z as f64]
+        }) {
+            Ok(())
+        } else {
+            Err("bbs3d_set_map_failed".to_owned())
+        }
+    }
+
     fn has_map(&self) -> bool {
         Bbs3dLocalizer::has_map(self)
+    }
+
+    fn score_pose(&self, scan_body: &[ChunkPoint], pose_col_major: &[f32; 16]) -> Option<f64> {
+        let scan = chunk_points_to_f32(scan_body);
+        Bbs3dLocalizer::score_pose(self, &scan, pose_col_major)
     }
 
     fn localize(
@@ -192,7 +327,12 @@ impl GlobalLocalizer for Bbs3dLocalizer {
         scan_body: &[ChunkPoint],
         body_to_level_row_major: &[f64; 9],
     ) -> GlobalLocalizationResult {
-        <Self as GlobalLocalizer>::localize_with_progress(self, scan_body, body_to_level_row_major, None)
+        <Self as GlobalLocalizer>::localize_with_progress(
+            self,
+            scan_body,
+            body_to_level_row_major,
+            None,
+        )
     }
 
     fn localize_with_progress(
@@ -201,20 +341,70 @@ impl GlobalLocalizer for Bbs3dLocalizer {
         body_to_level_row_major: &[f64; 9],
         progress: Option<&AtomicU32>,
     ) -> GlobalLocalizationResult {
+        self.localize_candidates_with_progress(scan_body, body_to_level_row_major, progress)
+            .0
+    }
+
+    fn localize_candidates_with_progress(
+        &self,
+        scan_body: &[ChunkPoint],
+        body_to_level_row_major: &[f64; 9],
+        progress: Option<&AtomicU32>,
+    ) -> (GlobalLocalizationResult, Vec<([f32; 16], f64)>) {
         let scan = chunk_points_to_f32(scan_body);
         let rot = row_major_to_mat3(body_to_level_row_major);
         let res = Bbs3dLocalizer::localize_f32_with_progress(self, &scan, rot, None, progress);
-        GlobalLocalizationResult {
-            success: res.success,
-            pose_col_major: res.pose_to_col_major_f32(),
-            score_percentage: res.score_percentage,
-            elapsed_ms: res.elapsed_ms,
-            message: res.message,
+        bbs3d_result_to_candidates(res)
+    }
+
+    fn localize_in_range_with_progress(
+        &mut self,
+        scan_body: &[ChunkPoint],
+        body_to_level_row_major: &[f64; 9],
+        min_xyz: [f64; 3],
+        max_xyz: [f64; 3],
+        progress: Option<&AtomicU32>,
+    ) -> Option<(GlobalLocalizationResult, Vec<([f32; 16], f64)>)> {
+        let (orig_min, orig_max) = Bbs3dLocalizer::trans_search_range(self)?;
+        let lo = [
+            min_xyz[0].max(orig_min[0]),
+            min_xyz[1].max(orig_min[1]),
+            min_xyz[2].max(orig_min[2]),
+        ];
+        let hi = [
+            max_xyz[0].min(orig_max[0]),
+            max_xyz[1].min(orig_max[1]),
+            max_xyz[2].min(orig_max[2]),
+        ];
+        if lo[0] > hi[0] || lo[1] > hi[1] || lo[2] > hi[2] {
+            return None;
         }
+        if !Bbs3dLocalizer::set_trans_search_range(self, lo, hi) {
+            return None;
+        }
+        let out = self.localize_candidates_with_progress(
+            scan_body,
+            body_to_level_row_major,
+            progress,
+        );
+        let _ = Bbs3dLocalizer::set_trans_search_range(self, orig_min, orig_max);
+        Some(out)
+    }
+
+    fn trans_search_range(&self) -> Option<([f64; 3], [f64; 3])> {
+        Bbs3dLocalizer::trans_search_range(self)
     }
 
     fn clear_map(&mut self) {
         Bbs3dLocalizer::clear_map(self);
+    }
+
+    fn update_bbs3d_config(&mut self, cfg: &Bbs3dConfig) -> bool {
+        Bbs3dLocalizer::update_config(self, cfg.clone())
+    }
+
+    fn bbs3d_config(&self) -> Option<Bbs3dConfig> {
+        Some(Bbs3dLocalizer::config(self).clone())
     }
 }
 
@@ -259,17 +449,28 @@ impl GlobalLocalizer for Bbs3dGlobalLocalizer {
         }
     }
 
+    fn set_map_xyz(&mut self, points: &[LtMapPointXyz]) -> Result<(), String> {
+        if self
+            .inner
+            .set_map_from_slice(points, |p| [p.x as f64, p.y as f64, p.z as f64])
+        {
+            Ok(())
+        } else {
+            Err("bbs3d_set_map_failed".to_owned())
+        }
+    }
+
     fn try_load_map_cache(&mut self, pcd_path: &Path) -> bool {
         let Some((size, mtime_ns)) = file_stamp(pcd_path) else {
             return false;
         };
-        let cache_path = pcd_path.with_file_name(BBS3D_CACHE_FILENAME);
+        let cache_path = cache_path_for_source(pcd_path);
         self.inner.load_pyramid_cache(&cache_path, size, mtime_ns)
     }
 
     fn save_map_cache_for_pcd(&self, pcd_path: &Path) {
         if let Some((size, mtime_ns)) = file_stamp(pcd_path) {
-            let cache_path = pcd_path.with_file_name(BBS3D_CACHE_FILENAME);
+            let cache_path = cache_path_for_source(pcd_path);
             let _ = self.inner.save_pyramid_cache(&cache_path, size, mtime_ns);
         }
     }
@@ -278,7 +479,7 @@ impl GlobalLocalizer for Bbs3dGlobalLocalizer {
         let Some((size, mtime_ns)) = file_stamp(pcd_path) else {
             return Ok(false);
         };
-        let cache_path = pcd_path.with_file_name(BBS3D_CACHE_FILENAME);
+        let cache_path = cache_path_for_source(pcd_path);
         if self.inner.load_pyramid_cache(&cache_path, size, mtime_ns) {
             return Ok(true);
         }
@@ -299,12 +500,22 @@ impl GlobalLocalizer for Bbs3dGlobalLocalizer {
         self.inner.has_map()
     }
 
+    fn score_pose(&self, scan_body: &[ChunkPoint], pose_col_major: &[f32; 16]) -> Option<f64> {
+        let scan = chunk_points_to_f32(scan_body);
+        self.inner.score_pose(&scan, pose_col_major)
+    }
+
     fn localize(
         &self,
         scan_body: &[ChunkPoint],
         body_to_level_row_major: &[f64; 9],
     ) -> GlobalLocalizationResult {
-        <Self as GlobalLocalizer>::localize_with_progress(self, scan_body, body_to_level_row_major, None)
+        <Self as GlobalLocalizer>::localize_with_progress(
+            self,
+            scan_body,
+            body_to_level_row_major,
+            None,
+        )
     }
 
     fn localize_with_progress(
@@ -313,6 +524,16 @@ impl GlobalLocalizer for Bbs3dGlobalLocalizer {
         body_to_level_row_major: &[f64; 9],
         progress: Option<&AtomicU32>,
     ) -> GlobalLocalizationResult {
+        self.localize_candidates_with_progress(scan_body, body_to_level_row_major, progress)
+            .0
+    }
+
+    fn localize_candidates_with_progress(
+        &self,
+        scan_body: &[ChunkPoint],
+        body_to_level_row_major: &[f64; 9],
+        progress: Option<&AtomicU32>,
+    ) -> (GlobalLocalizationResult, Vec<([f32; 16], f64)>) {
         let scan = chunk_points_to_f32(scan_body);
         let rot = row_major_to_mat3(body_to_level_row_major);
         let res = self.inner.localize_f32_with_progress(
@@ -321,13 +542,45 @@ impl GlobalLocalizer for Bbs3dGlobalLocalizer {
             Some(&self.cancel_flag),
             progress,
         );
-        GlobalLocalizationResult {
-            success: res.success,
-            pose_col_major: res.pose_to_col_major_f32(),
-            score_percentage: res.score_percentage,
-            elapsed_ms: res.elapsed_ms,
-            message: res.message,
+        bbs3d_result_to_candidates(res)
+    }
+
+    fn localize_in_range_with_progress(
+        &mut self,
+        scan_body: &[ChunkPoint],
+        body_to_level_row_major: &[f64; 9],
+        min_xyz: [f64; 3],
+        max_xyz: [f64; 3],
+        progress: Option<&AtomicU32>,
+    ) -> Option<(GlobalLocalizationResult, Vec<([f32; 16], f64)>)> {
+        let (orig_min, orig_max) = self.inner.trans_search_range()?;
+        let lo = [
+            min_xyz[0].max(orig_min[0]),
+            min_xyz[1].max(orig_min[1]),
+            min_xyz[2].max(orig_min[2]),
+        ];
+        let hi = [
+            max_xyz[0].min(orig_max[0]),
+            max_xyz[1].min(orig_max[1]),
+            max_xyz[2].min(orig_max[2]),
+        ];
+        if lo[0] > hi[0] || lo[1] > hi[1] || lo[2] > hi[2] {
+            return None;
         }
+        if !self.inner.set_trans_search_range(lo, hi) {
+            return None;
+        }
+        let out = self.localize_candidates_with_progress(
+            scan_body,
+            body_to_level_row_major,
+            progress,
+        );
+        let _ = self.inner.set_trans_search_range(orig_min, orig_max);
+        Some(out)
+    }
+
+    fn trans_search_range(&self) -> Option<([f64; 3], [f64; 3])> {
+        self.inner.trans_search_range()
     }
 
     fn clear_map(&mut self) {
@@ -347,11 +600,7 @@ impl GlobalLocalizer for Bbs3dGlobalLocalizer {
     }
 
     fn update_bbs3d_config(&mut self, cfg: &Bbs3dConfig) -> bool {
-        if self.inner.config() == cfg {
-            return false;
-        }
-        self.inner = Bbs3dLocalizer::new(cfg.clone());
-        true
+        self.inner.update_config(cfg.clone())
     }
 
     fn bbs3d_config(&self) -> Option<Bbs3dConfig> {
@@ -503,12 +752,12 @@ pub struct NativeRelocalizer {
     saved_pose_candidates: Vec<LtSlamPose3d>,
     metadata: LoadedMapMetadata,
     chunked: bool,
-    active_center: Option<(f64, f64)>,
+    active_center: Option<[f64; 3]>,
+    active_has_z_crop: bool,
+    prepared_chunk_cache: Vec<CachedPreparedChunk>,
     map_path: Option<PathBuf>,
     loaded_file_stamp: Option<(u64, i64)>,
-    loaded_semantic_stamp: Option<(u64, i64)>,
     map_loaded: bool,
-    semantic_loaded: bool,
     direct_cloud: Vec<ChunkPoint>,
 }
 
@@ -536,11 +785,11 @@ impl NativeRelocalizer {
             metadata: LoadedMapMetadata::default(),
             chunked: false,
             active_center: None,
+            active_has_z_crop: false,
+            prepared_chunk_cache: Vec::new(),
             map_path: None,
             loaded_file_stamp: None,
-            loaded_semantic_stamp: None,
             map_loaded: false,
-            semantic_loaded: false,
             direct_cloud: Vec::new(),
             cfg,
         }
@@ -550,55 +799,26 @@ impl NativeRelocalizer {
         Arc::clone(&self.progress)
     }
 
-    pub fn set_global_localizer(&mut self, mut global_localizer: Box<dyn GlobalLocalizer>) {
-        if global_localizer.available() {
-            if self.chunked {
-                if let Some(full_pts) = self
-                    .map_path
-                    .as_deref()
-                    .and_then(|p| load_finite_chunk_points(p))
-                {
-                    let _ = global_localizer.set_map(&full_pts);
-                } else if !self.direct_cloud.is_empty() {
-                    let _ = global_localizer.set_map(&self.direct_cloud);
-                }
-            } else if !self.direct_cloud.is_empty() {
-                let _ = global_localizer.set_map(&self.direct_cloud);
-            }
-        }
+    pub fn set_global_localizer(&mut self, global_localizer: Box<dyn GlobalLocalizer>) {
+        // Keep full-map BBS3D pyramid lazy until explicit `global_relocalize()`.
         self.global_localizer = global_localizer;
     }
 
     pub fn set_config(&mut self, cfg: NativeRelocalizerConfig) {
         let map_icp_cfg = cfg.map_icp;
         let bbs3d_cfg = cfg.bbs3d.clone();
+        let invalidate_cache = (self.cfg.map_icp.refine_map_resolution
+            - map_icp_cfg.refine_map_resolution)
+            .abs()
+            > 1.0e-9
+            || self.cfg.map_icp.max_map_points != map_icp_cfg.max_map_points
+            || (self.cfg.chunk_load_radius_m - cfg.chunk_load_radius_m).abs() > 1.0e-9;
         self.cfg = cfg;
         self.map_icp.set_config(map_icp_cfg);
-        if self.global_localizer.update_bbs3d_config(&bbs3d_cfg) && self.map_loaded {
-            if self.chunked {
-                let loaded_from_pcd = self
-                    .map_path
-                    .as_deref()
-                    .and_then(|p| self.global_localizer.load_map_from_pcd(p).ok())
-                    .unwrap_or(false);
-                if !loaded_from_pcd {
-                    if let Some(full_pts) = self
-                        .map_path
-                        .as_deref()
-                        .and_then(|p| load_finite_chunk_points(p))
-                    {
-                        let _ = self.global_localizer.set_map(&full_pts);
-                    } else if !self.direct_cloud.is_empty() {
-                        let _ = self.global_localizer.set_map(&self.direct_cloud);
-                    }
-                }
-            } else if !self.direct_cloud.is_empty() {
-                let _ = self.global_localizer.set_map(&self.direct_cloud);
-                if let Some(p) = self.map_path.as_deref() {
-                    self.global_localizer.save_map_cache_for_pcd(p);
-                }
-            }
+        if invalidate_cache {
+            self.prepared_chunk_cache.clear();
         }
+        let _ = self.global_localizer.update_bbs3d_config(&bbs3d_cfg);
     }
 
     pub fn config(&self) -> NativeRelocalizerConfig {
@@ -637,10 +857,6 @@ impl NativeRelocalizer {
         self.chunked
     }
 
-    pub fn semantic_loaded(&self) -> bool {
-        self.semantic_loaded
-    }
-
     pub fn saved_map_cloud(&self) -> &[ChunkPoint] {
         &self.direct_cloud
     }
@@ -665,17 +881,6 @@ impl NativeRelocalizer {
                 _ => false,
             };
         if !same_path {
-            return false;
-        }
-        let map_dir = pcd_path.parent().unwrap_or_else(|| Path::new(""));
-        let semantic_path = map_dir.join(SEMANTIC_MAP_ARTIFACT_FILENAME);
-        let current_semantic_stamp = semantic_path.is_file().then(|| file_stamp(&semantic_path)).flatten();
-        if self.semantic_loaded {
-            return self.loaded_file_stamp == file_stamp(&pcd_path)
-                && self.loaded_semantic_stamp.is_some()
-                && current_semantic_stamp == self.loaded_semantic_stamp;
-        }
-        if current_semantic_stamp.is_some() {
             return false;
         }
         self.loaded_file_stamp.is_some() && file_stamp(&pcd_path) == self.loaded_file_stamp
@@ -707,48 +912,22 @@ impl NativeRelocalizer {
         self.metadata = LoadedMapMetadata::default();
         self.chunked = false;
         self.active_center = None;
+        self.active_has_z_crop = false;
+        self.prepared_chunk_cache.clear();
         self.map_path = None;
         self.loaded_file_stamp = None;
-        self.loaded_semantic_stamp = None;
         self.map_loaded = false;
-        self.semantic_loaded = false;
         self.direct_cloud.clear();
     }
 
-    /// Loads a map directory or `.pcd` file.
-    /// Priority: sibling `semantic_map.bin` -> `SpatialChunkStore::open_or_build` on `map.pcd`.
+    /// Loads a map directory or `.pcd` file via `SpatialChunkStore::open_or_build`.
+    /// Does not eagerly build a full-map BBS3D pyramid: seeded/manual recovery builds a
+    /// compact `+- [28, 28, 12] m` local-tile pyramid on demand, and explicit
+    /// `global_relocalize()` lazily builds the full-map pyramid only if invoked.
     pub fn load_map(&mut self, path: &Path) -> Result<LoadedMapMetadata, String> {
         self.clear();
         let pcd_path = resolve_map_pcd_path(path);
-        let map_dir = pcd_path.parent().unwrap_or_else(|| Path::new(""));
         self.saved_pose_candidates = load_saved_pose_candidates(&pcd_path);
-
-        let semantic_path = map_dir.join(SEMANTIC_MAP_ARTIFACT_FILENAME);
-        if semantic_path.is_file() {
-            if let Ok((_, snapshot)) = self.map_icp.load_semantic_map(&semantic_path) {
-                let pts: Vec<ChunkPoint> = snapshot
-                    .points
-                    .iter()
-                    .map(|p| ChunkPoint {
-                        x: p.x,
-                        y: p.y,
-                        z: p.z,
-                        intensity: p.confidence,
-                    })
-                    .collect();
-                if self.global_localizer.available() {
-                    let _ = self.global_localizer.set_map(&pts);
-                }
-                self.metadata = self.map_icp.metadata();
-                self.direct_cloud = pts;
-                self.loaded_file_stamp = file_stamp(&pcd_path);
-                self.loaded_semantic_stamp = file_stamp(&semantic_path);
-                self.map_path = Some(pcd_path);
-                self.map_loaded = true;
-                self.semantic_loaded = true;
-                return Ok(self.metadata);
-            }
-        }
 
         let opened = self.chunk_store.open_or_build(
             &pcd_path,
@@ -764,86 +943,59 @@ impl NativeRelocalizer {
         self.map_path = Some(pcd_path.clone());
 
         if !opened.chunked {
-            let map_icp = &self.map_icp;
-            let global_localizer = &mut self.global_localizer;
-            let direct_cloud = &opened.direct_cloud;
-            let icp_res = std::thread::scope(|s| {
-                let bbs_handle = if global_localizer.available() {
-                    Some(s.spawn(|| {
-                        if !global_localizer.try_load_map_cache(&pcd_path) {
-                            if global_localizer.set_map(direct_cloud).is_ok() {
-                                global_localizer.save_map_cache_for_pcd(&pcd_path);
-                            }
-                        }
-                    }))
-                } else {
-                    None
-                };
-                let res = map_icp.set_map_points(direct_cloud);
-                if let Some(h) = bbs_handle {
-                    let _ = h.join();
-                }
-                res
-            });
-            icp_res?;
+            self.map_icp.set_map_points(&opened.direct_cloud)?;
             self.direct_cloud = opened.direct_cloud;
         } else {
-            let seed_xy = self
+            let (seed_center, has_z) = self
                 .saved_pose_candidates
                 .first()
-                .map(|p| (p.x, p.y))
-                .or_else(|| self.chunk_store.nearest_tile_center(0.0, 0.0))
-                .unwrap_or((0.0, 0.0));
-            let local_pts =
-                self.chunk_store
-                    .load_radius(seed_xy.0, seed_xy.1, self.cfg.chunk_load_radius_m);
+                .map(|p| ([p.x, p.y, p.z], true))
+                .or_else(|| {
+                    self.chunk_store
+                        .nearest_tile_center(0.0, 0.0)
+                        .map(|(x, y)| ([x, y, 0.0], false))
+                })
+                .unwrap_or(([0.0, 0.0, 0.0], false));
+            let load_r = if has_z {
+                self.local_tile_load_radius_m()
+            } else {
+                self.cfg.chunk_load_radius_m
+            };
+            let local_pts = self
+                .chunk_store
+                .load_radius(seed_center[0], seed_center[1], load_r);
             if local_pts.is_empty() {
                 return Err("chunked_map_empty_window".to_owned());
             }
-            let covers_full_map = self.metadata.point_count > 0
-                && local_pts.len() >= self.metadata.point_count;
-            let map_icp = &self.map_icp;
-            let global_localizer = &mut self.global_localizer;
-            let icp_res = std::thread::scope(|s| {
-                let bbs_handle = if global_localizer.available() {
-                    Some(s.spawn(|| {
-                        // Reuse bbs3d.cache.bin when fresh; otherwise build directly from PCD or in-memory full window.
-                        if global_localizer.try_load_map_cache(&pcd_path) {
-                            return;
-                        }
-                        if covers_full_map {
-                            if global_localizer.set_map(&local_pts).is_ok() {
-                                global_localizer.save_map_cache_for_pcd(&pcd_path);
-                            }
-                        } else if matches!(global_localizer.load_map_from_pcd(&pcd_path), Ok(true)) {
-                            return;
-                        } else if let Some(full_pts) = load_finite_chunk_points(&pcd_path) {
-                            let _ = global_localizer.set_map(&full_pts);
-                        } else {
-                            let _ = global_localizer.set_map(&local_pts);
-                        }
-                    }))
+            let installed_z_crop = if has_z {
+                let half = self.local_tile_half_extents();
+                let c32 = [
+                    seed_center[0] as f32,
+                    seed_center[1] as f32,
+                    seed_center[2] as f32,
+                ];
+                if self.map_icp.set_map_points_cropped(&local_pts, c32, half).is_ok() {
+                    true
                 } else {
-                    None
-                };
-                let res = map_icp.set_map_points(&local_pts);
-                if let Some(h) = bbs_handle {
-                    let _ = h.join();
+                    self.map_icp.set_map_points(&local_pts)?;
+                    false
                 }
-                res
-            });
-            icp_res?;
-            self.active_center = Some(seed_xy);
+            } else {
+                self.map_icp.set_map_points(&local_pts)?;
+                false
+            };
+            self.active_center = Some(seed_center);
+            self.active_has_z_crop = installed_z_crop;
+            self.cache_active_prepared_chunk(seed_center, installed_z_crop);
             self.direct_cloud = local_pts;
         }
 
         self.loaded_file_stamp = file_stamp(&pcd_path);
-        self.loaded_semantic_stamp = None;
         self.map_loaded = true;
         Ok(self.metadata)
     }
 
-    /// Loads an in-memory cloud directly (used by unit/integration tests and live handoffs).
+    /// Loads an in-memory cloud directly without eagerly building a full-map BBS3D pyramid.
     pub fn load_points(
         &mut self,
         points: &[ChunkPoint],
@@ -851,9 +1003,6 @@ impl NativeRelocalizer {
     ) -> Result<LoadedMapMetadata, String> {
         self.clear();
         self.map_icp.set_map_points(points)?;
-        if self.global_localizer.available() {
-            let _ = self.global_localizer.set_map(points);
-        }
         self.metadata = self.map_icp.metadata();
         self.saved_pose_candidates = saved_poses.iter().map(pose_to_lt).collect();
         self.direct_cloud = points.to_vec();
@@ -861,23 +1010,228 @@ impl NativeRelocalizer {
         Ok(self.metadata)
     }
 
+    /// Lazily populates the full-map `GlobalLocalizer` pyramid on demand (only when an
+    /// explicit `global_relocalize()` call needs blind whole-map search).
+    pub fn ensure_global_map_loaded(&mut self) -> bool {
+        if !self.map_loaded || !self.global_localizer.available() {
+            return false;
+        }
+        if self.global_localizer.has_map() {
+            return true;
+        }
+        if let Some(pcd_path) = self.map_path.as_deref() {
+            if self.global_localizer.try_load_map_cache(pcd_path) {
+                return true;
+            }
+            if !self.chunked && !self.direct_cloud.is_empty() {
+                if self.global_localizer.set_map(&self.direct_cloud).is_ok() {
+                    self.global_localizer.save_map_cache_for_pcd(pcd_path);
+                    return true;
+                }
+                return false;
+            }
+            match self.global_localizer.load_map_from_pcd(pcd_path) {
+                Ok(true) => return true,
+                Ok(false) => {
+                    if let Some(full_pts) = load_finite_chunk_points(pcd_path) {
+                        if self.global_localizer.set_map(&full_pts).is_ok() {
+                            self.global_localizer.save_map_cache_for_pcd(pcd_path);
+                            return true;
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if !self.direct_cloud.is_empty() {
+            return self.global_localizer.set_map(&self.direct_cloud).is_ok();
+        }
+        false
+    }
+
+    fn localize_local_tile_bbs3d(
+        &self,
+        scan_body: &[ChunkPoint],
+        body_to_level: &[f64; 9],
+        guess: &Pose3d,
+        local_min: [f64; 3],
+        local_max: [f64; 3],
+    ) -> Option<(GlobalLocalizationResult, Vec<([f32; 16], f64)>)> {
+        let bbs_cfg = self
+            .global_localizer
+            .bbs3d_config()
+            .unwrap_or_else(|| self.cfg.bbs3d.clone());
+        let tile_radius_m = DEFAULT_LOCAL_TILE_HALF_EXTENTS_M[0]
+            .hypot(DEFAULT_LOCAL_TILE_HALF_EXTENTS_M[1]);
+        let chunked_pts;
+        let source_pts: &[ChunkPoint] = if self.chunked && self.chunk_store.is_open() {
+            chunked_pts = self
+                .chunk_store
+                .load_radius(guess.x, guess.y, tile_radius_m);
+            &chunked_pts
+        } else {
+            &self.direct_cloud
+        };
+        if source_pts.is_empty() {
+            return None;
+        }
+
+        let mut local_bbs = Bbs3dLocalizer::new(bbs_cfg);
+        if !local_bbs.build_local_tile_pyramid(
+            source_pts,
+            |p| [p.x as f64, p.y as f64, p.z as f64],
+            [guess.x, guess.y, guess.z],
+            DEFAULT_LOCAL_TILE_HALF_EXTENTS_M,
+        ) {
+            return None;
+        }
+        let (pyr_min, pyr_max) = local_bbs.trans_search_range()?;
+        let lo = [
+            local_min[0].max(pyr_min[0]),
+            local_min[1].max(pyr_min[1]),
+            local_min[2].max(pyr_min[2]),
+        ];
+        let hi = [
+            local_max[0].min(pyr_max[0]),
+            local_max[1].min(pyr_max[1]),
+            local_max[2].min(pyr_max[2]),
+        ];
+        if lo[0] > hi[0] || lo[1] > hi[1] || lo[2] > hi[2] {
+            return None;
+        }
+        if !local_bbs.set_trans_search_range(lo, hi) {
+            return None;
+        }
+        let scan_f32 = chunk_points_to_f32(scan_body);
+        let rot = row_major_to_mat3(body_to_level);
+        let cancel = self.global_localizer.cancel_flag();
+        let res = local_bbs.localize_f32_with_progress(
+            &scan_f32,
+            rot,
+            cancel.as_deref(),
+            Some(&self.progress.bbs_permille),
+        );
+        Some(bbs3d_result_to_candidates(res))
+    }
+
+    fn local_tile_half_extents(&self) -> [f32; 3] {
+        let xy = DEFAULT_LOCAL_TILE_HALF_EXTENTS_M[0]
+            .min(self.cfg.chunk_load_radius_m)
+            .max(10.0) as f32;
+        let z = DEFAULT_LOCAL_TILE_HALF_EXTENTS_M[2] as f32;
+        [xy, xy, z]
+    }
+
+    fn local_tile_load_radius_m(&self) -> f64 {
+        let half = self.local_tile_half_extents();
+        (half[0] as f64)
+            .hypot(half[1] as f64)
+            .min(self.cfg.chunk_load_radius_m)
+    }
+
+    fn cache_active_prepared_chunk(&mut self, center: [f64; 3], has_z_crop: bool) {
+        let Some((prepared, metadata)) = self.map_icp.prepared_target() else {
+            return;
+        };
+        self.prepared_chunk_cache.insert(
+            0,
+            CachedPreparedChunk {
+                center,
+                has_z_crop,
+                prepared,
+                metadata,
+            },
+        );
+        if self.prepared_chunk_cache.len() > MAX_PREPARED_CHUNK_CACHE {
+            self.prepared_chunk_cache.truncate(MAX_PREPARED_CHUNK_CACHE);
+        }
+    }
+
     pub fn ensure_local_map_around(&mut self, x: f64, y: f64) -> Result<(), String> {
-        if !self.chunked || !self.chunk_store.is_open() {
+        self.ensure_local_map_around_impl(x, y, None)
+    }
+
+    pub fn ensure_local_map_around_xyz(&mut self, x: f64, y: f64, z: f64) -> Result<(), String> {
+        self.ensure_local_map_around_impl(x, y, Some(z))
+    }
+
+    fn ensure_local_map_around_impl(
+        &mut self,
+        x: f64,
+        y: f64,
+        z: Option<f64>,
+    ) -> Result<(), String> {
+        let use_chunks = self.chunked && self.chunk_store.is_open();
+        let use_direct_crop =
+            !self.chunked && z.is_some() && self.direct_cloud.len() > LOCAL_CROP_POINT_THRESHOLD;
+        if !use_chunks && !use_direct_crop {
             return Ok(());
         }
-        if let Some((cx, cy)) = self.active_center {
-            if (x - cx).hypot(y - cy) < self.cfg.recenter_distance_m {
+
+        let recenter_xy = self.cfg.recenter_distance_m;
+        if let Some(active) = self.active_center {
+            if chunk_covers_query(active, self.active_has_z_crop, x, y, z, recenter_xy) {
                 return Ok(());
             }
         }
-        let local_pts = self
-            .chunk_store
-            .load_radius(x, y, self.cfg.chunk_load_radius_m);
-        if local_pts.is_empty() {
+
+        if let Some(pos) = self.prepared_chunk_cache.iter().position(|entry| {
+            chunk_covers_query(entry.center, entry.has_z_crop, x, y, z, recenter_xy)
+        }) {
+            let entry = self.prepared_chunk_cache.remove(pos);
+            let center = entry.center;
+            let has_z_crop = entry.has_z_crop;
+            let prepared = Arc::clone(&entry.prepared);
+            let metadata = entry.metadata;
+            self.prepared_chunk_cache.insert(0, entry);
+            self.map_icp.set_prepared_target(prepared, metadata)?;
+            self.active_center = Some(center);
+            self.active_has_z_crop = has_z_crop;
             return Ok(());
         }
-        self.map_icp.set_map_points(&local_pts)?;
-        self.active_center = Some((x, y));
+
+        let half = self.local_tile_half_extents();
+        if use_chunks {
+            let load_r = if z.is_some() {
+                self.local_tile_load_radius_m()
+            } else {
+                self.cfg.chunk_load_radius_m
+            };
+            let local_pts = self.chunk_store.load_radius(x, y, load_r);
+            if local_pts.is_empty() {
+                return Ok(());
+            }
+            let (center, has_z_crop) = if let Some(qz) = z {
+                let c32 = [x as f32, y as f32, qz as f32];
+                if self.map_icp.set_map_points_cropped(&local_pts, c32, half).is_ok() {
+                    ([x, y, qz], true)
+                } else {
+                    self.map_icp.set_map_points(&local_pts)?;
+                    ([x, y, 0.0], false)
+                }
+            } else {
+                self.map_icp.set_map_points(&local_pts)?;
+                ([x, y, 0.0], false)
+            };
+            self.active_center = Some(center);
+            self.active_has_z_crop = has_z_crop;
+            self.cache_active_prepared_chunk(center, has_z_crop);
+            return Ok(());
+        }
+
+        if let Some(qz) = z {
+            let c32 = [x as f32, y as f32, qz as f32];
+            if self
+                .map_icp
+                .set_map_points_cropped(&self.direct_cloud, c32, half)
+                .is_ok()
+            {
+                let center = [x, y, qz];
+                self.active_center = Some(center);
+                self.active_has_z_crop = true;
+                self.cache_active_prepared_chunk(center, true);
+            }
+        }
         Ok(())
     }
 
@@ -918,7 +1272,11 @@ impl NativeRelocalizer {
             self.progress.reset();
             self.progress.set(RELOC_PHASE_ICP_REFINE, 350);
         }
-        let _ = self.ensure_local_map_around(guess_map_body.x, guess_map_body.y);
+        let _ = self.ensure_local_map_around_xyz(
+            guess_map_body.x,
+            guess_map_body.y,
+            guess_map_body.z,
+        );
         let odom_lt = pose_to_lt(odom_body);
         let raw_guess = pose_to_matrix(&pose_to_lt(guess_map_body));
         let is_yaw_only_seed =
@@ -956,12 +1314,39 @@ impl NativeRelocalizer {
             };
         }
         if !icp.ok {
+            // When explicit seeded ICP fails (e.g. LIO drift > 0.75 m capture window), try
+            // bounded local BBS3D recovery around `guess +- [8, 8, 2] m` using a compact
+            // on-demand `+- [28, 28, 12] m` local-tile pyramid (never forcing a full-map build).
+            if !refine_prediction && self.global_localizer.available() {
+                let local_outcome =
+                    self.local_bbs3d_relocalize(scan_body, odom_body, guess_map_body);
+                if local_outcome.cancelled || local_outcome.ok || local_outcome.ambiguous {
+                    return local_outcome;
+                }
+            }
             return RelocalizeOutcome {
                 engine: engine.to_owned(),
                 message: icp.message.clone(),
                 icp,
                 ..RelocalizeOutcome::default()
             };
+        }
+
+        if refine_prediction {
+            let max_mse = self.cfg.map_icp.seed_max_mse.max(self.cfg.global_max_fitness);
+            let min_overlap = self.cfg.map_icp.seed_min_overlap_ratio.max(0.0);
+            if !icp.fitness.is_finite()
+                || (max_mse > 0.0 && icp.fitness > max_mse)
+                || !icp.overlap_inlier_ratio.is_finite()
+                || icp.overlap_inlier_ratio < min_overlap
+            {
+                return RelocalizeOutcome {
+                    engine: engine.to_owned(),
+                    message: "icp_quality_rejected".to_owned(),
+                    icp,
+                    ..RelocalizeOutcome::default()
+                };
+            }
         }
 
         let (map_body_lt, map_odom_lt) = compose_map_odom(&icp.transform_col_major, &odom_lt);
@@ -977,11 +1362,221 @@ impl NativeRelocalizer {
         }
     }
 
+    /// Bounded `+- [8, 8, 2] m` local BBS3D + ambiguity-checked 6-DoF ICP recovery around
+    /// `guess_map_body`, skipping `verify_seed` when the caller already proved the guess is
+    /// outside the local ICP basin.
+    pub fn local_bbs3d_relocalize(
+        &mut self,
+        scan_body: &[ChunkPoint],
+        odom_body: &Pose3d,
+        guess_map_body: &Pose3d,
+    ) -> RelocalizeOutcome {
+        if !self.has_map() {
+            return RelocalizeOutcome {
+                engine: "local_bbs3d_gicp".to_owned(),
+                message: "map_not_loaded".to_owned(),
+                ..RelocalizeOutcome::default()
+            };
+        }
+        if !guess_map_body.is_finite() || !odom_body.is_finite() {
+            return RelocalizeOutcome {
+                engine: "local_bbs3d_gicp".to_owned(),
+                message: "invalid_pose_input".to_owned(),
+                ..RelocalizeOutcome::default()
+            };
+        }
+        if !self.global_localizer.available() {
+            return RelocalizeOutcome {
+                engine: "local_bbs3d_gicp".to_owned(),
+                message: "global_localizer_unavailable".to_owned(),
+                ..RelocalizeOutcome::default()
+            };
+        }
+        let odom_lt = pose_to_lt(odom_body);
+        let filtered = filter_scan_by_range(scan_body, self.cfg.scan_max_range_m);
+        let icp_scan = filtered.as_deref().unwrap_or(scan_body);
+        let local_min = [
+            guess_map_body.x - LOCAL_RECOVERY_HALF_XY_M,
+            guess_map_body.y - LOCAL_RECOVERY_HALF_XY_M,
+            guess_map_body.z - LOCAL_RECOVERY_HALF_Z_M,
+        ];
+        let local_max = [
+            guess_map_body.x + LOCAL_RECOVERY_HALF_XY_M,
+            guess_map_body.y + LOCAL_RECOVERY_HALF_XY_M,
+            guess_map_body.z + LOCAL_RECOVERY_HALF_Z_M,
+        ];
+        let body_to_level = body_to_gravity_frame(&odom_lt);
+        self.progress.set(RELOC_PHASE_GLOBAL_SEARCH, 650);
+        let local_search = if self.global_localizer.has_map() {
+            self.global_localizer.localize_in_range_with_progress(
+                scan_body,
+                &body_to_level,
+                local_min,
+                local_max,
+                Some(&self.progress.bbs_permille),
+            )
+        } else if self.global_localizer.bbs3d_config().is_some() {
+            self.localize_local_tile_bbs3d(
+                scan_body,
+                &body_to_level,
+                guess_map_body,
+                local_min,
+                local_max,
+            )
+        } else {
+            None
+        };
+        let Some((gl_res, runner_ups)) = local_search else {
+            return RelocalizeOutcome {
+                engine: "local_bbs3d_gicp".to_owned(),
+                message: "local_bbs3d_unavailable".to_owned(),
+                ..RelocalizeOutcome::default()
+            };
+        };
+        self.refine_global_candidates(
+            icp_scan,
+            &odom_lt,
+            gl_res,
+            &runner_ups,
+            "local_bbs3d_gicp",
+        )
+    }
+
     fn passes_global_quality(&self, icp: &MapIcpResult) -> bool {
+        let max_mse = if self.cfg.global_max_fitness.is_finite() && self.cfg.global_max_fitness > 0.0
+        {
+            self.cfg.global_max_fitness
+        } else {
+            self.cfg.map_icp.seed_max_mse.max(0.0)
+        };
+        let min_overlap = self
+            .cfg
+            .global_min_overlap
+            .max(self.cfg.map_icp.seed_min_overlap_ratio.max(0.0));
         icp.ok
+            && icp.converged
+            && icp.fitness.is_finite()
             && icp.fitness >= 0.0
-            && icp.fitness <= self.cfg.global_max_fitness
-            && icp.overlap_inlier_ratio >= self.cfg.global_min_overlap
+            && icp.fitness <= max_mse
+            && icp.overlap_inlier_ratio.is_finite()
+            && icp.overlap_inlier_ratio >= min_overlap
+    }
+
+    fn refine_global_candidates(
+        &mut self,
+        icp_scan: &[ChunkPoint],
+        odom_lt: &LtSlamPose3d,
+        gl_res: GlobalLocalizationResult,
+        runner_ups: &[([f32; 16], f64)],
+        engine: &str,
+    ) -> RelocalizeOutcome {
+        if self.map_icp.is_cancelled()
+            || self
+                .global_localizer
+                .cancel_flag()
+                .is_some_and(|f| f.load(Ordering::Acquire))
+        {
+            return RelocalizeOutcome {
+                cancelled: true,
+                engine: engine.to_owned(),
+                message: "relocalization_cancelled".to_owned(),
+                ..RelocalizeOutcome::default()
+            };
+        }
+        // Never invoke unguarded ICP refinement when BBS3D fails or reports zero/NaN score.
+        if !gl_res.success
+            || !gl_res.score_percentage.is_finite()
+            || gl_res.score_percentage <= 0.0
+        {
+            return RelocalizeOutcome {
+                engine: engine.to_owned(),
+                message: if gl_res.message.is_empty() {
+                    "global_localization_failed".to_owned()
+                } else {
+                    gl_res.message
+                },
+                ..RelocalizeOutcome::default()
+            };
+        }
+
+        let mut guesses: Vec<[f32; 16]> = Vec::with_capacity(1 + runner_ups.len());
+        guesses.push(gl_res.pose_col_major);
+        for &(pose, score) in runner_ups {
+            if score + BBS3D_RUNNER_UP_SCORE_MARGIN >= gl_res.score_percentage {
+                guesses.push(pose);
+            }
+        }
+
+        self.progress.set(RELOC_PHASE_ICP_REFINE, 900);
+        let mut passing: Vec<MapIcpResult> = Vec::with_capacity(guesses.len());
+        let mut first_icp = MapIcpResult::default();
+        for (idx, guess) in guesses.iter().enumerate() {
+            let guess_x = guess[12] as f64;
+            let guess_y = guess[13] as f64;
+            let guess_z = guess[14] as f64;
+            let _ = self.ensure_local_map_around_xyz(guess_x, guess_y, guess_z);
+            let gen = self.map_icp.generation();
+            let refined = self.map_icp.refine(icp_scan, guess, Some(gen));
+            if idx == 0 {
+                first_icp = refined.clone();
+            }
+            if refined.cancelled {
+                return RelocalizeOutcome {
+                    cancelled: true,
+                    engine: engine.to_owned(),
+                    message: "relocalization_cancelled".to_owned(),
+                    icp: refined,
+                    ..RelocalizeOutcome::default()
+                };
+            }
+            if self.passes_global_quality(&refined) {
+                passing.push(refined);
+            }
+        }
+        self.progress.set(RELOC_PHASE_ICP_REFINE, 970);
+
+        if passing.is_empty() {
+            return RelocalizeOutcome {
+                engine: engine.to_owned(),
+                message: "global_icp_quality_rejected".to_owned(),
+                icp: first_icp,
+                ..RelocalizeOutcome::default()
+            };
+        }
+
+        passing.sort_by(|a, b| a.fitness.total_cmp(&b.fitness));
+        let best = passing[0].clone();
+        for alt in &passing[1..] {
+            if !poses_ambiguous_separated(&best.transform_col_major, &alt.transform_col_major) {
+                continue;
+            }
+            let fitness_gap = (alt.fitness - best.fitness).abs();
+            let overlap_gap = (alt.overlap_inlier_ratio - best.overlap_inlier_ratio).abs();
+            let fitness_tol = 0.005_f64.max(best.fitness * 0.5);
+            if fitness_gap <= fitness_tol && overlap_gap <= 0.08 {
+                return RelocalizeOutcome {
+                    ok: false,
+                    cancelled: false,
+                    ambiguous: true,
+                    engine: engine.to_owned(),
+                    message: "global_relocalize_ambiguous".to_owned(),
+                    icp: best,
+                    ..RelocalizeOutcome::default()
+                };
+            }
+        }
+
+        let (map_body_lt, map_odom_lt) = compose_map_odom(&best.transform_col_major, odom_lt);
+        RelocalizeOutcome {
+            ok: true,
+            cancelled: false,
+            ambiguous: false,
+            engine: engine.to_owned(),
+            message: "global_relocalized".to_owned(),
+            map_body: lt_to_pose(map_body_lt),
+            map_odom: lt_to_pose(map_odom_lt),
+            icp: best,
+        }
     }
 
     /// Global relocalization: tries saved `poses.txt` endpoint candidates first,
@@ -1011,11 +1606,36 @@ impl NativeRelocalizer {
             self.progress.set(RELOC_PHASE_SAVED_POSE, 100);
             let mut evals = Vec::with_capacity(candidates.len());
             let mut icp_results = Vec::with_capacity(candidates.len());
+            let can_prescreen =
+                self.global_localizer.available() && self.global_localizer.has_map();
 
             for (cand_idx, cand) in candidates.iter().enumerate() {
-                let _ = self.ensure_local_map_around(cand.x, cand.y);
-                let gen = self.map_icp.generation();
                 let seed_mat = with_measured_tilt(&pose_to_matrix(cand), &odom_lt);
+                // Pre-screen endpoint with a <1 ms single-pose BBS3D voxel check before
+                // rebuilding the local 200k-point MapIcp chunk neighborhood.
+                if can_prescreen {
+                    if let Some(pre_score) = self.global_localizer.score_pose(icp_scan, &seed_mat) {
+                        if pre_score < PHASE1_PRESCREEN_MIN_SCORE {
+                            self.progress.set(
+                                RELOC_PHASE_SAVED_POSE,
+                                100 + ((cand_idx as u32 + 1) * 100) / total_cands,
+                            );
+                            evals.push(LtSlamSavedCandidateEval {
+                                map_body_col_major: seed_mat,
+                                quality: -1.0,
+                                status: LT_SLAM_CANDIDATE_FAILED,
+                                _pad: [0; 7],
+                            });
+                            icp_results.push(MapIcpResult {
+                                message: "prescreen_rejected".to_owned(),
+                                ..MapIcpResult::default()
+                            });
+                            continue;
+                        }
+                    }
+                }
+                let _ = self.ensure_local_map_around_xyz(cand.x, cand.y, cand.z);
+                let gen = self.map_icp.generation();
                 let res = self.map_icp.verify_seed(icp_scan, &seed_mat, Some(gen));
                 self.progress.set(
                     RELOC_PHASE_SAVED_POSE,
@@ -1081,7 +1701,7 @@ impl NativeRelocalizer {
                 }
                 LT_SLAM_SAVED_SELECT_AMBIGUOUS => {
                     // Fall through to Phase 2 global BBS3D when available instead of aborting early.
-                    if !(self.global_localizer.available() && self.global_localizer.has_map()) {
+                    if !self.global_localizer.available() {
                         return RelocalizeOutcome {
                             ok: false,
                             cancelled: false,
@@ -1097,79 +1717,22 @@ impl NativeRelocalizer {
             }
         }
 
-        // Phase 2: Pluggable global localizer (e.g. BBS3D) + ICP refinement.
-        if self.global_localizer.available() && self.global_localizer.has_map() {
+        // Phase 2: Explicit global relocalization lazily builds the full-map pyramid on demand.
+        if self.global_localizer.available() && self.ensure_global_map_loaded() {
             self.progress.set(RELOC_PHASE_GLOBAL_SEARCH, 200);
             let body_to_level = body_to_gravity_frame(&odom_lt);
-            let gl_res = self.global_localizer.localize_with_progress(
+            let (gl_res, runner_ups) = self.global_localizer.localize_candidates_with_progress(
                 scan_body,
                 &body_to_level,
                 Some(&self.progress.bbs_permille),
             );
-            if self.map_icp.is_cancelled()
-                || self
-                    .global_localizer
-                    .cancel_flag()
-                    .is_some_and(|f| f.load(Ordering::Acquire))
-            {
-                return RelocalizeOutcome {
-                    cancelled: true,
-                    engine: "bbs3d_gicp".to_owned(),
-                    message: "relocalization_cancelled".to_owned(),
-                    ..RelocalizeOutcome::default()
-                };
-            }
-            if !gl_res.success {
-                return RelocalizeOutcome {
-                    engine: "bbs3d_gicp".to_owned(),
-                    message: if gl_res.message.is_empty() {
-                        "global_localization_failed".to_owned()
-                    } else {
-                        gl_res.message
-                    },
-                    ..RelocalizeOutcome::default()
-                };
-            }
-
-            self.progress.set(RELOC_PHASE_ICP_REFINE, 900);
-            let guess_x = gl_res.pose_col_major[12] as f64;
-            let guess_y = gl_res.pose_col_major[13] as f64;
-            let _ = self.ensure_local_map_around(guess_x, guess_y);
-            let gen = self.map_icp.generation();
-            let refined = self
-                .map_icp
-                .refine(icp_scan, &gl_res.pose_col_major, Some(gen));
-            self.progress.set(RELOC_PHASE_ICP_REFINE, 970);
-            if refined.cancelled {
-                return RelocalizeOutcome {
-                    cancelled: true,
-                    engine: "bbs3d_gicp".to_owned(),
-                    message: "relocalization_cancelled".to_owned(),
-                    icp: refined,
-                    ..RelocalizeOutcome::default()
-                };
-            }
-            if !self.passes_global_quality(&refined) {
-                return RelocalizeOutcome {
-                    engine: "bbs3d_gicp".to_owned(),
-                    message: "global_icp_quality_rejected".to_owned(),
-                    icp: refined,
-                    ..RelocalizeOutcome::default()
-                };
-            }
-
-            let (map_body_lt, map_odom_lt) =
-                compose_map_odom(&refined.transform_col_major, &odom_lt);
-            return RelocalizeOutcome {
-                ok: true,
-                cancelled: false,
-                ambiguous: false,
-                engine: "bbs3d_gicp".to_owned(),
-                message: "global_relocalized".to_owned(),
-                map_body: lt_to_pose(map_body_lt),
-                map_odom: lt_to_pose(map_odom_lt),
-                icp: refined,
-            };
+            return self.refine_global_candidates(
+                icp_scan,
+                &odom_lt,
+                gl_res,
+                &runner_ups,
+                "bbs3d_gicp",
+            );
         }
 
         if !self.saved_pose_candidates.is_empty() {
@@ -1192,10 +1755,9 @@ impl NativeRelocalizer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::semantic_map_client::{write_semantic_map_binary_atomic, SemanticMapBinaryChunk};
 
     #[test]
-    fn semantic_reloc_invalidates_on_pcd_change() {
+    fn pcd_stamp_invalidates_loaded_map() {
         let dir = std::env::temp_dir().join(format!(
             "lingtu_native_reloc_stamp_{}",
             std::process::id()
@@ -1209,44 +1771,12 @@ mod tests {
         )
         .unwrap();
 
-        let mut chunk = SemanticMapBinaryChunk {
-            generation: 1,
-            voxel_size_m: 0.2,
-            frame_id: "map".to_owned(),
-            taxonomy: "lingtu-room".to_owned(),
-            taxonomy_version: 1,
-            ..SemanticMapBinaryChunk::default()
-        };
-        for i in 0..4 {
-            chunk.index_x.push(i);
-            chunk.index_y.push(0);
-            chunk.index_z.push(0);
-            chunk.center_x_m.push(i as f32);
-            chunk.center_y_m.push(0.0);
-            chunk.center_z_m.push(0.0);
-            chunk.occupancy_probability.push(0.9);
-            chunk.hit_count.push(2);
-            chunk.miss_count.push(0);
-            chunk.point_count.push(2);
-            chunk.mean_x_m.push(i as f32);
-            chunk.mean_y_m.push(0.0);
-            chunk.mean_z_m.push(0.0);
-            chunk.covariance_xx.push(0.0);
-            chunk.covariance_xy.push(0.0);
-            chunk.covariance_xz.push(0.0);
-            chunk.covariance_yy.push(0.0);
-            chunk.covariance_yz.push(0.0);
-            chunk.covariance_zz.push(0.0);
-            chunk.dominant_label.push(1);
-            chunk.semantic_confidence.push(0.9);
-        }
-        write_semantic_map_binary_atomic(&dir.join(SEMANTIC_MAP_ARTIFACT_FILENAME), &chunk).unwrap();
-
         let mut reloc = NativeRelocalizer::new(NativeRelocalizerConfig::default());
         assert!(reloc.load_map(&dir).is_ok());
         assert!(reloc.matches_loaded_map(&dir));
+        // load_map must stay lazy and skip building the full-map BBS3D pyramid.
+        assert!(!reloc.global_localizer.has_map());
 
-        // Rewriting map.pcd with a different size invalidates semantic_loaded cache even if semantic_map.bin wasn't touched.
         fs::write(
             &pcd_path,
             "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 3\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS 3\nDATA ascii\n0 0 0\n1 0 0\n2 0 0\n",
@@ -1256,7 +1786,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // Verify NativeRelocalizer writes bbs3d.cache.bin, hits it on reload, and invalidates on rewrite.
+    // Verify load_map skips eager full-map BBS3D build while lazy ensure_global_map_loaded
+    // writes bbs3d.cache.bin, hits it on reload, and invalidates on rewrite.
     #[test]
     fn bbs3d_cache_hits_and_invalidates() {
         let dir = std::env::temp_dir().join(format!(
@@ -1284,10 +1815,15 @@ mod tests {
         let mut reloc = NativeRelocalizer::new(NativeRelocalizerConfig::default());
         assert!(reloc.load_map(&dir).is_ok());
         let cache_path = dir.join(BBS3D_CACHE_FILENAME);
+        assert!(!reloc.global_localizer.has_map());
+        assert!(!cache_path.is_file());
+        assert!(reloc.ensure_global_map_loaded());
         assert!(cache_path.is_file());
 
         let mut reloc2 = NativeRelocalizer::new(NativeRelocalizerConfig::default());
         assert!(reloc2.load_map(&dir).is_ok());
+        assert!(!reloc2.global_localizer.has_map());
+        assert!(reloc2.ensure_global_map_loaded());
         let sample: Vec<ChunkPoint> = pts
             .iter()
             .step_by(8)
@@ -1304,7 +1840,7 @@ mod tests {
         assert_eq!(r1.success, r2.success);
         assert_eq!(r1.score_percentage, r2.score_percentage);
 
-        // Rewrite map.pcd with different size so cache misses and regenerates.
+        // Rewrite map.pcd with different size so cache misses and regenerates lazily.
         pts.push(lingtu_map_core_rs::common::LtMapPointXyz {
             x: 5.0,
             y: 5.0,
@@ -1313,6 +1849,7 @@ mod tests {
         lingtu_map_core_rs::pcd::write_binary_xyz_pcd_file(&pcd_path, &pts).unwrap();
         let mut reloc3 = NativeRelocalizer::new(NativeRelocalizerConfig::default());
         assert!(reloc3.load_map(&dir).is_ok());
+        assert!(reloc3.ensure_global_map_loaded());
         assert!(cache_path.is_file());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1349,6 +1886,314 @@ mod tests {
 
         let too_few = mk_pts(49, 20);
         assert!(filter_scan_by_range(&too_few, 12.0).is_none());
+    }
+
+    fn build_room_cloud(z_off: f32, include_pillar: bool) -> Vec<ChunkPoint> {
+        let mut pts = Vec::new();
+        let step = 0.25_f32;
+        let mut x = 0.0_f32;
+        while x <= 8.0 + 1e-4 {
+            let mut y = 0.0_f32;
+            while y <= 6.0 + 1e-4 {
+                pts.push(ChunkPoint { x, y, z: z_off, intensity: 1.0 });
+                y += step;
+            }
+            let mut z = z_off;
+            while z <= z_off + 2.5 + 1e-4 {
+                pts.push(ChunkPoint { x, y: 0.0, z, intensity: 1.0 });
+                pts.push(ChunkPoint { x, y: 6.0, z, intensity: 1.0 });
+                z += step;
+            }
+            x += step;
+        }
+        let mut y = 0.0_f32;
+        while y <= 6.0 + 1e-4 {
+            let mut z = z_off;
+            while z <= z_off + 2.5 + 1e-4 {
+                pts.push(ChunkPoint { x: 0.0, y, z, intensity: 1.0 });
+                pts.push(ChunkPoint { x: 8.0, y, z, intensity: 1.0 });
+                z += step;
+            }
+            y += step;
+        }
+        if include_pillar {
+            let mut px = 1.5_f32;
+            while px <= 2.5 + 1e-4 {
+                let mut z = z_off;
+                while z <= z_off + 2.5 + 1e-4 {
+                    pts.push(ChunkPoint { x: px, y: 1.5, z, intensity: 1.0 });
+                    pts.push(ChunkPoint { x: px, y: 2.5, z, intensity: 1.0 });
+                    z += step;
+                }
+                px += step;
+            }
+            let mut py = 1.5_f32;
+            while py <= 2.5 + 1e-4 {
+                let mut z = z_off;
+                while z <= z_off + 2.5 + 1e-4 {
+                    pts.push(ChunkPoint { x: 1.5, y: py, z, intensity: 1.0 });
+                    pts.push(ChunkPoint { x: 2.5, y: py, z, intensity: 1.0 });
+                    z += step;
+                }
+                py += step;
+            }
+        }
+        pts
+    }
+
+    // Search-only config updates must preserve the built pyramid; pyramid-affecting updates rebuild.
+    #[test]
+    fn config_update_keeps_pyramid() {
+        let mut bbs = Bbs3dGlobalLocalizer::new(Bbs3dConfig::indoor_field());
+        let cloud = build_room_cloud(0.0, true);
+        assert!(bbs.set_map(&cloud).is_ok());
+        assert!(bbs.has_map());
+
+        let mut search_only = Bbs3dConfig::indoor_field();
+        search_only.timeout_ms = 5_000;
+        search_only.score_threshold = 0.65;
+        search_only.num_threads = 1;
+        assert!(!bbs.update_bbs3d_config(&search_only));
+        assert!(bbs.has_map());
+        assert_eq!(bbs.bbs3d_config().unwrap().timeout_ms, 5_000);
+
+        let mut pyramid_chg = search_only;
+        pyramid_chg.min_level_res = 0.4;
+        assert!(bbs.update_bbs3d_config(&pyramid_chg));
+        assert!(!bbs.has_map());
+    }
+
+    // Identical stacked Floor 1 & Floor 2 must flag `ambiguous = true` instead of silent wrong-floor lock.
+    #[test]
+    fn global_flags_identical_floors() {
+        let mut map = build_room_cloud(0.0, true);
+        let floor1_len = map.len();
+        map.extend(build_room_cloud(4.0, true));
+
+        let mut cfg = NativeRelocalizerConfig::default();
+        cfg.bbs3d = Bbs3dConfig {
+            min_level_res: 0.5,
+            max_level: 4,
+            trans_search_margin: 1.0,
+            roll_pitch_margin: 0.02,
+            score_threshold: 0.80,
+            source_voxel_size: 0.5,
+            source_max_range: 10.0,
+            timeout_ms: 15_000,
+            num_threads: 2,
+            ..Bbs3dConfig::default()
+        };
+        let mut reloc = NativeRelocalizer::new(cfg);
+        assert!(reloc.load_points(&map, Vec::new()).is_ok());
+
+        let t_true = [4.0_f32, 3.0, 0.8];
+        let scan: Vec<ChunkPoint> = map[..floor1_len]
+            .iter()
+            .map(|p| ChunkPoint {
+                x: p.x - t_true[0],
+                y: p.y - t_true[1],
+                z: p.z - t_true[2],
+                intensity: 1.0,
+            })
+            .collect();
+        let outcome = reloc.global_relocalize(&scan, &Pose3d::default());
+        assert!(
+            !outcome.ok && outcome.ambiguous,
+            "identical floors must report ambiguous=true, got ok={} amb={} msg={}",
+            outcome.ok,
+            outcome.ambiguous,
+            outcome.message
+        );
+    }
+
+    // Seeded relocalize with >0.75 m drift recovers via on-demand local-tile BBS3D
+    // (+-[8,8,2] m search inside +-[28,28,12] m tile) without eagerly building a full-map pyramid.
+    #[test]
+    fn bounded_local_bbs3d_recovers() {
+        let map = build_room_cloud(0.0, true);
+        let mut cfg = NativeRelocalizerConfig::default();
+        cfg.bbs3d = Bbs3dConfig {
+            min_level_res: 0.5,
+            max_level: 4,
+            trans_search_margin: 1.0,
+            roll_pitch_margin: 0.02,
+            score_threshold: 0.80,
+            source_voxel_size: 0.5,
+            source_max_range: 10.0,
+            timeout_ms: 15_000,
+            num_threads: 2,
+            ..Bbs3dConfig::default()
+        };
+        let mut reloc = NativeRelocalizer::new(cfg);
+        assert!(reloc.load_points(&map, Vec::new()).is_ok());
+        assert!(
+            !reloc.global_localizer.has_map(),
+            "load_points must skip eager full-map BBS3D pyramid build"
+        );
+
+        let t_true = [4.5_f64, 3.2, 0.8];
+        let scan: Vec<ChunkPoint> = map
+            .iter()
+            .map(|p| ChunkPoint {
+                x: p.x - t_true[0] as f32,
+                y: p.y - t_true[1] as f32,
+                z: p.z - t_true[2] as f32,
+                intensity: 1.0,
+            })
+            .collect();
+        // Drifted seed 5.7 m XY, 0.9 m Z, and 43 deg yaw off (well outside verify_seed's
+        // +-[0.75, 0.75, 0.60] m / 15 deg window, inside +-[8, 8, 2] m local BBS3D recovery).
+        let yaw_err = 0.75_f64;
+        let mut drifted_guess =
+            Pose3d::translation(t_true[0] - 4.5, t_true[1] + 3.5, t_true[2] + 0.9);
+        drifted_guess.qz = (0.5 * yaw_err).sin();
+        drifted_guess.qw = (0.5 * yaw_err).cos();
+        let outcome = reloc.relocalize(&scan, &Pose3d::default(), &drifted_guess, false);
+        assert!(
+            outcome.ok,
+            "bounded local BBS3D recovery failed: engine={} msg={}",
+            outcome.engine,
+            outcome.message
+        );
+        assert_eq!(outcome.engine, "local_bbs3d_gicp");
+        let err = ((outcome.map_body.x - t_true[0]).powi(2)
+            + (outcome.map_body.y - t_true[1]).powi(2)
+            + (outcome.map_body.z - t_true[2]).powi(2))
+        .sqrt();
+        assert!(err < 0.15, "recovered pose error too high: {err:.3} m");
+        assert!(
+            !reloc.global_localizer.has_map(),
+            "on-demand local-tile recovery must not trigger full-map pyramid build"
+        );
+    }
+
+    // Zero-score or failed BBS3D result must never trigger unguarded MapIcp::refine false lock.
+    #[test]
+    fn zero_score_bbs3d_rejected() {
+        let map = build_room_cloud(0.0, true);
+        let mut reloc = NativeRelocalizer::new(NativeRelocalizerConfig::default());
+        assert!(reloc.load_points(&map, Vec::new()).is_ok());
+
+        let zero_score = GlobalLocalizationResult {
+            success: true,
+            pose_col_major: IDENTITY_COL_MAJOR,
+            score_percentage: 0.0,
+            elapsed_ms: 1.0,
+            message: "zero_score".to_owned(),
+        };
+        let odom = LtSlamPose3d::default();
+        let out = reloc.refine_global_candidates(&map, &odom, zero_score, &[], "bbs3d_gicp");
+        assert!(!out.ok, "score==0.0 BBS3D output must never be accepted");
+
+        let failed = GlobalLocalizationResult {
+            success: false,
+            pose_col_major: IDENTITY_COL_MAJOR,
+            score_percentage: 0.0,
+            elapsed_ms: 1.0,
+            message: "bbs3d_no_match".to_owned(),
+        };
+        let out2 = reloc.refine_global_candidates(&map, &odom, failed, &[], "bbs3d_gicp");
+        assert!(!out2.ok, "success==false BBS3D output must never be accepted");
+    }
+
+    // Phase-1 single-pose BBS3D pre-screen rejects distant poses.txt endpoints without
+    // recentering/rebuilding the chunked local ICP map.
+    #[test]
+    fn phase1_prescreen_skips_distant() {
+        let dir = std::env::temp_dir().join(format!(
+            "lt_prescreen_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut pts = Vec::new();
+        for p in build_room_cloud(0.0, true) {
+            pts.push(LtMapPointXyz { x: p.x, y: p.y, z: p.z });
+        }
+        // Second distinct room 80 m away (different tile).
+        for p in build_room_cloud(0.0, false) {
+            pts.push(LtMapPointXyz { x: p.x + 80.0, y: p.y, z: p.z });
+        }
+        let pcd_path = dir.join("map.pcd");
+        lingtu_map_core_rs::pcd::write_binary_xyz_pcd_file(&pcd_path, &pts).unwrap();
+        // poses.txt puts saved endpoint at (84, 3, 0.8) — 80 m away from our scan in room 0!
+        fs::write(dir.join("poses.txt"), "0 84.0 3.0 0.8 1.0 0.0 0.0 0.0\n").unwrap();
+
+        let mut cfg = NativeRelocalizerConfig::default();
+        cfg.chunk_size_m = 20.0;
+        cfg.chunk_load_radius_m = 25.0;
+        cfg.min_points_for_chunking = 500;
+        cfg.bbs3d = Bbs3dConfig {
+            min_level_res: 0.5,
+            max_level: 4,
+            trans_search_margin: 1.0,
+            roll_pitch_margin: 0.02,
+            score_threshold: 0.80,
+            source_voxel_size: 0.5,
+            source_max_range: 10.0,
+            timeout_ms: 15_000,
+            num_threads: 2,
+            ..Bbs3dConfig::default()
+        };
+        let mut reloc = NativeRelocalizer::new(cfg);
+        assert!(reloc.load_map(&dir).is_ok());
+        assert!(reloc.is_chunked());
+        assert!(!reloc.global_localizer.has_map());
+        assert!(reloc.ensure_global_map_loaded());
+        // Pre-center local map on room 0 and record ICP map generation.
+        assert!(reloc.ensure_local_map_around(4.0, 3.0).is_ok());
+        let gen_before = reloc.map_icp().generation();
+
+        // Scan at room 0 (x=4, y=3, z=0.8) has pillar + walls; endpoint at x=84 lacks pillar &
+        // we shift scan in Z/X so endpoint at (84, 3, 0.8) fails pre-screen -> zero recenter to x=84!
+        let scan: Vec<ChunkPoint> = build_room_cloud(0.0, true)
+            .into_iter()
+            .map(|p| ChunkPoint {
+                x: p.x - 4.0,
+                y: p.y - 3.0,
+                z: p.z - 0.8,
+                intensity: 1.0,
+            })
+            .collect();
+        // Verify pre-screen score at (4, 3, 0.8) is high while at (40, 40, 0.8) is 0.0.
+        let near_mat = pose_to_matrix(&LtSlamPose3d {
+            x: 4.0,
+            y: 3.0,
+            z: 0.8,
+            qw: 1.0,
+            ..LtSlamPose3d::default()
+        });
+        let far_mat = pose_to_matrix(&LtSlamPose3d {
+            x: 40.0,
+            y: 40.0,
+            z: 0.8,
+            qw: 1.0,
+            ..LtSlamPose3d::default()
+        });
+        assert!(reloc.global_localizer.score_pose(&scan, &near_mat).unwrap() > 0.85);
+        assert!(reloc.global_localizer.score_pose(&scan, &far_mat).unwrap() < 0.05);
+
+        // Replace poses.txt candidate with empty-space (40, 40, 0.8) and run global_relocalize:
+        // Phase 1 must pre-screen it out WITHOUT recentering MapIcp (generation unchanged!).
+        reloc.saved_pose_candidates = vec![LtSlamPose3d {
+            x: 40.0,
+            y: 40.0,
+            z: 0.8,
+            qw: 1.0,
+            ..LtSlamPose3d::default()
+        }];
+        let outcome = reloc.global_relocalize(&scan, &Pose3d::default());
+        assert!(outcome.ok, "global_relocalize failed: {}", outcome.message);
+        assert_eq!(outcome.engine, "bbs3d_gicp");
+        assert_eq!(
+            reloc.map_icp().generation(),
+            gen_before,
+            "Phase-1 pre-screen should have skipped recentering to distant endpoint (40, 40)"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // Release benchmark measuring PCD load, cold/warm BBS3D pyramid setup, and localize parity.

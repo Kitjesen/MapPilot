@@ -4,3 +4,4 @@ pub mod dufo;
 pub mod stairs;
 pub mod surface;
 pub mod under_floor;
+pub mod vertical_glass;

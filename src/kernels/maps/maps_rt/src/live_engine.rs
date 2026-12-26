@@ -125,8 +125,11 @@ impl LiveIngestMask {
 
 pub struct LiveMapEngine {
     cfg: LiveEngineConfig,
+    occ_cfg: LtMapRollingOccConfig,
     voxel: VoxelLayer,
-    occupancy: RollingOccupancyGrid,
+    // Lazily allocated on the first scan with `mask.occupancy` so idle `mapd` boots
+    // without allocating the multi-million-cell (~76 MB) rolling 3D grid.
+    occupancy: Option<RollingOccupancyGrid>,
     accumulated: PersistentBlockGrid,
     terrain_live: TerrainSemanticsGrid,
     terrain_persistent: TerrainSemanticsGrid,
@@ -158,6 +161,16 @@ impl LiveMapEngine {
         })
         .map_err(|e| e.message)?;
 
+        if cfg.occ_size_x < 4 || cfg.occ_size_y < 4 || cfg.occ_size_z < 4 {
+            return Err("rolling occupancy grid dimensions must be >= 4".into());
+        }
+        if !cfg.occ_resolution_m.is_finite() || cfg.occ_resolution_m <= 0.0 {
+            return Err("rolling occupancy resolution must be finite and positive".into());
+        }
+        if !cfg.occ_max_ray_range_m.is_finite() || cfg.occ_max_ray_range_m <= 0.0 {
+            return Err("rolling occupancy max ray range must be finite and positive".into());
+        }
+
         let p_hit = cfg.occ_p_hit.clamp(0.51, 0.99);
         let p_miss = cfg.occ_p_miss.clamp(0.01, 0.49);
         let p_min = cfg.occ_p_min.clamp(0.01, 0.49);
@@ -171,7 +184,7 @@ impl LiveMapEngine {
         let log_odds = |p: f64| (p / (1.0 - p)).ln();
         let roll_margin = |size: i32| ((size / 4).max(1)).min((size - 1) / 2);
 
-        let occupancy = RollingOccupancyGrid::new(LtMapRollingOccConfig {
+        let occ_cfg = LtMapRollingOccConfig {
             size_x: cfg.occ_size_x,
             size_y: cfg.occ_size_y,
             size_z: cfg.occ_size_z,
@@ -197,8 +210,7 @@ impl LiveMapEngine {
             auto_roll: 1,
             reject_out_of_order: 0,
             _pad: [0; 6],
-        })
-        .map_err(|e| e.message)?;
+        };
 
         let max_blocks = if cfg.max_accumulated_blocks > 0 {
             cfg.max_accumulated_blocks
@@ -222,8 +234,9 @@ impl LiveMapEngine {
 
         Ok(Self {
             cfg,
+            occ_cfg,
             voxel,
-            occupancy,
+            occupancy: None,
             accumulated,
             terrain_live: TerrainSemanticsGrid::new(DEFAULT_RESOLUTION_M, 0.35, 250_000),
             terrain_persistent: TerrainSemanticsGrid::new(DEFAULT_RESOLUTION_M, 0.35, 1_500_000),
@@ -243,6 +256,10 @@ impl LiveMapEngine {
 
     pub fn stats(&self) -> &LiveEngineStats {
         &self.stats
+    }
+
+    pub fn is_occupancy_allocated(&self) -> bool {
+        self.occupancy.is_some()
     }
 
     pub fn ingest_observation(&mut self, obs: &msg::MapObservation) {
@@ -266,13 +283,15 @@ impl LiveMapEngine {
         // Reset spatial layers when SLAM starts a new reset epoch.
         if self.stats.live && obs.reset_epoch != self.stats.reset_epoch {
             self.voxel.reset();
-            let _ = self.occupancy.reset(
-                frame,
-                obs.sensor_origin.x,
-                obs.sensor_origin.y,
-                obs.sensor_origin.z,
-                stamp_ns.max(0),
-            );
+            if let Some(ref mut occ) = self.occupancy {
+                let _ = occ.reset(
+                    frame,
+                    obs.sensor_origin.x,
+                    obs.sensor_origin.y,
+                    obs.sensor_origin.z,
+                    stamp_ns.max(0),
+                );
+            }
             self.accumulated.reset();
             self.terrain_live.clear();
             self.terrain_persistent.clear();
@@ -364,8 +383,13 @@ impl LiveMapEngine {
                     sensor_origin_y_m: self.last_sensor_origin[1],
                     sensor_origin_z_m: self.last_sensor_origin[2],
                 };
-                if let Err(e) = self.occupancy.update(&slice, frame, &occ_params) {
-                    self.stats.last_error = e.message;
+                match ensure_occupancy_grid(&mut self.occupancy, self.occ_cfg) {
+                    Ok(occ) => {
+                        if let Err(e) = occ.update(&slice, frame, &occ_params) {
+                            self.stats.last_error = e.message;
+                        }
+                    }
+                    Err(e) => self.stats.last_error = e,
                 }
             }
 
@@ -547,7 +571,35 @@ impl LiveMapEngine {
     }
 
     pub fn build_local_collision(&self) -> msg::MapCollisionLayer {
-        let snap = self.occupancy.inflated_snapshot_within_xy(
+        let Some(ref occupancy) = self.occupancy else {
+            return msg::MapCollisionLayer {
+                header: self.header(),
+                reset_epoch: self.stats.reset_epoch,
+                observation_sequence: self.stats.observation_sequence,
+                generation: 0,
+                live: self.stats.live,
+                resolution: self.cfg.occ_resolution_m,
+                size_x: 0,
+                size_y: 0,
+                size_z: 0,
+                aabb_min: msg::Point {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                aabb_max: msg::Point {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                complete: false,
+                inflated_occupied_bits: Vec::new(),
+                measured_occupied_bits: Vec::new(),
+                known_free_bits: Vec::new(),
+                hit_bounds: Vec::new(),
+            };
+        };
+        let snap = occupancy.inflated_snapshot_within_xy(
             self.last_pose.position.x,
             self.last_pose.position.y,
             COLLISION_TERRAIN_RADIUS_M,
@@ -681,34 +733,49 @@ impl LiveMapEngine {
         if !(need_occ || need_elev || need_esdf) {
             return (None, None, None);
         }
+        // RollingOccupancyGrid does not produce elevation; return a zero-cell
+        // grid instead of allocating an all-NaN buffer (and skip project_2d if
+        // only elevation was requested).
+        let elev_msg = need_elev.then(|| self.empty_grid("elevation"));
+        if !need_occ && !need_esdf {
+            return (None, elev_msg, None);
+        }
+        let Some(ref occupancy) = self.occupancy else {
+            return (
+                need_occ.then(|| self.empty_grid("occupancy")),
+                elev_msg,
+                need_esdf.then(|| self.empty_grid("esdf")),
+            );
+        };
         let min_z = self.last_sensor_origin[2] - 1.0;
         let max_z = self.last_sensor_origin[2] + 2.0;
-        let proj = match self.occupancy.project_2d(min_z, max_z) {
+        let proj = match occupancy.project_2d(min_z, max_z) {
             Ok(p) => p,
             Err(_) => {
                 return (
                     need_occ.then(|| self.empty_grid("occupancy")),
-                    need_elev.then(|| self.empty_grid("elevation")),
+                    elev_msg,
                     need_esdf.then(|| self.empty_grid("esdf")),
                 );
             }
         };
-        let elev_msg = need_elev.then(|| {
-            self.make_grid(
-                "elevation",
-                proj.resolution,
-                proj.cols,
-                proj.rows,
-                proj.origin_x,
-                proj.origin_y,
-                vec![f32::NAN; proj.data.len()],
-            )
-        });
         let esdf_msg = need_esdf.then(|| {
-            let esdf_data =
-                compute_esdf_2d(&proj.data, proj.rows, proj.cols, proj.resolution, 50.0)
-                    .map(|(dist, _, _)| dist)
-                    .unwrap_or_else(|_| vec![0.0; proj.data.len()]);
+            // Map unknown cells (< 0) to obstacle (100.0), matching occupancy_to_cost_2d,
+            // so unobserved space behind walls never receives positive safe clearance.
+            let cost: Vec<f32> = proj
+                .data
+                .iter()
+                .map(|&v| {
+                    if v < 0.0 || !v.is_finite() {
+                        100.0
+                    } else {
+                        v.clamp(0.0, 100.0)
+                    }
+                })
+                .collect();
+            let esdf_data = compute_esdf_2d(&cost, proj.rows, proj.cols, proj.resolution, 50.0)
+                .map(|(dist, _, _)| dist)
+                .unwrap_or_else(|_| vec![0.0; proj.data.len()]);
             self.make_grid(
                 "esdf",
                 proj.resolution,
@@ -739,7 +806,7 @@ impl LiveMapEngine {
     }
 
     pub fn build_scene(&self, boot_id: &str) -> msg::MapScene {
-        let (occupancy, elevation, esdf) = self.build_map_grids();
+        let (occupancy, _elevation, esdf) = self.build_map_grids_selective(true, false, true);
         msg::MapScene {
             header: self.header(),
             producer_boot_id: boot_id.to_owned(),
@@ -751,9 +818,9 @@ impl LiveMapEngine {
             live_cloud: self.build_live_cloud(),
             voxel_cloud: self.build_voxel_cloud(),
             accumulated_cloud: self.build_accumulated_cloud(),
-            occupancy,
-            elevation,
-            esdf,
+            occupancy: occupancy.unwrap_or_else(|| self.empty_grid("occupancy")),
+            elevation: self.empty_grid("elevation"),
+            esdf: esdf.unwrap_or_else(|| self.empty_grid("esdf")),
             surface_projection: self.empty_grid("surface_projection"),
             ground_height: self.empty_grid("ground_height"),
             ground_roughness: self.empty_grid("ground_roughness"),
@@ -805,6 +872,17 @@ impl LiveMapEngine {
             live: self.stats.live,
         }
     }
+}
+
+fn ensure_occupancy_grid(
+    slot: &mut Option<RollingOccupancyGrid>,
+    cfg: LtMapRollingOccConfig,
+) -> Result<&mut RollingOccupancyGrid, String> {
+    if slot.is_none() {
+        let grid = RollingOccupancyGrid::new(cfg).map_err(|e| e.message)?;
+        *slot = Some(grid);
+    }
+    Ok(slot.as_mut().expect("occupancy initialized"))
 }
 
 fn point_field(name: &str, offset: u32) -> msg::PointField {
@@ -1235,5 +1313,117 @@ mod tests {
         assert_eq!(engine.stats().last_capacity_rejections, 0);
         assert_eq!(engine.stats().capacity_rejections, first_rejected);
         assert!(!engine.stats().capacity_limited);
+    }
+
+    // Unknown cells behind a wall must map to obstacle (negative ESDF), never safe clearance.
+    #[test]
+    fn esdf_treats_unknown_as_obstacle() {
+        let mut engine = LiveMapEngine::new(LiveEngineConfig::default()).expect("engine");
+        // Dense fan of rays hitting a solid wall at x = 2.0 m so cells near (1.0, 0.0) are
+        // observed free, cells at x = 2.0 are occupied, and cells at x = 3.5 remain unknown.
+        let mut wall_pts = Vec::new();
+        for iy in -12..=12 {
+            wall_pts.push([2.0_f32, iy as f32 * 0.1, 0.5]);
+        }
+        let obs = msg::MapObservation {
+            header: msg::Header {
+                stamp: msg::Time { sec: 10, nanosec: 0 },
+                frame_id: "map".into(),
+            },
+            observation_sequence: 1,
+            reset_epoch: 1,
+            sensor_frame: "map".into(),
+            map_sensor: msg::Transform {
+                translation: msg::Vector3 { x: 0.0, y: 0.0, z: 0.5 },
+                rotation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+            },
+            sensor_origin: msg::Vector3 { x: 0.0, y: 0.0, z: 0.5 },
+            scan: pack_xyz_cloud("map", &wall_pts),
+            pose_confidence: 0.95,
+            localization_quality: 0.95,
+            pose_state: "TRACKING".into(),
+            ..Default::default()
+        };
+        engine.ingest_observation(&obs);
+        let (occ, _elev, esdf) = engine.build_map_grids();
+        let idx_at = |grid: &msg::MapGrid, x: f64, y: f64| -> usize {
+            let res = grid.info.resolution as f64;
+            let col = ((x - grid.info.origin.position.x) / res).floor() as usize;
+            let row = ((y - grid.info.origin.position.y) / res).floor() as usize;
+            row * (grid.info.width as usize) + col
+        };
+        let free_i = idx_at(&occ, 1.0, 0.0);
+        let wall_i = idx_at(&occ, 2.0, 0.0);
+        let behind_i = idx_at(&occ, 3.5, 0.0);
+        assert_eq!(occ.data[free_i], 0.0, "observed corridor cell should be free");
+        assert_eq!(occ.data[wall_i], 100.0, "wall cell should be occupied");
+        assert!(occ.data[behind_i] < 0.0, "cell behind wall should be unknown");
+        assert!(esdf.data[free_i] > 0.0, "free corridor must have positive clearance");
+        assert!(esdf.data[wall_i] < 0.0, "wall must have negative ESDF");
+        assert!(
+            esdf.data[behind_i] < 0.0,
+            "unknown cell behind wall must not get positive clearance, got {}",
+            esdf.data[behind_i]
+        );
+    }
+
+    // RollingOccupancyGrid must allocate lazily only when mask.occupancy is active,
+    // and elevation must never allocate all-NaN buffers.
+    #[test]
+    fn lazy_occupancy_and_empty_elevation() {
+        let mut engine = LiveMapEngine::new(LiveEngineConfig::default()).expect("engine");
+        assert!(!engine.is_occupancy_allocated());
+
+        let obs = msg::MapObservation {
+            header: msg::Header {
+                stamp: msg::Time { sec: 10, nanosec: 0 },
+                frame_id: "map".into(),
+            },
+            observation_sequence: 1,
+            reset_epoch: 1,
+            sensor_frame: "map".into(),
+            map_sensor: msg::Transform {
+                translation: msg::Vector3 { x: 0.0, y: 0.0, z: 0.5 },
+                rotation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+            },
+            sensor_origin: msg::Vector3 { x: 0.0, y: 0.0, z: 0.5 },
+            scan: pack_xyz_cloud("map", &[[2.0, 0.0, 0.5]]),
+            pose_confidence: 0.95,
+            localization_quality: 0.95,
+            pose_state: "TRACKING".into(),
+            ..Default::default()
+        };
+
+        let voxel_only = LiveIngestMask {
+            decode_points: true,
+            voxel: true,
+            occupancy: false,
+            accumulated: false,
+        };
+        engine.ingest_observation_masked(&obs, voxel_only);
+        assert!(!engine.is_occupancy_allocated());
+        let empty_col = engine.build_local_collision();
+        assert!(!empty_col.complete && empty_col.size_x == 0);
+        let (occ0, elev0, esdf0) = engine.build_map_grids_selective(true, true, true);
+        assert!(occ0.unwrap().data.is_empty());
+        assert!(elev0.unwrap().data.is_empty());
+        assert!(esdf0.unwrap().data.is_empty());
+
+        let with_occ = LiveIngestMask {
+            decode_points: true,
+            voxel: false,
+            occupancy: true,
+            accumulated: false,
+        };
+        engine.ingest_observation_masked(&obs, with_occ);
+        assert!(engine.is_occupancy_allocated());
+        let col = engine.build_local_collision();
+        assert!(col.complete && col.size_x > 0);
+        let (occ, elev, esdf) = engine.build_map_grids();
+        assert!(!occ.data.is_empty());
+        assert!(!esdf.data.is_empty());
+        assert!(elev.data.is_empty(), "elevation must not allocate all-NaN buffer");
+        let scene = engine.build_scene("boot-test");
+        assert!(scene.elevation.data.is_empty());
     }
 }

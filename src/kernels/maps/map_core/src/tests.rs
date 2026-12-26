@@ -185,11 +185,7 @@ fn test_voxel_and_block_grid_core() {
     assert!(bs.free_updates >= 5);
     assert!(bg.contains(3.2, 0.1, 0.1));
     assert!(bg.occupancy_probability(0.1, 0.0, 0.0) < 0.5);
-
-    let encoded = bg.encode_binary().unwrap();
-    let decoded = PersistentBlockGrid::decode_binary(&encoded, &bcfg).unwrap();
-    assert_eq!(decoded.cell_count(), bg.cell_count());
-    assert!(decoded.contains(3.2, 0.1, 0.1));
+    assert!(bg.cell_count() >= 6);
 }
 
 #[test]

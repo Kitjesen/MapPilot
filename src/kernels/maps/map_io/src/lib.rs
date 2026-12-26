@@ -14,7 +14,6 @@ mod bench_lane2 {
     use std::hint::black_box;
     use std::time::Instant;
 
-    use crate::block_grid::{LtMapBlockGridConfig, PersistentBlockGrid};
     use crate::common::LtMapPointXyz;
     use crate::edit::{
         apply_source_edits, LtMapEditOperation, LT_MAP_EDIT_CLUSTERS, LT_MAP_EDIT_RADIUS,
@@ -57,54 +56,7 @@ mod bench_lane2 {
     #[test]
     #[ignore]
     fn bench_lane2_map_io() {
-        // 1. PersistentBlockGrid::clear_columns on 400 blocks (~200k live cells).
-        let cfg = LtMapBlockGridConfig {
-            cell_size_m: 0.2,
-            block_size: 16,
-            hit_log_odds: 0.85,
-            miss_log_odds: 0.4,
-            min_log_odds: -2.0,
-            max_log_odds: 3.5,
-            occupied_threshold: 0.7,
-            prune_abs_log_odds_below: 0.05,
-            max_runtime_cells: 2_000_000,
-            max_runtime_blocks: 4_000,
-            max_persisted_cells: 2_000_000,
-        };
-        let mut grid = PersistentBlockGrid::new(cfg).unwrap();
-        for bx in 0..20 {
-            for by in 0..20 {
-                let x0 = bx as f32 * 3.2;
-                let y0 = by as f32 * 3.2;
-                for lx in 0..8 {
-                    for ly in 0..8 {
-                        for lz in 0..8 {
-                            grid.insert_hit(
-                                x0 + lx as f32 * 0.2 + 0.05,
-                                y0 + ly as f32 * 0.2 + 0.05,
-                                lz as f32 * 0.2 + 0.05,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        let t_clr = Instant::now();
-        let mut total_cleared = 0usize;
-        for iter in 0..20 {
-            let mut cols_xy = Vec::with_capacity(64);
-            let x0 = (iter % 10) as f32 * 3.2;
-            let y0 = (iter / 10) as f32 * 3.2;
-            for k in 0..32 {
-                cols_xy.push(x0 + (k % 8) as f32 * 0.2 + 0.05);
-                cols_xy.push(y0 + (k / 8) as f32 * 0.2 + 0.05);
-            }
-            total_cleared += grid.clear_columns(&cols_xy, 32, 0.0, 2.0).unwrap();
-        }
-        let clear_us = t_clr.elapsed().as_secs_f64() * 1e6 / 20.0;
-        black_box(total_cleared);
-
-        // 2. LZF decompression of 16 MB payload.
+        // 1. LZF decompression of 16 MB payload.
         let mut raw = Vec::with_capacity(16 * 1024 * 1024);
         for chunk in 0..(16 * 1024 * 1024 / 240) {
             let pat = (chunk as u32).to_le_bytes();
@@ -193,7 +145,7 @@ mod bench_lane2 {
         let chk_ms = t_chk.elapsed().as_secs_f64() * 1e3 / 5.0;
 
         println!(
-            "[LANE2_BENCH map_io] clear_cols_400blk={clear_us:.1}us | lzf_16mb={lzf_ms:.2}ms | edt_1024={edt_ms:.2}ms | edit_radius_40k={rad_ms:.2}ms | edit_clusters_20k={clu_ms:.2}ms | chunks_300k={chk_ms:.2}ms"
+            "[LANE2_BENCH map_io] lzf_16mb={lzf_ms:.2}ms | edt_1024={edt_ms:.2}ms | edit_radius_40k={rad_ms:.2}ms | edit_clusters_20k={clu_ms:.2}ms | chunks_300k={chk_ms:.2}ms"
         );
     }
 }

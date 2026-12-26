@@ -1501,22 +1501,127 @@ pub fn body_right_information_upper(
     pack_upper_21(&info)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PlaneObservability {
+    pub(crate) planar_inliers: usize,
+    pub(crate) min_eigenvalue: f64,
+    pub(crate) condition: f64,
+}
+
+/// Evaluate normalized 4-DoF `[yaw, x, y, z]` point-to-plane observability on matched
+/// `(transformed_source_xyz, target_index)` pairs using target PCA surface normals.
+pub(crate) fn evaluate_p2plane_observability(
+    target: &[LtMapOptPoint],
+    pairs: &[([f64; 3], usize)],
+    normal_radius_m: f64,
+) -> PlaneObservability {
+    let degenerate = PlaneObservability {
+        planar_inliers: 0,
+        min_eigenvalue: 0.0,
+        condition: f64::INFINITY,
+    };
+    if target.is_empty() || pairs.is_empty() || !normal_radius_m.is_finite() || normal_radius_m <= 0.0
+    {
+        return degenerate;
+    }
+    let opts = LtMapOptLoopOptions {
+        normal_radius_m,
+        normal_min_neighbors: 6,
+        ..LtMapOptLoopOptions::default()
+    };
+    let radius_sq = normal_radius_m * normal_radius_m;
+    let grid = VoxelRadiusGrid::build(target, normal_radius_m);
+    let kd_fallback = if grid.is_none() {
+        Some(FlatKdTree::build(target))
+    } else {
+        None
+    };
+
+    let mut used_target = vec![0u8; target.len()];
+    let mut neighbors = Vec::with_capacity(64);
+    let mut planar: Vec<([f64; 3], [f64; 3])> = Vec::with_capacity(pairs.len());
+    let mut centroid = [0.0_f64; 2];
+
+    for &(src_pt, tgt_idx) in pairs {
+        if tgt_idx >= target.len() || used_target[tgt_idx] != 0 {
+            continue;
+        }
+        used_target[tgt_idx] = 1;
+        let center = target[tgt_idx];
+        if let Some(ref g) = grid {
+            g.radius_search(target, center, radius_sq, &mut neighbors);
+        } else if let Some(ref kd) = kd_fallback {
+            kd.radius_search(center, radius_sq, &mut neighbors);
+        }
+        let normal = estimate_normal_from_neighbors(target, &neighbors, &opts);
+        if normal.valid {
+            planar.push((src_pt, normal.unit));
+            centroid[0] += src_pt[0];
+            centroid[1] += src_pt[1];
+        }
+    }
+    if planar.is_empty() {
+        return degenerate;
+    }
+
+    let inv_p = 1.0 / (planar.len() as f64);
+    centroid[0] *= inv_p;
+    centroid[1] *= inv_p;
+    let mut lever_sq = 0.0;
+    for &(pt, _) in &planar {
+        let dx = pt[0] - centroid[0];
+        let dy = pt[1] - centroid[1];
+        lever_sq += dx * dx + dy * dy;
+    }
+    let lever = (lever_sq * inv_p).sqrt().max(0.5);
+    let mut hessian = [[0.0_f64; 4]; 4];
+    for &(pt, n) in &planar {
+        let cx = pt[0] - centroid[0];
+        let cy = pt[1] - centroid[1];
+        let j = [(-n[0] * cy + n[1] * cx) / lever, n[0], n[1], n[2]];
+        for row in 0..4 {
+            for col in row..4 {
+                hessian[row][col] += j[row] * j[col] * inv_p;
+                hessian[col][row] = hessian[row][col];
+            }
+        }
+    }
+    let Some((evals, _)) = sym_eigen(&hessian) else {
+        return PlaneObservability {
+            planar_inliers: planar.len(),
+            min_eigenvalue: 0.0,
+            condition: f64::INFINITY,
+        };
+    };
+    let min_e = evals[0];
+    let condition = if min_e > 1.0e-12 {
+        evals[3] / min_e
+    } else {
+        f64::INFINITY
+    };
+    PlaneObservability {
+        planar_inliers: planar.len(),
+        min_eigenvalue: min_e,
+        condition,
+    }
+}
+
 // ============================================================================
 // Descriptors & Spatial Candidate Selection
 // ============================================================================
 
 #[derive(Clone, Default)]
-struct Descriptor {
+pub(crate) struct Descriptor {
     angular_bins: usize,
     features_per_angle: usize,
     values: Vec<f64>,
 }
 
 #[derive(Clone, Copy)]
-struct YawHypothesis {
-    score: f64,
-    yaw_rad: f64,
-    shift: usize,
+pub(crate) struct YawHypothesis {
+    pub(crate) score: f64,
+    pub(crate) yaw_rad: f64,
+    pub(crate) shift: usize,
 }
 
 #[derive(Clone)]
@@ -1538,7 +1643,7 @@ fn submaps_overlap(first: usize, second: usize, options: &LtMapOptLoopOptions) -
     first.abs_diff(second) <= 2 * options.submap_half_window
 }
 
-fn make_descriptor(cloud: &[LtMapOptPoint], options: &LtMapOptLoopOptions) -> Descriptor {
+pub(crate) fn make_descriptor(cloud: &[LtMapOptPoint], options: &LtMapOptLoopOptions) -> Descriptor {
     let angular_bins = options.angular_bins.max(4);
     let radial_bins = options.radial_bins.max(2);
     let height_bins = options.height_bins.max(2);
@@ -1609,7 +1714,7 @@ fn shifted_similarity(target: &Descriptor, source: &Descriptor, shift: usize) ->
     score
 }
 
-fn descriptor_yaw_hypotheses(
+pub(crate) fn descriptor_yaw_hypotheses(
     target: &Descriptor,
     source: &Descriptor,
     requested: usize,
@@ -1671,6 +1776,22 @@ fn cumulative_path(poses: &[LtMapOptPose]) -> Vec<f64> {
     out
 }
 
+const REGION_BIN_XY_M: f64 = 10.0;
+const REGION_BIN_Z_M: f64 = 4.0;
+const MAX_CANDIDATES_PER_REGION: usize = 4;
+const MAX_DRIFT_SCALED_RADIUS_M: f64 = 18.0;
+const MAX_DRIFT_SCALED_CORRECTION_M: f64 = 15.0;
+const PATH_DRIFT_SCALE: f64 = 0.03;
+
+#[inline]
+fn scaled_xy_limit(base_m: f64, path_sep_m: f64, max_scaled_m: f64) -> f64 {
+    if base_m <= 0.0 {
+        return 0.0;
+    }
+    let cap = base_m.max(max_scaled_m);
+    base_m.max(PATH_DRIFT_SCALE * path_sep_m).min(cap)
+}
+
 pub fn collect_spatial_queries(
     poses: &[LtMapOptPose],
     options: &LtMapOptLoopOptions,
@@ -1680,7 +1801,13 @@ pub fn collect_spatial_queries(
         return queries;
     }
     let path = cumulative_path(poses);
-    let cell_size = options.candidate_xy_radius_m.max(0.1);
+    let max_path = path.last().copied().unwrap_or(0.0);
+    let max_xy_radius = scaled_xy_limit(
+        options.candidate_xy_radius_m,
+        max_path,
+        MAX_DRIFT_SCALED_RADIUS_M,
+    );
+    let cell_size = max_xy_radius.max(0.1);
     let mut spatial: FastHashMap<VoxelKey, Vec<usize>> = fast_map_with_capacity(poses.len());
     let mut next_history = 0usize;
 
@@ -1727,10 +1854,15 @@ pub fn collect_spatial_queries(
                     ((2 * sample + 1) * bucket.len()) / (2 * bucket_budget)
                 };
                 let from_index = bucket[sampled_offset.min(bucket.len() - 1)];
+                let path_sep = path[to_index] - path[from_index];
+                let xy_radius = scaled_xy_limit(
+                    options.candidate_xy_radius_m,
+                    path_sep,
+                    MAX_DRIFT_SCALED_RADIUS_M,
+                );
                 if submaps_overlap(from_index, to_index, options)
-                    || path[to_index] - path[from_index] < options.min_path_separation_m
-                    || pose_xy_distance(poses[from_index], current_pose)
-                        > options.candidate_xy_radius_m
+                    || path_sep < options.min_path_separation_m
+                    || pose_xy_distance(poses[from_index], current_pose) > xy_radius
                     || (poses[from_index].z - current_pose.z).abs() > options.candidate_max_abs_z_m
                 {
                     continue;
@@ -1806,6 +1938,7 @@ fn parallel_fill<T: Send, F: Fn(usize) -> T + Sync>(count: usize, f: F) -> Vec<T
 
 fn score_spatial_queries(
     queries: &[SpatialQuery],
+    poses: &[LtMapOptPose],
     options: &LtMapOptLoopOptions,
     descriptors: &[Descriptor],
 ) -> Vec<Candidate> {
@@ -1872,21 +2005,92 @@ fn score_spatial_queries(
         selected
     });
 
-    let mut candidates: Vec<Candidate> = per_query.into_iter().flatten().collect();
-    candidates.sort_by(|lhs, rhs| {
-        if lhs.descriptor_score != rhs.descriptor_score {
-            rhs.descriptor_score.total_cmp(&lhs.descriptor_score)
-        } else if lhs.descriptor_margin != rhs.descriptor_margin {
-            rhs.descriptor_margin.total_cmp(&lhs.descriptor_margin)
-        } else if lhs.to_index != rhs.to_index {
-            lhs.to_index.cmp(&rhs.to_index)
-        } else {
-            lhs.from_index.cmp(&rhs.from_index)
-        }
-    });
-    if candidates.len() > options.max_total_candidates {
-        candidates.truncate(options.max_total_candidates);
+    let raw_candidates: Vec<Candidate> = per_query.into_iter().flatten().collect();
+    if raw_candidates.is_empty() {
+        return Vec::new();
     }
+
+    // Group candidates into 10 m XY / 4 m Z spatial regions so one dense room cannot
+    // starve loop verification across the rest of a large multi-room / multi-floor map.
+    let mut region_map: std::collections::BTreeMap<(i32, i32, i32), Vec<Candidate>> =
+        std::collections::BTreeMap::new();
+    for cand in raw_candidates {
+        let p = poses[cand.to_index];
+        let key = (
+            (p.x / REGION_BIN_XY_M).floor() as i32,
+            (p.y / REGION_BIN_XY_M).floor() as i32,
+            (p.z / REGION_BIN_Z_M).floor() as i32,
+        );
+        region_map.entry(key).or_default().push(cand);
+    }
+
+    let mut regions: Vec<((i32, i32, i32), Vec<Candidate>)> = region_map
+        .into_iter()
+        .map(|(key, mut list)| {
+            list.sort_by(|lhs, rhs| {
+                rhs.descriptor_score
+                    .total_cmp(&lhs.descriptor_score)
+                    .then_with(|| rhs.descriptor_margin.total_cmp(&lhs.descriptor_margin))
+                    .then_with(|| lhs.to_index.cmp(&rhs.to_index))
+                    .then_with(|| lhs.from_index.cmp(&rhs.from_index))
+            });
+            // Interleave distinct `to_index` anchors first so each region's top slots
+            // span multiple keyframes and can satisfy consensus (`to_gap > 0`).
+            let mut anchor_counts: FastHashMap<usize, usize> = fast_map_with_capacity(list.len());
+            let mut layered: Vec<(usize, usize, Candidate)> = Vec::with_capacity(list.len());
+            for (rank, cand) in list.into_iter().enumerate() {
+                let slot = anchor_counts.entry(cand.to_index).or_insert(0);
+                let layer = *slot;
+                *slot += 1;
+                layered.push((layer, rank, cand));
+            }
+            layered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            (key, layered.into_iter().map(|(_, _, c)| c).collect())
+        })
+        .collect();
+
+    regions.sort_by(|lhs, rhs| {
+        let a = &lhs.1[0];
+        let b = &rhs.1[0];
+        b.descriptor_score
+            .total_cmp(&a.descriptor_score)
+            .then_with(|| b.descriptor_margin.total_cmp(&a.descriptor_margin))
+            .then_with(|| lhs.0.cmp(&rhs.0))
+    });
+
+    let limit = options.max_total_candidates;
+    let mut candidates = Vec::with_capacity(limit);
+    for round in 0..MAX_CANDIDATES_PER_REGION {
+        for (_, bin) in &regions {
+            if candidates.len() >= limit {
+                break;
+            }
+            if round < bin.len() {
+                candidates.push(bin[round].clone());
+            }
+        }
+        if candidates.len() >= limit {
+            break;
+        }
+    }
+    let mut round = MAX_CANDIDATES_PER_REGION;
+    while candidates.len() < limit {
+        let mut added = false;
+        for (_, bin) in &regions {
+            if candidates.len() >= limit {
+                break;
+            }
+            if round < bin.len() {
+                candidates.push(bin[round].clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+        round += 1;
+    }
+
     candidates.sort_by(|lhs, rhs| {
         if lhs.to_index != rhs.to_index {
             lhs.to_index.cmp(&rhs.to_index)
@@ -2359,6 +2563,7 @@ struct VerifiedCandidate {
 fn verify_candidate_inner<'a, F: Fn() -> &'a PreparedCloud>(
     candidate: &Candidate,
     poses: &[LtMapOptPose],
+    path_sep_m: f64,
     prepared_target: &PreparedCloud,
     source: &[LtMapOptPoint],
     prepare_source: F,
@@ -2375,6 +2580,10 @@ fn verify_candidate_inner<'a, F: Fn() -> &'a PreparedCloud>(
     let map_body_to = poses[candidate.to_index];
     let gravity_seed = between_poses(map_gravity_pose(map_body_from), map_gravity_pose(map_body_to));
     let seed_gravity_yaw = pose_rpy(gravity_seed)[2];
+    // For descriptor-matched loop candidates whose drifted odometry offset exceeds the ICP
+    // correspondence radius, also seed from zero translation so large-loop drift converges.
+    let try_zero_seed = candidate.descriptor_score > 0.0
+        && gravity_seed.x.hypot(gravity_seed.y) > options.max_correspondence_distance_m;
 
     let mut hypotheses = candidate.yaw_hypotheses.clone();
     hypotheses.push(YawHypothesis {
@@ -2398,26 +2607,32 @@ fn verify_candidate_inner<'a, F: Fn() -> &'a PreparedCloud>(
         if !used_yaw_bins.insert(yaw_key) {
             continue;
         }
-        let initial = pose_with_rpy(gravity_seed, 0.0, 0.0, hyp.yaw_rad);
-        let reg = register_4dof(source, prepared_target, initial, options);
-        if !reg.ok {
-            continue;
+        let mut seeds = Vec::with_capacity(2);
+        seeds.push(pose_with_rpy(gravity_seed, 0.0, 0.0, hyp.yaw_rad));
+        if try_zero_seed {
+            seeds.push(pose_with_rpy(LtMapOptPose::identity(), 0.0, 0.0, hyp.yaw_rad));
         }
-        match registration_passes(&reg, options, true) {
-            Err(rej_code) => {
-                if best_rej
-                    .as_ref()
-                    .map_or(true, |(inc, _, _)| registration_is_better(&reg, inc))
-                {
-                    best_rej = Some((reg, hyp.yaw_rad, rej_code));
-                }
+        for initial in seeds {
+            let reg = register_4dof(source, prepared_target, initial, options);
+            if !reg.ok {
+                continue;
             }
-            Ok(()) => {
-                if best
-                    .as_ref()
-                    .map_or(true, |(inc, _)| registration_is_better(&reg, inc))
-                {
-                    best = Some((reg, hyp.yaw_rad));
+            match registration_passes(&reg, options, true) {
+                Err(rej_code) => {
+                    if best_rej
+                        .as_ref()
+                        .map_or(true, |(inc, _, _)| registration_is_better(&reg, inc))
+                    {
+                        best_rej = Some((reg, hyp.yaw_rad, rej_code));
+                    }
+                }
+                Ok(()) => {
+                    if best
+                        .as_ref()
+                        .map_or(true, |(inc, _)| registration_is_better(&reg, inc))
+                    {
+                        best = Some((reg, hyp.yaw_rad));
+                    }
                 }
             }
         }
@@ -2445,7 +2660,12 @@ fn verify_candidate_inner<'a, F: Fn() -> &'a PreparedCloud>(
     diag.correction_xy_m = corr_xy;
     diag.correction_z_m = corr_z;
     diag.correction_yaw_rad = corr_yaw;
-    if corr_xy > options.max_correction_xy_m
+    let max_corr_xy = scaled_xy_limit(
+        options.max_correction_xy_m,
+        path_sep_m,
+        MAX_DRIFT_SCALED_CORRECTION_M,
+    );
+    if corr_xy > max_corr_xy
         || corr_z > options.max_correction_z_m
         || corr_yaw > options.max_correction_yaw_rad
     {
@@ -2466,25 +2686,37 @@ fn verify_candidate_inner<'a, F: Fn() -> &'a PreparedCloud>(
         if !used_rev_bins.insert(yaw_key) {
             continue;
         }
-        let reg = register_4dof(target_points, prepared_source, rev_init, options);
-        if !reg.ok {
-            continue;
+        let mut rev_seeds = Vec::with_capacity(2);
+        rev_seeds.push(rev_init);
+        if try_zero_seed {
+            rev_seeds.push(pose_with_rpy(
+                LtMapOptPose::identity(),
+                0.0,
+                0.0,
+                wrap_angle(-hyp.yaw_rad),
+            ));
         }
-        match registration_passes(&reg, options, false) {
-            Err(rej_code) => {
-                if rev_rej
-                    .as_ref()
-                    .map_or(true, |(inc, _)| registration_is_better(&reg, inc))
-                {
-                    rev_rej = Some((reg, rej_code));
-                }
+        for seed in rev_seeds {
+            let reg = register_4dof(target_points, prepared_source, seed, options);
+            if !reg.ok {
+                continue;
             }
-            Ok(()) => {
-                if rev_best
-                    .as_ref()
-                    .map_or(true, |inc| registration_is_better(&reg, inc))
-                {
-                    rev_best = Some(reg);
+            match registration_passes(&reg, options, false) {
+                Err(rej_code) => {
+                    if rev_rej
+                        .as_ref()
+                        .map_or(true, |(inc, _)| registration_is_better(&reg, inc))
+                    {
+                        rev_rej = Some((reg, rej_code));
+                    }
+                }
+                Ok(()) => {
+                    if rev_best
+                        .as_ref()
+                        .map_or(true, |inc| registration_is_better(&reg, inc))
+                    {
+                        rev_best = Some(reg);
+                    }
                 }
             }
         }
@@ -2557,40 +2789,10 @@ pub fn verify_sequential_prepared(
     let verified = verify_candidate_inner(
         &cand,
         poses,
+        0.0,
         prepared_target,
         &prepared_source.points,
         || prepared_source,
-        options,
-        &mut diag,
-    );
-    (verified.map(|v| v.constraint), diag)
-}
-
-/// Verify a single sequential edge where source `PreparedCloud` is built lazily ONLY if forward passes.
-pub fn verify_sequential_lazy(
-    from_index: usize,
-    to_index: usize,
-    poses: &[LtMapOptPose],
-    prepared_target: &PreparedCloud,
-    source_gravity_points: &[LtMapOptPoint],
-    options: &LtMapOptLoopOptions,
-) -> (Option<LtMapOptEdge>, LtMapOptCandidateDiag) {
-    let mut diag = LtMapOptCandidateDiag::default();
-    let cand = Candidate {
-        from_index,
-        to_index,
-        descriptor_score: 0.0,
-        descriptor_margin: 0.0,
-        descriptor_yaw_margin: 0.0,
-        yaw_hypotheses: Vec::new(),
-    };
-    let lazy_source: OnceLock<PreparedCloud> = OnceLock::new();
-    let verified = verify_candidate_inner(
-        &cand,
-        poses,
-        prepared_target,
-        source_gravity_points,
-        || lazy_source.get_or_init(|| PreparedCloud::build(source_gravity_points.to_vec(), options)),
         options,
         &mut diag,
     );
@@ -2750,7 +2952,8 @@ pub fn verify_loop_constraints_cached(
         descriptors[idx] = desc;
     }
 
-    let candidates = score_spatial_queries(&queries, options, &descriptors);
+    let path = cumulative_path(poses);
+    let candidates = score_spatial_queries(&queries, poses, options, &descriptors);
     let candidate_count = candidates.len();
 
     let prepared_submaps: Vec<OnceLock<PreparedCloud>> =
@@ -2779,6 +2982,7 @@ pub fn verify_loop_constraints_cached(
                 verified_slots[k] = verify_candidate_inner(
                     c,
                     poses,
+                    path[c.to_index] - path[c.from_index],
                     tgt,
                     src,
                     || get_prepared(c.to_index),
@@ -2790,6 +2994,7 @@ pub fn verify_loop_constraints_cached(
             let next_idx = AtomicUsize::new(0);
             let cand_ref = &candidates;
             let grav_ref = &gravity_submaps;
+            let path_ref = &path;
             let get_prep_ref = &get_prepared;
             let results: Vec<(usize, LtMapOptCandidateDiag, Option<VerifiedCandidate>)> =
                 std::thread::scope(|scope| {
@@ -2809,6 +3014,7 @@ pub fn verify_loop_constraints_cached(
                                 let v = verify_candidate_inner(
                                     c,
                                     poses,
+                                    path_ref[c.to_index] - path_ref[c.from_index],
                                     tgt,
                                     src,
                                     || get_prep_ref(c.to_index),
@@ -3179,4 +3385,126 @@ pub fn register_6dof_p2plane(
     out.rmse_m = best_rmse;
     out.information_upper = pack_upper_21(&info);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peaked_descriptor(peak_bin: usize, strength: f64) -> Descriptor {
+        let angular_bins = 36usize;
+        let features_per_angle = 20usize;
+        let mut values = vec![0.0_f64; angular_bins * features_per_angle];
+        values[peak_bin * features_per_angle] = strength;
+        values[((peak_bin + 7) % angular_bins) * features_per_angle + 1] = 0.5 * strength;
+        let norm = values.iter().map(|&v| v * v).sum::<f64>().sqrt();
+        for v in &mut values {
+            *v /= norm;
+        }
+        Descriptor {
+            angular_bins,
+            features_per_angle,
+            values,
+        }
+    }
+
+    // One high-scoring room must not starve loop candidates in distant 10 m spatial bins.
+    #[test]
+    fn region_quota_stops_starvation() {
+        let mut opts = LtMapOptLoopOptions::default();
+        opts.max_total_candidates = 12;
+        opts.max_candidates_per_anchor = 3;
+        opts.descriptor_min_similarity = 0.50;
+        opts.descriptor_min_margin = 0.01;
+        opts.descriptor_min_yaw_margin = 0.01;
+
+        // 40 poses: Room A at (0,0) has 16 anchors (indices 0..16, revisited at 16..28),
+        // Room B at (50,0) has 6 anchors (indices 28..34, revisited at 34..40).
+        let mut poses = Vec::with_capacity(40);
+        let mut descs = Vec::with_capacity(40);
+        let mut queries = Vec::new();
+        for i in 0..28 {
+            poses.push(LtMapOptPose { x: (i % 4) as f64 * 0.5, ..Default::default() });
+            descs.push(peaked_descriptor(0, 1.0));
+        }
+        for i in 28..40 {
+            poses.push(LtMapOptPose { x: 50.0 + (i % 4) as f64 * 0.5, ..Default::default() });
+            // Slightly noisier revisit in Room B (cosine similarity ~0.85 vs Room A's 1.0).
+            let mut d = peaked_descriptor(12, 1.0);
+            if i >= 34 {
+                d.values[15 * 20 + 2] = 0.6;
+                let n = d.values.iter().map(|&v| v * v).sum::<f64>().sqrt();
+                for v in &mut d.values {
+                    *v /= n;
+                }
+            }
+            descs.push(d);
+        }
+        for to in 16..28 {
+            queries.push(SpatialQuery {
+                to_index: to,
+                from_indices: vec![0, 1, 2],
+            });
+        }
+        for to in 34..40 {
+            queries.push(SpatialQuery {
+                to_index: to,
+                from_indices: vec![28, 29, 30],
+            });
+        }
+
+        let selected = score_spatial_queries(&queries, &poses, &opts, &descs);
+        assert_eq!(selected.len(), 12);
+        let room_b: Vec<&Candidate> = selected.iter().filter(|c| c.to_index >= 34).collect();
+        assert!(
+            room_b.len() >= 4,
+            "Room B starved by Room A: only {} candidates selected",
+            room_b.len()
+        );
+        let mut room_b_anchors: Vec<usize> = room_b.iter().map(|c| c.to_index).collect();
+        room_b_anchors.sort_unstable();
+        room_b_anchors.dedup();
+        assert!(
+            room_b_anchors.len() >= 2,
+            "Room B must span >= 2 distinct anchors for consensus"
+        );
+    }
+
+    // Candidate XY radius and max XY correction scale modestly with path separation and cap cleanly.
+    #[test]
+    fn path_scaled_xy_radius() {
+        let opts = LtMapOptLoopOptions::default();
+        // 350 m square loop (88 m per side) returning 9.5 m away from origin due to drift.
+        let mut poses = Vec::with_capacity(352);
+        for i in 0..88 {
+            poses.push(LtMapOptPose { x: i as f64, y: 0.0, ..Default::default() });
+        }
+        for i in 0..88 {
+            poses.push(LtMapOptPose { x: 88.0, y: i as f64, ..Default::default() });
+        }
+        for i in 0..88 {
+            poses.push(LtMapOptPose { x: 88.0 - i as f64, y: 88.0, ..Default::default() });
+        }
+        for i in 0..88 {
+            let frac = (264 + i) as f64 / 351.0;
+            poses.push(LtMapOptPose {
+                x: 9.5 * frac,
+                y: 88.0 - i as f64,
+                ..Default::default()
+            });
+        }
+
+        let queries = collect_spatial_queries(&poses, &opts);
+        let last_idx = poses.len() - 1;
+        let found_origin = queries
+            .iter()
+            .find(|q| q.to_index == last_idx)
+            .is_some_and(|q| q.from_indices.contains(&0));
+        assert!(
+            found_origin,
+            "expected 350 m loop with 9.5 m drift to find origin via scaled XY radius"
+        );
+        assert!((scaled_xy_limit(6.0, 2000.0, MAX_DRIFT_SCALED_RADIUS_M) - 18.0).abs() < 1e-9);
+        assert!((scaled_xy_limit(3.0, 400.0, MAX_DRIFT_SCALED_CORRECTION_M) - 12.0).abs() < 1e-9);
+    }
 }

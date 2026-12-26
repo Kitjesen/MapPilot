@@ -9,6 +9,7 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use lingtu_map_core_rs::common::LtMapPointXyz;
@@ -17,11 +18,11 @@ use lingtu_map_core_rs::spatial_chunks::{
     build_spatial_chunk_plan, clamp_chunk_size, DEFAULT_CHUNK_SIZE_M,
     DEFAULT_MIN_POINTS_FOR_CHUNKING,
 };
-use lingtu_slam_core::chunk_store::{
-    compute_cloud_bounds, ChunkStore, LtSlamChunkPoint, LtSlamMapMetadata,
-};
+use lingtu_slam_core::chunk_store::{ChunkStore, LtSlamChunkPoint, LtSlamMapMetadata};
 
 use crate::types::LoadedMapMetadata;
+
+static CHUNK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ChunkPoint {
@@ -77,6 +78,54 @@ fn from_lt_metadata(meta: LtSlamMapMetadata) -> LoadedMapMetadata {
     }
 }
 
+fn compute_xyz_bounds(points: &[LtMapPointXyz]) -> LoadedMapMetadata {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut min_z = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+    let mut finite_count = 0usize;
+    for p in points {
+        if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+            continue;
+        }
+        let (x, y, z) = (p.x as f64, p.y as f64, p.z as f64);
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        min_z = min_z.min(z);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+        max_z = max_z.max(z);
+        finite_count += 1;
+    }
+    if finite_count == 0 {
+        return LoadedMapMetadata::default();
+    }
+    LoadedMapMetadata {
+        bounds_valid: true,
+        min_x,
+        min_y,
+        min_z,
+        max_x,
+        max_y,
+        max_z,
+        point_count: finite_count,
+    }
+}
+
+fn xyz_to_chunk_points(points: &[LtMapPointXyz]) -> Vec<ChunkPoint> {
+    points
+        .iter()
+        .map(|p| ChunkPoint {
+            x: p.x,
+            y: p.y,
+            z: p.z,
+            intensity: 0.0,
+        })
+        .collect()
+}
+
 fn file_stamp(path: &Path) -> Option<(u64, i64)> {
     let meta = fs::metadata(path).ok()?;
     let size = meta.len();
@@ -89,8 +138,9 @@ fn file_stamp(path: &Path) -> Option<(u64, i64)> {
 }
 
 fn atomic_write_bytes(final_path: &Path, bytes: &[u8]) -> bool {
+    let seq = CHUNK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = final_path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
+    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
     let tmp_path = PathBuf::from(tmp_os);
     let ok = File::create(&tmp_path)
         .and_then(|file| {
@@ -149,6 +199,22 @@ impl SpatialChunkStore {
         chunk_size_m: f32,
         min_points_for_chunking: usize,
     ) -> ChunkOpenResult {
+        self.open_or_build_with_xyz_hook(pcd_path, chunk_size_m, min_points_for_chunking, |_| {})
+    }
+
+    /// Like [`Self::open_or_build`], invoking `on_loaded_xyz` once with the already-parsed
+    /// `map.pcd` slice whenever a cold open read `pcd_path` from disk (so callers such as
+    /// BBS3D can build their pyramid directly without re-reading `map.pcd`).
+    pub fn open_or_build_with_xyz_hook<F>(
+        &mut self,
+        pcd_path: &Path,
+        chunk_size_m: f32,
+        min_points_for_chunking: usize,
+        on_loaded_xyz: F,
+    ) -> ChunkOpenResult
+    where
+        F: FnOnce(&[LtMapPointXyz]),
+    {
         let mut result = ChunkOpenResult::default();
         let chunk_size_m = clamp_chunk_size(chunk_size_m);
         self.chunks_dir = pcd_path
@@ -185,14 +251,18 @@ impl SpatialChunkStore {
             return result;
         };
 
-        self.build_from_xyz_slice(
+        let out = self.build_from_xyz_slice(
             pcd_path,
             &xyz_points,
             chunk_size_m,
             min_points_for_chunking,
             pcd_size,
             pcd_mtime_ns,
-        )
+        );
+        if out.ok {
+            on_loaded_xyz(&xyz_points);
+        }
+        out
     }
 
     fn build_from_xyz_slice(
@@ -213,16 +283,7 @@ impl SpatialChunkStore {
             pcd_mtime_ns,
         );
 
-        let lt_points: Vec<LtSlamChunkPoint> = xyz_points
-            .iter()
-            .map(|p| LtSlamChunkPoint {
-                x: p.x,
-                y: p.y,
-                z: p.z,
-                intensity: 0.0,
-            })
-            .collect();
-        let meta = from_lt_metadata(compute_cloud_bounds(&lt_points));
+        let meta = compute_xyz_bounds(xyz_points);
         self.metadata = meta;
         result.metadata = meta;
 
@@ -234,7 +295,7 @@ impl SpatialChunkStore {
         if !plan.should_write {
             result.ok = true;
             result.chunked = false;
-            result.direct_cloud = lt_points.into_iter().map(ChunkPoint::from).collect();
+            result.direct_cloud = xyz_to_chunk_points(xyz_points);
             return result;
         }
 
@@ -270,7 +331,7 @@ impl SpatialChunkStore {
         // Fallback to direct in-memory cloud when directory is read-only.
         result.ok = true;
         result.chunked = false;
-        result.direct_cloud = lt_points.into_iter().map(ChunkPoint::from).collect();
+        result.direct_cloud = xyz_to_chunk_points(xyz_points);
         result
     }
 

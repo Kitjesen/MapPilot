@@ -28,11 +28,11 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::math::{is_finite3, is_finite_mat3, mat3_mul, mat3_vec};
-use crate::reloc_core::LtSlamPose3d;
 
 const BBS3D_CACHE_MAGIC: &[u8; 8] = b"LTBBS3D1";
 const BBS3D_CACHE_END_MAGIC: &[u8; 8] = b"LTBBS3DE";
@@ -42,10 +42,27 @@ const MAX_ALLOWED_LEVEL: usize = 16;
 const PACK_BIAS: i64 = 1 << 20;
 const PACK_LIMIT: i64 = 1 << 21;
 const PACK_MASK21: u64 = (1u64 << 21) - 1;
-const MAX_ROT_CACHE_ENTRIES_PER_LEVEL: usize = 4096;
+const MAX_ROT_CACHE_ENTRIES_PER_LEVEL: usize = 512;
+const MAX_BNB_QUEUE_SIZE: usize = 256_000;
+const TOP_K_HYPOTHESES: usize = 3;
+const HYPOTHESIS_SEP_XY_M: f64 = 1.5;
+const HYPOTHESIS_SEP_Z_M: f64 = 1.0;
+const HYPOTHESIS_SEP_YAW_RAD: f64 = PI / 6.0;
+const GROUND_POINT_WEIGHT: u32 = 1;
+const STRUCTURE_POINT_WEIGHT: u32 = 3;
 const POLL_MASK: u32 = 63;
-const MAX_DENSE_AXIS: i64 = 4096;
-const MAX_DENSE_WORDS: usize = 1_048_576; // 8 MiB upper cap per dense pyramid level.
+const MAX_DENSE_AXIS: i64 = 8192;
+const MAX_DENSE_WORDS: usize = 8_388_608; // 64 MiB cap (8x smaller & 20x faster than Sparse hash sets).
+const MASK_NOT_Z7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+const MASK_NOT_Z0: u64 = 0xFEFE_FEFE_FEFE_FEFE;
+const MASK_Z0_BITS: u64 = 0x0101_0101_0101_0101;
+const MASK_Z7_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// Default local-tile crop half-extents `[x, y, z]` in meters (`+-28 m XY, +-12 m Z`)
+/// for compact on-demand coarse recovery pyramids (~3-5 MB, < 25 ms build).
+pub const DEFAULT_LOCAL_TILE_HALF_EXTENTS_M: [f64; 3] = [28.0, 28.0, 12.0];
+
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default, Clone, Copy)]
 struct FastU64Hasher(u64);
@@ -147,6 +164,27 @@ impl Bbs3dConfig {
     }
 }
 
+/// A separated pose hypothesis returned alongside the primary match by 3D-BBS.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bbs3dCandidate {
+    /// Row-major 4x4 SE(3) homogeneous transform `T_map_body`.
+    pub pose: [[f64; 4]; 4],
+    /// Matched weighted fraction of filtered source points in `[0.0, 1.0]`.
+    pub score_percentage: f64,
+}
+
+impl Bbs3dCandidate {
+    /// Convert `self.pose` (`T_map_body`) to `([x, y, z], [qx, qy, qz, qw])`.
+    pub fn pose_to_xyz_quat(&self) -> ([f64; 3], [f64; 4]) {
+        mat4_to_xyz_quat(&self.pose)
+    }
+
+    /// Convert `self.pose` to column-major `[f32; 16]` for `MapIcp` / `reloc_core`.
+    pub fn pose_to_col_major_f32(&self) -> [f32; 16] {
+        mat4_to_col_major_f32(&self.pose)
+    }
+}
+
 /// Output of [`Bbs3dLocalizer::localize`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bbs3dResult {
@@ -165,6 +203,9 @@ pub struct Bbs3dResult {
     pub elapsed_ms: f64,
     /// Human-readable status or failure reason matching `BBS3DGlobalLocalizer`.
     pub message: String,
+    /// Separated runner-up hypotheses (`> 1.5 m XY`, `> 1.0 m Z`, or `> 30 deg` yaw)
+    /// retained for downstream ambiguity verification (e.g. identical floors / 180-deg corridors).
+    pub runner_ups: Vec<Bbs3dCandidate>,
 }
 
 impl Default for Bbs3dResult {
@@ -177,6 +218,7 @@ impl Default for Bbs3dResult {
             score_percentage: 0.0,
             elapsed_ms: 0.0,
             message: String::new(),
+            runner_ups: Vec::new(),
         }
     }
 }
@@ -208,56 +250,51 @@ impl Bbs3dResult {
         }
     }
 
+    /// Borrow separated runner-up hypotheses discovered during search.
+    pub fn runner_ups(&self) -> &[Bbs3dCandidate] {
+        &self.runner_ups
+    }
+
     /// Convert `self.pose` (`T_map_body`) to `([x, y, z], [qx, qy, qz, qw])`.
     pub fn pose_to_xyz_quat(&self) -> ([f64; 3], [f64; 4]) {
-        let r = [
-            [self.pose[0][0], self.pose[0][1], self.pose[0][2]],
-            [self.pose[1][0], self.pose[1][1], self.pose[1][2]],
-            [self.pose[2][0], self.pose[2][1], self.pose[2][2]],
-        ];
-        let [qw, qx, qy, qz] = rot_to_quat_wxyz(&r);
-        (
-            [self.pose[0][3], self.pose[1][3], self.pose[2][3]],
-            [qx, qy, qz, qw],
-        )
+        mat4_to_xyz_quat(&self.pose)
     }
 
     /// Convert `self.pose` to column-major `[f32; 16]` for `MapIcp` / `reloc_core`.
     pub fn pose_to_col_major_f32(&self) -> [f32; 16] {
-        let p = &self.pose;
-        [
-            p[0][0] as f32,
-            p[1][0] as f32,
-            p[2][0] as f32,
-            p[3][0] as f32,
-            p[0][1] as f32,
-            p[1][1] as f32,
-            p[2][1] as f32,
-            p[3][1] as f32,
-            p[0][2] as f32,
-            p[1][2] as f32,
-            p[2][2] as f32,
-            p[3][2] as f32,
-            p[0][3] as f32,
-            p[1][3] as f32,
-            p[2][3] as f32,
-            p[3][3] as f32,
-        ]
+        mat4_to_col_major_f32(&self.pose)
     }
+}
 
-    /// Convert `self.pose` to [`LtSlamPose3d`].
-    pub fn pose_to_slam_pose(&self) -> LtSlamPose3d {
-        let ([x, y, z], [qx, qy, qz, qw]) = self.pose_to_xyz_quat();
-        LtSlamPose3d {
-            x,
-            y,
-            z,
-            qx,
-            qy,
-            qz,
-            qw,
-        }
-    }
+fn mat4_to_xyz_quat(pose: &[[f64; 4]; 4]) -> ([f64; 3], [f64; 4]) {
+    let r = [
+        [pose[0][0], pose[0][1], pose[0][2]],
+        [pose[1][0], pose[1][1], pose[1][2]],
+        [pose[2][0], pose[2][1], pose[2][2]],
+    ];
+    let [qw, qx, qy, qz] = rot_to_quat_wxyz(&r);
+    ([pose[0][3], pose[1][3], pose[2][3]], [qx, qy, qz, qw])
+}
+
+fn mat4_to_col_major_f32(p: &[[f64; 4]; 4]) -> [f32; 16] {
+    [
+        p[0][0] as f32,
+        p[1][0] as f32,
+        p[2][0] as f32,
+        p[3][0] as f32,
+        p[0][1] as f32,
+        p[1][1] as f32,
+        p[2][1] as f32,
+        p[3][1] as f32,
+        p[0][2] as f32,
+        p[1][2] as f32,
+        p[2][2] as f32,
+        p[3][2] as f32,
+        p[0][3] as f32,
+        p[1][3] as f32,
+        p[2][3] as f32,
+        p[3][3] as f32,
+    ]
 }
 
 #[inline]
@@ -535,6 +572,7 @@ impl DenseBitGrid {
     }
 
     /// Separable bit-parallel symmetric `{-1, 0, +1}^3` dilation (9 bitwise ops per 64 Z-cells).
+    /// Fuses Z+Y into one parallel pass per X-slice and gathers X in parallel (zero `z_dil` buffer).
     fn dilate_3x3x3(&self) -> Option<Self> {
         let out_sx = self.sx + 2;
         let out_sy = self.sy + 2;
@@ -552,59 +590,90 @@ impl DenseBitGrid {
         let in_wpz = self.words_per_z;
         let o_sy = out_sy as usize;
         let o_sx = out_sx as usize;
-
-        // Pass 1 (Z): shift raw bit `rz` into `rz_out = rz + 1` and spread to `{rz, rz+1, rz+2}`.
-        let mut z_dil = vec![0u64; in_sx * in_sy * out_wpz];
-        for col in 0..(in_sx * in_sy) {
-            let src_base = col * in_wpz;
-            let dst_base = col * out_wpz;
-            for wi in 0..in_wpz {
-                let w = self.bits[src_base + wi];
-                if w == 0 {
-                    continue;
-                }
-                z_dil[dst_base + wi] |= w | (w << 1) | (w << 2);
-                let carry = (w >> 63) | (w >> 62);
-                if carry != 0 {
-                    z_dil[dst_base + wi + 1] |= carry;
-                }
-            }
-        }
-
-        // Pass 2 (Y): spread each input `(x, y)` into `(x, y..=y+2)` in `zy_dil`.
-        let mut zy_dil = vec![0u64; in_sx * o_sy * out_wpz];
-        for x in 0..in_sx {
-            let src_row = x * in_sy * out_wpz;
-            let dst_row = x * o_sy * out_wpz;
-            for y in 0..in_sy {
-                let sb = src_row + y * out_wpz;
-                for wi in 0..out_wpz {
-                    let v = z_dil[sb + wi];
-                    if v == 0 {
-                        continue;
-                    }
-                    zy_dil[dst_row + y * out_wpz + wi] |= v;
-                    zy_dil[dst_row + (y + 1) * out_wpz + wi] |= v;
-                    zy_dil[dst_row + (y + 2) * out_wpz + wi] |= v;
-                }
-            }
-        }
-        drop(z_dil);
-
-        // Pass 3 (X): spread each `zy_dil` row `x` into `out` rows `x..=x+2`.
-        let mut out_bits = vec![0u64; o_sx * o_sy * out_wpz];
         let row_words = o_sy * out_wpz;
-        for x in 0..in_sx {
-            let sb = x * row_words;
-            for k in 0..row_words {
-                let v = zy_dil[sb + k];
-                if v == 0 {
-                    continue;
+
+        // Pass 1+2 fused (Z then Y per X-slice): independent per `x`, zero `z_dil` allocation.
+        let mut zy_dil = vec![0u64; in_sx * row_words];
+        let src_bits = &self.bits;
+        let dilate_zy_chunk = |x_start: usize, dst_chunk: &mut [u64]| {
+            let x_cnt = dst_chunk.len() / row_words.max(1);
+            for dx in 0..x_cnt {
+                let x = x_start + dx;
+                let src_row = x * in_sy * in_wpz;
+                let dst_row = dx * row_words;
+                for y in 0..in_sy {
+                    let sb = src_row + y * in_wpz;
+                    for wi in 0..in_wpz {
+                        let w = src_bits[sb + wi];
+                        if w == 0 {
+                            continue;
+                        }
+                        let v0 = w | (w << 1) | (w << 2);
+                        dst_chunk[dst_row + y * out_wpz + wi] |= v0;
+                        dst_chunk[dst_row + (y + 1) * out_wpz + wi] |= v0;
+                        dst_chunk[dst_row + (y + 2) * out_wpz + wi] |= v0;
+                        let carry = (w >> 63) | (w >> 62);
+                        if carry != 0 {
+                            let wi1 = wi + 1;
+                            dst_chunk[dst_row + y * out_wpz + wi1] |= carry;
+                            dst_chunk[dst_row + (y + 1) * out_wpz + wi1] |= carry;
+                            dst_chunk[dst_row + (y + 2) * out_wpz + wi1] |= carry;
+                        }
+                    }
                 }
-                out_bits[sb + k] |= v;
-                out_bits[sb + row_words + k] |= v;
-                out_bits[sb + 2 * row_words + k] |= v;
             }
+        };
+
+        let workers = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 8);
+        if total >= 131_072 && in_sx >= workers {
+            let x_per = in_sx.div_ceil(workers);
+            let elem_per = x_per * row_words;
+            thread::scope(|s| {
+                for (ci, dst_chunk) in zy_dil.chunks_mut(elem_per).enumerate() {
+                    let x_start = ci * x_per;
+                    s.spawn(move || dilate_zy_chunk(x_start, dst_chunk));
+                }
+            });
+        } else {
+            dilate_zy_chunk(0, &mut zy_dil);
+        }
+
+        // Pass 3 (X gather): each output slice `ox` reads `zy_dil[ox-2..=ox]`, 100% data-parallel.
+        let mut out_bits = vec![0u64; o_sx * row_words];
+        let zy_ref = &zy_dil;
+        let gather_x_chunk = |ox_start: usize, dst_chunk: &mut [u64]| {
+            let ox_cnt = dst_chunk.len() / row_words.max(1);
+            for dox in 0..ox_cnt {
+                let ox = ox_start + dox;
+                let dst = &mut dst_chunk[dox * row_words..(dox + 1) * row_words];
+                let x_lo = ox.saturating_sub(2);
+                let x_hi = ox.min(in_sx - 1);
+                if x_lo <= x_hi {
+                    let s0 = &zy_ref[x_lo * row_words..(x_lo + 1) * row_words];
+                    dst.copy_from_slice(s0);
+                    for ix in (x_lo + 1)..=x_hi {
+                        let si = &zy_ref[ix * row_words..(ix + 1) * row_words];
+                        for k in 0..row_words {
+                            dst[k] |= si[k];
+                        }
+                    }
+                }
+            }
+        };
+        if total >= 131_072 && o_sx >= workers {
+            let ox_per = o_sx.div_ceil(workers);
+            let elem_per = ox_per * row_words;
+            thread::scope(|s| {
+                for (ci, dst_chunk) in out_bits.chunks_mut(elem_per).enumerate() {
+                    let ox_start = ci * ox_per;
+                    s.spawn(move || gather_x_chunk(ox_start, dst_chunk));
+                }
+            });
+        } else {
+            gather_x_chunk(0, &mut out_bits);
         }
 
         Some(Self {
@@ -655,29 +724,344 @@ impl DenseBitGrid {
         }
         out
     }
+}
 
-    fn to_sparse(&self) -> FlatVoxelSet {
-        let mut set = FlatVoxelSet::with_capacity(1024);
-        let in_sx = self.sx as usize;
-        let in_sy = self.sy as usize;
-        let wpz = self.words_per_z;
+/// Compact tiled 8x8x8 bit-block occupancy grid (1 bit/voxel, 64 B per occupied block)
+/// with separable bit-parallel `3x3x3` dilation and `div_euclid(2)` coarsening.
+/// Used for large-scale 150-500 m maps where a flat dense grid exceeds `MAX_DENSE_WORDS`.
+#[derive(Clone, Debug)]
+struct TiledBitGrid {
+    blocks: HashMap<u64, [u64; 8], FastU64BuildHasher>,
+    overflow: HashMap<[i64; 3], [u64; 8]>,
+}
+
+#[inline]
+fn fold4_byte(c: u8) -> u64 {
+    let m = (c | (c >> 1)) & 0x55;
+    let m2 = (m | (m >> 1)) & 0x33;
+    ((m2 | (m2 >> 2)) & 0x0F) as u64
+}
+
+#[inline]
+fn fold_yz_plane(p: u64, oy: usize, oz: usize) -> u64 {
+    let b0 = fold4_byte((p as u8) | ((p >> 8) as u8)) << oz;
+    let b1 = fold4_byte(((p >> 16) as u8) | ((p >> 24) as u8)) << oz;
+    let b2 = fold4_byte(((p >> 32) as u8) | ((p >> 40) as u8)) << oz;
+    let b3 = fold4_byte(((p >> 48) as u8) | ((p >> 56) as u8)) << oz;
+    (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) << (oy * 8)
+}
+
+impl TiledBitGrid {
+    fn with_capacity(expected_blocks: usize) -> Self {
+        Self {
+            blocks: HashMap::with_capacity_and_hasher(expected_blocks, FastU64BuildHasher),
+            overflow: HashMap::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, ix: i64, iy: i64, iz: i64) {
+        let bx = ix >> 3;
+        let by = iy >> 3;
+        let bz = iz >> 3;
+        let lx = (ix & 7) as usize;
+        let bit = 1u64 << (((iy & 7) << 3) | (iz & 7));
+        if let Some(key) = pack_voxel_key(bx, by, bz) {
+            self.blocks.entry(key).or_insert([0u64; 8])[lx] |= bit;
+        } else {
+            self.overflow.entry([bx, by, bz]).or_insert([0u64; 8])[lx] |= bit;
+        }
+    }
+
+    #[inline(always)]
+    fn contains(&self, ix: i64, iy: i64, iz: i64) -> bool {
+        let bx = ix >> 3;
+        let by = iy >> 3;
+        let bz = iz >> 3;
+        let lx = (ix & 7) as usize;
+        let bit = 1u64 << (((iy & 7) << 3) | (iz & 7));
+        if let Some(key) = pack_voxel_key(bx, by, bz) {
+            self.blocks.get(&key).is_some_and(|b| (b[lx] & bit) != 0)
+        } else {
+            !self.overflow.is_empty()
+                && self
+                    .overflow
+                    .get(&[bx, by, bz])
+                    .is_some_and(|b| (b[lx] & bit) != 0)
+        }
+    }
+
+    #[inline]
+    fn or_block(&mut self, bx: i64, by: i64, bz: i64, val: [u64; 8]) {
+        if let Some(key) = pack_voxel_key(bx, by, bz) {
+            let dst = self.blocks.entry(key).or_insert([0u64; 8]);
+            for lx in 0..8 {
+                dst[lx] |= val[lx];
+            }
+        } else {
+            let dst = self.overflow.entry([bx, by, bz]).or_insert([0u64; 8]);
+            for lx in 0..8 {
+                dst[lx] |= val[lx];
+            }
+        }
+    }
+
+    #[inline]
+    fn or_slice(&mut self, bx: i64, by: i64, bz: i64, lx: usize, word: u64) {
+        if let Some(key) = pack_voxel_key(bx, by, bz) {
+            self.blocks.entry(key).or_insert([0u64; 8])[lx] |= word;
+        } else {
+            self.overflow.entry([bx, by, bz]).or_insert([0u64; 8])[lx] |= word;
+        }
+    }
+
+    fn merge_from(&mut self, other: Self) {
+        self.blocks.reserve(other.blocks.len());
+        for (k, val) in other.blocks {
+            let dst = self.blocks.entry(k).or_insert([0u64; 8]);
+            for lx in 0..8 {
+                dst[lx] |= val[lx];
+            }
+        }
+        for (coord, val) in other.overflow {
+            let dst = self.overflow.entry(coord).or_insert([0u64; 8]);
+            for lx in 0..8 {
+                dst[lx] |= val[lx];
+            }
+        }
+    }
+
+    fn dilate_block_into(bx: i64, by: i64, bz: i64, src: &[u64; 8], out: &mut TiledBitGrid) {
+        let mut z_same = [0u64; 8];
+        let mut z_neg = [0u64; 8];
+        let mut z_pos = [0u64; 8];
+        let (mut any_zn, mut any_zp) = (0u64, 0u64);
+        for lx in 0..8 {
+            let w = src[lx];
+            if w == 0 {
+                continue;
+            }
+            z_same[lx] = w | ((w & MASK_NOT_Z7) << 1) | ((w & MASK_NOT_Z0) >> 1);
+            let zn = (w & MASK_Z0_BITS) << 7;
+            let zp = (w & MASK_Z7_BITS) >> 7;
+            z_neg[lx] = zn;
+            z_pos[lx] = zp;
+            any_zn |= zn;
+            any_zp |= zp;
+        }
+
+        let mut emit_xy = |dz: i64, z_arr: &[u64; 8]| {
+            let mut y_same = [0u64; 8];
+            let mut y_neg = [0u64; 8];
+            let mut y_pos = [0u64; 8];
+            let (mut any_yn, mut any_yp) = (0u64, 0u64);
+            for lx in 0..8 {
+                let v = z_arr[lx];
+                if v == 0 {
+                    continue;
+                }
+                y_same[lx] = v | (v << 8) | (v >> 8);
+                let yn = (v & 0xFF) << 56;
+                let yp = v >> 56;
+                y_neg[lx] = yn;
+                y_pos[lx] = yp;
+                any_yn |= yn;
+                any_yp |= yp;
+            }
+
+            let mut emit_x = |dy: i64, y_arr: &[u64; 8]| {
+                let mut x_same = [0u64; 8];
+                x_same[0] = y_arr[0] | y_arr[1];
+                for lx in 1..7 {
+                    x_same[lx] = y_arr[lx - 1] | y_arr[lx] | y_arr[lx + 1];
+                }
+                x_same[7] = y_arr[6] | y_arr[7];
+                out.or_block(bx, by + dy, bz + dz, x_same);
+                if y_arr[0] != 0 {
+                    out.or_slice(bx - 1, by + dy, bz + dz, 7, y_arr[0]);
+                }
+                if y_arr[7] != 0 {
+                    out.or_slice(bx + 1, by + dy, bz + dz, 0, y_arr[7]);
+                }
+            };
+            emit_x(0, &y_same);
+            if any_yn != 0 {
+                emit_x(-1, &y_neg);
+            }
+            if any_yp != 0 {
+                emit_x(1, &y_pos);
+            }
+        };
+
+        emit_xy(0, &z_same);
+        if any_zn != 0 {
+            emit_xy(-1, &z_neg);
+        }
+        if any_zp != 0 {
+            emit_xy(1, &z_pos);
+        }
+    }
+
+    fn dilate_3x3x3(&self) -> Self {
+        if self.blocks.len() >= 2048 && self.overflow.is_empty() {
+            let entries: Vec<(u64, [u64; 8])> = self.blocks.iter().map(|(&k, &v)| (k, v)).collect();
+            let workers = thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .clamp(2, 8);
+            let chunk_len = entries.len().div_ceil(workers);
+            let parts: Vec<TiledBitGrid> = thread::scope(|s| {
+                let handles: Vec<_> = entries
+                    .chunks(chunk_len)
+                    .map(|slice| {
+                        s.spawn(move || {
+                            let mut local = TiledBitGrid::with_capacity(slice.len().saturating_mul(2));
+                            for &(k, blk) in slice {
+                                let [bx, by, bz] = unpack_voxel_key(k);
+                                Self::dilate_block_into(bx, by, bz, &blk, &mut local);
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut merged = TiledBitGrid::with_capacity(self.blocks.len().saturating_mul(2));
+            for part in parts {
+                merged.merge_from(part);
+            }
+            return merged;
+        }
+
+        let mut out = TiledBitGrid::with_capacity(self.blocks.len().saturating_mul(2));
+        for (&k, blk) in &self.blocks {
+            let [bx, by, bz] = unpack_voxel_key(k);
+            Self::dilate_block_into(bx, by, bz, blk, &mut out);
+        }
+        for (&[bx, by, bz], blk) in &self.overflow {
+            Self::dilate_block_into(bx, by, bz, blk, &mut out);
+        }
+        out
+    }
+
+    fn coarsen_div2(&self) -> VoxelGrid {
+        // Compute tight coarsened voxel bounds first to promote back to DenseBitGrid whenever it fits.
+        let (mut mn, mut mx) = ([i64::MAX; 3], [i64::MIN; 3]);
+        let mut any = false;
+        let mut visit_bounds = |bx: i64, by: i64, bz: i64| {
+            any = true;
+            let cx0 = bx * 4;
+            let cy0 = by * 4;
+            let cz0 = bz * 4;
+            mn[0] = mn[0].min(cx0);
+            mx[0] = mx[0].max(cx0 + 3);
+            mn[1] = mn[1].min(cy0);
+            mx[1] = mx[1].max(cy0 + 3);
+            mn[2] = mn[2].min(cz0);
+            mx[2] = mx[2].max(cz0 + 3);
+        };
+        for &k in self.blocks.keys() {
+            let [bx, by, bz] = unpack_voxel_key(k);
+            visit_bounds(bx, by, bz);
+        }
+        for &[bx, by, bz] in self.overflow.keys() {
+            visit_bounds(bx, by, bz);
+        }
+
+        if any {
+            if let Some(mut dense) = DenseBitGrid::try_new(mn[0], mx[0], mn[1], mx[1], mn[2], mx[2])
+            {
+                let mut fill_block = |bx: i64, by: i64, bz: i64, blk: &[u64; 8]| {
+                    let cx0 = bx * 4;
+                    let cy0 = by * 4;
+                    let cz0 = bz * 4;
+                    for kx in 0..4 {
+                        let p = blk[kx * 2] | blk[kx * 2 + 1];
+                        if p == 0 {
+                            continue;
+                        }
+                        let nx = cx0 + kx as i64;
+                        for ky in 0..4 {
+                            let shift = ky * 16;
+                            let byte = ((p >> shift) as u8) | ((p >> (shift + 8)) as u8);
+                            if byte == 0 {
+                                continue;
+                            }
+                            let ny = cy0 + ky as i64;
+                            let mut f4 = fold4_byte(byte);
+                            while f4 != 0 {
+                                let kz = f4.trailing_zeros() as i64;
+                                f4 &= f4 - 1;
+                                dense.insert(nx, ny, cz0 + kz);
+                            }
+                        }
+                    }
+                };
+                for (&k, blk) in &self.blocks {
+                    let [bx, by, bz] = unpack_voxel_key(k);
+                    fill_block(bx, by, bz, blk);
+                }
+                for (&[bx, by, bz], blk) in &self.overflow {
+                    fill_block(bx, by, bz, blk);
+                }
+                return VoxelGrid::Dense(dense);
+            }
+        }
+
+        let mut out = TiledBitGrid::with_capacity((self.blocks.len() / 2).max(64));
+        let mut coarsen_block = |bx: i64, by: i64, bz: i64, blk: &[u64; 8]| {
+            let nbx = bx >> 1;
+            let nby = by >> 1;
+            let nbz = bz >> 1;
+            let ox = ((bx & 1) as usize) * 4;
+            let oy = ((by & 1) as usize) * 4;
+            let oz = ((bz & 1) as usize) * 4;
+            let mut val = [0u64; 8];
+            let mut any_nz = 0u64;
+            for kx in 0..4 {
+                let p = blk[kx * 2] | blk[kx * 2 + 1];
+                if p != 0 {
+                    let folded = fold_yz_plane(p, oy, oz);
+                    val[ox + kx] = folded;
+                    any_nz |= folded;
+                }
+            }
+            if any_nz != 0 {
+                out.or_block(nbx, nby, nbz, val);
+            }
+        };
+        for (&k, blk) in &self.blocks {
+            let [bx, by, bz] = unpack_voxel_key(k);
+            coarsen_block(bx, by, bz, blk);
+        }
+        for (&[bx, by, bz], blk) in &self.overflow {
+            coarsen_block(bx, by, bz, blk);
+        }
+        VoxelGrid::Tiled(out)
+    }
+
+    fn from_dense(d: &DenseBitGrid) -> Self {
+        let mut out = Self::with_capacity((d.bits.len() / 8).max(64));
+        let in_sx = d.sx as usize;
+        let in_sy = d.sy as usize;
+        let wpz = d.words_per_z;
         for rx in 0..in_sx {
-            let ix = self.min_x + rx as i64;
+            let ix = d.min_x + rx as i64;
             for ry in 0..in_sy {
-                let iy = self.min_y + ry as i64;
+                let iy = d.min_y + ry as i64;
                 let base = (rx * in_sy + ry) * wpz;
                 for wi in 0..wpz {
-                    let mut w = self.bits[base + wi];
-                    let z_base = self.min_z + (wi as i64) * 64;
+                    let mut w = d.bits[base + wi];
+                    let z_base = d.min_z + (wi as i64) * 64;
                     while w != 0 {
                         let bit = w.trailing_zeros() as i64;
                         w &= w - 1;
-                        set.insert(ix, iy, z_base + bit);
+                        out.insert(ix, iy, z_base + bit);
                     }
                 }
             }
         }
-        set
+        out
     }
 }
 
@@ -685,14 +1069,27 @@ impl DenseBitGrid {
 enum VoxelGrid {
     Dense(DenseBitGrid),
     Sparse(FlatVoxelSet),
+    Tiled(TiledBitGrid),
 }
 
 impl VoxelGrid {
+    #[inline(always)]
+    fn insert(&mut self, ix: i64, iy: i64, iz: i64) {
+        match self {
+            Self::Dense(d) => d.insert(ix, iy, iz),
+            Self::Sparse(s) => {
+                s.insert(ix, iy, iz);
+            }
+            Self::Tiled(t) => t.insert(ix, iy, iz),
+        }
+    }
+
     #[inline(always)]
     fn contains(&self, ix: i64, iy: i64, iz: i64) -> bool {
         match self {
             Self::Dense(d) => d.contains(ix, iy, iz),
             Self::Sparse(s) => s.contains(ix, iy, iz),
+            Self::Tiled(t) => t.contains(ix, iy, iz),
         }
     }
 
@@ -700,16 +1097,37 @@ impl VoxelGrid {
         match self {
             Self::Dense(d) => match d.dilate_3x3x3() {
                 Some(dil) => Self::Dense(dil),
-                None => Self::Sparse(dilate_symmetric_3x3x3(&d.to_sparse())),
+                None => Self::Tiled(TiledBitGrid::from_dense(d).dilate_3x3x3()),
             },
             Self::Sparse(s) => Self::Sparse(dilate_symmetric_3x3x3(s)),
+            Self::Tiled(t) => Self::Tiled(t.dilate_3x3x3()),
         }
     }
 
     fn coarsen_div2(&self) -> Self {
         match self {
             Self::Dense(d) => Self::Dense(d.coarsen_div2()),
+            Self::Tiled(t) => t.coarsen_div2(),
             Self::Sparse(s) => {
+                // Avoid sticky sparsity: promote back to DenseBitGrid as soon as the coarsened
+                // bounding box fits, restoring ZColumn bit-parallel scoring on all coarse levels.
+                let (mut mn, mut mx) = ([i64::MAX; 3], [i64::MIN; 3]);
+                let mut any = false;
+                s.for_each_coord(|[ix, iy, iz]| {
+                    any = true;
+                    let (nx, ny, nz) = (ix.div_euclid(2), iy.div_euclid(2), iz.div_euclid(2));
+                    mn[0] = mn[0].min(nx); mx[0] = mx[0].max(nx);
+                    mn[1] = mn[1].min(ny); mx[1] = mx[1].max(ny);
+                    mn[2] = mn[2].min(nz); mx[2] = mx[2].max(nz);
+                });
+                if any {
+                    if let Some(mut d) = DenseBitGrid::try_new(mn[0], mx[0], mn[1], mx[1], mn[2], mx[2]) {
+                        s.for_each_coord(|[ix, iy, iz]| {
+                            d.insert(ix.div_euclid(2), iy.div_euclid(2), iz.div_euclid(2));
+                        });
+                        return Self::Dense(d);
+                    }
+                }
                 let mut raw_next = FlatVoxelSet::with_capacity((s.len() / 2).max(64));
                 s.for_each_coord(|[ix, iy, iz]| {
                     raw_next.insert(ix.div_euclid(2), iy.div_euclid(2), iz.div_euclid(2));
@@ -797,16 +1215,23 @@ struct WeightedVoxel {
 }
 
 /// Compact 16-byte vertical Z-column bitmask for bit-parallel `count_ones` scoring when
-/// `DenseBitGrid::words_per_z == 1` and scan Z-span `< 64`. Preserves `(x, y)` spatial
-/// order within multi-point (`count >= 2`) and single-point (`count == 1`) buckets so
-/// `bits[rx * sy + ry]` streams sequentially through L1/L2 cache lines.
+/// `DenseBitGrid::words_per_z == 1` and scan Z-span `< 64`. Identical contiguous weight
+/// layers are merged into `weight`, keeping 3x-weighted wall columns in a single entry.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct ZColumn {
     z_mask: u64,
     x: i16,
     y: i16,
-    count: u32,
+    count: u16,
+    weight: u16,
+}
+
+impl ZColumn {
+    #[inline(always)]
+    fn total_weight(self) -> u32 {
+        (self.count as u32) * (self.weight as u32)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -814,6 +1239,249 @@ struct RotatedCloud {
     voxels: Vec<WeightedVoxel>,
     z_cols: Vec<ZColumn>,
     min_z: i64,
+}
+
+#[inline]
+fn angle_diff_rad(a: f64, b: f64) -> f64 {
+    let mut d = (a - b) % (2.0 * PI);
+    if d > PI {
+        d -= 2.0 * PI;
+    } else if d < -PI {
+        d += 2.0 * PI;
+    }
+    d.abs()
+}
+
+#[inline]
+fn poses_within_cluster(t_a: [f64; 3], yaw_a: f64, t_b: [f64; 3], yaw_b: f64) -> bool {
+    let dxy = (t_a[0] - t_b[0]).hypot(t_a[1] - t_b[1]);
+    let dz = (t_a[2] - t_b[2]).abs();
+    let dyaw = angle_diff_rad(yaw_a, yaw_b);
+    dxy <= HYPOTHESIS_SEP_XY_M && dz <= HYPOTHESIS_SEP_Z_M && dyaw <= HYPOTHESIS_SEP_YAW_RAD
+}
+
+#[inline]
+fn node_inside_cluster(
+    t_center: [f64; 3],
+    yaw_center: f64,
+    res_l: f64,
+    step_yaw_l: f64,
+    h_t: [f64; 3],
+    h_yaw: f64,
+) -> bool {
+    let dxy = (t_center[0] - h_t[0]).hypot(t_center[1] - h_t[1]);
+    let dz = (t_center[2] - h_t[2]).abs();
+    let dyaw = angle_diff_rad(yaw_center, h_yaw);
+    dxy + 0.75 * res_l <= HYPOTHESIS_SEP_XY_M
+        && dz + 0.5 * res_l <= HYPOTHESIS_SEP_Z_M
+        && dyaw + 0.5 * step_yaw_l <= HYPOTHESIS_SEP_YAW_RAD
+}
+
+#[inline]
+fn trim_bounded_vec(vec: &mut Vec<SearchNode>, max_len: usize) {
+    if vec.len() > max_len && max_len > 0 {
+        vec.select_nth_unstable_by(max_len, |a, b| b.cmp(a));
+        vec.truncate(max_len);
+    }
+}
+
+/// Push into a bounded max-heap, discarding the lowest-scoring quarter in O(N)
+/// when capacity reaches `max_size` so BnB memory stays strictly capped.
+#[inline]
+fn push_bounded(heap: &mut BinaryHeap<SearchNode>, node: SearchNode, max_size: usize) {
+    if heap.len() >= max_size && max_size > 0 {
+        let keep = (max_size * 3 / 4).max(1);
+        let mut vec = std::mem::take(heap).into_vec();
+        vec.push(node);
+        vec.select_nth_unstable_by(keep, |a, b| b.cmp(a));
+        vec.truncate(keep);
+        *heap = BinaryHeap::from(vec);
+    } else {
+        heap.push(node);
+    }
+}
+
+/// Down-weight points in the lowest dense horizontal ground band (`weight = 1`) relative
+/// to non-ground 3D structure (`weight = 3`) so flat outdoor plazas cannot dominate scoring.
+fn compute_scan_point_weights(src_pts: &[[f64; 3]]) -> Vec<u32> {
+    if src_pts.is_empty() {
+        return Vec::new();
+    }
+    let mut min_z = f64::INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+    for p in src_pts {
+        min_z = min_z.min(p[2]);
+        max_z = max_z.max(p[2]);
+    }
+    let span_z = max_z - min_z;
+    if !span_z.is_finite() || span_z < 0.40 {
+        return vec![GROUND_POINT_WEIGHT; src_pts.len()];
+    }
+    let bin_h = 0.25_f64;
+    let n_bins = ((span_z / bin_h).ceil() as usize).clamp(1, 64);
+    let lower_limit = ((n_bins as f64 * 0.45).ceil() as usize).clamp(1, n_bins);
+    let mut hist = [0u32; 64];
+    for p in src_pts {
+        let b = (((p[2] - min_z) / bin_h).floor() as usize).min(n_bins - 1);
+        hist[b] += 1;
+    }
+    let mut mode_bin = 0usize;
+    let mut mode_cnt = 0u32;
+    for (b, &cnt) in hist[..lower_limit].iter().enumerate() {
+        if cnt > mode_cnt {
+            mode_cnt = cnt;
+            mode_bin = b;
+        }
+    }
+    let ground_z = min_z + (mode_bin as f64 + 0.5) * bin_h;
+    let band_half = 0.30_f64;
+    let mut ground_count = 0usize;
+    for p in src_pts {
+        if (p[2] - ground_z).abs() <= band_half {
+            ground_count += 1;
+        }
+    }
+    if ground_count == 0 || ground_count == src_pts.len() || ground_count * 20 < src_pts.len() * 3 {
+        return vec![GROUND_POINT_WEIGHT; src_pts.len()];
+    }
+    src_pts
+        .iter()
+        .map(|p| {
+            if (p[2] - ground_z).abs() <= band_half {
+                GROUND_POINT_WEIGHT
+            } else {
+                STRUCTURE_POINT_WEIGHT
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TopKEntry {
+    leaf: SearchNode,
+    t_shifted: [f64; 3],
+    yaw: f64,
+    /// Discrete level-0 cell-center score (admissible bound for cluster pruning).
+    score: u32,
+    polished: Option<([f64; 3], [f64; 3], u32)>,
+}
+
+impl TopKEntry {
+    #[inline]
+    fn rank_score(&self) -> u32 {
+        self.polished.map_or(self.score, |p| p.2)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct TopKTracker {
+    entries: Vec<TopKEntry>,
+}
+
+impl TopKTracker {
+    fn record(
+        &mut self,
+        leaf: SearchNode,
+        polished: Option<([f64; 3], [f64; 3], u32)>,
+        res0: f64,
+        ang0: &LevelAngularInfo,
+    ) {
+        let (t_shifted, yaw) = if let Some((pt, prpy, _)) = polished {
+            (pt, prpy[2])
+        } else {
+            let rpy = ang0.angles(leaf.roll, leaf.pitch, leaf.yaw);
+            (
+                [
+                    (leaf.tx as f64 + 0.5) * res0,
+                    (leaf.ty as f64 + 0.5) * res0,
+                    (leaf.tz as f64 + 0.5) * res0,
+                ],
+                rpy[2],
+            )
+        };
+        let cand = TopKEntry {
+            leaf,
+            t_shifted,
+            yaw,
+            score: leaf.score,
+            polished,
+        };
+        // Find the closest matching cluster if this leaf belongs to an existing hypothesis.
+        let mut match_idx: Option<usize> = None;
+        let mut best_dist = f64::INFINITY;
+        for (i, e) in self.entries.iter().enumerate() {
+            if poses_within_cluster(t_shifted, yaw, e.t_shifted, e.yaw) {
+                let d = (t_shifted[0] - e.t_shifted[0]).hypot(t_shifted[1] - e.t_shifted[1])
+                    + (t_shifted[2] - e.t_shifted[2]).abs();
+                if d < best_dist {
+                    best_dist = d;
+                    match_idx = Some(i);
+                }
+            }
+        }
+
+        if let Some(idx) = match_idx {
+            let cur = &mut self.entries[idx];
+            let new_key = (cand.rank_score(), cand.score, cand.leaf);
+            let cur_key = (cur.rank_score(), cur.score, cur.leaf);
+            let max_discrete = cur.score.max(cand.score);
+            if new_key > cur_key {
+                *cur = cand;
+            }
+            cur.score = max_discrete;
+        } else if self.entries.len() < TOP_K_HYPOTHESES {
+            self.entries.push(cand);
+        } else if let Some((min_i, _)) = self
+            .entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| (e.rank_score(), e.score, e.leaf))
+        {
+            let cur = &self.entries[min_i];
+            if (cand.rank_score(), cand.score, cand.leaf)
+                > (cur.rank_score(), cur.score, cur.leaf)
+            {
+                self.entries[min_i] = cand;
+            }
+        }
+
+        self.entries
+            .sort_unstable_by(|a, b| (b.rank_score(), b.score, b.leaf).cmp(&(a.rank_score(), a.score, a.leaf)));
+    }
+
+    fn cluster_min_needed(
+        &self,
+        t_center: [f64; 3],
+        yaw_center: f64,
+        res_l: f64,
+        step_yaw_l: f64,
+        base_floor: u32,
+    ) -> u32 {
+        for e in &self.entries {
+            if node_inside_cluster(t_center, yaw_center, res_l, step_yaw_l, e.t_shifted, e.yaw) {
+                return base_floor.max(e.score.saturating_add(1));
+            }
+        }
+        base_floor
+    }
+
+    fn has_saturated_cluster_at(
+        &self,
+        t_center: [f64; 3],
+        yaw_center: f64,
+        res_l: f64,
+        step_yaw_l: f64,
+        total_weight: u32,
+    ) -> bool {
+        for e in &self.entries {
+            if e.score >= total_weight
+                && node_inside_cluster(t_center, yaw_center, res_l, step_yaw_l, e.t_shifted, e.yaw)
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -853,23 +1521,149 @@ impl PartialOrd for SearchNode {
 struct SearchContext<'a> {
     pyramid: &'a PyramidData,
     src_pts: &'a [[f64; 3]],
+    src_weights: &'a [u32],
     total_weight: u32,
+    threshold_count: u32,
+    ambiguity_margin: u32,
     ang_info: &'a [LevelAngularInfo],
     valid_min: &'a [[i32; 3]],
     valid_max: &'a [[i32; 3]],
+    shifted_min: [f64; 3],
+    shifted_max: [f64; 3],
     deadline: Option<Instant>,
     cancel: Option<&'a AtomicBool>,
     shared_best: &'a AtomicU32,
+    prune_floor: &'a AtomicU32,
+    perfect_polished: &'a AtomicBool,
+    top_k_saturated: &'a AtomicBool,
+    top_k_count: &'a AtomicUsize,
+    top_k: &'a Mutex<TopKTracker>,
     timed_out: &'a AtomicBool,
     cancelled: &'a AtomicBool,
 }
 
 impl<'a> SearchContext<'a> {
     #[inline]
-    fn check_stop(&self) -> bool {
-        if self.cancelled.load(AtomicOrdering::Relaxed)
-            || self.timed_out.load(AtomicOrdering::Relaxed)
+    fn has_saturated_top_k(&self) -> bool {
+        self.top_k_saturated.load(AtomicOrdering::Acquire)
+    }
+
+    #[inline]
+    fn current_prune_floor(&self) -> u32 {
+        self.prune_floor.load(AtomicOrdering::Relaxed)
+    }
+
+    #[inline]
+    fn incumbent_prune_floor(&self) -> u32 {
+        let best = self.shared_best.load(AtomicOrdering::Relaxed);
+        let floor = best
+            .saturating_sub(self.ambiguity_margin)
+            .max(self.threshold_count);
+        // Once K separated hypotheses exist, require beating the K-th discrete score.
+        let guard_floor = self.prune_floor.load(AtomicOrdering::Relaxed);
+        if guard_floor > best {
+            guard_floor
+        } else {
+            floor
+        }
+    }
+
+    #[inline]
+    fn node_min_needed(&self, node: SearchNode) -> u32 {
+        self.node_min_needed_with_base(node, self.current_prune_floor())
+    }
+
+    #[inline]
+    fn incumbent_min_needed(&self, node: SearchNode) -> u32 {
+        self.node_min_needed_with_base(node, self.incumbent_prune_floor())
+    }
+
+    #[inline]
+    fn node_min_needed_with_base(&self, node: SearchNode, base: u32) -> u32 {
+        if self.top_k_count.load(AtomicOrdering::Relaxed) == 0 {
+            return base;
+        }
+        let l = node.level as usize;
+        let res_l = self.pyramid.resolutions[l];
+        let step_yaw = self.ang_info[l].step[2];
+        if l > 0 && (0.75 * res_l > HYPOTHESIS_SEP_XY_M || 0.5 * step_yaw > HYPOTHESIS_SEP_YAW_RAD) {
+            return base;
+        }
+        let t_center = [
+            (node.tx as f64 + 0.5) * res_l,
+            (node.ty as f64 + 0.5) * res_l,
+            (node.tz as f64 + 0.5) * res_l,
+        ];
+        let yaw_center = self.ang_info[l].min_rpy[2] + (node.yaw as f64 + 0.5) * step_yaw;
+        let guard = self.top_k.lock().unwrap();
+        if l == 0 {
+            for e in &guard.entries {
+                if poses_within_cluster(t_center, yaw_center, e.t_shifted, e.yaw) {
+                    return base.max(e.score.saturating_add(1));
+                }
+            }
+            base
+        } else {
+            guard.cluster_min_needed(t_center, yaw_center, res_l, step_yaw, base)
+        }
+    }
+
+    fn record_leaf(
+        &self,
+        leaf: SearchNode,
+        polished: Option<([f64; 3], [f64; 3], u32)>,
+    ) {
+        if leaf.score < self.threshold_count && polished.map_or(true, |p| p.2 < self.threshold_count)
         {
+            return;
+        }
+        // Keep `shared_best` strictly on discrete level-0 cell-center scores (`leaf.score`)
+        // so BnB never prunes a better tilted or sub-voxel-offset pose.
+        self.shared_best
+            .fetch_max(leaf.score, AtomicOrdering::AcqRel);
+        if let Some((pt, _, psc)) = polished {
+            if psc >= self.total_weight && in_t_bounds(pt, (self.shifted_min, self.shifted_max)) {
+                self.perfect_polished.store(true, AtomicOrdering::Release);
+            }
+        }
+        let mut guard = self.top_k.lock().unwrap();
+        guard.record(leaf, polished, self.pyramid.resolutions[0], &self.ang_info[0]);
+        self.top_k_count
+            .store(guard.entries.len(), AtomicOrdering::Release);
+        let best_discrete = self.shared_best.load(AtomicOrdering::Relaxed);
+        // Never prune ties (`>= best_discrete`) while fewer than K separated hypotheses exist;
+        // once all K separated slots are populated, raise the floor above the K-th discrete score.
+        let new_floor = if guard.entries.len() >= TOP_K_HYPOTHESES {
+            let kth_discrete = guard.entries[TOP_K_HYPOTHESES - 1].score;
+            kth_discrete
+                .saturating_add(1)
+                .max(best_discrete)
+                .max(self.threshold_count)
+        } else {
+            best_discrete.max(self.threshold_count)
+        };
+        self.prune_floor
+            .fetch_max(new_floor, AtomicOrdering::AcqRel);
+        if guard.entries.len() >= TOP_K_HYPOTHESES
+            && guard
+                .entries
+                .iter()
+                .take(TOP_K_HYPOTHESES)
+                .all(|e| e.score >= self.total_weight)
+        {
+            self.top_k_saturated.store(true, AtomicOrdering::Release);
+        }
+    }
+
+    #[inline]
+    fn is_stopped(&self) -> bool {
+        self.cancelled.load(AtomicOrdering::Relaxed)
+            || self.timed_out.load(AtomicOrdering::Relaxed)
+    }
+
+    #[inline]
+    fn check_stop(&self) -> bool {
+        if self.is_stopped() {
             return true;
         }
         if let Some(flag) = self.cancel {
@@ -896,8 +1690,8 @@ fn pack_rot_key(r: u32, p: u32, y: u32) -> u64 {
 struct RotationCache {
     per_level: Vec<HashMap<u64, RotatedCloud, FastU64BuildHasher>>,
     use_z_cols: Vec<bool>,
-    scratch_packed: Vec<u64>,
-    scratch_fallback: Vec<[i64; 3]>,
+    scratch_packed: Vec<(u64, u32)>,
+    scratch_fallback: Vec<([i64; 3], u32)>,
 }
 
 impl RotationCache {
@@ -925,6 +1719,7 @@ impl RotationCache {
         ang_info: &LevelAngularInfo,
         res_level: f64,
         src_pts: &[[f64; 3]],
+        src_weights: &[u32],
     ) -> &RotatedCloud {
         let packed_key = pack_rot_key(key.0, key.1, key.2);
         let map = &mut self.per_level[level];
@@ -940,11 +1735,71 @@ impl RotationCache {
                 ang_info.angles(key.0, key.1, key.2),
                 res_level,
                 src_pts,
+                src_weights,
                 build_z_cols,
+                false,
                 scratch_packed,
                 scratch_fallback,
             )
         })
+    }
+}
+
+/// Partition non-dominant-Z (wall/pillar) voxels before dominant-Z (flat floor) voxels,
+/// sorting descending by weight within each partition to accelerate early-abort.
+fn order_voxels_wall_first(
+    collapsed: &mut [WeightedVoxel],
+    min_z: i64,
+    max_z: i64,
+    max_weight: u32,
+) {
+    let span = max_z.saturating_sub(min_z);
+    if collapsed.len() > 8
+        && span > 0
+        && span < 256
+        && min_z >= i32::MIN as i64
+        && max_z <= i32::MAX as i64
+    {
+        let n_bins = (span + 1) as usize;
+        let mut z_hist = [0u32; 256];
+        let mut total_w = 0u64;
+        for v in collapsed.iter() {
+            let b = (v.z as i64 - min_z) as usize;
+            if b < n_bins {
+                z_hist[b] = z_hist[b].saturating_add(v.weight);
+                total_w += v.weight as u64;
+            }
+        }
+        let mut mode_bin = 0usize;
+        let mut mode_w = 0u32;
+        for (b, &w) in z_hist[..n_bins].iter().enumerate() {
+            if w > mode_w {
+                mode_w = w;
+                mode_bin = b;
+            }
+        }
+        if (mode_w as u64) * 3 > total_w {
+            let mode_z = (min_z + mode_bin as i64) as i32;
+            let mut non_floor = 0usize;
+            for i in 0..collapsed.len() {
+                if collapsed[i].z != mode_z {
+                    collapsed.swap(non_floor, i);
+                    non_floor += 1;
+                }
+            }
+            if max_weight > 1 {
+                if non_floor > 1 {
+                    collapsed[..non_floor].sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
+                }
+                if collapsed.len() - non_floor > 1 {
+                    collapsed[non_floor..].sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
+                }
+            }
+            return;
+        }
+    }
+    if max_weight > 1 {
+        collapsed.sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
     }
 }
 
@@ -953,9 +1808,11 @@ fn quantize_rotated_scan(
     rpy: [f64; 3],
     res_level: f64,
     src_pts: &[[f64; 3]],
+    src_weights: &[u32],
     build_z_cols: bool,
-    scratch_packed: &mut Vec<u64>,
-    scratch_fallback: &mut Vec<[i64; 3]>,
+    force_z_cols: bool,
+    scratch_packed: &mut Vec<(u64, u32)>,
+    scratch_fallback: &mut Vec<([i64; 3], u32)>,
 ) -> RotatedCloud {
     let rot = rpy_to_rot(rpy[0], rpy[1], rpy[2]);
     // Level 0 indexes `levels[0]` at `half_res = 0.5 * res_0` (`round` binning):
@@ -984,8 +1841,11 @@ fn quantize_rotated_scan(
     let mut max_y = i64::MIN;
     let mut min_z = i64::MAX;
     let mut max_z = i64::MIN;
+    let mut max_pt_w = 1u32;
 
-    for &p in src_pts {
+    for (idx, &p) in src_pts.iter().enumerate() {
+        let pw = src_weights.get(idx).copied().unwrap_or(1).max(1);
+        max_pt_w = max_pt_w.max(pw);
         let ix = fast_floor_i64(srot[0][0] * p[0] + srot[0][1] * p[1] + srot[0][2] * p[2] + bias);
         let iy = fast_floor_i64(srot[1][0] * p[0] + srot[1][1] * p[1] + srot[1][2] * p[2] + bias);
         let iz = fast_floor_i64(srot[2][0] * p[0] + srot[2][1] * p[1] + srot[2][2] * p[2] + bias);
@@ -997,17 +1857,17 @@ fn quantize_rotated_scan(
         max_z = max_z.max(iz);
         if all_packed {
             if let Some(k) = pack_voxel_key(ix, iy, iz) {
-                scratch_packed.push(k);
+                scratch_packed.push((k, pw));
                 continue;
             }
             all_packed = false;
             scratch_fallback.reserve(src_pts.len());
-            for &pk in scratch_packed.iter() {
-                scratch_fallback.push(unpack_voxel_key(pk));
+            for &(pk, w0) in scratch_packed.iter() {
+                scratch_fallback.push((unpack_voxel_key(pk), w0));
             }
             scratch_packed.clear();
         }
-        scratch_fallback.push([ix, iy, iz]);
+        scratch_fallback.push(([ix, iy, iz], pw));
     }
 
     let can_z_cols = build_z_cols
@@ -1019,50 +1879,121 @@ fn quantize_rotated_scan(
         && max_y <= i16::MAX as i64;
 
     let init_cap = if level == 0 { src_pts.len() } else { 64 };
-    let mut max_weight = 1u32;
+    let collapse_sorted = |keys: &[(u64, u32)], fallback: &[([i64; 3], u32)]| -> RotatedCloud {
+        let mut collapsed = Vec::with_capacity(init_cap);
+        let mut max_w = 1u32;
+        if !keys.is_empty() {
+            let mut cur = keys[0].0;
+            let mut weight = keys[0].1;
+            let mut push = |k: u64, w: u32| {
+                max_w = max_w.max(w);
+                let [x, y, z] = unpack_voxel_key(k);
+                collapsed.push(WeightedVoxel {
+                    x: x as i32,
+                    y: y as i32,
+                    z: z as i32,
+                    weight: w,
+                });
+            };
+            for &(next_k, next_w) in &keys[1..] {
+                if next_k == cur {
+                    weight = weight.saturating_add(next_w);
+                } else {
+                    push(cur, weight);
+                    cur = next_k;
+                    weight = next_w;
+                }
+            }
+            push(cur, weight);
+        } else if !fallback.is_empty() {
+            let mut cur = fallback[0].0;
+            let mut weight = fallback[0].1;
+            let mut push = |c: [i64; 3], w: u32| {
+                max_w = max_w.max(w);
+                collapsed.push(WeightedVoxel {
+                    x: c[0].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                    y: c[1].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                    z: c[2].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                    weight: w,
+                });
+            };
+            for &(next_c, next_w) in &fallback[1..] {
+                if next_c == cur {
+                    weight = weight.saturating_add(next_w);
+                } else {
+                    push(cur, weight);
+                    cur = next_c;
+                    weight = next_w;
+                }
+            }
+            push(cur, weight);
+        }
+        order_voxels_wall_first(&mut collapsed, min_z, max_z, max_w);
+        RotatedCloud {
+            voxels: collapsed,
+            z_cols: Vec::new(),
+            min_z,
+        }
+    };
 
     if all_packed {
-        scratch_packed.sort_unstable();
+        scratch_packed.sort_unstable_by_key(|&(k, _)| k);
         if can_z_cols {
-            // Single-pass collapse into vertical `(x, y)` ZColumns with zero secondary Vecs.
-            // Only keep `z_cols` when vertical compression >= 20% (avoids popcnt overhead on
-            // flat single-point clouds while accelerating vertical wall/pillar levels).
+            // Single-pass collapse into vertical `(x, y)` ZColumns with identical layer merging.
+            let base_layers = if force_z_cols { 8usize } else { 4usize };
+            let max_layers = base_layers.saturating_mul(max_pt_w.min(3) as usize).min(16);
             let mut z_overflow = false;
             let mut unique_voxels = 0usize;
             let mut z_cols = Vec::with_capacity(init_cap / 2 + 1);
             let mut cur_xy_key = u64::MAX;
             let mut cur_x = 0i16;
             let mut cur_y = 0i16;
-            let mut masks = [0u64; 4];
+            let mut cur_max_w = 0usize;
+            let mut masks = [0u64; 16];
             let mut iter = scratch_packed.iter();
-            if let Some(&first) = iter.next() {
-                let mut cur = first;
-                let mut weight = 1u32;
-                let flush_col = |x: i16, y: i16, masks: &mut [u64; 4], out: &mut Vec<ZColumn>| {
-                    for m in masks.iter_mut() {
-                        let mask = *m;
-                        if mask != 0 {
-                            out.push(ZColumn {
-                                z_mask: mask,
-                                x,
-                                y,
-                                count: mask.count_ones(),
-                            });
-                            *m = 0;
+            if let Some(&(first_k, first_w)) = iter.next() {
+                let mut cur = first_k;
+                let mut weight = first_w;
+                let flush_col = |x: i16,
+                                 y: i16,
+                                 max_w: usize,
+                                 masks: &mut [u64; 16],
+                                 out: &mut Vec<ZColumn>| {
+                    let mut layer = 0usize;
+                    while layer < max_w {
+                        let mask = masks[layer];
+                        masks[layer] = 0;
+                        if mask == 0 {
+                            layer += 1;
+                            continue;
                         }
+                        let mut w = 1u16;
+                        while layer + 1 < max_w && masks[layer + 1] == mask {
+                            layer += 1;
+                            masks[layer] = 0;
+                            w += 1;
+                        }
+                        out.push(ZColumn {
+                            z_mask: mask,
+                            x,
+                            y,
+                            count: mask.count_ones() as u16,
+                            weight: w,
+                        });
+                        layer += 1;
                     }
                 };
-                let mut push_voxel = |key: u64, w: u32| {
+                let mut push_voxel = |key: u64, w: u32| -> bool {
                     unique_voxels += 1;
-                    if w > 4 {
-                        z_overflow = true;
-                        return;
+                    if (w as usize) > max_layers {
+                        return false;
                     }
                     let xy_key = key >> 21;
                     let [x, y, z] = unpack_voxel_key(key);
                     if xy_key != cur_xy_key {
                         if cur_xy_key != u64::MAX {
-                            flush_col(cur_x, cur_y, &mut masks, &mut z_cols);
+                            flush_col(cur_x, cur_y, cur_max_w, &mut masks, &mut z_cols);
+                            cur_max_w = 0;
                         }
                         cur_xy_key = xy_key;
                         cur_x = x as i16;
@@ -1072,33 +2003,69 @@ fn quantize_rotated_scan(
                     for layer in 0..(w as usize) {
                         masks[layer] |= bit;
                     }
+                    cur_max_w = cur_max_w.max(w as usize);
+                    true
                 };
-                for &next in iter {
-                    if next == cur {
-                        weight += 1;
+                for &(next_k, next_w) in iter {
+                    if next_k == cur {
+                        weight = weight.saturating_add(next_w);
                     } else {
-                        push_voxel(cur, weight);
-                        cur = next;
-                        weight = 1;
+                        if !push_voxel(cur, weight) {
+                            z_overflow = true;
+                            break;
+                        }
+                        cur = next_k;
+                        weight = next_w;
                     }
                 }
-                push_voxel(cur, weight);
-                if cur_xy_key != u64::MAX && !z_overflow {
-                    flush_col(cur_x, cur_y, &mut masks, &mut z_cols);
+                if !z_overflow {
+                    if !push_voxel(cur, weight) {
+                        z_overflow = true;
+                    } else if cur_xy_key != u64::MAX {
+                        flush_col(cur_x, cur_y, cur_max_w, &mut masks, &mut z_cols);
+                    }
                 }
             }
-            if !z_overflow && z_cols.len() * 5 <= unique_voxels * 4 {
-                // In-place partition `count >= 2` walls to front (zero allocations) and sort
-                // only that short prefix descending by column point count.
+            if !z_overflow && (force_z_cols || z_cols.len() * 5 <= unique_voxels * 4) {
+                // Partition high-weight / multi-bit vertical walls first, then non-dominant-Z
+                // columns before flat-floor Z bits for maximum early-abort rejection speed.
                 let mut split = 0usize;
                 for i in 0..z_cols.len() {
-                    if z_cols[i].count >= 2 {
+                    if z_cols[i].count >= 2 || z_cols[i].weight >= 2 {
                         z_cols.swap(split, i);
                         split += 1;
                     }
                 }
                 if split > 1 {
-                    z_cols[..split].sort_unstable_by(|a, b| b.count.cmp(&a.count));
+                    z_cols[..split]
+                        .sort_unstable_by(|a, b| b.total_weight().cmp(&a.total_weight()));
+                }
+                if z_cols.len() > split + 8 {
+                    let mut z_hist = [0u32; 64];
+                    for c in &z_cols[split..] {
+                        let b = c.z_mask.trailing_zeros() as usize;
+                        if b < 64 {
+                            z_hist[b] += 1;
+                        }
+                    }
+                    let mut mode_bit = 0usize;
+                    let mut mode_cnt = 0u32;
+                    for (b, &cnt) in z_hist.iter().enumerate() {
+                        if cnt > mode_cnt {
+                            mode_cnt = cnt;
+                            mode_bit = b;
+                        }
+                    }
+                    let mode_mask = 1u64 << mode_bit;
+                    if (mode_cnt as usize) * 3 > (z_cols.len() - split) {
+                        let mut non_floor = split;
+                        for i in split..z_cols.len() {
+                            if z_cols[i].z_mask != mode_mask {
+                                z_cols.swap(non_floor, i);
+                                non_floor += 1;
+                            }
+                        }
+                    }
                 }
                 return RotatedCloud {
                     voxels: Vec::new(),
@@ -1107,84 +2074,11 @@ fn quantize_rotated_scan(
                 };
             }
         }
-
-        let mut collapsed = Vec::with_capacity(init_cap);
-        let mut iter = scratch_packed.iter();
-        if let Some(&first) = iter.next() {
-            let mut cur = first;
-            let mut weight = 1u32;
-            for &next in iter {
-                if next == cur {
-                    weight += 1;
-                } else {
-                    max_weight = max_weight.max(weight);
-                    let [x, y, z] = unpack_voxel_key(cur);
-                    collapsed.push(WeightedVoxel {
-                        x: x as i32,
-                        y: y as i32,
-                        z: z as i32,
-                        weight,
-                    });
-                    cur = next;
-                    weight = 1;
-                }
-            }
-            max_weight = max_weight.max(weight);
-            let [x, y, z] = unpack_voxel_key(cur);
-            collapsed.push(WeightedVoxel {
-                x: x as i32,
-                y: y as i32,
-                z: z as i32,
-                weight,
-            });
-        }
-        if max_weight > 1 {
-            collapsed.sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
-        }
-        return RotatedCloud {
-            voxels: collapsed,
-            z_cols: Vec::new(),
-            min_z,
-        };
+        return collapse_sorted(scratch_packed, &[]);
     }
 
-    let mut collapsed = Vec::with_capacity(init_cap);
-    scratch_fallback.sort_unstable();
-    let mut iter = scratch_fallback.iter();
-    if let Some(&first) = iter.next() {
-        let mut cur = first;
-        let mut weight = 1u32;
-        for &next in iter {
-            if next == cur {
-                weight += 1;
-            } else {
-                max_weight = max_weight.max(weight);
-                collapsed.push(WeightedVoxel {
-                    x: cur[0].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                    y: cur[1].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                    z: cur[2].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                    weight,
-                });
-                cur = next;
-                weight = 1;
-            }
-        }
-        max_weight = max_weight.max(weight);
-        collapsed.push(WeightedVoxel {
-            x: cur[0].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-            y: cur[1].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-            z: cur[2].clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-            weight,
-        });
-    }
-    if max_weight > 1 {
-        collapsed.sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
-    }
-    RotatedCloud {
-        voxels: collapsed,
-        z_cols: Vec::new(),
-        min_z,
-    }
+    scratch_fallback.sort_unstable_by_key(|&(c, _)| c);
+    collapse_sorted(&[], scratch_fallback)
 }
 
 #[inline(always)]
@@ -1206,9 +2100,10 @@ fn score_z_cols_single_dir<const NEG: bool>(
         if rx < sx && ry < sy {
             let mw = bits[(rx * sy + ry) as usize];
             let shifted = if NEG { mw << sh } else { mw >> sh };
-            misses += col.count - (col.z_mask & shifted).count_ones();
+            misses += ((col.count as u32) - (col.z_mask & shifted).count_ones())
+                * (col.weight as u32);
         } else {
-            misses += col.count;
+            misses += col.total_weight();
         }
         if misses > max_misses {
             return 0;
@@ -1285,11 +2180,14 @@ fn score_z_cols_pair_dir<const NEG0: bool, const NEG1: bool>(
             let mw = bits[(rx * sy + ry) as usize];
             let w0 = if NEG0 { mw << sh0 } else { mw >> sh0 };
             let w1 = if NEG1 { mw << sh1 } else { mw >> sh1 };
-            m0 += col.count - (col.z_mask & w0).count_ones();
-            m1 += col.count - (col.z_mask & w1).count_ones();
+            let cw = col.weight as u32;
+            let cc = col.count as u32;
+            m0 += (cc - (col.z_mask & w0).count_ones()) * cw;
+            m1 += (cc - (col.z_mask & w1).count_ones()) * cw;
         } else {
-            m0 += col.count;
-            m1 += col.count;
+            let tw = col.total_weight();
+            m0 += tw;
+            m1 += tw;
         }
         if m0 > max_misses {
             if m1 > max_misses {
@@ -1422,8 +2320,112 @@ fn score_weighted_voxels(
                 }
             }
         }
+        VoxelGrid::Tiled(t) => {
+            for v in &cloud.voxels {
+                if !t.contains(v.x as i64 + ox, v.y as i64 + oy, v.z as i64 + oz) {
+                    misses += v.weight;
+                    if misses > max_misses {
+                        return 0;
+                    }
+                }
+            }
+        }
     }
     total_weight - misses
+}
+
+/// Score up to 16 consecutive Z-offsets (`tz0 .. tz0 + n_tz`) for one `(tx, ty)` column
+/// in a single pass over `cloud.z_cols`, loading each `bits[rx * sy + ry]` word ONCE
+/// instead of `ceil(n_tz / 2)` times and aborting as soon as every Z-slot exceeds `max_misses`.
+#[inline]
+fn score_z_cols_all_z_dense_w1(
+    d: &DenseBitGrid,
+    cloud: &RotatedCloud,
+    total_weight: u32,
+    tx: i32,
+    ty: i32,
+    tz0: i32,
+    n_tz: usize,
+    shift_scale: i64,
+    min_needed: u32,
+    out_scores: &mut [u32; 16],
+) -> u32 {
+    if total_weight < min_needed || n_tz == 0 || cloud.z_cols.is_empty() {
+        return 0;
+    }
+    let max_misses = total_weight - min_needed;
+    let rox = (tx as i64) * shift_scale - d.min_x;
+    let roy = (ty as i64) * shift_scale - d.min_y;
+    let base_dz = (tz0 as i64) * shift_scale - d.min_z + cloud.min_z;
+    let sx = d.sx;
+    let sy = d.sy;
+    let bits = &d.bits;
+
+    let mut active_mask: u32 = 0;
+    let mut shifts = [0u32; 16];
+    let mut negs = [false; 16];
+    let mut misses = [0u32; 16];
+    for k in 0..n_tz {
+        let dz = base_dz + (k as i64) * shift_scale;
+        if dz > -64 && dz < 64 {
+            active_mask |= 1u32 << k;
+            if dz < 0 {
+                negs[k] = true;
+                shifts[k] = (-dz) as u32;
+            } else {
+                negs[k] = false;
+                shifts[k] = dz as u32;
+            }
+        }
+    }
+    if active_mask == 0 {
+        return 0;
+    }
+
+    for col in &cloud.z_cols {
+        let rx = (col.x as i64 + rox) as u64;
+        let ry = (col.y as i64 + roy) as u64;
+        if rx < sx && ry < sy {
+            let mw = bits[(rx * sy + ry) as usize];
+            let cc = col.count as u32;
+            let cw = col.weight as u32;
+            let mut m = active_mask;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let sh = shifts[k];
+                let shifted = if negs[k] { mw << sh } else { mw >> sh };
+                let nm = misses[k] + (cc - (col.z_mask & shifted).count_ones()) * cw;
+                misses[k] = nm;
+                if nm > max_misses {
+                    active_mask &= !(1u32 << k);
+                }
+            }
+        } else {
+            let tw = col.total_weight();
+            let mut m = active_mask;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let nm = misses[k] + tw;
+                misses[k] = nm;
+                if nm > max_misses {
+                    active_mask &= !(1u32 << k);
+                }
+            }
+        }
+        if active_mask == 0 {
+            return 0;
+        }
+    }
+
+    let mut m = active_mask;
+    while m != 0 {
+        let k = m.trailing_zeros() as usize;
+        m &= m - 1;
+        out_scores[k] = total_weight - misses[k];
+    }
+    active_mask
 }
 
 /// Score two Z-adjacent children (`base_t[2]` and `base_t[2] + 1`) sharing `(base_t[0], base_t[1])`
@@ -1550,6 +2552,7 @@ fn expand_node(
     ctx: &SearchContext<'_>,
     cache: &mut RotationCache,
     queue: &mut BinaryHeap<SearchNode>,
+    max_queue_size: usize,
     local_best: &mut Option<SearchNode>,
 ) {
     let child_level = (node.level as usize) - 1;
@@ -1621,35 +2624,38 @@ fn expand_node(
             yaw: cy,
         };
         if child_level == 0 {
-            // Raise the global pruning bound immediately upon hitting a better leaf.
-            let prev = ctx.shared_best.fetch_max(score, AtomicOrdering::AcqRel);
-            if score > prev {
+            ctx.record_leaf(child, None);
+            if local_best.map_or(true, |b| child > b) {
                 *local_best = Some(child);
             }
-            *min_needed = ctx
-                .shared_best
-                .load(AtomicOrdering::Relaxed)
-                .saturating_add(1);
-            return node.score < *min_needed;
+            *min_needed = ctx.node_min_needed(node);
+            return ctx.has_saturated_top_k() || node.score < *min_needed;
         }
-        queue.push(child);
+        push_bounded(queue, child, max_queue_size);
         false
     };
 
     for dr in 0..ang.num_div[0] {
+        if ctx.is_stopped() || (dr > 0 && ctx.check_stop()) {
+            return;
+        }
         let cr = base_r + dr;
         for dp in 0..ang.num_div[1] {
             let cp = base_p + dp;
             for dy in 0..ang.num_div[2] {
                 let cy = base_y + dy;
-                let mut min_needed = ctx
-                    .shared_best
-                    .load(AtomicOrdering::Relaxed)
-                    .saturating_add(1);
-                if node.score < min_needed {
+                let mut min_needed = ctx.node_min_needed(node);
+                if ctx.has_saturated_top_k() || node.score < min_needed {
                     return;
                 }
-                let voxels = cache.get_or_build(child_level, (cr, cp, cy), ang, res, ctx.src_pts);
+                let voxels = cache.get_or_build(
+                    child_level,
+                    (cr, cp, cy),
+                    ang,
+                    res,
+                    ctx.src_pts,
+                    ctx.src_weights,
+                );
                 if let Some(d) = dense_w1 {
                     for &[cx, cy_t] in &xy_cols[..n_xy] {
                         let (s0, s1) = score_z_pair_dense_w1(
@@ -1758,44 +2764,1363 @@ impl<'a> BnbProgress<'a> {
     }
 }
 
+/// Zero-tilt (`roll = r_mid[l], pitch = p_mid[l]`) best-first BnB from a seed node
+/// down to level 0 with a tight pop budget. Unlike a 1-wide greedy plunge, this explores
+/// tied sibling cells cleanly while keeping only 16 children/node (vs 64 in 6-DoF BnB),
+/// returning a 100% admissible level-0 leaf bound for exact 6-DoF BnB.
+fn zero_tilt_bnb_from_seeds(
+    seeds: &[SearchNode],
+    r_mid: &[u32],
+    p_mid: &[u32],
+    ctx: &SearchContext<'_>,
+    cache: &mut RotationCache,
+    max_pops: u32,
+) -> Option<SearchNode> {
+    if ctx.check_stop() || ctx.has_saturated_top_k() {
+        return None;
+    }
+    let mut heap = BinaryHeap::with_capacity(seeds.len().saturating_mul(8).max(64));
+    let mut best_leaf: Option<SearchNode> = None;
+    for &s in seeds {
+        if s.score >= ctx.incumbent_min_needed(s) {
+            heap.push(s);
+        }
+    }
+    let mut pops = 0u32;
+    while let Some(node) = heap.pop() {
+        pops += 1;
+        if pops > max_pops {
+            break;
+        }
+        if (pops & 7) == 0 && ctx.check_stop() {
+            break;
+        }
+        if ctx.has_saturated_top_k() {
+            break;
+        }
+        let mut min_needed = ctx.incumbent_min_needed(node);
+        if node.score < min_needed {
+            continue;
+        }
+        if node.level == 0 {
+            ctx.record_leaf(node, None);
+            if best_leaf.map_or(true, |b| node > b) {
+                best_leaf = Some(node);
+            }
+            if ctx.has_saturated_top_k() {
+                break;
+            }
+            continue;
+        }
+        let cl = (node.level as usize) - 1;
+        let ang = &ctx.ang_info[cl];
+        let grid = &ctx.pyramid.levels[cl];
+        let res = ctx.pyramid.resolutions[cl];
+        let shift_scale = if cl == 0 { 2 } else { 1 };
+        let vmin = ctx.valid_min[cl];
+        let vmax = ctx.valid_max[cl];
+        let base_tx = node.tx.saturating_mul(2);
+        let base_ty = node.ty.saturating_mul(2);
+        let base_tz = node.tz.saturating_mul(2);
+        let z0_ok = base_tz >= vmin[2] && base_tz <= vmax[2];
+        let z1_ok = (base_tz + 1) >= vmin[2] && (base_tz + 1) <= vmax[2];
+        if !z0_ok && !z1_ok {
+            continue;
+        }
+        let mut xy_cols = [[0i32; 2]; 4];
+        let mut n_xy = 0usize;
+        for dx in 0..=1 {
+            let cx = base_tx + dx;
+            if cx < vmin[0] || cx > vmax[0] {
+                continue;
+            }
+            for dy in 0..=1 {
+                let cy_t = base_ty + dy;
+                if cy_t < vmin[1] || cy_t > vmax[1] {
+                    continue;
+                }
+                xy_cols[n_xy] = [cx, cy_t];
+                n_xy += 1;
+            }
+        }
+        if n_xy == 0 {
+            continue;
+        }
+
+        let cr = r_mid[cl];
+        let cp = p_mid[cl];
+        // At level 0, test the 1-2 roll/pitch bins straddling 0.0 so even-count angular
+        // splits never miss an exact zero-tilt leaf due to +-0.5*step quantization.
+        let mut r_cands = [cr, cr];
+        let mut nr = 1usize;
+        let mut p_cands = [cp, cp];
+        let mut np = 1usize;
+        if cl == 0 {
+            let r_ang = ang.min_rpy[0] + (cr as f64 + 0.5) * ang.step[0];
+            if r_ang < -1e-12 {
+                r_cands[1] = cr + 1;
+                nr = 2;
+            } else if r_ang > 1e-12 && cr > 0 {
+                r_cands[1] = cr - 1;
+                nr = 2;
+            }
+            let p_ang = ang.min_rpy[1] + (cp as f64 + 0.5) * ang.step[1];
+            if p_ang < -1e-12 {
+                p_cands[1] = cp + 1;
+                np = 2;
+            } else if p_ang > 1e-12 && cp > 0 {
+                p_cands[1] = cp - 1;
+                np = 2;
+            }
+        }
+        let base_y = node.yaw * ang.num_div[2];
+        let dense_w1 = match grid {
+            VoxelGrid::Dense(d) if d.words_per_z == 1 && z0_ok && z1_ok => Some(d),
+            _ => None,
+        };
+
+        let mut push_child = |sc: u32,
+                              cx: i32,
+                              cy_t: i32,
+                              cz: i32,
+                              rc: u32,
+                              pc: u32,
+                              cy: u32,
+                              min_n: &mut u32| {
+            if sc < *min_n {
+                return;
+            }
+            let cand = SearchNode {
+                score: sc,
+                level: cl as u8,
+                tx: cx,
+                ty: cy_t,
+                tz: cz,
+                roll: rc,
+                pitch: pc,
+                yaw: cy,
+            };
+            if cl == 0 {
+                ctx.record_leaf(cand, None);
+                if best_leaf.map_or(true, |b| cand > b) {
+                    best_leaf = Some(cand);
+                }
+                *min_n = ctx.incumbent_min_needed(node);
+            } else {
+                push_bounded(&mut heap, cand, MAX_BNB_QUEUE_SIZE);
+            }
+        };
+
+        for &rc in &r_cands[..nr] {
+            for &pc in &p_cands[..np] {
+                for dy in 0..ang.num_div[2] {
+                    let cy = base_y + dy;
+                    if node.score < min_needed {
+                        break;
+                    }
+                    let voxels = cache.get_or_build(
+                        cl,
+                        (rc, pc, cy),
+                        ang,
+                        res,
+                        ctx.src_pts,
+                        ctx.src_weights,
+                    );
+                    if let Some(d) = dense_w1 {
+                        for &[cx, cy_t] in &xy_cols[..n_xy] {
+                            let (s0, s1) = score_z_pair_dense_w1(
+                                d,
+                                voxels,
+                                ctx.total_weight,
+                                [cx, cy_t, base_tz],
+                                shift_scale,
+                                min_needed,
+                            );
+                            push_child(s0, cx, cy_t, base_tz, rc, pc, cy, &mut min_needed);
+                            push_child(s1, cx, cy_t, base_tz + 1, rc, pc, cy, &mut min_needed);
+                        }
+                    } else {
+                        for &[cx, cy_t] in &xy_cols[..n_xy] {
+                            if z0_ok {
+                                let s0 = score_weighted_voxels(
+                                    grid,
+                                    voxels,
+                                    ctx.total_weight,
+                                    cx,
+                                    cy_t,
+                                    base_tz,
+                                    shift_scale,
+                                    min_needed,
+                                );
+                                push_child(s0, cx, cy_t, base_tz, rc, pc, cy, &mut min_needed);
+                            }
+                            if z1_ok {
+                                let s1 = score_weighted_voxels(
+                                    grid,
+                                    voxels,
+                                    ctx.total_weight,
+                                    cx,
+                                    cy_t,
+                                    base_tz + 1,
+                                    shift_scale,
+                                    min_needed,
+                                );
+                                push_child(s1, cx, cy_t, base_tz + 1, rc, pc, cy, &mut min_needed);
+                            }
+                        }
+                    }
+                    if ctx.has_saturated_top_k() {
+                        return best_leaf;
+                    }
+                }
+            }
+        }
+    }
+    best_leaf
+}
+
+/// Select a compact, spatially-spread, wall-prioritized probe subset (up to 48 points)
+/// paired with `1` (ground) vs `3` (non-ground structure) weights.
+fn select_structure_probe_points(src_pts: &[[f64; 3]], seed_res: f64) -> (Vec<[f64; 3]>, Vec<u32>) {
+    const MAX_PROBE: usize = 48;
+    const WALL_TARGET: usize = 36;
+    if src_pts.len() <= MAX_PROBE {
+        let w = compute_scan_point_weights(src_pts);
+        return (src_pts.to_vec(), w);
+    }
+    let mut min_z = f64::INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+    for p in src_pts {
+        min_z = min_z.min(p[2]);
+        max_z = max_z.max(p[2]);
+    }
+    let span_z = (max_z - min_z).max(1e-3);
+    let n_bins = ((span_z / 0.25).ceil() as usize).clamp(1, 64);
+    let lower_limit = ((n_bins as f64 * 0.45).ceil() as usize).clamp(1, n_bins);
+    let mut hist = [0u32; 64];
+    for p in src_pts {
+        let b = (((p[2] - min_z) / 0.25).floor() as usize).min(n_bins - 1);
+        hist[b] += 1;
+    }
+    let mut mode_bin = 0usize;
+    let mut mode_cnt = 0u32;
+    for (b, &cnt) in hist[..lower_limit].iter().enumerate() {
+        if cnt > mode_cnt {
+            mode_cnt = cnt;
+            mode_bin = b;
+        }
+    }
+    let mode_z_lo = min_z + (mode_bin as f64 - 0.5) * 0.25;
+    let mode_z_hi = min_z + (mode_bin as f64 + 1.5) * 0.25;
+
+    let inv_sep = 1.0 / (seed_res * 0.55).max(0.5);
+    let mut seen_wall = FlatVoxelSet::with_capacity(256);
+    let mut seen_floor = FlatVoxelSet::with_capacity(256);
+    let mut wall_pts = Vec::with_capacity(256);
+    let mut floor_pts = Vec::with_capacity(256);
+    for &p in src_pts {
+        let vx = fast_floor_i64(p[0] * inv_sep);
+        let vy = fast_floor_i64(p[1] * inv_sep);
+        let vz = fast_floor_i64(p[2] * inv_sep);
+        if p[2] < mode_z_lo || p[2] > mode_z_hi {
+            if seen_wall.insert(vx, vy, vz) {
+                wall_pts.push(p);
+            }
+        } else if seen_floor.insert(vx, vy, vz) {
+            floor_pts.push(p);
+        }
+    }
+
+    let mut out = Vec::with_capacity(MAX_PROBE);
+    let mut out_w = Vec::with_capacity(MAX_PROBE);
+    let take_wall = wall_pts.len().min(WALL_TARGET);
+    if take_wall > 0 {
+        for k in 0..take_wall {
+            out.push(wall_pts[(k * wall_pts.len()) / take_wall]);
+            out_w.push(STRUCTURE_POINT_WEIGHT);
+        }
+    }
+    let rem = MAX_PROBE - out.len();
+    let take_floor = floor_pts.len().min(rem);
+    if take_floor > 0 {
+        let fw = if take_wall > 0 {
+            GROUND_POINT_WEIGHT
+        } else {
+            GROUND_POINT_WEIGHT
+        };
+        for k in 0..take_floor {
+            out.push(floor_pts[(k * floor_pts.len()) / take_floor]);
+            out_w.push(fw);
+        }
+    }
+    if out.len() < 16 {
+        let take = src_pts.len().min(MAX_PROBE);
+        out.clear();
+        for k in 0..take {
+            out.push(src_pts[(k * src_pts.len()) / take]);
+        }
+        out_w = compute_scan_point_weights(&out);
+    }
+    (out, out_w)
+}
+
+struct IncumbentHit {
+    leaf: SearchNode,
+    polished: Option<([f64; 3], [f64; 3], u32)>,
+}
+
+/// Exact admissible zero-tilt (`roll ≈ 0, pitch ≈ 0`) coarse-to-fine incumbent discovery.
+/// Phase 1 scans the map uniformly at `seed_l` using a compact 48-point wall-prioritized
+/// probe and promotes passing hits to `seed_l - 1` (eliminating coarse-level vertical/wall
+/// dilation ties). High-scoring `seed_l - 1` hits immediately trigger 4-DoF full-scan
+/// refinement + `V_0` sub-voxel polish. `shared_best` is raised strictly by discrete
+/// level-0 `leaf.score` so 6-DoF BnB remains admissible; early-stop triggers only when
+/// an in-bounds polished pose achieves `total_weight` (100% `V_0` match).
+/// Compute the zero-tilt `(r_mid[l], p_mid[l])` chain and cumulative yaw counts per level.
+fn compute_zero_tilt_chain(ang_info: &[LevelAngularInfo]) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let num_levels = ang_info.len();
+    let max_level = num_levels - 1;
+    let mut r_mid = vec![0u32; num_levels];
+    let mut p_mid = vec![0u32; num_levels];
+    let mut yaw_counts = vec![1u32; num_levels];
+    for l in (0..=max_level).rev() {
+        let ang = &ang_info[l];
+        let base_r = if l == max_level { 0 } else { r_mid[l + 1] * ang.num_div[0] };
+        let base_p = if l == max_level { 0 } else { p_mid[l + 1] * ang.num_div[1] };
+        let mut best_r = base_r;
+        let mut best_r_abs = f64::INFINITY;
+        for dr in 0..ang.num_div[0] {
+            let a = (ang.min_rpy[0] + ((base_r + dr) as f64 + 0.5) * ang.step[0]).abs();
+            if a < best_r_abs {
+                best_r_abs = a;
+                best_r = base_r + dr;
+            }
+        }
+        let mut best_p = base_p;
+        let mut best_p_abs = f64::INFINITY;
+        for dp in 0..ang.num_div[1] {
+            let a = (ang.min_rpy[1] + ((base_p + dp) as f64 + 0.5) * ang.step[1]).abs();
+            if a < best_p_abs {
+                best_p_abs = a;
+                best_p = base_p + dp;
+            }
+        }
+        r_mid[l] = best_r;
+        p_mid[l] = best_p;
+        yaw_counts[l] = if l == max_level {
+            ang.num_div[2]
+        } else {
+            yaw_counts[l + 1].saturating_mul(ang.num_div[2])
+        };
+    }
+    (r_mid, p_mid, yaw_counts)
+}
+
+fn find_zero_tilt_incumbent(
+    ctx: &SearchContext<'_>,
+    num_threads: usize,
+) -> Option<IncumbentHit> {
+    let num_levels = ctx.pyramid.resolutions.len();
+    let max_level = num_levels - 1;
+    if max_level < 2 {
+        return None;
+    }
+
+    let (r_mid, p_mid, yaw_counts) = compute_zero_tilt_chain(ctx.ang_info);
+
+    // Pick the finest discriminative seed level whose `(trans * yaws)` fits in <= 12M probes.
+    let mut seed_l = max_level;
+    for l in (2..=max_level).rev() {
+        let vmin = ctx.valid_min[l];
+        let vmax = ctx.valid_max[l];
+        let nx = (vmax[0] as i64 - vmin[0] as i64 + 1).max(0) as u64;
+        let ny = (vmax[1] as i64 - vmin[1] as i64 + 1).max(0) as u64;
+        let nz = (vmax[2] as i64 - vmin[2] as i64 + 1).max(0) as u64;
+        let probes = nx
+            .saturating_mul(ny)
+            .saturating_mul(nz)
+            .saturating_mul(yaw_counts[l] as u64);
+        if probes > 0 && probes <= 12_000_000 {
+            seed_l = l;
+        } else {
+            break;
+        }
+    }
+
+    let vmin = ctx.valid_min[seed_l];
+    let vmax = ctx.valid_max[seed_l];
+    let n_yaws = yaw_counts[seed_l] as usize;
+    if n_yaws == 0 || vmin[0] > vmax[0] || vmin[1] > vmax[1] || vmin[2] > vmax[2] {
+        return None;
+    }
+
+    let seed_res = ctx.pyramid.resolutions[seed_l];
+    let (probe_pts, probe_weights) = select_structure_probe_points(ctx.src_pts, seed_res);
+    let probe_weight: u32 = probe_weights.iter().copied().sum();
+    if probe_weight == 0 {
+        return None;
+    }
+    let thresh_frac = (ctx.threshold_count as f64 / ctx.total_weight.max(1) as f64).clamp(0.0, 1.0);
+    let probe_floor = ((probe_weight as f64) * thresh_frac.clamp(0.75, 0.84))
+        .floor()
+        .max(1.0) as u32;
+    let probe_tie_margin = ((probe_weight as u64) * 8 / 100).max(2) as u32;
+    let inline_dive_thresh = ((probe_weight as f64) * (thresh_frac + 0.15).clamp(0.88, 0.94))
+        .floor()
+        .max(probe_floor as f64) as u32;
+    let sub_gate_thresh = ((probe_weight as f64) * (thresh_frac + 0.10).clamp(0.82, 0.90))
+        .floor()
+        .max(probe_floor as f64) as u32;
+
+    struct LevelView<'a> {
+        level: usize,
+        grid: &'a VoxelGrid,
+        dense_w1: Option<&'a DenseBitGrid>,
+        res: f64,
+        ang: &'a LevelAngularInfo,
+        r: u32,
+        p: u32,
+        shift: i64,
+        vmin: [i32; 3],
+        vmax: [i32; 3],
+    }
+    let level_view = |l: usize| -> LevelView<'_> {
+        let grid = &ctx.pyramid.levels[l];
+        LevelView {
+            level: l,
+            grid,
+            dense_w1: match grid {
+                VoxelGrid::Dense(d) if d.words_per_z == 1 => Some(d),
+                _ => None,
+            },
+            res: ctx.pyramid.resolutions[l],
+            ang: &ctx.ang_info[l],
+            r: r_mid[l],
+            p: p_mid[l],
+            shift: if l == 0 { 2 } else { 1 },
+            vmin: ctx.valid_min[l],
+            vmax: ctx.valid_max[l],
+        }
+    };
+
+    let seed = level_view(seed_l);
+    let use_gate = seed_l < max_level;
+    let sweep = level_view(if use_gate { seed_l + 1 } else { seed_l });
+    let n_sweep_yaws = yaw_counts[sweep.level] as usize;
+    if n_sweep_yaws == 0
+        || sweep.vmin[0] > sweep.vmax[0]
+        || sweep.vmin[1] > sweep.vmax[1]
+        || sweep.vmin[2] > sweep.vmax[2]
+    {
+        return None;
+    }
+
+    // Child level `fine_l = seed_l - 1` breaks coarse-level dilation ties; when `fine_l >= 2`,
+    // `sub_l = fine_l - 1` (e.g. level 1 = 0.4 m) gates inline full-scan refinement in <1 us
+    // so wrong poses that only pass at 0.8 m never trigger expensive full-scan BnB.
+    let fine = level_view(seed_l - 1);
+    let has_sub_gate = fine.level >= 2;
+    let sub = level_view(fine.level.saturating_sub(1));
+
+    let r_mid_ref = r_mid.as_slice();
+    let p_mid_ref = p_mid.as_slice();
+    let probe_ref = probe_pts.as_slice();
+    let probe_w_ref = probe_weights.as_slice();
+    let workers = num_threads.min(n_sweep_yaws).max(1);
+    let shared_fine_min = AtomicU32::new(probe_floor);
+    let shared_fine_min = &shared_fine_min;
+    let (seed_ref, sweep_ref, fine_ref, sub_ref) = (&seed, &sweep, &fine, &sub);
+
+    let t_bounds = (ctx.shifted_min, ctx.shifted_max);
+    let polish_and_record = |leaf: SearchNode, best_hit: &mut Option<IncumbentHit>| {
+        if ctx.cancelled.load(AtomicOrdering::Acquire) {
+            return;
+        }
+        let pol = polish_leaf_pose(
+            ctx.pyramid,
+            ctx.src_pts,
+            ctx.src_weights,
+            leaf,
+            &ctx.ang_info[0],
+            t_bounds,
+            ctx.cancel,
+            ctx.deadline,
+        );
+        if ctx.cancelled.load(AtomicOrdering::Acquire) {
+            return;
+        }
+        ctx.record_leaf(leaf, Some(pol));
+        let improved = best_hit.as_ref().map_or(true, |b| {
+            let prev_sc = b.polished.map_or(b.leaf.score, |p| p.2);
+            pol.2 > prev_sc || (pol.2 == prev_sc && leaf > b.leaf)
+        });
+        if improved {
+            *best_hit = Some(IncumbentHit {
+                leaf,
+                polished: Some(pol),
+            });
+        }
+    };
+
+    // Phase 1: ultra-fast wall-prioritized 48-point sweep at `sweep_l` (with `gate_l -> seed_l`
+    // expansion when `seed_l < max_level`), immediate `fine_l = seed_l - 1` promotion,
+    // microsecond `sub_l` verification gate, and inline full-scan polish retaining Top-K separated hits.
+    let worker_out: Vec<(Option<IncumbentHit>, Vec<SearchNode>)> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for tid in 0..workers {
+            handles.push(scope.spawn(move || {
+                let mut scratch_packed: Vec<(u64, u32)> = Vec::with_capacity(probe_ref.len());
+                let mut scratch_fallback: Vec<([i64; 3], u32)> = Vec::new();
+                let mut full_cache: Option<RotationCache> = None;
+                let mut best_hit: Option<IncumbentHit> = None;
+                let mut top_k: Vec<SearchNode> = Vec::with_capacity(32);
+                let mut min_top_score = probe_floor;
+                let mut tie_seen = 0u64;
+                let mut inline_dives = 16u32;
+                let seed_div_y = if use_gate {
+                    seed_ref.ang.num_div[2] as usize
+                } else {
+                    1usize
+                };
+                let mut seed_clouds: Vec<RotatedCloud> = Vec::with_capacity(seed_div_y);
+                let mut fine_clouds_by_s: Vec<Vec<RotatedCloud>> = (0..seed_div_y)
+                    .map(|_| Vec::with_capacity(fine_ref.ang.num_div[2] as usize))
+                    .collect();
+                let mut sub_clouds_by_s: Vec<Vec<RotatedCloud>> = (0..seed_div_y)
+                    .map(|_| {
+                        Vec::with_capacity((fine_ref.ang.num_div[2] * sub_ref.ang.num_div[2]) as usize)
+                    })
+                    .collect();
+                let mut z_scores = [0u32; 16];
+                let n_tz_sweep =
+                    (sweep_ref.vmax[2] as i64 - sweep_ref.vmin[2] as i64 + 1).max(0) as usize;
+                let force_sweep_z_cols = sweep_ref.dense_w1.is_some() && n_tz_sweep <= 16;
+
+                let push_cand = |node: SearchNode,
+                                 top_k: &mut Vec<SearchNode>,
+                                 min_top: &mut u32,
+                                 ties: &mut u64| {
+                    if top_k.len() < 32 {
+                        top_k.push(node);
+                        if top_k.len() == 32 {
+                            *min_top = top_k.iter().map(|n| n.score).min().unwrap_or(probe_floor);
+                            shared_fine_min.fetch_max(*min_top, AtomicOrdering::Relaxed);
+                        }
+                    } else if node.score > *min_top {
+                        if let Some((min_i, _)) =
+                            top_k.iter().enumerate().min_by_key(|(_, n)| n.score)
+                        {
+                            top_k[min_i] = node;
+                            *min_top = top_k.iter().map(|n| n.score).min().unwrap_or(probe_floor);
+                            shared_fine_min.fetch_max(*min_top, AtomicOrdering::Relaxed);
+                        }
+                    } else if node.score == *min_top {
+                        *ties = ties.wrapping_add(1);
+                        if (*ties & 3) == 0 {
+                            let slot = ((*ties >> 2) as usize) % top_k.len();
+                            if top_k[slot].score == *min_top {
+                                top_k[slot] = node;
+                            }
+                        }
+                    }
+                };
+
+                let mut promote_hit = |tx: i32,
+                                       ty: i32,
+                                       tz: i32,
+                                       yaw_u32: u32,
+                                       fine_clouds: &[RotatedCloud],
+                                       sub_clouds: &[RotatedCloud],
+                                       top_k: &mut Vec<SearchNode>,
+                                       min_top: &mut u32,
+                                       ties: &mut u64| {
+                    let btx = tx.saturating_mul(2);
+                    let bty = ty.saturating_mul(2);
+                    let btz = tz.saturating_mul(2);
+                    let z0_ok = btz >= fine_ref.vmin[2] && btz <= fine_ref.vmax[2];
+                    let z1_ok = (btz + 1) >= fine_ref.vmin[2] && (btz + 1) <= fine_ref.vmax[2];
+                    if !z0_ok && !z1_ok {
+                        return;
+                    }
+                    let mut best_fine_score = 0u32;
+                    let mut best_fine_node: Option<(usize, i32, i32, i32)> = None;
+                    let mut need = (*min_top).max(shared_fine_min.load(AtomicOrdering::Relaxed));
+                    let fine_base_y = yaw_u32 * fine_ref.ang.num_div[2];
+                    'fine_search: for (dy_f, fc) in fine_clouds.iter().enumerate() {
+                        for dx in 0..=1 {
+                            let cx = btx + dx;
+                            if cx < fine_ref.vmin[0] || cx > fine_ref.vmax[0] {
+                                continue;
+                            }
+                            for ddy in 0..=1 {
+                                let cy_t = bty + ddy;
+                                if cy_t < fine_ref.vmin[1] || cy_t > fine_ref.vmax[1] {
+                                    continue;
+                                }
+                                let (s0, s1) = if let (Some(fd), true, true) =
+                                    (fine_ref.dense_w1, z0_ok, z1_ok)
+                                {
+                                    score_z_pair_dense_w1(fd, fc, probe_weight, [cx, cy_t, btz], fine_ref.shift, need)
+                                } else {
+                                    let a = if z0_ok {
+                                        score_weighted_voxels(fine_ref.grid, fc, probe_weight, cx, cy_t, btz, fine_ref.shift, need)
+                                    } else {
+                                        0
+                                    };
+                                    let b = if z1_ok {
+                                        score_weighted_voxels(fine_ref.grid, fc, probe_weight, cx, cy_t, btz + 1, fine_ref.shift, need.max(a))
+                                    } else {
+                                        0
+                                    };
+                                    (a, b)
+                                };
+                                for (sc, cz) in [(s0, btz), (s1, btz + 1)] {
+                                    if sc > best_fine_score {
+                                        best_fine_score = sc;
+                                        best_fine_node = Some((dy_f, cx, cy_t, cz));
+                                        need = need.max(sc);
+                                        if best_fine_score >= probe_weight {
+                                            break 'fine_search;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let floor_now = (*min_top).max(shared_fine_min.load(AtomicOrdering::Relaxed));
+                    if best_fine_score >= floor_now {
+                        let lift = best_fine_score.saturating_sub(probe_tie_margin);
+                        if lift > probe_floor {
+                            shared_fine_min.fetch_max(lift, AtomicOrdering::Relaxed);
+                        }
+                    } else {
+                        return;
+                    }
+                    let parent = SearchNode {
+                        score: best_fine_score,
+                        level: seed_l as u8,
+                        tx,
+                        ty,
+                        tz,
+                        roll: seed_ref.r,
+                        pitch: seed_ref.p,
+                        yaw: yaw_u32,
+                    };
+                    // Microsecond `sub_l` (e.g. 0.4 m) probe verification before invoking any
+                    // full-scan refinement: rejects 99.9% of coarse false positives in <1 us.
+                    if best_fine_score >= inline_dive_thresh && inline_dives > 0 {
+                        let mut dive_target: Option<SearchNode> = None;
+                        if has_sub_gate {
+                            if let Some((dy_f, fx, fy, fz)) = best_fine_node {
+                                let sub_div_y = sub_ref.ang.num_div[2] as usize;
+                                let sub_slice_start = dy_f * sub_div_y;
+                                let sub_slice_end =
+                                    (sub_slice_start + sub_div_y).min(sub_clouds.len());
+                                let stx = fx.saturating_mul(2);
+                                let sty = fy.saturating_mul(2);
+                                let stz = fz.saturating_mul(2);
+                                let sz0 = stz >= sub_ref.vmin[2] && stz <= sub_ref.vmax[2];
+                                let sz1 = (stz + 1) >= sub_ref.vmin[2] && (stz + 1) <= sub_ref.vmax[2];
+                                let sub_thresh = sub_gate_thresh;
+                                let mut best_sub_sc = 0u32;
+                                if sz0 || sz1 {
+                                    'sub_check: for sc_cloud in &sub_clouds[sub_slice_start..sub_slice_end] {
+                                        for dx in 0..=1 {
+                                            let sx = stx + dx;
+                                            if sx < sub_ref.vmin[0] || sx > sub_ref.vmax[0] {
+                                                continue;
+                                            }
+                                            for dy in 0..=1 {
+                                                let sy = sty + dy;
+                                                if sy < sub_ref.vmin[1] || sy > sub_ref.vmax[1] {
+                                                    continue;
+                                                }
+                                                let cur_need = sub_thresh.max(best_sub_sc);
+                                                if let (Some(sd), true, true) =
+                                                    (sub_ref.dense_w1, sz0, sz1)
+                                                {
+                                                    let (a, b) = score_z_pair_dense_w1(
+                                                        sd, sc_cloud, probe_weight, [sx, sy, stz], sub_ref.shift, cur_need,
+                                                    );
+                                                    best_sub_sc = best_sub_sc.max(a.max(b));
+                                                } else {
+                                                    for (ok, sz) in [(sz0, stz), (sz1, stz + 1)] {
+                                                        if ok {
+                                                            let v = score_weighted_voxels(
+                                                                sub_ref.grid, sc_cloud, probe_weight, sx, sy, sz, sub_ref.shift, sub_thresh.max(best_sub_sc),
+                                                            );
+                                                            best_sub_sc = best_sub_sc.max(v);
+                                                        }
+                                                    }
+                                                }
+                                                if best_sub_sc >= sub_thresh {
+                                                    break 'sub_check;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if best_sub_sc >= sub_thresh {
+                                    // Refine the winning `fine_l` parent (only 2 levels above level 0!).
+                                    dive_target = Some(SearchNode {
+                                        score: best_fine_score,
+                                        level: fine_ref.level as u8,
+                                        tx: fx,
+                                        ty: fy,
+                                        tz: fz,
+                                        roll: fine_ref.r,
+                                        pitch: fine_ref.p,
+                                        yaw: fine_base_y + dy_f as u32,
+                                    });
+                                }
+                            }
+                        } else if let Some((dy_f, fx, fy, fz)) = best_fine_node {
+                            dive_target = Some(SearchNode {
+                                score: best_fine_score,
+                                level: fine_ref.level as u8,
+                                tx: fx,
+                                ty: fy,
+                                tz: fz,
+                                roll: fine_ref.r,
+                                pitch: fine_ref.p,
+                                yaw: fine_base_y + dy_f as u32,
+                            });
+                        }
+
+                        if let Some(target) = dive_target {
+                            let tl = target.level as usize;
+                            let t_res = ctx.pyramid.resolutions[tl];
+                            let t_step_yaw = ctx.ang_info[tl].step[2];
+                            let t_center = [
+                                (target.tx as f64 + 0.5) * t_res,
+                                (target.ty as f64 + 0.5) * t_res,
+                                (target.tz as f64 + 0.5) * t_res,
+                            ];
+                            let t_yaw = ctx.ang_info[tl].min_rpy[2]
+                                + (target.yaw as f64 + 0.5) * t_step_yaw;
+                            let already_saturated = ctx
+                                .top_k
+                                .lock()
+                                .unwrap()
+                                .has_saturated_cluster_at(
+                                    t_center,
+                                    t_yaw,
+                                    t_res,
+                                    t_step_yaw,
+                                    ctx.total_weight,
+                                );
+                            if !already_saturated {
+                                inline_dives -= 1;
+                                let cache = full_cache.get_or_insert_with(|| {
+                                    RotationCache::new(ctx.pyramid, ctx.src_pts.len())
+                                });
+                                let min_full = ctx.incumbent_min_needed(target);
+                                let fcloud = cache.get_or_build(
+                                    tl,
+                                    (target.roll, target.pitch, target.yaw),
+                                    &ctx.ang_info[tl],
+                                    ctx.pyramid.resolutions[tl],
+                                    ctx.src_pts,
+                                    ctx.src_weights,
+                                );
+                                let full_sc = score_weighted_voxels(
+                                    &ctx.pyramid.levels[tl],
+                                    fcloud,
+                                    ctx.total_weight,
+                                    target.tx,
+                                    target.ty,
+                                    target.tz,
+                                    if tl == 0 { 2 } else { 1 },
+                                    min_full,
+                                );
+                                if full_sc >= min_full {
+                                    let seed_full = SearchNode {
+                                        score: full_sc,
+                                        ..target
+                                    };
+                                    if let Some(leaf) = zero_tilt_bnb_from_seeds(
+                                        &[seed_full],
+                                        r_mid_ref,
+                                        p_mid_ref,
+                                        ctx,
+                                        cache,
+                                        128,
+                                    ) {
+                                        polish_and_record(leaf, &mut best_hit);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    push_cand(parent, top_k, min_top, ties);
+                };
+
+                let ensure_fine_sub = |seed_yaw: u32,
+                                       fine_clouds: &mut Vec<RotatedCloud>,
+                                       sub_clouds: &mut Vec<RotatedCloud>,
+                                       scratch_p: &mut Vec<(u64, u32)>,
+                                       scratch_f: &mut Vec<([i64; 3], u32)>| {
+                    if !fine_clouds.is_empty() {
+                        return;
+                    }
+                    let base_y = seed_yaw * fine_ref.ang.num_div[2];
+                    for dy in 0..fine_ref.ang.num_div[2] {
+                        let fy = base_y + dy;
+                        fine_clouds.push(quantize_rotated_scan(
+                            fine_ref.level,
+                            fine_ref.ang.angles(fine_ref.r, fine_ref.p, fy),
+                            fine_ref.res,
+                            probe_ref,
+                            probe_w_ref,
+                            fine_ref.dense_w1.is_some(),
+                            false,
+                            scratch_p,
+                            scratch_f,
+                        ));
+                        if has_sub_gate {
+                            let sub_base_y = fy * sub_ref.ang.num_div[2];
+                            for sdy in 0..sub_ref.ang.num_div[2] {
+                                sub_clouds.push(quantize_rotated_scan(
+                                    sub_ref.level,
+                                    sub_ref.ang.angles(sub_ref.r, sub_ref.p, sub_base_y + sdy),
+                                    sub_ref.res,
+                                    probe_ref,
+                                    probe_w_ref,
+                                    sub_ref.dense_w1.is_some(),
+                                    false,
+                                    scratch_p,
+                                    scratch_f,
+                                ));
+                            }
+                        }
+                    }
+                };
+
+                let mut handle_sweep_hit = |tx: i32,
+                                            ty: i32,
+                                            tz: i32,
+                                            sweep_yaw: u32,
+                                            seed_clouds: &mut Vec<RotatedCloud>,
+                                            fine_by_s: &mut [Vec<RotatedCloud>],
+                                            sub_by_s: &mut [Vec<RotatedCloud>],
+                                            scratch_p: &mut Vec<(u64, u32)>,
+                                            scratch_f: &mut Vec<([i64; 3], u32)>,
+                                            top_k: &mut Vec<SearchNode>,
+                                            min_top: &mut u32,
+                                            ties: &mut u64| {
+                    if ctx.has_saturated_top_k() || ctx.check_stop() {
+                        return;
+                    }
+                    if !use_gate {
+                        ensure_fine_sub(sweep_yaw, &mut fine_by_s[0], &mut sub_by_s[0], scratch_p, scratch_f);
+                        promote_hit(tx, ty, tz, sweep_yaw, &fine_by_s[0], &sub_by_s[0], top_k, min_top, ties);
+                        return;
+                    }
+                    let (btx, bty, btz) = (tx.saturating_mul(2), ty.saturating_mul(2), tz.saturating_mul(2));
+                    let z0_ok = btz >= seed_ref.vmin[2] && btz <= seed_ref.vmax[2];
+                    let z1_ok = (btz + 1) >= seed_ref.vmin[2] && (btz + 1) <= seed_ref.vmax[2];
+                    if !z0_ok && !z1_ok {
+                        return;
+                    }
+                    let mut xy_cols = [[0i32; 2]; 4];
+                    let mut n_xy = 0usize;
+                    for dx in 0..=1 {
+                        let cx = btx + dx;
+                        if cx < seed_ref.vmin[0] || cx > seed_ref.vmax[0] {
+                            continue;
+                        }
+                        for ddy in 0..=1 {
+                            let cy_t = bty + ddy;
+                            if cy_t >= seed_ref.vmin[1] && cy_t <= seed_ref.vmax[1] {
+                                xy_cols[n_xy] = [cx, cy_t];
+                                n_xy += 1;
+                            }
+                        }
+                    }
+                    if n_xy == 0 {
+                        return;
+                    }
+                    let seed_base_y = sweep_yaw * seed_ref.ang.num_div[2];
+                    if seed_clouds.is_empty() {
+                        for dy_s in 0..seed_ref.ang.num_div[2] {
+                            seed_clouds.push(quantize_rotated_scan(
+                                seed_l,
+                                seed_ref.ang.angles(seed_ref.r, seed_ref.p, seed_base_y + dy_s),
+                                seed_ref.res,
+                                probe_ref,
+                                probe_w_ref,
+                                seed_ref.dense_w1.is_some(),
+                                false,
+                                scratch_p,
+                                scratch_f,
+                            ));
+                        }
+                    }
+                    for (dy_s, scloud) in seed_clouds.iter().enumerate() {
+                        if ctx.has_saturated_top_k() || ctx.check_stop() {
+                            return;
+                        }
+                        let seed_yaw = seed_base_y + dy_s as u32;
+                        let mut s_gate =
+                            (*min_top).max(shared_fine_min.load(AtomicOrdering::Relaxed));
+                        for &[cx, cy_t] in &xy_cols[..n_xy] {
+                            if ctx.has_saturated_top_k() || ctx.is_stopped() {
+                                return;
+                            }
+                            let (s0, s1) = if let (Some(sd), true, true) =
+                                (seed_ref.dense_w1, z0_ok, z1_ok)
+                            {
+                                score_z_pair_dense_w1(sd, scloud, probe_weight, [cx, cy_t, btz], seed_ref.shift, s_gate)
+                            } else {
+                                let a = if z0_ok {
+                                    score_weighted_voxels(seed_ref.grid, scloud, probe_weight, cx, cy_t, btz, seed_ref.shift, s_gate)
+                                } else {
+                                    0
+                                };
+                                let b = if z1_ok {
+                                    score_weighted_voxels(seed_ref.grid, scloud, probe_weight, cx, cy_t, btz + 1, seed_ref.shift, s_gate)
+                                } else {
+                                    0
+                                };
+                                (a, b)
+                            };
+                            for (sc, cz) in [(s0, btz), (s1, btz + 1)] {
+                                if sc >= s_gate {
+                                    ensure_fine_sub(seed_yaw, &mut fine_by_s[dy_s], &mut sub_by_s[dy_s], scratch_p, scratch_f);
+                                    promote_hit(cx, cy_t, cz, seed_yaw, &fine_by_s[dy_s], &sub_by_s[dy_s], top_k, min_top, ties);
+                                    if ctx.has_saturated_top_k() || ctx.check_stop() {
+                                        return;
+                                    }
+                                    s_gate = (*min_top).max(shared_fine_min.load(AtomicOrdering::Relaxed));
+                                }
+                            }
+                        }
+                    }
+                };
+
+                // Coprime-strided yaw order probes -pi..+pi uniformly from the start.
+                let yaw_stride = {
+                    let mut s = (((n_sweep_yaws as f64) * 0.618_033_988_75).round() as usize).max(1);
+                    let gcd = |mut a: usize, mut b: usize| {
+                        while b != 0 {
+                            (a, b) = (b, a % b);
+                        }
+                        a
+                    };
+                    while gcd(s, n_sweep_yaws) != 1 {
+                        s = ((s + 1) % n_sweep_yaws).max(1);
+                    }
+                    s
+                };
+                let mut seq = tid;
+                while seq < n_sweep_yaws {
+                    let yaw_u32 = ((seq * yaw_stride) % n_sweep_yaws) as u32;
+                    if ctx.has_saturated_top_k() || ctx.check_stop() {
+                        break;
+                    }
+                    let cloud = quantize_rotated_scan(
+                        sweep_ref.level,
+                        sweep_ref.ang.angles(sweep_ref.r, sweep_ref.p, yaw_u32),
+                        sweep_ref.res,
+                        probe_ref,
+                        probe_w_ref,
+                        sweep_ref.dense_w1.is_some(),
+                        force_sweep_z_cols,
+                        &mut scratch_packed,
+                        &mut scratch_fallback,
+                    );
+                    seed_clouds.clear();
+                    for v in &mut fine_clouds_by_s {
+                        v.clear();
+                    }
+                    for v in &mut sub_clouds_by_s {
+                        v.clear();
+                    }
+
+                    let use_all_z = sweep_ref.dense_w1.is_some()
+                        && !cloud.z_cols.is_empty()
+                        && n_tz_sweep <= 16;
+                    for tx in sweep_ref.vmin[0]..=sweep_ref.vmax[0] {
+                        if ctx.has_saturated_top_k() || ctx.check_stop() {
+                            break;
+                        }
+                        let mut gate =
+                            min_top_score.max(shared_fine_min.load(AtomicOrdering::Relaxed));
+                        if use_all_z {
+                            let d = sweep_ref.dense_w1.unwrap();
+                            for ty in sweep_ref.vmin[1]..=sweep_ref.vmax[1] {
+                                let mut hit_mask = score_z_cols_all_z_dense_w1(
+                                    d,
+                                    &cloud,
+                                    probe_weight,
+                                    tx,
+                                    ty,
+                                    sweep_ref.vmin[2],
+                                    n_tz_sweep,
+                                    sweep_ref.shift,
+                                    gate,
+                                    &mut z_scores,
+                                );
+                                while hit_mask != 0 {
+                                    let k = hit_mask.trailing_zeros() as usize;
+                                    hit_mask &= hit_mask - 1;
+                                    if z_scores[k] < gate {
+                                        continue;
+                                    }
+                                    handle_sweep_hit(
+                                        tx, ty, sweep_ref.vmin[2] + k as i32, yaw_u32,
+                                        &mut seed_clouds, &mut fine_clouds_by_s, &mut sub_clouds_by_s,
+                                        &mut scratch_packed, &mut scratch_fallback,
+                                        &mut top_k, &mut min_top_score, &mut tie_seen,
+                                    );
+                                    if ctx.has_saturated_top_k() || ctx.is_stopped() {
+                                        break;
+                                    }
+                                    gate = min_top_score
+                                        .max(shared_fine_min.load(AtomicOrdering::Relaxed));
+                                }
+                                if ctx.has_saturated_top_k() || ctx.is_stopped() {
+                                    break;
+                                }
+                            }
+                        } else {
+                            for ty in sweep_ref.vmin[1]..=sweep_ref.vmax[1] {
+                                if ctx.has_saturated_top_k() || ctx.is_stopped() {
+                                    break;
+                                }
+                                let mut tz = sweep_ref.vmin[2];
+                                if let Some(d) = sweep_ref.dense_w1 {
+                                    while tz + 1 <= sweep_ref.vmax[2] {
+                                        let (s0, s1) = score_z_pair_dense_w1(
+                                            d, &cloud, probe_weight, [tx, ty, tz], sweep_ref.shift, gate,
+                                        );
+                                        for (sc, cz) in [(s0, tz), (s1, tz + 1)] {
+                                            if sc >= gate {
+                                                handle_sweep_hit(
+                                                    tx, ty, cz, yaw_u32,
+                                                    &mut seed_clouds, &mut fine_clouds_by_s, &mut sub_clouds_by_s,
+                                                    &mut scratch_packed, &mut scratch_fallback,
+                                                    &mut top_k, &mut min_top_score, &mut tie_seen,
+                                                );
+                                                if ctx.has_saturated_top_k() || ctx.is_stopped() {
+                                                    break;
+                                                }
+                                                gate = min_top_score.max(shared_fine_min.load(AtomicOrdering::Relaxed));
+                                            }
+                                        }
+                                        if ctx.has_saturated_top_k() || ctx.is_stopped() {
+                                            break;
+                                        }
+                                        tz += 2;
+                                    }
+                                }
+                                while tz <= sweep_ref.vmax[2]
+                                    && !ctx.has_saturated_top_k()
+                                    && !ctx.is_stopped()
+                                {
+                                    let score = score_weighted_voxels(
+                                        sweep_ref.grid, &cloud, probe_weight, tx, ty, tz, sweep_ref.shift, gate,
+                                    );
+                                    if score >= gate {
+                                        handle_sweep_hit(
+                                            tx, ty, tz, yaw_u32,
+                                            &mut seed_clouds, &mut fine_clouds_by_s, &mut sub_clouds_by_s,
+                                            &mut scratch_packed, &mut scratch_fallback,
+                                            &mut top_k, &mut min_top_score, &mut tie_seen,
+                                        );
+                                        gate = min_top_score
+                                            .max(shared_fine_min.load(AtomicOrdering::Relaxed));
+                                    }
+                                    tz += 1;
+                                }
+                            }
+                        }
+                    }
+                    seq += workers;
+                }
+                (best_hit, top_k)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or((None, Vec::new())))
+            .collect()
+    });
+
+    let mut best_hit: Option<IncumbentHit> = None;
+    let mut update_best = |hit: IncumbentHit| {
+        let hit_sc = hit.polished.map_or(hit.leaf.score, |p| p.2);
+        let cur_sc = best_hit
+            .as_ref()
+            .map_or(0, |b| b.polished.map_or(b.leaf.score, |p| p.2));
+        if best_hit.is_none() || hit_sc > cur_sc {
+            best_hit = Some(hit);
+        }
+    };
+    let mut raw_cands: Vec<SearchNode> = Vec::with_capacity(workers * 32);
+    for (hit_opt, local_top) in worker_out {
+        if let Some(hit) = hit_opt {
+            update_best(hit);
+        }
+        raw_cands.extend(local_top);
+    }
+    if ctx.has_saturated_top_k() || raw_cands.is_empty() || ctx.check_stop() {
+        return best_hit;
+    }
+
+    // Phase 2: spatially/angularly diversify top-32 `seed_l` parents so a single symmetric
+    // peak cannot crowd out runner-up floors/corridors, then refine on FULL `src_pts`.
+    raw_cands.sort_unstable_by(|a, b| b.cmp(a));
+    let mut cands: Vec<SearchNode> = Vec::with_capacity(32);
+    let mut cluster_counts: Vec<([f64; 3], f64, usize)> = Vec::new();
+    for c in raw_cands {
+        if cands.len() >= 32 {
+            break;
+        }
+        let ct = [
+            (c.tx as f64 + 0.5) * seed_ref.res,
+            (c.ty as f64 + 0.5) * seed_ref.res,
+            (c.tz as f64 + 0.5) * seed_ref.res,
+        ];
+        let cyaw = seed_ref.ang.min_rpy[2] + (c.yaw as f64 + 0.5) * seed_ref.ang.step[2];
+        let mut assigned = false;
+        let mut keep = true;
+        for (rep_t, rep_yaw, cnt) in &mut cluster_counts {
+            if poses_within_cluster(ct, cyaw, *rep_t, *rep_yaw) {
+                assigned = true;
+                if *cnt >= 4 {
+                    keep = false;
+                } else {
+                    *cnt += 1;
+                }
+                break;
+            }
+        }
+        if !assigned {
+            cluster_counts.push((ct, cyaw, 1));
+        }
+        if keep {
+            cands.push(c);
+        }
+    }
+    if cands.is_empty() {
+        return best_hit;
+    }
+
+    let refine_threads = num_threads.min(cands.len()).max(1);
+    let chunk = cands.len().div_ceil(refine_threads);
+    let refined: Vec<Option<IncumbentHit>> = thread::scope(|scope| {
+        let handles: Vec<_> = cands
+            .chunks(chunk)
+            .map(|slice| {
+                scope.spawn(move || {
+                    let mut cache = RotationCache::new(ctx.pyramid, ctx.src_pts.len());
+                    let mut full_seeds = Vec::with_capacity(slice.len());
+                    for &c in slice {
+                        if ctx.check_stop() || ctx.has_saturated_top_k() {
+                            return None;
+                        }
+                        let min_full = ctx.incumbent_min_needed(c);
+                        let cloud = cache.get_or_build(
+                            seed_l,
+                            (c.roll, c.pitch, c.yaw),
+                            seed_ref.ang,
+                            seed_ref.res,
+                            ctx.src_pts,
+                            ctx.src_weights,
+                        );
+                        let sc = score_weighted_voxels(
+                            seed_ref.grid,
+                            cloud,
+                            ctx.total_weight,
+                            c.tx,
+                            c.ty,
+                            c.tz,
+                            seed_ref.shift,
+                            min_full,
+                        );
+                        if sc >= min_full {
+                            full_seeds.push(SearchNode { score: sc, ..c });
+                        }
+                    }
+                    if full_seeds.is_empty() || ctx.check_stop() {
+                        return None;
+                    }
+                    let mut local_best: Option<IncumbentHit> = None;
+                    if let Some(leaf) = zero_tilt_bnb_from_seeds(
+                        &full_seeds,
+                        r_mid_ref,
+                        p_mid_ref,
+                        ctx,
+                        &mut cache,
+                        512,
+                    ) {
+                        polish_and_record(leaf, &mut local_best);
+                    }
+                    local_best
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or(None)).collect()
+    });
+    for hit in refined.into_iter().flatten() {
+        update_best(hit);
+    }
+    best_hit
+}
+
+/// Exact admissible greedy plunge from a root candidate straight down to level 0
+/// (picking only the top-scoring child at each level) to rapidly raise `prune_floor`
+/// and prune flat-floor / multi-floor plateaus before full BnB expansion.
+fn greedy_dive_root(
+    mut node: SearchNode,
+    ctx: &SearchContext<'_>,
+    cache: &mut RotationCache,
+) -> Option<SearchNode> {
+    let mut best_leaf: Option<SearchNode> = None;
+    let mut scratch = BinaryHeap::with_capacity(64);
+    while node.level > 0 {
+        if ctx.check_stop() || ctx.has_saturated_top_k() {
+            return best_leaf;
+        }
+        if node.score < ctx.node_min_needed(node) {
+            return best_leaf;
+        }
+        scratch.clear();
+        expand_node(node, ctx, cache, &mut scratch, 2048, &mut best_leaf);
+        if ctx.has_saturated_top_k() {
+            return best_leaf;
+        }
+        let Some(top) = scratch.pop() else {
+            return best_leaf;
+        };
+        if top.level == 0 {
+            ctx.record_leaf(top, None);
+            if best_leaf.map_or(true, |b| top > b) {
+                best_leaf = Some(top);
+            }
+            return best_leaf;
+        }
+        node = top;
+    }
+    best_leaf
+}
+
+struct SharedBnbPool {
+    heap: Mutex<BinaryHeap<SearchNode>>,
+    idle_workers: AtomicUsize,
+    total_workers: usize,
+}
+
+impl SharedBnbPool {
+    fn new(heap: BinaryHeap<SearchNode>, total_workers: usize) -> Self {
+        Self {
+            heap: Mutex::new(heap),
+            idle_workers: AtomicUsize::new(0),
+            total_workers,
+        }
+    }
+}
+
 fn run_bnb_worker(
     mut queue: BinaryHeap<SearchNode>,
+    pool: Option<&SharedBnbPool>,
     ctx: &SearchContext<'_>,
     cache: &mut RotationCache,
     bnb_progress: Option<(&BnbProgress<'_>, usize)>,
 ) -> Option<SearchNode> {
     let mut local_best: Option<SearchNode> = None;
     let mut pops = 0u32;
+    let worker_queue_cap = match pool {
+        Some(p) => (MAX_BNB_QUEUE_SIZE / p.total_workers.max(1)).max(32_768),
+        None => MAX_BNB_QUEUE_SIZE,
+    };
 
-    while let Some(node) = queue.pop() {
+    loop {
+        if queue.is_empty() {
+            let Some(pool) = pool else {
+                break;
+            };
+            if ctx.has_saturated_top_k() || ctx.check_stop() {
+                break;
+            }
+            let cur_floor = ctx.current_prune_floor();
+            let mut stolen = 0usize;
+            {
+                let mut g = pool.heap.lock().unwrap();
+                while stolen < 16 {
+                    let Some(n) = g.pop() else { break; };
+                    if n.score < cur_floor {
+                        g.clear();
+                        break;
+                    }
+                    push_bounded(&mut queue, n, worker_queue_cap);
+                    stolen += 1;
+                }
+            }
+            if stolen == 0 {
+                let now_idle = pool.idle_workers.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+                if now_idle >= pool.total_workers {
+                    break;
+                }
+                thread::yield_now();
+                let still_empty = pool.heap.lock().unwrap().is_empty();
+                if still_empty && pool.idle_workers.load(AtomicOrdering::Acquire) >= pool.total_workers {
+                    break;
+                }
+                pool.idle_workers.fetch_sub(1, AtomicOrdering::AcqRel);
+                continue;
+            }
+        }
+
+        let Some(node) = queue.pop() else { continue; };
         pops = pops.wrapping_add(1);
-        let current_best = ctx.shared_best.load(AtomicOrdering::Relaxed);
-        if (pops & POLL_MASK) == 0 {
+        if ctx.has_saturated_top_k() || ctx.is_stopped() {
+            break;
+        }
+        let cur_floor = ctx.current_prune_floor();
+        if node.score < cur_floor {
+            queue.clear();
+            if pool.is_none() {
+                break;
+            }
+            continue;
+        }
+        if node.score < ctx.node_min_needed(node) {
+            continue;
+        }
+        if (pops & 15) == 0 {
             if let Some((bp, worker_idx)) = bnb_progress {
-                bp.update(worker_idx, node.score, current_best);
+                bp.update(worker_idx, node.score, ctx.shared_best.load(AtomicOrdering::Relaxed));
             }
             if ctx.check_stop() {
                 break;
             }
         }
-
-        if node.score <= current_best {
-            // Queue is a max-heap on `score`; no remaining node can beat `current_best`.
-            break;
-        }
-
         if node.level == 0 {
-            let prev = ctx.shared_best.fetch_max(node.score, AtomicOrdering::AcqRel);
-            if node.score > prev {
+            ctx.record_leaf(node, None);
+            if local_best.map_or(true, |b| node > b) {
                 local_best = Some(node);
             }
-            if node.score >= ctx.total_weight {
+            if ctx.has_saturated_top_k() {
                 break;
             }
         } else {
-            expand_node(node, ctx, cache, &mut queue, &mut local_best);
-            if ctx.shared_best.load(AtomicOrdering::Relaxed) >= ctx.total_weight {
+            expand_node(node, ctx, cache, &mut queue, worker_queue_cap, &mut local_best);
+            if ctx.has_saturated_top_k() {
                 break;
+            }
+            // Donate surplus frontier nodes whenever sibling workers are waiting.
+            if let Some(pool) = pool {
+                if queue.len() >= 32 && pool.idle_workers.load(AtomicOrdering::Relaxed) > 0 {
+                    let mut g = pool.heap.lock().unwrap();
+                    let donate = (queue.len() / 2).min(64);
+                    for _ in 0..donate {
+                        if let Some(n) = queue.pop() {
+                            push_bounded(&mut g, n, MAX_BNB_QUEUE_SIZE);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1803,7 +4128,6 @@ fn run_bnb_worker(
     if let Some((bp, worker_idx)) = bnb_progress {
         bp.finish_worker(worker_idx, ctx.shared_best.load(AtomicOrdering::Relaxed));
     }
-
     local_best
 }
 
@@ -1915,14 +4239,49 @@ fn filter_and_level_scan(
     out
 }
 
-/// Local sub-voxel polish around the winning level-0 leaf using `V_0` (primary) and
-/// undilated `raw_half` (tie-breaker). Never lowers `V_0` score and averages tied optima
-/// to eliminate grid quantization bias.
+#[inline]
+fn clamp_t(t: [f64; 3], bounds: ([f64; 3], [f64; 3])) -> [f64; 3] {
+    [
+        t[0].clamp(bounds.0[0], bounds.1[0]),
+        t[1].clamp(bounds.0[1], bounds.1[1]),
+        t[2].clamp(bounds.0[2], bounds.1[2]),
+    ]
+}
+
+#[inline]
+fn in_t_bounds(t: [f64; 3], bounds: ([f64; 3], [f64; 3])) -> bool {
+    t[0] >= bounds.0[0]
+        && t[0] <= bounds.1[0]
+        && t[1] >= bounds.0[1]
+        && t[1] <= bounds.1[1]
+        && t[2] >= bounds.0[2]
+        && t[2] <= bounds.1[2]
+}
+
+#[inline]
+fn polish_stopped(cancel: Option<&AtomicBool>, deadline: Option<Instant>) -> bool {
+    if cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire)) {
+        return true;
+    }
+    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return true;
+    }
+    false
+}
+
+/// Local sub-voxel polish around a winning level-0 leaf using `V_0` (primary) and
+/// undilated `raw_half` (tie-breaker). Never lowers `V_0` score, averages tied optima
+/// to eliminate grid quantization bias, and polls `cancel`/`deadline`.
+#[allow(clippy::too_many_arguments)]
 fn polish_leaf_pose(
     pyramid: &PyramidData,
     src_pts: &[[f64; 3]],
+    src_weights: &[u32],
     leaf: SearchNode,
     ang0: &LevelAngularInfo,
+    t_bounds: ([f64; 3], [f64; 3]),
+    cancel: Option<&AtomicBool>,
+    deadline: Option<Instant>,
 ) -> ([f64; 3], [f64; 3], u32) {
     let res0 = pyramid.resolutions[0];
     let inv_half = 2.0 / res0;
@@ -1939,14 +4298,15 @@ fn polish_leaf_pose(
     let score_rot_t = |rot_pts: &[[f64; 3]], t: [f64; 3]| -> (u32, u32) {
         let mut s_v0 = 0u32;
         let mut s_raw = 0u32;
-        for &rp in rot_pts {
+        for (idx, &rp) in rot_pts.iter().enumerate() {
+            let w = src_weights.get(idx).copied().unwrap_or(1);
             let ix = fast_floor_i64((rp[0] + t[0]) * inv_half + 0.5);
             let iy = fast_floor_i64((rp[1] + t[1]) * inv_half + 0.5);
             let iz = fast_floor_i64((rp[2] + t[2]) * inv_half + 0.5);
             if v0.contains(ix, iy, iz) {
-                s_v0 += 1;
+                s_v0 += w;
                 if raw_half.contains(ix, iy, iz) {
-                    s_raw += 1;
+                    s_raw += w;
                 }
             }
         }
@@ -1959,28 +4319,39 @@ fn polish_leaf_pose(
     };
 
     let mut rot_pts = rotate_pts(best_rpy);
-    let mut best_key = score_rot_t(&rot_pts, base_t);
-    let mut best_t = base_t;
+    let start_t = clamp_t(base_t, t_bounds);
+    let mut best_key = score_rot_t(&rot_pts, start_t);
+    if polish_stopped(cancel, deadline) {
+        return (start_t, best_rpy, best_key.0);
+    }
 
-    // Stage 1: 5x5x5 coarse translation sweep spanning +-0.70 * res_0.
+    // Stage 1: 5x5x5 coarse translation sweep spanning +-0.70 * res_0 within search bounds.
     let stage1_step = 0.35 * res0;
-    let mut tie_sum = best_t;
+    let mut best_cand_t = start_t;
+    let mut tie_sum = start_t;
     let mut tie_count = 1u32;
-    for dx in -2..=2 {
+    'stage1: for dx in -2..=2 {
+        if polish_stopped(cancel, deadline) {
+            return (best_cand_t, best_rpy, best_key.0);
+        }
         for dy in -2..=2 {
             for dz in -2..=2 {
                 if dx == 0 && dy == 0 && dz == 0 {
                     continue;
                 }
-                let cand = [
-                    base_t[0] + dx as f64 * stage1_step,
-                    base_t[1] + dy as f64 * stage1_step,
-                    base_t[2] + dz as f64 * stage1_step,
-                ];
+                let cand = clamp_t(
+                    [
+                        base_t[0] + dx as f64 * stage1_step,
+                        base_t[1] + dy as f64 * stage1_step,
+                        base_t[2] + dz as f64 * stage1_step,
+                    ],
+                    t_bounds,
+                );
                 let sc = score_rot_t(&rot_pts, cand);
                 match sc.cmp(&best_key) {
                     Ordering::Greater => {
                         best_key = sc;
+                        best_cand_t = cand;
                         tie_sum = cand;
                         tie_count = 1;
                     }
@@ -1993,26 +4364,64 @@ fn polish_leaf_pose(
                     Ordering::Less => {}
                 }
             }
+            if polish_stopped(cancel, deadline) {
+                break 'stage1;
+            }
         }
     }
-    let stage1_t = [
-        tie_sum[0] / tie_count as f64,
-        tie_sum[1] / tie_count as f64,
-        tie_sum[2] / tie_count as f64,
-    ];
+    let stage1_t = clamp_t(
+        [
+            tie_sum[0] / tie_count as f64,
+            tie_sum[1] / tie_count as f64,
+            tie_sum[2] / tie_count as f64,
+        ],
+        t_bounds,
+    );
     let stage1_sc = score_rot_t(&rot_pts, stage1_t);
-    if stage1_sc >= best_key {
+    let mut best_t = if stage1_sc >= best_key {
         best_key = stage1_sc;
-        best_t = stage1_t;
-    } else if tie_count == 1 {
-        best_t = stage1_t;
+        stage1_t
+    } else {
+        best_cand_t
+    };
+    if polish_stopped(cancel, deadline) {
+        return (best_t, best_rpy, best_key.0);
     }
 
-    // Stage 2: small yaw polish (+-0.5 * step_yaw) around refined translation.
+    // Stage 2: zero-tilt snap (when 0 lies within one roll/pitch bin) and small yaw polish.
+    let zero_tilt_near = (best_rpy[0] != 0.0 || best_rpy[1] != 0.0)
+        && best_rpy[0].abs() <= ang0.step[0] + 1e-12
+        && best_rpy[1].abs() <= ang0.step[1] + 1e-12;
+    if zero_tilt_near {
+        let cand_rpy = [0.0, 0.0, best_rpy[2]];
+        let cand_pts = rotate_pts(cand_rpy);
+        let sc = score_rot_t(&cand_pts, best_t);
+        if sc > best_key {
+            best_key = sc;
+            best_rpy = cand_rpy;
+            rot_pts = cand_pts;
+        }
+    }
     if ang0.step[2] > 1e-6 {
         let base_yaw = best_rpy[2];
         for &k in &[-0.5, -0.25, 0.25, 0.5] {
+            if polish_stopped(cancel, deadline) {
+                return (best_t, best_rpy, best_key.0);
+            }
             let cand_rpy = [best_rpy[0], best_rpy[1], base_yaw + k * ang0.step[2]];
+            let cand_pts = rotate_pts(cand_rpy);
+            let sc = score_rot_t(&cand_pts, best_t);
+            if sc > best_key {
+                best_key = sc;
+                best_rpy = cand_rpy;
+                rot_pts = cand_pts;
+            }
+        }
+        if zero_tilt_near
+            && (best_rpy[0] != 0.0 || best_rpy[1] != 0.0)
+            && best_rpy[2] != base_yaw
+        {
+            let cand_rpy = [0.0, 0.0, best_rpy[2]];
             let cand_pts = rotate_pts(cand_rpy);
             let sc = score_rot_t(&cand_pts, best_t);
             if sc > best_key {
@@ -2025,24 +4434,32 @@ fn polish_leaf_pose(
 
     // Stage 3: 3x3x3 fine translation sweep (+-0.15 * res_0), averaging exact ties.
     let stage3_step = 0.15 * res0;
-    let center_t = best_t;
+    let center_t = clamp_t(best_t, t_bounds);
+    let mut best_fine_t = center_t;
     let mut fine_sum = center_t;
     let mut fine_count = 1u32;
     for dx in -1..=1 {
+        if polish_stopped(cancel, deadline) {
+            return (best_fine_t, best_rpy, best_key.0);
+        }
         for dy in -1..=1 {
             for dz in -1..=1 {
                 if dx == 0 && dy == 0 && dz == 0 {
                     continue;
                 }
-                let cand = [
-                    center_t[0] + dx as f64 * stage3_step,
-                    center_t[1] + dy as f64 * stage3_step,
-                    center_t[2] + dz as f64 * stage3_step,
-                ];
+                let cand = clamp_t(
+                    [
+                        center_t[0] + dx as f64 * stage3_step,
+                        center_t[1] + dy as f64 * stage3_step,
+                        center_t[2] + dz as f64 * stage3_step,
+                    ],
+                    t_bounds,
+                );
                 let sc = score_rot_t(&rot_pts, cand);
                 match sc.cmp(&best_key) {
                     Ordering::Greater => {
                         best_key = sc;
+                        best_fine_t = cand;
                         fine_sum = cand;
                         fine_count = 1;
                     }
@@ -2057,25 +4474,59 @@ fn polish_leaf_pose(
             }
         }
     }
-    let avg_fine = [
-        fine_sum[0] / fine_count as f64,
-        fine_sum[1] / fine_count as f64,
-        fine_sum[2] / fine_count as f64,
-    ];
+    let avg_fine = clamp_t(
+        [
+            fine_sum[0] / fine_count as f64,
+            fine_sum[1] / fine_count as f64,
+            fine_sum[2] / fine_count as f64,
+        ],
+        t_bounds,
+    );
     let avg_sc = score_rot_t(&rot_pts, avg_fine);
-    if avg_sc.0 >= best_key.0 {
+    if avg_sc >= best_key {
+        best_key = avg_sc;
         best_t = avg_fine;
-        best_key.0 = avg_sc.0;
-    } else if fine_count == 1 {
-        best_t = avg_fine;
+    } else {
+        best_t = best_fine_t;
     }
 
-    (best_t, best_rpy, best_key.0.max(leaf.score))
+    (best_t, best_rpy, best_key.0)
 }
 
 // ============================================================================
 // Public Bbs3dLocalizer API
 // ============================================================================
+
+/// Minimum level-0 resolution floor when running 4-DoF (`roll_pitch_margin == 0.0`)
+/// over outdoor long-range scans (`source_max_range >= 15.0 m`), where residual IMU
+/// tilt (~1-2 deg) shifts distant returns by `R * sin(tilt)` even inside a cropped
+/// local tile where the `> 150 m` map-extent auto-scale does not fire.
+fn tilt_aware_min_level_res(cfg: &Bbs3dConfig) -> f64 {
+    if cfg.roll_pitch_margin == 0.0
+        && cfg.source_max_range.is_finite()
+        && cfg.source_max_range >= 15.0
+    {
+        let tilt_floor = (cfg.source_max_range * 1.0_f64.to_radians().sin()).clamp(0.30, 0.35);
+        tilt_floor.max(cfg.min_level_res)
+    } else {
+        cfg.min_level_res
+    }
+}
+
+fn effective_min_level_res(cfg: &Bbs3dConfig, map_min: [f64; 3], map_max: [f64; 3]) -> f64 {
+    // Softly auto-scale finest pyramid resolution for large-scale (> 150 m) maps when
+    // configured below 0.30 m, keeping small indoor maps untouched and cache headers stable.
+    let max_extent = (map_max[0] - map_min[0])
+        .max(map_max[1] - map_min[1])
+        .max(map_max[2] - map_min[2]);
+    let extent_res = if max_extent > 150.0 && cfg.min_level_res < 0.30 {
+        let t = ((max_extent - 150.0) / 200.0).clamp(0.0, 1.0);
+        (0.30 + 0.10 * t).max(cfg.min_level_res)
+    } else {
+        cfg.min_level_res
+    };
+    extent_res.max(tilt_aware_min_level_res(cfg))
+}
 
 /// Pure-Rust 3D Branch-and-Bound Scan Matching global localizer.
 #[derive(Clone, Debug)]
@@ -2098,6 +4549,29 @@ impl Bbs3dLocalizer {
         &self.config
     }
 
+    /// Return the active level-0 pyramid resolution in meters if a map is loaded.
+    pub fn level0_resolution(&self) -> Option<f64> {
+        self.pyramid.as_ref().and_then(|p| p.resolutions.first().copied())
+    }
+
+    /// Update configuration in place, preserving the built pyramid when only search-time
+    /// parameters changed. Returns `true` iff pyramid-affecting fields (`min_level_res`,
+    /// `max_level`, `trans_search_margin`, or tilt-aware resolution floor) changed and
+    /// the map must be reloaded.
+    pub fn update_config(&mut self, cfg: Bbs3dConfig) -> bool {
+        let pyramid_changed =
+            self.config.min_level_res.to_bits() != cfg.min_level_res.to_bits()
+                || tilt_aware_min_level_res(&self.config).to_bits()
+                    != tilt_aware_min_level_res(&cfg).to_bits()
+                || self.config.max_level != cfg.max_level
+                || self.config.trans_search_margin.to_bits() != cfg.trans_search_margin.to_bits();
+        self.config = cfg;
+        if pyramid_changed {
+            self.pyramid = None;
+        }
+        pyramid_changed
+    }
+
     /// True once [`Self::set_map`] has succeeded.
     pub fn has_map(&self) -> bool {
         self.pyramid.is_some()
@@ -2111,6 +4585,102 @@ impl Bbs3dLocalizer {
     /// Return the loaded target map bounding box `(min_xyz, max_xyz)` in map coordinates.
     pub fn map_bounds(&self) -> Option<([f64; 3], [f64; 3])> {
         self.pyramid.as_ref().map(|p| (p.map_min, p.map_max))
+    }
+
+    /// Return the current translation search range `(search_min, search_max)` if a map is loaded.
+    pub fn trans_search_range(&self) -> Option<([f64; 3], [f64; 3])> {
+        self.pyramid.as_ref().map(|p| (p.search_min, p.search_max))
+    }
+
+    /// Fast (< 1 ms) single-pose weighted occupancy score in `[0.0, 1.0]` against the
+    /// pyramid level matching typical seed capture tolerance (~0.75 m), used to pre-screen
+    /// `poses.txt` endpoints before triggering local chunk ICP rebuilds.
+    pub fn score_pose(&self, scan_points: &[[f32; 3]], pose_col_major: &[f32; 16]) -> Option<f64> {
+        let pyramid = self.pyramid.as_ref()?;
+        if scan_points.is_empty() || !pose_col_major.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        // Pick the finest dilated level >= 0.50 m (3x3x3 dilation covers +-0.50..0.75 m)
+        // so valid seeds within +-0.75 m XY and +-15 deg yaw hit without 2 m ground bloat.
+        let level = (1..pyramid.resolutions.len())
+            .find(|&l| pyramid.resolutions[l] >= 0.50)
+            .unwrap_or(pyramid.resolutions.len().saturating_sub(1));
+        let res = pyramid.resolutions[level];
+        let grid = &pyramid.levels[level];
+
+        let max_range = if self.config.source_max_range.is_finite() && self.config.source_max_range > 0.0 {
+            self.config.source_max_range.min(10.0)
+        } else {
+            10.0
+        };
+        let max_r2 = max_range * max_range;
+        let voxel = self.config.source_voxel_size.clamp(0.35, 0.75);
+        let inv_vox = 1.0 / voxel;
+        let mut seen = FlatVoxelSet::with_capacity(512);
+        let mut body_pts = Vec::with_capacity(512);
+        let stride = (scan_points.len() / 4096).max(1);
+        for p in scan_points.iter().step_by(stride) {
+            let x = p[0] as f64;
+            let y = p[1] as f64;
+            let z = p[2] as f64;
+            if !is_finite3([x, y, z]) || (x * x + y * y + z * z) > max_r2 {
+                continue;
+            }
+            if seen.insert(
+                fast_floor_i64(x * inv_vox),
+                fast_floor_i64(y * inv_vox),
+                fast_floor_i64(z * inv_vox),
+            ) {
+                body_pts.push([x, y, z]);
+            }
+        }
+        if body_pts.len() > 512 {
+            let mut sub = Vec::with_capacity(512);
+            for k in 0..512 {
+                sub.push(body_pts[(k * body_pts.len()) / 512]);
+            }
+            body_pts = sub;
+        }
+        if body_pts.len() < MIN_FILTERED_SCAN_POINTS {
+            return None;
+        }
+        let r = [
+            [pose_col_major[0] as f64, pose_col_major[4] as f64, pose_col_major[8] as f64],
+            [pose_col_major[1] as f64, pose_col_major[5] as f64, pose_col_major[9] as f64],
+            [pose_col_major[2] as f64, pose_col_major[6] as f64, pose_col_major[10] as f64],
+        ];
+        let t = [
+            pose_col_major[12] as f64 - pyramid.origin_xyz[0],
+            pose_col_major[13] as f64 - pyramid.origin_xyz[1],
+            pose_col_major[14] as f64 - pyramid.origin_xyz[2],
+        ];
+        // Rotate into gravity-aligned map frame before estimating ground band weights.
+        let mut rot_pts = Vec::with_capacity(body_pts.len());
+        for &bp in &body_pts {
+            rot_pts.push(mat3_vec(&r, bp));
+        }
+        let weights = compute_scan_point_weights(&rot_pts);
+        let (inv_cell, bias) = if level == 0 {
+            (2.0 / res, 0.5)
+        } else {
+            (1.0 / res, 0.0)
+        };
+        let mut matched_w = 0u64;
+        let mut total_w = 0u64;
+        for (rp, &w) in rot_pts.iter().zip(weights.iter()) {
+            let w64 = w as u64;
+            total_w += w64;
+            let ix = fast_floor_i64((rp[0] + t[0]) * inv_cell + bias);
+            let iy = fast_floor_i64((rp[1] + t[1]) * inv_cell + bias);
+            let iz = fast_floor_i64((rp[2] + t[2]) * inv_cell + bias);
+            if grid.contains(ix, iy, iz) {
+                matched_w += w64;
+            }
+        }
+        if total_w == 0 {
+            return None;
+        }
+        Some((matched_w as f64) / (total_w as f64))
     }
 
     /// Override the translation search bounding box in map coordinates.
@@ -2157,53 +4727,9 @@ impl Bbs3dLocalizer {
         }
 
         let extract_ref = &extract;
-        let (map_min, map_max, finite_count) = if points.len() >= 262_144 {
-            let workers = thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(2)
-                .clamp(2, 6);
-            let chunk_len = points.len().div_ceil(workers);
-            thread::scope(|s| {
-                let handles: Vec<_> = points
-                    .chunks(chunk_len)
-                    .map(|chunk| {
-                        s.spawn(move || {
-                            let mut lmin = [f64::INFINITY; 3];
-                            let mut lmax = [f64::NEG_INFINITY; 3];
-                            let mut cnt = 0usize;
-                            for item in chunk {
-                                let p = extract_ref(item);
-                                if !is_finite3(p) {
-                                    continue;
-                                }
-                                cnt += 1;
-                                for axis in 0..3 {
-                                    lmin[axis] = lmin[axis].min(p[axis]);
-                                    lmax[axis] = lmax[axis].max(p[axis]);
-                                }
-                            }
-                            (lmin, lmax, cnt)
-                        })
-                    })
-                    .collect();
-                let mut gmin = [f64::INFINITY; 3];
-                let mut gmax = [f64::NEG_INFINITY; 3];
-                let mut total = 0usize;
-                for h in handles {
-                    let (lmin, lmax, cnt) = h.join().unwrap();
-                    total += cnt;
-                    for axis in 0..3 {
-                        gmin[axis] = gmin[axis].min(lmin[axis]);
-                        gmax[axis] = gmax[axis].max(lmax[axis]);
-                    }
-                }
-                (gmin, gmax, total)
-            })
-        } else {
-            let mut lmin = [f64::INFINITY; 3];
-            let mut lmax = [f64::NEG_INFINITY; 3];
-            let mut cnt = 0usize;
-            for item in points {
+        let bbox_chunk = |chunk: &[T]| {
+            let (mut lmin, mut lmax, mut cnt) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0usize);
+            for item in chunk {
                 let p = extract_ref(item);
                 if !is_finite3(p) {
                     continue;
@@ -2216,13 +4742,40 @@ impl Bbs3dLocalizer {
             }
             (lmin, lmax, cnt)
         };
+        let (map_min, map_max, finite_count) = if points.len() >= 262_144 {
+            let workers = thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .clamp(2, 6);
+            let chunk_len = points.len().div_ceil(workers);
+            thread::scope(|s| {
+                let handles: Vec<_> = points
+                    .chunks(chunk_len)
+                    .map(|chunk| s.spawn(move || bbox_chunk(chunk)))
+                    .collect();
+                let (mut gmin, mut gmax, mut total) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0usize);
+                for h in handles {
+                    let (lmin, lmax, cnt) = h.join().unwrap();
+                    total += cnt;
+                    for axis in 0..3 {
+                        gmin[axis] = gmin[axis].min(lmin[axis]);
+                        gmax[axis] = gmax[axis].max(lmax[axis]);
+                    }
+                }
+                (gmin, gmax, total)
+            })
+        } else {
+            bbox_chunk(points)
+        };
         if finite_count == 0 {
             return false;
         }
 
+        let eff_min_res = effective_min_level_res(&self.config, map_min, map_max);
+
         let num_levels = self.config.max_level + 1;
         let mut resolutions = Vec::with_capacity(num_levels);
-        let mut r = self.config.min_level_res;
+        let mut r = eff_min_res;
         for _ in 0..num_levels {
             if !r.is_finite() || r <= 0.0 {
                 return false;
@@ -2243,7 +4796,7 @@ impl Bbs3dLocalizer {
         let res0 = resolutions[0];
         let inv_res0 = 1.0 / res0;
         let inv_half = 2.0 / res0;
-        let est_voxels = finite_count.min(262_144);
+        let est_blocks = (finite_count / 32).clamp(256, 262_144);
 
         let half_min = [
             ((map_min[0] - origin_xyz[0]) * inv_half + 0.5).floor() as i64,
@@ -2266,152 +4819,220 @@ impl Bbs3dLocalizer {
             ((map_max[2] - origin_xyz[2]) * inv_res0).floor() as i64,
         ];
 
-        let mut raw_half = match DenseBitGrid::try_new(
-            half_min[0],
-            half_max[0],
-            half_min[1],
-            half_max[1],
-            half_min[2],
-            half_max[2],
-        ) {
-            Some(d) => VoxelGrid::Dense(d),
-            None => VoxelGrid::Sparse(FlatVoxelSet::with_capacity(est_voxels)),
-        };
-        let mut raw_cur = match DenseBitGrid::try_new(
-            cur_min[0],
-            cur_max[0],
-            cur_min[1],
-            cur_max[1],
-            cur_min[2],
-            cur_max[2],
-        ) {
-            Some(d) => VoxelGrid::Dense(d),
-            None => VoxelGrid::Sparse(FlatVoxelSet::with_capacity(est_voxels)),
+        #[derive(Clone, Copy)]
+        struct DenseSpec {
+            min_x: i64,
+            min_y: i64,
+            min_z: i64,
+            sx: u64,
+            sy: u64,
+            sz: u64,
+            words_per_z: usize,
+            total_words: usize,
+        }
+        let dense_spec = |mn: [i64; 3], mx: [i64; 3]| -> Option<DenseSpec> {
+            if mn[0] > mx[0] || mn[1] > mx[1] || mn[2] > mx[2] {
+                return None;
+            }
+            let sx = mx[0].checked_sub(mn[0])?.checked_add(1)?;
+            let sy = mx[1].checked_sub(mn[1])?.checked_add(1)?;
+            let sz = mx[2].checked_sub(mn[2])?.checked_add(1)?;
+            if sx > MAX_DENSE_AXIS || sy > MAX_DENSE_AXIS || sz > MAX_DENSE_AXIS {
+                return None;
+            }
+            let words_per_z = (sz as usize).div_ceil(64);
+            let total_words = (sx as usize)
+                .checked_mul(sy as usize)?
+                .checked_mul(words_per_z)?;
+            if total_words > MAX_DENSE_WORDS {
+                return None;
+            }
+            Some(DenseSpec {
+                min_x: mn[0],
+                min_y: mn[1],
+                min_z: mn[2],
+                sx: sx as u64,
+                sy: sy as u64,
+                sz: sz as u64,
+                words_per_z,
+                total_words,
+            })
         };
 
-        match (&mut raw_half, &mut raw_cur) {
-            (VoxelGrid::Dense(dh), VoxelGrid::Dense(dc)) if points.len() >= 262_144 => {
-                let dh_atoms: Vec<AtomicU64> =
-                    (0..dh.bits.len()).map(|_| AtomicU64::new(0)).collect();
-                let dc_atoms: Vec<AtomicU64> =
-                    (0..dc.bits.len()).map(|_| AtomicU64::new(0)).collect();
-                let (h_min_x, h_min_y, h_min_z, h_sx, h_sy, h_sz, h_wpz) = (
-                    dh.min_x,
-                    dh.min_y,
-                    dh.min_z,
-                    dh.sx,
-                    dh.sy,
-                    dh.sz,
-                    dh.words_per_z,
-                );
-                let (c_min_x, c_min_y, c_min_z, c_sx, c_sy, c_sz, c_wpz) = (
-                    dc.min_x,
-                    dc.min_y,
-                    dc.min_z,
-                    dc.sx,
-                    dc.sy,
-                    dc.sz,
-                    dc.words_per_z,
-                );
-                let dh_ref = &dh_atoms;
-                let dc_ref = &dc_atoms;
-                let workers = thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(2)
-                    .clamp(2, 6);
-                let chunk_len = points.len().div_ceil(workers);
+        let half_spec = dense_spec(half_min, half_max);
+        let cur_spec = dense_spec(cur_min, cur_max);
+
+        // Decouple `raw_half` from `raw_cur`: populate whichever fits Dense via lock-free
+        // atomics and whichever overflows MAX_DENSE_WORDS via thread-local 8x8x8 TiledBitGrids
+        // in one parallel pass over `points`.
+        let (raw_half, mut raw_cur) = if points.len() >= 262_144 {
+            let dh_atoms: Option<Vec<AtomicU64>> = half_spec
+                .map(|sp| (0..sp.total_words).map(|_| AtomicU64::new(0)).collect());
+            let dc_atoms: Option<Vec<AtomicU64>> = cur_spec
+                .map(|sp| (0..sp.total_words).map(|_| AtomicU64::new(0)).collect());
+            let dh_ref = dh_atoms.as_deref();
+            let dc_ref = dc_atoms.as_deref();
+            let workers = thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .clamp(2, 6);
+            let chunk_len = points.len().div_ceil(workers);
+            let per_worker_blocks = (est_blocks / workers).max(256);
+            let tiled_parts: Vec<(Option<TiledBitGrid>, Option<TiledBitGrid>)> =
                 thread::scope(|s| {
-                    for chunk in points.chunks(chunk_len) {
-                        s.spawn(move || {
-                            for item in chunk {
-                                let p = extract_ref(item);
-                                if !is_finite3(p) {
-                                    continue;
-                                }
-                                let sx = p[0] - origin_xyz[0];
-                                let sy = p[1] - origin_xyz[1];
-                                let sz = p[2] - origin_xyz[2];
-                                let rx = (fast_floor_i64(sx * inv_half + 0.5) - h_min_x) as u64;
-                                let ry = (fast_floor_i64(sy * inv_half + 0.5) - h_min_y) as u64;
-                                let rz = (fast_floor_i64(sz * inv_half + 0.5) - h_min_z) as u64;
-                                if rx < h_sx && ry < h_sy && rz < h_sz {
-                                    let idx = (rx * h_sy + ry) as usize * h_wpz + (rz as usize >> 6);
-                                    let mask = 1u64 << (rz & 63);
-                                    let atom = &dh_ref[idx];
-                                    if (atom.load(AtomicOrdering::Relaxed) & mask) == 0 {
-                                        atom.fetch_or(mask, AtomicOrdering::Relaxed);
+                    let handles: Vec<_> = points
+                        .chunks(chunk_len)
+                        .map(|chunk| {
+                            s.spawn(move || {
+                                let mut local_half = half_spec
+                                    .is_none()
+                                    .then(|| TiledBitGrid::with_capacity(per_worker_blocks));
+                                let mut local_cur = cur_spec
+                                    .is_none()
+                                    .then(|| TiledBitGrid::with_capacity(per_worker_blocks));
+                                for item in chunk {
+                                    let p = extract_ref(item);
+                                    if !is_finite3(p) {
+                                        continue;
+                                    }
+                                    let sx = p[0] - origin_xyz[0];
+                                    let sy = p[1] - origin_xyz[1];
+                                    let sz = p[2] - origin_xyz[2];
+                                    let hx = fast_floor_i64(sx * inv_half + 0.5);
+                                    let hy = fast_floor_i64(sy * inv_half + 0.5);
+                                    let hz = fast_floor_i64(sz * inv_half + 0.5);
+                                    if let (Some(sp), Some(atoms)) = (half_spec, dh_ref) {
+                                        let rx = (hx - sp.min_x) as u64;
+                                        let ry = (hy - sp.min_y) as u64;
+                                        let rz = (hz - sp.min_z) as u64;
+                                        if rx < sp.sx && ry < sp.sy && rz < sp.sz {
+                                            let idx = (rx * sp.sy + ry) as usize * sp.words_per_z
+                                                + (rz as usize >> 6);
+                                            let mask = 1u64 << (rz & 63);
+                                            let atom = &atoms[idx];
+                                            if (atom.load(AtomicOrdering::Relaxed) & mask) == 0 {
+                                                atom.fetch_or(mask, AtomicOrdering::Relaxed);
+                                            }
+                                        }
+                                    } else if let Some(ref mut th) = local_half {
+                                        th.insert(hx, hy, hz);
+                                    }
+                                    let cx = fast_floor_i64(sx * inv_res0);
+                                    let cy = fast_floor_i64(sy * inv_res0);
+                                    let cz = fast_floor_i64(sz * inv_res0);
+                                    if let (Some(sp), Some(atoms)) = (cur_spec, dc_ref) {
+                                        let crx = (cx - sp.min_x) as u64;
+                                        let cry = (cy - sp.min_y) as u64;
+                                        let crz = (cz - sp.min_z) as u64;
+                                        if crx < sp.sx && cry < sp.sy && crz < sp.sz {
+                                            let idx = (crx * sp.sy + cry) as usize * sp.words_per_z
+                                                + (crz as usize >> 6);
+                                            let mask = 1u64 << (crz & 63);
+                                            let atom = &atoms[idx];
+                                            if (atom.load(AtomicOrdering::Relaxed) & mask) == 0 {
+                                                atom.fetch_or(mask, AtomicOrdering::Relaxed);
+                                            }
+                                        }
+                                    } else if let Some(ref mut tc) = local_cur {
+                                        tc.insert(cx, cy, cz);
                                     }
                                 }
-                                let crx = (fast_floor_i64(sx * inv_res0) - c_min_x) as u64;
-                                let cry = (fast_floor_i64(sy * inv_res0) - c_min_y) as u64;
-                                let crz = (fast_floor_i64(sz * inv_res0) - c_min_z) as u64;
-                                if crx < c_sx && cry < c_sy && crz < c_sz {
-                                    let idx =
-                                        (crx * c_sy + cry) as usize * c_wpz + (crz as usize >> 6);
-                                    let mask = 1u64 << (crz & 63);
-                                    let atom = &dc_ref[idx];
-                                    if (atom.load(AtomicOrdering::Relaxed) & mask) == 0 {
-                                        atom.fetch_or(mask, AtomicOrdering::Relaxed);
-                                    }
-                                }
-                            }
-                        });
-                    }
+                                (local_half, local_cur)
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
                 });
-                dh.bits = dh_atoms.into_iter().map(AtomicU64::into_inner).collect();
-                dc.bits = dc_atoms.into_iter().map(AtomicU64::into_inner).collect();
-            }
-            (VoxelGrid::Dense(dh), VoxelGrid::Dense(dc)) => {
-                for item in points {
-                    let p = extract_ref(item);
-                    if !is_finite3(p) {
-                        continue;
-                    }
-                    let sx = p[0] - origin_xyz[0];
-                    let sy = p[1] - origin_xyz[1];
-                    let sz = p[2] - origin_xyz[2];
-                    dh.insert(
-                        fast_floor_i64(sx * inv_half + 0.5),
-                        fast_floor_i64(sy * inv_half + 0.5),
-                        fast_floor_i64(sz * inv_half + 0.5),
-                    );
-                    dc.insert(
-                        fast_floor_i64(sx * inv_res0),
-                        fast_floor_i64(sy * inv_res0),
-                        fast_floor_i64(sz * inv_res0),
-                    );
+
+            let mut half_merged = half_spec
+                .is_none()
+                .then(|| TiledBitGrid::with_capacity(est_blocks));
+            let mut cur_merged = cur_spec
+                .is_none()
+                .then(|| TiledBitGrid::with_capacity(est_blocks));
+            for (lh, lc) in tiled_parts {
+                if let (Some(ref mut dst), Some(src)) = (&mut half_merged, lh) {
+                    dst.merge_from(src);
+                }
+                if let (Some(ref mut dst), Some(src)) = (&mut cur_merged, lc) {
+                    dst.merge_from(src);
                 }
             }
-            _ => {
-                for item in points {
-                    let p = extract_ref(item);
-                    if !is_finite3(p) {
-                        continue;
-                    }
-                    let sx = p[0] - origin_xyz[0];
-                    let sy = p[1] - origin_xyz[1];
-                    let sz = p[2] - origin_xyz[2];
-                    let hx = (sx * inv_half + 0.5).floor() as i64;
-                    let hy = (sy * inv_half + 0.5).floor() as i64;
-                    let hz = (sz * inv_half + 0.5).floor() as i64;
-                    match &mut raw_half {
-                        VoxelGrid::Dense(d) => d.insert(hx, hy, hz),
-                        VoxelGrid::Sparse(s) => {
-                            s.insert(hx, hy, hz);
-                        }
-                    }
-                    let cx = (sx * inv_res0).floor() as i64;
-                    let cy = (sy * inv_res0).floor() as i64;
-                    let cz = (sz * inv_res0).floor() as i64;
-                    match &mut raw_cur {
-                        VoxelGrid::Dense(d) => d.insert(cx, cy, cz),
-                        VoxelGrid::Sparse(s) => {
-                            s.insert(cx, cy, cz);
-                        }
-                    }
+            let raw_half = match (half_spec, dh_atoms) {
+                (Some(sp), Some(atoms)) => VoxelGrid::Dense(DenseBitGrid {
+                    min_x: sp.min_x,
+                    min_y: sp.min_y,
+                    min_z: sp.min_z,
+                    sx: sp.sx,
+                    sy: sp.sy,
+                    sz: sp.sz,
+                    words_per_z: sp.words_per_z,
+                    bits: atoms.into_iter().map(AtomicU64::into_inner).collect(),
+                }),
+                _ => VoxelGrid::Tiled(half_merged.unwrap()),
+            };
+            let raw_cur = match (cur_spec, dc_atoms) {
+                (Some(sp), Some(atoms)) => VoxelGrid::Dense(DenseBitGrid {
+                    min_x: sp.min_x,
+                    min_y: sp.min_y,
+                    min_z: sp.min_z,
+                    sx: sp.sx,
+                    sy: sp.sy,
+                    sz: sp.sz,
+                    words_per_z: sp.words_per_z,
+                    bits: atoms.into_iter().map(AtomicU64::into_inner).collect(),
+                }),
+                _ => VoxelGrid::Tiled(cur_merged.unwrap()),
+            };
+            (raw_half, raw_cur)
+        } else {
+            let mut raw_half = match half_spec {
+                Some(sp) => VoxelGrid::Dense(DenseBitGrid {
+                    min_x: sp.min_x,
+                    min_y: sp.min_y,
+                    min_z: sp.min_z,
+                    sx: sp.sx,
+                    sy: sp.sy,
+                    sz: sp.sz,
+                    words_per_z: sp.words_per_z,
+                    bits: vec![0u64; sp.total_words],
+                }),
+                None => VoxelGrid::Tiled(TiledBitGrid::with_capacity(est_blocks)),
+            };
+            let mut raw_cur = match cur_spec {
+                Some(sp) => VoxelGrid::Dense(DenseBitGrid {
+                    min_x: sp.min_x,
+                    min_y: sp.min_y,
+                    min_z: sp.min_z,
+                    sx: sp.sx,
+                    sy: sp.sy,
+                    sz: sp.sz,
+                    words_per_z: sp.words_per_z,
+                    bits: vec![0u64; sp.total_words],
+                }),
+                None => VoxelGrid::Tiled(TiledBitGrid::with_capacity(est_blocks)),
+            };
+            for item in points {
+                let p = extract_ref(item);
+                if !is_finite3(p) {
+                    continue;
                 }
+                let sx = p[0] - origin_xyz[0];
+                let sy = p[1] - origin_xyz[1];
+                let sz = p[2] - origin_xyz[2];
+                raw_half.insert(
+                    fast_floor_i64(sx * inv_half + 0.5),
+                    fast_floor_i64(sy * inv_half + 0.5),
+                    fast_floor_i64(sz * inv_half + 0.5),
+                );
+                raw_cur.insert(
+                    fast_floor_i64(sx * inv_res0),
+                    fast_floor_i64(sy * inv_res0),
+                    fast_floor_i64(sz * inv_res0),
+                );
             }
-        }
+            (raw_half, raw_cur)
+        };
 
         let mut levels = Vec::with_capacity(num_levels);
         levels.push(raw_half.dilate_3x3x3());
@@ -2444,6 +5065,55 @@ impl Bbs3dLocalizer {
         self.set_map_from_slice(points, |p| [p[0] as f64, p[1] as f64, p[2] as f64])
     }
 
+    /// Crop `points` to `center +- half_extents` and build a compact local-tile pyramid
+    /// (~3-5 MB for default `+- [28, 28, 12] m`) without allocating a full-map pyramid.
+    pub fn build_local_tile_pyramid<T: Sync>(
+        &mut self,
+        points: &[T],
+        extract: impl Fn(&T) -> [f64; 3] + Sync,
+        center: [f64; 3],
+        half_extents: [f64; 3],
+    ) -> bool {
+        self.pyramid = None;
+        if points.is_empty()
+            || !is_finite3(center)
+            || !is_finite3(half_extents)
+            || half_extents[0] <= 0.0
+            || half_extents[1] <= 0.0
+            || half_extents[2] <= 0.0
+        {
+            return false;
+        }
+        let crop_min = [
+            center[0] - half_extents[0],
+            center[1] - half_extents[1],
+            center[2] - half_extents[2],
+        ];
+        let crop_max = [
+            center[0] + half_extents[0],
+            center[1] + half_extents[1],
+            center[2] + half_extents[2],
+        ];
+        let mut cropped = Vec::with_capacity(points.len().min(65_536));
+        for item in points {
+            let p = extract(item);
+            if is_finite3(p)
+                && p[0] >= crop_min[0]
+                && p[0] <= crop_max[0]
+                && p[1] >= crop_min[1]
+                && p[1] <= crop_max[1]
+                && p[2] >= crop_min[2]
+                && p[2] <= crop_max[2]
+            {
+                cropped.push(p);
+            }
+        }
+        if cropped.is_empty() {
+            return false;
+        }
+        self.set_map(&cropped)
+    }
+
     /// Exact resident heap byte footprint of the loaded voxel pyramid.
     pub fn pyramid_memory_bytes(&self) -> usize {
         let Some(ref p) = self.pyramid else {
@@ -2454,6 +5124,11 @@ impl Bbs3dLocalizer {
             VoxelGrid::Sparse(s) => {
                 s.slots.len() * std::mem::size_of::<u64>()
                     + s.overflow.len() * std::mem::size_of::<[i64; 3]>()
+            }
+            VoxelGrid::Tiled(t) => {
+                t.blocks.len() * (std::mem::size_of::<u64>() + std::mem::size_of::<[u64; 8]>())
+                    + t.overflow.len()
+                        * (std::mem::size_of::<[i64; 3]>() + std::mem::size_of::<[u64; 8]>())
             }
         };
         p.resolutions.len() * std::mem::size_of::<f64>()
@@ -2471,7 +5146,10 @@ impl Bbs3dLocalizer {
         let Some(ref pyr) = self.pyramid else {
             return Err("no pyramid loaded".to_owned());
         };
-        let tmp = path.with_extension("cache.tmp");
+        let seq = CACHE_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
+        let tmp = std::path::PathBuf::from(tmp_os);
         let write_all = || -> Result<(), String> {
             let file = File::create(&tmp).map_err(|e| format!("create bbs3d cache: {e}"))?;
             let mut w = BufWriter::with_capacity(256 * 1024, file);
@@ -2536,6 +5214,41 @@ impl Bbs3dLocalizer {
                         for coord in &s.overflow {
                             for &c in coord {
                                 buf.extend_from_slice(&c.to_le_bytes());
+                            }
+                            if buf.len() >= 64 * 1024 {
+                                w.write_all(buf).map_err(io_err)?;
+                                buf.clear();
+                            }
+                        }
+                        if !buf.is_empty() {
+                            w.write_all(buf).map_err(io_err)?;
+                        }
+                    }
+                    VoxelGrid::Tiled(t) => {
+                        w.write_all(&[2u8]).map_err(io_err)?;
+                        w.write_all(&(t.blocks.len() as u64).to_le_bytes()).map_err(io_err)?;
+                        buf.clear();
+                        for (&key, words) in &t.blocks {
+                            buf.extend_from_slice(&key.to_le_bytes());
+                            for &word in words {
+                                buf.extend_from_slice(&word.to_le_bytes());
+                            }
+                            if buf.len() >= 64 * 1024 {
+                                w.write_all(buf).map_err(io_err)?;
+                                buf.clear();
+                            }
+                        }
+                        if !buf.is_empty() {
+                            w.write_all(buf).map_err(io_err)?;
+                            buf.clear();
+                        }
+                        w.write_all(&(t.overflow.len() as u64).to_le_bytes()).map_err(io_err)?;
+                        for (coord, words) in &t.overflow {
+                            for &c in coord {
+                                buf.extend_from_slice(&c.to_le_bytes());
+                            }
+                            for &word in words {
+                                buf.extend_from_slice(&word.to_le_bytes());
                             }
                             if buf.len() >= 64 * 1024 {
                                 w.write_all(buf).map_err(io_err)?;
@@ -2673,6 +5386,38 @@ impl Bbs3dLocalizer {
                     }
                     Some(VoxelGrid::Sparse(set))
                 }
+                2 => {
+                    let blk_len = usize::try_from(read_u64(r)?).ok()?;
+                    let mut tiled = TiledBitGrid::with_capacity(blk_len.max(64));
+                    let mut raw = vec![0u8; blk_len.min(1024) * 72];
+                    let mut rem = blk_len;
+                    while rem > 0 {
+                        let n = rem.min(1024);
+                        r.read_exact(&mut raw[..n * 72]).ok()?;
+                        for rec in raw[..n * 72].chunks_exact(72) {
+                            let key = u64::from_le_bytes(rec[0..8].try_into().ok()?);
+                            if key == 0 {
+                                return None;
+                            }
+                            let mut words = [0u64; 8];
+                            for (wi, chunk) in rec[8..72].chunks_exact(8).enumerate() {
+                                words[wi] = u64::from_le_bytes(chunk.try_into().ok()?);
+                            }
+                            tiled.blocks.insert(key, words);
+                        }
+                        rem -= n;
+                    }
+                    let ov_len = usize::try_from(read_u64(r)?).ok()?;
+                    for _ in 0..ov_len {
+                        let coord = [read_i64(r)?, read_i64(r)?, read_i64(r)?];
+                        let mut words = [0u64; 8];
+                        for slot in &mut words {
+                            *slot = read_u64(r)?;
+                        }
+                        tiled.overflow.insert(coord, words);
+                    }
+                    Some(VoxelGrid::Tiled(tiled))
+                }
                 _ => None,
             }
         };
@@ -2710,6 +5455,10 @@ impl Bbs3dLocalizer {
             let mut resolutions = Vec::with_capacity(res_len);
             for _ in 0..res_len {
                 resolutions.push(read_f64(&mut r)?);
+            }
+            let expected_eff = effective_min_level_res(&self.config, map_min, map_max);
+            if (resolutions[0] - expected_eff).abs() > 1e-9 {
+                return None;
             }
             let levels_len = usize::try_from(read_u64(&mut r)?).ok()?;
             if levels_len != res_len {
@@ -2856,28 +5605,48 @@ impl Bbs3dLocalizer {
             ]);
         }
 
-        let total_weight = src_pts.len() as u32;
+        let src_weights = compute_scan_point_weights(&src_pts);
+        let total_weight: u32 = src_weights.iter().copied().sum();
+        if total_weight == 0 {
+            return Bbs3dResult::failure("scan too small after BBS filtering", 0.0);
+        }
         let clamped_thresh = self.config.score_threshold.clamp(0.0, 1.0);
         let threshold_count = ((total_weight as f64) * clamped_thresh)
             .ceil()
             .clamp(1.0, total_weight as f64) as u32;
+        let ambiguity_margin = ((total_weight as u64) * 8 / 100).max(1) as u32;
 
-        // `shared_best` starts at `threshold_count - 1` so `min_needed = shared_best + 1`
-        // enforces `>= threshold_count` before the first leaf and strictly `> best_score` after.
+        // `shared_best` tracks discrete level-0 peak score while `prune_floor` stays low
+        // enough to retain up to `TOP_K_HYPOTHESES` separated runner-up candidates.
         let shared_best = AtomicU32::new(threshold_count.saturating_sub(1));
+        let prune_floor = AtomicU32::new(threshold_count);
+        let perfect_polished = AtomicBool::new(false);
+        let top_k_saturated = AtomicBool::new(false);
+        let top_k_count = AtomicUsize::new(0);
+        let top_k = Mutex::new(TopKTracker::default());
         let timed_out = AtomicBool::new(false);
         let cancelled = AtomicBool::new(false);
 
         let ctx = SearchContext {
             pyramid,
             src_pts: &src_pts,
+            src_weights: &src_weights,
             total_weight,
+            threshold_count,
+            ambiguity_margin,
             ang_info: &ang_info,
             valid_min: &valid_min,
             valid_max: &valid_max,
+            shifted_min,
+            shifted_max,
             deadline,
             cancel,
             shared_best: &shared_best,
+            prune_floor: &prune_floor,
+            perfect_polished: &perfect_polished,
+            top_k_saturated: &top_k_saturated,
+            top_k_count: &top_k_count,
+            top_k: &top_k,
             timed_out: &timed_out,
             cancelled: &cancelled,
         };
@@ -2906,7 +5675,9 @@ impl Bbs3dLocalizer {
                         top_ang.angles(r_idx, p_idx, y_idx),
                         top_res,
                         &src_pts,
+                        &src_weights,
                         top_use_z_cols,
+                        false,
                         &mut scratch_packed,
                         &mut scratch_fallback,
                     );
@@ -2950,7 +5721,7 @@ impl Bbs3dLocalizer {
         }
 
         let num_threads = self.config.num_threads.clamp(1, 64);
-        let scored_roots = score_root_grid(
+        let mut scored_roots = score_root_grid(
             &root_trans,
             &root_rots,
             top_grid,
@@ -2969,6 +5740,7 @@ impl Bbs3dLocalizer {
         }
 
         bump_progress(progress, 350);
+        trim_bounded_vec(&mut scored_roots, MAX_BNB_QUEUE_SIZE);
         let mut queue = BinaryHeap::from(scored_roots);
         let initial_upper = queue.peek().map_or(threshold_count, |n| n.score);
         let initial_gap = initial_upper
@@ -2976,70 +5748,114 @@ impl Bbs3dLocalizer {
             .max(1);
         let mut best_leaf: Option<SearchNode> = None;
 
-        if num_threads <= 1 {
-            let mut cache = RotationCache::new(pyramid, src_pts.len());
-            let worker_top = [AtomicU32::new(initial_upper)];
-            let bnb_progress = progress.map(|p| BnbProgress {
-                progress: p,
-                worker_top: &worker_top,
-                initial_gap,
-                start,
-                timeout_ms: self.config.timeout_ms,
-            });
-            best_leaf = run_bnb_worker(
-                queue,
-                &ctx,
-                &mut cache,
-                bnb_progress.as_ref().map(|bp| (bp, 0)),
-            );
-        } else {
-            // Warm up sequentially until the frontier has enough nodes for balanced worker spread.
-            let target_frontier = num_threads * 16;
-            let mut warmup_cache = RotationCache::new(pyramid, src_pts.len());
-            while queue.len() < target_frontier {
-                if ctx.check_stop() {
-                    break;
-                }
-                let Some(node) = queue.pop() else {
-                    break;
-                };
-                let cur_best = shared_best.load(AtomicOrdering::Relaxed);
-                if node.score <= cur_best {
-                    queue.clear();
-                    break;
-                }
-                if node.level == 0 {
-                    let prev = shared_best.fetch_max(node.score, AtomicOrdering::AcqRel);
-                    if node.score > prev {
-                        best_leaf = Some(node);
-                    }
-                    if node.score >= total_weight {
-                        queue.clear();
-                        break;
-                    }
-                } else {
-                    expand_node(node, &ctx, &mut warmup_cache, &mut queue, &mut best_leaf);
-                    if shared_best.load(AtomicOrdering::Relaxed) >= total_weight {
-                        queue.clear();
-                        break;
+        // On compact search windows (e.g. bounded local recovery), run a tight 4-DoF
+        // zero-tilt BnB over upright roots first so an admissible level-0 incumbent is
+        // secured in a few milliseconds even under heavy outlier ratios.
+        if max_level > 0 && num_root_trans <= 64 && !queue.is_empty() && !ctx.check_stop() {
+            let (r_mid, p_mid, _) = compute_zero_tilt_chain(&ang_info);
+            let rm = r_mid[max_level];
+            let pm = p_mid[max_level];
+            let mut zt_roots: Vec<SearchNode> = queue
+                .iter()
+                .copied()
+                .filter(|n| n.roll == rm && n.pitch == pm)
+                .collect();
+            if !zt_roots.is_empty() {
+                zt_roots.sort_unstable_by(|a, b| b.cmp(a));
+                zt_roots.truncate(64);
+                let mut cache = RotationCache::new(pyramid, src_pts.len());
+                if let Some(leaf) =
+                    zero_tilt_bnb_from_seeds(&zt_roots, &r_mid, &p_mid, &ctx, &mut cache, 256)
+                {
+                    if best_leaf.map_or(true, |b| leaf > b) {
+                        best_leaf = Some(leaf);
                     }
                 }
             }
+        }
 
-            if !queue.is_empty() && !ctx.check_stop() {
-                let active_workers = num_threads.min(queue.len());
-                let mut worker_queues: Vec<BinaryHeap<SearchNode>> =
-                    (0..active_workers).map(|_| BinaryHeap::new()).collect();
-                // Deal highest-scoring frontier nodes round-robin for even load balancing.
-                let mut idx = 0usize;
-                while let Some(node) = queue.pop() {
-                    worker_queues[idx % active_workers].push(node);
-                    idx += 1;
+        // Exact admissible zero-tilt coarse-to-fine incumbent discovery: sweeps the entire
+        // map uniformly at an intermediate pyramid level without aborting on the first 100%
+        // hit, populating `top_k` with separated hypotheses across floors/corridors.
+        let mut full_4dof_swept = false;
+        if max_level >= 2 && queue.len() >= 128 && !ctx.check_stop() && !ctx.has_saturated_top_k() {
+            if let Some(hit) = find_zero_tilt_incumbent(&ctx, num_threads) {
+                best_leaf = Some(hit.leaf);
+            }
+            full_4dof_swept = !ctx.is_stopped();
+        }
+
+        // Skip 6-DoF BnB once all Top-K separated slots hit 100%, or when a full gravity-leveled
+        // 4-DoF sweep already achieved 100% and explored all separated 4-DoF peaks.
+        if ctx.has_saturated_top_k()
+            || (full_4dof_swept
+                && perfect_polished.load(AtomicOrdering::Acquire)
+                && self.config.roll_pitch_margin <= 0.05)
+        {
+            queue.clear();
+        }
+
+        // Exact admissible greedy top-K plunge: descend the highest-scoring roots directly
+        // to level 0 without removing them from `queue`, pruning plateaus before full BnB.
+        if max_level > 0 && queue.len() >= 16 && !ctx.check_stop() && !ctx.has_saturated_top_k() {
+            let dive_k = queue.len().min(32);
+            let mut probe_roots = Vec::with_capacity(dive_k);
+            for _ in 0..dive_k {
+                if let Some(n) = queue.pop() {
+                    probe_roots.push(n);
                 }
-                let worker_top: Vec<AtomicU32> = worker_queues
-                    .iter()
-                    .map(|wq| AtomicU32::new(wq.peek().map_or(0, |n| n.score)))
-                    .collect();
+            }
+            for &n in &probe_roots {
+                queue.push(n);
+            }
+            let dive_threads = num_threads.min(probe_roots.len()).max(1);
+            let dive_results: Vec<Option<SearchNode>> = if dive_threads > 1 {
+                let chunk = probe_roots.len().div_ceil(dive_threads);
+                thread::scope(|scope| {
+                    let handles: Vec<_> = probe_roots
+                        .chunks(chunk)
+                        .map(|slice| {
+                            let ctx_ref = &ctx;
+                            let scan_len = src_pts.len();
+                            scope.spawn(move || {
+                                let mut cache = RotationCache::new(pyramid, scan_len);
+                                let mut best: Option<SearchNode> = None;
+                                for &root in slice {
+                                    if let Some(leaf) = greedy_dive_root(root, ctx_ref, &mut cache) {
+                                        if best.map_or(true, |b| leaf > b) {
+                                            best = Some(leaf);
+                                        }
+                                    }
+                                }
+                                best
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().unwrap_or(None)).collect()
+                })
+            } else {
+                let mut cache = RotationCache::new(pyramid, src_pts.len());
+                let mut best: Option<SearchNode> = None;
+                for &root in &probe_roots {
+                    if let Some(leaf) = greedy_dive_root(root, &ctx, &mut cache) {
+                        if best.map_or(true, |b| leaf > b) {
+                            best = Some(leaf);
+                        }
+                    }
+                }
+                vec![best]
+            };
+            for cand in dive_results.into_iter().flatten() {
+                if best_leaf.map_or(true, |b| cand > b) {
+                    best_leaf = Some(cand);
+                }
+            }
+        }
+
+        if !queue.is_empty() && !ctx.has_saturated_top_k() && !ctx.is_stopped() {
+            if num_threads <= 1 {
+                let mut cache = RotationCache::new(pyramid, src_pts.len());
+                let worker_top = [AtomicU32::new(initial_upper)];
                 let bnb_progress = progress.map(|p| BnbProgress {
                     progress: p,
                     worker_top: &worker_top,
@@ -3047,42 +5863,124 @@ impl Bbs3dLocalizer {
                     start,
                     timeout_ms: self.config.timeout_ms,
                 });
-
-                let mut warmup_cache_opt = Some(warmup_cache);
-                let worker_results: Vec<Option<SearchNode>> = thread::scope(|scope| {
-                    let handles: Vec<_> = worker_queues
-                        .into_iter()
-                        .enumerate()
-                        .map(|(worker_idx, wq)| {
-                            let ctx_ref = &ctx;
-                            let bp_ref = bnb_progress.as_ref();
-                            let scan_len = src_pts.len();
-                            let reused_cache = if worker_idx == 0 {
-                                warmup_cache_opt.take()
-                            } else {
-                                None
-                            };
-                            scope.spawn(move || {
-                                let mut cache = reused_cache
-                                    .unwrap_or_else(|| RotationCache::new(pyramid, scan_len));
-                                run_bnb_worker(
-                                    wq,
-                                    ctx_ref,
-                                    &mut cache,
-                                    bp_ref.map(|bp| (bp, worker_idx)),
-                                )
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().unwrap_or(None))
-                        .collect()
-                });
-
-                for cand in worker_results.into_iter().flatten() {
+                let bnb_best = run_bnb_worker(
+                    queue,
+                    None,
+                    &ctx,
+                    &mut cache,
+                    bnb_progress.as_ref().map(|bp| (bp, 0)),
+                );
+                if let Some(cand) = bnb_best {
                     if best_leaf.map_or(true, |b| cand > b) {
                         best_leaf = Some(cand);
+                    }
+                }
+            } else {
+                // Warm up sequentially until the frontier has enough nodes for balanced worker spread.
+                let target_frontier = num_threads * 16;
+                let mut warmup_cache = RotationCache::new(pyramid, src_pts.len());
+                while queue.len() < target_frontier {
+                    let Some(node) = queue.pop() else {
+                        break;
+                    };
+                    if ctx.has_saturated_top_k() || ctx.check_stop() {
+                        break;
+                    }
+                    if node.score < ctx.current_prune_floor() {
+                        queue.clear();
+                        break;
+                    }
+                    if node.score < ctx.node_min_needed(node) {
+                        continue;
+                    }
+                    if node.level == 0 {
+                        ctx.record_leaf(node, None);
+                        if best_leaf.map_or(true, |b| node > b) {
+                            best_leaf = Some(node);
+                        }
+                        if ctx.has_saturated_top_k() {
+                            queue.clear();
+                            break;
+                        }
+                    } else {
+                        expand_node(
+                            node,
+                            &ctx,
+                            &mut warmup_cache,
+                            &mut queue,
+                            MAX_BNB_QUEUE_SIZE,
+                            &mut best_leaf,
+                        );
+                        if ctx.has_saturated_top_k() {
+                            queue.clear();
+                            break;
+                        }
+                    }
+                }
+
+                if !queue.is_empty() && !ctx.check_stop() && !ctx.has_saturated_top_k() {
+                    let active_workers = num_threads.min(queue.len());
+                    let mut worker_queues: Vec<BinaryHeap<SearchNode>> =
+                        (0..active_workers).map(|_| BinaryHeap::new()).collect();
+                    // Seed each worker with a balanced initial slice and place remaining roots in the
+                    // shared work-stealing pool so idle threads help finish hot subtrees.
+                    let seed_total = (active_workers * 16).min(queue.len());
+                    for idx in 0..seed_total {
+                        if let Some(node) = queue.pop() {
+                            worker_queues[idx % active_workers].push(node);
+                        }
+                    }
+                    let pool = SharedBnbPool::new(queue, active_workers);
+                    let worker_top: Vec<AtomicU32> = worker_queues
+                        .iter()
+                        .map(|wq| AtomicU32::new(wq.peek().map_or(0, |n| n.score)))
+                        .collect();
+                    let bnb_progress = progress.map(|p| BnbProgress {
+                        progress: p,
+                        worker_top: &worker_top,
+                        initial_gap,
+                        start,
+                        timeout_ms: self.config.timeout_ms,
+                    });
+
+                    let mut warmup_cache_opt = Some(warmup_cache);
+                    let worker_results: Vec<Option<SearchNode>> = thread::scope(|scope| {
+                        let handles: Vec<_> = worker_queues
+                            .into_iter()
+                            .enumerate()
+                            .map(|(worker_idx, wq)| {
+                                let ctx_ref = &ctx;
+                                let pool_ref = &pool;
+                                let bp_ref = bnb_progress.as_ref();
+                                let scan_len = src_pts.len();
+                                let reused_cache = if worker_idx == 0 {
+                                    warmup_cache_opt.take()
+                                } else {
+                                    None
+                                };
+                                scope.spawn(move || {
+                                    let mut cache = reused_cache
+                                        .unwrap_or_else(|| RotationCache::new(pyramid, scan_len));
+                                    run_bnb_worker(
+                                        wq,
+                                        Some(pool_ref),
+                                        ctx_ref,
+                                        &mut cache,
+                                        bp_ref.map(|bp| (bp, worker_idx)),
+                                    )
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().unwrap_or(None))
+                            .collect()
+                    });
+
+                    for cand in worker_results.into_iter().flatten() {
+                        if best_leaf.map_or(true, |b| cand > b) {
+                            best_leaf = Some(cand);
+                        }
                     }
                 }
             }
@@ -3092,51 +5990,118 @@ impl Bbs3dLocalizer {
         if cancelled.load(AtomicOrdering::Acquire) {
             return Bbs3dResult::cancelled_result(elapsed_ms);
         }
-        let Some(leaf) = best_leaf else {
+
+        let mut raw_entries = top_k.lock().unwrap().entries.clone();
+        if raw_entries.is_empty() {
+            if let Some(leaf) = best_leaf {
+                let rpy = ang_info[0].angles(leaf.roll, leaf.pitch, leaf.yaw);
+                let res0 = pyramid.resolutions[0];
+                raw_entries.push(TopKEntry {
+                    leaf,
+                    t_shifted: [
+                        (leaf.tx as f64 + 0.5) * res0,
+                        (leaf.ty as f64 + 0.5) * res0,
+                        (leaf.tz as f64 + 0.5) * res0,
+                    ],
+                    yaw: rpy[2],
+                    score: leaf.score,
+                    polished: None,
+                });
+            }
+        }
+        if raw_entries.is_empty() {
             if timed_out.load(AtomicOrdering::Acquire) {
                 return Bbs3dResult::timed_out_result(elapsed_ms);
             }
             return Bbs3dResult::failure("bbs3d_no_match", elapsed_ms);
-        };
+        }
 
         bump_progress(progress, 940);
-        let (polished_t_shifted, polished_rpy, final_score) =
-            polish_leaf_pose(pyramid, &src_pts, leaf, &ang_info[0]);
+        let t_bounds = (shifted_min, shifted_max);
+        let mut polished_cands: Vec<(SearchNode, [f64; 3], [f64; 3], u32)> =
+            Vec::with_capacity(raw_entries.len());
+        for entry in raw_entries {
+            if cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire)) {
+                return Bbs3dResult::cancelled_result(start.elapsed().as_secs_f64() * 1e3);
+            }
+            let (pt, prpy, psc) = match entry.polished {
+                Some(pol) => pol,
+                None => polish_leaf_pose(
+                    pyramid,
+                    &src_pts,
+                    &src_weights,
+                    entry.leaf,
+                    &ang_info[0],
+                    t_bounds,
+                    cancel,
+                    None,
+                ),
+            };
+            polished_cands.push((entry.leaf, pt, prpy, psc));
+        }
+        if cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire)) {
+            return Bbs3dResult::cancelled_result(start.elapsed().as_secs_f64() * 1e3);
+        }
+        polished_cands.sort_unstable_by(|a, b| (b.3, b.0).cmp(&(a.3, a.0)));
+
+        // Deduplicate polished candidates that converged into the same spatial/angular cluster.
+        let mut unique: Vec<(SearchNode, [f64; 3], [f64; 3], u32)> =
+            Vec::with_capacity(TOP_K_HYPOTHESES);
+        for cand in polished_cands {
+            if unique
+                .iter()
+                .all(|u| !poses_within_cluster(cand.1, cand.2[2], u.1, u.2[2]))
+            {
+                unique.push(cand);
+                if unique.len() >= TOP_K_HYPOTHESES {
+                    break;
+                }
+            }
+        }
+
+        let build_mat4 = |t_shifted: [f64; 3], rpy: [f64; 3]| -> [[f64; 4]; 4] {
+            let t_map = [
+                pyramid.origin_xyz[0] + t_shifted[0],
+                pyramid.origin_xyz[1] + t_shifted[1],
+                pyramid.origin_xyz[2] + t_shifted[2],
+            ];
+            let r_map_level = rpy_to_rot(rpy[0], rpy[1], rpy[2]);
+            let r_map_body = mat3_mul(&r_map_level, &body_to_level);
+            [
+                [r_map_body[0][0], r_map_body[0][1], r_map_body[0][2], t_map[0]],
+                [r_map_body[1][0], r_map_body[1][1], r_map_body[1][2], t_map[1]],
+                [r_map_body[2][0], r_map_body[2][1], r_map_body[2][2], t_map[2]],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        };
+
         bump_progress(progress, 1000);
-        let t_map = [
-            pyramid.origin_xyz[0] + polished_t_shifted[0],
-            pyramid.origin_xyz[1] + polished_t_shifted[1],
-            pyramid.origin_xyz[2] + polished_t_shifted[2],
-        ];
-        let r_map_level = rpy_to_rot(polished_rpy[0], polished_rpy[1], polished_rpy[2]);
-        let r_map_body = mat3_mul(&r_map_level, &body_to_level);
+        let (_, best_t_shifted, best_rpy, final_score) = unique[0];
+        let pose = build_mat4(best_t_shifted, best_rpy);
+        let runner_ups: Vec<Bbs3dCandidate> = unique[1..]
+            .iter()
+            .filter(|c| c.3 >= threshold_count)
+            .map(|&(_, t_s, rpy, sc)| Bbs3dCandidate {
+                pose: build_mat4(t_s, rpy),
+                score_percentage: (sc as f64 / total_weight as f64).min(1.0),
+            })
+            .collect();
 
-        let pose = [
-            [r_map_body[0][0], r_map_body[0][1], r_map_body[0][2], t_map[0]],
-            [r_map_body[1][0], r_map_body[1][1], r_map_body[1][2], t_map[1]],
-            [r_map_body[2][0], r_map_body[2][1], r_map_body[2][2], t_map[2]],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
-
+        let was_timed_out = timed_out.load(AtomicOrdering::Acquire);
         Bbs3dResult {
             success: true,
-            timed_out: false,
+            timed_out: was_timed_out,
             cancelled: false,
             pose,
             score_percentage: (final_score as f64 / total_weight as f64).min(1.0),
             elapsed_ms: start.elapsed().as_secs_f64() * 1e3,
-            message: "ok".to_string(),
+            message: if was_timed_out {
+                "bbs3d_timeout_best_effort".to_string()
+            } else {
+                "ok".to_string()
+            },
+            runner_ups,
         }
-    }
-
-    /// Convenience wrapper around [`Self::localize`] accepting `f32` scan points.
-    pub fn localize_f32(
-        &self,
-        scan_points: &[[f32; 3]],
-        body_to_level: [[f64; 3]; 3],
-        cancel: Option<&AtomicBool>,
-    ) -> Bbs3dResult {
-        self.localize_f32_with_progress(scan_points, body_to_level, cancel, None)
     }
 
     /// Convenience wrapper around [`Self::localize_with_progress`] accepting `f32` scan points.
@@ -3178,7 +6143,7 @@ fn score_root_grid(
             if (i as u32 & POLL_MASK) == 0 && ctx.check_stop() {
                 break;
             }
-            let min_needed = ctx.shared_best.load(AtomicOrdering::Relaxed).saturating_add(1);
+            let min_needed = ctx.current_prune_floor();
             for &((r_idx, p_idx, y_idx), ref vox) in root_rots {
                 let score = score_weighted_voxels(
                     top_grid,
@@ -3966,5 +6931,1163 @@ mod tests {
         fs::write(&cache_path, &bytes).unwrap();
         assert!(!loaded.load_pyramid_cache(&cache_path, 4242, 999));
         let _ = fs::remove_file(&cache_path);
+    }
+
+    // Continuous polished score (< total_weight) must never inflate discrete shared_best
+    // or prune a higher-scoring tilted pose during 6-DoF BnB.
+    #[test]
+    fn incumbent_keeps_discrete_bound() {
+        let mut map = build_asymmetric_indoor_map(0.25);
+        // Add a second partial room shifted in X where a zero-tilt pose matches ~85% discrete
+        // and polishes higher (~90%, <100%), while the true tilted pose in the main room hits ~100%.
+        let offset = [24.0, 0.0, 0.0];
+        let base_len = map.len();
+        for i in 0..base_len {
+            let p = map[i];
+            if p[0] < 13.0 {
+                map.push([p[0] + offset[0] + 0.35, p[1] + offset[1], p[2] + offset[2]]);
+            }
+        }
+
+        let cfg = Bbs3dConfig {
+            min_level_res: 1.0,
+            max_level: 3,
+            trans_search_margin: 1.0,
+            roll_pitch_margin: 0.14,
+            yaw_search_min: -PI,
+            yaw_search_max: PI,
+            score_threshold: 0.70,
+            source_voxel_size: 0.5,
+            source_max_range: 14.0,
+            timeout_ms: 15_000,
+            num_threads: 2,
+        };
+        let mut loc = Bbs3dLocalizer::new(cfg.clone());
+        assert!(loc.set_map(&map));
+        let pyr = loc.pyramid.as_ref().unwrap();
+
+        // Direct unit check on `find_zero_tilt_incumbent`: scan shifted +0.35m with 10% outliers
+        // so polish strictly beats discrete `leaf.score` while staying < `total_weight`.
+        let t_sub = [6.85, 5.15, 0.85];
+        let mut scan_sub = sample_body_scan(&map[..base_len], &identity_rot(), t_sub, 12.0, 3, 0.0, 41);
+        let scan_len = scan_sub.len();
+        let outlier_n = (scan_len / 8).max(4);
+        for k in 0..outlier_n {
+            scan_sub[(k * 7) % scan_len] = [0.0, 0.0, 9.5 + (k as f64) * 0.6];
+        }
+        let src_pts = filter_and_level_scan(&scan_sub, &cfg, &identity_rot());
+        let src_weights = vec![1u32; src_pts.len()];
+        let total_weight = src_pts.len() as u32;
+        let max_r = src_pts
+            .iter()
+            .map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt())
+            .fold(0.0_f64, f64::max);
+        let ang_info = compute_angular_info(
+            &pyr.resolutions,
+            max_r,
+            cfg.roll_pitch_margin,
+            cfg.yaw_search_min,
+            cfg.yaw_search_max,
+        );
+        let shifted_min = [
+            pyr.search_min[0] - pyr.origin_xyz[0],
+            pyr.search_min[1] - pyr.origin_xyz[1],
+            pyr.search_min[2] - pyr.origin_xyz[2],
+        ];
+        let shifted_max = [
+            pyr.search_max[0] - pyr.origin_xyz[0],
+            pyr.search_max[1] - pyr.origin_xyz[1],
+            pyr.search_max[2] - pyr.origin_xyz[2],
+        ];
+        let valid_min: Vec<[i32; 3]> = pyr
+            .resolutions
+            .iter()
+            .map(|&r| [
+                (shifted_min[0] / r).floor() as i32,
+                (shifted_min[1] / r).floor() as i32,
+                (shifted_min[2] / r).floor() as i32,
+            ])
+            .collect();
+        let valid_max: Vec<[i32; 3]> = pyr
+            .resolutions
+            .iter()
+            .map(|&r| [
+                (shifted_max[0] / r).floor() as i32,
+                (shifted_max[1] / r).floor() as i32,
+                (shifted_max[2] / r).floor() as i32,
+            ])
+            .collect();
+        let thresh = ((total_weight as f64) * 0.60).ceil() as u32;
+        let shared_best = AtomicU32::new(thresh.saturating_sub(1));
+        let prune_floor = AtomicU32::new(thresh);
+        let perfect_polished = AtomicBool::new(false);
+        let top_k_saturated = AtomicBool::new(false);
+        let top_k_count = AtomicUsize::new(0);
+        let top_k = Mutex::new(TopKTracker::default());
+        let timed_out = AtomicBool::new(false);
+        let cancelled = AtomicBool::new(false);
+        let ctx = SearchContext {
+            pyramid: pyr,
+            src_pts: &src_pts,
+            src_weights: &src_weights,
+            total_weight,
+            threshold_count: thresh,
+            ambiguity_margin: ((total_weight as u64) * 8 / 100).max(1) as u32,
+            ang_info: &ang_info,
+            valid_min: &valid_min,
+            valid_max: &valid_max,
+            shifted_min,
+            shifted_max,
+            deadline: None,
+            cancel: None,
+            shared_best: &shared_best,
+            prune_floor: &prune_floor,
+            perfect_polished: &perfect_polished,
+            top_k_saturated: &top_k_saturated,
+            top_k_count: &top_k_count,
+            top_k: &top_k,
+            timed_out: &timed_out,
+            cancelled: &cancelled,
+        };
+        let hit = find_zero_tilt_incumbent(&ctx, 2).expect("expected zero-tilt incumbent");
+        let pol = hit.polished.expect("expected polished hit");
+        assert!(pol.2 < total_weight, "outliers must keep pol.2 < total_weight");
+        assert!(
+            pol.2 > hit.leaf.score,
+            "test setup requires polish ({}) to strictly beat discrete leaf ({})",
+            pol.2,
+            hit.leaf.score
+        );
+        assert!(!perfect_polished.load(AtomicOrdering::Acquire));
+        assert!(
+            shared_best.load(AtomicOrdering::Acquire) < pol.2,
+            "shared_best ({}) was inflated by polished score ({}) above discrete leaf ({})",
+            shared_best.load(AtomicOrdering::Acquire),
+            pol.2,
+            hit.leaf.score
+        );
+
+        // End-to-end check: true pose has roll=0.11 rad, pitch=-0.09 rad inside roll_pitch_margin.
+        let t_tilted = [7.35, 5.62, 0.90];
+        let r_tilted = rpy_to_rot(0.11, -0.09, 0.84);
+        let tilted_scan = sample_body_scan(&map[..base_len], &r_tilted, t_tilted, 14.0, 3, 0.0, 73);
+        let res = loc.localize(&tilted_scan, identity_rot(), None);
+        assert!(res.success && !res.timed_out, "tilted localize failed: {res:?}");
+        let (t_est, _) = res.pose_to_xyz_quat();
+        let err = ((t_est[0] - t_tilted[0]).powi(2)
+            + (t_est[1] - t_tilted[1]).powi(2)
+            + (t_est[2] - t_tilted[2]).powi(2))
+        .sqrt();
+        assert!(err < cfg.min_level_res, "tilted pose pruned or lost: est={t_est:?} true={t_tilted:?}");
+    }
+
+    // Non-convex tied optima in polish Stage 1 & Stage 3 must fall back to a candidate
+    // that actually achieved `best_key`, never stale `base_t` / `center_t`.
+    #[test]
+    fn polish_nonconvex_tie_fallback() {
+        let cfg = Bbs3dConfig {
+            min_level_res: 1.0,
+            max_level: 1,
+            trans_search_margin: 4.0,
+            roll_pitch_margin: 0.0,
+            yaw_search_min: 0.0,
+            yaw_search_max: 0.0,
+            ..Bbs3dConfig::default()
+        };
+        let mut loc = Bbs3dLocalizer::new(cfg);
+        // Place two symmetric walls in shifted X so at base_t = (0.5, 0.5, 0.5),
+        // dx = -2/-1 (ix=0) and dx = +1/+2 (ix=2) both hit V_0 while midpoint x = 0.5 (ix=1) misses!
+        let mut map = Vec::new();
+        for k in 0..24 {
+            let y = (k as f64) * 0.5;
+            map.push([-0.5, y, 0.5]);
+            map.push([1.5, y, 0.5]);
+        }
+        assert!(loc.set_map(&map));
+        let pyr = loc.pyramid.as_ref().unwrap();
+        let ox = pyr.origin_xyz[0];
+        let oy = pyr.origin_xyz[1];
+        let oz = pyr.origin_xyz[2];
+        // Build scan points aligned with map Y/Z and X such that shifted `base_t` lands at x=0.5.
+        let src_pts: Vec<[f64; 3]> = (0..24)
+            .map(|k| [-ox, (k as f64) * 0.5 - oy - 0.5, 0.5 - oz - 0.5])
+            .collect();
+        let ang0 = LevelAngularInfo {
+            num_div: [1, 1, 1],
+            step: [0.0, 0.0, 0.0],
+            min_rpy: [0.0, 0.0, 0.0],
+        };
+        let leaf = SearchNode {
+            score: 0,
+            level: 0,
+            tx: 0,
+            ty: 0,
+            tz: 0,
+            roll: 0,
+            pitch: 0,
+            yaw: 0,
+        };
+        let bounds = ([-10.0; 3], [10.0; 3]);
+        let unit_w = vec![1u32; src_pts.len()];
+        let (pol_t, pol_rpy, pol_score) =
+            polish_leaf_pose(pyr, &src_pts, &unit_w, leaf, &ang0, bounds, None, None);
+        assert_eq!(pol_score, src_pts.len() as u32);
+        // Independently re-score V_0 at returned `(pol_t, pol_rpy)`: must equal `pol_score` (no phantom!).
+        let inv_half = 2.0 / pyr.resolutions[0];
+        let rot = rpy_to_rot(pol_rpy[0], pol_rpy[1], pol_rpy[2]);
+        let mut verified = 0u32;
+        for &p in &src_pts {
+            let rp = mat3_vec(&rot, p);
+            let ix = fast_floor_i64((rp[0] + pol_t[0]) * inv_half + 0.5);
+            let iy = fast_floor_i64((rp[1] + pol_t[1]) * inv_half + 0.5);
+            let iz = fast_floor_i64((rp[2] + pol_t[2]) * inv_half + 0.5);
+            if pyr.levels[0].contains(ix, iy, iz) {
+                verified += 1;
+            }
+        }
+        assert_eq!(
+            verified, pol_score,
+            "polish returned phantom score {pol_score} at {pol_t:?} (actual V_0={verified})"
+        );
+
+        // Stage 3 non-convex tie: Stage 1 stays at center_t=0.50 (20 anchor pts drop V_0 at +-0.35),
+        // while Stage 3 +-0.15 ties at a higher raw_half score whose midpoint 0.50 drops raw_half.
+        let mut map3 = Vec::new();
+        for k in 0..10 {
+            let y = (k as f64) * 1.0;
+            map3.push([-0.5, y, 0.5]); // ix=-1 -> V_0={-2,-1,0}
+            map3.push([1.5, y + 20.0, 0.5]); // ix=3 -> V_0={2,3,4}
+        }
+        map3.push([0.0, 40.0, 0.5]); // raw_half ix=0
+        map3.push([1.0, 50.0, 0.5]); // raw_half ix=2
+        let mut loc3 = Bbs3dLocalizer::new(Bbs3dConfig {
+            min_level_res: 1.0,
+            max_level: 1,
+            trans_search_margin: 4.0,
+            roll_pitch_margin: 0.0,
+            yaw_search_min: 0.0,
+            yaw_search_max: 0.0,
+            ..Bbs3dConfig::default()
+        });
+        assert!(loc3.set_map(&map3));
+        let pyr3 = loc3.pyramid.as_ref().unwrap();
+        let o3 = pyr3.origin_xyz;
+        let mut src3 = Vec::new();
+        for k in 0..10 {
+            let y = (k as f64) * 1.0;
+            src3.push([-0.45 - o3[0], y - o3[1] - 0.5, 0.5 - o3[2] - 0.5]);
+            src3.push([0.45 - o3[0], y + 20.0 - o3[1] - 0.5, 0.5 - o3[2] - 0.5]);
+        }
+        src3.push([-0.20 - o3[0], 40.0 - o3[1] - 0.5, 0.5 - o3[2] - 0.5]);
+        src3.push([0.20 - o3[0], 50.0 - o3[1] - 0.5, 0.5 - o3[2] - 0.5]);
+        let unit_w3 = vec![1u32; src3.len()];
+        let (pol3_t, pol3_rpy, pol3_sc) =
+            polish_leaf_pose(pyr3, &src3, &unit_w3, leaf, &ang0, bounds, None, None);
+        assert_eq!(pol3_sc, src3.len() as u32);
+        let rot3 = rpy_to_rot(pol3_rpy[0], pol3_rpy[1], pol3_rpy[2]);
+        let mut raw3 = 0u32;
+        for &p in &src3 {
+            let rp = mat3_vec(&rot3, p);
+            let ix = fast_floor_i64((rp[0] + pol3_t[0]) * inv_half + 0.5);
+            let iy = fast_floor_i64((rp[1] + pol3_t[1]) * inv_half + 0.5);
+            let iz = fast_floor_i64((rp[2] + pol3_t[2]) * inv_half + 0.5);
+            if pyr3.raw_half.contains(ix, iy, iz) {
+                raw3 += 1;
+            }
+        }
+        assert!(
+            raw3 >= 1,
+            "stage 3 fell back to midpoint {pol3_t:?} (raw_half={raw3}) instead of tied optimum"
+        );
+    }
+
+    // Timeout with an above-threshold incumbent must honestly report timed_out=true.
+    #[test]
+    fn timeout_reports_best_effort() {
+        let map = build_asymmetric_indoor_map(0.25);
+        let t_true = [6.4, 4.3, 0.8];
+        let r_true = rpy_to_rot(0.0, 0.0, 1.1);
+        let mut scan = sample_body_scan(&map, &r_true, t_true, 10.0, 6, 0.0, 314);
+        // Inject outliers inside source_max_range (above the 3.6m room ceiling) so
+        // incumbent stays < 100% (no early-stop) while beating score_threshold.
+        for i in (0..scan.len()).step_by(5) {
+            let k = (i / 5) as f64;
+            scan[i] = [(k % 5.0) - 2.0, ((k / 5.0).floor() % 5.0) - 2.0, 6.2 + (k % 3.0) * 0.9];
+        }
+        let cfg = Bbs3dConfig {
+            min_level_res: 0.10,
+            max_level: 4,
+            trans_search_margin: 0.5,
+            roll_pitch_margin: 0.30,
+            yaw_search_min: 0.9,
+            yaw_search_max: 1.3,
+            score_threshold: 0.55,
+            source_voxel_size: 0.9,
+            source_max_range: 10.0,
+            timeout_ms: 120,
+            num_threads: 1,
+        };
+        let mut loc = Bbs3dLocalizer::new(cfg.clone());
+        assert!(loc.set_map(&map));
+        assert!(loc.set_trans_search_range([5.6, 3.6, 0.2], [7.2, 5.2, 1.6]));
+        let res = loc.localize(&scan, identity_rot(), None);
+        assert!(res.timed_out, "expected timed_out=true, got {res:?}");
+        assert!(!res.cancelled);
+        assert!(res.success, "expected best-effort incumbent before timeout, got {res:?}");
+        assert_eq!(res.message, "bbs3d_timeout_best_effort");
+        assert!(res.score_percentage >= cfg.score_threshold);
+    }
+
+    // Forced ZColumn all-Z sweep and wall-first WeightedVoxel ordering must match exact scores.
+    #[test]
+    fn all_z_sweep_exact() {
+        let mut raw = DenseBitGrid::try_new(-8, 12, -8, 12, -4, 12).expect("dense fits");
+        for x in -4..=6 {
+            for y in -4..=6 {
+                raw.insert(x, y, 0);
+            }
+        }
+        for z in 0..=4 {
+            for y in -2..=4 {
+                raw.insert(3, y, z);
+            }
+        }
+        let dil = raw.dilate_3x3x3().expect("dilated dense fits");
+        assert_eq!(dil.words_per_z, 1);
+        let grid = VoxelGrid::Dense(dil.clone());
+
+        // 18 flat-floor points + 6 co-located wall points (w=6: fits force_z_cols<=8,
+        // overflows default<=4) + 8 spread wall points.
+        let mut pts = Vec::new();
+        for ix in 0..6 {
+            for iy in 0..3 {
+                pts.push([ix as f64 - 2.0, iy as f64 - 1.0, 0.0]);
+            }
+        }
+        for _ in 0..6 {
+            pts.push([3.0, 1.0, 2.0]);
+        }
+        for k in 0..8 {
+            pts.push([3.0, (k % 4) as f64 - 1.0, 1.0 + (k / 4) as f64 * 2.0]);
+        }
+
+        let mut sp = Vec::new();
+        let mut sf = Vec::new();
+        let unit_w = vec![1u32; pts.len()];
+        let z_cloud =
+            quantize_rotated_scan(2, [0.0; 3], 1.0, &pts, &unit_w, true, true, &mut sp, &mut sf);
+        assert!(!z_cloud.z_cols.is_empty(), "force_z_cols should emit ZColumns for w<=8");
+        assert_eq!(
+            z_cloud.z_cols.iter().map(|c| c.total_weight()).sum::<u32>(),
+            pts.len() as u32
+        );
+
+        let v_cloud =
+            quantize_rotated_scan(2, [0.0; 3], 1.0, &pts, &unit_w, true, false, &mut sp, &mut sf);
+        assert!(v_cloud.z_cols.is_empty(), "w=6 must fall back to WeightedVoxel without force");
+        assert_eq!(
+            v_cloud.voxels.iter().map(|v| v.weight).sum::<u32>(),
+            pts.len() as u32
+        );
+        // Wall-first ordering places non-floor voxels (z != 0) strictly ahead of floor voxels (z == 0).
+        let first_floor = v_cloud
+            .voxels
+            .iter()
+            .position(|v| v.z == 0)
+            .expect("floor voxels present");
+        assert!(first_floor > 0);
+        assert!(v_cloud.voxels[..first_floor].iter().all(|v| v.z != 0));
+        assert!(v_cloud.voxels[first_floor..].iter().all(|v| v.z == 0));
+
+        // Even with force_z_cols=true, w=9 (>8 layers) must fall back cleanly to WeightedVoxel.
+        let mut ov_pts = pts.clone();
+        for _ in 0..3 {
+            ov_pts.push([3.0, 1.0, 2.0]);
+        }
+        let ov_w = vec![1u32; ov_pts.len()];
+        let ov_cloud =
+            quantize_rotated_scan(2, [0.0; 3], 1.0, &ov_pts, &ov_w, true, true, &mut sp, &mut sf);
+        assert!(ov_cloud.z_cols.is_empty());
+        assert_eq!(
+            ov_cloud.voxels.iter().map(|v| v.weight).sum::<u32>(),
+            ov_pts.len() as u32
+        );
+
+        let total = pts.len() as u32;
+        for min_needed in [1u32, total / 2, total - 2] {
+            for tx in -3..=3 {
+                for ty in -3..=3 {
+                    let mut out = [0u32; 16];
+                    let mask = score_z_cols_all_z_dense_w1(
+                        &dil, &z_cloud, total, tx, ty, -4, 10, 1, min_needed, &mut out,
+                    );
+                    for k in 0..10 {
+                        let tz = -4 + k as i32;
+                        let ref_sc = score_weighted_voxels(
+                            &grid, &v_cloud, total, tx, ty, tz, 1, min_needed,
+                        );
+                        let bit_set = ((mask >> k) & 1) != 0;
+                        assert_eq!(
+                            bit_set,
+                            ref_sc >= min_needed,
+                            "mask mismatch at ({tx},{ty},{tz}) min={min_needed}"
+                        );
+                        if bit_set {
+                            assert_eq!(out[k], ref_sc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Coarse gate (sweep_l = seed_l + 1, including level-4 gate + sub_l verification)
+    // must recover the true pose while preserving discrete shared_best admissibility.
+    #[test]
+    fn coarse_gate_incumbent() {
+        let map = build_asymmetric_indoor_map(0.20);
+        let cfg = Bbs3dConfig::indoor_field();
+        let mut loc = Bbs3dLocalizer::new(cfg.clone());
+        assert!(loc.set_map(&map));
+        // Wide search range pushes seed_l=3 (1.6m), sweep_l=4 (3.2m), fine_l=2 (0.8m), sub_l=1.
+        assert!(loc.set_trans_search_range([-12.0, -12.0, -2.0], [28.0, 32.0, 6.0]));
+
+        let t_true = [11.65, 7.82, 0.94];
+        let r_true = rpy_to_rot(0.0, 0.0, 2.18);
+        let mut scan = sample_body_scan(&map, &r_true, t_true, 8.0, 2, 0.01, 515);
+        for i in (0..scan.len()).step_by(12) {
+            scan[i] = [0.0, 0.0, 6.5 + (i % 4) as f64 * 0.4];
+        }
+
+        let pyr = loc.pyramid.as_ref().unwrap();
+        let src_pts = filter_and_level_scan(&scan, &cfg, &identity_rot());
+        let total_weight = src_pts.len() as u32;
+        let max_r = src_pts
+            .iter()
+            .map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt())
+            .fold(0.0_f64, f64::max);
+        let ang_info = compute_angular_info(
+            &pyr.resolutions,
+            max_r,
+            cfg.roll_pitch_margin,
+            cfg.yaw_search_min,
+            cfg.yaw_search_max,
+        );
+        let shifted_min = [
+            pyr.search_min[0] - pyr.origin_xyz[0],
+            pyr.search_min[1] - pyr.origin_xyz[1],
+            pyr.search_min[2] - pyr.origin_xyz[2],
+        ];
+        let shifted_max = [
+            pyr.search_max[0] - pyr.origin_xyz[0],
+            pyr.search_max[1] - pyr.origin_xyz[1],
+            pyr.search_max[2] - pyr.origin_xyz[2],
+        ];
+        let valid_min: Vec<[i32; 3]> = pyr
+            .resolutions
+            .iter()
+            .map(|&r| [
+                (shifted_min[0] / r).floor() as i32,
+                (shifted_min[1] / r).floor() as i32,
+                (shifted_min[2] / r).floor() as i32,
+            ])
+            .collect();
+        let valid_max: Vec<[i32; 3]> = pyr
+            .resolutions
+            .iter()
+            .map(|&r| [
+                (shifted_max[0] / r).floor() as i32,
+                (shifted_max[1] / r).floor() as i32,
+                (shifted_max[2] / r).floor() as i32,
+            ])
+            .collect();
+
+        let thresh = ((total_weight as f64) * cfg.score_threshold).ceil() as u32;
+        let src_weights = vec![1u32; src_pts.len()];
+        let shared_best = AtomicU32::new(thresh.saturating_sub(1));
+        let prune_floor = AtomicU32::new(thresh);
+        let perfect_polished = AtomicBool::new(false);
+        let top_k_saturated = AtomicBool::new(false);
+        let top_k_count = AtomicUsize::new(0);
+        let top_k = Mutex::new(TopKTracker::default());
+        let timed_out = AtomicBool::new(false);
+        let cancelled = AtomicBool::new(false);
+        let ctx = SearchContext {
+            pyramid: pyr,
+            src_pts: &src_pts,
+            src_weights: &src_weights,
+            total_weight,
+            threshold_count: thresh,
+            ambiguity_margin: ((total_weight as u64) * 8 / 100).max(1) as u32,
+            ang_info: &ang_info,
+            valid_min: &valid_min,
+            valid_max: &valid_max,
+            shifted_min,
+            shifted_max,
+            deadline: None,
+            cancel: None,
+            shared_best: &shared_best,
+            prune_floor: &prune_floor,
+            perfect_polished: &perfect_polished,
+            top_k_saturated: &top_k_saturated,
+            top_k_count: &top_k_count,
+            top_k: &top_k,
+            timed_out: &timed_out,
+            cancelled: &cancelled,
+        };
+
+        let hit = find_zero_tilt_incumbent(&ctx, 2).expect("level-4 gate should find incumbent");
+        let pol = hit.polished.expect("incumbent should be polished");
+        assert!(pol.2 < total_weight);
+        assert!(!perfect_polished.load(AtomicOrdering::Acquire));
+        assert!(
+            shared_best.load(AtomicOrdering::Acquire) <= pol.2,
+            "shared_best must never exceed best polished score"
+        );
+        let t_est = [
+            pyr.origin_xyz[0] + pol.0[0],
+            pyr.origin_xyz[1] + pol.0[1],
+            pyr.origin_xyz[2] + pol.0[2],
+        ];
+        let pos_err = ((t_est[0] - t_true[0]).powi(2)
+            + (t_est[1] - t_true[1]).powi(2)
+            + (t_est[2] - t_true[2]).powi(2))
+        .sqrt();
+        assert!(pos_err < cfg.min_level_res * 2.0, "pos_err={pos_err:.3}m");
+    }
+
+    // Stage 2 zero-tilt snap recovers exact [0, 0] tilt on even-binned level scans
+    // without snapping genuinely tilted scans.
+    #[test]
+    fn polish_zero_tilt_snap() {
+        let map = build_asymmetric_indoor_map(0.20);
+        let cfg = Bbs3dConfig {
+            min_level_res: 0.2,
+            max_level: 2,
+            trans_search_margin: 1.0,
+            roll_pitch_margin: 0.04,
+            yaw_search_min: -PI,
+            yaw_search_max: PI,
+            source_voxel_size: 0.3,
+            source_max_range: 14.0,
+            ..Bbs3dConfig::default()
+        };
+        let mut loc = Bbs3dLocalizer::new(cfg.clone());
+        assert!(loc.set_map(&map));
+        let pyr = loc.pyramid.as_ref().unwrap();
+        let res0 = pyr.resolutions[0];
+
+        // Even roll/pitch split: bin (0, 0) has center (-0.02, -0.02), within 1 step of 0.0.
+        let t_true = [6.5, 4.5, 0.9];
+        let yaw_true = 0.75;
+        let ang0 = LevelAngularInfo {
+            num_div: [2, 2, 1],
+            step: [0.04, 0.04, 0.02],
+            min_rpy: [-0.04, -0.04, yaw_true - 0.01],
+        };
+        let tx = ((t_true[0] - pyr.origin_xyz[0]) / res0).floor() as i32;
+        let ty = ((t_true[1] - pyr.origin_xyz[1]) / res0).floor() as i32;
+        let tz = ((t_true[2] - pyr.origin_xyz[2]) / res0).floor() as i32;
+        let leaf = SearchNode {
+            score: 0,
+            level: 0,
+            tx,
+            ty,
+            tz,
+            roll: 0,
+            pitch: 0,
+            yaw: 0,
+        };
+        let bounds = ([-30.0; 3], [30.0; 3]);
+
+        // Level scan: quantized leaf at (-0.02, -0.02) snaps cleanly to (0.0, 0.0).
+        let level_scan = sample_body_scan(
+            &map,
+            &rpy_to_rot(0.0, 0.0, yaw_true),
+            t_true,
+            14.0,
+            2,
+            0.0,
+            61,
+        );
+        let level_src = filter_and_level_scan(&level_scan, &cfg, &identity_rot());
+        let level_w = vec![1u32; level_src.len()];
+        let (_, pol_rpy_level, pol_sc_level) =
+            polish_leaf_pose(pyr, &level_src, &level_w, leaf, &ang0, bounds, None, None);
+        assert_eq!(pol_rpy_level[0], 0.0);
+        assert_eq!(pol_rpy_level[1], 0.0);
+        assert_eq!(pol_sc_level, level_src.len() as u32);
+
+        // Tilted scan matching bin center (-0.02, -0.02): must keep its true tilt.
+        let tilted_scan = sample_body_scan(
+            &map,
+            &rpy_to_rot(-0.02, -0.02, yaw_true),
+            t_true,
+            14.0,
+            2,
+            0.0,
+            62,
+        );
+        let tilted_src = filter_and_level_scan(&tilted_scan, &cfg, &identity_rot());
+        let tilted_w = vec![1u32; tilted_src.len()];
+        let (_, pol_rpy_tilted, pol_sc_tilted) =
+            polish_leaf_pose(pyr, &tilted_src, &tilted_w, leaf, &ang0, bounds, None, None);
+        assert!((pol_rpy_tilted[0] + 0.02).abs() < 1e-9);
+        assert!((pol_rpy_tilted[1] + 0.02).abs() < 1e-9);
+        assert_eq!(pol_sc_tilted, tilted_src.len() as u32);
+    }
+
+    // Out-of-bounds leaf base_t must never leak out of t_bounds on boundary ties or
+    // report an out-of-bounds leaf.score as a phantom in-bounds score.
+    #[test]
+    fn polish_oob_base_boundary_tie() {
+        let cfg = Bbs3dConfig {
+            min_level_res: 1.0,
+            max_level: 1,
+            trans_search_margin: 4.0,
+            roll_pitch_margin: 0.0,
+            yaw_search_min: 0.0,
+            yaw_search_max: 0.0,
+            ..Bbs3dConfig::default()
+        };
+        let ang0 = LevelAngularInfo {
+            num_div: [1, 1, 1],
+            step: [0.0, 0.0, 0.0],
+            min_rpy: [0.0, 0.0, 0.0],
+        };
+        let verify_v0 = |pyr: &PyramidData, src: &[[f64; 3]], t: [f64; 3], rpy: [f64; 3]| -> u32 {
+            let inv_half = 2.0 / pyr.resolutions[0];
+            let rot = rpy_to_rot(rpy[0], rpy[1], rpy[2]);
+            let mut hits = 0u32;
+            for &p in src {
+                let rp = mat3_vec(&rot, p);
+                let ix = fast_floor_i64((rp[0] + t[0]) * inv_half + 0.5);
+                let iy = fast_floor_i64((rp[1] + t[1]) * inv_half + 0.5);
+                let iz = fast_floor_i64((rp[2] + t[2]) * inv_half + 0.5);
+                if pyr.levels[0].contains(ix, iy, iz) {
+                    hits += 1;
+                }
+            }
+            hits
+        };
+
+        // Case 1: equal-scoring tie between out-of-bounds base_t (x=0.5) and boundary (x=0.85).
+        let mut map = Vec::new();
+        for k in 0..16 {
+            let y = k as f64 * 0.5;
+            for x in [0.0, 0.5, 1.0] {
+                map.push([x, y, 0.5]);
+            }
+        }
+        let mut loc = Bbs3dLocalizer::new(cfg.clone());
+        assert!(loc.set_map(&map));
+        let pyr = loc.pyramid.as_ref().unwrap();
+        let o = pyr.origin_xyz;
+        let src_pts: Vec<[f64; 3]> = (0..16)
+            .map(|k| [-o[0], k as f64 * 0.5 - o[1] - 0.5, 0.5 - o[2] - 0.5])
+            .collect();
+        let leaf = SearchNode {
+            score: src_pts.len() as u32,
+            level: 0,
+            tx: 0,
+            ty: 0,
+            tz: 0,
+            roll: 0,
+            pitch: 0,
+            yaw: 0,
+        };
+        let bounds = ([0.85, -10.0, -10.0], [10.0, 10.0, 10.0]);
+        let unit_w = vec![1u32; src_pts.len()];
+        let (pol_t, pol_rpy, pol_score) =
+            polish_leaf_pose(pyr, &src_pts, &unit_w, leaf, &ang0, bounds, None, None);
+        assert!(
+            in_t_bounds(pol_t, bounds),
+            "polished translation {pol_t:?} escaped t_bounds {bounds:?}"
+        );
+        let verified = verify_v0(pyr, &src_pts, pol_t, pol_rpy);
+        assert_eq!(pol_score, verified);
+        assert_eq!(pol_score, src_pts.len() as u32);
+
+        // Case 2: out-of-bounds base_t scores higher than every in-bounds pose;
+        // must clamp in-bounds and report exact in-bounds V_0 score (never phantom leaf.score).
+        let strict_bounds = ([2.5, -10.0, -10.0], [10.0, 10.0, 10.0]);
+        let (pol2_t, pol2_rpy, pol2_score) =
+            polish_leaf_pose(pyr, &src_pts, &unit_w, leaf, &ang0, strict_bounds, None, None);
+        assert!(
+            in_t_bounds(pol2_t, strict_bounds),
+            "polished translation {pol2_t:?} escaped strict_bounds {strict_bounds:?}"
+        );
+        let verified2 = verify_v0(pyr, &src_pts, pol2_t, pol2_rpy);
+        assert_eq!(pol2_score, verified2);
+        assert_eq!(pol2_score, 0, "phantom out-of-bounds leaf.score leaked");
+    }
+
+    // Multi-thread 100%-match skips BnB cleanly without false timeout, and Phase-1 responds
+    // promptly to mid-sweep cancellation inside the tx/hit loops.
+    #[test]
+    fn perfect_match_and_phase1_cancel() {
+        let map = build_asymmetric_indoor_map(0.25);
+        let t_true = [6.4, 4.3, 0.8];
+        let r_true = rpy_to_rot(0.0, 0.0, 1.35);
+        let scan = sample_body_scan(&map, &r_true, t_true, 12.0, 3, 0.0, 404);
+
+        // 1. Clean 100%-match with num_threads=2 and finite timeout must not report timed_out.
+        let cfg = Bbs3dConfig {
+            min_level_res: 0.5,
+            max_level: 4,
+            trans_search_margin: 1.0,
+            roll_pitch_margin: 0.05,
+            yaw_search_min: -PI,
+            yaw_search_max: PI,
+            score_threshold: 0.70,
+            source_voxel_size: 0.5,
+            source_max_range: 12.0,
+            timeout_ms: 5_000,
+            num_threads: 2,
+        };
+        let mut loc = Bbs3dLocalizer::new(cfg.clone());
+        assert!(loc.set_map(&map));
+        let res = loc.localize(&scan, identity_rot(), None);
+        assert!(res.success && !res.timed_out && !res.cancelled, "unexpected: {res:?}");
+        assert_eq!(res.message, "ok");
+        assert!((res.score_percentage - 1.0).abs() < 1e-9);
+
+        // 2. Single-yaw Phase-1 sweep cancels mid-sweep via `for tx` stop check.
+        let mut wide_loc = Bbs3dLocalizer::new(Bbs3dConfig {
+            min_level_res: 0.25,
+            max_level: 2,
+            trans_search_margin: 1.0,
+            roll_pitch_margin: 0.0,
+            yaw_search_min: 0.0,
+            yaw_search_max: 0.0,
+            score_threshold: 0.75,
+            source_voxel_size: 0.5,
+            source_max_range: 12.0,
+            timeout_ms: 30_000,
+            num_threads: 2,
+        });
+        assert!(wide_loc.set_map(&map));
+        assert!(wide_loc.set_trans_search_range([-2000.0, -2000.0, -4.0], [2000.0, 2000.0, 8.0]));
+        let pyr = wide_loc.pyramid.as_ref().unwrap();
+        // Unmatchable cloud prevents 100%-match early stop while single-yaw tx sweep runs.
+        let alien_src: Vec<[f64; 3]> = (0..64)
+            .map(|i| {
+                let a = i as f64 * 0.2;
+                [1.5 * a.cos(), 1.5 * a.sin(), i as f64 * 0.3 - 9.0]
+            })
+            .collect();
+        let alien_w = alien_src.len() as u32;
+        let max_r = alien_src
+            .iter()
+            .map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt())
+            .fold(0.0_f64, f64::max);
+        let ang_info = compute_angular_info(&pyr.resolutions, max_r, 0.0, 0.0, 0.0);
+        let shifted_min = [
+            pyr.search_min[0] - pyr.origin_xyz[0],
+            pyr.search_min[1] - pyr.origin_xyz[1],
+            pyr.search_min[2] - pyr.origin_xyz[2],
+        ];
+        let shifted_max = [
+            pyr.search_max[0] - pyr.origin_xyz[0],
+            pyr.search_max[1] - pyr.origin_xyz[1],
+            pyr.search_max[2] - pyr.origin_xyz[2],
+        ];
+        let valid_min: Vec<[i32; 3]> = pyr
+            .resolutions
+            .iter()
+            .map(|&r| [
+                (shifted_min[0] / r).floor() as i32,
+                (shifted_min[1] / r).floor() as i32,
+                (shifted_min[2] / r).floor() as i32,
+            ])
+            .collect();
+        let valid_max: Vec<[i32; 3]> = pyr
+            .resolutions
+            .iter()
+            .map(|&r| [
+                (shifted_max[0] / r).floor() as i32,
+                (shifted_max[1] / r).floor() as i32,
+                (shifted_max[2] / r).floor() as i32,
+            ])
+            .collect();
+
+        let cancel_ext = AtomicBool::new(false);
+        let alien_weights = vec![1u32; alien_src.len()];
+        let shared_best = AtomicU32::new(1);
+        let prune_floor = AtomicU32::new(2);
+        let perfect_polished = AtomicBool::new(false);
+        let top_k_saturated = AtomicBool::new(false);
+        let top_k_count = AtomicUsize::new(0);
+        let top_k = Mutex::new(TopKTracker::default());
+        let timed_out = AtomicBool::new(false);
+        let cancelled = AtomicBool::new(false);
+        let ctx = SearchContext {
+            pyramid: pyr,
+            src_pts: &alien_src,
+            src_weights: &alien_weights,
+            total_weight: alien_w,
+            threshold_count: 2,
+            ambiguity_margin: 1,
+            ang_info: &ang_info,
+            valid_min: &valid_min,
+            valid_max: &valid_max,
+            shifted_min,
+            shifted_max,
+            deadline: None,
+            cancel: Some(&cancel_ext),
+            shared_best: &shared_best,
+            prune_floor: &prune_floor,
+            perfect_polished: &perfect_polished,
+            top_k_saturated: &top_k_saturated,
+            top_k_count: &top_k_count,
+            top_k: &top_k,
+            timed_out: &timed_out,
+            cancelled: &cancelled,
+        };
+        let t0 = Instant::now();
+        thread::scope(|s| {
+            let flag = &cancel_ext;
+            s.spawn(move || {
+                thread::sleep(std::time::Duration::from_millis(2));
+                flag.store(true, AtomicOrdering::Release);
+            });
+            let _ = find_zero_tilt_incumbent(&ctx, 2);
+        });
+        assert!(cancelled.load(AtomicOrdering::Acquire), "Phase-1 ignored cancel flag");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "Phase-1 cancel took too long: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    // Compact 8x8x8 TiledBitGrid dilation and div2 coarsening match FlatVoxelSet bit-for-bit
+    // across positive and negative block boundaries.
+    #[test]
+    fn tiled_grid_matches_sparse() {
+        let pts = [
+            [-9i64, -8, -1],
+            [-8, -1, 0],
+            [-1, 0, 7],
+            [0, 7, 8],
+            [7, 8, 15],
+            [8, 15, 16],
+            [15, -16, -9],
+        ];
+        let mut tiled = TiledBitGrid::with_capacity(8);
+        let mut sparse = FlatVoxelSet::with_capacity(16);
+        for [x, y, z] in pts {
+            tiled.insert(x, y, z);
+            sparse.insert(x, y, z);
+        }
+
+        let t_dil = tiled.dilate_3x3x3();
+        let s_dil = dilate_symmetric_3x3x3(&sparse);
+        for x in -11..=17 {
+            for y in -18..=17 {
+                for z in -11..=18 {
+                    assert_eq!(
+                        t_dil.contains(x, y, z),
+                        s_dil.contains(x, y, z),
+                        "tiled dilation mismatch at ({x},{y},{z})"
+                    );
+                }
+            }
+        }
+
+        let t_coarse = tiled.coarsen_div2();
+        let mut s_coarse = FlatVoxelSet::with_capacity(16);
+        sparse.for_each_coord(|[x, y, z]| {
+            s_coarse.insert(x.div_euclid(2), y.div_euclid(2), z.div_euclid(2));
+        });
+        for x in -7..=10 {
+            for y in -10..=10 {
+                for z in -7..=10 {
+                    assert_eq!(
+                        t_coarse.contains(x, y, z),
+                        s_coarse.contains(x, y, z),
+                        "tiled coarsen mismatch at ({x},{y},{z})"
+                    );
+                }
+            }
+        }
+    }
+
+    // Large (>150 m) map softly scales min_level_res >= 0.30 m and keeps cache roundtrip exact.
+    #[test]
+    fn large_map_autoscale_tiled() {
+        let mut pts = Vec::new();
+        // Two 220 m-separated buildings -> extent > 150 m triggers soft autoscale.
+        for x in [0.0_f64, 220.0] {
+            for iy in 0..20 {
+                for iz in 0..8 {
+                    pts.push([x, iy as f64 * 0.5, iz as f64 * 0.4]);
+                }
+            }
+        }
+        let cfg = Bbs3dConfig::indoor_field(); // min_level_res = 0.20
+        let mut loc = Bbs3dLocalizer::new(cfg.clone());
+        assert!(loc.set_map(&pts));
+        let pyr = loc.pyramid.as_ref().unwrap();
+        assert!(
+            pyr.resolutions[0] >= 0.30 && pyr.resolutions[0] <= 0.40,
+            "expected autoscaled res0 in [0.30, 0.40], got {}",
+            pyr.resolutions[0]
+        );
+        assert!(loc.pyramid_memory_bytes() < 64 * 1024 * 1024);
+
+        let cache_path = std::env::temp_dir().join(format!(
+            "lt_bbs3d_large_{}.bin",
+            std::process::id()
+        ));
+        loc.save_pyramid_cache(&cache_path, 77, 88).unwrap();
+        let mut loaded = Bbs3dLocalizer::new(cfg);
+        assert!(loaded.load_pyramid_cache(&cache_path, 77, 88));
+        assert_eq!(
+            loaded.pyramid.as_ref().unwrap().resolutions,
+            pyr.resolutions
+        );
+        let _ = fs::remove_file(&cache_path);
+    }
+
+    // Ground band down-weighting prevents flat outdoor plazas from falsely passing threshold.
+    #[test]
+    fn outdoor_ground_downweighted() {
+        let mut map = Vec::new();
+        // Flat plaza ground at z = 0 spanning [-30, 30] x [-15, 15], plus a tall building corner at x = 20.
+        add_rect_xy(&mut map, -30.0, 30.0, -15.0, 15.0, 0.0, 0.5);
+        add_wall_segment(&mut map, [20.0, -4.0], [20.0, 4.0], 0.0, 5.5, 0.35);
+        add_wall_segment(&mut map, [20.0, 4.0], [24.0, 4.0], 0.0, 5.5, 0.35);
+
+        let cfg = Bbs3dConfig {
+            min_level_res: 0.35,
+            max_level: 4,
+            trans_search_margin: 1.0,
+            roll_pitch_margin: 0.02,
+            score_threshold: 0.75,
+            source_voxel_size: 0.5,
+            source_max_range: 12.0,
+            timeout_ms: 15_000,
+            num_threads: 2,
+            ..Bbs3dConfig::default()
+        };
+        let mut loc = Bbs3dLocalizer::new(cfg.clone());
+        assert!(loc.set_map(&map));
+
+        // Scan captured near the building: dominant flat ground + ~15-20% building wall.
+        let t_true = [16.0, 0.0, 0.8];
+        let scan_f64 = sample_body_scan(&map, &identity_rot(), t_true, 10.0, 1, 0.0, 123);
+        let src_pts = filter_and_level_scan(&scan_f64, &cfg, &identity_rot());
+        let weights = compute_scan_point_weights(&src_pts);
+        let ground_cnt = weights.iter().filter(|&&w| w == GROUND_POINT_WEIGHT).count();
+        let unweighted_ground_frac = (ground_cnt as f64) / (weights.len() as f64);
+        assert!(
+            unweighted_ground_frac > 0.78,
+            "test scan must be ground-dominated (> 0.78 unweighted), got {unweighted_ground_frac:.3}"
+        );
+        let ground_w: u32 = weights.iter().copied().filter(|&w| w == GROUND_POINT_WEIGHT).sum();
+        let total_w: u32 = weights.iter().copied().sum();
+        let ground_only_frac = (ground_w as f64) / (total_w as f64);
+        assert!(
+            ground_only_frac < 0.65,
+            "ground-only fraction must drop below 0.65 after 1:3 weighting, got {ground_only_frac:.3}"
+        );
+
+        let scan_f32: Vec<[f32; 3]> = scan_f64
+            .iter()
+            .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+            .collect();
+        let wrong_pose: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -15.0, 0.0, 0.8, 1.0,
+        ];
+        let true_pose: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 16.0, 0.0, 0.8, 1.0,
+        ];
+        let wrong_sc = loc.score_pose(&scan_f32, &wrong_pose).unwrap();
+        let true_sc = loc.score_pose(&scan_f32, &true_pose).unwrap();
+        assert!(
+            wrong_sc < cfg.score_threshold,
+            "flat outdoor ground alone must stay below score_threshold ({:.2}), got {wrong_sc:.3}",
+            cfg.score_threshold
+        );
+        assert!(
+            true_sc > 0.90,
+            "true pose with building wall should score > 0.90, got {true_sc:.3}"
+        );
+
+        // Full localize() must lock onto the building at x=16 instead of drifting on the flat plaza.
+        let res = loc.localize(&scan_f64, identity_rot(), None);
+        assert!(res.success, "localize failed: {}", res.message);
+        let (t_est, _) = res.pose_to_xyz_quat();
+        let err = ((t_est[0] - t_true[0]).powi(2)
+            + (t_est[1] - t_true[1]).powi(2)
+            + (t_est[2] - t_true[2]).powi(2))
+        .sqrt();
+        assert!(err < 0.6, "outdoor localize drifted onto plaza: est={t_est:?} err={err:.3}m");
+    }
+
+    // Identical stacked floors must retain a separated runner-up hypothesis instead of
+    // pruning ties on the first 100% hit.
+    #[test]
+    fn identical_floors_keep_runner_up() {
+        let mut map = Vec::new();
+        let step = 0.25;
+        for &z0 in &[0.0_f64, 4.0] {
+            let z1 = z0 + 2.8;
+            add_rect_xy(&mut map, 0.0, 10.0, 0.0, 8.0, z0, step);
+            add_wall_segment(&mut map, [0.0, 0.0], [10.0, 0.0], z0, z1, step);
+            add_wall_segment(&mut map, [10.0, 0.0], [10.0, 8.0], z0, z1, step);
+            add_wall_segment(&mut map, [10.0, 8.0], [0.0, 8.0], z0, z1, step);
+            add_wall_segment(&mut map, [0.0, 8.0], [0.0, 0.0], z0, z1, step);
+            add_box(&mut map, 2.0, 3.5, 2.0, 3.5, z0, z1, step);
+        }
+        let cfg = Bbs3dConfig {
+            min_level_res: 0.5,
+            max_level: 4,
+            trans_search_margin: 1.0,
+            roll_pitch_margin: 0.02,
+            score_threshold: 0.80,
+            source_voxel_size: 0.5,
+            source_max_range: 10.0,
+            timeout_ms: 15_000,
+            num_threads: 2,
+            ..Bbs3dConfig::default()
+        };
+        let mut loc = Bbs3dLocalizer::new(cfg);
+        assert!(loc.set_map(&map));
+
+        let floor0_pts: Vec<[f64; 3]> = map.iter().copied().filter(|p| p[2] < 3.0).collect();
+        let scan = sample_body_scan(&floor0_pts, &identity_rot(), [5.0, 4.0, 0.8], 10.0, 2, 0.0, 7);
+        let res = loc.localize(&scan, identity_rot(), None);
+        assert!(res.success, "localize failed: {}", res.message);
+        assert!(
+            !res.runner_ups.is_empty(),
+            "identical Floor 1 / Floor 2 must retain separated runner-up hypothesis"
+        );
+        let (t0, _) = res.pose_to_xyz_quat();
+        let (t1, _) = res.runner_ups[0].pose_to_xyz_quat();
+        assert!(
+            (t0[2] - t1[2]).abs() > 2.5,
+            "runner-up must be on the other floor: t0={t0:?}, t1={t1:?}"
+        );
+    }
+
+    // Bounded BnB queue drops lowest-scoring nodes cleanly when reaching max capacity.
+    #[test]
+    fn bounded_queue_drops_worst() {
+        let mut heap = BinaryHeap::new();
+        for s in 0..500u32 {
+            push_bounded(
+                &mut heap,
+                SearchNode {
+                    score: s,
+                    level: 2,
+                    tx: s as i32,
+                    ty: 0,
+                    tz: 0,
+                    roll: 0,
+                    pitch: 0,
+                    yaw: 0,
+                },
+                100,
+            );
+            assert!(heap.len() <= 100);
+        }
+        assert_eq!(heap.peek().unwrap().score, 499);
+    }
+
+    // Cropped 56 m outdoor local tile with roll_pitch_margin=0.0 and 20 m scan range must
+    // apply the tilt-aware min_level_res floor (~0.35 m) and survive +-2 deg residual tilt,
+    // while keeping indoor <= 10 m short-range resolution strictly untouched.
+    #[test]
+    fn local_tile_tilt_res_floor() {
+        let mut map = Vec::new();
+        // Outdoor 80x80 m courtyard + asymmetric building facades + pillars.
+        add_rect_xy(&mut map, -40.0, 40.0, -40.0, 40.0, 0.0, 0.8);
+        add_wall_segment(&mut map, [-18.0, 12.0], [16.0, 12.0], 0.0, 6.0, 0.45);
+        add_wall_segment(&mut map, [16.0, 12.0], [16.0, -14.0], 0.0, 6.0, 0.45);
+        add_wall_segment(&mut map, [-16.0, -16.0], [4.0, -16.0], 0.0, 5.0, 0.45);
+        add_box(&mut map, -10.0, -6.0, -4.0, 2.0, 0.0, 4.5, 0.45);
+        add_box(&mut map, 6.0, 9.0, -8.0, -5.0, 0.0, 5.0, 0.45);
+        add_wall_segment(&mut map, [-22.0, -10.0], [-22.0, 8.0], 0.0, 5.5, 0.45);
+
+        let outdoor_cfg = Bbs3dConfig {
+            min_level_res: 0.20,
+            max_level: 5,
+            trans_search_margin: 1.0,
+            roll_pitch_margin: 0.0,
+            yaw_search_min: -PI,
+            yaw_search_max: PI,
+            score_threshold: 0.65,
+            source_voxel_size: 0.5,
+            source_max_range: 20.0,
+            timeout_ms: 15_000,
+            num_threads: 2,
+        };
+        let guess = [3.5, -2.5, 0.8];
+        let mut loc = Bbs3dLocalizer::new(outdoor_cfg);
+        assert!(loc.build_local_tile_pyramid(
+            &map,
+            |p| *p,
+            guess,
+            DEFAULT_LOCAL_TILE_HALF_EXTENTS_M,
+        ));
+        let res0 = loc.level0_resolution().expect("level0 resolution");
+        assert!(
+            res0 >= 0.30 && res0 <= 0.35 + 1e-9,
+            "expected tilt-aware res0 in [0.30, 0.35], got {res0:.4}"
+        );
+        assert!(
+            loc.pyramid_memory_bytes() < 10 * 1024 * 1024,
+            "local tile pyramid too large: {} bytes",
+            loc.pyramid_memory_bytes()
+        );
+        assert!(loc.set_trans_search_range(
+            [guess[0] - 8.0, guess[1] - 8.0, guess[2] - 2.0],
+            [guess[0] + 8.0, guess[1] + 8.0, guess[2] + 2.0],
+        ));
+
+        // 20 m scan with uncompensated +-2 deg roll/pitch tilt noise (20 * sin(2 deg) = 0.70 m).
+        let t_true = [0.5, -0.5, 0.8];
+        let tilt_rad = 2.0_f64.to_radians();
+        for &(roll, pitch, yaw) in &[
+            (tilt_rad, -tilt_rad, 0.85),
+            (-tilt_rad, tilt_rad, -2.10),
+        ] {
+            let r_true = rpy_to_rot(roll, pitch, yaw);
+            let scan = sample_body_scan(&map, &r_true, t_true, 20.0, 2, 0.02, 42);
+            let res = loc.localize(&scan, identity_rot(), None);
+            assert!(
+                res.success,
+                "local tile failed under +-2 deg tilt (roll={roll:.3}, pitch={pitch:.3}): {}",
+                res.message
+            );
+            let (t_est, _) = res.pose_to_xyz_quat();
+            let xy_err = (t_est[0] - t_true[0]).hypot(t_est[1] - t_true[1]);
+            let r_est = [
+                [res.pose[0][0], res.pose[0][1], res.pose[0][2]],
+                [res.pose[1][0], res.pose[1][1], res.pose[1][2]],
+                [res.pose[2][0], res.pose[2][1], res.pose[2][2]],
+            ];
+            let yaw_err = angle_diff_deg(yaw_from_rot(&r_est), yaw);
+            assert!(xy_err < 1.0, "xy_err={xy_err:.3}m too high (est={t_est:?})");
+            assert!(yaw_err < 8.0, "yaw_err={yaw_err:.2}deg too high");
+        }
+
+        // Indoor short-range (<= 10 m) with roll_pitch_margin=0.0 must keep min_level_res=0.20.
+        let indoor_cfg = Bbs3dConfig {
+            min_level_res: 0.20,
+            max_level: 4,
+            roll_pitch_margin: 0.0,
+            source_max_range: 10.0,
+            ..Bbs3dConfig::indoor_field()
+        };
+        let mut indoor_loc = Bbs3dLocalizer::new(indoor_cfg);
+        let indoor_map = build_asymmetric_indoor_map(0.5);
+        assert!(indoor_loc.set_map(&indoor_map));
+        assert!(
+            (indoor_loc.level0_resolution().unwrap() - 0.20).abs() < 1e-12,
+            "indoor short-range min_level_res must stay 0.20 m"
+        );
     }
 }

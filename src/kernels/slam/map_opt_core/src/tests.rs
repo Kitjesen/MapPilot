@@ -313,140 +313,6 @@ fn test_gravity_graph_solver_and_quality_gate() {
 }
 
 #[test]
-fn test_500_node_se3_pose_graph_loop_closure_benchmark() {
-    let n = 500usize;
-    let radius = 40.0_f64;
-    // Ground-truth closed 3D circular trajectory with gentle elevation wave and banking.
-    let mut gt = Vec::with_capacity(n);
-    for i in 0..n {
-        let theta = se3::TWO_PI * (i as f64) / (n as f64);
-        let x = radius * theta.cos() - radius;
-        let y = radius * theta.sin();
-        let z = 1.5 * (2.0 * theta).sin();
-        let yaw = se3::wrap_angle(theta + std::f64::consts::FRAC_PI_2);
-        let roll = 0.04 * (3.0 * theta).sin();
-        let pitch = 0.03 * (2.0 * theta).cos();
-        gt.push(se3::pose_with_rpy(
-            LtMapOptPose { x, y, z, ..Default::default() },
-            roll,
-            pitch,
-            yaw,
-        ));
-    }
-
-    // Build drifted odometry chain + exact loop-closure factors + gravity priors.
-    let mut odom_est = vec![gt[0]];
-    let mut edges = Vec::with_capacity(n + 16);
-    let mut priors = Vec::with_capacity(n);
-    for i in 0..n {
-        let r_gt = se3::rot_from_pose(gt[i]);
-        priors.push(LtMapOptGravityPrior {
-            node_index: i,
-            body_gravity: [r_gt[2][0], r_gt[2][1], r_gt[2][2]],
-            weight: 200.0,
-        });
-    }
-    for i in 0..(n - 1) {
-        let true_rel = se3::between_poses(gt[i], gt[i + 1]);
-        // Inject systematic translational & yaw drift into odometry measurements.
-        let drift = se3::se3_exp_pose(&[0.0002, -0.00015, 0.0012, 0.006, -0.003, 0.001]);
-        let noisy_rel = se3::compose_pose(true_rel, drift);
-        let next_est = se3::compose_pose(odom_est[i], noisy_rel);
-        odom_est.push(next_est);
-        edges.push(make_edge(i, i + 1, noisy_rel, 100.0));
-    }
-    // Add 8 strong loop-closure edges spanning the 500-node loop.
-    for &(from, to) in &[
-        (0usize, n - 1),
-        (5, n - 6),
-        (10, n - 11),
-        (25, n - 26),
-        (50, 450),
-        (100, 400),
-        (150, 350),
-        (200, 300),
-    ] {
-        let rel = se3::between_poses(gt[from], gt[to]);
-        edges.push(make_edge(from, to, rel, 2500.0));
-    }
-
-    let init_end_err = se3::pose_translation_distance(odom_est[n - 1], gt[n - 1]);
-    assert!(init_end_err > 1.0, "expected substantial drift before PGO");
-
-    let cfg = LtMapOptPgoConfig {
-        max_iterations: 50,
-        linear_solver: LT_MAP_OPT_SOLVER_SPARSE_CHOLESKY,
-        ..Default::default()
-    };
-    let t0 = Instant::now();
-    let (solved, rep) = pgo::solve_se3_pgo(&odom_est, &edges, &priors, &cfg);
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let final_end_err = se3::pose_translation_distance(solved[n - 1], gt[n - 1]);
-    println!(
-        "[bench] 500-node SE(3) PGO (SparseCholesky + gravity priors): iters={} init_cost={:.3} final_cost={:.3} drift {:.3}m -> {:.4}m in {:.2} ms",
-        rep.iterations, rep.initial_cost, rep.final_cost, init_end_err, final_end_err, elapsed_ms
-    );
-    assert_eq!(rep.status, LT_MAP_OPT_PGO_OK);
-    assert_eq!(rep.converged, 1);
-    assert!(rep.final_cost < rep.initial_cost * 0.05);
-    assert!(final_end_err < 0.05, "loop closure failed to remove drift: {final_end_err}");
-
-    // Verify Huber & Cauchy robust kernels resist a catastrophic false loop edge.
-    let mut outlier_edges = edges.clone();
-    let mut bad_loop = make_edge(
-        120,
-        380,
-        LtMapOptPose { x: 15.0, y: -12.0, z: 4.0, ..Default::default() },
-        5000.0,
-    );
-    bad_loop.robust_kernel = LT_MAP_OPT_KERNEL_CAUCHY;
-    bad_loop.robust_delta = 1.0;
-    outlier_edges.push(bad_loop);
-    let (robust_solved, robust_rep) =
-        pgo::solve_se3_pgo(&odom_est, &outlier_edges, &priors, &cfg);
-    assert_eq!(robust_rep.status, LT_MAP_OPT_PGO_OK);
-    let robust_end_err = se3::pose_translation_distance(robust_solved[n - 1], gt[n - 1]);
-    assert!(
-        robust_end_err < 0.15,
-        "Cauchy robust kernel failed to suppress false loop: {robust_end_err}"
-    );
-
-    // Verify PCG solver converges cleanly on a 100-node SE(3) loop graph.
-    let small_n = 100usize;
-    let small_poses: Vec<LtMapOptPose> = (0..small_n)
-        .map(|i| LtMapOptPose {
-            x: (i as f64) * 1.01,
-            ..Default::default()
-        })
-        .collect();
-    let mut small_edges = Vec::new();
-    for i in 0..(small_n - 1) {
-        small_edges.push(make_edge(
-            i,
-            i + 1,
-            LtMapOptPose { x: 1.0, ..Default::default() },
-            50.0,
-        ));
-    }
-    small_edges.push(make_edge(
-        0,
-        small_n - 1,
-        LtMapOptPose { x: (small_n - 1) as f64, ..Default::default() },
-        500.0,
-    ));
-    let pcg_cfg = LtMapOptPgoConfig {
-        max_iterations: 30,
-        linear_solver: LT_MAP_OPT_SOLVER_PCG,
-        pcg_max_iterations: 400,
-        pcg_tolerance: 1e-10,
-        ..Default::default()
-    };
-    let (pcg_solved, pcg_rep) = pgo::solve_se3_pgo(&small_poses, &small_edges, &[], &pcg_cfg);
-    assert_eq!(pcg_rep.status, LT_MAP_OPT_PGO_OK);
-    assert!((pcg_solved[small_n - 1].x - (small_n - 1) as f64).abs() < 1e-4);
-}
-
-#[test]
 fn test_closed_trajectory_loop_closure_and_6dof_registration_parity() {
     let mut positions = Vec::new();
     for x in 0..=12 {
@@ -556,35 +422,6 @@ fn test_closed_trajectory_loop_closure_and_6dof_registration_parity() {
     assert_eq!(far_res.converged, 1);
     assert!(se3::pose_translation_distance(far_res.transform, far_true) < 0.02);
     assert!(se3::pose_yaw_difference(far_res.transform, far_true) < 0.02);
-}
-
-#[test]
-fn test_submap_assembly_dedup_and_dynamic_outlier_pruning() {
-    let base_pts = scene_pattern(0.0, 0.0, 0.0);
-    let mut sub0 = base_pts.clone();
-    // Inject an isolated transient dynamic point only in submap 0.
-    sub0.push(LtMapOptPoint {
-        x: 15.0,
-        y: 15.0,
-        z: 3.0,
-        intensity: 1.0,
-    });
-    let sub1 = base_pts.clone();
-    let poses = [LtMapOptPose::identity(), LtMapOptPose::identity()];
-    let cfg = LtMapOptAssemblyConfig {
-        voxel_size_m: 0.25,
-        max_output_points: 0,
-        min_submap_observations: 2,
-        min_voxel_points: 2,
-        outlier_radius_m: 0.8,
-        outlier_min_neighbors: 4,
-        _pad: 0,
-    };
-    let (assembled, stats) =
-        assembly::assemble_submap_clouds(&[&sub0, &sub1], &poses, &cfg).unwrap();
-    assert_eq!(stats.dynamic_pruned_voxels, 1);
-    assert!(assembled.iter().all(|p| p.x < 10.0));
-    assert!(stats.output_points > 100);
 }
 
 #[test]
@@ -797,7 +634,7 @@ fn test_gravity_graph_slope_reversed_and_inconsistent() {
     outlier.robust_delta = 0.5;
     chain_edges.push(outlier);
     let (huber_solved, huber_rep) =
-        pgo::solve_se3_pgo(&chain_poses, &chain_edges, &[], &cfg);
+        pgo::solve_gravity_pgo(&chain_poses, &[], &chain_edges, &cfg);
     assert_eq!(huber_rep.status, LT_MAP_OPT_PGO_OK);
     assert!((huber_solved[m - 1].x - (m - 1) as f64).abs() < 0.2);
 }

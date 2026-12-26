@@ -121,7 +121,7 @@ fn scale_voxelizer_matches_genz_pd_and_subset_invariants() {
 }
 
 #[test]
-fn plane_fit_5pt_and_probability_plane_covariance() {
+fn probability_plane_covariance() {
     let pts_5 = [
         0.0, 0.0, 2.0, //
         0.5, 0.0, 2.0, //
@@ -129,12 +129,6 @@ fn plane_fit_5pt_and_probability_plane_covariance() {
         0.2, -0.5, 2.0, //
         -0.3, -0.2, 2.0,
     ];
-    let fit = icp_core::fit_plane_5pt(&pts_5, 0.05).unwrap();
-    assert_eq!(fit.valid, 1);
-    assert!((fit.normal[2] + 1.0).abs() < 1e-12); // oriented so n · center <= 0
-    assert!((fit.d - 2.0).abs() < 1e-12);
-    assert!(fit.rmse < 1e-14);
-
     let mut covs = vec![0.0_f64; 5 * 9];
     for i in 0..5 {
         covs[i * 9] = 0.0016;
@@ -148,7 +142,7 @@ fn plane_fit_5pt_and_probability_plane_covariance() {
 }
 
 #[test]
-fn voxel_index_and_kdtree_exact_parity_and_planar_icp() {
+fn kdtree_exact_parity_and_planar_icp() {
     let mut pts = Vec::new();
     for ix in 0..10 {
         for iy in 0..8 {
@@ -160,7 +154,6 @@ fn voxel_index_and_kdtree_exact_parity_and_planar_icp() {
         }
     }
     let n_pts = pts.len() / 3;
-    let vox_idx = VoxelNearestIndex::build(&pts, n_pts, 0.25).unwrap();
     let kd = FlatKdTree::build(&pts, n_pts);
 
     let mut rng = 0x1357_9BDFu32;
@@ -172,9 +165,18 @@ fn voxel_index_and_kdtree_exact_parity_and_planar_icp() {
         rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let qz = ((rng & 0xFFFF) as f32 / 65535.0) * 1.0 - 0.2;
 
-        let r_vox = vox_idx.nearest_within(qx, qy, qz, 0.36);
+        let mut best: Option<(usize, f64)> = None;
+        for i in 0..n_pts {
+            let dx = (pts[i * 3] as f64) - (qx as f64);
+            let dy = (pts[i * 3 + 1] as f64) - (qy as f64);
+            let dz = (pts[i * 3 + 2] as f64) - (qz as f64);
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 <= 0.36 && best.map_or(true, |(_, bd)| d2 < bd) {
+                best = Some((i, d2));
+            }
+        }
         let r_kd = kd.nearest_within(qx, qy, qz, 0.36);
-        assert_eq!(r_vox, r_kd);
+        assert_eq!(r_kd, best);
     }
 
     // Planar ICP recovery test
@@ -327,43 +329,18 @@ fn bench_mid360_30k_scan_pipeline_latencies() {
     }
     let centroid_us = t3.elapsed().as_secs_f64() * 1e6 / (RUNS as f64);
 
-    // Benchmark 3,000 5-point PCA plane fits + 3,000-point IESKF 6x6 accumulation.
-    let n_planes = 3_000usize;
-    let mut plane_patches = vec![0.0_f64; n_planes * 15];
-    for p in 0..n_planes {
-        for k in 0..5 {
-            let idx = p * 15 + k * 3;
-            plane_patches[idx] = (k as f64) * 0.12 + ((p % 7) as f64) * 0.01;
-            plane_patches[idx + 1] = ((k * 3 % 5) as f64) * 0.11;
-            plane_patches[idx + 2] = 2.5 + ((k % 2) as f64) * 0.002;
-        }
-    }
-    let t4 = Instant::now();
-    let mut valid_planes = 0usize;
-    for _ in 0..RUNS {
-        valid_planes = 0;
-        for chunk in plane_patches.chunks_exact(15) {
-            let arr: &[f64; 15] = chunk.try_into().unwrap();
-            let fit = icp_core::fit_plane_5pt(arr, 0.05).unwrap();
-            valid_planes += fit.valid as usize;
-        }
-    }
-    let plane5_us = t4.elapsed().as_secs_f64() * 1e6 / (RUNS as f64);
-    assert_eq!(valid_planes, n_planes);
-
     println!(
         "\n[lingtu_slam_core 30k Mid-360 Scan Benchmark (avg over {RUNS} runs)]\n  \
          select_timed_points (30k -> {sel_n}): {select_us:.1} us\n  \
          undistort_scan_points ({sel_n} pts, 20 IMU intervals): {deskew_us:.1} us\n  \
          scale_aware_voxelize ({sel_n} -> map {}, est {}): {scale_vox_us:.1} us\n  \
-         voxel_centroid_filter ({sel_n} -> {centroid_n}): {centroid_us:.1} us\n  \
-         fit_plane_5pt x {n_planes}: {plane5_us:.1} us",
+         voxel_centroid_filter ({sel_n} -> {centroid_n}): {centroid_us:.1} us",
         last_stats.mapping_count, last_stats.estimation_count
     );
 }
 
 #[test]
-fn normal_equations_6x6_and_outlier_probability_plane() {
+fn outlier_probability_plane() {
     // Verify 1-outlier rejection in `fit_probability_plane` (`6` points, 1 off-plane outlier).
     let pts = [
         -0.4, -0.3, 1.5, //
@@ -383,78 +360,6 @@ fn normal_equations_6x6_and_outlier_probability_plane() {
     assert_eq!(plane.support_points, 5);
     assert!((plane.center[2] - 1.5).abs() < 1e-12);
     assert!((plane.normal[2] + 1.0).abs() < 1e-12);
-
-    // Verify SE(3) 6x6 point-to-plane & point-to-point Gauss-Newton step recovers small pose offset.
-    let r_id = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-    let t_off = [0.02, -0.015, 0.01];
-    let tgt = [
-        1.0, 0.0, 0.0, //
-        0.0, 1.0, 0.0, //
-        0.0, 0.0, 1.0, //
-        2.0, 1.0, 0.0, //
-        1.0, 2.0, 0.0, //
-        0.0, 1.0, 2.0,
-    ];
-    let nrms = [
-        1.0, 0.0, 0.0, //
-        0.0, 1.0, 0.0, //
-        0.0, 0.0, 1.0, //
-        1.0, 0.0, 0.0, //
-        0.0, 1.0, 0.0, //
-        0.0, 0.0, 1.0,
-    ];
-    let mut jtj = [0.0_f64; 36];
-    let mut jtr = [0.0_f64; 6];
-    let sq_p2pl =
-        icp_core::accumulate_p2plane_6x6(&r_id, t_off, &tgt, &tgt, &nrms, None, 6, &mut jtj, &mut jtr)
-            .unwrap();
-    assert!(sq_p2pl > 0.0);
-    let sq_p2pt =
-        icp_core::accumulate_p2point_6x6(&r_id, t_off, &tgt, &tgt, 0.5, 6, &mut jtj, &mut jtr)
-            .unwrap();
-    assert!((sq_p2pt - 6.0 * (0.02 * 0.02 + 0.015 * 0.015 + 0.01 * 0.01)).abs() < 1e-12);
-
-    // Verify IESKF right-perturbation Jacobian `d(n · (R_wb * exp(dtheta) * p_imu)) / d(dtheta)`
-    // matches central finite differences to < 1e-9.
-    let r_wb_mat = math::quat_wxyz_to_rot([0.92, 0.15, -0.22, 0.28]).unwrap();
-    let r_wb_rm = [
-        r_wb_mat[0][0], r_wb_mat[0][1], r_wb_mat[0][2],
-        r_wb_mat[1][0], r_wb_mat[1][1], r_wb_mat[1][2],
-        r_wb_mat[2][0], r_wb_mat[2][1], r_wb_mat[2][2],
-    ];
-    let n_test = [0.3_f64, -0.5, 0.8124038404635961];
-    let p_imu = [1.4_f64, -0.7, 2.1];
-    let res = [0.05_f64];
-    let rvar = [0.002_f64];
-    let mut h_pose = [0.0_f64; 6];
-    let mut inv_var = [0.0_f64; 1];
-    icp_core::ieskf_pack_and_accumulate_pose6(
-        &r_wb_rm,
-        0.001,
-        &n_test,
-        &p_imu,
-        &res,
-        &rvar,
-        1,
-        Some(&mut h_pose),
-        Some(&mut inv_var),
-        &mut jtj,
-        &mut jtr,
-    )
-    .unwrap();
-    let eps = 1.0e-5;
-    for axis in 0..3 {
-        let mut dq_pos = [1.0, 0.0, 0.0, 0.0];
-        let mut dq_neg = [1.0, 0.0, 0.0, 0.0];
-        dq_pos[axis + 1] = 0.5 * eps;
-        dq_neg[axis + 1] = -0.5 * eps;
-        let r_pos = math::mat3_mul(&r_wb_mat, &math::quat_wxyz_to_rot(dq_pos).unwrap());
-        let r_neg = math::mat3_mul(&r_wb_mat, &math::quat_wxyz_to_rot(dq_neg).unwrap());
-        let f_pos = math::dot3(n_test, math::mat3_vec(&r_pos, p_imu));
-        let f_neg = math::dot3(n_test, math::mat3_vec(&r_neg, p_imu));
-        let fd = (f_pos - f_neg) / (2.0 * eps);
-        assert!((h_pose[axis] - fd).abs() < 1.0e-9, "axis {axis}: {} vs {fd}", h_pose[axis]);
-    }
 }
 
 fn make_ikd_pt(x: f32, y: f32, z: f32) -> LtSlamPoint {
@@ -463,135 +368,6 @@ fn make_ikd_pt(x: f32, y: f32, z: f32) -> LtSlamPoint {
         y,
         z,
         ..LtSlamPoint::default()
-    }
-}
-
-#[test]
-fn spatial_grid_knn_tiebreak_downsample_and_box_delete() {
-    // 1. Canonical equidistant tie-break parity (wall/floor corner fixture).
-    let center = make_ikd_pt(1.0, 0.0, 1.0);
-    let mut corner = vec![center];
-    for axis in 0..3 {
-        for sign in [-1.0_f32, 1.0_f32] {
-            let mut p = center;
-            match axis {
-                0 => p.x += sign * 0.0625,
-                1 => p.y += sign * 0.0625,
-                _ => p.z += sign * 0.0625,
-            }
-            corner.push(p);
-        }
-    }
-    let mut expected: Vec<(f32, f32, f32, f32)> = corner
-        .iter()
-        .map(|p| {
-            let dx = p.x - center.x;
-            let dy = p.y - center.y;
-            let dz = p.z - center.z;
-            (dx * dx + dy * dy + dz * dz, p.x, p.y, p.z)
-        })
-        .collect();
-    expected.sort_by(|a, b| {
-        a.0.total_cmp(&b.0)
-            .then_with(|| a.1.total_cmp(&b.1))
-            .then_with(|| a.2.total_cmp(&b.2))
-            .then_with(|| a.3.total_cmp(&b.3))
-    });
-
-    let mut store = SpatialPointGrid::new(0.2).unwrap();
-    for rot in 0..corner.len() {
-        let mut perm = corner.clone();
-        perm.rotate_left(rot);
-        store.build(&perm);
-        let mut out_pts = [LtSlamPoint::default(); 5];
-        let mut out_d2 = [0.0_f32; 5];
-        let found = store.nearest_search([center.x, center.y, center.z], 5, f64::INFINITY, &mut out_pts, &mut out_d2);
-        assert_eq!(found, 5);
-        for i in 0..5 {
-            assert_eq!((out_d2[i], out_pts[i].x, out_pts[i].y, out_pts[i].z), expected[i]);
-        }
-    }
-
-    // 2. Voxel downsampling selects canonical nearest-to-voxel-center point independent of order.
-    let mut ds_store = SpatialPointGrid::new(0.125).unwrap();
-    let v_center = [0.0625_f32, 0.0625, 0.0625];
-    let mut voxel_pts = Vec::new();
-    for axis in 0..3 {
-        for sign in [-1.0_f32, 1.0_f32] {
-            let mut p = make_ikd_pt(v_center[0], v_center[1], v_center[2]);
-            match axis {
-                0 => p.x += sign * 0.03125,
-                1 => p.y += sign * 0.03125,
-                _ => p.z += sign * 0.03125,
-            }
-            voxel_pts.push(p);
-        }
-    }
-    let incoming = [make_ikd_pt(0.015625, 0.015625, 0.015625)];
-    for rot in 0..voxel_pts.len() {
-        let mut perm = voxel_pts.clone();
-        perm.rotate_left(rot);
-        ds_store.build(&perm);
-        ds_store.add_points(&incoming, true);
-        let mut snap = vec![LtSlamPoint::default(); 16];
-        let n = ds_store.snapshot_into(&mut snap);
-        assert_eq!(n, 1);
-        assert_eq!((snap[0].x, snap[0].y, snap[0].z), (0.03125, 0.0625, 0.0625));
-    }
-
-    // 3. Box deletion and brute-force k-NN parity across dense grid + far tail.
-    let mut grid = Vec::new();
-    for ix in 0..12 {
-        for iy in 0..10 {
-            for iz in 0..4 {
-                grid.push(make_ikd_pt(ix as f32 * 0.25, iy as f32 * 0.25, iz as f32 * 0.25));
-            }
-        }
-    }
-    let mut dyn_store = SpatialPointGrid::new(0.2).unwrap();
-    dyn_store.build(&grid);
-    assert_eq!(dyn_store.valid_num(), grid.len());
-
-    let tail: Vec<LtSlamPoint> = (0..180)
-        .map(|i| make_ikd_pt(20.0 + i as f32 * 0.1, 0.0, 0.0))
-        .collect();
-    dyn_store.add_points(&tail, false);
-    assert_eq!(dyn_store.valid_num(), grid.len() + tail.len());
-
-    let del_box = LtSlamIkdBox {
-        vertex_min: [-1.0, -1.0, -1.0],
-        vertex_max: [1.3, 10.0, 10.0],
-    };
-    let deleted = dyn_store.delete_point_boxes(&[del_box]);
-    assert!(deleted > 0);
-    let mut live = vec![LtSlamPoint::default(); dyn_store.valid_num()];
-    let live_n = dyn_store.snapshot_into(&mut live);
-    assert_eq!(live_n, dyn_store.valid_num());
-    for q in [[0.5_f32, 0.5, 0.2], [2.1, 1.4, 0.6], [25.0, 0.1, 0.0]] {
-        let mut got_pts = [LtSlamPoint::default(); 5];
-        let mut got_d2 = [0.0_f32; 5];
-        let got_n = dyn_store.nearest_search(q, 5, 50.0, &mut got_pts, &mut got_d2);
-        let mut ref_cands: Vec<(f32, f32, f32, f32)> = live[..live_n]
-            .iter()
-            .map(|p| {
-                let dx = p.x - q[0];
-                let dy = p.y - q[1];
-                let dz = p.z - q[2];
-                (dx * dx + dy * dy + dz * dz, p.x, p.y, p.z)
-            })
-            .filter(|c| (c.0 as f64) <= 2500.0)
-            .collect();
-        ref_cands.sort_by(|a, b| {
-            a.0.total_cmp(&b.0)
-                .then_with(|| a.1.total_cmp(&b.1))
-                .then_with(|| a.2.total_cmp(&b.2))
-                .then_with(|| a.3.total_cmp(&b.3))
-        });
-        ref_cands.truncate(5);
-        assert_eq!(got_n, ref_cands.len());
-        for i in 0..got_n {
-            assert_eq!((got_d2[i], got_pts[i].x, got_pts[i].y, got_pts[i].z), ref_cands[i]);
-        }
     }
 }
 
@@ -715,55 +491,7 @@ fn esekf_so3_log_predict_pose6_full21_and_joseph_parity() {
 }
 
 #[test]
-fn bench_spatial_grid_100k_and_esekf_latencies() {
-    const N_MAP: usize = 100_000;
-    const N_INSERT: usize = 2_000;
-    const N_KNN: usize = 2_000;
-
-    let mut rng = 0x5EED_1234_ABCD_EF01u64;
-    let mut next_f32 = || -> f32 {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        ((rng >> 40) as f32) / ((1u32 << 24) as f32)
-    };
-
-    let mut map_pts = Vec::with_capacity(N_MAP);
-    for _ in 0..N_MAP {
-        map_pts.push(make_ikd_pt(
-            next_f32() * 80.0 - 40.0,
-            next_f32() * 80.0 - 40.0,
-            next_f32() * 6.0 - 1.0,
-        ));
-    }
-    let mut insert_pts = Vec::with_capacity(N_INSERT);
-    for _ in 0..N_INSERT {
-        insert_pts.push(make_ikd_pt(
-            next_f32() * 80.0 - 40.0,
-            next_f32() * 80.0 - 40.0,
-            next_f32() * 6.0 - 1.0,
-        ));
-    }
-
-    let mut store = SpatialPointGrid::new(0.5).unwrap();
-
-    let t_build = Instant::now();
-    store.build(&map_pts);
-    let build_ms = t_build.elapsed().as_secs_f64() * 1.0e3;
-    assert_eq!(store.valid_num(), N_MAP);
-
-    let t_knn = Instant::now();
-    let mut out_pts = [LtSlamPoint::default(); 5];
-    let mut out_d2 = [0.0_f32; 5];
-    let mut total_found = 0usize;
-    for q in &insert_pts[..N_KNN] {
-        total_found += store.nearest_search([q.x, q.y, q.z], 5, 25.0, &mut out_pts, &mut out_d2);
-    }
-    let knn_ms = t_knn.elapsed().as_secs_f64() * 1.0e3;
-    assert!(total_found >= N_KNN * 4);
-
-    let t_ins = Instant::now();
-    store.add_points(&insert_pts, true);
-    let ins_ms = t_ins.elapsed().as_secs_f64() * 1.0e3;
-
+fn bench_esekf_latencies() {
     // ESEKF propagation + Pose6 Woodbury step + Joseph update latency over 1000 runs.
     const ESEKF_RUNS: usize = 1_000;
     let noise = LtSlamEskfNoise::default();
@@ -809,98 +537,11 @@ fn bench_spatial_grid_100k_and_esekf_latencies() {
     let jos_us = t_jos.elapsed().as_secs_f64() * 1.0e6 / (ESEKF_RUNS as f64);
 
     println!(
-        "\n[lingtu_slam_core Wave-3 SpatialPointGrid 100k & ESEKF Benchmark]\n  \
-         SpatialPointGrid Build ({N_MAP} pts): {build_ms:.2} ms\n  \
-         SpatialPointGrid 5-NN ({N_KNN} queries in {N_MAP}-pt map): {knn_ms:.2} ms ({:.2} us/query)\n  \
-         SpatialPointGrid Add_Points downsample ({N_INSERT} pts): {ins_ms:.2} ms ({:.2} us/pt)\n  \
+        "\n[lingtu_slam_core ESEKF Benchmark]\n  \
          ESEKF predict (21-state): {pred_us:.2} us/step\n  \
          ESEKF Pose6 Woodbury + cov finalize: {p6_us:.2} us/step\n  \
-         ESEKF Joseph update (M=3, 21-state): {jos_us:.2} us/step",
-        knn_ms * 1000.0 / (N_KNN as f64),
-        ins_ms * 1000.0 / (N_INSERT as f64),
+         ESEKF Joseph update (M=3, 21-state): {jos_us:.2} us/step"
     );
-}
-
-#[test]
-fn ikdmap_octree_plane_refresh_pruning_and_hybrid_buckets() {
-    let mut cfg = LtSlamIkdMapConfig::default();
-    cfg.local_map_cube_len = 10.0;
-    cfg.local_map_detect_range = 1.0;
-    cfg.local_map_move_threshold = 1.5;
-    let mut map = IkdMap::new(cfg).unwrap();
-    assert!(map.init(0.01));
-
-    // 1. Two distinct parallel horizontal planes in one 1 m root cell must stay distinct.
-    let mut parallel_pts = Vec::new();
-    for z in [0.2_f32, 0.8_f32] {
-        for ix in 0..3 {
-            for iy in 0..3 {
-                parallel_pts.push(make_ikd_pt(
-                    0.2 + ix as f32 * 0.1,
-                    0.2 + iy as f32 * 0.1,
-                    z,
-                ));
-            }
-        }
-    }
-    let mut covs = vec![0.0_f64; parallel_pts.len() * 9];
-    for i in 0..parallel_pts.len() {
-        covs[i * 9] = 0.0016;
-        covs[i * 9 + 4] = 0.0016;
-        covs[i * 9 + 8] = 0.0016;
-    }
-    let add_res = map.add(&parallel_pts, Some(&covs)).unwrap();
-    assert_eq!(add_res.was_initial_build, 1);
-    assert_eq!(map.valid_num(), 18);
-    assert_eq!(map.covariance_count(), 18);
-
-    let q = make_ikd_pt(0.3, 0.3, 0.21);
-    let planes = map.plane_candidates_single(&q, &[], 0.05);
-    assert_eq!(planes.len(), 2);
-    assert!(planes.iter().any(|p| (p.center[2] - 0.2).abs() < 1e-6 && p.support_points == 9));
-    assert!(planes.iter().any(|p| (p.center[2] - 0.8).abs() < 1e-6 && p.support_points == 9));
-    assert_eq!(map.plane_cache_root_count(), 1);
-    assert_eq!(map.point_bucket_count(), 0);
-
-    // 2. Collinear points stay non-planar and lazily allocate hybrid point buckets only when requested.
-    map.reset();
-    assert_eq!(map.plane_cache_root_count(), 0);
-    assert_eq!(map.covariance_count(), 0);
-    let line_pts: Vec<LtSlamPoint> = (0..12)
-        .map(|i| make_ikd_pt(0.1 + 0.06 * i as f32, 0.2, 0.3))
-        .collect();
-    map.add(&line_pts, None).unwrap();
-    let batch_no_hybrid = map
-        .plane_candidates_batch(&[make_ikd_pt(0.2, 0.2, 0.3)], &[], &[0, 0], &[1], 0.05, false)
-        .unwrap();
-    assert!(batch_no_hybrid.planes.is_empty());
-    assert!(batch_no_hybrid.point_buckets.is_empty());
-    assert_eq!(map.point_bucket_count(), 0);
-
-    let batch_hybrid = map
-        .plane_candidates_batch(&[make_ikd_pt(0.2, 0.2, 0.3)], &[], &[0, 0], &[1], 0.05, true)
-        .unwrap();
-    assert!(batch_hybrid.planes.is_empty());
-    assert!(!batch_hybrid.point_buckets.is_empty());
-    assert!(map.point_bucket_count() > 0);
-
-    // 3. Adding a second parallel line matures the cell into a plane and drops point buckets.
-    let line_pts_2: Vec<LtSlamPoint> = (0..12)
-        .map(|i| make_ikd_pt(0.1 + 0.06 * i as f32, 0.5, 0.3))
-        .collect();
-    map.add(&line_pts_2, None).unwrap();
-    let batch_mature = map
-        .plane_candidates_batch(&[make_ikd_pt(0.2, 0.2, 0.3)], &[], &[0, 0], &[1], 0.05, true)
-        .unwrap();
-    assert!(!batch_mature.planes.is_empty());
-    assert!(batch_mature.point_buckets.is_empty());
-    assert_eq!(map.point_bucket_count(), 0);
-
-    // 4. Local-cube `remove_far` purges out-of-cube geometry, covariances, and roots.
-    let (_, cnt0) = map.remove_far([0.0, 0.0, 0.0]);
-    assert_eq!(cnt0, 0);
-    let (_, cnt1) = map.remove_far([4.5, 0.0, 0.0]);
-    assert_eq!(cnt1, 1);
 }
 
 #[test]
@@ -1291,7 +932,7 @@ fn seed_verify() {
     assert_eq!(r_cancel.status, LT_SLAM_SEED_CANCELLED);
 }
 
-// SpatialChunkStore cold write, warm manifest hit, LRU eviction, radius filter, and nearest tile.
+// ChunkStore warm manifest open, LRU eviction, radius filter, and nearest tile.
 #[test]
 fn chunk_store_io() {
     let dir = std::env::temp_dir().join(format!(
@@ -1303,27 +944,57 @@ fn chunk_store_io() {
     let pcd = dir.join("map.pcd");
     std::fs::write(&pcd, b"dummy pcd stamp").unwrap();
 
-    let mut pts = Vec::new();
-    for tx in 0..5 {
-        for i in 0..20 {
-            pts.push(LtSlamChunkPoint {
-                x: (tx as f32) * 20.0 + (i as f32) * 0.5,
-                y: 2.0,
-                z: 0.5,
-                intensity: i as f32,
-            });
-        }
-    }
     let mut cold = ChunkStore::new(4);
     assert!(cold.try_open_manifest(&pcd, 20.0, 50).unwrap().is_none());
-    let (meta, chunked) = cold.build_from_points(&pcd, &pts, 20.0, 50).unwrap();
-    assert!(chunked);
-    assert_eq!(meta.point_count, 100);
-    assert_eq!(cold.total_tile_count(), 5);
+
+    // Write valid LTCHNK01 manifest + 5 tiles (20 pts each = 100 pts).
+    let chunks_dir = dir.join(".chunks");
+    std::fs::create_dir_all(&chunks_dir).unwrap();
+    for tx in 0..5i32 {
+        let mut raw = Vec::with_capacity(20 * 16);
+        for i in 0..20 {
+            let x = (tx as f32) * 20.0 + (i as f32) * 0.5;
+            raw.extend_from_slice(&x.to_le_bytes());
+            raw.extend_from_slice(&2.0_f32.to_le_bytes());
+            raw.extend_from_slice(&0.5_f32.to_le_bytes());
+            raw.extend_from_slice(&(i as f32).to_le_bytes());
+        }
+        std::fs::write(chunks_dir.join(format!("c_{tx}_0.bin")), raw).unwrap();
+    }
+    let meta_fs = std::fs::metadata(&pcd).unwrap();
+    let pcd_size = meta_fs.len();
+    let pcd_mtime_ns = match meta_fs
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+    {
+        Ok(d) => d.as_nanos().min(i64::MAX as u128) as i64,
+        Err(e) => -(e.duration().as_nanos().min(i64::MAX as u128) as i64),
+    };
+    let mut manifest = Vec::with_capacity(72 + 5 * 16);
+    manifest.extend_from_slice(b"LTCHNK01");
+    manifest.extend_from_slice(&1u32.to_le_bytes());
+    manifest.extend_from_slice(&5u32.to_le_bytes());
+    manifest.extend_from_slice(&pcd_size.to_le_bytes());
+    manifest.extend_from_slice(&pcd_mtime_ns.to_le_bytes());
+    manifest.extend_from_slice(&100u64.to_le_bytes());
+    manifest.extend_from_slice(&20.0_f32.to_le_bytes());
+    for v in [0.0_f32, 2.0, 0.5, 89.5, 2.0, 0.5] {
+        manifest.extend_from_slice(&v.to_le_bytes());
+    }
+    manifest.extend_from_slice(&0u32.to_le_bytes());
+    for tx in 0..5i32 {
+        manifest.extend_from_slice(&tx.to_le_bytes());
+        manifest.extend_from_slice(&0i32.to_le_bytes());
+        manifest.extend_from_slice(&20u32.to_le_bytes());
+        manifest.extend_from_slice(&0u32.to_le_bytes());
+    }
+    std::fs::write(chunks_dir.join("manifest.bin"), manifest).unwrap();
 
     let mut warm = ChunkStore::new(4);
     let warm_meta = warm.try_open_manifest(&pcd, 20.0, 50).unwrap().unwrap();
     assert_eq!(warm_meta.point_count, 100);
+    assert_eq!(warm.total_tile_count(), 5);
 
     let est = warm.estimate_radius_points(0.0, 2.0, 10.0);
     let mut buf = vec![LtSlamChunkPoint::default(); est];
@@ -1775,53 +1446,6 @@ fn pose6_full21_rot_parity() {
 }
 
 #[test]
-fn ikdmap_mature_plane_freeze_and_offplane_refresh() {
-    let mut map = IkdMap::new(LtSlamIkdMapConfig {
-        knn: 5,
-        default_map_resolution: 0.05,
-        local_map_cube_len: 100.0,
-        local_map_detect_range: 20.0,
-        ..Default::default()
-    })
-    .unwrap();
-    map.init(0.05);
-
-    // Populate one root cell [0,1)^3 with 50 points >= MATURE_PLANE_SUPPORT (40).
-    let mut pts = Vec::with_capacity(50);
-    let mut covs = Vec::with_capacity(50 * 9);
-    for ix in 0..10 {
-        for iy in 0..5 {
-            pts.push(make_ikd_pt(0.08 + 0.08 * (ix as f32), 0.1 + 0.16 * (iy as f32), 0.3));
-            covs.extend_from_slice(&[0.001, 0.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0, 0.001]);
-        }
-    }
-    map.add(&pts, Some(&covs)).unwrap();
-
-    let query = make_ikd_pt(0.45, 0.45, 0.31);
-    let near = [pts[0], pts[1], pts[2], pts[3], pts[4]];
-    let initial = map.plane_candidates_single(&query, &near, 0.05);
-    assert_eq!(initial.len(), 1);
-    assert_eq!(initial[0].support_points, 50);
-
-    // An on-plane insertion within 2 cm in its own voxel must not dirty or jitter the mature plane.
-    let on_plane = [make_ikd_pt(0.87, 0.87, 0.305)];
-    let one_cov = [0.001, 0.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0, 0.001];
-    map.add(&on_plane, Some(&one_cov)).unwrap();
-    let after_on = map.plane_candidates_single(&query, &near, 0.05);
-    assert_eq!(after_on.len(), 1);
-    assert_eq!(after_on[0].support_points, 50);
-    assert!((after_on[0].center[2] - initial[0].center[2]).abs() < 1e-12);
-
-    // An off-plane insertion (> 2 cm) in another voxel must mark the root dirty so candidates refresh.
-    let off_plane = [make_ikd_pt(0.92, 0.92, 0.34)];
-    map.add(&off_plane, Some(&one_cov)).unwrap();
-    let after_off = map.plane_candidates_single(&query, &near, 0.05);
-    assert_eq!(after_off.len(), 1);
-    assert_eq!(after_off[0].support_points, 52);
-    assert!(after_off[0].center[2] > initial[0].center[2]);
-}
-
-#[test]
 fn voxel_centroid_scratch_repeatability() {
     let make = |x: f32, y: f32, z: f32, i: f32| LtSlamPoint {
         x,
@@ -1861,52 +1485,6 @@ fn voxel_centroid_scratch_repeatability() {
     for i in 0..n1 {
         assert_eq!(out_large[i], out_large2[i]);
     }
-}
-
-#[test]
-fn ikdmap_enforce_point_limit_dirties_mature_plane() {
-    let mut map = IkdMap::new(LtSlamIkdMapConfig {
-        knn: 5,
-        default_map_resolution: 0.05,
-        local_map_cube_len: 500.0,
-        local_map_detect_range: 20.0,
-        max_map_points: 45,
-        ..Default::default()
-    })
-    .unwrap();
-    map.init(0.05);
-
-    let mut pts = Vec::with_capacity(45);
-    let mut covs = Vec::with_capacity(45 * 9);
-    for ix in 0..9 {
-        for iy in 0..5 {
-            pts.push(make_ikd_pt(0.08 + 0.08 * (ix as f32), 0.1 + 0.16 * (iy as f32), 0.3));
-            covs.extend_from_slice(&[0.001, 0.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0, 0.001]);
-        }
-    }
-    map.add(&pts, Some(&covs)).unwrap();
-
-    let query = make_ikd_pt(0.45, 0.45, 0.31);
-    let near = [pts[0], pts[1], pts[2], pts[3], pts[4]];
-    let initial = map.plane_candidates_single(&query, &near, 0.05);
-    assert_eq!(initial.len(), 1);
-    assert_eq!(initial[0].support_points, 45);
-
-    // Move local-map anchor far away, then add 15 distant points so budget pruning
-    // deletes 15 points from the mature [0,1)^3 root.
-    map.remove_far([50.0, 0.0, 0.0]);
-    let mut far_pts = Vec::with_capacity(15);
-    let mut far_covs = Vec::with_capacity(15 * 9);
-    for k in 0..15 {
-        far_pts.push(make_ikd_pt(50.1 + 0.2 * (k as f32), 0.2, 0.3));
-        far_covs.extend_from_slice(&[0.001, 0.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0, 0.001]);
-    }
-    let add_res = map.add(&far_pts, Some(&far_covs)).unwrap();
-    assert_eq!(add_res.pruned_count, 15);
-
-    let refreshed = map.plane_candidates_single(&query, &near, 0.05);
-    assert_eq!(refreshed.len(), 1);
-    assert!(refreshed[0].support_points < 45);
 }
 
 #[test]
@@ -2106,7 +1684,6 @@ fn voxel_map_plane_fit_and_freeze() {
     correspondence::compute_map_point_covariances(&floor, &id_ext, &st, 0.001, &mut covs).unwrap();
     let res = map.add(&floor, Some(&covs)).unwrap();
     assert_eq!(res.submitted_count, 105);
-    assert_eq!(map.tree().valid_num(), 0);
     assert_eq!(map.plane_cache_root_count(), 1);
     assert!(map.valid_num() >= 1);
     let mut snap = vec![LtSlamPoint::default(); map.valid_num()];
@@ -2210,6 +1787,83 @@ fn voxel_map_subdivides_corner_and_boundary_match() {
     assert_eq!(vm.root_count(), 0);
 }
 
+// Hybrid/deep-layer pre-gate enforces max_map_points and drops all roots past distance cutoff.
+#[test]
+fn voxel_map_budget_and_cutoff() {
+    let mut vm = VoxelMap::new(VoxelMapConfig {
+        root_voxel_size_m: 1.0,
+        max_layer: 3,
+        min_plane_points: 5,
+        update_stride: 5,
+        max_points_per_cell: 100,
+        max_points_per_voxel: 128,
+        reduction_ratio: 4,
+        max_map_points: 150,
+        plane_fit_rmse_threshold: 0.05,
+        hybrid_enabled: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Populate two flat roots (at x=0.5 and x=5.5) with ~100 hybrid grid_points each (~200 total).
+    // Only 2 roots exist (2 * 64 = 128 <= 150), so the old `* 64` pre-gate skipped pruning.
+    let mut pts = Vec::new();
+    for &rx in &[0.0_f32, 5.0_f32] {
+        for ix in 0..10 {
+            for iy in 0..10 {
+                pts.push(make_ikd_pt(
+                    rx + 0.05 + (ix as f32) * 0.095,
+                    0.05 + (iy as f32) * 0.095,
+                    0.05,
+                ));
+            }
+        }
+    }
+    vm.add(&pts, None).unwrap();
+    assert!(
+        vm.valid_num() <= 150,
+        "max_map_points budget exceeded: valid_num={}",
+        vm.valid_num()
+    );
+    assert_eq!(vm.root_count(), 1);
+
+    // Distance cutoff: near root (~80 pts) + mid root (~80 pts) + tiny far root (1 pt at x=30.5).
+    // Once the closer mid root exceeds budget (120), the farther tiny root must also be dropped.
+    let mut vm2 = VoxelMap::new(VoxelMapConfig {
+        root_voxel_size_m: 1.0,
+        max_layer: 3,
+        min_plane_points: 5,
+        update_stride: 5,
+        max_points_per_cell: 100,
+        max_points_per_voxel: 128,
+        reduction_ratio: 4,
+        max_map_points: 120,
+        plane_fit_rmse_threshold: 0.05,
+        hybrid_enabled: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut pts2 = Vec::new();
+    for &rx in &[1.0_f32, 5.0_f32] {
+        for ix in 0..9 {
+            for iy in 0..9 {
+                pts2.push(make_ikd_pt(
+                    rx + 0.05 + (ix as f32) * 0.1,
+                    0.05 + (iy as f32) * 0.1,
+                    0.05,
+                ));
+            }
+        }
+    }
+    pts2.push(make_ikd_pt(30.5, 0.5, 0.05));
+    vm2.add(&pts2, None).unwrap();
+    assert_eq!(vm2.root_count(), 1, "far tiny root must be dropped past cutoff");
+    let mut snap = vec![LtSlamPoint::default(); vm2.valid_num()];
+    let n = vm2.snapshot_into(&mut snap);
+    assert!(n > 0 && n <= 120);
+    assert!(snap[..n].iter().all(|p| p.x < 3.0), "only nearest root should remain");
+}
+
 fn make_raw_pt(x: f32, line: u8, tag: u8) -> LtSlamRawTimedPoint {
     LtSlamRawTimedPoint {
         x,
@@ -2267,14 +1921,16 @@ fn livox_tag_rejects_low_reserved() {
 
     let kept: Vec<u8> = out[..n].iter().map(|p| p.intensity as u8).collect();
     let expected: Vec<u8> = (0u8..=255)
-        .filter(|&t| (t & 0x30) < 0x10 && (t & 0x0C) < 0x08 && (t & 0x03) < 0x02)
+        .filter(|&t| (t & 0x30) < 0x20 && (t & 0x0C) < 0x08 && (t & 0x03) < 0x02)
         .collect();
     assert_eq!(kept, expected);
 
-    // Explicit checks for multipath (0x10/0x20/0x30), spatial dust/rain (0x08/0x0C), and edge-dragging (0x02/0x03).
-    for bad in [0x02_u8, 0x03, 0x08, 0x0C, 0x10, 0x12, 0x13, 0x18, 0x1C, 0x20, 0x30] {
+    // Explicit checks for low/reserved confidence (0x20/0x30), spatial dust/rain (0x08/0x0C), and edge-dragging (0x02/0x03).
+    // Medium confidence 0x10 is accepted per FAST-LIO2 preprocess.cpp:168.
+    for bad in [0x02_u8, 0x03, 0x08, 0x0C, 0x12, 0x13, 0x18, 0x1C, 0x20, 0x30] {
         assert!(!kept.contains(&bad), "tag 0x{bad:02X} must be rejected");
     }
+    assert!(kept.contains(&0x10), "medium-confidence tag 0x10 must be kept");
 
     // Rejected tags and line >= 6 must not advance the stride counter.
     let strided_raw = [
@@ -2422,7 +2078,7 @@ fn bench_w6_slam_core() {
         black_box(st.estimation_count);
     });
 
-    // SpatialPointGrid kNN (3,000 queries on 50k room map)
+    // VoxelMap correspondence + pose6 accumulation (3,000 scan pts against 50k map)
     const N_MAP: usize = 50_000;
     let mut room_pts = Vec::with_capacity(N_MAP);
     for i in 0..N_MAP {
@@ -2436,8 +2092,6 @@ fn bench_w6_slam_core() {
         };
         room_pts.push(pt);
     }
-    let mut spg = SpatialPointGrid::new(0.2).unwrap();
-    spg.build(&room_pts);
     let mut scan_3k = Vec::with_capacity(3_000);
     for i in 0..3_000 {
         let j = (next_f32() - 0.5) * 0.01;
@@ -2449,17 +2103,7 @@ fn bench_w6_slam_core() {
         };
         scan_3k.push(pt);
     }
-    let mut out_knn = [LtSlamPoint::default(); 5];
-    let mut out_d2 = [0.0f32; 5];
-    let spg_knn_us = median_us(2, 7, 5, || {
-        let mut hits = 0usize;
-        for pt in &scan_3k {
-            hits += spg.nearest_search([pt.x, pt.y, pt.z], 5, 2.24, &mut out_knn, &mut out_d2);
-        }
-        black_box(hits);
-    });
 
-    // VoxelMap correspondence + pose6 accumulation (3,000 scan pts against 50k map)
     let mut covs = vec![0.0_f64; room_pts.len() * 9];
     for i in 0..room_pts.len() {
         covs[i * 9] = 0.0004;
@@ -2500,7 +2144,7 @@ fn bench_w6_slam_core() {
     });
 
     println!(
-        "[W6_BENCH slam_core] select_20k={select_us:.1}us | deskew_20k={deskew_us:.1}us | scale_vox_20k={vox_us:.1}us | spg_knn_3k={spg_knn_us:.1}us | vm_corr_pose6_3k={vm_corr_us:.1}us | localizability_3k={loc_us:.1}us"
+        "[W6_BENCH slam_core] select_20k={select_us:.1}us | deskew_20k={deskew_us:.1}us | scale_vox_20k={vox_us:.1}us | vm_corr_pose6_3k={vm_corr_us:.1}us | localizability_3k={loc_us:.1}us"
     );
 }
 

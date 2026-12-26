@@ -20,14 +20,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use lingtu_map_opt_core::se3::{quat_from_rot, LtMapOptPoint};
 use lingtu_slam_core::esekf::LtSlamEskfState;
 use lingtu_slam_core::math::{
-    add3, cross3, mat3_mul, mat3_vec, norm3, quat_wxyz_to_rot, row_major_to_mat3, sub3, transpose3,
+    add3, cross3, mat3_mul, mat3_vec, quat_wxyz_to_rot, row_major_to_mat3, sub3, transpose3,
 };
 
 use crate::frames::{compose_poses, inverse_pose};
 use crate::ltlio_frontend::{localizability_category_name, LtlioFrontend, LtlioFrontendConfig};
 use crate::ltlio_geometry_json::ltlio_geometry_json;
 use crate::map_chunks::{ChunkPoint, SpatialChunkStore};
-use crate::map_icp::{MapIcp, MapIcpConfig};
+use crate::map_icp::MapIcp;
 use crate::native_relocalizer::{
     Bbs3dGlobalLocalizer, GlobalLocalizer, NativeRelocalizer, NativeRelocalizerConfig,
     RelocalizationProgress, RelocalizeOutcome, UnavailableGlobalLocalizer,
@@ -93,7 +93,9 @@ fn rot_from_pose(pose: &Pose3d) -> [[f64; 3]; 3] {
 }
 
 struct AsyncRelocalizeJob {
+    job_id: u64,
     done: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
     outcome: Arc<Mutex<Option<RelocalizeOutcome>>>,
     global_cancel: Option<Arc<AtomicBool>>,
     handle: Option<JoinHandle<()>>,
@@ -106,10 +108,12 @@ struct AsyncSaveJob {
     done: Arc<AtomicBool>,
     result: Arc<Mutex<Option<(Status, usize)>>>,
     handle: Option<JoinHandle<()>>,
+    captured_observation_sequence: u64,
 }
 
 struct AsyncLoadMapJob {
     done: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
     result: Arc<Mutex<Option<Result<NativeRelocalizer, String>>>>,
     handle: Option<JoinHandle<()>>,
     started_at: Instant,
@@ -120,10 +124,13 @@ pub struct LtlioBackend {
     frontend: LtlioFrontend,
     online_loop: OnlineLoopBackend,
     relocalizer: Arc<Mutex<NativeRelocalizer>>,
+    reloc_cfg_cache: NativeRelocalizerConfig,
+    global_localizer_enabled: bool,
     map_icp: Arc<MapIcp>,
     global_cancel: Option<Arc<AtomicBool>>,
     reloc_progress: Arc<RelocalizationProgress>,
     reloc_attempt: u32,
+    reloc_job_seq: u64,
     localizing_since: Option<Instant>,
     reloc_gate_cfg: RelocalizationGateConfig,
     track_gate_cfg: RelocalizationGateConfig,
@@ -154,8 +161,10 @@ pub struct LtlioBackend {
     pending_lidar: VecDeque<LidarFrame>,
     outputs: SlamOutputs,
     async_relocalize: Option<AsyncRelocalizeJob>,
+    retired_relocalize_jobs: Vec<AsyncRelocalizeJob>,
     async_save: Option<AsyncSaveJob>,
     async_load_map: Option<AsyncLoadMapJob>,
+    retired_load_jobs: Vec<AsyncLoadMapJob>,
 }
 
 impl Default for LtlioBackend {
@@ -167,12 +176,18 @@ impl Default for LtlioBackend {
 impl Drop for LtlioBackend {
     fn drop(&mut self) {
         self.cancel_relocalize_async();
+        self.cancel_load_map_async();
+        for mut job in self.retired_relocalize_jobs.drain(..) {
+            if let Some(h) = job.handle.take() {
+                let _ = h.join();
+            }
+        }
         if let Some(mut job) = self.async_save.take() {
             if let Some(h) = job.handle.take() {
                 let _ = h.join();
             }
         }
-        if let Some(mut job) = self.async_load_map.take() {
+        for mut job in self.retired_load_jobs.drain(..) {
             if let Some(h) = job.handle.take() {
                 let _ = h.join();
             }
@@ -244,23 +259,10 @@ fn yaml_vec_f64(doc: &YamlValue, key: &str, expected: usize) -> Option<Vec<f64>>
     Some(out)
 }
 
-fn parse_env_bool(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "0" | "false" | "no" | "off" => Some(false),
-        "1" | "true" | "yes" | "on" => Some(true),
-        _ => None,
-    }
-}
-
 fn apply_online_env(om: &mut OnlineMappingConfig, get_env: impl Fn(&str) -> Option<String>) {
     if let Some(raw) = get_env("LINGTU_SLAM_MAX_PATCH_SNAPSHOTS") {
         if let Ok(v) = raw.trim().parse::<usize>() {
             om.max_patch_snapshots = v;
-        }
-    }
-    if let Some(raw) = get_env("LINGTU_SLAM_ONLINE_DUFO") {
-        if let Some(v) = parse_env_bool(&raw) {
-            om.enable_online_dufo = v;
         }
     }
 }
@@ -297,6 +299,27 @@ fn parse_profile_configs(
         require_alignment_degeneracy_metrics: true,
     };
 
+    let set_f64 = |d: &YamlValue, k: &str, out: &mut f64| {
+        if let Some(v) = yaml_f64(d, k) {
+            *out = v;
+        }
+    };
+    let set_pos_f64 = |d: &YamlValue, k: &str, out: &mut f64| {
+        if let Some(v) = yaml_f64(d, k).filter(|v| *v > 0.0 && v.is_finite()) {
+            *out = v;
+        }
+    };
+    let set_nonneg_f64 = |d: &YamlValue, k: &str, out: &mut f64| {
+        if let Some(v) = yaml_f64(d, k).filter(|v| *v >= 0.0 && v.is_finite()) {
+            *out = v;
+        }
+    };
+    let set_bool = |d: &YamlValue, k: &str, out: &mut bool| {
+        if let Some(v) = yaml_bool(d, k) {
+            *out = v;
+        }
+    };
+
     if let Some(v) = yaml_i64(doc, "imu_init_num") {
         fe.imu.imu_init_samples = v.max(1) as usize;
     }
@@ -306,25 +329,11 @@ fn parse_profile_configs(
     if let Some(v) = yaml_i64(doc, "max_lidar_buffer") {
         rt.max_lidar_buffer = v.max(1) as usize;
     }
-    if let Some(v) = yaml_f64(doc, "max_imu_gap_s") {
-        if v > 0.0 && v.is_finite() {
-            fe.imu.max_imu_gap_s = v;
-        }
-    }
-    if let Some(v) = yaml_f64(doc, "max_sensor_time_jump_s") {
-        if v > 0.0 && v.is_finite() {
-            rt.max_sensor_time_jump_s = v;
-        }
-    }
-    if let Some(v) = yaml_f64(doc, "acc_scale") {
-        if v > 0.0 && v.is_finite() {
-            fe.imu.acc_scale = v;
-        }
-    }
-    if let Some(v) = yaml_f64(doc, "time_diff_lidar_to_imu") {
-        if v.is_finite() {
-            fe.time_diff_lidar_to_imu = v;
-        }
+    set_pos_f64(doc, "max_imu_gap_s", &mut fe.imu.max_imu_gap_s);
+    set_pos_f64(doc, "max_sensor_time_jump_s", &mut rt.max_sensor_time_jump_s);
+    set_pos_f64(doc, "acc_scale", &mut fe.imu.acc_scale);
+    if let Some(v) = yaml_f64(doc, "time_diff_lidar_to_imu").filter(|v| v.is_finite()) {
+        fe.time_diff_lidar_to_imu = v;
     }
     if let Some(v) = yaml_f64(doc, "imu_static_acc_thresh") {
         fe.imu.static_acc_thresh = v.max(0.0);
@@ -340,17 +349,15 @@ fn parse_profile_configs(
     if let Some(t) = yaml_vec_f64(doc, "navigation_body_from_imu_translation", 3) {
         rt.t_bi = [t[0], t[1], t[2]];
     }
-    if let Some(v) = yaml_f64(doc, "na") {
-        fe.imu.noise.acc_noise_var = v * v;
-    }
-    if let Some(v) = yaml_f64(doc, "ng") {
-        fe.imu.noise.gyro_noise_var = v * v;
-    }
-    if let Some(v) = yaml_f64(doc, "nba") {
-        fe.imu.noise.acc_bias_rw_var = v * v;
-    }
-    if let Some(v) = yaml_f64(doc, "nbg") {
-        fe.imu.noise.gyro_bias_rw_var = v * v;
+    for (key, dst) in [
+        ("na", &mut fe.imu.noise.acc_noise_var),
+        ("ng", &mut fe.imu.noise.gyro_noise_var),
+        ("nba", &mut fe.imu.noise.acc_bias_rw_var),
+        ("nbg", &mut fe.imu.noise.gyro_bias_rw_var),
+    ] {
+        if let Some(v) = yaml_f64(doc, key) {
+            *dst = v * v;
+        }
     }
 
     if let Some(r) = yaml_vec_f64(doc, "imu_from_lidar_rotation", 9)
@@ -381,103 +388,47 @@ fn parse_profile_configs(
     {
         fe.point_filter_num = v.max(1) as i32;
     }
-    if let Some(v) = yaml_f64(doc, "scan_resolution") {
-        fe.scan_resolution = v;
+    set_f64(doc, "scan_resolution", &mut fe.scan_resolution);
+    if let Some(v) = yaml_f64(doc, "map_resolution").filter(|v| *v > 0.0) {
+        fe.map_resolution = v;
+        fe.ikd_map.default_map_resolution = v;
     }
-    if let Some(v) = yaml_f64(doc, "map_resolution") {
-        if v > 0.0 {
-            fe.map_resolution = v;
-            fe.ikd_map.default_map_resolution = v;
-        }
+    if let Some(v) = yaml_f64(doc, "det_range").filter(|v| *v > 0.0) {
+        fe.det_range_m = v;
+        fe.ikd_map.local_map_detect_range = v;
     }
-    if let Some(v) = yaml_f64(doc, "det_range") {
-        if v > 0.0 {
-            fe.det_range_m = v;
-            fe.ikd_map.local_map_detect_range = v;
-        }
-    }
-    if let Some(v) = yaml_f64(doc, "cube_len") {
-        if v > 0.0 && v.is_finite() {
-            fe.ikd_map.local_map_cube_len = v;
-        }
-    }
-    if let Some(v) = yaml_f64(doc, "move_thresh") {
-        if v > 0.0 && v.is_finite() {
-            fe.ikd_map.local_map_move_threshold = v;
-        }
-    }
-    if let Some(v) = yaml_i64(doc, "max_map_points") {
-        if v > 0 {
-            fe.ikd_map.max_map_points = v as usize;
-        }
+    set_pos_f64(doc, "cube_len", &mut fe.ikd_map.local_map_cube_len);
+    set_pos_f64(doc, "move_thresh", &mut fe.ikd_map.local_map_move_threshold);
+    if let Some(v) = yaml_i64(doc, "max_map_points").filter(|v| *v > 0) {
+        fe.ikd_map.max_map_points = v as usize;
     }
     if let Some(v) = yaml_i64(doc, "max_iteration").or_else(|| yaml_i64(doc, "ieskf_max_iter")) {
         fe.max_iterations = v.max(1) as usize;
     }
-    if let Some(v) = yaml_bool(doc, "use_pose6_lidar_update") {
-        fe.use_pose6_update = v;
+    set_bool(doc, "use_pose6_lidar_update", &mut fe.use_pose6_update);
+    if let Some(v) = yaml_f64(doc, "lidar_cov_inv").filter(|v| *v > 0.0 && v.is_finite()) {
+        fe.lidar_prior_scale = 1.0 / v;
     }
-    if let Some(v) = yaml_f64(doc, "lidar_cov_inv") {
-        if v > 0.0 && v.is_finite() {
-            fe.lidar_prior_scale = 1.0 / v;
-        }
+    set_pos_f64(doc, "lidar_prior_scale", &mut fe.lidar_prior_scale);
+    set_nonneg_f64(doc, "stationary_thresh", &mut fe.stationary_insert_thresh_m);
+    set_pos_f64(doc, "hybrid_point_weight", &mut fe.hybrid_point_weight);
+    set_pos_f64(
+        doc,
+        "hybrid_point_initial_threshold_m",
+        &mut fe.hybrid_point_initial_threshold_m,
+    );
+    set_pos_f64(doc, "plane_fit_rmse_threshold", &mut fe.plane_fit_rmse_threshold);
+    set_bool(doc, "voxel_map_enabled", &mut fe.voxel_map_enabled);
+    set_pos_f64(doc, "voxel_map_root_size_m", &mut fe.voxel_map_root_size_m);
+    if let Some(v) = yaml_i64(doc, "voxel_map_max_layer").filter(|v| (1..=5).contains(v)) {
+        fe.voxel_map_max_layer = v as i32;
     }
-    if let Some(v) = yaml_f64(doc, "lidar_prior_scale") {
-        if v > 0.0 && v.is_finite() {
-            fe.lidar_prior_scale = v;
-        }
+    if let Some(v) = yaml_i64(doc, "voxel_map_max_points_per_cell").filter(|v| *v >= 6) {
+        fe.voxel_map_max_points_per_cell = v as usize;
     }
-    if let Some(v) = yaml_f64(doc, "stationary_thresh") {
-        if v >= 0.0 && v.is_finite() {
-            fe.stationary_insert_thresh_m = v;
-        }
-    }
-    if let Some(v) = yaml_f64(doc, "hybrid_point_weight") {
-        if v > 0.0 && v.is_finite() {
-            fe.hybrid_point_weight = v;
-        }
-    }
-    if let Some(v) = yaml_f64(doc, "hybrid_point_initial_threshold_m") {
-        if v > 0.0 && v.is_finite() {
-            fe.hybrid_point_initial_threshold_m = v;
-        }
-    }
-    if let Some(v) = yaml_f64(doc, "plane_fit_rmse_threshold") {
-        if v > 0.0 {
-            fe.plane_fit_rmse_threshold = v;
-        }
-    }
-    if let Some(v) = yaml_bool(doc, "voxel_map_enabled") {
-        fe.voxel_map_enabled = v;
-    }
-    if let Some(v) = yaml_f64(doc, "voxel_map_root_size_m") {
-        if v > 0.0 {
-            fe.voxel_map_root_size_m = v;
-        }
-    }
-    if let Some(v) = yaml_i64(doc, "voxel_map_max_layer") {
-        if (1..=5).contains(&v) {
-            fe.voxel_map_max_layer = v as i32;
-        }
-    }
-    if let Some(v) = yaml_i64(doc, "voxel_map_max_points_per_cell") {
-        if v >= 6 {
-            fe.voxel_map_max_points_per_cell = v as usize;
-        }
-    }
-    if let Some(v) = yaml_f64(doc, "lidar_range_sigma_m") {
-        if v >= 0.0 {
-            fe.lidar_range_sigma_m = v;
-        }
-    }
-    if let Some(v) = yaml_f64(doc, "lidar_angle_sigma_deg") {
-        if v >= 0.0 {
-            fe.lidar_angle_sigma_deg = v;
-        }
-    }
-    if let Some(v) = yaml_bool(doc, "ieskf_rematch_every_iter") {
-        fe.ieskf_rematch_every_iter = v;
-    }
+    set_nonneg_f64(doc, "lidar_range_sigma_m", &mut fe.lidar_range_sigma_m);
+    set_nonneg_f64(doc, "lidar_angle_sigma_deg", &mut fe.lidar_angle_sigma_deg);
+    set_bool(doc, "ieskf_rematch_every_iter", &mut fe.ieskf_rematch_every_iter);
     if let Some(v) = yaml_i64(doc, "knn").or_else(|| yaml_i64(doc, "near_search_num")) {
         fe.knn = v.max(4) as i32;
         fe.ikd_map.knn = fe.knn;
@@ -485,66 +436,36 @@ fn parse_profile_configs(
     if let Some(v) = yaml_i64(doc, "zupt_min_static_frames") {
         fe.zupt_min_static_frames = v.max(1) as usize;
     }
-    if let Some(v) = yaml_f64(doc, "zupt_sigma_v") {
-        if v > 0.0 {
-            fe.zupt_vel_sigma_mps = v;
-        }
-    }
-    if let Some(v) = yaml_bool(doc, "scale_aware_sampling_enabled") {
-        fe.scale_aware_sampling_enabled = v;
-    }
-    if let Some(v) = yaml_bool(doc, "hybrid_enabled") {
-        fe.hybrid_enabled = v;
-    }
-    if let Some(v) = yaml_bool(doc, "correspondence_pruning_enabled") {
-        fe.correspondence_pruning_enabled = v;
-    }
-    if let Some(v) = yaml_f64(doc, "max_update_translation_m") {
-        if v >= 0.0 && v.is_finite() {
-            fe.max_update_translation_m = v;
-        }
-    }
-    if let Some(v) = yaml_f64(doc, "max_update_rotation_rad") {
-        if v >= 0.0 && v.is_finite() {
-            fe.max_update_rotation_rad = v;
-        }
-    }
-    if let Some(v) = yaml_f64(doc, "max_update_velocity_mps") {
-        if v >= 0.0 && v.is_finite() {
-            fe.max_update_velocity_mps = v;
-        }
-    }
-    if let Some(v) = yaml_f64(doc, "max_update_velocity_delta_mps") {
-        if v >= 0.0 && v.is_finite() {
-            fe.max_update_velocity_delta_mps = v;
-        }
-    }
-    if let Some(v) = yaml_f64(doc, "ltlio_max_pos_cov_trace") {
-        if v >= 0.0 && v.is_finite() {
-            fe.max_pos_cov_trace = v;
-        }
-    }
-    if let Some(mode) = yaml_str(doc, "elevator_mode") {
-        if matches!(mode, "off" | "manual" | "auto") {
-            fe.elevator_mode = mode.to_owned();
-        }
+    set_pos_f64(doc, "zupt_sigma_v", &mut fe.zupt_vel_sigma_mps);
+    set_bool(
+        doc,
+        "scale_aware_sampling_enabled",
+        &mut fe.scale_aware_sampling_enabled,
+    );
+    set_bool(doc, "hybrid_enabled", &mut fe.hybrid_enabled);
+    set_bool(
+        doc,
+        "correspondence_pruning_enabled",
+        &mut fe.correspondence_pruning_enabled,
+    );
+    set_nonneg_f64(doc, "max_update_translation_m", &mut fe.max_update_translation_m);
+    set_nonneg_f64(doc, "max_update_rotation_rad", &mut fe.max_update_rotation_rad);
+    set_nonneg_f64(doc, "max_update_velocity_mps", &mut fe.max_update_velocity_mps);
+    set_nonneg_f64(
+        doc,
+        "max_update_velocity_delta_mps",
+        &mut fe.max_update_velocity_delta_mps,
+    );
+    set_nonneg_f64(doc, "ltlio_max_pos_cov_trace", &mut fe.max_pos_cov_trace);
+    if let Some(mode) = yaml_str(doc, "elevator_mode").filter(|m| matches!(*m, "off" | "manual" | "auto")) {
+        fe.elevator_mode = mode.to_owned();
     }
     if let Some(entry) = doc.get("elevator_entry") {
-        if let Some(v) = yaml_f64(entry, "range_m") {
-            fe.door_config.dist_threshold = v;
-        }
-        if let Some(v) = yaml_f64(entry, "hold_s") {
-            fe.door_config.time_threshold = v;
-        }
-        if let Some(v) = yaml_f64(entry, "motion_m") {
-            fe.door_config.entry_motion_m = v;
-        }
-        if let Some(v) = yaml_f64(entry, "cooldown_s") {
-            fe.door_config.cooldown_time = v;
-        }
-        if let Some(v) = yaml_f64(entry, "filter_percent") {
-            fe.door_config.filter_percent = v;
-        }
+        set_f64(entry, "range_m", &mut fe.door_config.dist_threshold);
+        set_f64(entry, "hold_s", &mut fe.door_config.time_threshold);
+        set_f64(entry, "motion_m", &mut fe.door_config.entry_motion_m);
+        set_f64(entry, "cooldown_s", &mut fe.door_config.cooldown_time);
+        set_f64(entry, "filter_percent", &mut fe.door_config.filter_percent);
     }
 
     if let Some(v) = yaml_f64(doc, "relocalization_max_fitness") {
@@ -556,234 +477,115 @@ fn parse_profile_configs(
     }
     if let Some(v) = yaml_i64(doc, "relocalization_min_inliers") {
         gate.min_inliers = v.max(0) as i32;
-        track_gate.min_inliers = v.max(0) as i32;
+        track_gate.min_inliers = gate.min_inliers;
     }
     if let Some(v) = yaml_i64(doc, "relocalization_min_evaluated_points") {
         gate.min_evaluated_points = v.max(0) as i32;
-        track_gate.min_evaluated_points = v.max(0) as i32;
+        track_gate.min_evaluated_points = gate.min_evaluated_points;
     }
     if let Some(v) = yaml_f64(doc, "relocalization_max_pos_cov_trace") {
         gate.max_pos_cov_trace = v;
         track_gate.max_pos_cov_trace = v;
     }
-    if let Some(v) = yaml_f64(doc, "track_against_map_max_translation_m") {
-        track_gate.max_alignment_translation_m = v;
-    }
+    set_f64(
+        doc,
+        "track_against_map_max_translation_m",
+        &mut track_gate.max_alignment_translation_m,
+    );
     if let Some(v) = yaml_f64(doc, "track_against_map_max_yaw_deg") {
         track_gate.max_alignment_yaw_rad = v.to_radians();
     }
     if let Some(v) = yaml_f64(doc, "track_against_map_max_tilt_deg") {
-        track_gate.max_alignment_tilt_rad = v.to_radians();
+        let tilt_rad = v.to_radians();
+        track_gate.max_alignment_tilt_rad = tilt_rad;
+        gate.max_alignment_tilt_rad = tilt_rad;
     }
-    if let Some(v) = yaml_bool(doc, "track_against_map_require_degeneracy_metrics") {
-        track_gate.require_alignment_degeneracy_metrics = v;
-    }
+    reloc.map_icp.max_refine_tilt_rad = track_gate.max_alignment_tilt_rad;
+    set_bool(
+        doc,
+        "track_against_map_require_degeneracy_metrics",
+        &mut track_gate.require_alignment_degeneracy_metrics,
+    );
 
-    if let Some(v) = yaml_f64(doc, "rough_map_resolution") {
-        reloc.map_icp.rough_map_resolution = v;
+    set_f64(doc, "rough_map_resolution", &mut reloc.map_icp.rough_map_resolution);
+    set_f64(doc, "rough_scan_resolution", &mut reloc.map_icp.rough_scan_resolution);
+    set_f64(doc, "refine_map_resolution", &mut reloc.map_icp.refine_map_resolution);
+    set_f64(doc, "refine_scan_resolution", &mut reloc.map_icp.refine_scan_resolution);
+    set_f64(doc, "refine_score_thresh", &mut reloc.map_icp.refine_score_thresh);
+    set_pos_f64(doc, "global_relocalization_max_fitness", &mut reloc.global_max_fitness);
+    if let Some(v) = yaml_f64(doc, "global_relocalization_min_overlap").filter(|v| (0.0..=1.0).contains(v)) {
+        reloc.global_min_overlap = v;
     }
-    if let Some(v) = yaml_f64(doc, "rough_scan_resolution") {
-        reloc.map_icp.rough_scan_resolution = v;
-    }
-    if let Some(v) = yaml_f64(doc, "refine_map_resolution") {
-        reloc.map_icp.refine_map_resolution = v;
-    }
-    if let Some(v) = yaml_f64(doc, "refine_scan_resolution") {
-        reloc.map_icp.refine_scan_resolution = v;
-    }
-    if let Some(v) = yaml_f64(doc, "refine_score_thresh") {
-        reloc.map_icp.refine_score_thresh = v;
-    }
-    if let Some(v) = yaml_f64(doc, "global_relocalization_max_fitness") {
-        if v > 0.0 && v.is_finite() {
-            reloc.global_max_fitness = v;
-        }
-    }
-    if let Some(v) = yaml_f64(doc, "global_relocalization_min_overlap") {
-        if (0.0..=1.0).contains(&v) {
-            reloc.global_min_overlap = v;
-        }
-    }
-    if let Some(v) = yaml_f64(doc, "relocalization_scan_max_range_m") {
-        if v >= 0.0 && v.is_finite() {
-            reloc.scan_max_range_m = v;
-        }
-    }
+    set_nonneg_f64(doc, "relocalization_scan_max_range_m", &mut reloc.scan_max_range_m);
     if let Some(sec) = doc.get("bbs3d") {
-        if let Some(v) = yaml_f64(sec, "min_level_res") {
-            if v > 0.0 && v.is_finite() {
-                reloc.bbs3d.min_level_res = v;
-            }
+        set_pos_f64(sec, "min_level_res", &mut reloc.bbs3d.min_level_res);
+        if let Some(v) = yaml_i64(sec, "max_level").filter(|v| *v >= 0) {
+            reloc.bbs3d.max_level = (v as usize).min(10);
         }
-        if let Some(v) = yaml_i64(sec, "max_level") {
-            if v >= 0 {
-                reloc.bbs3d.max_level = (v as usize).min(10);
-            }
-        }
-        if let Some(v) = yaml_f64(sec, "trans_search_margin") {
-            if v >= 0.0 && v.is_finite() {
-                reloc.bbs3d.trans_search_margin = v;
-            }
-        }
+        set_nonneg_f64(sec, "trans_search_margin", &mut reloc.bbs3d.trans_search_margin);
         if let Some(v) = yaml_f64(sec, "roll_pitch_margin_rad")
             .or_else(|| yaml_f64(sec, "roll_pitch_margin"))
+            .filter(|v| *v >= 0.0 && v.is_finite())
         {
-            if v >= 0.0 && v.is_finite() {
-                reloc.bbs3d.roll_pitch_margin = v;
-            }
+            reloc.bbs3d.roll_pitch_margin = v;
         }
-        if let Some(v) = yaml_f64(sec, "score_threshold") {
-            if (0.0..=1.0).contains(&v) {
-                reloc.bbs3d.score_threshold = v;
-            }
+        if let Some(v) = yaml_f64(sec, "score_threshold").filter(|v| (0.0..=1.0).contains(v)) {
+            reloc.bbs3d.score_threshold = v;
         }
-        if let Some(v) = yaml_f64(sec, "source_voxel_size") {
-            if v >= 0.0 && v.is_finite() {
-                reloc.bbs3d.source_voxel_size = v;
-            }
+        set_nonneg_f64(sec, "source_voxel_size", &mut reloc.bbs3d.source_voxel_size);
+        set_nonneg_f64(sec, "source_max_range", &mut reloc.bbs3d.source_max_range);
+        if let Some(v) = yaml_i64(sec, "timeout_ms").filter(|v| *v >= 0) {
+            reloc.bbs3d.timeout_ms = v as u64;
         }
-        if let Some(v) = yaml_f64(sec, "source_max_range") {
-            if v >= 0.0 && v.is_finite() {
-                reloc.bbs3d.source_max_range = v;
-            }
-        }
-        if let Some(v) = yaml_i64(sec, "timeout_ms") {
-            if v >= 0 {
-                reloc.bbs3d.timeout_ms = v as u64;
-            }
-        }
-        if let Some(v) = yaml_i64(sec, "num_threads") {
-            if v >= 1 {
-                reloc.bbs3d.num_threads = (v as usize).min(16);
-            }
+        if let Some(v) = yaml_i64(sec, "num_threads").filter(|v| *v >= 1) {
+            reloc.bbs3d.num_threads = (v as usize).min(16);
         }
     }
     if let Ok(raw) = std::env::var("LINGTU_SLAM_THREADS") {
-        if let Ok(cap) = raw.trim().parse::<usize>() {
-            if cap >= 1 {
-                let capped = cap.min(16);
-                reloc.bbs3d.num_threads = reloc.bbs3d.num_threads.min(capped);
-                reloc.map_icp.num_threads = reloc.map_icp.num_threads.min(capped as i32);
-            }
+        if let Some(cap) = raw.trim().parse::<usize>().ok().filter(|c| *c >= 1) {
+            let capped = cap.min(16);
+            reloc.bbs3d.num_threads = reloc.bbs3d.num_threads.min(capped);
+            reloc.map_icp.num_threads = reloc.map_icp.num_threads.min(capped as i32);
         }
     }
 
-    if let Some(v) = yaml_f64(doc, "relocalization_map_bounds_margin_m") {
-        if v >= 0.0 && v.is_finite() {
-            rt.map_bounds_margin_m = v;
-        }
+    set_nonneg_f64(doc, "relocalization_map_bounds_margin_m", &mut rt.map_bounds_margin_m);
+    if let Some(v) = yaml_i64(doc, "max_patch_snapshots").filter(|v| *v >= 0) {
+        om.max_patch_snapshots = v as usize;
     }
-    if let Some(v) = yaml_i64(doc, "max_patch_snapshots") {
-        if v >= 0 {
-            om.max_patch_snapshots = v as usize;
-        }
-    }
-    if let Some(v) = yaml_f64(doc, "patch_min_translation_m") {
-        if v > 0.0 && v.is_finite() {
-            om.keyframe_distance_m = v;
-        }
-    }
-    if let Some(v) = yaml_f64(doc, "patch_min_rotation_rad") {
-        if v > 0.0 && v.is_finite() {
-            om.keyframe_angle_rad = v;
-        }
-    }
-    if let Some(v) = yaml_f64(doc, "patch_min_interval_s") {
-        if v >= 0.0 && v.is_finite() {
-            om.keyframe_min_interval_s = v;
-        }
-    }
+    set_pos_f64(doc, "patch_min_translation_m", &mut om.keyframe_distance_m);
+    set_pos_f64(doc, "patch_min_rotation_rad", &mut om.keyframe_angle_rad);
+    set_nonneg_f64(doc, "patch_min_interval_s", &mut om.keyframe_min_interval_s);
 
     if let Some(sec) = doc.get("online_mapping") {
-        if let Some(v) = yaml_bool(sec, "enabled") {
-            om.enabled = v;
-        }
+        set_bool(sec, "enabled", &mut om.enabled);
         if let Some(v) = yaml_f64(sec, "keyframe_distance_m") {
             om.keyframe_distance_m = v.max(0.01);
         }
         if let Some(v) = yaml_f64(sec, "keyframe_angle_rad") {
             om.keyframe_angle_rad = v.max(0.01);
         }
-        if let Some(v) = yaml_f64(sec, "preview_voxel_m") {
-            if v > 0.0 {
-                om.preview_voxel_m = v;
-            }
-        }
-        if let Some(v) = yaml_f64(sec, "radius_m") {
-            if v > 0.0 {
-                om.online_config.radius_m = v;
-            }
-        }
-        if let Some(v) = yaml_f64(sec, "min_time_s") {
-            if v >= 0.0 {
-                om.online_config.min_time_s = v;
-            }
-        }
+        set_pos_f64(sec, "preview_voxel_m", &mut om.preview_voxel_m);
+        set_pos_f64(sec, "radius_m", &mut om.online_config.radius_m);
+        set_nonneg_f64(sec, "min_time_s", &mut om.online_config.min_time_s);
         if let Some(v) = yaml_i64(sec, "submap_half_window") {
             om.online_config.submap_half_window = v.clamp(0, 100) as i32;
         }
-        if let Some(v) = yaml_f64(sec, "voxel_m") {
-            if v > 0.0 {
-                om.online_config.voxel_m = v;
-            }
+        set_pos_f64(sec, "voxel_m", &mut om.online_config.voxel_m);
+        set_pos_f64(sec, "max_fitness", &mut om.online_config.max_fitness);
+        set_pos_f64(sec, "correspondence_m", &mut om.online_config.correspondence_m);
+        set_pos_f64(sec, "inlier_distance_m", &mut om.online_config.inlier_distance_m);
+        if let Some(v) = yaml_f64(sec, "min_overlap").filter(|v| *v > 0.0 && *v <= 1.0) {
+            om.online_config.min_overlap = v;
         }
-        if let Some(v) = yaml_f64(sec, "max_fitness") {
-            if v > 0.0 {
-                om.online_config.max_fitness = v;
-            }
-        }
-        if let Some(v) = yaml_f64(sec, "correspondence_m") {
-            if v > 0.0 {
-                om.online_config.correspondence_m = v;
-            }
-        }
-        if let Some(v) = yaml_f64(sec, "inlier_distance_m") {
-            if v > 0.0 {
-                om.online_config.inlier_distance_m = v;
-            }
-        }
-        if let Some(v) = yaml_f64(sec, "min_overlap") {
-            if v > 0.0 && v <= 1.0 {
-                om.online_config.min_overlap = v;
-            }
-        }
-        if let Some(v) = yaml_f64(sec, "translation_sigma_m") {
-            if v > 0.0 {
-                om.online_config.translation_sigma_m = v;
-            }
-        }
-        if let Some(v) = yaml_f64(sec, "rotation_sigma_rad") {
-            if v > 0.0 {
-                om.online_config.rotation_sigma_rad = v;
-            }
-        }
-        if let Some(v) = yaml_f64(sec, "huber_k") {
-            if v > 0.0 {
-                om.online_config.huber_k = v;
-            }
-        }
-        if let Some(v) = yaml_f64(sec, "confirm_distance_m") {
-            if v > 0.0 {
-                om.online_config.confirm_distance_m = v;
-            }
-        }
-        if let Some(v) = yaml_f64(sec, "consistency_m") {
-            if v > 0.0 {
-                om.online_config.consistency_m = v;
-            }
-        }
-        if let Some(v) = yaml_f64(sec, "consistency_rad") {
-            if v > 0.0 {
-                om.online_config.consistency_rad = v;
-            }
-        }
-        if let Some(v) = yaml_i64(sec, "max_patch_snapshots") {
-            if v >= 0 {
-                om.max_patch_snapshots = v as usize;
-            }
-        }
-        if let Some(v) = yaml_bool(sec, "enable_online_dufo") {
-            om.enable_online_dufo = v;
+        set_pos_f64(sec, "translation_sigma_m", &mut om.online_config.translation_sigma_m);
+        set_pos_f64(sec, "rotation_sigma_rad", &mut om.online_config.rotation_sigma_rad);
+        set_pos_f64(sec, "huber_k", &mut om.online_config.huber_k);
+        set_pos_f64(sec, "confirm_distance_m", &mut om.online_config.confirm_distance_m);
+        set_pos_f64(sec, "consistency_m", &mut om.online_config.consistency_m);
+        set_pos_f64(sec, "consistency_rad", &mut om.online_config.consistency_rad);
+        if let Some(v) = yaml_i64(sec, "max_patch_snapshots").filter(|v| *v >= 0) {
+            om.max_patch_snapshots = v as usize;
         }
         if let Some(var) = yaml_vec_f64(sec, "odom_variance", 6) {
             if var.iter().all(|v| v.is_finite() && *v > 0.0) {
@@ -823,7 +625,9 @@ impl LtlioBackend {
 
     pub fn with_global_localizer(global_localizer: Box<dyn GlobalLocalizer>) -> Self {
         let reloc_cfg = NativeRelocalizerConfig::default();
-        let relocalizer = NativeRelocalizer::with_global_localizer(reloc_cfg, global_localizer);
+        let relocalizer =
+            NativeRelocalizer::with_global_localizer(reloc_cfg.clone(), global_localizer);
+        let global_localizer_enabled = relocalizer.global_localizer_available();
         let map_icp = Arc::clone(relocalizer.map_icp());
         let global_cancel = relocalizer.global_cancel_flag();
         let reloc_progress = relocalizer.progress_handle();
@@ -835,17 +639,20 @@ impl LtlioBackend {
         outputs.source_epoch = new_source_epoch();
         outputs.relocalization_supported = true;
         outputs.saved_map_relocalization_supported = true;
-        outputs.global_relocalization_supported = relocalizer.global_localizer_available();
+        outputs.global_relocalization_supported = global_localizer_enabled;
         outputs.relocalization_state = "unloaded".to_owned();
         let mut backend = Self {
             slam_config: SlamConfig::default(),
             frontend: LtlioFrontend::new(LtlioFrontendConfig::default()),
             online_loop,
             relocalizer: Arc::new(Mutex::new(relocalizer)),
+            reloc_cfg_cache: reloc_cfg,
+            global_localizer_enabled,
             map_icp,
             global_cancel,
             reloc_progress,
             reloc_attempt: 0,
+            reloc_job_seq: 0,
             localizing_since: None,
             reloc_gate_cfg: RelocalizationGateConfig::default(),
             track_gate_cfg: RelocalizationGateConfig {
@@ -881,8 +688,10 @@ impl LtlioBackend {
             pending_lidar: VecDeque::new(),
             outputs,
             async_relocalize: None,
+            retired_relocalize_jobs: Vec::new(),
             async_save: None,
             async_load_map: None,
+            retired_load_jobs: Vec::new(),
         };
         backend.recompute_extrinsics();
         backend
@@ -896,11 +705,6 @@ impl LtlioBackend {
         self.r_bl = mat3_mul(&self.r_bi, &r_il);
         self.t_bl = add3(self.t_bi, mat3_vec(&self.r_bi, fe_cfg.imu_from_lidar_translation));
         self.frontend.set_body_from_lidar(self.r_bl, self.t_bl);
-        self.online_loop.set_dufo_sensor_origin([
-            self.t_bl[0] as f32,
-            self.t_bl[1] as f32,
-            self.t_bl[2] as f32,
-        ]);
     }
 
     fn anchor_frontend_output(&mut self) {
@@ -1018,23 +822,14 @@ impl LtlioBackend {
         if let Ok(mut guard) = self.relocalizer.lock() {
             guard.set_global_localizer(global_localizer);
             self.global_cancel = guard.global_cancel_flag();
-            self.outputs.global_relocalization_supported = guard.global_localizer_available();
+            self.global_localizer_enabled = guard.global_localizer_available();
+            self.outputs.global_relocalization_supported = self.global_localizer_enabled;
         }
     }
 
     pub fn configure_frontend(&mut self, cfg: LtlioFrontendConfig) {
         self.frontend.configure(cfg);
         self.recompute_extrinsics();
-    }
-
-    pub fn set_map_icp_config(&mut self, cfg: MapIcpConfig) {
-        if let Ok(mut guard) = self.relocalizer.lock() {
-            let mut rcfg = guard.config();
-            rcfg.map_icp = cfg;
-            rcfg.chunk_size_m = self.chunk_size_m;
-            rcfg.min_points_for_chunking = self.min_points_for_chunking;
-            guard.set_config(rcfg);
-        }
     }
 
     pub fn set_relocalization_gate_config(&mut self, gate: RelocalizationGateConfig) {
@@ -1048,21 +843,20 @@ impl LtlioBackend {
     pub fn set_chunking_params(&mut self, chunk_size_m: f32, min_points_for_chunking: usize) {
         self.chunk_size_m = chunk_size_m;
         self.min_points_for_chunking = min_points_for_chunking;
+        self.reloc_cfg_cache.chunk_size_m = chunk_size_m;
+        self.reloc_cfg_cache.min_points_for_chunking = min_points_for_chunking;
         if let Ok(mut guard) = self.relocalizer.lock() {
             let mut rcfg = guard.config();
             rcfg.map_icp = self.map_icp.config();
             rcfg.chunk_size_m = chunk_size_m;
             rcfg.min_points_for_chunking = min_points_for_chunking;
+            self.reloc_cfg_cache = rcfg.clone();
             guard.set_config(rcfg);
         }
     }
 
     pub fn frontend(&self) -> &LtlioFrontend {
         &self.frontend
-    }
-
-    pub fn frontend_mut(&mut self) -> &mut LtlioFrontend {
-        &mut self.frontend
     }
 
     pub fn enable_async_online_loop(&mut self) {
@@ -1265,7 +1059,10 @@ impl LtlioBackend {
         self.outputs.relocalization_map_body = Some(outcome.map_body);
         self.outputs.relocalization_state = "localized".to_owned();
         self.outputs.last_relocalization_message = outcome.message.clone();
-        self.outputs.localization_quality = (1.0 - icp.fitness.max(0.0)).clamp(0.0, 1.0);
+        let alignment_while_lost = alignment_update && self.outputs.state == SlamState::Lost;
+        if !alignment_while_lost {
+            self.outputs.localization_quality = (1.0 - icp.fitness.max(0.0)).clamp(0.0, 1.0);
+        }
         if !self.latest_registered_body.is_empty() {
             let stamp = if self.outputs.scan_end_s > 0.0 {
                 self.outputs.scan_end_s
@@ -1279,13 +1076,15 @@ impl LtlioBackend {
                 &self.slam_config.map_frame,
             )));
         }
-        if !alignment_update {
+        if !alignment_update || decision.jump_override {
             self.outputs.source_epoch = new_source_epoch();
             self.outputs.map_frame_jump = true;
             self.outputs.map_frame_jump_sequence += 1;
-            self.pending_relocalized_link = true;
+            if !alignment_update {
+                self.pending_relocalized_link = true;
+            }
         }
-        if self.mode == SlamMode::Localization {
+        if self.mode == SlamMode::Localization && !alignment_while_lost {
             self.outputs.state = SlamState::Tracking;
             self.outputs.confidence = self.outputs.localization_quality;
             self.outputs.reason = "tracking".to_owned();
@@ -1347,12 +1146,29 @@ impl LtlioBackend {
                             + (map_odom.y - prev.y).powi(2)
                             + (map_odom.z - prev.z).powi(2))
                         .sqrt();
-                        let q_dot = (map_odom.qx * prev.qx
-                            + map_odom.qy * prev.qy
-                            + map_odom.qz * prev.qz
-                            + map_odom.qw * prev.qw)
-                            .abs();
-                        d_trans > 1e-3 || q_dot < 0.999_999
+                        let n_cur = (map_odom.qx * map_odom.qx
+                            + map_odom.qy * map_odom.qy
+                            + map_odom.qz * map_odom.qz
+                            + map_odom.qw * map_odom.qw)
+                            .sqrt();
+                        let n_prev = (prev.qx * prev.qx
+                            + prev.qy * prev.qy
+                            + prev.qz * prev.qz
+                            + prev.qw * prev.qw)
+                            .sqrt();
+                        let q_dot = if n_cur > 1e-12 && n_prev > 1e-12 {
+                            ((map_odom.qx * prev.qx
+                                + map_odom.qy * prev.qy
+                                + map_odom.qz * prev.qz
+                                + map_odom.qw * prev.qw)
+                                / (n_cur * n_prev))
+                                .abs()
+                                .clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let d_rot = 2.0 * q_dot.acos();
+                        d_trans > 0.05 || d_rot > 0.0087
                     });
                     self.outputs.map_odom_tf = Some(Transform3d {
                         frame_id: self.slam_config.map_frame.clone(),
@@ -1437,25 +1253,12 @@ impl LtlioBackend {
         };
     }
 
-    fn prepare_save_inputs(
-        &self,
-        pcd_path: &str,
-    ) -> Result<
-        (
-            PathBuf,
-            crate::online_loop::SaveArchiveSnapshot,
-            Vec<LtMapOptPoint>,
-            [f64; 3],
-            f32,
-            usize,
-        ),
-        String,
-    > {
+    fn resolve_save_map_dir(pcd_path: &str) -> Result<PathBuf, String> {
         if pcd_path.is_empty() {
             return Err("empty_map_path".to_owned());
         }
         let target = PathBuf::from(pcd_path);
-        let map_dir = if target.extension().and_then(|s| s.to_str()) == Some("pcd") {
+        Ok(if target.extension().and_then(|s| s.to_str()) == Some("pcd") {
             target
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -1463,9 +1266,13 @@ impl LtlioBackend {
                 .to_path_buf()
         } else {
             target
-        };
+        })
+    }
 
-        let snapshot = self.online_loop.snapshot_for_save();
+    fn snapshot_fallback_cloud_if_needed(&self) -> Vec<LtMapOptPoint> {
+        if self.online_loop.keyframe_count() > 0 {
+            return Vec::new();
+        }
         // Transform ikd_map points (stored in raw un-anchored IMU odom frame) into map frame.
         let map_from_imu_world = self
             .outputs
@@ -1474,8 +1281,7 @@ impl LtlioBackend {
             .map(|tf| compose_poses(&tf.pose, &self.frontend_anchor))
             .unwrap_or(self.frontend_anchor);
         let r_mi = rot_from_pose(&map_from_imu_world);
-        let fallback_cloud: Vec<LtMapOptPoint> = self
-            .frontend
+        self.frontend
             .snapshot_ikd_map()
             .into_iter()
             .map(|p| {
@@ -1498,7 +1304,26 @@ impl LtlioBackend {
                     intensity: p.intensity,
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    fn prepare_save_inputs(
+        &self,
+        pcd_path: &str,
+    ) -> Result<
+        (
+            PathBuf,
+            crate::online_loop::SaveArchiveSnapshot,
+            Vec<LtMapOptPoint>,
+            [f64; 3],
+            f32,
+            usize,
+        ),
+        String,
+    > {
+        let map_dir = Self::resolve_save_map_dir(pcd_path)?;
+        let snapshot = self.online_loop.snapshot_for_save();
+        let fallback_cloud = self.snapshot_fallback_cloud_if_needed();
         Ok((
             map_dir,
             snapshot,
@@ -1553,12 +1378,135 @@ impl LtlioBackend {
         (Status::ok(format!("saved_{saved_points}_points")), saved_points)
     }
 
-    fn wait_load_map_async(&mut self) {
-        if let Some(mut job) = self.async_load_map.take() {
-            if let Some(h) = job.handle.take() {
-                let _ = h.join();
+    fn fresh_empty_relocalizer(&self) -> NativeRelocalizer {
+        if self.global_localizer_enabled {
+            NativeRelocalizer::new(self.reloc_cfg_cache.clone())
+        } else {
+            NativeRelocalizer::with_global_localizer(
+                self.reloc_cfg_cache.clone(),
+                Box::new(UnavailableGlobalLocalizer),
+            )
+        }
+    }
+
+    fn install_relocalizer(&mut self, fresh: NativeRelocalizer) {
+        let mut fresh_opt = Some(fresh);
+        let swapped_in_place = if let Ok(mut guard) = self.relocalizer.try_lock() {
+            *guard = fresh_opt.take().unwrap();
+            self.map_icp = Arc::clone(guard.map_icp());
+            self.global_cancel = guard.global_cancel_flag();
+            self.reloc_progress = guard.progress_handle();
+            self.reloc_cfg_cache = guard.config();
+            self.global_localizer_enabled = guard.global_localizer_available();
+            true
+        } else {
+            false
+        };
+        if !swapped_in_place {
+            let fresh = fresh_opt.take().unwrap();
+            self.map_icp = Arc::clone(fresh.map_icp());
+            self.global_cancel = fresh.global_cancel_flag();
+            self.reloc_progress = fresh.progress_handle();
+            self.reloc_cfg_cache = fresh.config();
+            self.global_localizer_enabled = fresh.global_localizer_available();
+            self.relocalizer = Arc::new(Mutex::new(fresh));
+        }
+    }
+
+    fn clear_loaded_relocalizer(&mut self) {
+        let cleared_in_place = if let Ok(mut reloc) = self.relocalizer.try_lock() {
+            reloc.clear();
+            true
+        } else {
+            false
+        };
+        if !cleared_in_place {
+            let empty = self.fresh_empty_relocalizer();
+            self.install_relocalizer(empty);
+        }
+        self.outputs.map_loaded = false;
+        self.outputs.saved_map_cloud_map = None;
+        self.outputs.saved_map_points = 0;
+        self.outputs.saved_map_observation_sequence = 0;
+        self.outputs.relocalization_state = "unloaded".to_owned();
+    }
+
+    fn cancel_load_map_async(&mut self) {
+        if let Some(job) = self.async_load_map.take() {
+            job.cancel.store(true, Ordering::Release);
+            self.retired_load_jobs.push(job);
+        }
+        self.reap_retired_jobs();
+    }
+
+    fn reap_retired_jobs(&mut self) {
+        let mut idx = 0;
+        while idx < self.retired_relocalize_jobs.len() {
+            if self.retired_relocalize_jobs[idx].done.load(Ordering::Acquire) {
+                let mut job = self.retired_relocalize_jobs.swap_remove(idx);
+                if let Some(h) = job.handle.take() {
+                    let _ = h.join();
+                }
+            } else {
+                idx += 1;
             }
         }
+        if self.retired_relocalize_jobs.is_empty() && self.async_relocalize.is_none() {
+            self.map_icp.clear_cancel();
+            if let Some(flag) = self.global_cancel.as_ref() {
+                flag.store(false, Ordering::Release);
+            }
+        }
+        let mut lidx = 0;
+        while lidx < self.retired_load_jobs.len() {
+            if self.retired_load_jobs[lidx].done.load(Ordering::Acquire) {
+                let mut job = self.retired_load_jobs.swap_remove(lidx);
+                if let Some(h) = job.handle.take() {
+                    let _ = h.join();
+                }
+            } else {
+                lidx += 1;
+            }
+        }
+    }
+
+    fn enter_mapping_mode(&mut self, clear_relocalizer: bool) -> Status {
+        self.cancel_relocalize_async();
+        self.reloc_attempt = 0;
+        self.reloc_progress.reset();
+        self.mode = SlamMode::Mapping;
+        self.odometry_only = false;
+        self.localizing_since = None;
+        self.mapping_paused = false;
+        self.frontend
+            .set_lockout_recovery_enabled(clear_relocalizer);
+        if clear_relocalizer {
+            // Free previously loaded localization map RAM before mapping a new site.
+            self.clear_loaded_relocalizer();
+        } else {
+            // Clear preview cloud so saves never leak it while preserving relocalizer for fast nav re-entry.
+            self.outputs.saved_map_cloud_map = None;
+            self.outputs.saved_map_points = 0;
+            self.outputs.saved_map_observation_sequence = 0;
+        }
+        self.outputs.state = if self.frontend.is_map_ready() {
+            SlamState::Tracking
+        } else {
+            SlamState::Initializing
+        };
+        self.outputs.reason = if self.frontend.is_map_ready() {
+            "tracking".to_owned()
+        } else {
+            "mapping".to_owned()
+        };
+        if self.outputs.map_odom_tf.is_none() {
+            self.outputs.map_odom_tf = Some(Transform3d {
+                frame_id: self.slam_config.map_frame.clone(),
+                child_frame_id: self.slam_config.odom_frame.clone(),
+                pose: Pose3d::default(),
+            });
+        }
+        Status::ok("mode_mapping")
     }
 
     fn reset_frontend_keeping_map(&mut self) {
@@ -1609,7 +1557,26 @@ impl LtlioBackend {
             self.reset_frontend_keeping_map();
             self.outputs.reason = "sensor_time_jump_relocalization_required".to_owned();
         } else {
-            let _ = self.reset();
+            // Preserve accumulated `online_loop` keyframes across transient IMU/LiDAR gaps so
+            // long mapping runs are never wiped; anchor the re-initialized frontend at the last pose.
+            let prev_map_body = self
+                .outputs
+                .map_odom_tf
+                .as_ref()
+                .zip(self.outputs.odometry_odom_body.as_ref())
+                .map(|(tf, odom)| compose_poses(&tf.pose, odom));
+            self.reset_frontend_keeping_map();
+            if self.online_loop.has_submitted_keyframe() {
+                self.online_loop.mark_session_discontinuity();
+                self.pending_relocalized_link = true;
+                if let Some(pose) = prev_map_body {
+                    self.outputs.map_odom_tf = Some(Transform3d {
+                        frame_id: self.slam_config.map_frame.clone(),
+                        child_frame_id: self.slam_config.odom_frame.clone(),
+                        pose,
+                    });
+                }
+            }
             self.outputs.reason = "sensor_time_jump_reset_mapping".to_owned();
         }
     }
@@ -1744,8 +1711,6 @@ impl LtlioBackend {
                 self.outputs.reason = scan_out.lidar_update_diag.rejection_reason.clone();
             }
         } else {
-            let speed = norm3(scan_out.state.v);
-            let _ = speed;
             match self.mode {
                 SlamMode::Mapping => {
                     let quality = scan_out.effective_ratio.clamp(0.0, 1.0);
@@ -1837,7 +1802,7 @@ impl LtlioBackend {
 
 impl SlamBackend for LtlioBackend {
     fn configure(&mut self, config: &SlamConfig) -> Status {
-        self.wait_load_map_async();
+        self.cancel_load_map_async();
         self.cancel_relocalize_async();
         self.slam_config = config.clone();
 
@@ -1859,6 +1824,7 @@ impl SlamBackend for LtlioBackend {
                 self.online_loop
                     .enable_async_worker(self.slam_config.map_frame.clone());
             }
+            self.reloc_cfg_cache = reloc_cfg.clone();
             if let Ok(mut reloc) = self.relocalizer.lock() {
                 reloc.set_config(reloc_cfg);
             }
@@ -1881,6 +1847,8 @@ impl SlamBackend for LtlioBackend {
             }
         }
         self.recompute_extrinsics();
+        self.frontend
+            .set_lockout_recovery_enabled(self.mode == SlamMode::Mapping && !self.odometry_only);
         self.frontend_anchor = Pose3d::default();
         self.frontend_anchored = false;
         self.pending_lidar.clear();
@@ -1897,40 +1865,21 @@ impl SlamBackend for LtlioBackend {
     }
 
     fn set_mode(&mut self, mode: SlamMode, map_path: &str) -> Status {
-        self.cancel_relocalize_async();
-        self.reloc_attempt = 0;
-        self.reloc_progress.reset();
-        self.mode = mode;
         match mode {
-            SlamMode::Mapping => {
-                self.odometry_only = false;
-                self.localizing_since = None;
-                self.mapping_paused = false;
-                self.outputs.state = if self.frontend.is_map_ready() {
-                    SlamState::Tracking
-                } else {
-                    SlamState::Initializing
-                };
-                self.outputs.reason = if self.frontend.is_map_ready() {
-                    "tracking".to_owned()
-                } else {
-                    "mapping".to_owned()
-                };
-                if self.outputs.map_odom_tf.is_none() {
-                    self.outputs.map_odom_tf = Some(Transform3d {
-                        frame_id: self.slam_config.map_frame.clone(),
-                        child_frame_id: self.slam_config.odom_frame.clone(),
-                        pose: Pose3d::default(),
-                    });
-                }
-                Status::ok("mode_mapping")
-            }
+            SlamMode::Mapping => self.enter_mapping_mode(true),
             SlamMode::Localization => {
+                self.cancel_relocalize_async();
+                self.reloc_attempt = 0;
+                self.reloc_progress.reset();
+                self.mode = SlamMode::Localization;
+                self.frontend.set_lockout_recovery_enabled(false);
                 if !map_path.is_empty() {
                     let st = self.load_map(map_path);
                     if !st.ok {
                         return st;
                     }
+                } else if self.outputs.map_loaded && self.outputs.saved_map_cloud_map.is_none() {
+                    self.update_saved_map_outputs();
                 }
                 self.odometry_only = false;
                 self.mapping_paused = true;
@@ -1954,13 +1903,14 @@ impl SlamBackend for LtlioBackend {
         if !st.ok {
             return st;
         }
-        let st = self.set_mode(SlamMode::Mapping, "");
+        let st = self.enter_mapping_mode(false);
         if !st.ok {
             return st;
         }
         let st = self.pause_mapping(true);
         if st.ok {
             self.odometry_only = true;
+            self.frontend.set_lockout_recovery_enabled(false);
             self.outputs.global_map_state = "odometry_only".to_owned();
         }
         st
@@ -1971,6 +1921,8 @@ impl SlamBackend for LtlioBackend {
         if !paused {
             self.odometry_only = false;
         }
+        self.frontend
+            .set_lockout_recovery_enabled(self.mode == SlamMode::Mapping && !self.odometry_only);
         self.outputs.global_map_state = if paused {
             if self.odometry_only {
                 "odometry_only".to_owned()
@@ -2017,6 +1969,10 @@ impl SlamBackend for LtlioBackend {
             return Status::error(format!("restore_archive_failed: {err}"));
         }
         self.mode = SlamMode::Localization;
+        self.frontend.set_lockout_recovery_enabled(false);
+        if self.outputs.map_loaded && self.outputs.saved_map_cloud_map.is_none() {
+            self.update_saved_map_outputs();
+        }
         self.odometry_only = false;
         self.mapping_paused = true;
         self.localizing_since = Some(Instant::now());
@@ -2213,12 +2169,13 @@ impl SlamBackend for LtlioBackend {
             return Status::error("registered_cloud_unavailable");
         }
         let global_search = search == RelocalizationSearch::Global;
+        let local_recovery = search == RelocalizationSearch::LocalRecovery;
         let mut effective_guess = if global_search { None } else { guess.copied() };
         let mut alignment_update = false;
         if !global_search && effective_guess.is_none() {
             if let Some(current_tf) = self.outputs.map_odom_tf.as_ref() {
                 effective_guess = Some(compose_poses(&current_tf.pose, &odom_body));
-                alignment_update = true;
+                alignment_update = !local_recovery;
             }
         }
         let outcome = {
@@ -2227,6 +2184,9 @@ impl SlamBackend for LtlioBackend {
             };
             reloc.clear_cancel();
             match effective_guess {
+                Some(seed) if local_recovery => {
+                    reloc.local_bbs3d_relocalize(&self.latest_registered_body, &odom_body, &seed)
+                }
                 Some(seed) if !global_search => reloc.relocalize(
                     &self.latest_registered_body,
                     &odom_body,
@@ -2244,6 +2204,7 @@ impl SlamBackend for LtlioBackend {
         guess: Option<&Pose3d>,
         search: RelocalizationSearch,
     ) -> Status {
+        self.reap_retired_jobs();
         if self.relocalize_async_in_flight() {
             return Status::error("async_relocalization_in_progress");
         }
@@ -2265,42 +2226,61 @@ impl SlamBackend for LtlioBackend {
         }
 
         let global_search = search == RelocalizationSearch::Global;
+        let local_recovery = search == RelocalizationSearch::LocalRecovery;
         let mut effective_guess = if global_search { None } else { guess.copied() };
         let mut alignment_update = false;
         if !global_search && effective_guess.is_none() {
             if let Some(current_tf) = self.outputs.map_odom_tf.as_ref() {
                 effective_guess = Some(compose_poses(&current_tf.pose, &odom_body));
-                alignment_update = true;
+                alignment_update = !local_recovery;
             }
         }
 
-        if let Ok(reloc) = self.relocalizer.lock() {
-            reloc.clear_cancel();
-        }
         // Reset progress state before spawning so the worker's first phase write is never clobbered.
         if !alignment_update {
             self.reloc_attempt = self.reloc_attempt.saturating_add(1);
             self.reloc_progress.reset();
+            self.outputs.relocalization_state = "localizing".to_owned();
             if self.localizing_since.is_none() {
                 self.localizing_since = Some(Instant::now());
             }
         }
+        self.reloc_job_seq = self.reloc_job_seq.wrapping_add(1);
+        let job_id = self.reloc_job_seq;
         let scan_clone = self.latest_registered_body.clone();
         let reloc_arc = Arc::clone(&self.relocalizer);
         let done = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
         let outcome_slot = Arc::new(Mutex::new(None));
         let done_worker = Arc::clone(&done);
+        let cancel_worker = Arc::clone(&cancelled);
         let outcome_worker = Arc::clone(&outcome_slot);
         let started_at = Instant::now();
 
         let handle = thread::spawn(move || {
             let outcome = match reloc_arc.lock() {
-                Ok(mut reloc) => match effective_guess {
-                    Some(seed) if !global_search => {
-                        reloc.relocalize(&scan_clone, &odom_body, &seed, alignment_update)
+                Ok(mut reloc) => {
+                    if cancel_worker.load(Ordering::Acquire) {
+                        RelocalizeOutcome {
+                            cancelled: true,
+                            message: "relocalization_cancelled".to_owned(),
+                            ..RelocalizeOutcome::default()
+                        }
+                    } else {
+                        // Safe to clear cancel flags once we hold `reloc` exclusively
+                        // (any prior cancelled worker on this instance has already exited).
+                        reloc.clear_cancel();
+                        match effective_guess {
+                            Some(seed) if local_recovery => {
+                                reloc.local_bbs3d_relocalize(&scan_clone, &odom_body, &seed)
+                            }
+                            Some(seed) if !global_search => {
+                                reloc.relocalize(&scan_clone, &odom_body, &seed, alignment_update)
+                            }
+                            _ => reloc.global_relocalize(&scan_clone, &odom_body),
+                        }
                     }
-                    _ => reloc.global_relocalize(&scan_clone, &odom_body),
-                },
+                }
                 Err(_) => RelocalizeOutcome {
                     message: "relocalizer_lock_poisoned".to_owned(),
                     ..RelocalizeOutcome::default()
@@ -2313,7 +2293,9 @@ impl SlamBackend for LtlioBackend {
         });
 
         self.async_relocalize = Some(AsyncRelocalizeJob {
+            job_id,
             done,
+            cancelled,
             outcome: outcome_slot,
             global_cancel: self.global_cancel.clone(),
             handle: Some(handle),
@@ -2325,6 +2307,7 @@ impl SlamBackend for LtlioBackend {
     }
 
     fn poll_relocalize_async(&mut self) -> Option<Status> {
+        self.reap_retired_jobs();
         let ready = self
             .async_relocalize
             .as_ref()
@@ -2335,6 +2318,9 @@ impl SlamBackend for LtlioBackend {
         let mut job = self.async_relocalize.take()?;
         if let Some(handle) = job.handle.take() {
             let _ = handle.join();
+        }
+        if job.job_id != self.reloc_job_seq || job.cancelled.load(Ordering::Acquire) {
+            return None;
         }
         if self.outputs.elevator.active {
             self.outputs.last_relocalization_message =
@@ -2358,30 +2344,26 @@ impl SlamBackend for LtlioBackend {
     }
 
     fn cancel_relocalize_async(&mut self) {
+        self.reloc_job_seq = self.reloc_job_seq.wrapping_add(1);
         self.map_icp.cancel();
         if let Some(flag) = self.global_cancel.as_ref() {
             flag.store(true, Ordering::Release);
         } else if let Ok(reloc) = self.relocalizer.try_lock() {
             reloc.cancel();
         }
-        if let Some(mut job) = self.async_relocalize.take() {
+        if let Some(job) = self.async_relocalize.take() {
+            job.cancelled.store(true, Ordering::Release);
             if let Some(flag) = job.global_cancel.as_ref() {
                 flag.store(true, Ordering::Release);
             }
-            if let Some(handle) = job.handle.take() {
-                let _ = handle.join();
-            }
+            self.retired_relocalize_jobs.push(job);
         }
-        self.map_icp.clear_cancel();
-        if let Some(flag) = self.global_cancel.as_ref() {
-            flag.store(false, Ordering::Release);
-        }
-        if let Ok(reloc) = self.relocalizer.lock() {
-            reloc.clear_cancel();
-        }
+        // Reap finished handles non-blockingly; never call blocking `handle.join()` on the 50 Hz tick.
+        self.reap_retired_jobs();
     }
 
     fn tick(&mut self) -> Status {
+        self.reap_retired_jobs();
         // Clear one-shot jump flag at the start of the next tick so downstream
         // consumers observe each discrete relocalization jump exactly once.
         self.outputs.map_frame_jump = false;
@@ -2417,6 +2399,7 @@ impl SlamBackend for LtlioBackend {
             self.outputs.saved_map_points = saved_points.min(i32::MAX as usize) as i32;
             self.outputs.saved_map_observation_sequence = self.outputs.observation_sequence;
             self.outputs.saved_map_revision += 1;
+            self.outputs.saved_map_cloud_map = None;
         }
         status
     }
@@ -2425,21 +2408,29 @@ impl SlamBackend for LtlioBackend {
         if self.save_map_async_in_flight() {
             return Status::error("map_snapshot_in_progress");
         }
-        let (map_dir, snapshot, fallback_cloud, origin_z, chunk_size, min_pts) =
-            match self.prepare_save_inputs(pcd_path) {
-                Ok(v) => v,
-                Err(err) => return Status::error(err),
-            };
+        let map_dir = match Self::resolve_save_map_dir(pcd_path) {
+            Ok(d) => d,
+            Err(err) => return Status::error(err),
+        };
+        // Resolve the online_loop snapshot inside the spawned save thread so the 50 Hz
+        // `slamd` tick never blocks behind an in-flight loop-closure PGO/ICP cycle.
+        let pending_snapshot = self.online_loop.request_snapshot_for_save();
+        let fallback_cloud = self.snapshot_fallback_cloud_if_needed();
+        let origin = self.t_bl;
+        let chunk_size = self.chunk_size_m;
+        let min_pts = self.min_points_for_chunking;
+        let captured_observation_sequence = self.outputs.observation_sequence;
         let done = Arc::new(AtomicBool::new(false));
         let res_slot = Arc::new(Mutex::new(None));
         let done_w = Arc::clone(&done);
         let res_w = Arc::clone(&res_slot);
         let handle = thread::spawn(move || {
+            let snapshot = pending_snapshot.recv();
             let outcome = Self::execute_staged_save(
                 &map_dir,
                 &snapshot,
                 &fallback_cloud,
-                origin_z,
+                origin,
                 chunk_size,
                 min_pts,
             );
@@ -2452,6 +2443,7 @@ impl SlamBackend for LtlioBackend {
             done,
             result: res_slot,
             handle: Some(handle),
+            captured_observation_sequence,
         });
         Status::ok("async_save_map_started")
     }
@@ -2480,8 +2472,9 @@ impl SlamBackend for LtlioBackend {
             .unwrap_or_else(|| (Status::error("async_save_map_empty_result"), 0));
         if status.ok {
             self.outputs.saved_map_points = saved_points.min(i32::MAX as usize) as i32;
-            self.outputs.saved_map_observation_sequence = self.outputs.observation_sequence;
+            self.outputs.saved_map_observation_sequence = job.captured_observation_sequence;
             self.outputs.saved_map_revision += 1;
+            self.outputs.saved_map_cloud_map = None;
         }
         Some(status)
     }
@@ -2490,7 +2483,7 @@ impl SlamBackend for LtlioBackend {
         if pcd_path.is_empty() {
             return Status::error("empty_map_path");
         }
-        self.wait_load_map_async();
+        self.cancel_load_map_async();
         self.cancel_relocalize_async();
         let target = Path::new(pcd_path);
         let load_res = {
@@ -2499,12 +2492,19 @@ impl SlamBackend for LtlioBackend {
             };
             if self.outputs.map_loaded && reloc.matches_loaded_map(target) {
                 reloc.refresh_saved_pose_candidates();
-                return Status::ok("map_already_loaded");
+                Ok(true)
+            } else {
+                reloc.load_map(target).map(|_| false)
             }
-            reloc.load_map(target)
         };
         match load_res {
-            Ok(_) => {
+            Ok(true) => {
+                if self.outputs.saved_map_cloud_map.is_none() {
+                    self.update_saved_map_outputs();
+                }
+                Status::ok("map_already_loaded")
+            }
+            Ok(false) => {
                 self.update_saved_map_outputs();
                 Status::ok("map_loaded")
             }
@@ -2516,36 +2516,82 @@ impl SlamBackend for LtlioBackend {
         if pcd_path.is_empty() {
             return Status::error("empty_map_path");
         }
+        self.reap_retired_jobs();
         if self.load_map_async_in_flight() {
             return Status::error("map_load_in_progress");
         }
         self.cancel_relocalize_async();
         let target = Path::new(pcd_path);
-        let (reloc_cfg, global_enabled) = {
-            let Ok(mut reloc) = self.relocalizer.lock() else {
-                return Status::error("relocalizer_lock_poisoned");
+        let check = {
+            let mut locked_check = None;
+            let locked = if let Ok(mut reloc) = self.relocalizer.try_lock() {
+                if self.outputs.map_loaded && reloc.matches_loaded_map(target) {
+                    reloc.refresh_saved_pose_candidates();
+                } else {
+                    let cfg = reloc.config();
+                    let global_enabled = reloc.global_localizer_available();
+                    // Free Map A before spawning Map B load to avoid 2x peak RAM OOM.
+                    reloc.clear();
+                    locked_check = Some((cfg, global_enabled));
+                }
+                true
+            } else {
+                false
             };
-            if self.outputs.map_loaded && reloc.matches_loaded_map(target) {
-                reloc.refresh_saved_pose_candidates();
-                return Status::ok("map_already_loaded");
+            if locked {
+                locked_check
+            } else {
+                // Retired relocalize worker still briefly holds old relocalizer; detach it now.
+                let empty = self.fresh_empty_relocalizer();
+                self.install_relocalizer(empty);
+                Some((self.reloc_cfg_cache.clone(), self.global_localizer_enabled))
             }
-            (reloc.config(), reloc.global_localizer_available())
         };
+        let Some((reloc_cfg, global_enabled)) = check else {
+            if self.outputs.saved_map_cloud_map.is_none() {
+                self.update_saved_map_outputs();
+            }
+            return Status::ok("map_already_loaded");
+        };
+        // Clear Map A TF & outputs immediately so stale Map A poses never leak while Map B loads.
+        self.outputs.map_loaded = false;
+        self.outputs.saved_map_points = 0;
+        self.outputs.saved_map_cloud_map = None;
+        self.outputs.map_odom_tf = None;
+        self.outputs.map_cloud_map = None;
+        self.outputs.relocalization_map_body = None;
+        self.outputs.relocalization_state = "loading".to_owned();
+        self.outputs.localization_quality = 0.0;
+        self.outputs.source_epoch = new_source_epoch();
+
         let path_owned = PathBuf::from(pcd_path);
         let done = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
         let result = Arc::new(Mutex::new(None));
         let done_w = Arc::clone(&done);
+        let cancel_w = Arc::clone(&cancel);
         let result_w = Arc::clone(&result);
         let handle = thread::spawn(move || {
-            let mut fresh = if global_enabled {
-                NativeRelocalizer::new(reloc_cfg)
+            let outcome = if cancel_w.load(Ordering::Acquire) {
+                Err("map_load_cancelled".to_owned())
             } else {
-                NativeRelocalizer::with_global_localizer(
-                    reloc_cfg,
-                    Box::new(UnavailableGlobalLocalizer),
-                )
+                let mut fresh = if global_enabled {
+                    NativeRelocalizer::new(reloc_cfg)
+                } else {
+                    NativeRelocalizer::with_global_localizer(
+                        reloc_cfg,
+                        Box::new(UnavailableGlobalLocalizer),
+                    )
+                };
+                match fresh.load_map(&path_owned) {
+                    Ok(_) if cancel_w.load(Ordering::Acquire) => {
+                        drop(fresh);
+                        Err("map_load_cancelled".to_owned())
+                    }
+                    Ok(_) => Ok(fresh),
+                    Err(err) => Err(err),
+                }
             };
-            let outcome = fresh.load_map(&path_owned).map(|_| fresh);
             if let Ok(mut guard) = result_w.lock() {
                 *guard = Some(outcome);
             }
@@ -2553,6 +2599,7 @@ impl SlamBackend for LtlioBackend {
         });
         self.async_load_map = Some(AsyncLoadMapJob {
             done,
+            cancel,
             result,
             handle: Some(handle),
             started_at: Instant::now(),
@@ -2565,6 +2612,7 @@ impl SlamBackend for LtlioBackend {
     }
 
     fn poll_load_map_async(&mut self) -> Option<Status> {
+        self.reap_retired_jobs();
         let ready = self
             .async_load_map
             .as_ref()
@@ -2576,6 +2624,9 @@ impl SlamBackend for LtlioBackend {
         if let Some(handle) = job.handle.take() {
             let _ = handle.join();
         }
+        if job.cancel.load(Ordering::Acquire) {
+            return None;
+        }
         let outcome = job
             .result
             .lock()
@@ -2584,18 +2635,16 @@ impl SlamBackend for LtlioBackend {
             .unwrap_or_else(|| Err("async_load_map_empty_result".to_owned()));
         match outcome {
             Ok(fresh) => {
-                let Ok(mut guard) = self.relocalizer.lock() else {
-                    return Some(Status::error("relocalizer_lock_poisoned"));
-                };
-                *guard = fresh;
-                self.map_icp = Arc::clone(guard.map_icp());
-                self.global_cancel = guard.global_cancel_flag();
-                self.reloc_progress = guard.progress_handle();
-                drop(guard);
+                self.install_relocalizer(fresh);
                 self.update_saved_map_outputs();
                 Some(Status::ok("map_loaded"))
             }
-            Err(err) => Some(Status::error(err)),
+            Err(err) => {
+                if !self.outputs.map_loaded {
+                    self.outputs.relocalization_state = "unloaded".to_owned();
+                }
+                Some(Status::error(err))
+            }
         }
     }
 
@@ -2690,7 +2739,7 @@ impl SlamBackend for LtlioBackend {
     }
 
     fn reset(&mut self) -> Status {
-        self.wait_load_map_async();
+        self.cancel_load_map_async();
         self.cancel_relocalize_async();
         self.reloc_attempt = 0;
         self.reloc_progress.reset();
@@ -2710,8 +2759,6 @@ impl SlamBackend for LtlioBackend {
         self.pending_lidar.clear();
 
         let map_loaded = self.outputs.map_loaded;
-        let saved_map_points = self.outputs.saved_map_points;
-        let saved_map_cloud_map = self.outputs.saved_map_cloud_map.clone();
         let saved_map_revision = self.outputs.saved_map_revision;
         let global_supported = self.outputs.global_relocalization_supported;
 
@@ -2725,8 +2772,6 @@ impl SlamBackend for LtlioBackend {
         self.outputs.alive = self.configured;
         self.outputs.reason = "reset".to_owned();
         self.outputs.map_loaded = map_loaded;
-        self.outputs.saved_map_points = saved_map_points;
-        self.outputs.saved_map_cloud_map = saved_map_cloud_map;
         self.outputs.saved_map_revision = saved_map_revision;
         self.outputs.relocalization_supported = true;
         self.outputs.saved_map_relocalization_supported = true;
@@ -3202,7 +3247,7 @@ mod tests {
         for (i, bp) in leg_body_pts.iter().enumerate() {
             let p = to_lidar(*bp, ((i + 1) * 1000) as i64);
             assert!(
-                norm3([p.x as f64, p.y as f64, p.z as f64]) > 0.55,
+                lingtu_slam_core::math::norm3([p.x as f64, p.y as f64, p.z as f64]) > 0.55,
                 "test leg point must lie beyond blind_m"
             );
             pts.push(p);
@@ -3246,10 +3291,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // YAML max_patch_snapshots and env overrides (LINGTU_SLAM_MAX_PATCH_SNAPSHOTS,
-    // LINGTU_SLAM_ONLINE_DUFO) wire cleanly into OnlineMappingConfig.
+    // YAML max_patch_snapshots and LINGTU_SLAM_MAX_PATCH_SNAPSHOTS wire into OnlineMappingConfig.
     #[test]
-    fn patch_cap_and_dufo_env() {
+    fn patch_cap_env() {
         struct EnvGuard(&'static str, Option<String>);
         impl Drop for EnvGuard {
             fn drop(&mut self) {
@@ -3279,35 +3323,21 @@ mod tests {
         slam_cfg.config_path = cfg_path.to_string_lossy().into_owned();
         assert!(backend.configure(&slam_cfg).ok);
         assert_eq!(backend.online_loop().config().max_patch_snapshots, 42);
-        assert!(backend.online_loop().config().enable_online_dufo);
 
         let mut om = OnlineMappingConfig::default();
         apply_online_env(&mut om, |k| match k {
             "LINGTU_SLAM_MAX_PATCH_SNAPSHOTS" => Some("12".to_owned()),
-            "LINGTU_SLAM_ONLINE_DUFO" => Some("false".to_owned()),
             _ => None,
         });
         assert_eq!(om.max_patch_snapshots, 12);
-        assert!(!om.enable_online_dufo);
-        apply_online_env(&mut om, |k| match k {
-            "LINGTU_SLAM_ONLINE_DUFO" => Some("1".to_owned()),
-            _ => None,
-        });
-        assert!(om.enable_online_dufo);
 
         let _g_cap = EnvGuard(
             "LINGTU_SLAM_MAX_PATCH_SNAPSHOTS",
             std::env::var("LINGTU_SLAM_MAX_PATCH_SNAPSHOTS").ok(),
         );
-        let _g_dufo = EnvGuard(
-            "LINGTU_SLAM_ONLINE_DUFO",
-            std::env::var("LINGTU_SLAM_ONLINE_DUFO").ok(),
-        );
         std::env::set_var("LINGTU_SLAM_MAX_PATCH_SNAPSHOTS", "16");
-        std::env::set_var("LINGTU_SLAM_ONLINE_DUFO", "0");
         assert!(backend.configure(&slam_cfg).ok);
         assert_eq!(backend.online_loop().config().max_patch_snapshots, 16);
-        assert!(!backend.online_loop().config().enable_online_dufo);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3337,16 +3367,462 @@ mod tests {
             .join("../../../../config/system/settings/slam.yaml");
         let shipped_raw = read_profile(&shipped).expect("read slam.yaml");
         let shipped_doc = shipped_raw.get("slam").expect("slam section");
-        let (_, _, s_reloc, _, s_track, _) = parse_profile_configs(shipped_doc);
+        let (s_fe, s_om, s_reloc, _, s_track, _) = parse_profile_configs(shipped_doc);
+        assert!((s_fe.max_range_m - 45.0).abs() < 1e-9);
+        assert_eq!(s_fe.imu.imu_init_samples, 100);
+        assert!((s_fe.imu.noise.acc_noise_var - 0.02236_f64.powi(2)).abs() < 1e-12);
+        assert!((s_fe.imu.noise.gyro_noise_var - 0.02236_f64.powi(2)).abs() < 1e-12);
+        assert!((s_fe.imu.noise.acc_bias_rw_var - 0.000707_f64.powi(2)).abs() < 1e-15);
+        assert!((s_fe.imu.noise.gyro_bias_rw_var - 0.000707_f64.powi(2)).abs() < 1e-15);
+        assert!((s_fe.ikd_map.local_map_cube_len - 160.0).abs() < 1e-9);
+        assert!(s_fe.hybrid_enabled);
+        assert!((s_fe.lidar_range_sigma_m - 0.02).abs() < 1e-9);
+        assert!((s_fe.lidar_angle_sigma_deg - 0.15).abs() < 1e-9);
+        assert_eq!(s_om.max_patch_snapshots, 12_000);
+        assert!((s_om.keyframe_distance_m - 0.50).abs() < 1e-9);
+        assert!((s_om.keyframe_min_interval_s - 2.0).abs() < 1e-9);
+        assert_eq!(s_om.online_config.submap_half_window, 12);
         assert!((s_track.max_alignment_translation_m - 1.50).abs() < 1e-9);
         assert!((s_reloc.global_max_fitness - 0.045).abs() < 1e-9);
         assert!((s_reloc.global_min_overlap - 0.62).abs() < 1e-9);
         assert!((s_reloc.scan_max_range_m - 25.0).abs() < 1e-9);
         assert!((s_reloc.bbs3d.source_max_range - 25.0).abs() < 1e-9);
         assert!((s_reloc.bbs3d.score_threshold - 0.60).abs() < 1e-9);
-        assert!((s_reloc.bbs3d.roll_pitch_margin - 0.08).abs() < 1e-9);
+        assert_eq!(s_reloc.bbs3d.roll_pitch_margin, 0.0);
         assert_eq!(s_reloc.bbs3d.num_threads, 3);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Switching from localization to mapping clears stale saved_map_cloud_map and async save
+    // preserves capture-time observation_sequence without resurrecting the previous map cloud.
+    #[test]
+    fn mapping_save_clears_stale_cloud() {
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu-ltlio-stale-save-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut backend = LtlioBackend::new();
+        assert!(backend.configure(&SlamConfig::default()).ok);
+
+        // Build and save Map A via OnlineLoopBackend so we can load it in localization mode.
+        let map_a_dir = dir.join("map_a");
+        fs::create_dir_all(&map_a_dir).expect("mkdir map_a");
+        let mut ol = OnlineLoopBackend::new(OnlineMappingConfig::default()).expect("online loop");
+        let mut room_pts = Vec::new();
+        for ix in -4..=4 {
+            for iy in -4..=4 {
+                room_pts.push(PointXyzit {
+                    x: ix as f32 * 0.5,
+                    y: iy as f32 * 0.5,
+                    z: 0.0,
+                    intensity: 1.0,
+                    offset_time_ns: 0,
+                    line: 0,
+                    tag: 0,
+                });
+            }
+        }
+        ol.append_keyframe(1.0, &Pose3d::default(), None, &room_pts, false)
+            .expect("append kf");
+        ol.write_archive(&map_a_dir, &[], [0.0; 3]).expect("write map_a");
+        let map_a_pcd = map_a_dir.join("map.pcd");
+
+        assert!(backend.load_map(map_a_pcd.to_str().unwrap()).ok);
+        assert!(backend.outputs().map_loaded);
+        assert!(backend.outputs().saved_map_cloud_map.is_some());
+
+        // Switching to mapping clears relocalizer RAM, stale saved_map_cloud_map, and points.
+        assert!(backend.start_mapping().ok);
+        assert!(!backend.outputs().map_loaded);
+        assert!(backend.outputs().saved_map_cloud_map.is_none());
+        assert_eq!(backend.outputs().saved_map_points, 0);
+
+        // Re-loading Map A loads cleanly and restores saved_map_cloud_map.
+        let reload = backend.load_map(map_a_pcd.to_str().unwrap());
+        assert!(reload.ok && reload.message == "map_loaded");
+        assert!(backend.outputs().saved_map_cloud_map.is_some());
+
+        // Enter mapping again, advance observation_sequence before and during async save.
+        assert!(backend.start_mapping().ok);
+        assert!(backend.outputs().saved_map_cloud_map.is_none());
+        backend
+            .online_loop
+            .append_keyframe(2.0, &Pose3d::default(), None, &room_pts, false)
+            .expect("append mapping kf");
+        backend.outputs.observation_sequence = 42;
+
+        let map_b_pcd = dir.join("map_b").join("map.pcd");
+        assert!(backend.start_save_map_async(map_b_pcd.to_str().unwrap()).ok);
+        assert!(backend.save_map_async_in_flight());
+        // Simulate new LiDAR frames arriving while async save runs.
+        backend.outputs.observation_sequence = 77;
+
+        let mut done = None;
+        for _ in 0..400 {
+            if let Some(st) = backend.poll_save_map_async() {
+                done = Some(st);
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let st = done.expect("async save timed out");
+        assert!(st.ok, "async save failed: {}", st.message);
+        let out = backend.outputs();
+        assert!(out.saved_map_cloud_map.is_none());
+        assert!(out.saved_map_points > 0);
+        assert_eq!(out.saved_map_observation_sequence, 42);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // restore_mapping and restore_mapping_loaded must keep saved_map_cloud_map and
+    // saved_map_points populated while preserving the relocalization-required contract.
+    #[test]
+    fn restore_mapping_keeps_saved_map() {
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu-ltlio-restore-map-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let map_dir = dir.join("saved_map");
+        fs::create_dir_all(&map_dir).expect("mkdir saved_map");
+
+        let mut ol = OnlineLoopBackend::new(OnlineMappingConfig::default()).expect("online loop");
+        let mut pts = Vec::new();
+        for ix in -4..=4 {
+            for iy in -4..=4 {
+                pts.push(PointXyzit {
+                    x: ix as f32 * 0.5,
+                    y: iy as f32 * 0.5,
+                    z: 0.0,
+                    intensity: 1.0,
+                    offset_time_ns: 0,
+                    line: 0,
+                    tag: 0,
+                });
+            }
+        }
+        ol.append_keyframe(1.0, &Pose3d::default(), None, &pts, false)
+            .expect("append kf");
+        ol.write_archive(&map_dir, &[], [0.0; 3])
+            .expect("write archive");
+        let map_pcd = map_dir.join("map.pcd");
+        let map_pcd_str = map_pcd.to_str().unwrap();
+
+        let mut backend = LtlioBackend::new();
+        assert!(backend.configure(&SlamConfig::default()).ok);
+
+        let st = backend.restore_mapping(map_pcd_str);
+        assert!(st.ok, "restore_mapping failed: {}", st.message);
+        let out = backend.outputs();
+        assert!(out.map_loaded);
+        assert!(out.saved_map_points > 0);
+        assert!(out.saved_map_cloud_map.is_some());
+        assert_eq!(out.state, SlamState::Localizing);
+        assert_eq!(out.reason, "mapping_restored_relocalization_required");
+
+        // Direct restore_mapping_loaded after load_map must satisfy the same contract.
+        let st2 = backend.restore_mapping_loaded(map_pcd_str);
+        assert!(st2.ok, "restore_mapping_loaded failed: {}", st2.message);
+        let out2 = backend.outputs();
+        assert!(out2.map_loaded);
+        assert!(out2.saved_map_points > 0);
+        assert!(out2.saved_map_cloud_map.is_some());
+        assert_eq!(out2.state, SlamState::Localizing);
+        assert_eq!(out2.reason, "mapping_restored_relocalization_required");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Transient IMU/LiDAR time jump during Mapping resets frontend only and preserves online_loop keyframes.
+    #[test]
+    fn time_jump_preserves_mapping() {
+        let mut backend = LtlioBackend::new();
+        assert!(backend.configure(&SlamConfig::default()).ok);
+        assert!(backend.start_mapping().ok);
+
+        let pts = vec![PointXyzit {
+            x: 2.0,
+            y: 1.0,
+            z: 0.0,
+            intensity: 1.0,
+            offset_time_ns: 0,
+            line: 0,
+            tag: 0,
+        }];
+        backend
+            .online_loop
+            .append_keyframe(10.0, &Pose3d::translation(5.0, 2.0, 0.0), None, &pts, false)
+            .expect("kf1");
+        backend
+            .online_loop
+            .append_keyframe(12.0, &Pose3d::translation(8.0, 2.0, 0.0), None, &pts, false)
+            .expect("kf2");
+        backend.outputs.odometry_odom_body = Some(Pose3d::translation(8.0, 2.0, 0.0));
+        backend.outputs.map_odom_tf = Some(Transform3d::default());
+
+        backend.handle_sensor_time_jump("imu_gap_exceeded");
+        assert_eq!(backend.online_loop().keyframe_count(), 2);
+        assert!(backend.pending_relocalized_link);
+        let anchor_tf = backend
+            .outputs()
+            .map_odom_tf
+            .expect("mapping jump keeps map_odom_tf anchor")
+            .pose;
+        assert!((anchor_tf.x - 8.0).abs() < 1e-9);
+        assert!((anchor_tf.y - 2.0).abs() < 1e-9);
+        // Even a backward timestamp after discontinuity rebases cleanly without wiping history.
+        assert!(backend
+            .online_loop
+            .should_accept_keyframe(1.0, &Pose3d::default(), true));
+    }
+
+    // Online loop adjustments only bump source_epoch / map_frame_jump above 5 cm or 0.5 deg.
+    #[test]
+    fn loop_epoch_bump_throttled() {
+        let mut backend = LtlioBackend::new();
+        assert!(backend.configure(&SlamConfig::default()).ok);
+        assert!(backend.start_mapping().ok);
+        backend.outputs.map_odom_tf = Some(Transform3d {
+            frame_id: "map".to_owned(),
+            child_frame_id: "odom".to_owned(),
+            pose: Pose3d::default(),
+        });
+        let epoch0 = backend.outputs.source_epoch;
+        let jump0 = backend.outputs.map_frame_jump_sequence;
+
+        // 2 cm adjustment: updates map_odom_tf smoothly without bumping source_epoch.
+        let mut tiny = crate::online_loop::OnlineLoopSummary::default();
+        tiny.keyframes = 5;
+        tiny.loops = 1;
+        tiny.optimizations = 1;
+        tiny.latest_map_odom = Some(Pose3d::translation(0.02, 0.0, 0.0));
+        backend.apply_online_loop_summary(10.0, tiny, None);
+        assert_eq!(backend.outputs.source_epoch, epoch0);
+        assert_eq!(backend.outputs.map_frame_jump_sequence, jump0);
+        assert!((backend.outputs.map_odom_tf.as_ref().unwrap().pose.x - 0.02).abs() < 1e-9);
+
+        // 12 cm jump: bumps source_epoch and map_frame_jump_sequence.
+        let mut big = crate::online_loop::OnlineLoopSummary::default();
+        big.keyframes = 6;
+        big.loops = 2;
+        big.optimizations = 2;
+        big.latest_map_odom = Some(Pose3d::translation(0.14, 0.0, 0.0));
+        backend.apply_online_loop_summary(11.0, big, None);
+        assert!(backend.outputs.source_epoch > epoch0);
+        assert_eq!(backend.outputs.map_frame_jump_sequence, jump0 + 1);
+        assert!(backend.outputs.map_frame_jump);
+    }
+
+    // Stale alignment_update completing while state is Lost must not overwrite Lost -> Tracking.
+    #[test]
+    fn alignment_keeps_lost_state() {
+        let mut backend = LtlioBackend::new();
+        assert!(backend.configure(&SlamConfig::default()).ok);
+        backend.mode = SlamMode::Localization;
+        backend.outputs.map_odom_tf = Some(Transform3d::default());
+        backend.outputs.state = SlamState::Lost;
+        backend.outputs.reason = "lidar_stream_stale".to_owned();
+        backend.outputs.localization_quality = 0.0;
+        backend.outputs.confidence = 0.0;
+
+        let mut outcome = RelocalizeOutcome::default();
+        outcome.ok = true;
+        outcome.engine = "icp_refine".to_owned();
+        outcome.message = "aligned".to_owned();
+        outcome.map_odom = Pose3d::translation(0.05, 0.0, 0.0);
+        outcome.map_body = Pose3d::translation(0.05, 0.0, 0.0);
+        outcome.icp.converged = true;
+        outcome.icp.fitness = 0.01;
+        outcome.icp.inliers = 120;
+        outcome.icp.evaluated_points = 150;
+        outcome.icp.pos_cov_trace = 0.02;
+
+        let st = backend.apply_relocalize_outcome(outcome.clone(), true, Some(Pose3d::default()));
+        assert!(st.ok);
+        assert_eq!(backend.outputs.state, SlamState::Lost);
+        assert_eq!(backend.outputs.reason, "lidar_stream_stale");
+        assert_eq!(backend.outputs.localization_quality, 0.0);
+
+        // Non-alignment full relocalization can recover from Lost -> Tracking.
+        let st_full = backend.apply_relocalize_outcome(outcome, false, Some(Pose3d::default()));
+        assert!(st_full.ok);
+        assert_eq!(backend.outputs.state, SlamState::Tracking);
+    }
+
+    // Map A->B async load clears Map A relocalizer + TF immediately, and start_odometry preempts load.
+    #[test]
+    fn async_load_cancel_and_clear() {
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu-ltlio-load-cancel-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let pcd_body = "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 4\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS 4\nDATA ascii\n0 0 0\n1 0 0\n0 1 0\n0 0 1\n";
+        let map_a = dir.join("map_a.pcd");
+        let map_b = dir.join("map_b.pcd");
+        fs::write(&map_a, pcd_body).expect("write map_a");
+        fs::write(&map_b, pcd_body).expect("write map_b");
+
+        let mut backend = LtlioBackend::new();
+        assert!(backend.configure(&SlamConfig::default()).ok);
+        assert!(backend.load_map(map_a.to_str().unwrap()).ok);
+        backend.outputs.map_odom_tf = Some(Transform3d {
+            frame_id: "map".to_owned(),
+            child_frame_id: "odom".to_owned(),
+            pose: Pose3d::translation(9.0, 4.0, 0.0),
+        });
+
+        // Starting Map B async load clears Map A TF and loaded state immediately before load finishes.
+        assert!(backend.start_load_map_async(map_b.to_str().unwrap()).ok);
+        assert!(backend.load_map_async_in_flight());
+        assert!(!backend.outputs().map_loaded);
+        assert!(backend.outputs().map_odom_tf.is_none());
+
+        // Preempting with start_odometry cancels the load cleanly and discards stale results.
+        assert!(backend.start_odometry().ok);
+        assert!(!backend.load_map_async_in_flight());
+        assert!(backend.poll_load_map_async().is_none());
+        assert!(!backend.outputs().map_loaded);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // cancel_relocalize_async returns immediately without blocking on a slow GlobalLocalizer.
+    #[test]
+    fn nonblocking_reloc_cancel() {
+        use crate::native_relocalizer::GlobalLocalizationResult;
+
+        struct SlowLocalizer {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+        impl GlobalLocalizer for SlowLocalizer {
+            fn available(&self) -> bool {
+                true
+            }
+            fn set_map(&mut self, _: &[ChunkPoint]) -> Result<(), String> {
+                Ok(())
+            }
+            fn has_map(&self) -> bool {
+                true
+            }
+            fn localize(&self, _: &[ChunkPoint], _: &[f64; 9]) -> GlobalLocalizationResult {
+                self.entered.wait();
+                self.release.wait();
+                GlobalLocalizationResult {
+                    success: false,
+                    message: "cancelled".to_owned(),
+                    ..Default::default()
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu-ltlio-nb-cancel-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let map_pcd = dir.join("map.pcd");
+        fs::write(
+            &map_pcd,
+            "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 4\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS 4\nDATA ascii\n0 0 0\n1 0 0\n0 1 0\n0 0 1\n",
+        )
+        .expect("write pcd");
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let mut backend = LtlioBackend::with_global_localizer(Box::new(SlowLocalizer {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        }));
+        assert!(backend.configure(&SlamConfig::default()).ok);
+        assert!(backend.load_map(map_pcd.to_str().unwrap()).ok);
+        backend.outputs.odometry_odom_body = Some(Pose3d::default());
+        backend.latest_registered_body = vec![ChunkPoint {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            intensity: 1.0,
+        }];
+
+        assert!(backend
+            .start_relocalize_async(None, RelocalizationSearch::Global)
+            .ok);
+        entered.wait();
+
+        // Worker is still blocked on `release`; cancel_relocalize_async MUST return immediately!
+        let t0 = Instant::now();
+        backend.cancel_relocalize_async();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(200),
+            "cancel_relocalize_async blocked on worker join"
+        );
+        assert!(!backend.relocalize_async_in_flight());
+        assert!(backend.poll_relocalize_async().is_none());
+
+        // Release retired worker and verify tick reaps it cleanly.
+        release.wait();
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !backend.retired_relocalize_jobs.is_empty() && Instant::now() < deadline {
+            let _ = backend.tick();
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(backend.retired_relocalize_jobs.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // High-confidence jump_override on alignment_update must bump source_epoch and
+    // map_frame_jump_sequence without setting pending_relocalized_link.
+    #[test]
+    fn jump_override_emits_frame_jump() {
+        let mut backend = LtlioBackend::new();
+        assert!(backend.configure(&SlamConfig::default()).ok);
+        backend.mode = SlamMode::Localization;
+        backend.outputs.state = SlamState::Tracking;
+        backend.outputs.map_odom_tf = Some(Transform3d::default());
+        backend.pending_relocalized_link = false;
+        let epoch0 = backend.outputs.source_epoch;
+        let jump0 = backend.outputs.map_frame_jump_sequence;
+
+        // Default track_gate max_alignment_translation_m is 0.60 m; a 1.0 m high-conf
+        // millimeter fit passes via decision.jump_override and must emit map_frame_jump.
+        let mut outcome = RelocalizeOutcome::default();
+        outcome.ok = true;
+        outcome.engine = "icp_refine".to_owned();
+        outcome.message = "refined".to_owned();
+        outcome.map_odom = Pose3d::translation(1.0, 0.0, 0.0);
+        outcome.map_body = Pose3d::translation(1.0, 0.0, 0.0);
+        outcome.icp.converged = true;
+        outcome.icp.fitness = 0.0012;
+        outcome.icp.inliers = 1200;
+        outcome.icp.evaluated_points = 1250;
+        outcome.icp.pos_cov_trace = 0.0001;
+
+        let st = backend.apply_relocalize_outcome(outcome, true, Some(Pose3d::default()));
+        assert!(st.ok, "high-conf jump_override rejected: {}", st.message);
+        assert!(backend.outputs.source_epoch > epoch0);
+        assert!(backend.outputs.map_frame_jump);
+        assert_eq!(backend.outputs.map_frame_jump_sequence, jump0 + 1);
+        assert!(!backend.pending_relocalized_link);
+
+        // parse_profile_configs syncs track_against_map_max_tilt_deg into MapIcp and gates.
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            "track_against_map_max_tilt_deg".to_owned(),
+            YamlValue::Float(8.0),
+        );
+        let doc = YamlValue::Map(map);
+        let (_, _, reloc, gate, track_gate, _) = parse_profile_configs(&doc);
+        let expected = 8.0_f64.to_radians();
+        assert!((track_gate.max_alignment_tilt_rad - expected).abs() < 1e-12);
+        assert!((gate.max_alignment_tilt_rad - expected).abs() < 1e-12);
+        assert!((reloc.map_icp.max_refine_tilt_rad - expected).abs() < 1e-12);
     }
 }

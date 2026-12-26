@@ -75,6 +75,7 @@ impl FromStr for SlamMode {
 pub enum RelocalizationSearch {
     #[default]
     Automatic,
+    LocalRecovery,
     Global,
 }
 

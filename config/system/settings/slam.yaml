@@ -35,8 +35,8 @@ slam:
   # for downstream navd/mapd density while IESKF estimation still voxelizes via scan_resolution.
   lidar_filter_num: 1
   lidar_min_range: 0.5
-  # Keep Mid-360 outdoor landmarks up to 35 m (indoor walls terminate naturally at <=15 m).
-  lidar_max_range: 35.0
+  # Match det_range (45 m) to preserve Mid-360 outdoor landmarks.
+  lidar_max_range: 45.0
   scan_resolution: 0.25
   map_resolution: 0.2
   voxel_map_enabled: true
@@ -44,17 +44,25 @@ slam:
   voxel_map_max_layer: 3
   voxel_map_max_points_per_cell: 100
   scale_aware_sampling_enabled: false
-  hybrid_enabled: false
+  hybrid_enabled: true
   correspondence_pruning_enabled: false
   hybrid_point_weight: 0.05
   hybrid_point_initial_threshold_m: 0.5
+  lidar_range_sigma_m: 0.02
+  lidar_angle_sigma_deg: 0.15
 
-  cube_len: 1000.0
+  cube_len: 160.0
   det_range: 45.0
   move_thresh: 1.5
   max_map_points: 1000000
   stationary_thresh: 0.08  # Map insertion distance, not the stationary IMU threshold.
-  imu_init_num: 400
+  imu_init_num: 100
+  # FAST-LIO2 Mid-360 IMU noise matched to `esekf::predict`'s `Q * dt` at 200 Hz
+  # (upstream acc_cov=0.1, gyr_cov=0.1, b_acc_cov=1e-4, b_gyr_cov=1e-4 applied as Q * dt^2).
+  na: 0.02236
+  ng: 0.02236
+  nba: 0.000707
+  nbg: 0.000707
   near_search_num: 5
   ieskf_max_iter: 5
   esti_il: false  # Use calibrated extrinsics rather than estimating them online.
@@ -78,7 +86,7 @@ slam:
   # with fitness=0.0095, overlap=0.711, 1609/2262 inliers at 0.80 m). Yaw/tilt/cov gates remain strict.
   track_against_map_max_translation_m: 1.50
   track_against_map_max_yaw_deg: 8.0
-  track_against_map_max_tilt_deg: 5.0
+  track_against_map_max_tilt_deg: 8.0
   track_against_map_require_degeneracy_metrics: true
   # Outdoor courtyard (0.774) + 60 m industrial_park (0.822) + indoor Phase-1 false-lock
   # guard (Dec 23 live robot map_1219_1432 floor/ceiling partial match hit 0.564): 0.62 keeps
@@ -90,7 +98,7 @@ slam:
     min_level_res: 0.2
     max_level: 5
     trans_search_margin: 1.0
-    roll_pitch_margin_rad: 0.08
+    roll_pitch_margin_rad: 0.0
     score_threshold: 0.60
     source_voxel_size: 0.5
     source_max_range: 25.0
@@ -111,14 +119,14 @@ slam:
   odom_prior_snap_translation_m: 0.25
   max_odom_prior_buffer: 4000
 
-  max_patch_snapshots: 3000
-  patch_min_interval_s: 1.0
-  patch_min_translation_m: 0.20
+  max_patch_snapshots: 12000
+  patch_min_interval_s: 2.0
+  patch_min_translation_m: 0.50
   patch_min_rotation_rad: 0.0872664626
   online_mapping:
     radius_m: 15.0
     min_time_s: 30.0
-    submap_half_window: 25
+    submap_half_window: 12
     voxel_m: 0.4
     max_fitness: 0.3
     correspondence_m: 1.0

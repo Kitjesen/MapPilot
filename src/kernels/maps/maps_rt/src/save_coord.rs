@@ -9,11 +9,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lingtu_map_core_rs::common::LtMapPointXyz;
+use lingtu_map_core_rs::common::{fast_map_with_capacity, FastHashMap, LtMapPointXyz};
+use lingtu_map_core_rs::dufo::clean_static_map_with_cancel;
 use lingtu_map_core_rs::dufo::{clean_static_map, CleanStaticOptions};
 use lingtu_map_core_rs::grids::{
-    compute_esdf_2d, encode_esdf_npz, encode_occupancy_npz, encode_pgm_p5,
-    encode_traversability_npz, fuse_traversability_2d, occupancy_to_cost_2d, LtMapGridMeta,
+    compute_esdf_2d_from_occupancy, fuse_traversability_2d_in_place, occupancy_to_cost_2d,
+    write_esdf_npz_file, write_occupancy_npz_file, write_traversability_npz_file, LtMapGridMeta,
     LtMapTraversabilityParams,
 };
 use lingtu_map_core_rs::pcd::{
@@ -43,9 +44,11 @@ use crate::store::{
 
 pub const PREVIEW_MAX_POINTS: usize = 150_000;
 pub const DEFAULT_SNAPSHOT_TIMEOUT_MS: u64 = 300_000;
-pub const DEFAULT_SAVE_MAX_XY_M: f32 = 30.0;
-pub const DEFAULT_SAVE_Z_BELOW_M: f32 = 4.0;
-pub const DEFAULT_SAVE_Z_ABOVE_M: f32 = 10.0;
+pub const DEFAULT_SAVE_MAX_XY_M: f32 = 60.0;
+pub const DEFAULT_SAVE_Z_BELOW_M: f32 = 10.0;
+pub const DEFAULT_SAVE_Z_ABOVE_M: f32 = 20.0;
+const SNAPSHOT_RETRY_INTERVAL_MS: u64 = 2_000;
+const SNAPSHOT_RETRY_WINDOW_MS: u64 = 10_000;
 
 static SAVE_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -193,6 +196,7 @@ where
         work.force_reoptimize,
         Some(work.cancel.as_ref()),
         work.terrain_semantics.as_ref(),
+        DynamicFilterPolicy::from_env(),
         on_phase,
     )
 }
@@ -202,6 +206,19 @@ struct PendingCapture {
     map_id: String,
     output_path: PathBuf,
     requested_at_ms: u64,
+    last_sent_at_ms: u64,
+    retry_count: u32,
+    receipt_confirmed: bool,
+    request: msg::SlamMapSnapshotRequest,
+}
+
+fn capture_dir_has_progress(output_path: &Path) -> bool {
+    let Some(dir) = output_path.parent() else {
+        return false;
+    };
+    fs::read_dir(dir)
+        .ok()
+        .is_some_and(|mut it| it.next().is_some())
 }
 
 pub struct SaveCoordinator {
@@ -255,6 +272,41 @@ impl SaveCoordinator {
 
     pub fn expire_timed_out_snapshots(&mut self) -> usize {
         self.expire_timed_out_snapshots_at(now_unix_ms())
+    }
+
+    pub fn retry_pending_snapshots(&mut self) -> usize {
+        self.retry_pending_snapshots_at(now_unix_ms())
+    }
+
+    /// Re-publishes unacknowledged snapshot requests every 2 s up to 10 s while in
+    /// `WAITING_SNAPSHOT` before any ACK or capture-dir write progress is observed.
+    pub fn retry_pending_snapshots_at(&mut self, now_ms: u64) -> usize {
+        let mut retried = 0usize;
+        for pending in self.pending_captures.values_mut() {
+            if pending.receipt_confirmed {
+                continue;
+            }
+            let Some(job) = self.jobs.get(&pending.job_id) else {
+                continue;
+            };
+            if job.state != "WAITING_SNAPSHOT" {
+                continue;
+            }
+            if capture_dir_has_progress(&pending.output_path) {
+                pending.receipt_confirmed = true;
+                continue;
+            }
+            let elapsed = now_ms.saturating_sub(pending.requested_at_ms);
+            if elapsed <= SNAPSHOT_RETRY_WINDOW_MS
+                && now_ms.saturating_sub(pending.last_sent_at_ms) >= SNAPSHOT_RETRY_INTERVAL_MS
+            {
+                pending.last_sent_at_ms = now_ms;
+                pending.retry_count += 1;
+                self.outbound_requests.push(pending.request.clone());
+                retried += 1;
+            }
+        }
+        retried
     }
 
     pub fn expire_timed_out_snapshots_at(&mut self, now_ms: u64) -> usize {
@@ -426,14 +478,34 @@ impl SaveCoordinator {
                 map_id: map_id.to_owned(),
                 output_path: output_path.to_path_buf(),
                 requested_at_ms,
+                last_sent_at_ms: requested_at_ms,
+                retry_count: 0,
+                receipt_confirmed: false,
+                request: req.clone(),
             },
         );
         self.outbound_requests.push(req);
     }
 
     fn apply_snapshot_ack(&mut self, ack: &msg::SlamMapSnapshotAck) -> Option<String> {
-        let pending = self.pending_captures.remove(&ack.request_id)?;
         let now = now_unix_ms();
+        if !ack.success && ack.message == "map_snapshot_in_progress" {
+            if let Some(pending) = self.pending_captures.get_mut(&ack.request_id) {
+                if pending.retry_count > 0 {
+                    // Retry reached slamd while our initial snapshot is already in flight:
+                    // treat as receipt confirmation and keep waiting for the completion ACK.
+                    pending.receipt_confirmed = true;
+                    if let Some(job) = self.jobs.get_mut(&pending.job_id) {
+                        if job.state == "WAITING_SNAPSHOT" {
+                            job.message = "SLAM snapshot in progress".into();
+                            job.updated_at_ms = now;
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+        let pending = self.pending_captures.remove(&ack.request_id)?;
         let job = self.jobs.get_mut(&pending.job_id)?;
         if job.state != "WAITING_SNAPSHOT" {
             return None;
@@ -496,18 +568,31 @@ impl SaveCoordinator {
         should_process.then(|| job.job_id.clone())
     }
 
-    pub fn handle_snapshot_ack(&mut self, ack: &msg::SlamMapSnapshotAck) {
-        if let Some(job_id) = self.apply_snapshot_ack(ack) {
-            let _ = self.process_job_internal(&job_id);
-        }
-    }
-
     pub fn handle_snapshot_ack_async(
         &mut self,
         ack: &msg::SlamMapSnapshotAck,
     ) -> Option<SaveCommitWork> {
         let job_id = self.apply_snapshot_ack(ack)?;
-        self.begin_commit_job(&job_id).ok().flatten()
+        match self.begin_commit_job(&job_id) {
+            Ok(work) => work,
+            Err((code, msg)) => {
+                let now = now_unix_ms();
+                if let Some(job) = self.jobs.get_mut(&job_id) {
+                    job.state = "FAILED".into();
+                    job.reason_code = code;
+                    job.message = msg;
+                    job.updated_at_ms = now;
+                    job.completed_at_ms = now;
+                }
+                None
+            }
+        }
+    }
+
+    fn has_running_job_for_map(&self, map_id: &str, exclude_job_id: &str) -> bool {
+        self.jobs
+            .iter()
+            .any(|(id, j)| id != exclude_job_id && j.map_id == map_id && j.state == "RUNNING")
     }
 
     pub fn process_save_map_json(&mut self, job_id: &str) -> String {
@@ -610,6 +695,13 @@ impl SaveCoordinator {
                 "reoptimize_save_map",
                 "patch_bundle_incomplete",
                 "reoptimization requires saved poses and scan patches",
+            ));
+        }
+        if self.has_running_job_for_map(&source.map_id, "") {
+            return Err(save_failure(
+                "reoptimize_save_map",
+                "map_write_in_progress",
+                &format!("map write in progress: {}", source.map_id),
             ));
         }
         let new_capture_dir = self
@@ -715,19 +807,29 @@ impl SaveCoordinator {
         &mut self,
         job_id: &str,
     ) -> Result<Option<SaveCommitWork>, (String, String)> {
-        let job = self
-            .jobs
-            .get_mut(job_id)
-            .ok_or_else(|| ("job_not_found".into(), format!("save job not found: {job_id}")))?;
-        if job.state == "SUCCEEDED" {
-            return Ok(None);
-        }
-        if !matches!(job.state.as_str(), "QUEUED" | "CAPTURED" | "FAILED") {
+        let target_map_id = {
+            let job = self
+                .jobs
+                .get(job_id)
+                .ok_or_else(|| ("job_not_found".into(), format!("save job not found: {job_id}")))?;
+            if job.state == "SUCCEEDED" {
+                return Ok(None);
+            }
+            if !matches!(job.state.as_str(), "QUEUED" | "CAPTURED" | "FAILED") {
+                return Err((
+                    "invalid_job_state".into(),
+                    format!("save job {job_id} is in state {}", job.state),
+                ));
+            }
+            job.map_id.clone()
+        };
+        if self.has_running_job_for_map(&target_map_id, job_id) {
             return Err((
-                "invalid_job_state".into(),
-                format!("save job {job_id} is in state {}", job.state),
+                "map_write_in_progress".into(),
+                format!("map write in progress: {target_map_id}"),
             ));
         }
+        let job = self.jobs.get_mut(job_id).unwrap();
         job.state = "RUNNING".into();
         job.phase = "VALIDATE".into();
         job.progress = 0.20;
@@ -928,57 +1030,21 @@ impl SaveCoordinator {
     }
 
     pub fn retry_save_map_json(&mut self, job_id: &str) -> String {
-        let Some((map_id, output_path, has_pcd)) = self.jobs.get(job_id).map(|j| {
-            (
-                j.map_id.clone(),
-                j.output_path.clone(),
-                j.output_path.is_file(),
-            )
-        }) else {
-            return save_failure(
-                "retry_save_map",
-                "job_not_found",
-                &format!("save job not found: {job_id}"),
-            );
+        let (reply, work) = self.start_retry_save_map_async(job_id);
+        let Some(work) = work else {
+            return reply;
         };
-        if has_pcd {
-            if let Some(j) = self.jobs.get_mut(job_id) {
-                j.state = "QUEUED".into();
-                j.phase = "VALIDATE".into();
-                j.progress = 0.20;
-                j.source_saved = true;
-                j.completed_at_ms = 0;
-                j.updated_at_ms = now_unix_ms();
-            }
-            return self.process_save_map_json(job_id);
+        let commit_res = run_commit_work(&work);
+        match self.finish_commit_job(&work.job_id, commit_res) {
+            Ok(status) => json!({
+                "action": "process_save_map",
+                "accepted": true,
+                "success": true,
+                "status": status,
+            })
+            .to_string(),
+            Err((code, msg)) => save_failure("process_save_map", &code, &msg),
         }
-        if !self.session_allowed() {
-            return save_failure(
-                "retry_save_map",
-                "map_product_required",
-                "Capturing a new snapshot requires a mapping-capable session",
-            );
-        }
-        let now = now_unix_ms();
-        if let Some(j) = self.jobs.get_mut(job_id) {
-            j.state = "WAITING_SNAPSHOT".into();
-            j.phase = "CAPTURE".into();
-            j.progress = 0.08;
-            j.source_saved = false;
-            j.reason_code.clear();
-            j.completed_at_ms = 0;
-            j.message = "retrying SLAM snapshot".into();
-            j.updated_at_ms = now;
-        }
-        self.enqueue_snapshot_request(job_id, &map_id, &output_path, now);
-        let status = self.jobs.get(job_id).unwrap().to_status_json();
-        json!({
-            "action": "retry_save_map",
-            "accepted": true,
-            "success": true,
-            "status": status,
-        })
-        .to_string()
     }
 
     /// Retries a save job asynchronously: returns commit work when a cached capture PCD exists.
@@ -1222,18 +1288,17 @@ fn run_pgo_stage(
                         .into(),
                 );
             }
+            let mut bundle_complete = true;
             if manifest_path.exists() {
                 let m = opt_map::read_patch_bundle_manifest(&manifest_path)
                     .map_err(|c| format!("invalid patch_bundle.manifest: {c}"))?;
                 if !m.complete || m.dropped_count != 0 {
-                    return Err("online LIO-SAM snapshot patch bundle is incomplete".into());
-                }
-                if let Some(rep_poses) = rep.get("pose_count").and_then(Value::as_u64) {
+                    // Large runs (>3,000 keyframes / >600 m) stride-subsample retained patches;
+                    // preserve the already-optimized online map/poses instead of failing SaveMap.
+                    bundle_complete = false;
+                } else if let Some(rep_poses) = rep.get("pose_count").and_then(Value::as_u64) {
                     if rep_poses as usize != m.patch_count {
-                        return Err(
-                            "online LIO-SAM snapshot pose_count does not match patch_bundle.manifest"
-                                .into(),
-                        );
+                        bundle_complete = false;
                     }
                 }
             }
@@ -1242,7 +1307,11 @@ fn run_pgo_stage(
             return Ok(PgoOutcome {
                 source_dir: source_work.to_path_buf(),
                 performed: false,
-                code: "online_isam2_preserved".into(),
+                code: if bundle_complete {
+                    "online_isam2_preserved".into()
+                } else {
+                    "online_isam2_preserved_subsampled".into()
+                },
                 pose_count,
                 sequential_count: 0,
                 loop_count,
@@ -1254,18 +1323,15 @@ fn run_pgo_stage(
             && !force_reoptimize
             && !has_explicit_constraints
         {
+            let mut bundle_complete = true;
             if manifest_path.exists() {
                 let m = opt_map::read_patch_bundle_manifest(&manifest_path)
                     .map_err(|c| format!("invalid patch_bundle.manifest: {c}"))?;
                 if !m.complete || m.dropped_count != 0 {
-                    return Err("online PGO snapshot patch bundle is incomplete".into());
-                }
-                if let Some(rep_poses) = rep.get("pose_count").and_then(Value::as_u64) {
+                    bundle_complete = false;
+                } else if let Some(rep_poses) = rep.get("pose_count").and_then(Value::as_u64) {
                     if rep_poses as usize != m.patch_count {
-                        return Err(
-                            "online PGO snapshot pose_count does not match patch_bundle.manifest"
-                                .into(),
-                        );
+                        bundle_complete = false;
                     }
                 }
             }
@@ -1274,7 +1340,11 @@ fn run_pgo_stage(
             return Ok(PgoOutcome {
                 source_dir: source_work.to_path_buf(),
                 performed: true,
-                code: "online_graph_snapshot".into(),
+                code: if bundle_complete {
+                    "online_graph_snapshot".into()
+                } else {
+                    "online_graph_snapshot_subsampled".into()
+                },
                 pose_count,
                 sequential_count: pose_count.saturating_sub(1),
                 loop_count,
@@ -1445,11 +1515,18 @@ fn run_pgo_stage(
     })
 }
 
+fn keep_raw_clean_backup() -> bool {
+    std::env::var("LINGTU_KEEP_RAW_CLEAN_BACKUP")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
 fn copy_saved_aux_artifacts(
     processed_dir: &Path,
     source_work: &Path,
     staging_dir: &Path,
     pgo_performed: bool,
+    keep_clean_backup: bool,
 ) -> Result<(), String> {
     // Both `processed_dir` and `source_work` live inside the disposable `work_guard` directory,
     // so same-FS rename avoids re-copying multi-hundred-MB backups and patch bundles.
@@ -1460,7 +1537,6 @@ fn copy_saved_aux_artifacts(
         "patch_bundle.manifest",
         "scan_origin.txt",
         "map_optimization.json",
-        "map.removed.pcd",
     ] {
         let src = processed_dir.join(name);
         if src.is_file() {
@@ -1468,12 +1544,18 @@ fn copy_saved_aux_artifacts(
         }
     }
 
-    let before_clean = processed_dir.join("map.before_clean.pcd");
-    let preclean_fallback = processed_dir.join("map.pcd.preclean");
-    if before_clean.is_file() {
-        move_or_copy_file(&before_clean, &staging_dir.join("map.before_clean.pcd"))?;
-    } else if preclean_fallback.is_file() {
-        move_or_copy_file(&preclean_fallback, &staging_dir.join("map.before_clean.pcd"))?;
+    if keep_clean_backup {
+        let removed_pcd = processed_dir.join("map.removed.pcd");
+        if removed_pcd.is_file() {
+            move_or_copy_file(&removed_pcd, &staging_dir.join("map.removed.pcd"))?;
+        }
+        let before_clean = processed_dir.join("map.before_clean.pcd");
+        let preclean_fallback = processed_dir.join("map.pcd.preclean");
+        if before_clean.is_file() {
+            move_or_copy_file(&before_clean, &staging_dir.join("map.before_clean.pcd"))?;
+        } else if preclean_fallback.is_file() {
+            move_or_copy_file(&preclean_fallback, &staging_dir.join("map.before_clean.pcd"))?;
+        }
     }
 
     let patches_src = processed_dir.join("patches");
@@ -1557,26 +1639,94 @@ fn save_env_f32(name: &str, default: f32) -> f32 {
         .unwrap_or(default)
 }
 
+fn parse_env_bool(val: Option<&str>, default: bool) -> bool {
+    match val {
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+        None => default,
+    }
+}
+
+fn save_env_bool(name: &str, default: bool) -> bool {
+    parse_env_bool(std::env::var(name).ok().as_deref(), default)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DynamicFilterPolicy {
+    enabled: bool,
+    required: bool,
+}
+
+impl Default for DynamicFilterPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            required: true,
+        }
+    }
+}
+
+impl DynamicFilterPolicy {
+    fn from_env_values(enabled: Option<&str>, required: Option<&str>) -> Self {
+        Self {
+            enabled: parse_env_bool(enabled, true),
+            required: parse_env_bool(required, true),
+        }
+    }
+
+    fn from_env() -> Self {
+        Self::from_env_values(
+            std::env::var("LINGTU_SAVE_DYNAMIC_FILTER").ok().as_deref(),
+            std::env::var("LINGTU_SAVE_DYNAMIC_FILTER_REQUIRED")
+                .ok()
+                .as_deref(),
+        )
+    }
+}
+
 /// Drops points outside the XY/Z envelope around spatially decimated poses.
 /// Axes with threshold <= 0.0 are disabled; missing poses or empty results keep input.
-pub(crate) fn prune_points_to_trajectory_envelope(
+#[cfg(test)]
+fn prune_points_to_trajectory_envelope(
     pts: &[LtMapPointXyz],
     poses_path: &Path,
     max_xy_m: f32,
     z_below_m: f32,
     z_above_m: f32,
 ) -> (Vec<LtMapPointXyz>, usize) {
+    let mut out = pts.to_vec();
+    let removed = prune_points_to_trajectory_envelope_in_place(
+        &mut out,
+        poses_path,
+        max_xy_m,
+        z_below_m,
+        z_above_m,
+    );
+    (out, removed)
+}
+
+/// In-place trajectory envelope filter avoiding full-cloud copies on large maps.
+pub(crate) fn prune_points_to_trajectory_envelope_in_place(
+    pts: &mut Vec<LtMapPointXyz>,
+    poses_path: &Path,
+    max_xy_m: f32,
+    z_below_m: f32,
+    z_above_m: f32,
+) -> usize {
     let use_xy = max_xy_m > 0.0 && max_xy_m.is_finite();
     let use_z_lo = z_below_m > 0.0 && z_below_m.is_finite();
     let use_z_hi = z_above_m > 0.0 && z_above_m.is_finite();
     if pts.is_empty() || (!use_xy && !use_z_lo && !use_z_hi) {
-        return (pts.to_vec(), 0);
+        return 0;
     }
     let Ok(keyframes) = read_poses(poses_path) else {
-        return (pts.to_vec(), 0);
+        return 0;
     };
     if keyframes.is_empty() {
-        return (pts.to_vec(), 0);
+        return 0;
     }
     let mut anchors: Vec<[f32; 3]> = Vec::with_capacity(keyframes.len());
     let last_idx = keyframes.len() - 1;
@@ -1595,64 +1745,294 @@ pub(crate) fn prune_points_to_trajectory_envelope(
         }
     }
     let max_xy_sq = max_xy_m * max_xy_m;
-    let check_chunk = |slice: &[LtMapPointXyz]| -> Vec<LtMapPointXyz> {
-        let mut out = Vec::with_capacity(slice.len());
-        for pt in slice {
+    // Build an O(1)-lookup 2D spatial grid CSR over trajectory anchors (`cell = max_xy_m`)
+    // so each point only tests anchors in its 3x3 cell neighborhood instead of all M anchors.
+    // Prefer a flat Vec<(u32, u32)> lookup table whenever the bounding box fits in <= 65_536 cells
+    // (256x256 or equivalent corridor), checking the center cell (0, 0) before the 8 neighbors.
+    const FLAT_MAX_CELLS: usize = 65_536;
+    const NBR_OFFSETS: [(i32, i32); 9] = [
+        (0, 0),
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (1, -1),
+        (-1, 1),
+        (1, 1),
+    ];
+    enum AnchorLookup {
+        None,
+        Flat {
+            min_gx: i64,
+            max_gx: i64,
+            min_gy: i64,
+            max_gy: i64,
+            width: usize,
+            cells: Vec<(u32, u32)>,
+        },
+        Sparse {
+            min_gx: i64,
+            max_gx: i64,
+            min_gy: i64,
+            max_gy: i64,
+            ranges: FastHashMap<(i32, i32), (u32, u32)>,
+        },
+    }
+
+    let inv_cell = if use_xy { 1.0_f32 / max_xy_m.max(1.0) } else { 0.0 };
+    let mut grid_anchors: Vec<[f32; 3]> = Vec::new();
+    let mut lookup = AnchorLookup::None;
+    let mut z_bands: Vec<(f32, f32)> = Vec::new();
+    let (mut min_az, mut max_az) = (f32::INFINITY, f32::NEG_INFINITY);
+    if use_xy && anchors.len() > 16 {
+        let mut keyed: Vec<((i32, i32), [f32; 3])> = anchors
+            .iter()
+            .map(|&p| (((p[0] * inv_cell).floor() as i32, (p[1] * inv_cell).floor() as i32), p))
+            .collect();
+        keyed.sort_unstable_by_key(|k| k.0);
+        grid_anchors.reserve(keyed.len());
+        let mut min_gx = i64::MAX;
+        let mut max_gx = i64::MIN;
+        let mut min_gy = i64::MAX;
+        let mut max_gy = i64::MIN;
+        for &((gx, gy), _) in &keyed {
+            let (gx64, gy64) = (gx as i64, gy as i64);
+            if gx64 < min_gx { min_gx = gx64; }
+            if gx64 > max_gx { max_gx = gx64; }
+            if gy64 < min_gy { min_gy = gy64; }
+            if gy64 > max_gy { max_gy = gy64; }
+        }
+        let gw = (max_gx - min_gx + 1) as usize;
+        let gh = (max_gy - min_gy + 1) as usize;
+        let flat_len = gw.checked_mul(gh).filter(|&n| n <= FLAT_MAX_CELLS);
+        let mut flat_cells = flat_len.map(|total| vec![(0u32, 0u32); total]);
+        let mut sparse_ranges = flat_len
+            .is_none()
+            .then(|| fast_map_with_capacity::<(i32, i32), (u32, u32)>(keyed.len()));
+        let mut i = 0usize;
+        while i < keyed.len() {
+            let key = keyed[i].0;
+            let start = grid_anchors.len() as u32;
+            while i < keyed.len() && keyed[i].0 == key {
+                grid_anchors.push(keyed[i].1);
+                i += 1;
+            }
+            let range = (start, grid_anchors.len() as u32);
+            if let Some(ref mut cells) = flat_cells {
+                let idx = ((key.1 as i64 - min_gy) as usize) * gw + ((key.0 as i64 - min_gx) as usize);
+                cells[idx] = range;
+            } else if let Some(ref mut ranges) = sparse_ranges {
+                ranges.insert(key, range);
+            }
+        }
+        lookup = if let Some(cells) = flat_cells {
+            AnchorLookup::Flat { min_gx, max_gx, min_gy, max_gy, width: gw, cells }
+        } else {
+            AnchorLookup::Sparse {
+                min_gx,
+                max_gx,
+                min_gy,
+                max_gy,
+                ranges: sparse_ranges.unwrap(),
+            }
+        };
+    } else if !use_xy {
+        if use_z_lo && use_z_hi {
+            // Merge anchor Z intervals so multi-floor envelopes preserve disconnected gaps.
+            let mut zs: Vec<f32> = anchors
+                .iter()
+                .map(|p| p[2])
+                .filter(|z| z.is_finite())
+                .collect();
+            zs.sort_unstable_by(f32::total_cmp);
+            for az in zs {
+                let lo = az - z_below_m;
+                let hi = az + z_above_m;
+                if let Some(last) = z_bands.last_mut() {
+                    if lo <= last.1 {
+                        last.1 = last.1.max(hi);
+                        continue;
+                    }
+                }
+                z_bands.push((lo, hi));
+            }
+        } else {
+            for p in &anchors {
+                if p[2].is_finite() {
+                    min_az = min_az.min(p[2]);
+                    max_az = max_az.max(p[2]);
+                }
+            }
+        }
+    }
+    let z_lo_bound = min_az - z_below_m;
+    let z_hi_bound = max_az + z_above_m;
+
+    let in_z_bands = |z: f32| -> bool {
+        if z_bands.len() <= 8 {
+            for &(lo, hi) in &z_bands {
+                if z < lo {
+                    return false;
+                }
+                if z <= hi {
+                    return true;
+                }
+            }
+            false
+        } else {
+            let idx = z_bands.partition_point(|&(_, hi)| hi < z);
+            idx < z_bands.len() && z >= z_bands[idx].0
+        }
+    };
+
+    let matches_anchors = |pt: &LtMapPointXyz, slice: &[[f32; 3]]| -> bool {
+        for pose in slice {
+            let ddx = pt.x - pose[0];
+            let ddy = pt.y - pose[1];
+            if ddx * ddx + ddy * ddy > max_xy_sq {
+                continue;
+            }
+            if use_z_lo && pt.z < pose[2] - z_below_m {
+                continue;
+            }
+            if use_z_hi && pt.z > pose[2] + z_above_m {
+                continue;
+            }
+            return true;
+        }
+        false
+    };
+
+    let check_grid = |pt: &LtMapPointXyz,
+                      min_gx: i64,
+                      max_gx: i64,
+                      min_gy: i64,
+                      max_gy: i64,
+                      get_range: &dyn Fn(i64, i64) -> Option<(u32, u32)>|
+     -> bool {
+        let gx_f = (pt.x * inv_cell).floor() as f64;
+        let gy_f = (pt.y * inv_cell).floor() as f64;
+        if gx_f < (min_gx - 1) as f64
+            || gx_f > (max_gx + 1) as f64
+            || gy_f < (min_gy - 1) as f64
+            || gy_f > (max_gy + 1) as f64
+        {
+            return false;
+        }
+        let (gx, gy) = (gx_f as i64, gy_f as i64);
+        for &(dx, dy) in &NBR_OFFSETS {
+            let (nx, ny) = (gx + dx as i64, gy + dy as i64);
+            if nx >= min_gx && nx <= max_gx && ny >= min_gy && ny <= max_gy {
+                if let Some((s, e)) = get_range(nx, ny) {
+                    if s < e && matches_anchors(pt, &grid_anchors[s as usize..e as usize]) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    // Compacts `slice` in place; if zero points pass, writes nothing so the caller's
+    // original input stays intact when every point is outside the envelope.
+    let compact_chunk = |slice: &mut [LtMapPointXyz]| -> usize {
+        let mut w = 0usize;
+        for r in 0..slice.len() {
+            let pt = slice[r];
             if !(pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite()) {
                 continue;
             }
-            let inside = anchors.iter().any(|pose| {
-                if use_xy {
-                    let dx = pt.x - pose[0];
-                    let dy = pt.y - pose[1];
-                    if dx * dx + dy * dy > max_xy_sq {
-                        return false;
-                    }
+            let inside = if !use_xy {
+                if use_z_lo && use_z_hi {
+                    in_z_bands(pt.z)
+                } else if use_z_lo {
+                    pt.z >= z_lo_bound
+                } else {
+                    pt.z <= z_hi_bound
                 }
-                if use_z_lo && pt.z < pose[2] - z_below_m {
-                    return false;
+            } else {
+                match &lookup {
+                    AnchorLookup::Flat {
+                        min_gx,
+                        max_gx,
+                        min_gy,
+                        max_gy,
+                        width,
+                        cells,
+                    } => check_grid(&pt, *min_gx, *max_gx, *min_gy, *max_gy, &|nx, ny| {
+                        Some(cells[((ny - *min_gy) as usize) * *width + ((nx - *min_gx) as usize)])
+                    }),
+                    AnchorLookup::Sparse {
+                        min_gx,
+                        max_gx,
+                        min_gy,
+                        max_gy,
+                        ranges,
+                    } => check_grid(&pt, *min_gx, *max_gx, *min_gy, *max_gy, &|nx, ny| {
+                        ranges.get(&(nx as i32, ny as i32)).copied()
+                    }),
+                    AnchorLookup::None => matches_anchors(&pt, &anchors),
                 }
-                if use_z_hi && pt.z > pose[2] + z_above_m {
-                    return false;
-                }
-                true
-            });
+            };
             if inside {
-                out.push(*pt);
+                if w != r {
+                    slice[w] = pt;
+                }
+                w += 1;
             }
         }
-        out
+        w
     };
-    let kept = if pts.len() >= 100_000 {
+    let orig_len = pts.len();
+    let total_kept = if orig_len >= 100_000 {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2)
-            .clamp(1, 4);
-        let chunk_len = pts.len().div_ceil(workers);
-        let chunks: Vec<Vec<LtMapPointXyz>> = std::thread::scope(|s| {
-            let handles: Vec<_> = pts
-                .chunks(chunk_len)
-                .map(|c| s.spawn(|| check_chunk(c)))
-                .collect();
+            .clamp(2, 8);
+        let chunk_len = orig_len.div_ceil(workers);
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(workers);
+        let counts: Vec<usize> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            let mut rest = pts.as_mut_slice();
+            let mut offset = 0usize;
+            while !rest.is_empty() {
+                let take = chunk_len.min(rest.len());
+                let (head, tail) = rest.split_at_mut(take);
+                spans.push((offset, take));
+                handles.push(s.spawn(|| compact_chunk(head)));
+                offset += take;
+                rest = tail;
+            }
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or_default())
+                .map(|h| h.join().unwrap_or(0))
                 .collect()
         });
-        let total: usize = chunks.iter().map(Vec::len).sum();
-        let mut merged = Vec::with_capacity(total);
-        for c in chunks {
-            merged.extend(c);
+        let total: usize = counts.iter().sum();
+        if total == 0 {
+            return 0;
         }
-        merged
+        if total < orig_len {
+            let mut dst = 0usize;
+            for (&(start, _), &kept_w) in spans.iter().zip(counts.iter()) {
+                if kept_w > 0 && start != dst {
+                    pts.copy_within(start..start + kept_w, dst);
+                }
+                dst += kept_w;
+            }
+            pts.truncate(dst);
+        }
+        total
     } else {
-        check_chunk(pts)
+        let kept_w = compact_chunk(pts.as_mut_slice());
+        if kept_w == 0 {
+            return 0;
+        }
+        pts.truncate(kept_w);
+        kept_w
     };
-    if kept.is_empty() {
-        return (pts.to_vec(), 0);
-    }
-    let removed = pts.len() - kept.len();
-    (kept, removed)
+    orig_len - total_kept
 }
 
 /// Atomically commits a captured `map.pcd` using an isolated work copy (running `lingtu_map_opt_core`
@@ -1665,59 +2045,19 @@ pub fn commit_captured_map(
     src_pcd: &Path,
     frame_id: &str,
 ) -> Result<(i64, u64), String> {
-    let summary =
-        commit_captured_map_inner(store, map_id, capture_dir, src_pcd, frame_id, false, |_, _, _| {})?;
+    let summary = commit_captured_map_with_cancel_and_semantics(
+        store,
+        map_id,
+        capture_dir,
+        src_pcd,
+        frame_id,
+        false,
+        None,
+        None,
+        DynamicFilterPolicy::from_env(),
+        |_, _, _| {},
+    )?;
     Ok((summary.content_epoch, summary.point_count))
-}
-
-fn commit_captured_map_inner<F>(
-    store: &MapStore,
-    map_id: &str,
-    capture_dir: &Path,
-    src_pcd: &Path,
-    frame_id: &str,
-    force_reoptimize: bool,
-    on_phase: F,
-) -> Result<SaveCommitSummary, String>
-where
-    F: FnMut(&str, f64, &str),
-{
-    commit_captured_map_with_cancel(
-        store,
-        map_id,
-        capture_dir,
-        src_pcd,
-        frame_id,
-        force_reoptimize,
-        None,
-        on_phase,
-    )
-}
-
-fn commit_captured_map_with_cancel<F>(
-    store: &MapStore,
-    map_id: &str,
-    capture_dir: &Path,
-    src_pcd: &Path,
-    frame_id: &str,
-    force_reoptimize: bool,
-    cancel: Option<&AtomicBool>,
-    on_phase: F,
-) -> Result<SaveCommitSummary, String>
-where
-    F: FnMut(&str, f64, &str),
-{
-    commit_captured_map_with_cancel_and_semantics(
-        store,
-        map_id,
-        capture_dir,
-        src_pcd,
-        frame_id,
-        force_reoptimize,
-        cancel,
-        None,
-        on_phase,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1730,6 +2070,7 @@ fn commit_captured_map_with_cancel_and_semantics<F>(
     force_reoptimize: bool,
     cancel: Option<&AtomicBool>,
     terrain_semantics: Option<&TerrainSemanticsGrid>,
+    dynamic_filter_policy: DynamicFilterPolicy,
     mut on_phase: F,
 ) -> Result<SaveCommitSummary, String>
 where
@@ -1746,9 +2087,8 @@ where
     } else {
         frame_id.trim()
     };
-    let Some(_lock) = MapLock::try_acquire(store.root_dir(), &id, "save-map-commit") else {
-        return Err(format!("map write in progress: {id}"));
-    };
+    // Fail fast before heavy staging if the target map is already active; MapLock is
+    // acquired only for the brief final verify+swap so long saves never block reads.
     if store.read_active_map_id_strict()? == id {
         return Err(format!("active map conflict: {id}"));
     }
@@ -1773,6 +2113,12 @@ where
         .zip(fs::canonicalize(capture_dir.join("map.pcd")).ok())
         .is_some_and(|(a, b)| a == b);
     if !same_as_capture_pcd || !work_pcd.is_file() {
+        // Unlink first so copying over a hard-linked work_pcd never truncates capture_dir/map.pcd.
+        match fs::remove_file(&work_pcd) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("failed to unlink work map.pcd: {e}")),
+        }
         fs::copy(src_pcd, &work_pcd)
             .map_err(|e| format!("failed to copy captured map.pcd to work dir: {e}"))?;
     }
@@ -1798,43 +2144,104 @@ where
     let mut under_floor_removed = 0u64;
     let mut under_floor_evaluated = false;
     let mut under_floor_skip_reason: Option<String> = None;
-    let mut dufo_code = if has_patch_bundle {
-        "skipped"
-    } else {
+    let mut vertical_glass_removed = 0u64;
+    let mut vertical_glass_evaluated = false;
+    let mut vertical_glass_planes_found = 0usize;
+    let mut vertical_glass_candidates = 0u64;
+    let mut vertical_glass_skip_reason: Option<String> = None;
+    let mut dufo_code = if !has_patch_bundle {
         "no_patch_bundle"
+    } else if !dynamic_filter_policy.enabled {
+        "disabled"
+    } else {
+        "skipped"
     };
     let mut dufo_kept_xyz: Option<Vec<LtMapPointXyz>> = None;
-    if has_patch_bundle {
+    if has_patch_bundle && dynamic_filter_policy.enabled {
         let mut opts = CleanStaticOptions::default();
         opts.map_dir = processed_dir.to_path_buf();
         opts.apply_to_map = true;
         opts.overwrite = true;
         opts.collect_kept_xyz = true;
         opts.skip_clean_pcd_write = true;
-        let clean_res = clean_static_map(&opts);
-        if clean_res.stats.success != 0 && clean_res.stats.applied != 0 {
+        opts.remove_under_floor = save_env_bool("LINGTU_SAVE_REMOVE_UNDER_FLOOR", true);
+        opts.remove_vertical_glass = save_env_bool("LINGTU_SAVE_REMOVE_VERTICAL_GLASS", false);
+        let clean_res = match cancel {
+            Some(flag) => clean_static_map_with_cancel(&opts, Some(flag)),
+            None => clean_static_map(&opts),
+        };
+        if clean_res.reason_code == "cancelled" || is_cancelled() {
+            return Err("cancelled".into());
+        }
+        if clean_res.stats.success != 0
+            && clean_res.stats.applied != 0
+            && clean_res.kept_points_xyz.is_some()
+        {
             dufo_applied = true;
             dufo_removed = clean_res.stats.removed_points;
             dufo_kept_xyz = clean_res.kept_points_xyz;
             under_floor_removed = clean_res.under_floor.removed;
             under_floor_evaluated = clean_res.under_floor.evaluated;
             if !clean_res.under_floor.skip_reason.is_empty() {
-                eprintln!(
-                    "save_coord: under_floor skipped for map '{id}': {} (frames={}, floor_frames={})",
-                    clean_res.under_floor.skip_reason,
-                    clean_res.under_floor.frames,
-                    clean_res.under_floor.floor_frames,
-                );
+                if clean_res.under_floor.skip_reason != "disabled" {
+                    eprintln!(
+                        "save_coord: under_floor skipped for map '{id}': {} (frames={}, floor_frames={})",
+                        clean_res.under_floor.skip_reason,
+                        clean_res.under_floor.frames,
+                        clean_res.under_floor.floor_frames,
+                    );
+                }
                 under_floor_skip_reason = Some(clean_res.under_floor.skip_reason);
             }
+            vertical_glass_removed = clean_res.vertical_glass.removed;
+            vertical_glass_evaluated = clean_res.vertical_glass.evaluated;
+            vertical_glass_planes_found = clean_res.vertical_glass.planes_found;
+            vertical_glass_candidates = clean_res.vertical_glass.candidates;
+            if !clean_res.vertical_glass.skip_reason.is_empty() {
+                if clean_res.vertical_glass.skip_reason != "disabled" {
+                    eprintln!(
+                        "save_coord: vertical_glass skipped for map '{id}': {} (frames={}, planes={})",
+                        clean_res.vertical_glass.skip_reason,
+                        clean_res.vertical_glass.frames,
+                        clean_res.vertical_glass.planes_found,
+                    );
+                }
+                vertical_glass_skip_reason = Some(clean_res.vertical_glass.skip_reason);
+            } else if vertical_glass_removed > 0 {
+                eprintln!(
+                    "save_coord: vertical_glass removed {} pts across {} planes for map '{id}'",
+                    vertical_glass_removed,
+                    vertical_glass_planes_found,
+                );
+            }
             dufo_code = "cleaned";
-        } else if clean_res.stats.success == 0 {
+        } else {
             dufo_success = false;
             dufo_code = "dynamic_filter_failed";
+            let reason = if !clean_res.reason_code.trim().is_empty() {
+                clean_res.reason_code.as_str()
+            } else if clean_res.stats.success == 0 {
+                "unknown"
+            } else if clean_res.stats.applied == 0 {
+                "not_applied"
+            } else {
+                "missing_kept_output"
+            };
+            let detail = if !clean_res.message.trim().is_empty() {
+                clean_res.message.as_str()
+            } else {
+                "dynamic filter did not produce cleaned output"
+            };
             eprintln!(
-                "save_coord: dynamic clean failed for map '{id}' ({}): {}",
-                clean_res.reason_code, clean_res.message,
+                "save_coord: dynamic clean failed for map '{id}' ({reason}): {detail}",
             );
+            // Fail closed before staging when dynamic cleaning is required so an uncleaned map
+            // cannot overwrite a previously committed map or report a false SaveMap success.
+            if dynamic_filter_policy.required {
+                return Err(format!(
+                    "required dynamic filter failed for map '{id}' ({reason}): {detail}"
+                ));
+            }
         }
     }
 
@@ -1842,7 +2249,7 @@ where
         return Err("cancelled".into());
     }
     on_phase("BUILD_ARTIFACTS", 0.72, "building navigation maps");
-    let raw_pts = match dufo_kept_xyz {
+    let mut pts = match dufo_kept_xyz {
         Some(kept) => kept,
         None => {
             let processed_pcd = processed_dir.join("map.pcd");
@@ -1854,15 +2261,14 @@ where
     let env_z_below_m = save_env_f32("LINGTU_MAP_SAVE_Z_BELOW_M", DEFAULT_SAVE_Z_BELOW_M);
     let env_z_above_m = save_env_f32("LINGTU_MAP_SAVE_Z_ABOVE_M", DEFAULT_SAVE_Z_ABOVE_M);
     let env_enabled = env_max_xy_m > 0.0 || env_z_below_m > 0.0 || env_z_above_m > 0.0;
-    let pts_before_prune = raw_pts.len();
-    let (pts, env_removed) = prune_points_to_trajectory_envelope(
-        &raw_pts,
+    let pts_before_prune = pts.len();
+    let env_removed = prune_points_to_trajectory_envelope_in_place(
+        &mut pts,
         &processed_dir.join("poses.txt"),
         env_max_xy_m,
         env_z_below_m,
         env_z_above_m,
     );
-    drop(raw_pts);
     let point_count = pts.len() as u64;
     if point_count == 0 {
         return Err("committed map.pcd has zero finite points".into());
@@ -1882,37 +2288,41 @@ where
     let staging_dir = staging.path().to_path_buf();
 
     on_phase("BUILD_ARTIFACTS", 0.82, "writing map, chunks, and 2D navigation grids");
+    write_map_pcd_with_preview(&staging_dir, &pts)?;
     let map_pcd_staged = staging_dir.join("map.pcd");
-    let (write_res, occ_ok) = std::thread::scope(|s| {
-        let io_h = s.spawn(|| -> Result<(), String> {
-            write_binary_xyz_pcd_file(&map_pcd_staged, &pts)
-                .map_err(|e| format!("failed to write binary map.pcd: {}", e.message))?;
-            std::thread::scope(|inner| {
-                let chunk_h = inner.spawn(|| {
-                    let _ = prewarm_spatial_chunks(&map_pcd_staged, &pts);
-                });
-                let prev = write_preview_pcd(&staging_dir, &pts);
-                let _ = chunk_h.join();
-                prev
-            })
-        });
-        let occ = build_2d_artifacts(&staging_dir, &pts).is_ok();
-        let io_res = io_h
-            .join()
-            .unwrap_or_else(|_| Err("map.pcd staging writer panicked".into()));
-        (io_res, occ)
-    });
-    write_res?;
-    copy_saved_aux_artifacts(processed_dir, &source_work, &staging_dir, pgo_outcome.performed)?;
-    copy_preserved_annotations(&target_dir, &staging_dir)?;
-    if let Some(grid) = terrain_semantics {
-        if !grid.is_empty() {
-            write_terrain_semantics_atomic(&staging_dir.join(TERRAIN_SEMANTICS_FILENAME), grid)?;
-        }
+    if is_cancelled() {
+        return Err("cancelled".into());
     }
+    // Run chunk prewarm BEFORE 2D grid build so chunk tile buffers drop before ESDF/grid buffers allocate.
+    if let Err(e) = prewarm_spatial_chunks_with_cancel(&map_pcd_staged, &pts, cancel) {
+        if e == "cancelled" || is_cancelled() {
+            return Err("cancelled".into());
+        }
+        eprintln!("save_coord: prewarm_spatial_chunks failed for map '{id}': {e}");
+    }
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let occ_res = match cancel {
+        Some(flag) => build_2d_artifacts_with_cancel(&staging_dir, &pts, Some(flag)),
+        None => build_2d_artifacts(&staging_dir, &pts),
+    };
+    let (occ_ok, occ_err) = match occ_res {
+        Ok(_) => (true, None),
+        Err(e) if e == "cancelled" => return Err(e),
+        Err(e) => {
+            eprintln!("save_coord: build_2d_artifacts failed for map '{id}': {e}");
+            (false, Some(e))
+        }
+    };
+    copy_saved_aux_artifacts(
+        processed_dir,
+        &source_work,
+        &staging_dir,
+        pgo_outcome.performed,
+        keep_raw_clean_backup(),
+    )?;
 
-    let epoch = store.allocate_content_epoch()?;
-    write_text_atomic(&staging_dir.join(".content_epoch"), &format!("{epoch}\n"))?;
     let mut artifacts = json!({
         "map_pcd": {
             "path": "map.pcd",
@@ -1942,7 +2352,7 @@ where
             "source_profile": "save_map",
         });
     }
-    let metadata = json!({
+    let mut metadata = json!({
         "schema_version": "lingtu.saved_map_artifacts.v1",
         "map_name": id,
         "frame_id": frame,
@@ -1963,14 +2373,36 @@ where
             "under_floor_removed_points": under_floor_removed,
             "under_floor_evaluated": under_floor_evaluated,
             "under_floor_skip_reason": under_floor_skip_reason.as_deref(),
+            "vertical_glass_removed_points": vertical_glass_removed,
+            "vertical_glass_evaluated": vertical_glass_evaluated,
+            "vertical_glass_planes_found": vertical_glass_planes_found,
+            "vertical_glass_candidates": vertical_glass_candidates,
+            "vertical_glass_skip_reason": vertical_glass_skip_reason.as_deref(),
         },
         "envelope_prune": envelope_prune.clone(),
         "artifacts": artifacts,
     });
-    write_text_atomic(&staging_dir.join("metadata.json"), &metadata.to_string())?;
+    if let Some(ref err) = occ_err {
+        metadata["grid_build_error"] = json!(err);
+    }
 
-    // 4. Verify required artifacts exist & are non-empty, then atomically swap into place.
+    // 4. Acquire per-map write lock only for final annotation preservation, verification, and swap.
     on_phase("VERIFY", 0.92, "verifying map artifacts");
+    let Some(_lock) = MapLock::try_acquire(store.root_dir(), &id, "save-map-commit") else {
+        return Err(format!("map write in progress: {id}"));
+    };
+    if store.read_active_map_id_strict()? == id {
+        return Err(format!("active map conflict: {id}"));
+    }
+    copy_preserved_annotations(&target_dir, &staging_dir)?;
+    if let Some(grid) = terrain_semantics {
+        if !grid.is_empty() {
+            write_terrain_semantics_atomic(&staging_dir.join(TERRAIN_SEMANTICS_FILENAME), grid)?;
+        }
+    }
+    let epoch = store.allocate_content_epoch()?;
+    write_text_atomic(&staging_dir.join(".content_epoch"), &format!("{epoch}\n"))?;
+    write_text_atomic(&staging_dir.join("metadata.json"), &metadata.to_string())?;
     verify_staged_map_artifacts(&staging_dir)?;
     if is_cancelled() {
         return Err("cancelled".into());
@@ -1978,7 +2410,7 @@ where
     on_phase("COMMIT", 0.96, "committing map");
     atomic_commit_dir(store.root_dir(), &id, staging, &target_dir, true)?;
 
-    let source_report = json!({
+    let mut source_report = json!({
         "optimization": {
             "performed": pgo_outcome.performed,
             "success": true,
@@ -1994,9 +2426,17 @@ where
             "under_floor_removed_points": under_floor_removed,
             "under_floor_evaluated": under_floor_evaluated,
             "under_floor_skip_reason": under_floor_skip_reason.as_deref(),
+            "vertical_glass_removed_points": vertical_glass_removed,
+            "vertical_glass_evaluated": vertical_glass_evaluated,
+            "vertical_glass_planes_found": vertical_glass_planes_found,
+            "vertical_glass_candidates": vertical_glass_candidates,
+            "vertical_glass_skip_reason": vertical_glass_skip_reason.as_deref(),
         },
         "envelope_prune": envelope_prune,
     });
+    if let Some(err) = occ_err {
+        source_report["grid_build_error"] = json!(err);
+    }
     Ok(SaveCommitSummary {
         content_epoch: epoch,
         point_count,
@@ -2004,56 +2444,38 @@ where
     })
 }
 
-/// Builds 2D occupancy (`occupancy.npz`, `map.pgm`, `map.yaml`), `esdf.npz`, and
-/// `traversability.npz` from 3D points using `lingtu_map_core_rs::grids`.
+/// Builds 2D occupancy (`occupancy.npz`), `esdf.npz`, and `traversability.npz`
+/// from 3D points using `lingtu_map_core_rs::grids`.
 pub fn build_2d_artifacts(
     map_dir: &Path,
     pts: &[lingtu_map_core_rs::common::LtMapPointXyz],
 ) -> Result<LtMapGridMeta, String> {
+    build_2d_artifacts_with_cancel(map_dir, pts, None)
+}
+
+pub fn build_2d_artifacts_with_cancel(
+    map_dir: &Path,
+    pts: &[lingtu_map_core_rs::common::LtMapPointXyz],
+    cancel: Option<&AtomicBool>,
+) -> Result<LtMapGridMeta, String> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
     if pts.is_empty() {
         return Err("cannot build 2D grids from empty point cloud".into());
     }
     let resolution = 0.1_f64;
-    let (min_x, min_y, max_x, max_y) = if pts.len() >= 262_144 {
-        let workers = std::thread::available_parallelism()
+    let pool_workers = || {
+        std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2)
-            .clamp(2, 8);
-        let chunk_sz = pts.len().div_ceil(workers);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = pts
-                .chunks(chunk_sz)
-                .map(|chunk| {
-                    s.spawn(move || {
-                        let (mut lx0, mut ly0) = (f64::INFINITY, f64::INFINITY);
-                        let (mut lx1, mut ly1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-                        for p in chunk {
-                            let (x, y) = (p.x as f64, p.y as f64);
-                            if x.is_finite() && y.is_finite() {
-                                lx0 = lx0.min(x);
-                                ly0 = ly0.min(y);
-                                lx1 = lx1.max(x);
-                                ly1 = ly1.max(y);
-                            }
-                        }
-                        (lx0, ly0, lx1, ly1)
-                    })
-                })
-                .collect();
-            let mut acc = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-            for h in handles {
-                let (lx0, ly0, lx1, ly1) = h.join().unwrap();
-                acc.0 = acc.0.min(lx0);
-                acc.1 = acc.1.min(ly0);
-                acc.2 = acc.2.max(lx1);
-                acc.3 = acc.3.max(ly1);
-            }
-            acc
-        })
-    } else {
+            .clamp(2, 8)
+    };
+    let bbox_chunk = |chunk: &[LtMapPointXyz]| {
         let (mut lx0, mut ly0) = (f64::INFINITY, f64::INFINITY);
         let (mut lx1, mut ly1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-        for p in pts {
+        for p in chunk {
             let (x, y) = (p.x as f64, p.y as f64);
             if x.is_finite() && y.is_finite() {
                 lx0 = lx0.min(x);
@@ -2064,125 +2486,204 @@ pub fn build_2d_artifacts(
         }
         (lx0, ly0, lx1, ly1)
     };
+    let (min_x, min_y, max_x, max_y) = if pts.len() >= 262_144 {
+        let chunk_sz = pts.len().div_ceil(pool_workers());
+        std::thread::scope(|s| {
+            let handles: Vec<_> = pts
+                .chunks(chunk_sz)
+                .map(|chunk| s.spawn(move || bbox_chunk(chunk)))
+                .collect();
+            handles.into_iter().fold(
+                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+                |acc, h| {
+                    let b = h.join().unwrap();
+                    (acc.0.min(b.0), acc.1.min(b.1), acc.2.max(b.2), acc.3.max(b.3))
+                },
+            )
+        })
+    } else {
+        bbox_chunk(pts)
+    };
     if !min_x.is_finite() {
         return Err("no finite XY points".into());
     }
     let pad = 0.5_f64;
     let origin_x = (min_x - pad).floor();
     let origin_y = (min_y - pad).floor();
-    let cols = (((max_x + pad - origin_x) / resolution).ceil() as i32).clamp(1, 4096);
-    let rows = (((max_y + pad - origin_y) / resolution).ceil() as i32).clamp(1, 4096);
+    // Auto-coarsen resolution above 409.6 m span so >400 m maps never silently clip edges.
+    let max_span = (max_x + pad - origin_x).max(max_y + pad - origin_y).max(0.1);
+    let resolution = if max_span > 4096.0 * resolution {
+        ((max_span / 4096.0) * 20.0).ceil() / 20.0
+    } else {
+        resolution
+    };
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let inv_res = 1.0 / resolution;
+    let cols = (((max_x + pad - origin_x) * inv_res).ceil() as i32).clamp(1, 4096);
+    let rows = (((max_y + pad - origin_y) * inv_res).ceil() as i32).clamp(1, 4096);
     let n = (rows as usize) * (cols as usize);
-    // Estimate local ground elevation per 1.0 m tile (10x10 cells) so ramps,
-    // slopes, and non-zero/multi-floor ground levels classify obstacles relative
-    // to local floor height instead of a hardcoded z = 0 plane.
-    const TILE_CELLS: i32 = 10;
-    let tile_cols = ((cols + TILE_CELLS - 1) / TILE_CELLS).max(1) as usize;
-    let tile_rows = ((rows + TILE_CELLS - 1) / TILE_CELLS).max(1) as usize;
-    let (tile_min_z, cell_min_z, global_min_z) =
-        if pts.len() >= 262_144 && n <= 1_048_576 {
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(2)
-                .clamp(2, 4);
-            let chunk_sz = pts.len().div_ceil(workers);
-            let parts: Vec<_> = std::thread::scope(|s| {
-                let handles: Vec<_> = pts
-                    .chunks(chunk_sz)
-                    .map(|chunk| {
-                        s.spawn(move || {
-                            let mut tmin = vec![f32::INFINITY; tile_rows * tile_cols];
-                            let mut cmin = vec![f32::INFINITY; n];
-                            let mut gmin = f32::INFINITY;
-                            for p in chunk {
-                                if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
-                                    continue;
-                                }
-                                let col = (((p.x as f64) - origin_x) / resolution).floor() as i32;
-                                let row = (((p.y as f64) - origin_y) / resolution).floor() as i32;
-                                if col < 0 || col >= cols || row < 0 || row >= rows {
-                                    continue;
-                                }
-                                let idx = (row as usize) * (cols as usize) + (col as usize);
-                                if p.z < cmin[idx] {
-                                    cmin[idx] = p.z;
-                                }
-                                let tidx = (row / TILE_CELLS) as usize * tile_cols
-                                    + (col / TILE_CELLS) as usize;
-                                if p.z < tmin[tidx] {
-                                    tmin[tidx] = p.z;
-                                }
-                                if p.z < gmin {
-                                    gmin = p.z;
-                                }
-                            }
-                            (tmin, cmin, gmin)
-                        })
-                    })
-                    .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            let mut iter = parts.into_iter();
-            let (mut tmin, mut cmin, mut gmin) = iter.next().unwrap();
-            for (ptmin, pcmin, pgmin) in iter {
-                for (a, b) in tmin.iter_mut().zip(ptmin.iter()) {
-                    if *b < *a {
-                        *a = *b;
-                    }
-                }
-                for (a, b) in cmin.iter_mut().zip(pcmin.iter()) {
-                    if *b < *a {
-                        *a = *b;
-                    }
-                }
-                if pgmin < gmin {
-                    gmin = pgmin;
-                }
+    // Keep physical tile width <= 1.0 m even when >409.6 m maps coarsen resolution.
+    let tile_cells: i32 = ((1.0 / resolution + 1e-9).floor() as i32).max(1);
+    let tile_cells_u = tile_cells as usize;
+    let tile_cols = ((cols + tile_cells - 1) / tile_cells).max(1) as usize;
+    let tile_rows = ((rows + tile_cells - 1) / tile_cells).max(1) as usize;
+    enum CellMinZ {
+        Plain(Vec<f32>),
+        Atomic(Vec<std::sync::atomic::AtomicU32>),
+    }
+    impl CellMinZ {
+        #[inline(always)]
+        fn get(&self, idx: usize) -> f32 {
+            match self {
+                Self::Plain(v) => v[idx],
+                Self::Atomic(v) => f32::from_bits(v[idx].load(Ordering::Relaxed)),
             }
-            (tmin, cmin, gmin)
-        } else {
-            let mut tmin = vec![f32::INFINITY; tile_rows * tile_cols];
-            let mut cmin = vec![f32::INFINITY; n];
-            let mut gmin = f32::INFINITY;
-            for p in pts {
-                if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
-                    continue;
-                }
-                let col = (((p.x as f64) - origin_x) / resolution).floor() as i32;
-                let row = (((p.y as f64) - origin_y) / resolution).floor() as i32;
-                if col < 0 || col >= cols || row < 0 || row >= rows {
-                    continue;
-                }
-                let idx = (row as usize) * (cols as usize) + (col as usize);
-                if p.z < cmin[idx] {
-                    cmin[idx] = p.z;
-                }
-                let tc = (col / TILE_CELLS) as usize;
-                let tr = (row / TILE_CELLS) as usize;
-                let tidx = tr * tile_cols + tc;
-                if p.z < tmin[tidx] {
-                    tmin[tidx] = p.z;
-                }
-                if p.z < gmin {
-                    gmin = p.z;
-                }
-            }
-            (tmin, cmin, gmin)
-        };
+        }
+    }
 
-    // Detect obstacle-only tiles (e.g. a flat tabletop occluding the floor): check
-    // 4-connected neighbors for a sharp vertical step (0.55..1.80 m) WITHOUT
-    // intermediate surface cells bridging the height gap, so continuous stairs and
-    // diagonal ramps stay traversable ground while suspended tabletops stay occupied.
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let point_cell = |p: &LtMapPointXyz| -> Option<(usize, usize)> {
+        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+            return None;
+        }
+        let col = (((p.x as f64) - origin_x) * inv_res).floor() as i32;
+        let row = (((p.y as f64) - origin_y) * inv_res).floor() as i32;
+        if col < 0 || col >= cols || row < 0 || row >= rows {
+            return None;
+        }
+        let idx = (row as usize) * cols_u + (col as usize);
+        let tidx = (row / tile_cells) as usize * tile_cols + (col / tile_cells) as usize;
+        Some((idx, tidx))
+    };
+
+    let cell_min_z = if pts.len() >= 131_072 {
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrd};
+        let inf_bits = f32::INFINITY.to_bits();
+        let atomic_min_f32 = |slot: &AtomicU32, val: f32| {
+            let mut cur = slot.load(AtomicOrd::Relaxed);
+            while val < f32::from_bits(cur) {
+                match slot.compare_exchange_weak(
+                    cur,
+                    val.to_bits(),
+                    AtomicOrd::Relaxed,
+                    AtomicOrd::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        };
+        let cmin_a: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(inf_bits)).collect();
+        let cmin_ref = &cmin_a;
+        let chunk_sz = pts.len().div_ceil(pool_workers());
+        std::thread::scope(|s| {
+            for chunk in pts.chunks(chunk_sz) {
+                s.spawn(move || {
+                    for p in chunk {
+                        let Some((idx, _)) = point_cell(p) else {
+                            continue;
+                        };
+                        atomic_min_f32(&cmin_ref[idx], p.z);
+                    }
+                });
+            }
+        });
+        CellMinZ::Atomic(cmin_a)
+    } else {
+        let mut cmin = vec![f32::INFINITY; n];
+        for p in pts {
+            let Some((idx, _)) = point_cell(p) else {
+                continue;
+            };
+            cmin[idx] = cmin[idx].min(p.z);
+        }
+        CellMinZ::Plain(cmin)
+    };
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
+
+    // Use a low quantile (5th percentile / 3rd-lowest cell) per tile instead of raw single-point
+    // min so one stray below-ground outlier cannot turn an entire 1 m^2 floor tile into a wall.
+    let tile_total = tile_rows * tile_cols;
+    let cmin_ref = &cell_min_z;
+    let compute_tile_row_band = |tr0: usize, out_band: &mut [f32]| -> f32 {
+        let mut buf = [0.0_f32; 128];
+        let mut lgmin = f32::INFINITY;
+        let band_rows = out_band.len() / tile_cols;
+        for dtr in 0..band_rows {
+            let tr = tr0 + dtr;
+            let r0 = tr * tile_cells_u;
+            let r1 = (r0 + tile_cells_u).min(rows_u);
+            let out_row = &mut out_band[dtr * tile_cols..(dtr + 1) * tile_cols];
+            for tc in 0..tile_cols {
+                let c0 = tc * tile_cells_u;
+                let c1 = (c0 + tile_cells_u).min(cols_u);
+                let mut cnt = 0usize;
+                for r in r0..r1 {
+                    let base = r * cols_u;
+                    for c in c0..c1 {
+                        let cz = cmin_ref.get(base + c);
+                        if cz.is_finite() {
+                            buf[cnt] = cz;
+                            cnt += 1;
+                        }
+                    }
+                }
+                if cnt == 0 {
+                    out_row[tc] = f32::INFINITY;
+                } else {
+                    let rank = if cnt >= 5 {
+                        (cnt / 20).max(2).min(cnt - 1)
+                    } else if cnt >= 3 {
+                        1
+                    } else {
+                        0
+                    };
+                    buf[..cnt].select_nth_unstable_by(rank, f32::total_cmp);
+                    let qz = buf[rank];
+                    out_row[tc] = qz;
+                    lgmin = lgmin.min(qz);
+                }
+            }
+        }
+        lgmin
+    };
+    let mut tile_min_z = vec![f32::INFINITY; tile_total];
+    let global_min_z = if tile_total >= 4096 && tile_rows >= 8 {
+        let workers = pool_workers().min(tile_rows);
+        let tr_per = tile_rows.div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = tile_min_z
+                .chunks_mut(tr_per * tile_cols)
+                .enumerate()
+                .map(|(bi, band)| s.spawn(move || compute_tile_row_band(bi * tr_per, band)))
+                .collect();
+            handles
+                .into_iter()
+                .fold(f32::INFINITY, |acc, h| acc.min(h.join().unwrap()))
+        })
+    } else {
+        compute_tile_row_band(0, &mut tile_min_z)
+    };
+
+    // Detect obstacle-only tile components (including multi-tile flat tabletops/platforms):
+    // group 4-connected tiles whose elevation difference is <= 0.55 m (or bridged by
+    // intermediate surface cells for continuous stairs/ramps). Any isolated elevated
+    // component whose perimeter drops sharply (0.55..1.80 m) to lower ground marks ALL
+    // of its tiles (perimeter and interior) as obstacle-only against that lower floor.
     let tile_has_bridge = |nr: usize, nc: usize, z_lo: f32, z_hi: f32| -> bool {
-        let r0 = nr * (TILE_CELLS as usize);
-        let r1 = (r0 + (TILE_CELLS as usize)).min(rows as usize);
-        let c0 = nc * (TILE_CELLS as usize);
-        let c1 = (c0 + (TILE_CELLS as usize)).min(cols as usize);
+        let r0 = nr * tile_cells_u;
+        let r1 = (r0 + tile_cells_u).min(rows_u);
+        let c0 = nc * tile_cells_u;
+        let c1 = (c0 + tile_cells_u).min(cols_u);
         for r in r0..r1 {
-            let base = r * (cols as usize);
+            let base = r * cols_u;
             for c in c0..c1 {
-                let cz = cell_min_z[base + c];
+                let cz = cell_min_z.get(base + c);
                 if cz.is_finite() && cz > z_lo && cz < z_hi {
                     return true;
                 }
@@ -2191,190 +2692,332 @@ pub fn build_2d_artifacts(
         false
     };
 
+    let tiles_elevation_connected = |ar: usize, ac: usize, br: usize, bc: usize| -> bool {
+        let za = tile_min_z[ar * tile_cols + ac];
+        let zb = tile_min_z[br * tile_cols + bc];
+        let diff = (za - zb).abs();
+        if diff <= 0.55 {
+            return true;
+        }
+        if diff < 1.8 {
+            let (lr, lc, z_lo, z_hi) = if za < zb {
+                (ar, ac, za, zb)
+            } else {
+                (br, bc, zb, za)
+            };
+            return tile_has_bridge(lr, lc, z_lo + 0.15, z_hi - 0.15);
+        }
+        false
+    };
+
     let mut tile_ground_z = tile_min_z.clone();
-    let mut tile_has_ground = vec![false; tile_rows * tile_cols];
-    for tr in 0..tile_rows {
-        for tc in 0..tile_cols {
-            let tidx = tr * tile_cols + tc;
-            let local_min = tile_min_z[tidx];
-            if !local_min.is_finite() {
+    let mut tile_has_ground = vec![false; tile_total];
+    let mut tile_comp = vec![0u32; tile_total];
+    let mut next_comp = 1u32;
+    let mut comp_tiles = Vec::new();
+    for start_r in 0..tile_rows {
+        for start_c in 0..tile_cols {
+            let start = start_r * tile_cols + start_c;
+            if tile_comp[start] != 0 || !tile_min_z[start].is_finite() {
                 continue;
             }
-            let mut has_neighbor = false;
-            let mut sharp_lower_floor = f32::INFINITY;
-            for (dr, dc) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
-                let nr = tr as i32 + dr;
-                let nc = tc as i32 + dc;
-                if nr < 0 || nr >= tile_rows as i32 || nc < 0 || nc >= tile_cols as i32 {
-                    continue;
-                }
-                let nz = tile_min_z[(nr as usize) * tile_cols + (nc as usize)];
-                if !nz.is_finite() {
-                    continue;
-                }
-                has_neighbor = true;
-                let step = local_min - nz;
-                if step > 0.55
-                    && step < 1.8
-                    && !tile_has_bridge(nr as usize, nc as usize, nz + 0.15, local_min - 0.15)
-                    && nz < sharp_lower_floor
-                {
-                    sharp_lower_floor = nz;
+            let cid = next_comp;
+            next_comp += 1;
+            comp_tiles.clear();
+            tile_comp[start] = cid;
+            comp_tiles.push(start);
+            let mut head = 0usize;
+            while head < comp_tiles.len() {
+                let u = comp_tiles[head];
+                head += 1;
+                let ur = u / tile_cols;
+                let uc = u - ur * tile_cols;
+                for (dr, dc) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+                    let vr = ur as i32 + dr;
+                    let vc = uc as i32 + dc;
+                    if vr < 0 || vr >= tile_rows as i32 || vc < 0 || vc >= tile_cols as i32 {
+                        continue;
+                    }
+                    let vr_u = vr as usize;
+                    let vc_u = vc as usize;
+                    let v = vr_u * tile_cols + vc_u;
+                    if tile_comp[v] != 0 || !tile_min_z[v].is_finite() {
+                        continue;
+                    }
+                    if tiles_elevation_connected(ur, uc, vr_u, vc_u) {
+                        tile_comp[v] = cid;
+                        comp_tiles.push(v);
+                    }
                 }
             }
-            if sharp_lower_floor.is_finite() {
-                tile_ground_z[tidx] = sharp_lower_floor;
-                tile_has_ground[tidx] = false;
-            } else if has_neighbor {
-                tile_has_ground[tidx] = true;
+
+            let mut comp_min_z = f32::INFINITY;
+            let mut sharp_lower_floor = f32::INFINITY;
+            let mut sharp_drop_edges = 0usize;
+            let mut tall_drop_edges = 0usize;
+            let mut higher_edges = 0usize;
+            let mut void_edges = 0usize;
+            for &u in &comp_tiles {
+                let zu = tile_min_z[u];
+                if zu < comp_min_z {
+                    comp_min_z = zu;
+                }
+                let ur = u / tile_cols;
+                let uc = u - ur * tile_cols;
+                for (dr, dc) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+                    let vr = ur as i32 + dr;
+                    let vc = uc as i32 + dc;
+                    if vr < 0 || vr >= tile_rows as i32 || vc < 0 || vc >= tile_cols as i32 {
+                        void_edges += 1;
+                        continue;
+                    }
+                    let v = (vr as usize) * tile_cols + (vc as usize);
+                    if tile_comp[v] == cid {
+                        continue;
+                    }
+                    let zv = tile_min_z[v];
+                    if !zv.is_finite() {
+                        void_edges += 1;
+                        continue;
+                    }
+                    let step = zu - zv;
+                    if step > 0.55 && step < 1.8 {
+                        sharp_drop_edges += 1;
+                        if zv < sharp_lower_floor {
+                            sharp_lower_floor = zv;
+                        }
+                    } else if step >= 1.8 {
+                        tall_drop_edges += 1;
+                    } else if step < -0.55 {
+                        higher_edges += 1;
+                    }
+                }
+            }
+
+            if sharp_drop_edges > 0 && tall_drop_edges == 0 && sharp_drop_edges >= void_edges {
+                for &u in &comp_tiles {
+                    tile_ground_z[u] = sharp_lower_floor;
+                    tile_has_ground[u] = false;
+                }
+            } else if sharp_drop_edges == 0 && tall_drop_edges == 0 && higher_edges == 0 {
+                // Isolated component with no finite neighbors: preserve upper floors (>= 1.8 m)
+                // and map-level terrain, suppressing floating returns 0.55..1.8 m above map floor.
+                let above_map_floor = comp_min_z - global_min_z;
+                if above_map_floor > 0.55 && above_map_floor < 1.8 {
+                    for &u in &comp_tiles {
+                        tile_ground_z[u] = global_min_z;
+                        tile_has_ground[u] = false;
+                    }
+                } else {
+                    for &u in &comp_tiles {
+                        tile_has_ground[u] = true;
+                    }
+                }
             } else {
-                // Isolated tile: preserve upper floors (>= 1.8 m) and map-level terrain,
-                // only suppressing floating obstacle returns 0.55..1.8 m above the map floor.
-                let above_map_floor = local_min - global_min_z;
-                tile_has_ground[tidx] = !(above_map_floor > 0.55 && above_map_floor < 1.8);
+                for &u in &comp_tiles {
+                    tile_has_ground[u] = true;
+                }
             }
         }
     }
 
     // Grow connected ground cells via 4-connected BFS (<= 0.25 m step, matching the
     // 0.25 m occupancy threshold) from floor-level cells in ground-supported tiles.
-    // Continuous stairs and ramps propagate smoothly as ground, while sharp obstacle
-    // tops (including mid-tile tabletops with floor visible at tile edges) cannot be
-    // reached across > 0.25 m vertical drops and fall back to tile_ground_z as occupied.
-    let cols_u = cols as usize;
-    let rows_u = rows as usize;
+    // Mark initial ground cells in parallel and enqueue ONLY frontier cells bordering an
+    // unmarked finite neighbor (cutting queue size by ~50-100x on large outdoor grids).
     let mut cell_is_ground = vec![false; n];
-    let mut bfs = std::collections::VecDeque::new();
-    for r in 0..rows_u {
-        let tr = r / (TILE_CELLS as usize);
-        let rbase = r * cols_u;
-        for c in 0..cols_u {
-            let idx = rbase + c;
-            let cz = cell_min_z[idx];
-            if !cz.is_finite() {
-                continue;
-            }
-            let tidx = tr * tile_cols + (c / (TILE_CELLS as usize));
-            if tile_has_ground[tidx] && cz <= tile_min_z[tidx] + 0.25 {
-                cell_is_ground[idx] = true;
-                bfs.push_back((r, c));
-            }
-        }
-    }
-    while let Some((r, c)) = bfs.pop_front() {
-        let z_cur = cell_min_z[r * cols_u + c];
-        for (dr, dc) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
-            let nr = r as isize + dr;
-            let nc = c as isize + dc;
-            if nr < 0 || nr >= rows_u as isize || nc < 0 || nc >= cols_u as isize {
-                continue;
-            }
-            let nr_u = nr as usize;
-            let nc_u = nc as usize;
-            let nidx = nr_u * cols_u + nc_u;
-            if cell_is_ground[nidx] {
-                continue;
-            }
-            let nz = cell_min_z[nidx];
-            if nz.is_finite() && (nz - z_cur).abs() <= 0.25 {
-                cell_is_ground[nidx] = true;
-                bfs.push_back((nr_u, nc_u));
+    let bfs_workers = if n >= 262_144 && rows_u >= 64 {
+        pool_workers()
+    } else {
+        1
+    };
+    let cmin_ref = &cell_min_z;
+    let thg_ref = tile_has_ground.as_slice();
+    let tmin_ref = tile_min_z.as_slice();
+    let mark_band = |r0: usize, band: &mut [bool]| {
+        let r_cnt = band.len() / cols_u;
+        for dr in 0..r_cnt {
+            let r = r0 + dr;
+            let tr = r / tile_cells_u;
+            let gbase = r * cols_u;
+            let lbase = dr * cols_u;
+            for c in 0..cols_u {
+                let cz = cmin_ref.get(gbase + c);
+                if !cz.is_finite() {
+                    continue;
+                }
+                let tidx = tr * tile_cols + (c / tile_cells_u);
+                if thg_ref[tidx] && (cz - tmin_ref[tidx]).abs() <= 0.25 {
+                    band[lbase + c] = true;
+                }
             }
         }
+    };
+    if bfs_workers > 1 {
+        let rows_per = rows_u.div_ceil(bfs_workers);
+        std::thread::scope(|s| {
+            for (bi, band) in cell_is_ground.chunks_mut(rows_per * cols_u).enumerate() {
+                s.spawn(move || mark_band(bi * rows_per, band));
+            }
+        });
+    } else {
+        mark_band(0, &mut cell_is_ground);
     }
 
-    let grid = if pts.len() >= 262_144 && n <= 1_048_576 {
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .clamp(2, 4);
-        let chunk_sz = pts.len().div_ceil(workers);
-        let ground_ref = &cell_is_ground;
-        let cmin_ref = &cell_min_z;
-        let tgz_ref = &tile_ground_z;
-        let parts: Vec<Vec<i8>> = std::thread::scope(|s| {
-            let handles: Vec<_> = pts
-                .chunks(chunk_sz)
-                .map(|chunk| {
-                    s.spawn(move || {
-                        let mut lg = vec![-1i8; n];
-                        for p in chunk {
-                            if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
-                                continue;
-                            }
-                            let col = (((p.x as f64) - origin_x) / resolution).floor() as i32;
-                            let row = (((p.y as f64) - origin_y) / resolution).floor() as i32;
-                            if col < 0 || col >= cols || row < 0 || row >= rows {
-                                continue;
-                            }
-                            let tidx = (row / TILE_CELLS) as usize * tile_cols
-                                + (col / TILE_CELLS) as usize;
-                            let idx = (row as usize) * cols_u + (col as usize);
-                            let ground_z = if ground_ref[idx] {
-                                cmin_ref[idx]
-                            } else {
-                                tgz_ref[tidx]
-                            };
-                            if !ground_z.is_finite() {
-                                continue;
-                            }
-                            let dz = p.z - ground_z;
-                            if dz > 0.25 && dz < 1.8 {
-                                lg[idx] = 100;
-                            } else if ground_ref[idx] && dz <= 0.25 && lg[idx] < 0 {
-                                lg[idx] = 0;
-                            }
-                        }
-                        lg
+    let g_ref = cell_is_ground.as_slice();
+    let collect_frontier = |r0: usize, r1: usize| -> Vec<u32> {
+        let step_ok = |nidx: usize, zc: f32| {
+            !g_ref[nidx] && {
+                let nz = cmin_ref.get(nidx);
+                nz.is_finite() && (nz - zc).abs() <= 0.25
+            }
+        };
+        let mut local = Vec::new();
+        for r in r0..r1 {
+            let rbase = r * cols_u;
+            for c in 0..cols_u {
+                let idx = rbase + c;
+                if !g_ref[idx] {
+                    continue;
+                }
+                let zc = cmin_ref.get(idx);
+                if (r > 0 && step_ok(idx - cols_u, zc))
+                    || (r + 1 < rows_u && step_ok(idx + cols_u, zc))
+                    || (c > 0 && step_ok(idx - 1, zc))
+                    || (c + 1 < cols_u && step_ok(idx + 1, zc))
+                {
+                    local.push(idx as u32);
+                }
+            }
+        }
+        local
+    };
+    let mut bfs: Vec<u32> = if bfs_workers > 1 {
+        let rows_per = rows_u.div_ceil(bfs_workers);
+        let parts: Vec<Vec<u32>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..bfs_workers)
+                .filter_map(|bi| {
+                    let r0 = bi * rows_per;
+                    (r0 < rows_u).then(|| {
+                        let r1 = (r0 + rows_per).min(rows_u);
+                        s.spawn(move || collect_frontier(r0, r1))
                     })
                 })
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        let mut iter = parts.into_iter();
-        let mut merged = iter.next().unwrap();
-        for part in iter {
-            for (dst, w) in merged.iter_mut().zip(part.iter()) {
-                if *w == 100 {
-                    *dst = 100;
-                } else if *w == 0 && *dst < 0 {
-                    *dst = 0;
-                }
-            }
+        let mut merged = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+        for p in parts {
+            merged.extend_from_slice(&p);
         }
         merged
     } else {
+        collect_frontier(0, rows_u)
+    };
+    let mut head = 0usize;
+    while head < bfs.len() {
+        let idx = bfs[head] as usize;
+        head += 1;
+        let r = idx / cols_u;
+        let c = idx - r * cols_u;
+        let z_cur = cell_min_z.get(idx);
+        let mut try_push = |nidx: usize| {
+            if !cell_is_ground[nidx] {
+                let nz = cell_min_z.get(nidx);
+                if nz.is_finite() && (nz - z_cur).abs() <= 0.25 {
+                    cell_is_ground[nidx] = true;
+                    bfs.push(nidx as u32);
+                }
+            }
+        };
+        if r > 0 {
+            try_push(idx - cols_u);
+        }
+        if r + 1 < rows_u {
+            try_push(idx + cols_u);
+        }
+        if c > 0 {
+            try_push(idx - 1);
+        }
+        if c + 1 < cols_u {
+            try_push(idx + 1);
+        }
+    }
+
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let ground_ref = &cell_is_ground;
+    let tgz_ref = &tile_ground_z;
+    let classify_point = |p: &LtMapPointXyz| -> Option<(usize, i8)> {
+        let (idx, tidx) = point_cell(p)?;
+        let ground_z = if ground_ref[idx] {
+            cmin_ref.get(idx)
+        } else {
+            tgz_ref[tidx]
+        };
+        if !ground_z.is_finite() {
+            return None;
+        }
+        let dz = p.z - ground_z;
+        if dz > 0.25 && dz < 1.8 {
+            Some((idx, 100))
+        } else if ground_ref[idx] && dz <= 0.25 {
+            Some((idx, 0))
+        } else {
+            None
+        }
+    };
+    let grid = if pts.len() >= 131_072 {
+        use std::sync::atomic::{AtomicI8, Ordering as AtomicOrd};
+        let lg_a: Vec<AtomicI8> = (0..n).map(|_| AtomicI8::new(-1)).collect();
+        let lg_ref = &lg_a;
+        let chunk_sz = pts.len().div_ceil(pool_workers());
+        std::thread::scope(|s| {
+            for chunk in pts.chunks(chunk_sz) {
+                s.spawn(move || {
+                    for p in chunk {
+                        let Some((idx, val)) = classify_point(p) else {
+                            continue;
+                        };
+                        if val == 100 {
+                            if lg_ref[idx].load(AtomicOrd::Relaxed) != 100 {
+                                lg_ref[idx].store(100, AtomicOrd::Relaxed);
+                            }
+                        } else if lg_ref[idx].load(AtomicOrd::Relaxed) < 0 {
+                            let _ = lg_ref[idx].compare_exchange(
+                                -1,
+                                0,
+                                AtomicOrd::Relaxed,
+                                AtomicOrd::Relaxed,
+                            );
+                        }
+                    }
+                });
+            }
+        });
+        lg_a.into_iter().map(AtomicI8::into_inner).collect()
+    } else {
         let mut lg = vec![-1i8; n];
         for p in pts {
-            if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+            let Some((idx, val)) = classify_point(p) else {
                 continue;
-            }
-            let col = (((p.x as f64) - origin_x) / resolution).floor() as i32;
-            let row = (((p.y as f64) - origin_y) / resolution).floor() as i32;
-            if col < 0 || col >= cols || row < 0 || row >= rows {
-                continue;
-            }
-            let tc = (col / TILE_CELLS) as usize;
-            let tr = (row / TILE_CELLS) as usize;
-            let tidx = tr * tile_cols + tc;
-            let idx = (row as usize) * cols_u + (col as usize);
-            let ground_z = if cell_is_ground[idx] {
-                cell_min_z[idx]
-            } else {
-                tile_ground_z[tidx]
             };
-            if !ground_z.is_finite() {
-                continue;
-            }
-            let dz = p.z - ground_z;
-            if dz > 0.25 && dz < 1.8 {
-                lg[idx] = 100;
-            } else if cell_is_ground[idx] && dz <= 0.25 && lg[idx] < 0 {
-                lg[idx] = 0;
+            if val == 100 || lg[idx] < 0 {
+                lg[idx] = val;
             }
         }
         lg
     };
+    drop(cell_min_z);
+    drop(cell_is_ground);
+    drop(tile_ground_z);
+    drop(tile_min_z);
+    drop(tile_has_ground);
+    drop(tile_comp);
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
     let meta = LtMapGridMeta {
         rows,
         cols,
@@ -2383,31 +3026,100 @@ pub fn build_2d_artifacts(
         origin_y,
     };
 
-    let occ_npz = encode_occupancy_npz(&grid, &meta).map_err(|e| e.message)?;
-    fs::write(map_dir.join("occupancy.npz"), occ_npz).map_err(|e| e.to_string())?;
-    let pgm = encode_pgm_p5(&grid, rows, cols).map_err(|e| e.message)?;
-    fs::write(map_dir.join("map.pgm"), pgm).map_err(|e| e.to_string())?;
-    let yaml = format!(
-        "image: map.pgm\nresolution: {resolution}\norigin: [{origin_x}, {origin_y}, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n"
-    );
-    write_text_atomic(&map_dir.join("map.yaml"), &yaml)?;
-
-    let cost = occupancy_to_cost_2d(&grid);
-    let (dist, gx, gy) = compute_esdf_2d(&cost, rows, cols, resolution, 50.0).map_err(|e| e.message)?;
-    let esdf_npz = encode_esdf_npz(&dist, &gx, &gy, &meta).map_err(|e| e.message)?;
-    fs::write(map_dir.join("esdf.npz"), esdf_npz).map_err(|e| e.to_string())?;
-
-    let trav = fuse_traversability_2d(
-        &cost,
-        None,
-        Some(&dist),
-        None,
-        &LtMapTraversabilityParams::default(),
-    )
-    .map_err(|e| e.message)?;
-    let trav_npz = encode_traversability_npz(&trav, &meta).map_err(|e| e.message)?;
-    fs::write(map_dir.join("traversability.npz"), trav_npz).map_err(|e| e.to_string())?;
+    // Stream occupancy.npz concurrently with ESDF + traversability computation and streaming writes.
+    let grid_ref = &grid;
+    let (occ_res, esdf_trav_res) = std::thread::scope(|s| {
+        let occ_h = s.spawn(move || -> Result<(), String> {
+            write_file_atomic(&map_dir.join("occupancy.npz"), |tmp| {
+                write_occupancy_npz_file(tmp, grid_ref, &meta).map_err(|e| e.message)
+            })
+        });
+        let et_res = (|| -> Result<(), String> {
+            let (dist, gx, gy) =
+                compute_esdf_2d_from_occupancy(grid_ref, rows, cols, resolution, 50)
+                    .map_err(|e| e.message)?;
+            let (r_esdf, r_trav) = std::thread::scope(|inner| {
+                let d_ref = &dist;
+                let gx_ref = &gx;
+                let gy_ref = &gy;
+                let h1 = inner.spawn(move || -> Result<(), String> {
+                    write_file_atomic(&map_dir.join("esdf.npz"), |tmp| {
+                        write_esdf_npz_file(tmp, d_ref, gx_ref, gy_ref, &meta)
+                            .map_err(|e| e.message)
+                    })
+                });
+                let h2 = inner.spawn(move || -> Result<(), String> {
+                    let mut trav = occupancy_to_cost_2d(grid_ref);
+                    fuse_traversability_2d_in_place(
+                        &mut trav,
+                        None,
+                        Some(d_ref),
+                        None,
+                        &LtMapTraversabilityParams::default(),
+                    )
+                    .map_err(|e| e.message)?;
+                    write_file_atomic(&map_dir.join("traversability.npz"), |tmp| {
+                        write_traversability_npz_file(tmp, &trav, &meta).map_err(|e| e.message)
+                    })
+                });
+                (h1.join().unwrap(), h2.join().unwrap())
+            });
+            r_esdf?;
+            r_trav
+        })();
+        (occ_h.join().unwrap(), et_res)
+    });
+    occ_res?;
+    esdf_trav_res?;
     Ok(meta)
+}
+
+fn sample_preview_points(points: &[LtMapPointXyz]) -> Vec<LtMapPointXyz> {
+    let total = points.len() as u64;
+    let mut preview = Vec::with_capacity(PREVIEW_MAX_POINTS);
+    for i in 0..PREVIEW_MAX_POINTS {
+        let idx = ((i as u64 * total) / (PREVIEW_MAX_POINTS as u64)) as usize;
+        preview.push(points[idx]);
+    }
+    preview
+}
+
+fn sibling_tmp_path(target: &Path) -> PathBuf {
+    let seq = SAVE_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut os = target.as_os_str().to_os_string();
+    os.push(format!(".tmp-{}-{seq}", std::process::id()));
+    PathBuf::from(os)
+}
+
+fn write_file_atomic(
+    target: &Path,
+    write_fn: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let tmp = sibling_tmp_path(target);
+    if let Err(e) = write_fn(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    replace_file_atomic(&tmp, target)
+}
+
+fn replace_file_atomic(tmp_path: &Path, final_path: &Path) -> Result<(), String> {
+    if fs::rename(tmp_path, final_path).is_ok() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        let _ = fs::remove_file(final_path);
+        if fs::rename(tmp_path, final_path).is_ok() {
+            return Ok(());
+        }
+    }
+    let _ = fs::remove_file(tmp_path);
+    Err(format!(
+        "failed to rename {} -> {}",
+        tmp_path.display(),
+        final_path.display()
+    ))
 }
 
 fn write_preview_pcd(map_dir: &Path, points: &[LtMapPointXyz]) -> Result<(), String> {
@@ -2416,12 +3128,7 @@ fn write_preview_pcd(map_dir: &Path, points: &[LtMapPointXyz]) -> Result<(), Str
         let _ = fs::remove_file(&preview_path);
         return Ok(());
     }
-    let total = points.len() as u64;
-    let mut preview = Vec::with_capacity(PREVIEW_MAX_POINTS);
-    for i in 0..PREVIEW_MAX_POINTS {
-        let idx = ((i as u64 * total) / (PREVIEW_MAX_POINTS as u64)) as usize;
-        preview.push(points[idx]);
-    }
+    let preview = sample_preview_points(points);
     write_binary_xyz_pcd_file(&preview_path, &preview)
         .map_err(|e| format!("failed to write preview.pcd: {}", e.message))
 }
@@ -2432,9 +3139,69 @@ pub fn write_map_pcd_with_preview(
     map_dir: &Path,
     points: &[LtMapPointXyz],
 ) -> Result<(), String> {
-    write_binary_xyz_pcd_file(&map_dir.join("map.pcd"), points)
-        .map_err(|e| format!("failed to write binary map.pcd: {}", e.message))?;
-    write_preview_pcd(map_dir, points)
+    let map_pcd = map_dir.join("map.pcd");
+    let (pcd_res, prev_res) = std::thread::scope(|s| {
+        let prev_h = s.spawn(|| write_preview_pcd(map_dir, points));
+        let pcd_r = write_binary_xyz_pcd_file(&map_pcd, points)
+            .map_err(|e| format!("failed to write binary map.pcd: {}", e.message));
+        (
+            pcd_r,
+            prev_h
+                .join()
+                .unwrap_or_else(|_| Err("preview writer panicked".into())),
+        )
+    });
+    pcd_res?;
+    prev_res
+}
+
+/// Atomically writes `map.pcd` and `preview.pcd` via sibling temp files + rename so live
+/// map directories are never truncated in place on write error or crash.
+pub fn write_map_pcd_with_preview_atomic(
+    map_dir: &Path,
+    points: &[LtMapPointXyz],
+) -> Result<(), String> {
+    let stage_pcd = |target: &Path, pts: &[LtMapPointXyz], label: &str| -> Result<PathBuf, String> {
+        let tmp = sibling_tmp_path(target);
+        if let Err(e) = write_binary_xyz_pcd_file(&tmp, pts) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("failed to write {label}: {}", e.message));
+        }
+        if let Ok(file) = File::open(&tmp) {
+            let _ = file.sync_data();
+        }
+        Ok(tmp)
+    };
+    let map_pcd = map_dir.join("map.pcd");
+    let preview_pcd = map_dir.join("preview.pcd");
+    let tmp_pcd = stage_pcd(&map_pcd, points, "binary map.pcd")?;
+    let tmp_preview = if points.len() > PREVIEW_MAX_POINTS {
+        let preview = sample_preview_points(points);
+        match stage_pcd(&preview_pcd, &preview, "preview.pcd") {
+            Ok(p) => Some(p),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_pcd);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Err(e) = replace_file_atomic(&tmp_pcd, &map_pcd) {
+        if let Some(ref p) = tmp_preview {
+            let _ = fs::remove_file(p);
+        }
+        return Err(e);
+    }
+    if let Some(p) = tmp_preview {
+        replace_file_atomic(&p, &preview_pcd)?;
+    } else if let Err(e) = fs::remove_file(&preview_pcd) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("failed to remove stale preview.pcd: {e}"));
+        }
+    }
+    Ok(())
 }
 
 /// Ensures legacy or copied large maps have a downsampled `preview.pcd` beside
@@ -2463,11 +3230,10 @@ pub fn ensure_preview_pcd(map_dir: &Path) -> Result<bool, String> {
     if sampled.points.is_empty() {
         return Ok(false);
     }
-    let tmp_path = map_dir.join("preview.pcd.tmp");
+    let tmp_path = sibling_tmp_path(&preview_path);
     write_binary_xyz_pcd_file(&tmp_path, &sampled.points)
-        .map_err(|e| format!("failed to write preview.pcd.tmp: {}", e.message))?;
-    fs::rename(&tmp_path, &preview_path)
-        .map_err(|e| format!("failed to rename preview.pcd.tmp: {e}"))?;
+        .map_err(|e| format!("failed to write preview.pcd temp: {}", e.message))?;
+    replace_file_atomic(&tmp_path, &preview_path)?;
     Ok(true)
 }
 
@@ -2495,18 +3261,7 @@ fn write_bytes_atomic(final_path: &Path, bytes: &[u8]) -> Result<(), String> {
             .and_then(|_| file.flush())
             .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
     }
-    if fs::rename(&tmp_path, final_path).is_ok() {
-        return Ok(());
-    }
-    #[cfg(windows)]
-    {
-        let _ = fs::remove_file(final_path);
-        if fs::rename(&tmp_path, final_path).is_ok() {
-            return Ok(());
-        }
-    }
-    let _ = fs::remove_file(&tmp_path);
-    Err(format!("failed to rename {} -> {}", tmp_path.display(), final_path.display()))
+    replace_file_atomic(&tmp_path, final_path)
 }
 
 fn default_chunk_options() -> (f32, usize) {
@@ -2528,8 +3283,17 @@ pub fn prewarm_spatial_chunks(
     pcd_path: &Path,
     points: &[LtMapPointXyz],
 ) -> Result<bool, String> {
+    prewarm_spatial_chunks_with_cancel(pcd_path, points, None)
+}
+
+/// Pre-warms `.chunks/` (`LTCHNK01` v1) beside `pcd_path`, aborting early when `cancel` is set.
+pub fn prewarm_spatial_chunks_with_cancel(
+    pcd_path: &Path,
+    points: &[LtMapPointXyz],
+    cancel: Option<&AtomicBool>,
+) -> Result<bool, String> {
     let (chunk_size_m, min_points) = default_chunk_options();
-    prewarm_spatial_chunks_with_options(pcd_path, points, chunk_size_m, min_points)
+    prewarm_spatial_chunks_inner(pcd_path, points, chunk_size_m, min_points, cancel)
 }
 
 /// Pre-warms `.chunks/` (`LTCHNK01` v1) beside `pcd_path` with explicit chunking options.
@@ -2539,6 +3303,20 @@ pub fn prewarm_spatial_chunks_with_options(
     chunk_size_m: f32,
     min_points_for_chunking: usize,
 ) -> Result<bool, String> {
+    prewarm_spatial_chunks_inner(pcd_path, points, chunk_size_m, min_points_for_chunking, None)
+}
+
+fn prewarm_spatial_chunks_inner(
+    pcd_path: &Path,
+    points: &[LtMapPointXyz],
+    chunk_size_m: f32,
+    min_points_for_chunking: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<bool, String> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
     let (pcd_size_bytes, pcd_mtime_ns) = file_stamp(pcd_path)?;
     let plan = build_spatial_chunk_plan(
         points,
@@ -2547,6 +3325,9 @@ pub fn prewarm_spatial_chunks_with_options(
         pcd_size_bytes,
         pcd_mtime_ns,
     );
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
     let chunks_dir = pcd_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -2573,6 +3354,14 @@ pub fn prewarm_spatial_chunks_with_options(
             for slice in plan.tiles.chunks(chunk_len) {
                 s.spawn(move || {
                     for tile in slice {
+                        if is_cancelled() {
+                            if let Ok(mut g) = err_ref.lock() {
+                                if g.is_none() {
+                                    *g = Some("cancelled".into());
+                                }
+                            }
+                            return;
+                        }
                         if err_ref.lock().map(|g| g.is_some()).unwrap_or(true) {
                             return;
                         }
@@ -2595,12 +3384,20 @@ pub fn prewarm_spatial_chunks_with_options(
         }
     } else {
         for tile in &plan.tiles {
+            if is_cancelled() {
+                let _ = fs::remove_dir_all(&chunks_dir);
+                return Err("cancelled".into());
+            }
             let tile_path = chunks_dir.join(format!("c_{}_{}.bin", tile.cx, tile.cy));
             if let Err(e) = write_bytes_atomic(&tile_path, &tile.payload_bytes) {
                 let _ = fs::remove_dir_all(&chunks_dir);
                 return Err(e);
             }
         }
+    }
+    if is_cancelled() {
+        let _ = fs::remove_dir_all(&chunks_dir);
+        return Err("cancelled".into());
     }
     if let Err(e) = write_bytes_atomic(&chunks_dir.join("manifest.bin"), &plan.manifest_bytes) {
         let _ = fs::remove_dir_all(&chunks_dir);
@@ -2901,14 +3698,9 @@ mod tests {
             "expected PGO to reduce loop drift: raw={raw_end_err}, opt={opt_end_err}"
         );
 
-        // DUFO dynamic cleaning ran after PGO and preserved backup/removed PCDs.
-        assert!(map_dir.join("map.before_clean.pcd").is_file());
-        assert!(map_dir.join("map.removed.pcd").is_file());
-        let preclean_cnt = read_pcd_declared_point_count(&map_dir.join("map.before_clean.pcd")).unwrap();
-        assert!(
-            committed_pts < preclean_cnt,
-            "expected DUFO to remove ghost point: before={preclean_cnt}, after={committed_pts}"
-        );
+        // DUFO dynamic cleaning ran after PGO and omitted duplicate backup/removed PCDs by default.
+        assert!(!map_dir.join("map.before_clean.pcd").exists());
+        assert!(!map_dir.join("map.removed.pcd").exists());
 
         // Core, preview, spatial chunks, 2D grids, metadata, and epoch all exist & match.
         let pcd_path = map_dir.join("map.pcd");
@@ -2929,8 +3721,6 @@ mod tests {
 
         for name in [
             "occupancy.npz",
-            "map.pgm",
-            "map.yaml",
             "esdf.npz",
             "traversability.npz",
             "trajectory.txt",
@@ -2972,6 +3762,7 @@ mod tests {
         write_pcd_binary(&isam_cap.join("map.pcd"), &patch0).unwrap();
         write_pcd_binary(&isam_cap.join("patches").join("0.pcd"), &patch0).unwrap();
         fs::write(isam_cap.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
+        fs::write(isam_cap.join("scan_origin.txt"), "lidar_origin_in_patch 0 0 0\n").unwrap();
         fs::write(
             isam_cap.join("patch_bundle.manifest"),
             "LINGTU_PATCH_BUNDLE_V1\ncomplete 1\ndropped_count 0\nfirst_sequence 0\nlast_sequence 0\npatch_count 1\n",
@@ -2998,6 +3789,7 @@ mod tests {
         write_pcd_binary(&one_cap.join("map.pcd"), &patch0).unwrap();
         write_pcd_binary(&one_cap.join("patches").join("0.pcd"), &patch0).unwrap();
         fs::write(one_cap.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
+        fs::write(one_cap.join("scan_origin.txt"), "lidar_origin_in_patch 0 0 0\n").unwrap();
         commit_captured_map(&store, "one_patch", &one_cap, &one_cap.join("map.pcd"), "map")
             .expect("single patch commit");
         let one_rep: Value = serde_json::from_str(
@@ -3024,6 +3816,7 @@ mod tests {
             .unwrap();
         }
         fs::write(open_cap.join("poses.txt"), open_poses).unwrap();
+        fs::write(open_cap.join("scan_origin.txt"), "lidar_origin_in_patch 0 0 0\n").unwrap();
         commit_captured_map(&store, "open_traj", &open_cap, &open_cap.join("map.pcd"), "map")
             .expect("open trajectory commit");
         let open_rep: Value = serde_json::from_str(
@@ -3051,6 +3844,7 @@ mod tests {
             "0.pcd 0 0 0 1 0 0 0\n1.pcd 1 0 0 1 0 0 0\n",
         )
         .unwrap();
+        fs::write(trunc_cap.join("scan_origin.txt"), "lidar_origin_in_patch 0 0 0\n").unwrap();
         fs::write(
             trunc_cap.join("patch_bundle.manifest"),
             "LINGTU_PATCH_BUNDLE_V1\ncomplete 0\ndropped_count 2\nfirst_sequence 2\nlast_sequence 3\npatch_count 2\n",
@@ -3255,13 +4049,16 @@ mod tests {
         )
         .unwrap();
 
-        let summary = commit_captured_map_inner(
+        let summary = commit_captured_map_with_cancel_and_semantics(
             &store,
             "hall_e2e",
             &capture_dir,
             &capture_dir.join("map.pcd"),
             "map",
             false,
+            None,
+            None,
+            DynamicFilterPolicy::default(),
             |_, _, _| {},
         )
         .expect("commit under_floor e2e bundle");
@@ -3275,6 +4072,9 @@ mod tests {
             "unexpected skip_reason in source_report: {df}"
         );
         assert_eq!(df["under_floor_removed_points"], expected_ghosts as u64);
+        assert_eq!(df["vertical_glass_evaluated"], false);
+        assert_eq!(df["vertical_glass_skip_reason"], "disabled");
+        assert_eq!(df["vertical_glass_removed_points"], 0);
 
         let map_dir = store.map_path("hall_e2e").unwrap();
         let meta: Value =
@@ -3288,6 +4088,9 @@ mod tests {
             "unexpected skip_reason in metadata.json: {dc}"
         );
         assert_eq!(dc["under_floor_removed_points"], expected_ghosts as u64);
+        assert_eq!(dc["vertical_glass_evaluated"], false);
+        assert_eq!(dc["vertical_glass_skip_reason"], "disabled");
+        assert_eq!(dc["vertical_glass_removed_points"], 0);
 
         let cleaned = load_pcd_file(&map_dir.join("map.pcd")).unwrap();
         let remaining_ghosts = cleaned
@@ -3301,10 +4104,9 @@ mod tests {
         assert_eq!(kept_pit, expected_pit, "real below-floor pit/overhang points were clipped");
         assert_eq!(kept_walls, expected_walls, "real wall points were clipped");
         assert_eq!(kept_floor, expected_floor, "real floor points were clipped");
-        assert_eq!(
-            read_pcd_declared_point_count(&map_dir.join("map.removed.pcd")).unwrap(),
-            df["removed_points"].as_u64().unwrap()
-        );
+        assert!(!map_dir.join("map.before_clean.pcd").exists());
+        assert!(!map_dir.join("map.removed.pcd").exists());
+        assert!(df["removed_points"].as_u64().unwrap() >= expected_ghosts as u64);
         assert_no_temp_dirs(store.root_dir());
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -3335,13 +4137,16 @@ mod tests {
         )
         .unwrap();
 
-        let summary = commit_captured_map_inner(
+        let summary = commit_captured_map_with_cancel_and_semantics(
             &store,
             "skip_site",
             &capture_dir,
             &capture_dir.join("map.pcd"),
             "map",
             false,
+            None,
+            None,
+            DynamicFilterPolicy::default(),
             |_, _, _| {},
         )
         .expect("commit diverged bundle");
@@ -3550,31 +4355,19 @@ mod tests {
             }
         }
         let meta = build_2d_artifacts(&tmp, &pts).expect("build 2d artifacts");
-        let pgm = fs::read(tmp.join("map.pgm")).unwrap();
-        // Skip P5 header ("P5\n<cols> <rows>\n255\n").
-        let mut nl = 0;
-        let mut hdr_end = 0;
-        for (i, &b) in pgm.iter().enumerate() {
-            if b == b'\n' {
-                nl += 1;
-                if nl == 3 {
-                    hdr_end = i + 1;
-                    break;
-                }
-            }
-        }
-        let pixels = &pgm[hdr_end..];
-        let pixel_at = |x: f64, y: f64| -> u8 {
+        let occ = lingtu_map_core_rs::grids::decode_occupancy_npz(
+            &fs::read(tmp.join("occupancy.npz")).unwrap(),
+        )
+        .unwrap();
+        let cell_at = |x: f64, y: f64| -> i8 {
             let col = ((x - meta.origin_x) / meta.resolution).floor() as usize;
             let row = ((y - meta.origin_y) / meta.resolution).floor() as usize;
-            let pgm_row = (meta.rows as usize - 1) - row;
-            pixels[pgm_row * (meta.cols as usize) + col]
+            occ.grid[row * (meta.cols as usize) + col]
         };
-        // PGM: 0 = occupied (100), 254 = free (0), 205 = unknown (-1).
-        assert_eq!(pixel_at(2.5, 0.5), 0, "tile-aligned tabletop must be occupied");
-        assert_eq!(pixel_at(0.5, 0.5), 0, "mid-tile tabletop interior must be occupied");
-        assert_eq!(pixel_at(0.05, 0.05), 254, "floor bordering mid-tile tabletop stays free");
-        assert_eq!(pixel_at(5.5, 0.5), 254, "stair tread must stay free, not wall");
+        assert_eq!(cell_at(2.5, 0.5), 100, "tile-aligned tabletop must be occupied");
+        assert_eq!(cell_at(0.5, 0.5), 100, "mid-tile tabletop interior must be occupied");
+        assert_eq!(cell_at(0.05, 0.05), 0, "floor bordering mid-tile tabletop stays free");
+        assert_eq!(cell_at(5.5, 0.5), 0, "stair tread must stay free, not wall");
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -3599,30 +4392,30 @@ mod tests {
         pts.push(LtMapPointXyz { x: 1.5, y: 1.5, z: 0.8 });
 
         let meta = build_2d_artifacts(&tmp, &pts).expect("parallel build 2d artifacts");
-        let pgm = fs::read(tmp.join("map.pgm")).unwrap();
-        let mut nl = 0;
-        let mut hdr_end = 0;
-        for (i, &b) in pgm.iter().enumerate() {
-            if b == b'\n' {
-                nl += 1;
-                if nl == 3 {
-                    hdr_end = i + 1;
-                    break;
-                }
-            }
-        }
-        let pixels = &pgm[hdr_end..];
-        let pixel_at = |x: f64, y: f64| -> u8 {
+        let occ_dec =
+            lingtu_map_core_rs::grids::decode_occupancy_npz(&fs::read(tmp.join("occupancy.npz")).unwrap())
+                .unwrap();
+        assert_eq!(occ_dec.meta, meta);
+        let cell_at = |x: f64, y: f64| -> i8 {
             let col = ((x - meta.origin_x) / meta.resolution).floor() as usize;
             let row = ((y - meta.origin_y) / meta.resolution).floor() as usize;
-            let pgm_row = (meta.rows as usize - 1) - row;
-            pixels[pgm_row * (meta.cols as usize) + col]
+            occ_dec.grid[row * (meta.cols as usize) + col]
         };
-        assert_eq!(pixel_at(0.55, 0.55), 254, "floor cell stays free");
-        assert_eq!(pixel_at(1.55, 1.55), 0, "obstacle above floor must be occupied");
-        assert_eq!(pixel_at(2.55, 2.55), 0, "tile-aligned tabletop must be occupied");
-        let occ_npz = fs::read(tmp.join("occupancy.npz")).unwrap();
-        assert!(!occ_npz.is_empty());
+        assert_eq!(cell_at(0.55, 0.55), 0, "floor cell stays free");
+        assert_eq!(cell_at(1.55, 1.55), 100, "obstacle above floor must be occupied");
+        assert_eq!(cell_at(2.55, 2.55), 100, "tile-aligned tabletop must be occupied");
+        let esdf_entries = lingtu_map_core_rs::grids::read_stored_npz(
+            &fs::read(tmp.join("esdf.npz")).unwrap(),
+        )
+        .unwrap();
+        for key in ["distance.npy", "grad_x.npy", "grad_y.npy", "resolution.npy", "origin.npy"] {
+            assert!(esdf_entries.contains_key(key), "missing {key}");
+        }
+        let trav_entries = lingtu_map_core_rs::grids::read_stored_npz(
+            &fs::read(tmp.join("traversability.npz")).unwrap(),
+        )
+        .unwrap();
+        assert!(trav_entries.contains_key("cost.npy"));
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -3710,13 +4503,17 @@ mod tests {
         assert_eq!(kept.sequential_count, 2);
         assert_eq!(kept.loop_count, 2);
 
-        // Incomplete manifest on a performed online_pgo snapshot must fail.
+        // Subsampled manifest on a performed online_pgo snapshot preserves the online
+        // result for normal SaveMap (>600 m runs) while still rejecting force_reoptimize.
         fs::write(
             src_ok.join("patch_bundle.manifest"),
             "LINGTU_PATCH_BUNDLE_V1\ncomplete 0\ndropped_count 1\nfirst_sequence 0\nlast_sequence 2\npatch_count 3\n",
         )
         .unwrap();
-        assert!(run_pgo_stage(&src_ok, &opt_ok, false).is_err());
+        let sub = run_pgo_stage(&src_ok, &opt_ok, false).expect("preserve subsampled online_pgo");
+        assert_eq!(sub.code, "online_graph_snapshot_subsampled");
+        assert!(sub.performed);
+        assert!(run_pgo_stage(&src_ok, &opt_ok, true).is_err());
 
         // performed: false (online_no_loops) falls through cleanly to offline PGO.
         let src_no = tmp.join("src_no");
@@ -3771,11 +4568,11 @@ mod tests {
         let pts = vec![
             LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
             LtMapPointXyz { x: 1.0, y: 1.0, z: 1.5 },
-            // 29.8 m from last pose (2.4, 0, 0), 30.2 m from (2.0, 0, 0): proves last pose kept.
-            LtMapPointXyz { x: 32.2, y: 0.0, z: 0.0 },
-            LtMapPointXyz { x: 50.0, y: 0.0, z: 0.0 },
-            LtMapPointXyz { x: 1.0, y: 0.0, z: 12.0 },
-            LtMapPointXyz { x: 1.0, y: 0.0, z: -6.0 },
+            // 59.8 m from last pose (2.4, 0, 0), 60.2 m from (2.0, 0, 0): proves last pose kept.
+            LtMapPointXyz { x: 62.2, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 80.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 1.0, y: 0.0, z: 22.0 },
+            LtMapPointXyz { x: 1.0, y: 0.0, z: -12.0 },
         ];
         let (pruned, removed) = prune_points_to_trajectory_envelope(
             &pts,
@@ -3786,7 +4583,7 @@ mod tests {
         );
         assert_eq!(removed, 3);
         assert_eq!(pruned.len(), 3);
-        assert!(pruned.iter().any(|p| (p.x - 32.2).abs() < 1e-4));
+        assert!(pruned.iter().any(|p| (p.x - 62.2).abs() < 1e-4));
 
         let raw_dir = tmp.join("grid_raw");
         let pruned_dir = tmp.join("grid_pruned");
@@ -3816,7 +4613,7 @@ mod tests {
         assert_eq!(off_rm, 0);
         assert_eq!(off_pts.len(), pts.len());
 
-        let far_only = vec![LtMapPointXyz { x: 50.0, y: 50.0, z: 20.0 }];
+        let far_only = vec![LtMapPointXyz { x: 80.0, y: 80.0, z: 30.0 }];
         let (all_drop_pts, all_drop_rm) = prune_points_to_trajectory_envelope(
             &far_only,
             &poses_path,
@@ -3831,13 +4628,16 @@ mod tests {
         let cap_dir = tmp.join("cap");
         fs::create_dir_all(&cap_dir).unwrap();
         write_binary_xyz_pcd_file(&cap_dir.join("map.pcd"), &pruned).unwrap();
-        let summary = commit_captured_map_inner(
+        let summary = commit_captured_map_with_cancel_and_semantics(
             &store,
             "env_meta_site",
             &cap_dir,
             &cap_dir.join("map.pcd"),
             "map",
             false,
+            None,
+            None,
+            DynamicFilterPolicy::default(),
             |_, _, _| {},
         )
         .expect("commit with envelope_prune metadata");
@@ -3855,6 +4655,929 @@ mod tests {
             assert!(doc["z_above_m"].is_number());
         }
         assert_no_temp_dirs(store.root_dir());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Committing an external src_pcd != capture_dir/map.pcd must not truncate capture_dir/map.pcd
+    // even when copy_capture_dir_for_work hard-linked capture_dir/map.pcd into source_work.
+    #[test]
+    fn copy_src_pcd_preserves_capture_pcd() {
+        let tmp = temp_root("hardlink_src_pcd");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let capture_dir = tmp.join("capture");
+        fs::create_dir_all(&capture_dir).unwrap();
+
+        let capture_pts = vec![
+            LtMapPointXyz { x: 1.0, y: 1.0, z: 0.0 },
+            LtMapPointXyz { x: 2.0, y: 2.0, z: 0.0 },
+            LtMapPointXyz { x: 3.0, y: 3.0, z: 0.0 },
+        ];
+        let external_pts = vec![LtMapPointXyz { x: 9.5, y: -4.5, z: 0.25 }];
+        let capture_pcd = capture_dir.join("map.pcd");
+        let external_pcd = tmp.join("external_override.pcd");
+        write_binary_xyz_pcd_file(&capture_pcd, &capture_pts).unwrap();
+        write_binary_xyz_pcd_file(&external_pcd, &external_pts).unwrap();
+        let orig_capture_bytes = fs::read(&capture_pcd).unwrap();
+
+        let (_epoch, count) =
+            commit_captured_map(&store, "ext_site", &capture_dir, &external_pcd, "map")
+                .expect("commit with external src_pcd");
+        assert_eq!(count, 1);
+        assert_eq!(
+            fs::read(&capture_pcd).unwrap(),
+            orig_capture_bytes,
+            "capture_dir/map.pcd must never be truncated by hard-linked overwrite"
+        );
+        let committed = load_pcd_file(&store.map_path("ext_site").unwrap().join("map.pcd")).unwrap();
+        assert_eq!(committed.len(), 1);
+        assert!((committed[0].x - 9.5).abs() < 1e-4);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Verifies commit_captured_map does not hold MapLock during staging phases, enforces it on
+    // commit, and SaveCoordinator rejects overlapping commits for the same map_id.
+    #[test]
+    fn save_commit_lock_only_on_commit() {
+        let tmp = temp_root("commit_lock_scope");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let cap = tmp.join("capture");
+        fs::create_dir_all(&cap).unwrap();
+        let pts = vec![
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 1.0, y: 0.0, z: 0.0 },
+        ];
+        write_binary_xyz_pcd_file(&cap.join("map.pcd"), &pts).unwrap();
+
+        let mut staging_lock_available = false;
+        let mut commit_lock_held = false;
+        let root_ref = store.root_dir().to_path_buf();
+        commit_captured_map_with_cancel_and_semantics(
+            &store,
+            "lock_site",
+            &cap,
+            &cap.join("map.pcd"),
+            "map",
+            false,
+            None,
+            None,
+            DynamicFilterPolicy::default(),
+            |phase, _, _| {
+                if phase == "BUILD_ARTIFACTS" {
+                    if let Some(_probe) = MapLock::try_acquire(&root_ref, "lock_site", "probe") {
+                        staging_lock_available = true;
+                    }
+                } else if phase == "COMMIT" {
+                    commit_lock_held =
+                        MapLock::try_acquire(&root_ref, "lock_site", "probe").is_none();
+                }
+            },
+        )
+        .expect("commit should succeed");
+        assert!(staging_lock_available, "MapLock must NOT be held during BUILD_ARTIFACTS");
+        assert!(commit_lock_held, "MapLock MUST be held during COMMIT");
+
+        // Holding MapLock blocks commit cleanly with map write in progress.
+        let _held = MapLock::try_acquire(store.root_dir(), "lock_site", "writer").unwrap();
+        let err = commit_captured_map(&store, "lock_site", &cap, &cap.join("map.pcd"), "map")
+            .unwrap_err();
+        assert!(err.contains("map write in progress"), "unexpected err: {err}");
+        drop(_held);
+
+        // SaveCoordinator rejects two simultaneous RUNNING commits for the same map_id.
+        let mut sc = SaveCoordinator::new(store.clone(), SaveCoordinatorConfig::default());
+        let r1: Value =
+            serde_json::from_str(&sc.save_map_json("req-dup-1", "dup_site", false)).unwrap();
+        let j1 = r1["status"]["job_id"].as_str().unwrap().to_owned();
+        let req1 = sc.drain_outbound_requests().pop().unwrap();
+        write_binary_xyz_pcd_file(Path::new(&req1.output_path), &pts).unwrap();
+        sc.handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
+            request_id: req1.request_id,
+            map_id: req1.map_id,
+            product_session_id: req1.product_session_id,
+            output_path: req1.output_path,
+            success: true,
+            point_count: 2,
+            ..Default::default()
+        });
+        let r2: Value =
+            serde_json::from_str(&sc.save_map_json("req-dup-2", "dup_site", false)).unwrap();
+        let j2 = r2["status"]["job_id"].as_str().unwrap().to_owned();
+        let req2 = sc.drain_outbound_requests().pop().unwrap();
+        write_binary_xyz_pcd_file(Path::new(&req2.output_path), &pts).unwrap();
+        sc.handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
+            request_id: req2.request_id,
+            map_id: req2.map_id,
+            product_session_id: req2.product_session_id,
+            output_path: req2.output_path,
+            success: true,
+            point_count: 2,
+            ..Default::default()
+        });
+
+        let (_resp1, w1) = sc.start_process_save_map_async(&j1);
+        assert!(w1.is_some());
+        let (resp2_raw, w2) = sc.start_process_save_map_async(&j2);
+        let resp2: Value = serde_json::from_str(&resp2_raw).unwrap();
+        assert!(w2.is_none());
+        assert_eq!(resp2["success"], false);
+        assert_eq!(resp2["reason_code"], "map_write_in_progress");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Verifies a 3.5 m x 3.5 m flat tabletop at z = 0.75 m is occupied across its ENTIRE
+    // surface (including interior tiles), while a ramp to an upper floor stays free.
+    #[test]
+    fn build_2d_wide_tabletop_and_ramp() {
+        let tmp = temp_root("wide_tabletop_ramp");
+        let mut pts = Vec::new();
+        // Flat room floor across x in [0.0, 9.0), y in [0.0, 7.0) at z = 0.0, with a
+        // 3.5 m x 3.5 m flat table at x in [1.5, 5.0), y in [1.5, 5.0), z = 0.75 m.
+        for ix in 0..90 {
+            for iy in 0..70 {
+                let x = ix as f32 * 0.1;
+                let y = iy as f32 * 0.1;
+                let on_table = (1.5..5.0).contains(&x) && (1.5..5.0).contains(&y);
+                pts.push(LtMapPointXyz {
+                    x,
+                    y,
+                    z: if on_table { 0.75 } else { 0.0 },
+                });
+            }
+        }
+        // Continuous ramp along x in [9.0, 12.0), y in [1.0, 3.0) rising to an upper floor
+        // landing at x in [12.0, 15.0), y in [1.0, 3.0), z = 1.2 m.
+        for ix in 90..150 {
+            for iy in 10..30 {
+                let x = ix as f32 * 0.1;
+                let y = iy as f32 * 0.1;
+                let z = if x < 12.0 {
+                    ((x - 9.0) / 3.0) * 1.2
+                } else {
+                    1.2
+                };
+                pts.push(LtMapPointXyz { x, y, z });
+            }
+        }
+
+        let meta = build_2d_artifacts(&tmp, &pts).expect("build 2d wide tabletop");
+        let occ = lingtu_map_core_rs::grids::decode_occupancy_npz(
+            &fs::read(tmp.join("occupancy.npz")).unwrap(),
+        )
+        .unwrap();
+        let cell_at = |x: f64, y: f64| -> i8 {
+            let col = ((x - meta.origin_x) / meta.resolution).floor() as usize;
+            let row = ((y - meta.origin_y) / meta.resolution).floor() as usize;
+            occ.grid[row * (meta.cols as usize) + col]
+        };
+
+        // Entire 3.5 m x 3.5 m tabletop — perimeter AND dead-center interior — must be occupied (100).
+        for &(tx, ty) in &[(1.7, 1.7), (3.25, 3.25), (3.5, 3.5), (4.7, 4.7)] {
+            assert_eq!(
+                cell_at(tx, ty),
+                100,
+                "tabletop point ({tx}, {ty}) must be occupied (100), not free"
+            );
+        }
+        // Surrounding floor, ramp midpoint, and ramp-connected upper floor must stay free (0).
+        assert_eq!(cell_at(0.5, 0.5), 0, "lower floor stays free");
+        assert_eq!(cell_at(10.5, 2.0), 0, "ramp midpoint stays free");
+        assert_eq!(cell_at(13.5, 2.0), 0, "ramp-connected upper floor stays free");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Verifies flat CSR anchor grid and sparse HashMap fallback match brute-force envelope checks.
+    #[test]
+    fn envelope_prune_flat_grid_and_fallback_parity() {
+        let tmp = temp_root("envelope_flat_grid");
+        let max_xy = 5.0_f32;
+        let z_lo = 2.0_f32;
+        let z_hi = 3.0_f32;
+
+        // 1. > 16 anchors inside a 256x256 cell bbox (exercises flat Vec<(u32, u32)> lookup).
+        let flat_poses_path = tmp.join("flat_poses.txt");
+        let mut flat_poses = String::new();
+        let mut flat_anchors = Vec::new();
+        for i in 0..40 {
+            let x = (i as f32) * 3.0;
+            let y = ((i % 7) as f32) * 4.0;
+            let z = (i % 5) as f32 * 0.5;
+            flat_poses.push_str(&format!("{i}.pcd {x} {y} {z} 1 0 0 0\n"));
+            flat_anchors.push([x, y, z]);
+        }
+        fs::write(&flat_poses_path, &flat_poses).unwrap();
+
+        let mut pts = Vec::new();
+        for gx in -2..=45 {
+            for gy in -2..=12 {
+                pts.push(LtMapPointXyz {
+                    x: gx as f32 * 2.7,
+                    y: gy as f32 * 2.7,
+                    z: 1.0,
+                });
+            }
+        }
+        // Include extreme finite outlier and non-finite point to verify overflow-free rejection.
+        pts.push(LtMapPointXyz { x: 1.0e20, y: -1.0e20, z: 0.0 });
+        pts.push(LtMapPointXyz { x: f32::NAN, y: 0.0, z: 0.0 });
+
+        let brute = |anchors: &[[f32; 3]], cloud: &[LtMapPointXyz]| -> Vec<LtMapPointXyz> {
+            cloud
+                .iter()
+                .copied()
+                .filter(|pt| {
+                    pt.x.is_finite()
+                        && pt.y.is_finite()
+                        && pt.z.is_finite()
+                        && anchors.iter().any(|p| {
+                            let dx = pt.x - p[0];
+                            let dy = pt.y - p[1];
+                            dx * dx + dy * dy <= max_xy * max_xy
+                                && pt.z >= p[2] - z_lo
+                                && pt.z <= p[2] + z_hi
+                        })
+                })
+                .collect()
+        };
+
+        let (kept_flat, rm_flat) =
+            prune_points_to_trajectory_envelope(&pts, &flat_poses_path, max_xy, z_lo, z_hi);
+        let expected_flat = brute(&flat_anchors, &pts);
+        assert_eq!(kept_flat, expected_flat);
+        assert_eq!(rm_flat, pts.len() - expected_flat.len());
+
+        // 2. > 65_536 cell bbox exercises sparse FastHashMap fallback cleanly.
+        let sparse_poses_path = tmp.join("sparse_poses.txt");
+        let mut sparse_poses = String::new();
+        let mut sparse_anchors = Vec::new();
+        for i in 0..20 {
+            let x = (i as f32) * 100.0;
+            let y = (i as f32) * 100.0;
+            sparse_poses.push_str(&format!("{i}.pcd {x} {y} 0 1 0 0 0\n"));
+            sparse_anchors.push([x, y, 0.0]);
+        }
+        fs::write(&sparse_poses_path, &sparse_poses).unwrap();
+        let sparse_pts = vec![
+            LtMapPointXyz { x: 0.5, y: 0.5, z: 0.0 },
+            LtMapPointXyz { x: 504.0, y: 502.0, z: 0.0 },
+            LtMapPointXyz { x: 250.0, y: 250.0, z: 0.0 },
+            LtMapPointXyz { x: 1.0e20, y: 1.0e20, z: 0.0 },
+        ];
+        let (kept_sparse, _) = prune_points_to_trajectory_envelope(
+            &sparse_pts,
+            &sparse_poses_path,
+            max_xy,
+            z_lo,
+            z_hi,
+        );
+        assert_eq!(kept_sparse, brute(&sparse_anchors, &sparse_pts));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Verifies build_2d_artifacts overwrites existing artifacts atomically with zero
+    // leftover temp files, valid decoded contents, and cleans up temp files on failure.
+    #[test]
+    fn build_2d_leaves_no_temp_files() {
+        let tmp = temp_root("build_2d_atomic");
+        for name in ["occupancy.npz", "esdf.npz", "traversability.npz"] {
+            fs::write(tmp.join(name), b"STALE_PREEXISTING_PAYLOAD").unwrap();
+        }
+
+        let mut pts = Vec::new();
+        for ix in 0..20 {
+            for iy in 0..20 {
+                let x = ix as f32 * 0.1;
+                let y = iy as f32 * 0.1;
+                pts.push(LtMapPointXyz { x, y, z: 0.0 });
+            }
+        }
+        pts.push(LtMapPointXyz { x: 1.0, y: 1.0, z: 0.8 });
+
+        let meta = build_2d_artifacts(&tmp, &pts).expect("atomic overwrite of 2d artifacts");
+
+        let assert_no_tmp = || {
+            let leftovers: Vec<String> = fs::read_dir(&tmp)
+                .unwrap()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.contains(".tmp"))
+                .collect();
+            assert!(leftovers.is_empty(), "leftover temp files: {:?}", leftovers);
+        };
+        assert_no_tmp();
+
+        let occ = lingtu_map_core_rs::grids::decode_occupancy_npz(
+            &fs::read(tmp.join("occupancy.npz")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(occ.meta, meta);
+        assert_eq!(occ.grid.len(), (meta.rows * meta.cols) as usize);
+        assert!(!tmp.join("map.pgm").exists());
+        assert!(!tmp.join("map.yaml").exists());
+
+        let esdf = lingtu_map_core_rs::grids::read_stored_npz(
+            &fs::read(tmp.join("esdf.npz")).unwrap(),
+        )
+        .unwrap();
+        for key in ["distance.npy", "grad_x.npy", "grad_y.npy", "resolution.npy", "origin.npy"] {
+            assert!(esdf.contains_key(key), "missing {key}");
+        }
+
+        let trav = lingtu_map_core_rs::grids::read_stored_npz(
+            &fs::read(tmp.join("traversability.npz")).unwrap(),
+        )
+        .unwrap();
+        assert!(trav.contains_key("cost.npy"));
+
+        // Simulated mid-write error leaves the live file intact and removes its sibling temp file.
+        let err = write_file_atomic(&tmp.join("occupancy.npz"), |p| {
+            fs::write(p, b"TRUNCATED").map_err(|e| e.to_string())?;
+            Err("simulated write error".into())
+        });
+        assert!(err.is_err());
+        assert_no_tmp();
+        let occ_after = lingtu_map_core_rs::grids::decode_occupancy_npz(
+            &fs::read(tmp.join("occupancy.npz")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(occ_after.meta, meta);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Verifies Z-only envelope pruning (max_xy_m = 0) preserves disconnected multi-floor
+    // bands, drops points in inter-floor gaps, and keeps one-sided Z bounds exact.
+    #[test]
+    fn envelope_prune_z_only_multifloor() {
+        let tmp = temp_root("envelope_z_only");
+        let poses_path = tmp.join("poses.txt");
+        fs::write(
+            &poses_path,
+            concat!(
+                "0.pcd 0 0 0 1 0 0 0\n",
+                "1.pcd 2 0 0 1 0 0 0\n",
+                "2.pcd 0 0 10 1 0 0 0\n",
+                "3.pcd 2 0 10 1 0 0 0\n",
+            ),
+        )
+        .unwrap();
+
+        let pts = vec![
+            // Floor 1 band [-1.0, 2.0] (far XY verifies max_xy_m = 0 disables XY check).
+            LtMapPointXyz { x: 100.0, y: -50.0, z: -1.0 },
+            LtMapPointXyz { x: 50.0, y: 50.0, z: 0.0 },
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 2.0 },
+            // Disconnected inter-floor gap (2.0, 9.0): must be dropped.
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 2.1 },
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 5.0 },
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 8.9 },
+            // Floor 2 band [9.0, 12.0].
+            LtMapPointXyz { x: -80.0, y: 40.0, z: 9.0 },
+            LtMapPointXyz { x: 1.0, y: 1.0, z: 10.0 },
+            LtMapPointXyz { x: 1.0, y: 1.0, z: 12.0 },
+            // Outside overall range.
+            LtMapPointXyz { x: 0.0, y: 0.0, z: -1.5 },
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 12.5 },
+        ];
+
+        let (kept, removed) =
+            prune_points_to_trajectory_envelope(&pts, &poses_path, 0.0, 1.0, 2.0);
+        assert_eq!(removed, 5);
+        let kept_z: Vec<f32> = kept.iter().map(|p| p.z).collect();
+        assert_eq!(kept_z, vec![-1.0, 0.0, 2.0, 9.0, 10.0, 12.0]);
+
+        // One-sided upper bound only (!use_z_lo): keeps z <= max_az + 2.0 = 12.0.
+        let (hi_kept, hi_rm) =
+            prune_points_to_trajectory_envelope(&pts, &poses_path, 0.0, 0.0, 2.0);
+        assert_eq!(hi_rm, 1);
+        assert!(hi_kept.iter().all(|p| p.z <= 12.0));
+        assert!(hi_kept.iter().any(|p| (p.z - 5.0).abs() < 1e-4));
+
+        // One-sided lower bound only (!use_z_hi): keeps z >= min_az - 1.0 = -1.0.
+        let (lo_kept, lo_rm) =
+            prune_points_to_trajectory_envelope(&pts, &poses_path, 0.0, 1.0, 0.0);
+        assert_eq!(lo_rm, 1);
+        assert!(lo_kept.iter().all(|p| p.z >= -1.0));
+        assert!(lo_kept.iter().any(|p| (p.z - 5.0).abs() < 1e-4));
+
+        // >8 disconnected floors exercises the binary-search path cleanly.
+        let tower_poses = tmp.join("tower_poses.txt");
+        let mut tower_txt = String::new();
+        for f in 0..12 {
+            tower_txt.push_str(&format!("{f}.pcd 0 0 {} 1 0 0 0\n", f * 10));
+        }
+        fs::write(&tower_poses, &tower_txt).unwrap();
+        let tower_pts = vec![
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 5.0 },
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 50.0 },
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 55.0 },
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 112.0 },
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 115.0 },
+        ];
+        let (tower_kept, tower_rm) =
+            prune_points_to_trajectory_envelope(&tower_pts, &tower_poses, 0.0, 1.0, 2.0);
+        assert_eq!(tower_rm, 3);
+        let tower_z: Vec<f32> = tower_kept.iter().map(|p| p.z).collect();
+        assert_eq!(tower_z, vec![0.0, 50.0, 112.0]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Re-publishes snapshot request every 2 s up to 10 s, treats retry in-progress ACK as
+    // receipt confirmation, and still fails when the initial attempt hits an unrelated snapshot.
+    #[test]
+    fn snapshot_retry_and_receipt_ack() {
+        let tmp = temp_root("snapshot_retry");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let mut coord = SaveCoordinator::new(store, SaveCoordinatorConfig::default());
+
+        let r1: Value =
+            serde_json::from_str(&coord.save_map_json("req-r1", "site_a", true)).unwrap();
+        let j1 = r1["status"]["job_id"].as_str().unwrap().to_owned();
+        let t0 = r1["status"]["created_at_ms"].as_u64().unwrap();
+        let first = coord.drain_outbound_requests();
+        assert_eq!(first.len(), 1);
+
+        // No retry before 2 s; retry fires at 2 s and 4 s.
+        assert_eq!(coord.retry_pending_snapshots_at(t0 + 1_999), 0);
+        assert_eq!(coord.retry_pending_snapshots_at(t0 + 2_000), 1);
+        assert_eq!(coord.drain_outbound_requests()[0].request_id, first[0].request_id);
+        assert_eq!(coord.retry_pending_snapshots_at(t0 + 4_000), 1);
+        assert_eq!(coord.drain_outbound_requests().len(), 1);
+
+        // Retry in-progress ACK confirms receipt without failing job and stops further retries.
+        assert!(coord
+            .handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
+                request_id: first[0].request_id.clone(),
+                map_id: "site_a".into(),
+                product_session_id: "persistent".into(),
+                success: false,
+                message: "map_snapshot_in_progress".into(),
+                ..Default::default()
+            })
+            .is_none());
+        let st: Value = serde_json::from_str(&coord.get_status_json(&j1)).unwrap();
+        assert_eq!(st["status"]["state"], "WAITING_SNAPSHOT");
+        assert_eq!(coord.retry_pending_snapshots_at(t0 + 6_000), 0);
+
+        // Completion ACK still succeeds after receipt confirmation.
+        let cap_pcd = PathBuf::from(&first[0].output_path);
+        write_binary_xyz_pcd_file(&cap_pcd, &[LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 }]).unwrap();
+        assert!(coord
+            .handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
+                request_id: first[0].request_id.clone(),
+                map_id: "site_a".into(),
+                product_session_id: "persistent".into(),
+                output_path: first[0].output_path.clone(),
+                success: true,
+                frame_id: "map".into(),
+                point_count: 1,
+                ..Default::default()
+            })
+            .is_some());
+
+        // First-attempt in-progress rejection (retry_count == 0) still fails cleanly.
+        let r2: Value =
+            serde_json::from_str(&coord.save_map_json("req-r2", "site_b", true)).unwrap();
+        let j2 = r2["status"]["job_id"].as_str().unwrap().to_owned();
+        let req2 = coord.drain_outbound_requests().pop().unwrap();
+        assert!(coord
+            .handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
+                request_id: req2.request_id,
+                map_id: "site_b".into(),
+                product_session_id: "persistent".into(),
+                success: false,
+                message: "map_snapshot_in_progress".into(),
+                ..Default::default()
+            })
+            .is_none());
+        let st2: Value = serde_json::from_str(&coord.get_status_json(&j2)).unwrap();
+        assert_eq!(st2["status"]["state"], "FAILED");
+
+        // Retries stop past the 10 s window.
+        let r3: Value =
+            serde_json::from_str(&coord.save_map_json("req-r3", "site_c", true)).unwrap();
+        let t3 = r3["status"]["created_at_ms"].as_u64().unwrap();
+        let _ = coord.drain_outbound_requests();
+        assert_eq!(coord.retry_pending_snapshots_at(t3 + 10_001), 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Single stray low outlier does not poison a 1 m^2 floor tile, and >409 m maps
+    // scale tile width down with coarsened resolution.
+    #[test]
+    fn build_2d_outlier_and_large_span() {
+        let tmp = temp_root("build_2d_outlier_span");
+        let mut pts = Vec::new();
+        for ix in 0..30 {
+            for iy in 0..30 {
+                pts.push(LtMapPointXyz {
+                    x: ix as f32 * 0.1,
+                    y: iy as f32 * 0.1,
+                    z: 0.0,
+                });
+            }
+        }
+        // Inject one deep multipath outlier at (1.5, 1.5, -2.0).
+        pts.push(LtMapPointXyz { x: 1.5, y: 1.5, z: -2.0 });
+
+        let meta = build_2d_artifacts(&tmp, &pts).expect("build 2d with outlier");
+        let occ = lingtu_map_core_rs::grids::decode_occupancy_npz(
+            &fs::read(tmp.join("occupancy.npz")).unwrap(),
+        )
+        .unwrap();
+        let cell_at = |x: f64, y: f64| -> i8 {
+            let col = ((x - meta.origin_x) / meta.resolution).floor() as usize;
+            let row = ((y - meta.origin_y) / meta.resolution).floor() as usize;
+            occ.grid[row * (meta.cols as usize) + col]
+        };
+        // Floor cells sharing the same 1 m^2 tile as the outlier must stay free (0), not wall (100).
+        assert_eq!(cell_at(1.25, 1.25), 0);
+        assert_eq!(cell_at(1.75, 1.75), 0);
+
+        // >409.6 m span coarsens resolution (0.15 m) while keeping gentle 12-deg slope free.
+        let large_dir = tmp.join("large");
+        fs::create_dir_all(&large_dir).unwrap();
+        let mut slope_pts = vec![
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 500.0, y: 0.0, z: 0.0 },
+        ];
+        for ix in 0..40 {
+            for iy in 0..20 {
+                let x = 10.0 + ix as f32 * 0.15;
+                let y = 10.0 + iy as f32 * 0.15;
+                slope_pts.push(LtMapPointXyz { x, y, z: (x - 10.0) * 0.21 });
+            }
+        }
+        let lmeta = build_2d_artifacts(&large_dir, &slope_pts).expect("build large 2d");
+        assert!(lmeta.resolution > 0.1);
+        let locc = lingtu_map_core_rs::grids::decode_occupancy_npz(
+            &fs::read(large_dir.join("occupancy.npz")).unwrap(),
+        )
+        .unwrap();
+        let lcol = ((13.0 - lmeta.origin_x) / lmeta.resolution).floor() as usize;
+        let lrow = ((11.5 - lmeta.origin_y) / lmeta.resolution).floor() as usize;
+        assert_eq!(locc.grid[lrow * (lmeta.cols as usize) + lcol], 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Cancel flag aborts build_2d_artifacts_with_cancel and prewarm_spatial_chunks_with_cancel.
+    #[test]
+    fn cancel_aborts_2d_and_chunks() {
+        let tmp = temp_root("cancel_2d_chunks");
+        let pts = vec![
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 1.0, y: 1.0, z: 0.5 },
+        ];
+        let pcd = tmp.join("map.pcd");
+        write_binary_xyz_pcd_file(&pcd, &pts).unwrap();
+        let cancel = AtomicBool::new(true);
+
+        assert_eq!(
+            build_2d_artifacts_with_cancel(&tmp, &pts, Some(&cancel)).unwrap_err(),
+            "cancelled"
+        );
+        assert!(!tmp.join("occupancy.npz").exists());
+
+        assert_eq!(
+            prewarm_spatial_chunks_with_cancel(&pcd, &pts, Some(&cancel)).unwrap_err(),
+            "cancelled"
+        );
+        assert!(!tmp.join(".chunks").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Auxiliary staging skips map.before_clean.pcd/map.removed.pcd by default and keeps on opt-in.
+    #[test]
+    fn clean_backup_opt_in() {
+        let tmp = temp_root("clean_backup_opt");
+        let proc_dir = tmp.join("proc");
+        let src_dir = tmp.join("src");
+        let stage_off = tmp.join("stage_off");
+        let stage_on = tmp.join("stage_on");
+        for d in [&proc_dir, &src_dir, &stage_off, &stage_on] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(proc_dir.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
+        fs::write(proc_dir.join("map.before_clean.pcd"), b"RAW").unwrap();
+        fs::write(proc_dir.join("map.removed.pcd"), b"REM").unwrap();
+
+        copy_saved_aux_artifacts(&proc_dir, &src_dir, &stage_off, false, false).unwrap();
+        assert!(stage_off.join("poses.txt").is_file());
+        assert!(!stage_off.join("map.before_clean.pcd").exists());
+        assert!(!stage_off.join("map.removed.pcd").exists());
+
+        fs::write(proc_dir.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
+        copy_saved_aux_artifacts(&proc_dir, &src_dir, &stage_on, false, true).unwrap();
+        assert!(stage_on.join("map.before_clean.pcd").is_file());
+        assert!(stage_on.join("map.removed.pcd").is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Env boolean parser honors explicit truthy/falsy toggles and falls back to default.
+    #[test]
+    fn parse_save_env_bool_cases() {
+        assert!(!parse_env_bool(None, false));
+        assert!(parse_env_bool(None, true));
+        for truthy in ["1", "true", "TRUE", "yes", " on "] {
+            assert!(parse_env_bool(Some(truthy), false), "truthy={truthy}");
+        }
+        for falsy in ["0", "false", "FALSE", "no", " off "] {
+            assert!(!parse_env_bool(Some(falsy), true), "falsy={falsy}");
+        }
+        assert!(parse_env_bool(Some("invalid"), true));
+        assert!(!parse_env_bool(Some(""), false));
+
+        assert_eq!(
+            DynamicFilterPolicy::from_env_values(None, None),
+            DynamicFilterPolicy {
+                enabled: true,
+                required: true,
+            }
+        );
+        assert_eq!(
+            DynamicFilterPolicy::from_env_values(Some("1"), Some("0")),
+            DynamicFilterPolicy {
+                enabled: true,
+                required: false,
+            }
+        );
+        assert_eq!(
+            DynamicFilterPolicy::from_env_values(Some("0"), Some("1")),
+            DynamicFilterPolicy {
+                enabled: false,
+                required: true,
+            }
+        );
+        assert_eq!(
+            DynamicFilterPolicy::from_env_values(Some("bad"), Some("bad")),
+            DynamicFilterPolicy {
+                enabled: true,
+                required: true,
+            }
+        );
+    }
+
+    // Required dynamic filter failure on a scan bundle aborts before staging, surfaces the
+    // DUFO reason/message, marks the SaveCoordinator job FAILED, and leaves existing maps intact.
+    #[test]
+    fn required_dufo_fails_closed() {
+        let tmp = temp_root("dufo_req_fail");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let existing_dir = seed_existing_map(&store, "site_a");
+
+        let orig_pcd = fs::read(existing_dir.join("map.pcd")).unwrap();
+        let orig_epoch = fs::read_to_string(existing_dir.join(".content_epoch")).unwrap();
+        let orig_meta = fs::read_to_string(existing_dir.join("metadata.json")).unwrap();
+        let orig_nogo = fs::read_to_string(existing_dir.join("no_go.json")).unwrap();
+
+        let assert_preserved = || {
+            assert_eq!(fs::read(existing_dir.join("map.pcd")).unwrap(), orig_pcd);
+            assert_eq!(
+                fs::read_to_string(existing_dir.join(".content_epoch")).unwrap(),
+                orig_epoch
+            );
+            assert_eq!(
+                fs::read_to_string(existing_dir.join("metadata.json")).unwrap(),
+                orig_meta
+            );
+            assert_eq!(
+                fs::read_to_string(existing_dir.join("no_go.json")).unwrap(),
+                orig_nogo
+            );
+            assert_no_temp_dirs(store.root_dir());
+        };
+
+        // 1. Scan bundle missing scan_origin.txt triggers DUFO missing_sensor_origin failure.
+        let missing_origin_cap = tmp.join("cap_missing_origin");
+        fs::create_dir_all(missing_origin_cap.join("patches")).unwrap();
+        let patch0 = small_scene_patch(0.0, 0.0);
+        write_pcd_binary(&missing_origin_cap.join("map.pcd"), &patch0).unwrap();
+        write_pcd_binary(&missing_origin_cap.join("patches").join("0.pcd"), &patch0).unwrap();
+        fs::write(missing_origin_cap.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
+
+        let mut phases = Vec::new();
+        let err = commit_captured_map_with_cancel_and_semantics(
+            &store,
+            "site_a",
+            &missing_origin_cap,
+            &missing_origin_cap.join("map.pcd"),
+            "map",
+            false,
+            None,
+            None,
+            DynamicFilterPolicy {
+                enabled: true,
+                required: true,
+            },
+            |phase, _, _| phases.push(phase.to_owned()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("missing_sensor_origin") && err.contains("scan_origin.txt"),
+            "expected actionable DUFO reason & message, got: {err}"
+        );
+        assert!(
+            !phases.iter().any(|p| matches!(p.as_str(), "BUILD_ARTIFACTS" | "VERIFY" | "COMMIT")),
+            "must fail before staging/commit, saw phases: {phases:?}"
+        );
+        assert_preserved();
+
+        // 2. Scan bundle with valid scan_origin.txt but corrupt patch PCD also fails closed.
+        let corrupt_patch_cap = tmp.join("cap_corrupt_patch");
+        fs::create_dir_all(corrupt_patch_cap.join("patches")).unwrap();
+        write_pcd_binary(&corrupt_patch_cap.join("map.pcd"), &patch0).unwrap();
+        fs::write(corrupt_patch_cap.join("patches").join("0.pcd"), b"CORRUPT_PATCH").unwrap();
+        fs::write(corrupt_patch_cap.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
+        fs::write(
+            corrupt_patch_cap.join("scan_origin.txt"),
+            "lidar_origin_in_patch 0 0 0\n",
+        )
+        .unwrap();
+
+        let corrupt_err = commit_captured_map_with_cancel_and_semantics(
+            &store,
+            "site_a",
+            &corrupt_patch_cap,
+            &corrupt_patch_cap.join("map.pcd"),
+            "map",
+            false,
+            None,
+            None,
+            DynamicFilterPolicy {
+                enabled: true,
+                required: true,
+            },
+            |_, _, _| {},
+        )
+        .unwrap_err();
+        assert!(
+            corrupt_err.contains("required dynamic filter failed")
+                && corrupt_err.contains("exception"),
+            "unexpected corrupt-patch error: {corrupt_err}"
+        );
+        assert_preserved();
+
+        // 3. SaveCoordinator propagates the required-filter error as FAILED instead of SUCCEEDED.
+        let mut sc = SaveCoordinator::new(store.clone(), SaveCoordinatorConfig::default());
+        let saved: Value =
+            serde_json::from_str(&sc.save_map_json("req-dufo-req", "site_a", true)).unwrap();
+        let job_id = saved["status"]["job_id"].as_str().unwrap().to_owned();
+        let req = sc.drain_outbound_requests().pop().unwrap();
+        let cap_pcd = PathBuf::from(&req.output_path);
+        let cap_dir = cap_pcd.parent().unwrap();
+        fs::create_dir_all(cap_dir.join("patches")).unwrap();
+        write_pcd_binary(&cap_pcd, &patch0).unwrap();
+        write_pcd_binary(&cap_dir.join("patches").join("0.pcd"), &patch0).unwrap();
+        fs::write(cap_dir.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
+        let work = sc
+            .handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
+                request_id: req.request_id,
+                map_id: req.map_id,
+                product_session_id: req.product_session_id,
+                output_path: req.output_path,
+                success: true,
+                frame_id: "map".into(),
+                point_count: patch0.len() as u64,
+                ..Default::default()
+            })
+            .expect("commit work");
+        let commit_res = commit_captured_map_with_cancel_and_semantics(
+            &work.store,
+            &work.map_id,
+            &work.capture_dir,
+            &work.src_pcd,
+            &work.frame_id,
+            work.force_reoptimize,
+            Some(work.cancel.as_ref()),
+            work.terrain_semantics.as_ref(),
+            DynamicFilterPolicy {
+                enabled: true,
+                required: true,
+            },
+            |_, _, _| {},
+        );
+        assert!(sc.finish_commit_job(&job_id, commit_res).is_err());
+        let st: Value = serde_json::from_str(&sc.get_status_json(&job_id)).unwrap();
+        assert_eq!(st["status"]["state"], "FAILED");
+        assert_eq!(st["status"]["reason_code"], "save_commit_failed");
+        assert!(st["status"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("missing_sensor_origin"));
+        assert_preserved();
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Best-effort mode (required = false), disabled mode, and pure PCD captures without a scan
+    // bundle continue to commit cleanly.
+    #[test]
+    fn optional_dufo_and_pcd() {
+        let tmp = temp_root("dufo_fallback_pcd");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let patch0 = small_scene_patch(0.0, 0.0);
+
+        // 1. Failing scan bundle commits best-effort when dynamic_filter_required = false.
+        let bundle_cap = tmp.join("cap_bundle");
+        fs::create_dir_all(bundle_cap.join("patches")).unwrap();
+        write_pcd_binary(&bundle_cap.join("map.pcd"), &patch0).unwrap();
+        write_pcd_binary(&bundle_cap.join("patches").join("0.pcd"), &patch0).unwrap();
+        fs::write(bundle_cap.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
+
+        let fallback = commit_captured_map_with_cancel_and_semantics(
+            &store,
+            "fallback_site",
+            &bundle_cap,
+            &bundle_cap.join("map.pcd"),
+            "map",
+            false,
+            None,
+            None,
+            DynamicFilterPolicy {
+                enabled: true,
+                required: false,
+            },
+            |_, _, _| {},
+        )
+        .expect("best-effort fallback should commit");
+        assert_eq!(fallback.point_count, patch0.len() as u64);
+        assert_eq!(fallback.source_report["dynamic_filter"]["performed"], false);
+        assert_eq!(fallback.source_report["dynamic_filter"]["success"], false);
+        assert_eq!(
+            fallback.source_report["dynamic_filter"]["code"],
+            "dynamic_filter_failed"
+        );
+        let fallback_meta: Value = serde_json::from_str(
+            &fs::read_to_string(store.map_path("fallback_site").unwrap().join("metadata.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fallback_meta["dynamic_clean"]["applied"], false);
+
+        // 2. Pure PCD capture without patches/poses succeeds even when dynamic_filter_required = true.
+        let pcd_only_cap = tmp.join("cap_pcd_only");
+        fs::create_dir_all(&pcd_only_cap).unwrap();
+        let pure_pts = vec![
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 1.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 0.0, y: 1.0, z: 0.5 },
+        ];
+        write_binary_xyz_pcd_file(&pcd_only_cap.join("map.pcd"), &pure_pts).unwrap();
+
+        let pcd_summary = commit_captured_map_with_cancel_and_semantics(
+            &store,
+            "pcd_only_site",
+            &pcd_only_cap,
+            &pcd_only_cap.join("map.pcd"),
+            "map",
+            false,
+            None,
+            None,
+            DynamicFilterPolicy {
+                enabled: true,
+                required: true,
+            },
+            |_, _, _| {},
+        )
+        .expect("pure PCD capture without scan bundle should succeed");
+        assert_eq!(pcd_summary.point_count, pure_pts.len() as u64);
+        assert_eq!(pcd_summary.source_report["dynamic_filter"]["performed"], false);
+        assert_eq!(pcd_summary.source_report["dynamic_filter"]["success"], true);
+        assert_eq!(
+            pcd_summary.source_report["dynamic_filter"]["code"],
+            "no_patch_bundle"
+        );
+
+        // 3. Explicitly disabled dynamic_filter skips DUFO even when required = true.
+        let disabled = commit_captured_map_with_cancel_and_semantics(
+            &store,
+            "disabled_site",
+            &bundle_cap,
+            &bundle_cap.join("map.pcd"),
+            "map",
+            false,
+            None,
+            None,
+            DynamicFilterPolicy {
+                enabled: false,
+                required: true,
+            },
+            |_, _, _| {},
+        )
+        .expect("disabled dynamic_filter should commit");
+        assert_eq!(disabled.source_report["dynamic_filter"]["performed"], false);
+        assert_eq!(disabled.source_report["dynamic_filter"]["success"], true);
+        assert_eq!(disabled.source_report["dynamic_filter"]["code"], "disabled");
+        assert_no_temp_dirs(store.root_dir());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
@@ -53,33 +53,6 @@ fn file_stamp(path: &Path) -> Option<(u64, i64)> {
         Err(err) => -(err.duration().as_nanos().min(i64::MAX as u128) as i64),
     };
     Some((size, mtime_ns))
-}
-
-fn atomic_write_bytes(final_path: &Path, write_fn: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>) -> bool {
-    let mut tmp_os = final_path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
-    let tmp_path = PathBuf::from(tmp_os);
-    let ok = File::create(&tmp_path)
-        .and_then(|file| {
-            let mut writer = BufWriter::new(file);
-            write_fn(&mut writer)?;
-            writer.flush()
-        })
-        .is_ok();
-    if !ok {
-        let _ = fs::remove_file(&tmp_path);
-        return false;
-    }
-    if fs::rename(&tmp_path, final_path).is_ok() {
-        return true;
-    }
-    // Windows rename fails if destination already exists; retry after removing old tile.
-    let _ = fs::remove_file(final_path);
-    if fs::rename(&tmp_path, final_path).is_ok() {
-        return true;
-    }
-    let _ = fs::remove_file(&tmp_path);
-    false
 }
 
 /// Compute finite point count and axis-aligned bounds over packed `xyzi` points.
@@ -211,7 +184,7 @@ impl ChunkStore {
     }
 
     /// Warm-path manifest open. Returns `Ok(Some(meta))` when cached tiles match `pcd_path`,
-    /// `Ok(None)` when the caller must load `pcd_path` and call `build_from_points`, and
+    /// `Ok(None)` when the caller must rebuild `.chunks/` from `pcd_path`, and
     /// `Err("map_pcd_stat_failed")` when `pcd_path` cannot be stat'd.
     pub fn try_open_manifest(
         &mut self,
@@ -301,112 +274,6 @@ impl ChunkStore {
         };
         self.open = true;
         Ok(Some(self.metadata))
-    }
-
-    /// Cold-path partition and atomic write. Returns `Ok((meta, chunked))`:
-    /// `chunked == false` if the map is below `min_points_for_chunking` or the map directory
-    /// is read-only (caller keeps `direct_cloud` in memory).
-    pub fn build_from_points(
-        &mut self,
-        pcd_path: &Path,
-        points: &[LtSlamChunkPoint],
-        chunk_size_m: f32,
-        min_points_for_chunking: usize,
-    ) -> Result<(LtSlamMapMetadata, bool), &'static str> {
-        let clamped_size = chunk_size_m.clamp(5.0, 100.0);
-        self.chunks_dir = pcd_path
-            .parent()
-            .unwrap_or_else(|| Path::new(""))
-            .join(".chunks");
-        self.open = false;
-        self.tile_counts.clear();
-        self.clear_cache();
-
-        let meta = compute_cloud_bounds(points);
-        self.metadata = meta;
-        if meta.point_count == 0 {
-            return Err("map_pcd_empty");
-        }
-        if (meta.point_count as usize) < min_points_for_chunking {
-            return Ok((meta, false));
-        }
-
-        let Some((pcd_size, pcd_mtime_ns)) = file_stamp(pcd_path) else {
-            return Ok((meta, false));
-        };
-        if fs::create_dir_all(&self.chunks_dir).is_err() {
-            return Ok((meta, false));
-        }
-
-        let mut buckets: HashMap<(i32, i32), Vec<LtSlamChunkPoint>> = HashMap::new();
-        for &pt in points {
-            if !pt.x.is_finite() || !pt.y.is_finite() || !pt.z.is_finite() {
-                continue;
-            }
-            let key = (
-                tile_index(pt.x as f64, clamped_size),
-                tile_index(pt.y as f64, clamped_size),
-            );
-            buckets.entry(key).or_default().push(pt);
-        }
-        if buckets.is_empty() {
-            return Ok((meta, false));
-        }
-
-        let mut manifest_tiles: Vec<(i32, i32, u32)> = Vec::with_capacity(buckets.len());
-        let mut counts: HashMap<(i32, i32), u32> = HashMap::with_capacity(buckets.len());
-
-        for (&(cx, cy), pts) in &buckets {
-            let final_path = self.tile_path(cx, cy);
-            let wrote = atomic_write_bytes(&final_path, |writer| {
-                for pt in pts {
-                    writer.write_all(&pt.x.to_le_bytes())?;
-                    writer.write_all(&pt.y.to_le_bytes())?;
-                    writer.write_all(&pt.z.to_le_bytes())?;
-                    writer.write_all(&pt.intensity.to_le_bytes())?;
-                }
-                Ok(())
-            });
-            if !wrote {
-                return Ok((meta, false));
-            }
-            let count = pts.len() as u32;
-            counts.insert((cx, cy), count);
-            manifest_tiles.push((cx, cy, count));
-        }
-
-        let manifest_path = self.chunks_dir.join("manifest.bin");
-        let wrote_manifest = atomic_write_bytes(&manifest_path, |writer| {
-            writer.write_all(&MANIFEST_MAGIC)?;
-            writer.write_all(&MANIFEST_VERSION.to_le_bytes())?;
-            writer.write_all(&(manifest_tiles.len() as u32).to_le_bytes())?;
-            writer.write_all(&pcd_size.to_le_bytes())?;
-            writer.write_all(&pcd_mtime_ns.to_le_bytes())?;
-            writer.write_all(&meta.point_count.to_le_bytes())?;
-            writer.write_all(&clamped_size.to_le_bytes())?;
-            writer.write_all(&(meta.min_x as f32).to_le_bytes())?;
-            writer.write_all(&(meta.min_y as f32).to_le_bytes())?;
-            writer.write_all(&(meta.min_z as f32).to_le_bytes())?;
-            writer.write_all(&(meta.max_x as f32).to_le_bytes())?;
-            writer.write_all(&(meta.max_y as f32).to_le_bytes())?;
-            writer.write_all(&(meta.max_z as f32).to_le_bytes())?;
-            writer.write_all(&0u32.to_le_bytes())?;
-            for &(cx, cy, count) in &manifest_tiles {
-                writer.write_all(&cx.to_le_bytes())?;
-                writer.write_all(&cy.to_le_bytes())?;
-                writer.write_all(&count.to_le_bytes())?;
-                writer.write_all(&0u32.to_le_bytes())?;
-            }
-            Ok(())
-        });
-        if !wrote_manifest {
-            return Ok((meta, false));
-        }
-
-        self.tile_counts = counts;
-        self.chunk_size_m = clamped_size;
-        self.open = true;
-        Ok((meta, true))
     }
 
     fn load_tile_cached(&self, key: (i32, i32)) -> Option<Arc<Vec<LtSlamChunkPoint>>> {

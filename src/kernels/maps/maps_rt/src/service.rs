@@ -15,8 +15,8 @@ use lingtu_map_core_rs::edit::{
     LT_MAP_EDIT_VOXEL,
 };
 use lingtu_map_core_rs::no_go::{
-    parse_no_go_regions_json, serialize_no_go_regions_json, validate_no_go_polygon,
-    validate_no_go_region, NoGoRegion,
+    parse_no_go_regions_json_for_frame, serialize_no_go_regions_json_with_frame,
+    validate_no_go_polygon, validate_no_go_region, NoGoRegion,
 };
 use lingtu_map_core_rs::pcd::{
     filter_pcd_points, load_pcd_file, load_pcd_sampled_file, read_pcd_declared_point_count,
@@ -32,7 +32,8 @@ use lingtu_map_core_rs::surface::{
 use serde_json::{json, Map, Value};
 
 use crate::save_coord::{
-    build_2d_artifacts, prewarm_spatial_chunks, write_map_pcd_with_preview, SaveCoordinator,
+    build_2d_artifacts, prewarm_spatial_chunks, write_map_pcd_with_preview,
+    write_map_pcd_with_preview_atomic, SaveCoordinator,
 };
 use crate::store::{
     atomic_commit_dir, copy_preserved_annotations, create_staging_dir, verify_staged_map_artifacts,
@@ -58,6 +59,7 @@ const STALE_DERIVED_FILES: &[&str] = &[
     "traversability.npz",
     "semantic_map.bin",
     "terrain_semantics.bin",
+    "bbs3d.cache.bin",
 ];
 
 fn store_err_reason<'a>(err: &str, fallback: &'a str) -> &'a str {
@@ -269,13 +271,31 @@ fn check_value(check: &ArtifactCheck) -> Value {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct SurfaceMapCacheKey {
+    map_id: String,
+    pcd_len: u64,
+    pcd_mtime_ns: i128,
+    content_epoch: i64,
+    headroom_bits: u64,
+    radius_bits: u64,
+    max_hole_bits: u64,
+    max_slope_bits: u64,
+}
+
+const SURFACE_MAP_CACHE_CAP: usize = 4;
+
 pub struct MapsService {
     store: MapStore,
+    surface_cache: std::sync::Mutex<Vec<(SurfaceMapCacheKey, String)>>,
 }
 
 impl MapsService {
     pub fn new(store: MapStore) -> Self {
-        Self { store }
+        Self {
+            store,
+            surface_cache: std::sync::Mutex::new(Vec::new()),
+        }
     }
 
     pub fn store(&self) -> &MapStore {
@@ -458,7 +478,7 @@ impl MapsService {
                 "map_not_found",
             );
         };
-        let ready = self.store.check_map_activation(&id, false).ok;
+        let ready = self.store.check_map_activation_unlocked(&id, false).ok;
         let caps = capabilities_list(&record);
         let health = health_value(&record, ready);
         let Some(art) = find_record_artifact(&record, cap) else {
@@ -505,10 +525,6 @@ impl MapsService {
         let mut maps = Vec::with_capacity(ids.len());
 
         for id in ids {
-            let Some(_lock) = MapLock::try_acquire(self.store.root_dir(), &id, "list-maps-snapshot")
-            else {
-                return failure_json("list", "map state changed while reading", "map_snapshot_busy");
-            };
             let Some(record) = self.store.get_map_record(&id) else {
                 continue;
             };
@@ -646,7 +662,7 @@ impl MapsService {
         let Some(record) = self.store.get_map_record(&id) else {
             return failure_json("get_record", &format!("map not found: {id}"), "map_not_found");
         };
-        let ready = self.store.check_map_activation(&id, false).ok;
+        let ready = self.store.check_map_activation_unlocked(&id, false).ok;
         json!({
             "action": "get_record",
             "success": true,
@@ -679,7 +695,7 @@ impl MapsService {
                 Value::Null
             }
         };
-        let ready = self.store.check_map_activation(&active, false).ok;
+        let ready = self.store.check_map_activation_unlocked(&active, false).ok;
         json!({
             "action": "get_active",
             "success": true,
@@ -714,7 +730,7 @@ impl MapsService {
                 "map_not_found",
             );
         };
-        let ready = self.store.check_map_activation(&resolved, false).ok;
+        let ready = self.store.check_map_activation_unlocked(&resolved, false).ok;
         json!({
             "action": "get_health",
             "success": true,
@@ -791,13 +807,6 @@ impl MapsService {
         let id = match MapStore::normalize_map_id(&resolved) {
             Ok(id) => id,
             Err(e) => return failure_json("get_map_points", &e, "invalid_map_name"),
-        };
-        let Some(_lock) = MapLock::try_acquire(self.store.root_dir(), &id, "get-map-points") else {
-            return failure_json(
-                "get_map_points",
-                &format!("map write in progress: {id}"),
-                "map_write_in_progress",
-            );
         };
         let Some(record) = self.store.get_map_record(&id) else {
             return failure_json(
@@ -901,6 +910,32 @@ impl MapsService {
             return failure_json("get_surface_map", &format!("map not found: {id}"), "map_not_found");
         };
         let pcd_path = dir.join("map.pcd");
+        let pcd_meta = fs::metadata(&pcd_path).ok();
+        let cache_key = pcd_meta.map(|m| {
+            let mtime_ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i128)
+                .unwrap_or(0);
+            SurfaceMapCacheKey {
+                map_id: id.clone(),
+                pcd_len: m.len(),
+                pcd_mtime_ns: mtime_ns,
+                content_epoch: rec.content_epoch,
+                headroom_bits: headroom_m.to_bits(),
+                radius_bits: radius_m.to_bits(),
+                max_hole_bits: max_hole_area_m2.to_bits(),
+                max_slope_bits: max_slope.to_bits(),
+            }
+        });
+        if let Some(ref key) = cache_key {
+            if let Ok(guard) = self.surface_cache.lock() {
+                if let Some((_, cached)) = guard.iter().find(|(k, _)| k == key) {
+                    return cached.clone();
+                }
+            }
+        }
         let pts = match load_pcd_file(&pcd_path) {
             Ok(p) => p,
             Err(e) => return failure_json("get_surface_map", &e.message, "map_pcd_unreadable"),
@@ -930,7 +965,18 @@ impl MapsService {
             rec.frame_id.as_str()
         };
         match idx.preview_json(&id, "pcd", frame, &preview_opts) {
-            Ok(j) => j,
+            Ok(j) => {
+                if let Some(key) = cache_key {
+                    if let Ok(mut guard) = self.surface_cache.lock() {
+                        guard.retain(|(k, _)| k != &key);
+                        if guard.len() >= SURFACE_MAP_CACHE_CAP {
+                            guard.remove(0);
+                        }
+                        guard.push((key, j.clone()));
+                    }
+                }
+                j
+            }
             Err(e) => failure_json("get_surface_map", &e.message, "surface_preview_failed"),
         }
     }
@@ -940,24 +986,18 @@ impl MapsService {
             Ok(v) => v,
             Err(e) => return failure_json("get_no_go_regions", &e, "map_not_found"),
         };
-        let Some(_lock) = MapLock::try_acquire(self.store.root_dir(), &id, "get-no-go") else {
-            return failure_json(
-                "get_no_go_regions",
-                &format!("map write in progress: {id}"),
-                "map_write_in_progress",
-            );
-        };
         let Some(rec) = self.store.get_map_record(&id) else {
             return failure_json("get_no_go_regions", &format!("map not found: {id}"), "map_not_found");
         };
-        let path = dir.join(NO_GO_FILENAME);
-        let regions = fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| parse_no_go_regions_json(&t).ok())
-            .unwrap_or_default();
-        let doc: Value = serde_json::from_str(&serialize_no_go_regions_json(&regions))
-            .unwrap_or_else(|_| json!({"regions": []}));
         let frame_id = if rec.frame_id.is_empty() { "map" } else { rec.frame_id.as_str() };
+        let path = dir.join(NO_GO_FILENAME);
+        let regions = match read_no_go_regions(&path, frame_id) {
+            Ok(r) => r,
+            Err((code, msg)) => return failure_json("get_no_go_regions", &msg, code),
+        };
+        let serialized = serialize_no_go_regions_json_with_frame(&regions, frame_id);
+        let doc: Value =
+            serde_json::from_str(&serialized).unwrap_or_else(|_| json!({"regions": []}));
         json!({
             "action": "get_no_go_regions",
             "success": true,
@@ -970,16 +1010,83 @@ impl MapsService {
         .to_string()
     }
 
+    fn mutate_no_go_regions(
+        &self,
+        action: &str,
+        lock_tag: &str,
+        map_id: &str,
+        expected_content_epoch: u64,
+        epoch_mismatch_msg: &str,
+        mutate: impl FnOnce(&mut Vec<NoGoRegion>) -> Result<Option<(&'static str, Value)>, (&'static str, &'static str)>,
+    ) -> String {
+        let (id, dir) = match self.resolve_map_dir(map_id) {
+            Ok(v) => v,
+            Err(e) => return failure_json(action, &e, "map_not_found"),
+        };
+        let Some(_lock) = MapLock::try_acquire(self.store.root_dir(), &id, lock_tag) else {
+            return failure_json(
+                action,
+                &format!("map write in progress: {id}"),
+                "map_write_in_progress",
+            );
+        };
+        let Some(rec) = self.store.get_map_record(&id) else {
+            return failure_json(action, &format!("map not found: {id}"), "map_not_found");
+        };
+        if expected_content_epoch > 0 && expected_content_epoch != rec.content_epoch as u64 {
+            return json!({
+                "action": action,
+                "success": false,
+                "message": epoch_mismatch_msg,
+                "reason_code": "source_epoch_mismatch",
+                "content_epoch": rec.content_epoch,
+            })
+            .to_string();
+        }
+        let frame_id = if rec.frame_id.is_empty() { "map" } else { rec.frame_id.as_str() };
+        let path = dir.join(NO_GO_FILENAME);
+        let mut regions = match read_no_go_regions(&path, frame_id) {
+            Ok(r) => r,
+            Err((code, msg)) => return failure_json(action, &msg, code),
+        };
+        let extra = match mutate(&mut regions) {
+            Ok(v) => v,
+            Err((code, msg)) => return failure_json(action, msg, code),
+        };
+        let epoch = match self.store.allocate_content_epoch() {
+            Ok(ep) => ep,
+            Err(e) => return failure_json(action, &e, "io_error"),
+        };
+        let serialized = serialize_no_go_regions_json_with_frame(&regions, frame_id);
+        if let Err(e) = write_text_atomic(&path, &serialized) {
+            return failure_json(action, &e, "io_error");
+        }
+        if let Err(e) = write_text_atomic(&dir.join(".content_epoch"), &format!("{epoch}\n")) {
+            return failure_json(action, &e, "io_error");
+        }
+        let doc: Value = serde_json::from_str(&serialized).unwrap_or_else(|_| json!({"regions": []}));
+        let mut resp = json!({
+            "action": action,
+            "success": true,
+            "schema": "lingtu.no_go.v1",
+            "map_id": id,
+            "frame_id": frame_id,
+            "content_epoch": epoch,
+            "regions": doc["regions"],
+        });
+        if let Some((extra_key, extra_val)) = extra {
+            resp[extra_key] = extra_val;
+            resp["message"] = json!("deleted");
+        }
+        resp.to_string()
+    }
+
     pub fn set_no_go_region_json(
         &self,
         map_id: &str,
         region: NoGoRegion,
         expected_content_epoch: u64,
     ) -> String {
-        let (id, dir) = match self.resolve_map_dir(map_id) {
-            Ok(v) => v,
-            Err(e) => return failure_json("set_no_go_region", &e, "map_not_found"),
-        };
         if let Err(e) = validate_no_go_region(
             &region.id,
             &region.label,
@@ -991,56 +1098,18 @@ impl MapsService {
         {
             return failure_json("set_no_go_region", &e.message, "invalid_request");
         }
-        let Some(_lock) = MapLock::try_acquire(self.store.root_dir(), &id, "set-no-go") else {
-            return failure_json(
-                "set_no_go_region",
-                &format!("map write in progress: {id}"),
-                "map_write_in_progress",
-            );
-        };
-        let Some(rec) = self.store.get_map_record(&id) else {
-            return failure_json("set_no_go_region", &format!("map not found: {id}"), "map_not_found");
-        };
-        if expected_content_epoch > 0 && expected_content_epoch != rec.content_epoch as u64 {
-            return json!({
-                "action": "set_no_go_region",
-                "success": false,
-                "message": "map content epoch mismatch; reload before saving",
-                "reason_code": "source_epoch_mismatch",
-                "content_epoch": rec.content_epoch,
-            })
-            .to_string();
-        }
-        let path = dir.join(NO_GO_FILENAME);
-        let mut regions = fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| parse_no_go_regions_json(&t).ok())
-            .unwrap_or_default();
-        regions.retain(|r| r.id != region.id);
-        regions.push(region);
-        let serialized = serialize_no_go_regions_json(&regions);
-        if let Err(e) = write_text_atomic(&path, &serialized) {
-            return failure_json("set_no_go_region", &e, "io_error");
-        }
-        let epoch = match self.store.allocate_content_epoch() {
-            Ok(ep) => ep,
-            Err(e) => return failure_json("set_no_go_region", &e, "io_error"),
-        };
-        if let Err(e) = write_text_atomic(&dir.join(".content_epoch"), &format!("{epoch}\n")) {
-            return failure_json("set_no_go_region", &e, "io_error");
-        }
-        let doc: Value = serde_json::from_str(&serialized).unwrap_or_else(|_| json!({"regions": []}));
-        let frame_id = if rec.frame_id.is_empty() { "map" } else { rec.frame_id.as_str() };
-        json!({
-            "action": "set_no_go_region",
-            "success": true,
-            "schema": "lingtu.no_go.v1",
-            "map_id": id,
-            "frame_id": frame_id,
-            "content_epoch": epoch,
-            "regions": doc["regions"],
-        })
-        .to_string()
+        self.mutate_no_go_regions(
+            "set_no_go_region",
+            "set-no-go",
+            map_id,
+            expected_content_epoch,
+            "map content epoch mismatch; reload before saving",
+            move |regions| {
+                regions.retain(|r| r.id != region.id);
+                regions.push(region);
+                Ok(None)
+            },
+        )
     }
 
     pub fn delete_no_go_region_json(
@@ -1049,70 +1118,21 @@ impl MapsService {
         region_id: &str,
         expected_content_epoch: u64,
     ) -> String {
-        let (id, dir) = match self.resolve_map_dir(map_id) {
-            Ok(v) => v,
-            Err(e) => return failure_json("delete_no_go_region", &e, "map_not_found"),
-        };
-        let Some(_lock) = MapLock::try_acquire(self.store.root_dir(), &id, "delete-no-go") else {
-            return failure_json(
-                "delete_no_go_region",
-                &format!("map write in progress: {id}"),
-                "map_write_in_progress",
-            );
-        };
-        let Some(rec) = self.store.get_map_record(&id) else {
-            return failure_json(
-                "delete_no_go_region",
-                &format!("map not found: {id}"),
-                "map_not_found",
-            );
-        };
-        if expected_content_epoch > 0 && expected_content_epoch != rec.content_epoch as u64 {
-            return json!({
-                "action": "delete_no_go_region",
-                "success": false,
-                "message": "map content epoch mismatch; reload before deleting",
-                "reason_code": "source_epoch_mismatch",
-                "content_epoch": rec.content_epoch,
-            })
-            .to_string();
-        }
-        let path = dir.join(NO_GO_FILENAME);
-        let mut regions = fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| parse_no_go_regions_json(&t).ok())
-            .unwrap_or_default();
-        let before = regions.len();
-        regions.retain(|r| r.id != region_id);
-        let removed = regions.len() < before;
-        if !removed {
-            return failure_json("delete_no_go_region", "region not found", "region_not_found");
-        }
-        let serialized = serialize_no_go_regions_json(&regions);
-        if let Err(e) = write_text_atomic(&path, &serialized) {
-            return failure_json("delete_no_go_region", &e, "io_error");
-        }
-        let epoch = match self.store.allocate_content_epoch() {
-            Ok(ep) => ep,
-            Err(e) => return failure_json("delete_no_go_region", &e, "io_error"),
-        };
-        if let Err(e) = write_text_atomic(&dir.join(".content_epoch"), &format!("{epoch}\n")) {
-            return failure_json("delete_no_go_region", &e, "io_error");
-        }
-        let doc: Value = serde_json::from_str(&serialized).unwrap_or_else(|_| json!({"regions": []}));
-        let frame_id = if rec.frame_id.is_empty() { "map" } else { rec.frame_id.as_str() };
-        json!({
-            "action": "delete_no_go_region",
-            "success": true,
-            "schema": "lingtu.no_go.v1",
-            "map_id": id,
-            "frame_id": frame_id,
-            "content_epoch": epoch,
-            "region_id": region_id,
-            "regions": doc["regions"],
-            "message": "deleted",
-        })
-        .to_string()
+        self.mutate_no_go_regions(
+            "delete_no_go_region",
+            "delete-no-go",
+            map_id,
+            expected_content_epoch,
+            "map content epoch mismatch; reload before deleting",
+            |regions| {
+                let before = regions.len();
+                regions.retain(|r| r.id != region_id);
+                if regions.len() == before {
+                    return Err(("region_not_found", "region not found"));
+                }
+                Ok(Some(("region_id", json!(region_id))))
+            },
+        )
     }
 
     pub fn import_pcd_json(
@@ -1184,13 +1204,6 @@ impl MapsService {
                 "empty_after_filter",
             );
         }
-        if self.store.active_map_id() == id {
-            return failure_json(
-                "import_pcd",
-                &format!("active map conflict: {id}"),
-                "active_map_conflict",
-            );
-        }
         let Some(_lock) = MapLock::try_acquire(self.store.root_dir(), &id, "import-pcd") else {
             return failure_json(
                 "import_pcd",
@@ -1198,12 +1211,8 @@ impl MapsService {
                 "build_in_progress",
             );
         };
-        if self.store.active_map_id() == id {
-            return failure_json(
-                "import_pcd",
-                &format!("active map conflict: {id}"),
-                "active_map_conflict",
-            );
+        if let Err(resp) = self.ensure_not_active("import_pcd", &id) {
+            return resp;
         }
         let map_dir = match self.store.map_path(&id) {
             Ok(d) => d,
@@ -1305,12 +1314,12 @@ impl MapsService {
             Ok(v) => v,
             Err(e) => return failure_json("crop_pcd", &e, "map_not_found"),
         };
-        if self.store.active_map_id() == id {
-            return failure_json("crop_pcd", &format!("active map conflict: {id}"), "active_map_conflict");
-        }
         let Some(_lock) = MapLock::try_acquire(self.store.root_dir(), &id, "crop-pcd") else {
             return failure_json("crop_pcd", &format!("map write in progress: {id}"), "build_in_progress");
         };
+        if let Err(resp) = self.ensure_not_active("crop_pcd", &id) {
+            return resp;
+        }
         let pcd_path = dir.join("map.pcd");
         let pts = match load_pcd_file(&pcd_path) {
             Ok(p) => p,
@@ -1328,19 +1337,16 @@ impl MapsService {
         if filtered.is_empty() {
             return failure_json("crop_pcd", "crop would remove all map points", "empty_after_crop");
         }
-        if let Err(e) = write_map_pcd_with_preview(&dir, &filtered) {
+        let epoch = match self.store.allocate_content_epoch() {
+            Ok(ep) => ep,
+            Err(e) => return failure_json("crop_pcd", &e, "io_error"),
+        };
+        if let Err(e) = write_map_pcd_with_preview_atomic(&dir, &filtered) {
             return failure_json("crop_pcd", &e, "io_error");
         }
         let _ = prewarm_spatial_chunks(&pcd_path, &filtered);
         for stale in STALE_DERIVED_FILES {
             let _ = fs::remove_file(dir.join(stale));
-        }
-        let epoch = match self.store.allocate_content_epoch() {
-            Ok(ep) => ep,
-            Err(e) => return failure_json("crop_pcd", &e, "io_error"),
-        };
-        if let Err(e) = write_text_atomic(&dir.join(".content_epoch"), &format!("{epoch}\n")) {
-            return failure_json("crop_pcd", &e, "io_error");
         }
         let prev_meta = fs::read_to_string(dir.join("metadata.json"))
             .ok()
@@ -1384,7 +1390,12 @@ impl MapsService {
                 }
             },
         });
-        let _ = write_text_atomic(&dir.join("metadata.json"), &format!("{meta}\n"));
+        if let Err(e) = write_text_atomic(&dir.join("metadata.json"), &format!("{meta}\n")) {
+            return failure_json("crop_pcd", &e, "io_error");
+        }
+        if let Err(e) = write_text_atomic(&dir.join(".content_epoch"), &format!("{epoch}\n")) {
+            return failure_json("crop_pcd", &e, "io_error");
+        }
         let activation = self.store.check_map_activation_unlocked(&id, false);
         let removed_points = pts.len().saturating_sub(filtered.len());
         json!({
@@ -1413,8 +1424,19 @@ impl MapsService {
             Ok(v) => v,
             Err(e) => return failure_json(action, &e, "map_not_found"),
         };
-        let Some(_src_lock) = MapLock::try_acquire(self.store.root_dir(), &id, action) else {
-            return failure_json(action, &format!("map write in progress: {id}"), "build_in_progress");
+        let _src_lock = if new_map_id.is_some() {
+            match MapLock::try_acquire(self.store.root_dir(), &id, action) {
+                Some(l) => Some(l),
+                None => {
+                    return failure_json(
+                        action,
+                        &format!("map write in progress: {id}"),
+                        "build_in_progress",
+                    )
+                }
+            }
+        } else {
+            None
         };
         let Some(src_rec) = self.store.get_map_record(&id) else {
             return failure_json(action, &format!("map not found: {id}"), "map_not_found");
@@ -1499,7 +1521,13 @@ impl MapsService {
                 return failure_json(action, &e, "io_error");
             }
             let _ = prewarm_spatial_chunks(&staging_dir.join("map.pcd"), &out_pts);
-            let _ = build_2d_artifacts(&staging_dir, &out_pts);
+            if let Err(e) = build_2d_artifacts(&staging_dir, &out_pts) {
+                return failure_json(
+                    action,
+                    &format!("failed to build 2D artifacts: {e}"),
+                    "build_failed",
+                );
+            }
             let src_nogo = dir.join(NO_GO_FILENAME);
             if src_nogo.is_file() {
                 if let Err(e) = fs::copy(&src_nogo, staging_dir.join(NO_GO_FILENAME)) {
@@ -1611,20 +1639,27 @@ impl MapsService {
             Ok(v) => v,
             Err(e) => return failure_json(action, &e, "map_not_found"),
         };
-        if self.store.active_map_id() == id {
-            return failure_json(action, &format!("active map conflict: {id}"), "active_map_conflict");
-        }
         let Some(_lock) = MapLock::try_acquire(self.store.root_dir(), &id, action) else {
             return failure_json(action, &format!("map write in progress: {id}"), "build_in_progress");
         };
+        if let Err(resp) = self.ensure_not_active(action, &id) {
+            return resp;
+        }
         let pts = match load_pcd_file(&dir.join("map.pcd")) {
             Ok(p) => p,
             Err(e) => return failure_json(action, &e.message, "map_pcd_unreadable"),
         };
+        let epoch = match self.store.allocate_content_epoch() {
+            Ok(ep) => ep,
+            Err(e) => return failure_json(action, &e, "io_error"),
+        };
         match build_2d_artifacts(&dir, &pts) {
             Ok(meta) => {
-                let epoch = self.store.allocate_content_epoch().unwrap_or(1);
-                let _ = write_text_atomic(&dir.join(".content_epoch"), &format!("{epoch}\n"));
+                if let Err(e) =
+                    write_text_atomic(&dir.join(".content_epoch"), &format!("{epoch}\n"))
+                {
+                    return failure_json(action, &e, "io_error");
+                }
                 json!({
                     "action": action,
                     "success": true,
@@ -1647,13 +1682,6 @@ impl MapsService {
             Ok(v) => v,
             Err(e) => return failure_json("build_octomap", &e, "map_not_found"),
         };
-        if self.store.active_map_id() == id {
-            return failure_json(
-                "build_octomap",
-                &format!("active map conflict: {id}"),
-                "active_map_conflict",
-            );
-        }
         let Some(_lock) = MapLock::try_acquire(self.store.root_dir(), &id, "build-octomap") else {
             return failure_json(
                 "build_octomap",
@@ -1661,6 +1689,9 @@ impl MapsService {
                 "build_in_progress",
             );
         };
+        if let Err(resp) = self.ensure_not_active("build_octomap", &id) {
+            return resp;
+        }
         let pcd_path = dir.join("map.pcd");
         if !pcd_path.is_file() {
             return failure_json(
@@ -1714,11 +1745,11 @@ impl MapsService {
         let mapping_source =
             opt_str("octomap_mapping_source", "mapping_source", "lingtu_maps_pipeline");
 
-        let _ = prewarm_spatial_chunks(&pcd_path, &pts);
         let epoch = match self.store.allocate_content_epoch() {
             Ok(ep) => ep,
             Err(e) => return failure_json("build_octomap", &e, "io_error"),
         };
+        let _ = prewarm_spatial_chunks(&pcd_path, &pts);
         if let Err(e) = write_text_atomic(&dir.join(".content_epoch"), &format!("{epoch}\n")) {
             return failure_json("build_octomap", &e, "io_error");
         }
@@ -1906,6 +1937,18 @@ impl MapsService {
         )
     }
 
+    fn ensure_not_active(&self, action: &str, id: &str) -> Result<(), String> {
+        match self.store.read_active_map_id_strict() {
+            Ok(active) if active == id => Err(failure_json(
+                action,
+                &format!("active map conflict: {id}"),
+                "active_map_conflict",
+            )),
+            Ok(_) => Ok(()),
+            Err(err) => Err(failure_json(action, &err, "active_map_state_invalid")),
+        }
+    }
+
     fn resolve_map_dir(&self, map_id: &str) -> Result<(String, std::path::PathBuf), String> {
         let resolved = if map_id.is_empty() {
             self.store.active_map_id()
@@ -1923,25 +1966,23 @@ impl MapsService {
         Ok((id, dir))
     }
 
-    pub fn list_poi_json(&self, map_id: &str) -> String {
+    fn resolve_poi_map_id(&self, action: &str, map_id: &str) -> Result<String, String> {
         let resolved = if map_id.is_empty() {
             self.store.active_map_id()
         } else {
             map_id.to_owned()
         };
         if resolved.is_empty() {
-            return failure_json("poi_list", "missing map name", "missing_map_name");
+            return Err(failure_json(action, "missing map name", "missing_map_name"));
         }
-        let id = match MapStore::normalize_map_id(&resolved) {
+        MapStore::normalize_map_id(&resolved)
+            .map_err(|e| failure_json(action, &e, "invalid_map_name"))
+    }
+
+    pub fn list_poi_json(&self, map_id: &str) -> String {
+        let id = match self.resolve_poi_map_id("poi_list", map_id) {
             Ok(id) => id,
-            Err(e) => return failure_json("poi_list", &e, "invalid_map_name"),
-        };
-        let Some(_lock) = MapLock::try_acquire(self.store.root_dir(), &id, "poi-list") else {
-            return failure_json(
-                "poi_list",
-                &format!("map write in progress: {id}"),
-                "map_write_in_progress",
-            );
+            Err(resp) => return resp,
         };
         let Some(rec) = self.store.get_map_record(&id) else {
             return failure_json("poi_list", &format!("map not found: {id}"), "map_not_found");
@@ -1997,14 +2038,10 @@ impl MapsService {
         frame_id: &str,
         tags_json: &str,
     ) -> String {
-        let resolved = if map_id.is_empty() {
-            self.store.active_map_id()
-        } else {
-            map_id.to_owned()
+        let id = match self.resolve_poi_map_id("poi_set", map_id) {
+            Ok(id) => id,
+            Err(resp) => return resp,
         };
-        if resolved.is_empty() {
-            return failure_json("poi_set", "missing map name", "missing_map_name");
-        }
         if name.is_empty()
             || !safe_tsv_field(name)
             || !safe_tsv_field(frame_id)
@@ -2035,10 +2072,6 @@ impl MapsService {
         if !safe_tsv_field(&normalized_tags) {
             return failure_json("poi_set", "invalid POI tags", "invalid_poi");
         }
-        let id = match MapStore::normalize_map_id(&resolved) {
-            Ok(id) => id,
-            Err(e) => return failure_json("poi_set", &e, "invalid_map_name"),
-        };
         let Some(_lock) = MapLock::try_acquire(self.store.root_dir(), &id, "poi-set") else {
             return failure_json(
                 "poi_set",
@@ -2097,21 +2130,13 @@ impl MapsService {
     }
 
     pub fn delete_poi_json(&self, map_id: &str, name: &str) -> String {
-        let resolved = if map_id.is_empty() {
-            self.store.active_map_id()
-        } else {
-            map_id.to_owned()
+        let id = match self.resolve_poi_map_id("poi_delete", map_id) {
+            Ok(id) => id,
+            Err(resp) => return resp,
         };
-        if resolved.is_empty() {
-            return failure_json("poi_delete", "missing map name", "missing_map_name");
-        }
         if name.is_empty() || !safe_tsv_field(name) {
             return failure_json("poi_delete", "invalid POI field", "invalid_poi");
         }
-        let id = match MapStore::normalize_map_id(&resolved) {
-            Ok(id) => id,
-            Err(e) => return failure_json("poi_delete", &e, "invalid_map_name"),
-        };
         let Some(_lock) = MapLock::try_acquire(self.store.root_dir(), &id, "poi-delete") else {
             return failure_json(
                 "poi_delete",
@@ -2156,9 +2181,6 @@ impl MapsService {
         let id = match MapStore::normalize_map_id(map_id) {
             Ok(id) => id,
             Err(e) => return failure_json("list_stairs", &e, "invalid_map_name"),
-        };
-        let Some(_lock) = MapLock::try_acquire(self.store.root_dir(), &id, "stairs-list") else {
-            return failure_json("list_stairs", "map write in progress", "map_write_in_progress");
         };
         let Some(rec) = self.store.get_map_record(&id) else {
             return failure_json("list_stairs", "map not found", "map_not_found");
@@ -2322,6 +2344,19 @@ impl MapsService {
         }
         resp
     }
+}
+
+fn read_no_go_regions(
+    path: &Path,
+    expected_frame_id: &str,
+) -> Result<Vec<NoGoRegion>, (&'static str, String)> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(("io_error", format!("failed to read {NO_GO_FILENAME}: {e}"))),
+    };
+    parse_no_go_regions_json_for_frame(&text, expected_frame_id)
+        .map_err(|e| ("corrupt_no_go", e.message))
 }
 
 fn safe_tsv_field(value: &str) -> bool {
@@ -2609,6 +2644,24 @@ impl SaveCoordAccess<'_> {
             }
         }
     }
+
+    fn dispatch_sync_or_async(
+        &mut self,
+        sync_fn: impl FnOnce(&mut SaveCoordinator) -> String,
+        async_fn: impl FnOnce(&mut SaveCoordinator) -> (String, Option<crate::save_coord::SaveCommitWork>),
+    ) -> String {
+        match self {
+            Self::Direct(c) => sync_fn(c),
+            Self::Shared(mu) => {
+                let mut c = mu.lock().unwrap_or_else(|e| e.into_inner());
+                let (reply, work) = async_fn(&mut c);
+                if let Some(w) = work {
+                    c.enqueue_commit_work(w);
+                }
+                reply
+            }
+        }
+    }
 }
 
 pub fn dispatch_query_json(
@@ -2669,18 +2722,33 @@ fn dispatch_query_inner(
         }
     };
 
+    let need_str = |key: &str| -> Result<&str, (String, String)> {
+        req_str(obj, key).map_err(|e| ("invalid_request".into(), e))
+    };
+    let need_f64 = |key: &str| -> Result<f64, (String, String)> {
+        req_f64(obj, key).map_err(|e| ("invalid_request".into(), e))
+    };
+    let no_sc = || ("internal_error".into(), "SaveMap coordinator is unavailable".into());
+    let record_reply = |act: &str, ok_msg: &str, fail_code: &str, res: Result<MapRecord, String>| match res {
+        Ok(rec) => json!({
+            "action": act,
+            "success": true,
+            "message": ok_msg,
+            "record": record_value(&rec, false),
+        })
+        .to_string(),
+        Err(e) => failure_json(act, &e, store_err_reason(&e, fail_code)),
+    };
+
     let result: Result<String, (String, String)> = (|| match action {
         "ping" => Ok(ping_json()),
         "list_maps" => Ok(service.list_maps_json()),
         "get_map_types" => Ok(service.get_map_types_json()),
-        "get_record" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(service.get_record_json(map_id))
-        }
+        "get_record" => Ok(service.get_record_json(need_str("map_id")?)),
         "get_active_map" => Ok(service.get_active_map_json()),
         "get_health" => Ok(service.get_health_json(req_str_or(obj, "map_id", ""))),
         "validate_artifacts" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
+            let map_id = need_str("map_id")?;
             let opts = ValidationOptions {
                 require_octomap: req_bool_or(obj, "require_octomap", false),
                 require_occupancy: req_bool_or(obj, "require_occupancy", false),
@@ -2692,194 +2760,101 @@ fn dispatch_query_inner(
             };
             Ok(service.validate_artifacts_json(map_id, &opts))
         }
-        "get_bundle" => {
-            let capability = req_str(obj, "capability").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(service.get_bundle_json(req_str_or(obj, "map_id", ""), capability))
-        }
+        "get_bundle" => Ok(service.get_bundle_json(req_str_or(obj, "map_id", ""), need_str("capability")?)),
         "get_map_points" => Ok(service.get_map_points_json(
             req_str_or(obj, "map_id", ""),
             req_u64_or(obj, "max_points", 0),
         )),
-        "get_surface_map" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(service.get_surface_map_json(
-                map_id,
-                req_f64_or(obj, "headroom_m", 0.6),
-                req_f64_or(obj, "radius_m", 0.2),
-                req_f64_or(obj, "max_hole_area_m2", 0.25),
-                req_f64_or(obj, "max_slope", 0.6),
-            ))
-        }
+        "get_surface_map" => Ok(service.get_surface_map_json(
+            need_str("map_id")?,
+            req_f64_or(obj, "headroom_m", 0.6),
+            req_f64_or(obj, "radius_m", 0.2),
+            req_f64_or(obj, "max_hole_area_m2", 0.25),
+            req_f64_or(obj, "max_slope", 0.6),
+        )),
         "save_map" => {
-            let Some(sc) = save_coord.as_mut() else {
-                return Err(("internal_error".into(), "SaveMap coordinator is unavailable".into()));
-            };
-            let request_id = req_str(obj, "request_id").map_err(|e| ("invalid_request".into(), e))?;
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            let auto_process = req_bool_or(obj, "auto_process", true);
-            Ok(sc.with_mut(|c| c.save_map_json(request_id, map_id, auto_process)))
+            let sc = save_coord.as_mut().ok_or_else(no_sc)?;
+            let (request_id, map_id) = (need_str("request_id")?, need_str("map_id")?);
+            Ok(sc.with_mut(|c| c.save_map_json(request_id, map_id, req_bool_or(obj, "auto_process", true))))
         }
         "process_save_map" => {
-            let Some(sc) = save_coord.as_mut() else {
-                return Err(("internal_error".into(), "SaveMap coordinator is unavailable".into()));
-            };
-            let job_id = req_str(obj, "job_id").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(match sc {
-                SaveCoordAccess::Direct(c) => c.process_save_map_json(job_id),
-                SaveCoordAccess::Shared(mu) => {
-                    let mut c = mu.lock().unwrap_or_else(|e| e.into_inner());
-                    let (reply, work) = c.start_process_save_map_async(job_id);
-                    if let Some(w) = work {
-                        c.enqueue_commit_work(w);
-                    }
-                    reply
-                }
-            })
+            let sc = save_coord.as_mut().ok_or_else(no_sc)?;
+            let job_id = need_str("job_id")?;
+            Ok(sc.dispatch_sync_or_async(
+                |c| c.process_save_map_json(job_id),
+                |c| c.start_process_save_map_async(job_id),
+            ))
         }
         "reoptimize_save_map" => {
-            let Some(sc) = save_coord.as_mut() else {
-                return Err(("internal_error".into(), "SaveMap coordinator is unavailable".into()));
-            };
-            let job_id = req_str(obj, "job_id").map_err(|e| ("invalid_request".into(), e))?;
-            let request_id = req_str(obj, "request_id").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(match sc {
-                SaveCoordAccess::Direct(c) => c.reoptimize_save_map_json(job_id, request_id),
-                SaveCoordAccess::Shared(mu) => {
-                    let mut c = mu.lock().unwrap_or_else(|e| e.into_inner());
-                    let (reply, work) = c.start_reoptimize_save_map_async(job_id, request_id);
-                    if let Some(w) = work {
-                        c.enqueue_commit_work(w);
-                    }
-                    reply
-                }
-            })
+            let sc = save_coord.as_mut().ok_or_else(no_sc)?;
+            let (job_id, request_id) = (need_str("job_id")?, need_str("request_id")?);
+            Ok(sc.dispatch_sync_or_async(
+                |c| c.reoptimize_save_map_json(job_id, request_id),
+                |c| c.start_reoptimize_save_map_async(job_id, request_id),
+            ))
         }
         "get_save_map_status" => {
-            let Some(sc) = save_coord.as_ref() else {
-                return Err(("internal_error".into(), "SaveMap coordinator is unavailable".into()));
-            };
-            let job_id = req_str(obj, "job_id").map_err(|e| ("invalid_request".into(), e))?;
+            let sc = save_coord.as_ref().ok_or_else(no_sc)?;
+            let job_id = need_str("job_id")?;
             Ok(sc.with_ref(|c| c.get_status_json(job_id)))
         }
-        "list_save_map_jobs" | "list_operations" => {
-            let Some(sc) = save_coord.as_ref() else {
-                return Ok(json!({"action": action, "success": true, "jobs": [], "operations": []}).to_string());
-            };
-            let limit = req_u64_or(obj, "limit", 100) as usize;
-            Ok(sc.with_ref(|c| c.list_jobs_json(action, limit)))
-        }
+        "list_save_map_jobs" | "list_operations" => match save_coord.as_ref() {
+            Some(sc) => Ok(sc.with_ref(|c| c.list_jobs_json(action, req_u64_or(obj, "limit", 100) as usize))),
+            None => Ok(json!({"action": action, "success": true, "jobs": [], "operations": []}).to_string()),
+        },
         "cancel_save_map" => {
-            let Some(sc) = save_coord.as_mut() else {
-                return Err(("internal_error".into(), "SaveMap coordinator is unavailable".into()));
-            };
-            let job_id = req_str(obj, "job_id").map_err(|e| ("invalid_request".into(), e))?;
+            let sc = save_coord.as_mut().ok_or_else(no_sc)?;
+            let job_id = need_str("job_id")?;
             Ok(sc.with_mut(|c| c.cancel_save_map_json(job_id)))
         }
         "retry_save_map" => {
-            let Some(sc) = save_coord.as_mut() else {
-                return Err(("internal_error".into(), "SaveMap coordinator is unavailable".into()));
-            };
-            let job_id = req_str(obj, "job_id").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(match sc {
-                SaveCoordAccess::Direct(c) => c.retry_save_map_json(job_id),
-                SaveCoordAccess::Shared(mu) => {
-                    let mut c = mu.lock().unwrap_or_else(|e| e.into_inner());
-                    let (reply, work) = c.start_retry_save_map_async(job_id);
-                    if let Some(w) = work {
-                        c.enqueue_commit_work(w);
-                    }
-                    reply
-                }
-            })
+            let sc = save_coord.as_mut().ok_or_else(no_sc)?;
+            let job_id = need_str("job_id")?;
+            Ok(sc.dispatch_sync_or_async(
+                |c| c.retry_save_map_json(job_id),
+                |c| c.start_retry_save_map_async(job_id),
+            ))
         }
         "activate_map" => {
-            let Some(handler) = activation_handler.as_mut() else {
-                return Err((
-                    "internal_error".into(),
-                    "map activation handler is unavailable".into(),
-                ));
-            };
-            let op = req_str(obj, "operation").map_err(|e| ("invalid_request".into(), e))?;
-            let map_id = req_str_or(obj, "map_id", "");
-            let caller = req_str_or(obj, "caller", "mode-controller");
-            let reason = req_str_or(obj, "reason", "product switch map activation");
-            handler(op, map_id, caller, reason).map_err(|e| ("invalid_request".into(), e))
+            let handler = activation_handler
+                .as_mut()
+                .ok_or_else(|| ("internal_error".into(), "map activation handler is unavailable".into()))?;
+            handler(
+                need_str("operation")?,
+                req_str_or(obj, "map_id", ""),
+                req_str_or(obj, "caller", "mode-controller"),
+                req_str_or(obj, "reason", "product switch map activation"),
+            )
+            .map_err(|e| ("invalid_request".into(), e))
         }
-        "create_map" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            match service.store().create_map(map_id) {
-                Ok(rec) => Ok(json!({
-                    "action": "create_map",
-                    "success": true,
-                    "message": "created",
-                    "record": record_value(&rec, false),
-                })
-                .to_string()),
-                Err(e) => Ok(failure_json("create_map", &e, store_err_reason(&e, "create_failed"))),
-            }
-        }
+        "create_map" => Ok(record_reply("create_map", "created", "create_failed", service.store().create_map(need_str("map_id")?))),
         "delete_map" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
+            let map_id = need_str("map_id")?;
             match service.store().delete_map(map_id) {
-                Ok(()) => Ok(json!({
-                    "action": "delete_map",
-                    "success": true,
-                    "message": "deleted",
-                    "map_id": map_id,
-                })
-                .to_string()),
+                Ok(()) => Ok(json!({"action": "delete_map", "success": true, "message": "deleted", "map_id": map_id}).to_string()),
                 Err(e) => Ok(failure_json("delete_map", &e, store_err_reason(&e, "delete_failed"))),
             }
         }
-        "rename_map" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            let new_id = req_str(obj, "new_map_id").map_err(|e| ("invalid_request".into(), e))?;
-            match service.store().rename_map(map_id, new_id) {
-                Ok(rec) => Ok(json!({
-                    "action": "rename_map",
-                    "success": true,
-                    "message": "renamed",
-                    "record": record_value(&rec, false),
-                })
-                .to_string()),
-                Err(e) => Ok(failure_json("rename_map", &e, store_err_reason(&e, "rename_failed"))),
-            }
-        }
-        "retire_map" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            match service.store().retire_map(map_id) {
-                Ok(rec) => Ok(json!({
-                    "action": "retire_map",
-                    "success": true,
-                    "message": "retired",
-                    "record": record_value(&rec, false),
-                })
-                .to_string()),
-                Err(e) => Ok(failure_json("retire_map", &e, store_err_reason(&e, "retire_failed"))),
-            }
-        }
-        "get_no_go_regions" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(service.get_no_go_regions_json(map_id))
-        }
+        "rename_map" => Ok(record_reply(
+            "rename_map",
+            "renamed",
+            "rename_failed",
+            service.store().rename_map(need_str("map_id")?, need_str("new_map_id")?),
+        )),
+        "retire_map" => Ok(record_reply("retire_map", "retired", "retire_failed", service.store().retire_map(need_str("map_id")?))),
+        "get_no_go_regions" => Ok(service.get_no_go_regions_json(need_str("map_id")?)),
         "set_no_go_region" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
+            let map_id = need_str("map_id")?;
             let polygon = match obj.get("polygon").or_else(|| obj.get("points")) {
                 Some(Value::Array(items)) => {
                     let mut poly = Vec::with_capacity(items.len());
                     for item in items {
                         let pt = if let Some(arr) = item.as_array() {
                             if arr.len() < 2 {
-                                return Err((
-                                    "invalid_request".into(),
-                                    "polygon vertex requires at least 2 coordinates".into(),
-                                ));
+                                return Err(("invalid_request".into(), "polygon vertex requires at least 2 coordinates".into()));
                             }
                             let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) else {
-                                return Err((
-                                    "invalid_request".into(),
-                                    "polygon vertex coordinates must be numbers".into(),
-                                ));
+                                return Err(("invalid_request".into(), "polygon vertex coordinates must be numbers".into()));
                             };
                             [x, y]
                         } else if let Some(pobj) = item.as_object() {
@@ -2887,185 +2862,107 @@ fn dispatch_query_inner(
                                 pobj.get("x").and_then(Value::as_f64),
                                 pobj.get("y").and_then(Value::as_f64),
                             ) else {
-                                return Err((
-                                    "invalid_request".into(),
-                                    "polygon vertex requires finite x and y".into(),
-                                ));
+                                return Err(("invalid_request".into(), "polygon vertex requires finite x and y".into()));
                             };
                             [x, y]
                         } else {
-                            return Err((
-                                "invalid_request".into(),
-                                "polygon vertex must be [x, y] or {x, y}".into(),
-                            ));
+                            return Err(("invalid_request".into(), "polygon vertex must be [x, y] or {x, y}".into()));
                         };
                         if !pt[0].is_finite() || !pt[1].is_finite() {
-                            return Err((
-                                "invalid_request".into(),
-                                "polygon vertex coordinates must be finite".into(),
-                            ));
+                            return Err(("invalid_request".into(), "polygon vertex coordinates must be finite".into()));
                         }
                         poly.push(pt);
                     }
                     poly
                 }
                 Some(Value::Null) | None => Vec::new(),
-                Some(_) => {
-                    return Err((
-                        "invalid_request".into(),
-                        "polygon must be an array of vertices".into(),
-                    ));
-                }
+                Some(_) => return Err(("invalid_request".into(), "polygon must be an array of vertices".into())),
             };
             let region = NoGoRegion {
-                id: req_str(obj, "region_id")
-                    .map_err(|e| ("invalid_request".into(), e))?
-                    .to_owned(),
-                min: [
-                    req_f64(obj, "min_x").map_err(|e| ("invalid_request".into(), e))?,
-                    req_f64(obj, "min_y").map_err(|e| ("invalid_request".into(), e))?,
-                    req_f64(obj, "min_z").map_err(|e| ("invalid_request".into(), e))?,
-                ],
-                max: [
-                    req_f64(obj, "max_x").map_err(|e| ("invalid_request".into(), e))?,
-                    req_f64(obj, "max_y").map_err(|e| ("invalid_request".into(), e))?,
-                    req_f64(obj, "max_z").map_err(|e| ("invalid_request".into(), e))?,
-                ],
+                id: need_str("region_id")?.to_owned(),
+                min: [need_f64("min_x")?, need_f64("min_y")?, need_f64("min_z")?],
+                max: [need_f64("max_x")?, need_f64("max_y")?, need_f64("max_z")?],
                 label: req_str_or(obj, "region_label", "").to_owned(),
                 kind: req_str_or(obj, "region_kind", "no_go").to_owned(),
                 polygon,
             };
-            let expected_epoch = req_u64_or(obj, "expected_content_epoch", 0);
-            Ok(service.set_no_go_region_json(map_id, region, expected_epoch))
+            Ok(service.set_no_go_region_json(map_id, region, req_u64_or(obj, "expected_content_epoch", 0)))
         }
-        "delete_no_go_region" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            let region_id = req_str(obj, "region_id").map_err(|e| ("invalid_request".into(), e))?;
-            let expected_epoch = req_u64_or(obj, "expected_content_epoch", 0);
-            Ok(service.delete_no_go_region_json(map_id, region_id, expected_epoch))
-        }
+        "delete_no_go_region" => Ok(service.delete_no_go_region_json(
+            need_str("map_id")?,
+            need_str("region_id")?,
+            req_u64_or(obj, "expected_content_epoch", 0),
+        )),
         "import_pcd" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            let source_path =
-                req_str(obj, "source_path").map_err(|e| ("invalid_request".into(), e))?;
             let cleanup_ops = if obj.get("operations").is_some_and(|v| !v.is_null()) {
                 parse_edit_ops(obj).map_err(|e| ("invalid_operations".into(), e))?
             } else {
                 Vec::new()
             };
             Ok(service.import_pcd_json(
-                map_id,
-                source_path,
+                need_str("map_id")?,
+                need_str("source_path")?,
                 req_f64_or(obj, "voxel_size", 0.0),
                 parse_bounds(obj),
                 &cleanup_ops,
             ))
         }
-        "crop_pcd" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(service.crop_pcd_json(
-                map_id,
-                parse_bounds(obj),
-                req_bool_or(obj, "invert", false),
-                req_f64_or(obj, "voxel_size", 0.0),
-            ))
-        }
-        "preview_source_edits" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
+        "crop_pcd" => Ok(service.crop_pcd_json(
+            need_str("map_id")?,
+            parse_bounds(obj),
+            req_bool_or(obj, "invert", false),
+            req_f64_or(obj, "voxel_size", 0.0),
+        )),
+        "preview_source_edits" | "save_edited_source" => {
+            let map_id = need_str("map_id")?;
+            let new_id = if action == "save_edited_source" {
+                Some(need_str("new_map_id")?)
+            } else {
+                None
+            };
             let ops = parse_edit_ops(obj).map_err(|e| ("invalid_operations".into(), e))?;
-            let expected_epoch = req_u64_or(obj, "expected_source_content_epoch", 0);
-            Ok(service.source_edits_json("preview_source_edits", map_id, None, expected_epoch, &ops))
-        }
-        "save_edited_source" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            let new_id = req_str(obj, "new_map_id").map_err(|e| ("invalid_request".into(), e))?;
-            let ops = parse_edit_ops(obj).map_err(|e| ("invalid_operations".into(), e))?;
-            let expected_epoch = req_u64_or(obj, "expected_source_content_epoch", 0);
             Ok(service.source_edits_json(
-                "save_edited_source",
+                action,
                 map_id,
-                Some(new_id),
-                expected_epoch,
+                new_id,
+                req_u64_or(obj, "expected_source_content_epoch", 0),
                 &ops,
             ))
         }
         "build_occupancy_snapshot" | "build_esdf_artifact" | "build_traversability_artifact" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(service.build_grid_artifact_json(action, map_id))
+            Ok(service.build_grid_artifact_json(action, need_str("map_id")?))
         }
-        "build_octomap_artifact" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(service.build_octomap_artifact_json(map_id, obj))
-        }
-        "build_navigation_package" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(service.build_navigation_package_json(map_id, obj))
-        }
-        "build_semantic_artifact" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(service.build_semantic_artifact_json(map_id))
-        }
-        "get_voxel_edits" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(service.get_voxel_edits_json(map_id))
-        }
-        "edit_octomap_voxels" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(service.edit_octomap_voxels_json(map_id, obj))
-        }
+        "build_octomap_artifact" => Ok(service.build_octomap_artifact_json(need_str("map_id")?, obj)),
+        "build_navigation_package" => Ok(service.build_navigation_package_json(need_str("map_id")?, obj)),
+        "build_semantic_artifact" => Ok(service.build_semantic_artifact_json(need_str("map_id")?)),
+        "get_voxel_edits" => Ok(service.get_voxel_edits_json(need_str("map_id")?)),
+        "edit_octomap_voxels" => Ok(service.edit_octomap_voxels_json(need_str("map_id")?, obj)),
         "list_poi" => Ok(service.list_poi_json(req_str_or(obj, "map_id", ""))),
-        "set_poi" => {
-            let name = req_str(obj, "name").map_err(|e| ("invalid_request".into(), e))?;
-            let x_m = req_f64(obj, "x_m").map_err(|e| ("invalid_request".into(), e))?;
-            let y_m = req_f64(obj, "y_m").map_err(|e| ("invalid_request".into(), e))?;
-            let z_m = req_f64(obj, "z_m").map_err(|e| ("invalid_request".into(), e))?;
-            let yaw_rad = req_f64_or(obj, "yaw_rad", 0.0);
-            let has_yaw = req_bool_or(obj, "has_yaw", false);
-            let frame_id = req_str_or(obj, "frame_id", "map");
-            let tags_json = req_str_or(obj, "tags_json", "{}");
-            Ok(service.set_poi_json(
-                req_str_or(obj, "map_id", ""),
-                name,
-                x_m,
-                y_m,
-                z_m,
-                yaw_rad,
-                has_yaw,
-                frame_id,
-                tags_json,
-            ))
-        }
-        "delete_poi" => {
-            let name = req_str(obj, "name").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(service.delete_poi_json(req_str_or(obj, "map_id", ""), name))
-        }
-        "list_stairs" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(service.list_stairs_json(map_id))
-        }
-        "set_stair" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            let stair_id = req_str(obj, "stair_id").map_err(|e| ("invalid_request".into(), e))?;
-            let annotation_json =
-                req_str(obj, "annotation_json").map_err(|e| ("invalid_request".into(), e))?;
-            Ok(service.set_stair_json(map_id, stair_id, annotation_json))
-        }
-        "delete_stair" => {
-            let map_id = req_str(obj, "map_id").map_err(|e| ("invalid_request".into(), e))?;
-            let stair_id = req_str(obj, "stair_id").map_err(|e| ("invalid_request".into(), e))?;
-            let content_epoch = req_u64_or(obj, "content_epoch", 0);
-            Ok(service.delete_stair_json(map_id, stair_id, content_epoch))
-        }
-        "open_artifact" => {
-            let map_id = req_str_or(obj, "map_id", "");
-            let capability = req_str_or(obj, "capability", "");
-            let job_id = req_str_or(obj, "job_id", "");
-            Ok(service.open_artifact_json(map_id, capability, job_id))
-        }
-        other => Err((
-            "unknown_action".into(),
-            format!("unknown service action: {other}"),
+        "set_poi" => Ok(service.set_poi_json(
+            req_str_or(obj, "map_id", ""),
+            need_str("name")?,
+            need_f64("x_m")?,
+            need_f64("y_m")?,
+            need_f64("z_m")?,
+            req_f64_or(obj, "yaw_rad", 0.0),
+            req_bool_or(obj, "has_yaw", false),
+            req_str_or(obj, "frame_id", "map"),
+            req_str_or(obj, "tags_json", "{}"),
         )),
+        "delete_poi" => Ok(service.delete_poi_json(req_str_or(obj, "map_id", ""), need_str("name")?)),
+        "list_stairs" => Ok(service.list_stairs_json(need_str("map_id")?)),
+        "set_stair" => Ok(service.set_stair_json(need_str("map_id")?, need_str("stair_id")?, need_str("annotation_json")?)),
+        "delete_stair" => Ok(service.delete_stair_json(
+            need_str("map_id")?,
+            need_str("stair_id")?,
+            req_u64_or(obj, "content_epoch", 0),
+        )),
+        "open_artifact" => Ok(service.open_artifact_json(
+            req_str_or(obj, "map_id", ""),
+            req_str_or(obj, "capability", ""),
+            req_str_or(obj, "job_id", ""),
+        )),
+        other => Err(("unknown_action".into(), format!("unknown service action: {other}"))),
     })();
 
     match result {
@@ -3854,6 +3751,7 @@ mod tests {
         write_binary_xyz_pcd_file(&cap_pcd, &make_cloud(400)).unwrap();
         write_binary_xyz_pcd_file(&cap_dir.join("patches").join("0.pcd"), &make_cloud(400)).unwrap();
         fs::write(cap_dir.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
+        fs::write(cap_dir.join("scan_origin.txt"), "lidar_origin_in_patch 0 0 0\n").unwrap();
 
         let ack = msg::SlamMapSnapshotAck {
             request_id: req.request_id,
@@ -3953,8 +3851,9 @@ mod tests {
         assert_eq!(imp["success"], true);
         let map_dir = store.map_path("site_b").unwrap();
         fs::write(map_dir.join("semantic_map.bin"), b"stale_semantic").unwrap();
+        fs::write(map_dir.join("bbs3d.cache.bin"), b"stale_bbs3d").unwrap();
 
-        // Partial XY-only bounds must keep z=1.5 and z=-0.4 points and delete semantic_map.bin.
+        // Partial XY-only bounds must keep z=1.5 and z=-0.4 points and delete stale derived files.
         let crop: Value = serde_json::from_str(&dispatch_query_json(
             &svc,
             None,
@@ -3970,6 +3869,289 @@ mod tests {
         assert_eq!(crop["success"], true, "crop={crop}");
         assert_eq!(crop["after_points"], 2);
         assert!(!map_dir.join("semantic_map.bin").exists());
+        assert!(!map_dir.join("bbs3d.cache.bin").exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Verifies corrupt/mismatched no_go.json fails without overwriting, epoch allocation runs
+    // before mutating no_go.json, and non-"map" frame_id maps (e.g. "odom") round-trip cleanly.
+    #[test]
+    fn nogo_preserves_corrupt_and_odom_frame() {
+        let tmp = temp_dir("nogo_corrupt_odom");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let svc = MapsService::new(store.clone());
+
+        let dir = store.map_path("odom_site").unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        write_binary_xyz_pcd_file(&dir.join("map.pcd"), &make_cloud(20)).unwrap();
+        fs::write(dir.join(".content_epoch"), "10\n").unwrap();
+        fs::write(
+            dir.join("metadata.json"),
+            r#"{"frame_id":"odom","data_source":"test","source_profile":"test"}"#,
+        )
+        .unwrap();
+
+        let make_region = |id: &str| NoGoRegion {
+            id: id.into(),
+            min: [0.0, 0.0, -0.5],
+            max: [1.0, 1.0, 1.5],
+            label: "Zone".into(),
+            kind: "no_go".into(),
+            polygon: Vec::new(),
+        };
+
+        // 1. Odom map writes and reads frame_id="odom" cleanly.
+        let r1: Value = serde_json::from_str(&svc.set_no_go_region_json(
+            "odom_site",
+            make_region("z1"),
+            0,
+        ))
+        .unwrap();
+        assert_eq!(r1["success"], true, "r1={r1}");
+        assert_eq!(r1["frame_id"], "odom");
+        let on_disk_1 = fs::read_to_string(dir.join("no_go.json")).unwrap();
+        assert!(on_disk_1.contains("\"frame_id\":\"odom\""));
+        let g1: Value = serde_json::from_str(&svc.get_no_go_regions_json("odom_site")).unwrap();
+        assert_eq!(g1["success"], true);
+        assert_eq!(g1["regions"].as_array().unwrap().len(), 1);
+
+        // 2. Epoch lock contention fails BEFORE mutating no_go.json.
+        {
+            let _ep_lock =
+                MapLock::try_acquire(store.root_dir(), "__content_epoch__", "test").unwrap();
+            let fail_set: Value = serde_json::from_str(&svc.set_no_go_region_json(
+                "odom_site",
+                make_region("z2"),
+                0,
+            ))
+            .unwrap();
+            assert_eq!(fail_set["success"], false);
+            assert_eq!(fail_set["reason_code"], "io_error");
+            assert_eq!(
+                fs::read_to_string(dir.join("no_go.json")).unwrap(),
+                on_disk_1,
+                "no_go.json must remain untouched when epoch allocation fails"
+            );
+
+            let fail_del: Value =
+                serde_json::from_str(&svc.delete_no_go_region_json("odom_site", "z1", 0)).unwrap();
+            assert_eq!(fail_del["success"], false);
+            assert_eq!(fail_del["reason_code"], "io_error");
+            assert_eq!(fs::read_to_string(dir.join("no_go.json")).unwrap(), on_disk_1);
+        }
+
+        // 3. Corrupt JSON or mismatched frame fails without wiping no_go.json.
+        let corrupt_payload = "{not valid json";
+        fs::write(dir.join("no_go.json"), corrupt_payload).unwrap();
+        for raw in [
+            svc.get_no_go_regions_json("odom_site"),
+            svc.set_no_go_region_json("odom_site", make_region("z2"), 0),
+            svc.delete_no_go_region_json("odom_site", "z1", 0),
+        ] {
+            let resp: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(resp["success"], false, "expected failure: {resp}");
+            assert_eq!(resp["reason_code"], "corrupt_no_go");
+            assert_eq!(
+                fs::read_to_string(dir.join("no_go.json")).unwrap(),
+                corrupt_payload,
+                "corrupt no_go.json must not be overwritten"
+            );
+        }
+
+        let wrong_frame =
+            r#"{"schema":"lingtu.no_go.v1","frame_id":"map","regions":[{"id":"keep","label":"","kind":"no_go","min":[0,0,0],"max":[1,1,1]}]}"#;
+        fs::write(dir.join("no_go.json"), wrong_frame).unwrap();
+        let mismatch: Value = serde_json::from_str(&svc.set_no_go_region_json(
+            "odom_site",
+            make_region("z3"),
+            0,
+        ))
+        .unwrap();
+        assert_eq!(mismatch["success"], false);
+        assert_eq!(mismatch["reason_code"], "corrupt_no_go");
+        assert_eq!(fs::read_to_string(dir.join("no_go.json")).unwrap(), wrong_frame);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Verifies build_grid, build_octomap, and crop_pcd never rewind .content_epoch to 1,
+    // check strict active state after acquiring MapLock, and crop_pcd writes atomically.
+    #[test]
+    fn grid_and_crop_strict_epoch_and_active() {
+        let tmp = temp_dir("strict_epoch_active");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let svc = MapsService::new(store.clone());
+
+        let src_pcd = tmp.join("src.pcd");
+        write_binary_xyz_pcd_file(&src_pcd, &make_cloud(400)).unwrap();
+        let imp: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            None,
+            &json!({"action": "import_pcd", "map_id": "site_x", "source_path": src_pcd.to_string_lossy()})
+                .to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(imp["success"], true);
+        let dir = store.map_path("site_x").unwrap();
+        let orig_epoch = fs::read_to_string(dir.join(".content_epoch")).unwrap();
+        let orig_pcd = fs::read(dir.join("map.pcd")).unwrap();
+        fs::write(dir.join("esdf.npz"), b"keep_until_swap").unwrap();
+
+        // 1. Busy epoch allocator must fail build_grid and crop_pcd cleanly without rewinding
+        //    .content_epoch to 1 or mutating map.pcd/derived artifacts.
+        {
+            let _ep_lock =
+                MapLock::try_acquire(store.root_dir(), "__content_epoch__", "test").unwrap();
+            let grid_fail: Value = serde_json::from_str(&svc.build_grid_artifact_json(
+                "build_occupancy_snapshot",
+                "site_x",
+            ))
+            .unwrap();
+            assert_eq!(grid_fail["success"], false);
+            assert_eq!(grid_fail["reason_code"], "io_error");
+            assert_eq!(fs::read_to_string(dir.join(".content_epoch")).unwrap(), orig_epoch);
+
+            let crop_fail: Value = serde_json::from_str(&svc.crop_pcd_json(
+                "site_x",
+                LtMapBounds::default(),
+                false,
+                0.0,
+            ))
+            .unwrap();
+            assert_eq!(crop_fail["success"], false);
+            assert_eq!(crop_fail["reason_code"], "io_error");
+            assert_eq!(fs::read(dir.join("map.pcd")).unwrap(), orig_pcd);
+            assert!(dir.join("esdf.npz").is_file(), "stale derived files must not be removed on early fail");
+            assert_eq!(fs::read_to_string(dir.join(".content_epoch")).unwrap(), orig_epoch);
+        }
+
+        // 2. Corrupt active_map.txt is rejected strictly (not silently treated as empty).
+        fs::write(store.active_state_path(), "bad/../../id\n").unwrap();
+        let empty_obj = Map::new();
+        for raw in [
+            svc.build_grid_artifact_json("build_occupancy_snapshot", "site_x"),
+            svc.build_octomap_artifact_json("site_x", &empty_obj),
+            svc.crop_pcd_json("site_x", LtMapBounds::default(), false, 0.0),
+        ] {
+            let resp: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(resp["success"], false, "corrupt active_map.txt must fail: {resp}");
+            assert_eq!(resp["reason_code"], "active_map_state_invalid");
+        }
+        let _ = fs::remove_file(store.active_state_path());
+
+        // 3. Holding MapLock reports build_in_progress before checking active state.
+        store.set_active_map_unlocked("site_x", false, None).unwrap();
+        {
+            let _lock = MapLock::try_acquire(store.root_dir(), "site_x", "test").unwrap();
+            let resp: Value = serde_json::from_str(&svc.crop_pcd_json(
+                "site_x",
+                LtMapBounds::default(),
+                false,
+                0.0,
+            ))
+            .unwrap();
+            assert_eq!(resp["reason_code"], "build_in_progress");
+        }
+        let active_conflict: Value = serde_json::from_str(&svc.crop_pcd_json(
+            "site_x",
+            LtMapBounds::default(),
+            false,
+            0.0,
+        ))
+        .unwrap();
+        assert_eq!(active_conflict["reason_code"], "active_map_conflict");
+        store.clear_active_map(Some("site_x")).unwrap();
+
+        // 4. Successful crop_pcd swaps atomically with zero stray temp files.
+        let crop_ok: Value = serde_json::from_str(&svc.crop_pcd_json(
+            "site_x",
+            LtMapBounds {
+                enabled: 1,
+                _pad: [0; 7],
+                min_x: -26.0,
+                min_y: -23.0,
+                min_z: -1.0,
+                max_x: 0.0,
+                max_y: 0.0,
+                max_z: 3.0,
+            },
+            false,
+            0.0,
+        ))
+        .unwrap();
+        assert_eq!(crop_ok["success"], true, "crop_ok={crop_ok}");
+        assert!(!dir.join("esdf.npz").exists());
+        let stray_tmps: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.contains(".tmp"))
+            .collect();
+        assert!(stray_tmps.is_empty(), "stray temp files: {stray_tmps:?}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Verifies read-only RPCs never block on MapLock (nor kick each other), while write RPCs
+    // preserve mutual exclusion under MapLock.
+    #[test]
+    fn readonly_rpcs_succeed_under_write_lock() {
+        let tmp = temp_dir("readonly_under_lock");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let svc = MapsService::new(store.clone());
+
+        let src_pcd = tmp.join("src.pcd");
+        write_binary_xyz_pcd_file(&src_pcd, &make_cloud(200)).unwrap();
+        let imp: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            None,
+            &json!({"action": "import_pcd", "map_id": "site_ro", "source_path": src_pcd.to_string_lossy()})
+                .to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(imp["success"], true);
+
+        let _write_lock = MapLock::try_acquire(store.root_dir(), "site_ro", "writer").unwrap();
+
+        for raw in [
+            svc.list_maps_json(),
+            svc.get_map_points_json("site_ro", 100),
+            svc.get_no_go_regions_json("site_ro"),
+            svc.list_poi_json("site_ro"),
+            svc.list_stairs_json("site_ro"),
+            svc.get_record_json("site_ro"),
+            svc.get_bundle_json("site_ro", "source_pointcloud"),
+        ] {
+            let resp: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(resp["success"], true, "read-only RPC failed under write lock: {resp}");
+        }
+
+        // Write RPCs still enforce MapLock exclusion.
+        let set_nogo: Value = serde_json::from_str(&svc.set_no_go_region_json(
+            "site_ro",
+            NoGoRegion {
+                id: "blocked".into(),
+                min: [0.0, 0.0, 0.0],
+                max: [1.0, 1.0, 1.0],
+                label: "".into(),
+                kind: "no_go".into(),
+                polygon: Vec::new(),
+            },
+            0,
+        ))
+        .unwrap();
+        assert_eq!(set_nogo["success"], false);
+        assert_eq!(set_nogo["reason_code"], "map_write_in_progress");
+
+        let set_poi: Value = serde_json::from_str(&svc.set_poi_json(
+            "site_ro", "dock", 0.0, 0.0, 0.0, 0.0, false, "map", "{}",
+        ))
+        .unwrap();
+        assert_eq!(set_poi["success"], false);
+        assert_eq!(set_poi["reason_code"], "map_write_in_progress");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

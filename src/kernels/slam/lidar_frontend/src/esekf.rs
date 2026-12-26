@@ -72,11 +72,14 @@ pub struct LtSlamEskfNoise {
 
 impl Default for LtSlamEskfNoise {
     fn default() -> Self {
+        // Matched to upstream FAST-LIO2 Mid-360 (`acc_cov=0.1, gyr_cov=0.1,
+        // b_acc_cov=1e-4, b_gyr_cov=1e-4` applied as `Q * dt^2`) at 200 Hz (`dt = 0.005 s`),
+        // expressed as continuous-time PSD (`Q_c = Q_fastlio * dt`) for `predict`'s `Q * dt`.
         Self {
-            gyro_noise_var: 1.0e-4,
-            acc_noise_var: 1.0e-2,
-            gyro_bias_rw_var: 1.0e-6,
-            acc_bias_rw_var: 1.0e-4,
+            gyro_noise_var: 5.0e-4,
+            acc_noise_var: 5.0e-4,
+            gyro_bias_rw_var: 5.0e-7,
+            acc_bias_rw_var: 5.0e-7,
             gravity_noise_var: 1.0e-9,
             elevator_acc_noise_var: 1.0e-1,
         }
@@ -1140,4 +1143,30 @@ pub fn joseph_update(
 pub fn so3_log_row_major(r_rm: &[f64; 9]) -> Option<[f64; 3]> {
     let r = row_major_to_mat3(r_rm);
     so3_log(&r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Default Mid-360 noise matches FAST-LIO2 Q * dt^2 per 200 Hz step (acc/gyr=2.5e-6, ba/bw=2.5e-9).
+    #[test]
+    fn fastlio_mid360_noise_defaults() {
+        let noise = LtSlamEskfNoise::default();
+        let dt = 0.005_f64;
+        let state = LtSlamEskfState::default();
+        let next = predict(&state, [0.0, 0.0, 9.80665], [0.0; 3], dt, dt, &noise).unwrap();
+        let exp_imu = 0.1 * dt * dt;
+        let exp_bias = 1.0e-4 * dt * dt;
+        for i in 0..3 {
+            let r_var = next.cov[(STATE_R + i) * STATE_DIM + (STATE_R + i)];
+            let v_var = next.cov[(STATE_V + i) * STATE_DIM + (STATE_V + i)];
+            let bw_var = next.cov[(STATE_BW + i) * STATE_DIM + (STATE_BW + i)];
+            let ba_var = next.cov[(STATE_BA + i) * STATE_DIM + (STATE_BA + i)];
+            assert!((r_var - exp_imu).abs() < 1e-15, "r_var={r_var}");
+            assert!((v_var - exp_imu).abs() < 1e-15, "v_var={v_var}");
+            assert!((bw_var - exp_bias).abs() < 1e-18, "bw_var={bw_var}");
+            assert!((ba_var - exp_bias).abs() < 1e-18, "ba_var={ba_var}");
+        }
+    }
 }

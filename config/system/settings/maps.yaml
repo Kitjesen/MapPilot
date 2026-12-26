@@ -55,7 +55,7 @@ maps:
     octomap_resolution_m: 0.10
     dynamic_filter: true
     dynamic_filter_required: true
-    # Empty selects the native prune command with the DUFOMap backend.
+    # Empty selects the native prune command with the DUFOMap backend (0.10 m voxel size).
     dynamic_filter_command: ""
     dynamic_filter_timeout_s: 300.0
     # Preserve outdoor buildings/trees up to 30 m off the trajectory and 10 m tall for relocalization

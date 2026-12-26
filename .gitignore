@@ -218,6 +218,7 @@ sim/output/
 
 # -- Sim datasets (too large for git) --
 sim/evaluation/data/legkilo_all/
+sim/library/asset_hub/
 
 # Downloaded public SLAM data stays local; keep the location/provenance index.
 /datasets/slam/**/raw/

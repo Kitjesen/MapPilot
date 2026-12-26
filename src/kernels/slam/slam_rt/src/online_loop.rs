@@ -6,22 +6,17 @@
 //! directly in pure safe Rust (`#![forbid(unsafe_code)]`), replacing the C++ online
 //! mapping worker/archive wrappers in `src/localization/online_mapping/`.
 
-use std::fmt;
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
-use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use lingtu_map_core_rs::dufo::{
-    compute_poses_digest, DufoGridSnapshot, DufoMap, DufoPatchSpan, LtMapDufoConfig,
-    LtMapDufoPointXyzi, LtMapDufoPose, PoseTransform, DUFO_CACHE_FILENAME,
-};
-
 use lingtu_map_opt_core::cloud_io::{
-    make_pcd_header, read_point_cloud, read_poses, write_pcd_binary, write_poses,
-    write_transformed_clouds_pcd, Keyframe,
+    read_point_cloud, read_poses, write_pcd_binary, write_poses, write_transformed_clouds_pcd,
+    write_transformed_map_pcd, Keyframe,
 };
 use lingtu_map_opt_core::loop_icp::voxel_downsample;
 use lingtu_map_opt_core::online_backend::{
@@ -66,6 +61,14 @@ fn reason_str(code: u32) -> &'static str {
     std::str::from_utf8(&bytes[..len]).unwrap_or("unknown")
 }
 
+const DEFAULT_MAX_PATCH_SNAPSHOTS: usize = 12_000;
+const DEFAULT_PATCH_RAM_CACHE_LIMIT: usize = 512;
+const STATIONARY_TRANSLATION_M: f64 = 0.10;
+const STATIONARY_YAW_RAD: f64 = 0.15;
+const POINT_RECORD_BYTES: usize = 16;
+
+static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone, Debug)]
 pub struct OnlineMappingConfig {
     pub enabled: bool,
@@ -78,9 +81,11 @@ pub struct OnlineMappingConfig {
     pub patch_voxel_m: f64,
     pub patch_max_points: usize,
     pub max_patch_snapshots: usize,
+    /// Bounded in-RAM body-cloud cache window; older clouds spill to a temp binary file.
+    pub patch_ram_cache_limit: usize,
+    /// Optional directory for spilled keyframe clouds (defaults to LINGTU_SESSION_ROOT or temp dir).
+    pub spill_dir: Option<PathBuf>,
     pub online_config: LtMapOptOnlineConfig,
-    pub dufo_sensor_origin: [f32; 3],
-    pub enable_online_dufo: bool,
 }
 
 impl Default for OnlineMappingConfig {
@@ -95,212 +100,191 @@ impl Default for OnlineMappingConfig {
             preview_max_points: 250_000,
             patch_voxel_m: 0.10,
             patch_max_points: 25_000,
-            max_patch_snapshots: 3_000,
+            max_patch_snapshots: DEFAULT_MAX_PATCH_SNAPSHOTS,
+            patch_ram_cache_limit: DEFAULT_PATCH_RAM_CACHE_LIMIT,
+            spill_dir: None,
             online_config: LtMapOptOnlineConfig::default(),
-            dufo_sensor_origin: [0.0; 3],
-            enable_online_dufo: true,
         }
     }
 }
 
-#[inline]
-fn opt_pose_to_dufo(p: LtMapOptPose) -> LtMapDufoPose {
-    LtMapDufoPose {
-        tx: p.x,
-        ty: p.y,
-        tz: p.z,
-        qw: p.qw,
-        qx: p.qx,
-        qy: p.qy,
-        qz: p.qz,
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpillSlot {
+    offset_bytes: u64,
+    point_count: usize,
 }
 
-#[inline]
-fn opt_cloud_to_dufo(cloud: &[LtMapOptPoint]) -> Vec<LtMapDufoPointXyzi> {
-    cloud
-        .iter()
-        .map(|p| LtMapDufoPointXyzi {
-            x: p.x,
-            y: p.y,
-            z: p.z,
-            intensity: p.intensity,
-        })
-        .collect()
+/// Append-only temporary binary spill store for older body-frame keyframe clouds.
+/// Shared via `Arc` between `OnlineLoopCore` and in-flight `SaveArchiveSnapshot`s;
+/// closes the writer handle before unlinking on last drop (required on Windows).
+#[derive(Debug)]
+struct PatchSpillFile {
+    path: PathBuf,
+    writer: Mutex<Option<File>>,
+    next_offset: AtomicU64,
 }
 
-#[derive(Clone)]
-struct DufoCacheData {
-    grid: DufoGridSnapshot,
-    sensor_origin: [f32; 3],
-    integrated_count: usize,
-}
-
-impl fmt::Debug for DufoCacheData {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DufoCacheData")
-            .field("blocks", &self.grid.block_count())
-            .field("sensor_origin", &self.sensor_origin)
-            .field("integrated_count", &self.integrated_count)
-            .finish()
-    }
-}
-
-enum DufoCmd {
-    Append {
-        body_cloud: Arc<[LtMapOptPoint]>,
-        pose: LtMapOptPose,
-        sensor_origin: [f32; 3],
-    },
-    Rebuild {
-        keyframes: Vec<Arc<[LtMapOptPoint]>>,
-        poses: Vec<LtMapOptPose>,
-        sensor_origin: [f32; 3],
-    },
-    Reset,
-    Snapshot(mpsc::Sender<Option<DufoCacheData>>),
-    Shutdown,
-}
-
-const DUFO_WORKER_QUEUE_CAP: usize = 8;
-
-struct OnlineDufoWorker {
-    tx: mpsc::SyncSender<DufoCmd>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl OnlineDufoWorker {
-    fn spawn() -> Self {
-        let (tx, rx) = mpsc::sync_channel::<DufoCmd>(DUFO_WORKER_QUEUE_CAP);
-        let handle = thread::Builder::new()
-            .name("lt-online-dufo".to_owned())
-            .spawn(move || {
-                let mut inc_map = DufoMap::new(LtMapDufoConfig {
-                    num_threads: 1,
-                    ..LtMapDufoConfig::default()
-                })
-                .expect("default incremental DufoMap");
-                let mut sensor_origin = [0.0_f32; 3];
-                let mut integrated_count = 0usize;
-                let mut valid = true;
-
-                while let Ok(cmd) = rx.recv() {
-                    match cmd {
-                        DufoCmd::Append {
-                            body_cloud,
-                            pose,
-                            sensor_origin: req_origin,
-                        } => {
-                            if !valid {
-                                continue;
-                            }
-                            if (sensor_origin[0] - req_origin[0]).abs() > 1e-6
-                                || (sensor_origin[1] - req_origin[1]).abs() > 1e-6
-                                || (sensor_origin[2] - req_origin[2]).abs() > 1e-6
-                            {
-                                sensor_origin = req_origin;
-                                if integrated_count > 0 {
-                                    valid = false;
-                                    continue;
-                                }
-                            }
-                            let pts = opt_cloud_to_dufo(&body_cloud);
-                            let dufo_pose = opt_pose_to_dufo(pose);
-                            if inc_map.observe(&pts, &dufo_pose, sensor_origin).is_ok() {
-                                integrated_count += 1;
-                            } else {
-                                valid = false;
-                            }
-                        }
-                        DufoCmd::Rebuild {
-                            keyframes,
-                            poses,
-                            sensor_origin: req_origin,
-                        } => {
-                            sensor_origin = req_origin;
-                            integrated_count = 0;
-                            valid = false;
-                            if keyframes.len() != poses.len() {
-                                inc_map.reset();
-                                continue;
-                            }
-                            // Drop the previous grid before batch rebuild to avoid 2x DUFO RAM.
-                            inc_map = DufoMap::new(LtMapDufoConfig::default())
-                                .expect("default batch DufoMap");
-                            let converted: Vec<(Vec<LtMapDufoPointXyzi>, LtMapDufoPose)> =
-                                keyframes
-                                    .iter()
-                                    .zip(poses.iter())
-                                    .map(|(cloud, &p)| (opt_cloud_to_dufo(cloud), opt_pose_to_dufo(p)))
-                                    .collect();
-                            let refs: Vec<(&[LtMapDufoPointXyzi], LtMapDufoPose)> = converted
-                                .iter()
-                                .map(|(pts, p)| (pts.as_slice(), *p))
-                                .collect();
-                            if inc_map.integrate_batch(&refs, sensor_origin).is_ok() {
-                                inc_map.set_num_threads(1);
-                                integrated_count = keyframes.len();
-                                valid = true;
-                            } else {
-                                inc_map.reset();
-                                inc_map.set_num_threads(1);
-                            }
-                        }
-                        DufoCmd::Reset => {
-                            inc_map.reset();
-                            integrated_count = 0;
-                            valid = true;
-                        }
-                        DufoCmd::Snapshot(reply) => {
-                            let data = (valid && integrated_count > 0).then(|| DufoCacheData {
-                                grid: inc_map.snapshot_grid(),
-                                sensor_origin,
-                                integrated_count,
-                            });
-                            let _ = reply.send(data);
-                        }
-                        DufoCmd::Shutdown => break,
-                    }
+impl PatchSpillFile {
+    fn create(explicit_dir: Option<&Path>) -> Result<Self, String> {
+        let base_dir = match explicit_dir {
+            Some(dir) => dir.to_path_buf(),
+            None => std::env::var("LINGTU_SESSION_ROOT")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir),
+        };
+        fs::create_dir_all(&base_dir)
+            .map_err(|e| format!("failed to create patch spill dir {}: {e}", base_dir.display()))?;
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let seq = SPILL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = base_dir.join(format!(".lingtu_patch_spill_{pid}_{seq}.bin"));
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => {
+                    return Ok(Self {
+                        path,
+                        writer: Mutex::new(Some(file)),
+                        next_offset: AtomicU64::new(0),
+                    });
                 }
-            })
-            .expect("spawn online dufo worker");
-        Self {
-            tx,
-            handle: Some(handle),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(format!(
+                        "failed to create patch spill file {}: {err}",
+                        path.display()
+                    ));
+                }
+            }
         }
+        Err("failed to allocate unique patch spill file".to_owned())
     }
 
-    fn try_append(
-        &self,
-        body_cloud: Arc<[LtMapOptPoint]>,
-        pose: LtMapOptPose,
-        sensor_origin: [f32; 3],
-    ) -> bool {
-        self.tx
-            .try_send(DufoCmd::Append {
-                body_cloud,
-                pose,
-                sensor_origin,
-            })
-            .is_ok()
+    fn append_cloud(&self, points: &[LtMapOptPoint]) -> Result<SpillSlot, String> {
+        let byte_len = points
+            .len()
+            .checked_mul(POINT_RECORD_BYTES)
+            .ok_or_else(|| "patch spill size overflow".to_owned())?;
+        let mut raw = Vec::with_capacity(byte_len);
+        for p in points {
+            raw.extend_from_slice(&p.x.to_le_bytes());
+            raw.extend_from_slice(&p.y.to_le_bytes());
+            raw.extend_from_slice(&p.z.to_le_bytes());
+            raw.extend_from_slice(&p.intensity.to_le_bytes());
+        }
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| "patch spill writer lock poisoned".to_owned())?;
+        let file = guard
+            .as_mut()
+            .ok_or_else(|| "patch spill writer closed".to_owned())?;
+        let offset_bytes = self.next_offset.load(Ordering::Relaxed);
+        file.seek(SeekFrom::Start(offset_bytes))
+            .and_then(|_| file.write_all(&raw))
+            .and_then(|_| file.flush())
+            .map_err(|e| format!("failed writing patch spill {}: {e}", self.path.display()))?;
+        self.next_offset
+            .store(offset_bytes.saturating_add(byte_len as u64), Ordering::Release);
+        Ok(SpillSlot {
+            offset_bytes,
+            point_count: points.len(),
+        })
     }
 
-    fn send(&self, cmd: DufoCmd) {
-        let _ = self.tx.send(cmd);
-    }
-
-    fn snapshot(&self) -> Option<DufoCacheData> {
-        let (tx, rx) = mpsc::channel();
-        self.tx.send(DufoCmd::Snapshot(tx)).ok()?;
-        rx.recv().ok().flatten()
+    fn read_cloud(&self, slot: SpillSlot) -> Result<Arc<[LtMapOptPoint]>, String> {
+        if slot.point_count == 0 {
+            return Ok(Arc::from([]));
+        }
+        let byte_len = slot
+            .point_count
+            .checked_mul(POINT_RECORD_BYTES)
+            .ok_or_else(|| "patch spill read size overflow".to_owned())?;
+        let mut file = File::open(&self.path)
+            .map_err(|e| format!("failed opening patch spill {}: {e}", self.path.display()))?;
+        file.seek(SeekFrom::Start(slot.offset_bytes))
+            .map_err(|e| format!("failed seeking patch spill {}: {e}", self.path.display()))?;
+        let mut raw = vec![0u8; byte_len];
+        file.read_exact(&mut raw)
+            .map_err(|e| format!("failed reading patch spill {}: {e}", self.path.display()))?;
+        let mut pts = Vec::with_capacity(slot.point_count);
+        for chunk in raw.chunks_exact(POINT_RECORD_BYTES) {
+            pts.push(LtMapOptPoint {
+                x: f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+                y: f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+                z: f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+                intensity: f32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]),
+            });
+        }
+        Ok(pts.into())
     }
 }
 
-impl Drop for OnlineDufoWorker {
+impl Drop for PatchSpillFile {
     fn drop(&mut self) {
-        let _ = self.tx.send(DufoCmd::Shutdown);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        if let Ok(mut guard) = self.writer.lock() {
+            guard.take();
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[derive(Clone, Debug)]
+enum PatchCloud {
+    Empty,
+    InRam(Arc<[LtMapOptPoint]>),
+    Spilled(SpillSlot),
+}
+
+impl PatchCloud {
+    #[inline]
+    fn is_retained(&self) -> bool {
+        !matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    fn is_spilled(&self) -> bool {
+        matches!(self, Self::Spilled(_))
+    }
+
+    #[inline]
+    fn point_count(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::InRam(pts) => pts.len(),
+            Self::Spilled(slot) => slot.point_count,
+        }
+    }
+
+    #[inline]
+    fn ram_point_bytes(&self) -> usize {
+        match self {
+            Self::InRam(pts) => pts.len() * std::mem::size_of::<LtMapOptPoint>(),
+            Self::Empty | Self::Spilled(_) => 0,
+        }
+    }
+
+    #[inline]
+    fn as_in_ram(&self) -> Option<&[LtMapOptPoint]> {
+        match self {
+            Self::InRam(pts) => Some(pts),
+            Self::Empty | Self::Spilled(_) => None,
+        }
+    }
+
+    fn load(&self, spill: Option<&PatchSpillFile>) -> Result<Arc<[LtMapOptPoint]>, String> {
+        match self {
+            Self::Empty => Ok(Arc::from([])),
+            Self::InRam(pts) => Ok(Arc::clone(pts)),
+            Self::Spilled(slot) => spill
+                .ok_or_else(|| "missing_patch_spill_store".to_owned())?
+                .read_cloud(*slot),
         }
     }
 }
@@ -310,7 +294,33 @@ struct KeyframeRecord {
     stamp_s: f64,
     patch_name: String,
     raw_odom: LtMapOptPose,
-    body_cloud: Arc<[LtMapOptPoint]>,
+    body_cloud: PatchCloud,
+    filtered_cloud: Arc<[LtMapOptPoint]>,
+}
+
+fn keyframe_motion_due(
+    last_odom: LtMapOptPose,
+    cur_odom: LtMapOptPose,
+    dt: f64,
+    cfg: &OnlineMappingConfig,
+) -> bool {
+    if cfg.keyframe_min_interval_s > 0.0 && dt < cfg.keyframe_min_interval_s {
+        return false;
+    }
+    let dist = pose_translation_distance(last_odom, cur_odom);
+    let yaw = pose_yaw_difference(last_odom, cur_odom);
+    // Never append pure-time duplicate keyframes while stationary.
+    let stationary = dist < STATIONARY_TRANSLATION_M && yaw < STATIONARY_YAW_RAD;
+    let time_due = !stationary && cfg.keyframe_max_time_s > 0.0 && dt >= cfg.keyframe_max_time_s;
+    dist >= cfg.keyframe_distance_m || yaw >= cfg.keyframe_angle_rad || time_due
+}
+
+fn preview_filter_cloud(
+    cloud: &[LtMapOptPoint],
+    cfg: &OnlineMappingConfig,
+) -> Arc<[LtMapOptPoint]> {
+    let leaf = cfg.online_config.voxel_m.max(0.4);
+    voxel_downsample(cloud, leaf, cfg.preview_max_points).into()
 }
 
 /// Owned snapshot of keyframe archive state so background save workers can
@@ -326,10 +336,25 @@ pub struct SaveArchiveSnapshot {
     filtered_point_bytes: usize,
     dropped_frames: usize,
     patch_complete: bool,
-    dufo_cache: Option<DufoCacheData>,
+    spill: Option<Arc<PatchSpillFile>>,
 }
 
 impl SaveArchiveSnapshot {
+    fn empty() -> Self {
+        Self {
+            keyframes: Vec::new(),
+            opt_poses: Vec::new(),
+            loop_results: Vec::new(),
+            accepted_loops: 0,
+            optimizations: 0,
+            graph_error: 0.0,
+            filtered_point_bytes: 0,
+            dropped_frames: 0,
+            patch_complete: true,
+            spill: None,
+        }
+    }
+
     pub fn write_to_dir(
         &self,
         map_dir: &Path,
@@ -347,7 +372,7 @@ impl SaveArchiveSnapshot {
             self.filtered_point_bytes,
             self.dropped_frames,
             self.patch_complete,
-            self.dufo_cache.as_ref(),
+            self.spill.as_deref(),
             fallback_cloud,
             lidar_origin_in_patch,
         )
@@ -360,6 +385,7 @@ pub struct OnlineLoopSummary {
     pub keyframes: usize,
     pub registered_keyframes: usize,
     pub retained_patches: usize,
+    pub spilled_patches: usize,
     pub max_patch_snapshots: usize,
     pub patch_point_bytes: usize,
     pub filtered_point_bytes: usize,
@@ -387,10 +413,12 @@ struct OnlineLoopCore {
     next_patch_idx: usize,
     patch_stride: usize,
     retained_patches: usize,
+    ram_cached_indices: VecDeque<usize>,
+    ram_cached_count: usize,
+    spilled_patches: usize,
+    spill: Option<Arc<PatchSpillFile>>,
     stamp_offset_s: f64,
     needs_stamp_rebase: bool,
-    dufo_complete: bool,
-    dufo_worker: Option<OnlineDufoWorker>,
 }
 
 impl OnlineLoopCore {
@@ -412,44 +440,13 @@ impl OnlineLoopCore {
             next_patch_idx: 0,
             patch_stride: 1,
             retained_patches: 0,
+            ram_cached_indices: VecDeque::new(),
+            ram_cached_count: 0,
+            spilled_patches: 0,
+            spill: None,
             stamp_offset_s: 0.0,
             needs_stamp_rebase: false,
-            dufo_complete: true,
-            dufo_worker: None,
         })
-    }
-
-    fn ensure_dufo_worker(&mut self) -> Option<&OnlineDufoWorker> {
-        if !self.cfg.enable_online_dufo {
-            return None;
-        }
-        Some(self.dufo_worker.get_or_insert_with(OnlineDufoWorker::spawn))
-    }
-
-    fn send_dufo_rebuild(&mut self) {
-        if self.keyframes.is_empty() || !self.cfg.enable_online_dufo {
-            return;
-        }
-        let mut kfs = Vec::with_capacity(self.retained_patches);
-        let mut poses = Vec::with_capacity(self.retained_patches);
-        for (kf, &pose) in self.keyframes.iter().zip(self.backend.poses().iter()) {
-            if !kf.body_cloud.is_empty() {
-                kfs.push(Arc::clone(&kf.body_cloud));
-                poses.push(pose);
-            }
-        }
-        if kfs.is_empty() {
-            return;
-        }
-        let origin = self.cfg.dufo_sensor_origin;
-        if let Some(worker) = self.ensure_dufo_worker() {
-            worker.send(DufoCmd::Rebuild {
-                keyframes: kfs,
-                poses,
-                sensor_origin: origin,
-            });
-            self.dufo_complete = true;
-        }
     }
 
     // Dyadic stride eviction keeps anchor index 0 and <= max_patch_snapshots
@@ -458,46 +455,91 @@ impl OnlineLoopCore {
         &mut self,
         index: usize,
         incoming: Arc<[LtMapOptPoint]>,
-    ) -> Arc<[LtMapOptPoint]> {
+    ) -> PatchCloud {
         let limit = self.cfg.max_patch_snapshots;
-        if limit == 0 {
-            self.retained_patches += 1;
-            return incoming;
-        }
-        if index % self.patch_stride != 0 {
-            return Arc::from([]);
-        }
-        while self.retained_patches >= limit {
-            self.patch_stride = self.patch_stride.saturating_mul(2).max(2);
-            let empty: Arc<[LtMapOptPoint]> = Arc::from([]);
-            for (i, kf) in self.keyframes.iter_mut().enumerate() {
-                if !kf.body_cloud.is_empty() && i % self.patch_stride != 0 {
-                    kf.body_cloud = Arc::clone(&empty);
-                    self.retained_patches -= 1;
-                }
+        if limit > 0 {
+            if index % self.patch_stride != 0 {
+                return PatchCloud::Empty;
             }
-            self.dufo_complete = false;
-            if index % self.patch_stride != 0 || self.retained_patches >= limit {
-                return empty;
+            while self.retained_patches >= limit {
+                self.patch_stride = self.patch_stride.saturating_mul(2).max(2);
+                for (i, kf) in self.keyframes.iter_mut().enumerate() {
+                    if kf.body_cloud.is_retained() && i % self.patch_stride != 0 {
+                        match kf.body_cloud {
+                            PatchCloud::InRam(_) => {
+                                self.ram_cached_count = self.ram_cached_count.saturating_sub(1);
+                            }
+                            PatchCloud::Spilled(_) => {
+                                self.spilled_patches = self.spilled_patches.saturating_sub(1);
+                            }
+                            PatchCloud::Empty => {}
+                        }
+                        kf.body_cloud = PatchCloud::Empty;
+                        self.retained_patches -= 1;
+                    }
+                }
+                if index % self.patch_stride != 0 || self.retained_patches >= limit {
+                    return PatchCloud::Empty;
+                }
             }
         }
         self.retained_patches += 1;
-        incoming
+        self.ram_cached_count += 1;
+        self.ram_cached_indices.push_back(index);
+        PatchCloud::InRam(incoming)
     }
 
-    fn set_dufo_sensor_origin(&mut self, origin: [f32; 3]) {
-        if !origin.iter().all(|v| v.is_finite()) {
+    fn spill_excess_ram_clouds(&mut self) {
+        let limit = self.cfg.patch_ram_cache_limit;
+        if limit == 0 {
             return;
         }
-        let prev = self.cfg.dufo_sensor_origin;
-        if (prev[0] - origin[0]).abs() <= 1e-6
-            && (prev[1] - origin[1]).abs() <= 1e-6
-            && (prev[2] - origin[2]).abs() <= 1e-6
-        {
-            return;
+        while self.ram_cached_count > limit {
+            let Some(evict_idx) = self.ram_cached_indices.pop_front() else {
+                break;
+            };
+            let Some(in_ram) = self.keyframes.get(evict_idx).and_then(|kf| match &kf.body_cloud {
+                PatchCloud::InRam(pts) => Some(Arc::clone(pts)),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let spill = match self.spill.as_ref() {
+                Some(s) => Arc::clone(s),
+                None => match PatchSpillFile::create(self.cfg.spill_dir.as_deref()) {
+                    Ok(s) => {
+                        let arc = Arc::new(s);
+                        self.spill = Some(Arc::clone(&arc));
+                        arc
+                    }
+                    Err(_) => {
+                        self.ram_cached_indices.push_front(evict_idx);
+                        break;
+                    }
+                },
+            };
+            match spill.append_cloud(&in_ram) {
+                Ok(slot) => {
+                    self.keyframes[evict_idx].body_cloud = PatchCloud::Spilled(slot);
+                    self.ram_cached_count = self.ram_cached_count.saturating_sub(1);
+                    self.spilled_patches += 1;
+                }
+                Err(_) => {
+                    self.ram_cached_indices.push_front(evict_idx);
+                    break;
+                }
+            }
         }
-        self.cfg.dufo_sensor_origin = origin;
-        self.send_dufo_rebuild();
+    }
+
+    fn load_keyframe_cloud(&self, index: usize) -> Result<Option<Arc<[LtMapOptPoint]>>, String> {
+        let Some(kf) = self.keyframes.get(index) else {
+            return Ok(None);
+        };
+        if !kf.body_cloud.is_retained() {
+            return Ok(None);
+        }
+        kf.body_cloud.load(self.spill.as_deref()).map(Some)
     }
 
     fn configure(&mut self, cfg: OnlineMappingConfig) -> Result<(), String> {
@@ -508,9 +550,6 @@ impl OnlineLoopCore {
             .reset(cfg.preview_voxel_m, cfg.preview_max_points)
             .map_err(|e| e.to_owned())?;
         self.cfg = cfg;
-        if !self.cfg.enable_online_dufo {
-            self.dufo_worker = None;
-        }
         self.clear_records();
         Ok(())
     }
@@ -534,12 +573,12 @@ impl OnlineLoopCore {
         self.next_patch_idx = 0;
         self.patch_stride = 1;
         self.retained_patches = 0;
+        self.ram_cached_indices.clear();
+        self.ram_cached_count = 0;
+        self.spilled_patches = 0;
+        self.spill = None;
         self.stamp_offset_s = 0.0;
         self.needs_stamp_rebase = false;
-        self.dufo_complete = true;
-        if let Some(ref worker) = self.dufo_worker {
-            worker.send(DufoCmd::Reset);
-        }
     }
 
     fn effective_stamp_s(&self, raw_stamp_s: f64) -> f64 {
@@ -576,16 +615,12 @@ impl OnlineLoopCore {
         if force {
             return true;
         }
-        let cur = pose_to_opt(odom_pose);
-        let dist = pose_translation_distance(last.raw_odom, cur);
-        let yaw = pose_yaw_difference(last.raw_odom, cur);
-        let dt = eff_stamp - last.stamp_s;
-        if self.cfg.keyframe_min_interval_s > 0.0 && dt < self.cfg.keyframe_min_interval_s {
-            return false;
-        }
-        dist >= self.cfg.keyframe_distance_m
-            || yaw >= self.cfg.keyframe_angle_rad
-            || (self.cfg.keyframe_max_time_s > 0.0 && dt >= self.cfg.keyframe_max_time_s)
+        keyframe_motion_due(
+            last.raw_odom,
+            pose_to_opt(odom_pose),
+            eff_stamp - last.stamp_s,
+            &self.cfg,
+        )
     }
 
     fn append_keyframe(
@@ -651,13 +686,16 @@ impl OnlineLoopCore {
         let patch_num = self.next_patch_idx.max(index);
         self.next_patch_idx = patch_num + 1;
         let patch_name = format!("patch_{patch_num:06}.pcd");
+        let filtered_cloud = preview_filter_cloud(&body_cloud, &self.cfg);
         let stored_cloud = self.store_patch_cloud(index, Arc::clone(&body_cloud));
         self.keyframes.push(KeyframeRecord {
             stamp_s: adj_stamp_s,
             patch_name,
             raw_odom: odom_opt,
             body_cloud: stored_cloud,
+            filtered_cloud,
         });
+        self.spill_excess_ram_clouds();
 
         let target_frames = self
             .backend
@@ -670,31 +708,24 @@ impl OnlineLoopCore {
         if loop_accepted {
             self.optimizations += 1;
             self.rebuild_preview();
-            self.send_dufo_rebuild();
         } else if let Some(&pose) = self.backend.poses().last() {
             self.preview.add_transformed_points(&body_cloud, pose);
-            if !self.keyframes[index].body_cloud.is_empty() {
-                let cloud = Arc::clone(&self.keyframes[index].body_cloud);
-                let origin = self.cfg.dufo_sensor_origin;
-                if let Some(worker) = self.ensure_dufo_worker() {
-                    if !worker.try_append(cloud, pose, origin) {
-                        self.dufo_complete = false;
-                    }
-                }
-            }
         }
         self.revision += 1;
         Ok(loop_res)
     }
 
     fn rebuild_preview(&mut self) {
-        let _ = self
-            .preview
-            .reset(self.cfg.preview_voxel_m, self.cfg.preview_max_points);
+        let voxel_m = self.preview.resolution_m().max(self.cfg.preview_voxel_m);
+        let _ = self.preview.reset(voxel_m, self.cfg.preview_max_points);
         let poses = self.backend.poses();
         for (kf, &pose) in self.keyframes.iter().zip(poses.iter()) {
-            if !kf.body_cloud.is_empty() {
-                self.preview.add_transformed_points(&kf.body_cloud, pose);
+            if !kf.filtered_cloud.is_empty() {
+                self.preview.add_transformed_points(&kf.filtered_cloud, pose);
+            } else if let Ok(cloud) = kf.body_cloud.load(self.spill.as_deref()) {
+                if !cloud.is_empty() {
+                    self.preview.add_transformed_points(&cloud, pose);
+                }
             }
         }
     }
@@ -744,13 +775,14 @@ impl OnlineLoopCore {
         let patch_point_bytes: usize = self
             .keyframes
             .iter()
-            .map(|k| k.body_cloud.len() * std::mem::size_of::<LtMapOptPoint>())
+            .map(|k| k.body_cloud.ram_point_bytes())
             .sum();
         OnlineLoopSummary {
             revision: self.revision,
             keyframes: self.keyframes.len(),
             registered_keyframes: self.backend.poses().len(),
             retained_patches: self.retained_patches,
+            spilled_patches: self.spilled_patches,
             max_patch_snapshots: self.cfg.max_patch_snapshots,
             patch_point_bytes,
             filtered_point_bytes: self.backend.filtered_point_bytes(),
@@ -766,12 +798,7 @@ impl OnlineLoopCore {
     }
 
     fn snapshot_for_save(&self) -> SaveArchiveSnapshot {
-        let dufo_cache = if self.dufo_complete {
-            self.dufo_worker.as_ref().and_then(OnlineDufoWorker::snapshot)
-        } else {
-            None
-        };
-        // `KeyframeRecord::body_cloud` is `Arc<[LtMapOptPoint]>`, so cloning is O(keyframes).
+        // Cloning `KeyframeRecord` is O(keyframes) (Arc refcount bump or Copy SpillSlot).
         SaveArchiveSnapshot {
             keyframes: self.keyframes.clone(),
             opt_poses: self.backend.poses().to_vec(),
@@ -782,7 +809,7 @@ impl OnlineLoopCore {
             filtered_point_bytes: self.backend.filtered_point_bytes(),
             dropped_frames: self.dropped_frames,
             patch_complete: self.dropped_frames == 0 && self.patch_stride == 1,
-            dufo_cache,
+            spill: self.spill.clone(),
         }
     }
 
@@ -845,19 +872,21 @@ impl OnlineLoopCore {
             if let Some(num) = parse_patch_number(&kf.patch_name) {
                 self.next_patch_idx = self.next_patch_idx.max(num + 1);
             }
+            let filtered_cloud = preview_filter_cloud(&cloud, &self.cfg);
             let stored_cloud = self.store_patch_cloud(restored_idx, cloud.into());
             self.keyframes.push(KeyframeRecord {
                 stamp_s,
                 patch_name: kf.patch_name.clone(),
                 raw_odom,
                 body_cloud: stored_cloud,
+                filtered_cloud,
             });
+            self.spill_excess_ram_clouds();
             self.loop_results.push((res, target_frames));
         }
         self.next_patch_idx = self.next_patch_idx.max(self.keyframes.len());
         self.needs_stamp_rebase = !self.keyframes.is_empty();
         self.rebuild_preview();
-        self.send_dufo_rebuild();
         self.revision += 1;
         Ok(self.keyframes.len())
     }
@@ -873,6 +902,7 @@ enum WorkerCmd {
     },
     Snapshot(mpsc::Sender<SaveArchiveSnapshot>),
     OptimizedPoses(mpsc::Sender<Vec<Pose3d>>),
+    LoadCloud(usize, mpsc::Sender<Result<Option<Arc<[LtMapOptPoint]>>, String>>),
     Flush(mpsc::Sender<()>),
     Shutdown,
 }
@@ -889,6 +919,7 @@ struct OnlineLoopWorker {
     published: Arc<Mutex<PublishedAsyncState>>,
     in_flight: Arc<AtomicUsize>,
     dropped_async: Arc<AtomicUsize>,
+    pending_discontinuity: Arc<AtomicBool>,
     map_frame: String,
 }
 
@@ -908,11 +939,13 @@ impl OnlineLoopWorker {
         let published = Arc::new(Mutex::new(initial_pub));
         let in_flight = Arc::new(AtomicUsize::new(0));
         let dropped_async = Arc::new(AtomicUsize::new(0));
+        let pending_discontinuity = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::sync_channel::<WorkerCmd>(ASYNC_WORKER_QUEUE_CAP);
 
         let pub_w = Arc::clone(&published);
         let inflight_w = Arc::clone(&in_flight);
         let dropped_w = Arc::clone(&dropped_async);
+        let discont_w = Arc::clone(&pending_discontinuity);
         let frame_w = map_frame.clone();
         let handle = thread::Builder::new()
             .name("lt-online-loop".to_owned())
@@ -927,6 +960,9 @@ impl OnlineLoopWorker {
                             cloud,
                             relocalized,
                         } => {
+                            if discont_w.swap(false, Ordering::AcqRel) {
+                                core.needs_stamp_rebase = true;
+                            }
                             let _ = core.append_keyframe(
                                 stamp_s,
                                 &odom_pose,
@@ -953,6 +989,9 @@ impl OnlineLoopWorker {
                         }
                         WorkerCmd::OptimizedPoses(reply) => {
                             let _ = reply.send(core.optimized_poses());
+                        }
+                        WorkerCmd::LoadCloud(index, reply) => {
+                            let _ = reply.send(core.load_keyframe_cloud(index));
                         }
                         WorkerCmd::Flush(reply) => {
                             let dropped = dropped_w.load(Ordering::Relaxed);
@@ -982,6 +1021,7 @@ impl OnlineLoopWorker {
             published,
             in_flight,
             dropped_async,
+            pending_discontinuity,
             map_frame,
         }
     }
@@ -994,6 +1034,63 @@ impl OnlineLoopWorker {
             .join()
             .expect("online loop worker panicked")
     }
+}
+
+enum PendingSaveSnapshotInner {
+    Ready(SaveArchiveSnapshot),
+    Queued {
+        rx: mpsc::Receiver<SaveArchiveSnapshot>,
+        dropped_async: Arc<AtomicUsize>,
+    },
+    DeferredSend {
+        tx: mpsc::SyncSender<WorkerCmd>,
+        cmd: WorkerCmd,
+        rx: mpsc::Receiver<SaveArchiveSnapshot>,
+        dropped_async: Arc<AtomicUsize>,
+    },
+}
+
+/// Non-blocking save snapshot handle resolved on the spawned save thread so the
+/// 50 Hz `slamd` loop never stalls behind in-flight `lt-online-loop` PGO/ICP work.
+pub struct PendingSaveSnapshot {
+    inner: PendingSaveSnapshotInner,
+}
+
+impl PendingSaveSnapshot {
+    pub fn recv(self) -> SaveArchiveSnapshot {
+        match self.inner {
+            PendingSaveSnapshotInner::Ready(snap) => snap,
+            PendingSaveSnapshotInner::Queued { rx, dropped_async } => {
+                finalize_async_snapshot(rx.recv().ok(), &dropped_async)
+            }
+            PendingSaveSnapshotInner::DeferredSend {
+                tx,
+                cmd,
+                rx,
+                dropped_async,
+            } => {
+                if tx.send(cmd).is_err() {
+                    return SaveArchiveSnapshot::empty();
+                }
+                finalize_async_snapshot(rx.recv().ok(), &dropped_async)
+            }
+        }
+    }
+}
+
+fn finalize_async_snapshot(
+    snap: Option<SaveArchiveSnapshot>,
+    dropped_async: &AtomicUsize,
+) -> SaveArchiveSnapshot {
+    let Some(mut snap) = snap else {
+        return SaveArchiveSnapshot::empty();
+    };
+    let dropped = dropped_async.load(Ordering::Relaxed);
+    snap.dropped_frames = snap.dropped_frames.saturating_add(dropped);
+    if dropped > 0 {
+        snap.patch_complete = false;
+    }
+    snap
 }
 
 pub struct OnlineLoopBackend {
@@ -1113,23 +1210,19 @@ impl OnlineLoopBackend {
         Ok(())
     }
 
-    pub fn set_dufo_sensor_origin(&mut self, origin: [f32; 3]) {
-        if !origin.iter().all(|v| v.is_finite()) {
-            return;
-        }
-        let prev = self.cfg.dufo_sensor_origin;
-        if (prev[0] - origin[0]).abs() <= 1e-6
-            && (prev[1] - origin[1]).abs() <= 1e-6
-            && (prev[2] - origin[2]).abs() <= 1e-6
-        {
-            return;
-        }
-        self.cfg.dufo_sensor_origin = origin;
-        self.with_core_mut(|core| core.set_dufo_sensor_origin(origin));
-    }
-
     pub fn reset(&mut self) {
         self.with_core_mut(|core| core.reset());
+    }
+
+    /// Marks an upstream sensor time discontinuity so the next keyframe rebases
+    /// timestamps monotonically without wiping accumulated mapping history.
+    pub fn mark_session_discontinuity(&mut self) {
+        self.local_needs_rebase = true;
+        if let Some(ref mut core) = self.sync_core {
+            core.needs_stamp_rebase = true;
+        } else if let Some(ref worker) = self.worker {
+            worker.pending_discontinuity.store(true, Ordering::Release);
+        }
     }
 
     pub fn should_accept_keyframe(
@@ -1167,16 +1260,12 @@ impl OnlineLoopBackend {
         if force {
             return true;
         }
-        let cur = pose_to_opt(odom_pose);
-        let dist = pose_translation_distance(last_odom, cur);
-        let yaw = pose_yaw_difference(last_odom, cur);
-        let dt = eff_stamp - last_stamp;
-        if self.cfg.keyframe_min_interval_s > 0.0 && dt < self.cfg.keyframe_min_interval_s {
-            return false;
-        }
-        dist >= self.cfg.keyframe_distance_m
-            || yaw >= self.cfg.keyframe_angle_rad
-            || (self.cfg.keyframe_max_time_s > 0.0 && dt >= self.cfg.keyframe_max_time_s)
+        keyframe_motion_due(
+            last_odom,
+            pose_to_opt(odom_pose),
+            eff_stamp - last_stamp,
+            &self.cfg,
+        )
     }
 
     /// Non-blocking submission for real-time LiDAR threads when async worker is active.
@@ -1314,6 +1403,22 @@ impl OnlineLoopBackend {
         Vec::new()
     }
 
+    /// Reads back a retained body-frame keyframe cloud on demand (from RAM cache or disk spill).
+    pub fn load_keyframe_cloud(&self, index: usize) -> Result<Option<Arc<[LtMapOptPoint]>>, String> {
+        if let Some(ref core) = self.sync_core {
+            return core.load_keyframe_cloud(index);
+        }
+        if let Some(ref worker) = self.worker {
+            let (tx, rx) = mpsc::channel();
+            if worker.tx.send(WorkerCmd::LoadCloud(index, tx)).is_ok() {
+                return rx
+                    .recv()
+                    .map_err(|_| "online loop worker disconnected".to_owned())?;
+            }
+        }
+        Ok(None)
+    }
+
     pub fn preview_cloud(&self, stamp_s: f64, frame_id: &str) -> Cloud {
         if let Some(ref core) = self.sync_core {
             return core.preview_cloud(stamp_s, frame_id);
@@ -1356,6 +1461,41 @@ impl OnlineLoopBackend {
         self.summary().filtered_point_bytes
     }
 
+    /// Enqueues a save-snapshot request without blocking on `lt-online-loop`; resolve
+    /// via `PendingSaveSnapshot::recv()` on the background save worker thread.
+    pub fn request_snapshot_for_save(&self) -> PendingSaveSnapshot {
+        if let Some(ref core) = self.sync_core {
+            return PendingSaveSnapshot {
+                inner: PendingSaveSnapshotInner::Ready(core.snapshot_for_save()),
+            };
+        }
+        if let Some(ref worker) = self.worker {
+            let (tx, rx) = mpsc::channel();
+            let dropped_async = Arc::clone(&worker.dropped_async);
+            match worker.tx.try_send(WorkerCmd::Snapshot(tx)) {
+                Ok(()) => {
+                    return PendingSaveSnapshot {
+                        inner: PendingSaveSnapshotInner::Queued { rx, dropped_async },
+                    };
+                }
+                Err(mpsc::TrySendError::Full(cmd)) => {
+                    return PendingSaveSnapshot {
+                        inner: PendingSaveSnapshotInner::DeferredSend {
+                            tx: worker.tx.clone(),
+                            cmd,
+                            rx,
+                            dropped_async,
+                        },
+                    };
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {}
+            }
+        }
+        PendingSaveSnapshot {
+            inner: PendingSaveSnapshotInner::Ready(SaveArchiveSnapshot::empty()),
+        }
+    }
+
     pub fn snapshot_for_save(&self) -> SaveArchiveSnapshot {
         if let Some(ref core) = self.sync_core {
             return core.snapshot_for_save();
@@ -1373,18 +1513,7 @@ impl OnlineLoopBackend {
                 }
             }
         }
-        SaveArchiveSnapshot {
-            keyframes: Vec::new(),
-            opt_poses: Vec::new(),
-            loop_results: Vec::new(),
-            accepted_loops: 0,
-            optimizations: 0,
-            graph_error: 0.0,
-            filtered_point_bytes: 0,
-            dropped_frames: 0,
-            patch_complete: true,
-            dufo_cache: None,
-        }
+        SaveArchiveSnapshot::empty()
     }
 
     /// Writes `map.pcd`, `patches/*.pcd`, `poses.txt`, `poses.raw.txt`, `trajectory.txt`,
@@ -1411,107 +1540,6 @@ fn parse_patch_number(name: &str) -> Option<usize> {
     stem.parse::<usize>().ok()
 }
 
-fn write_dufo_world_pcd(path: &Path, points: &[LtMapDufoPointXyzi]) -> Result<(), String> {
-    let file = File::create(path)
-        .map_err(|_| format!("failed to write pcd: {}", path.display()))?;
-    let mut out = BufWriter::with_capacity(256 * 1024, file);
-    let header = make_pcd_header(points.len());
-    out.write_all(header.as_bytes())
-        .map_err(|_| format!("failed while writing pcd: {}", path.display()))?;
-    let mut buf = Vec::with_capacity(points.len().min(16_384) * 16);
-    for chunk in points.chunks(16_384) {
-        buf.clear();
-        for p in chunk {
-            buf.extend_from_slice(&p.x.to_le_bytes());
-            buf.extend_from_slice(&p.y.to_le_bytes());
-            buf.extend_from_slice(&p.z.to_le_bytes());
-            buf.extend_from_slice(&p.intensity.to_le_bytes());
-        }
-        out.write_all(&buf)
-            .map_err(|_| format!("failed while writing pcd: {}", path.display()))?;
-    }
-    out.flush()
-        .map_err(|_| format!("failed while writing pcd: {}", path.display()))
-}
-
-fn transform_clouds_to_world(
-    clouds: &[(&[LtMapOptPoint], LtMapOptPose)],
-    total_points: usize,
-    threads: usize,
-) -> Vec<LtMapDufoPointXyzi> {
-    let mut world_points = vec![LtMapDufoPointXyzi::default(); total_points];
-    if total_points >= 65_536 && clouds.len() >= 4 && threads >= 2 {
-        let mut prefix = Vec::with_capacity(clouds.len());
-        let mut acc = 0usize;
-        for &(pts, pose) in clouds {
-            prefix.push((acc, pts, pose));
-            acc += pts.len();
-        }
-        let workers = threads.max(2).min(prefix.len());
-        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(workers);
-        let mut start_kf = 0usize;
-        for k in 1..workers {
-            let target = (total_points * k) / workers;
-            let mut end_kf = start_kf + 1;
-            while end_kf < prefix.len() - (workers - k) && prefix[end_kf].0 < target {
-                end_kf += 1;
-            }
-            ranges.push((start_kf, end_kf));
-            start_kf = end_kf;
-        }
-        ranges.push((start_kf, prefix.len()));
-        let mut slices = Vec::with_capacity(ranges.len());
-        let mut rest = world_points.as_mut_slice();
-        for (kf0, kf1) in ranges {
-            let pt0 = prefix[kf0].0;
-            let pt1 = if kf1 < prefix.len() {
-                prefix[kf1].0
-            } else {
-                total_points
-            };
-            let (head, tail) = rest.split_at_mut(pt1 - pt0);
-            slices.push((&prefix[kf0..kf1], head));
-            rest = tail;
-        }
-        thread::scope(|ev_scope| {
-            for (chunk, dst) in slices {
-                ev_scope.spawn(move || {
-                    let mut off = 0usize;
-                    for &(_, pts, pose) in chunk {
-                        let xf = PoseTransform::from_pose(&opt_pose_to_dufo(pose));
-                        for p in pts {
-                            let w = xf.apply_xyz(p.x, p.y, p.z);
-                            dst[off] = LtMapDufoPointXyzi {
-                                x: w[0],
-                                y: w[1],
-                                z: w[2],
-                                intensity: p.intensity,
-                            };
-                            off += 1;
-                        }
-                    }
-                });
-            }
-        });
-    } else {
-        let mut off = 0usize;
-        for &(pts, pose) in clouds {
-            let xf = PoseTransform::from_pose(&opt_pose_to_dufo(pose));
-            for p in pts {
-                let w = xf.apply_xyz(p.x, p.y, p.z);
-                world_points[off] = LtMapDufoPointXyzi {
-                    x: w[0],
-                    y: w[1],
-                    z: w[2],
-                    intensity: p.intensity,
-                };
-                off += 1;
-            }
-        }
-    }
-    world_points
-}
-
 #[allow(clippy::too_many_arguments)]
 fn write_archive_parts(
     map_dir: &Path,
@@ -1524,7 +1552,7 @@ fn write_archive_parts(
     filtered_point_bytes: usize,
     dropped_frames: usize,
     patch_complete: bool,
-    dufo_cache: Option<&DufoCacheData>,
+    spill: Option<&PatchSpillFile>,
     fallback_cloud: &[LtMapOptPoint],
     lidar_origin_in_patch: [f64; 3],
 ) -> Result<usize, String> {
@@ -1538,11 +1566,11 @@ fn write_archive_parts(
     let mut orig_to_saved: Vec<Option<usize>> = vec![None; keyframes.len()];
     let mut opt_keyframes = Vec::with_capacity(keyframes.len());
     let mut raw_keyframes = Vec::with_capacity(keyframes.len());
-    let mut in_mem_clouds: Vec<(&[LtMapOptPoint], LtMapOptPose)> = Vec::with_capacity(keyframes.len());
     let mut total_points = 0usize;
+    let mut any_spilled = false;
 
     for (idx, kf) in keyframes.iter().enumerate() {
-        if kf.body_cloud.is_empty() {
+        if !kf.body_cloud.is_retained() || kf.body_cloud.point_count() == 0 {
             continue;
         }
         orig_to_saved[idx] = Some(saved_records.len());
@@ -1556,85 +1584,49 @@ fn write_archive_parts(
             patch_name: kf.patch_name.clone(),
             pose: kf.raw_odom,
         });
-        in_mem_clouds.push((&kf.body_cloud, opt_pose));
-        total_points += kf.body_cloud.len();
+        total_points += kf.body_cloud.point_count();
+        any_spilled |= kf.body_cloud.is_spilled();
     }
 
-    // Write `patches/*.pcd` (in parallel when >=4 keyframes) while streaming `map.pcd`
-    // and verified `dufo_cache.bin` directly from in-memory data (zero disk re-read).
+    // Write `patches/*.pcd` (in parallel when >=4 keyframes, reading spilled clouds one at a time
+    // to bound RAM). Stream `map.pcd` in parallel when all clouds are in RAM, or stream from
+    // written patches after spill write so peak RAM stays O(1) for 2h / 12k-keyframe runs.
     let map_pcd_path = map_dir.join("map.pcd");
-    let dufo_cache_path = map_dir.join(DUFO_CACHE_FILENAME);
-    let cache_match = dufo_cache.filter(|c| {
-        !opt_keyframes.is_empty()
-            && total_points > 0
-            && c.integrated_count == opt_keyframes.len()
-            && (c.sensor_origin[0] - lidar_origin_in_patch[0] as f32).abs() <= 1e-6
-            && (c.sensor_origin[1] - lidar_origin_in_patch[1] as f32).abs() <= 1e-6
-            && (c.sensor_origin[2] - lidar_origin_in_patch[2] as f32).abs() <= 1e-6
-    });
     if !opt_keyframes.is_empty() {
         let first_err: Mutex<Option<String>> = Mutex::new(None);
-        let cache_threads = thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .clamp(1, 4);
-        // Transform once when emitting dufo_cache.bin so map.pcd and cache evaluation share it.
-        let shared_world = cache_match.map(|_| {
-            let wp = transform_clouds_to_world(&in_mem_clouds, total_points, cache_threads);
-            let mut spans = Vec::with_capacity(in_mem_clouds.len());
-            let mut off = 0usize;
-            for &(pts, _) in &in_mem_clouds {
-                let len = pts.len();
-                let (fw, lw) = if len > 0 {
-                    let f = &wp[off];
-                    let l = &wp[off + len - 1];
-                    ([f.x, f.y, f.z], [l.x, l.y, l.z])
-                } else {
-                    ([0.0; 3], [0.0; 3])
-                };
-                spans.push(DufoPatchSpan {
-                    len: len as u32,
-                    first_world: fw,
-                    last_world: lw,
-                });
-                off += len;
-            }
-            (wp, spans)
-        });
+        let in_mem_clouds: Vec<(&[LtMapOptPoint], LtMapOptPose)> = if !any_spilled {
+            saved_records
+                .iter()
+                .zip(opt_keyframes.iter())
+                .filter_map(|(kf, okf)| kf.body_cloud.as_in_ram().map(|pts| (pts, okf.pose)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         std::thread::scope(|s| {
-            let map_h = if let Some((ref wp, _)) = shared_world {
-                s.spawn(|| write_dufo_world_pcd(&map_pcd_path, wp))
-            } else {
-                s.spawn(|| write_transformed_clouds_pcd(&map_pcd_path, &in_mem_clouds))
-            };
-            let cache_h = cache_match.zip(shared_world.as_ref()).map(|(cache, (wp, spans))| {
-                let opt_kfs_ref = &opt_keyframes;
-                let cache_path_ref = &dufo_cache_path;
-                s.spawn(move || {
-                    let digest_in: Vec<(&str, LtMapDufoPose)> = opt_kfs_ref
-                        .iter()
-                        .map(|kf| (kf.patch_name.as_str(), opt_pose_to_dufo(kf.pose)))
-                        .collect();
-                    let digest = compute_poses_digest(&digest_in);
-                    let dufo_poses: Vec<LtMapDufoPose> =
-                        opt_kfs_ref.iter().map(|kf| opt_pose_to_dufo(kf.pose)).collect();
-                    if cache
-                        .grid
-                        .eval_and_write_cache_with_poses(
-                            cache_path_ref,
-                            cache.sensor_origin,
-                            &dufo_poses,
-                            digest,
-                            spans,
-                            wp,
-                            cache_threads,
-                        )
-                        .is_err()
-                    {
-                        let _ = fs::remove_file(cache_path_ref);
+            let map_h = (!any_spilled)
+                .then(|| s.spawn(|| write_transformed_clouds_pcd(&map_pcd_path, &in_mem_clouds)));
+            let patches_ref = &patches_dir;
+            let err_ref = &first_err;
+            let write_patches = move |slice: &[&KeyframeRecord]| {
+                for kf in slice {
+                    if err_ref.lock().map(|g| g.is_some()).unwrap_or(true) {
+                        return;
                     }
-                })
-            });
+                    let res = kf
+                        .body_cloud
+                        .load(spill)
+                        .and_then(|pts| write_pcd_binary(&patches_ref.join(&kf.patch_name), &pts));
+                    if let Err(e) = res {
+                        if let Ok(mut g) = err_ref.lock() {
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                        }
+                        return;
+                    }
+                }
+            };
             if saved_records.len() >= 4 {
                 let workers = thread::available_parallelism()
                     .map(|n| n.get())
@@ -1642,55 +1634,30 @@ fn write_archive_parts(
                     .clamp(1, 6)
                     .min(saved_records.len());
                 let chunk_len = saved_records.len().div_ceil(workers);
-                let patches_ref = &patches_dir;
-                let err_ref = &first_err;
                 for slice in saved_records.chunks(chunk_len) {
-                    s.spawn(move || {
-                        for kf in slice {
-                            if err_ref.lock().map(|g| g.is_some()).unwrap_or(true) {
-                                return;
-                            }
-                            if let Err(e) =
-                                write_pcd_binary(&patches_ref.join(&kf.patch_name), &kf.body_cloud)
-                            {
-                                if let Ok(mut g) = err_ref.lock() {
-                                    if g.is_none() {
-                                        *g = Some(e);
-                                    }
-                                }
-                                return;
-                            }
-                        }
-                    });
+                    s.spawn(move || write_patches(slice));
                 }
             } else {
-                for kf in &saved_records {
-                    if let Err(e) =
-                        write_pcd_binary(&patches_dir.join(&kf.patch_name), &kf.body_cloud)
-                    {
-                        if let Ok(mut g) = first_err.lock() {
-                            if g.is_none() {
-                                *g = Some(e);
-                            }
+                write_patches(&saved_records);
+            }
+            if let Some(h) = map_h {
+                if let Err(e) = h
+                    .join()
+                    .unwrap_or_else(|_| Err("map.pcd write panicked".to_owned()))
+                {
+                    if let Ok(mut g) = first_err.lock() {
+                        if g.is_none() {
+                            *g = Some(e);
                         }
-                        break;
-                    }
-                }
-            }
-            if let Some(h) = cache_h {
-                let _ = h.join();
-            }
-            if let Err(e) = map_h.join().unwrap_or_else(|_| Err("map.pcd write panicked".to_owned()))
-            {
-                if let Ok(mut g) = first_err.lock() {
-                    if g.is_none() {
-                        *g = Some(e);
                     }
                 }
             }
         });
         if let Some(err) = first_err.into_inner().ok().flatten() {
             return Err(err);
+        }
+        if any_spilled {
+            write_transformed_map_pcd(&map_pcd_path, &patches_dir, &opt_keyframes)?;
         }
     } else if !fallback_cloud.is_empty() {
         let fallback_patch = "patch_000000.pcd".to_owned();
@@ -2088,130 +2055,6 @@ mod tests {
         assert!(snap.accepted_loops > 0, "expected async worker to accept loop");
     }
 
-    // Verify write_archive emits dufo_cache.bin and clean_static_map hits it cleanly
-    // with rotated/translated poses and a calibrated non-zero sensor origin.
-    #[test]
-    fn archive_dufo_cache_hits_clean() {
-        use lingtu_map_core_rs::dufo::{clean_static_map, CleanStaticOptions};
-        let origin = [0.15_f32, -0.05_f32, 0.22_f32];
-        let mut cfg = OnlineMappingConfig::default();
-        cfg.patch_voxel_m = 0.0;
-        cfg.online_config.min_time_s = 1000.0;
-        cfg.dufo_sensor_origin = origin;
-        let mut ol = OnlineLoopBackend::new(cfg).unwrap();
-
-        let ghost = PointXyzit {
-            x: 2.025,
-            y: 0.025,
-            z: 0.22,
-            intensity: 1.0,
-            offset_time_ns: 0,
-            line: 0,
-            tag: 0,
-        };
-        let mut wall_pts = Vec::new();
-        for iy in -12..=12 {
-            for iz in -12..=12 {
-                wall_pts.push(PointXyzit {
-                    x: 4.0,
-                    y: iy as f32 * 0.05,
-                    z: iz as f32 * 0.05 + 0.22,
-                    intensity: 1.0,
-                    offset_time_ns: 0,
-                    line: 0,
-                    tag: 0,
-                });
-            }
-        }
-        let pose_from_rpy = |tx: f64, ty: f64, tz: f64, r: f64, p: f64, y: f64| {
-            opt_to_pose(lingtu_map_opt_core::se3::pose_with_rpy(
-                LtMapOptPose {
-                    x: tx,
-                    y: ty,
-                    z: tz,
-                    qw: 1.0,
-                    qx: 0.0,
-                    qy: 0.0,
-                    qz: 0.0,
-                },
-                r,
-                p,
-                y,
-            ))
-        };
-        let poses = [
-            pose_from_rpy(0.2, -0.1, 0.05, 0.03, -0.04, 0.35),
-            pose_from_rpy(0.22, -0.09, 0.04, -0.02, 0.03, 0.34),
-            pose_from_rpy(0.19, -0.11, 0.06, 0.01, -0.02, 0.36),
-            pose_from_rpy(0.21, -0.10, 0.05, 0.02, 0.01, 0.35),
-        ];
-        // Note: transform ghost/wall back into each frame so frames observe the same world target.
-        let inv_transform = |pose: &Pose3d, target: [f32; 3]| -> PointXyzit {
-            let p_opt = lingtu_map_opt_core::se3::inverse_pose(pose_to_opt(pose));
-            let w = PoseTransform::from_pose(&opt_pose_to_dufo(p_opt))
-                .apply_xyz(target[0], target[1], target[2]);
-            PointXyzit {
-                x: w[0],
-                y: w[1],
-                z: w[2],
-                intensity: 1.0,
-                offset_time_ns: 0,
-                line: 0,
-                tag: 0,
-            }
-        };
-        let world_wall: Vec<[f32; 3]> = {
-            let xf = PoseTransform::from_pose(&opt_pose_to_dufo(pose_to_opt(&poses[0])));
-            wall_pts.iter().map(|p| xf.apply_xyz(p.x, p.y, p.z)).collect()
-        };
-        let mut first = vec![ghost];
-        first.extend_from_slice(&wall_pts);
-        ol.append_keyframe(1.0, &poses[0], None, &first, false)
-            .unwrap();
-        for (i, pose) in poses.iter().enumerate().skip(1) {
-            let frame_wall: Vec<PointXyzit> = world_wall
-                .iter()
-                .map(|&w| inv_transform(pose, w))
-                .collect();
-            ol.append_keyframe(1.0 + i as f64, pose, None, &frame_wall, false)
-                .unwrap();
-        }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("lingtu-ol-dufo-{nanos}"));
-        let origin_f64 = [origin[0] as f64, origin[1] as f64, origin[2] as f64];
-        ol.write_archive(&dir, &[], origin_f64).unwrap();
-        assert!(dir.join(DUFO_CACHE_FILENAME).is_file());
-
-        let uncached_res = {
-            let bak = dir.join("cache.bak");
-            fs::rename(dir.join(DUFO_CACHE_FILENAME), &bak).unwrap();
-            let r = clean_static_map(&CleanStaticOptions {
-                map_dir: dir.clone(),
-                dry_run: true,
-                ..CleanStaticOptions::default()
-            });
-            fs::rename(&bak, dir.join(DUFO_CACHE_FILENAME)).unwrap();
-            r
-        };
-        // Corrupt patch payloads to confirm clean_static_map uses dufo_cache.bin directly.
-        for i in 0..4 {
-            fs::write(dir.join("patches").join(format!("patch_{i:06}.pcd")), b"bad").unwrap();
-        }
-        let cached_res = clean_static_map(&CleanStaticOptions {
-            map_dir: dir.clone(),
-            dry_run: true,
-            ..CleanStaticOptions::default()
-        });
-        assert_eq!(cached_res.stats.success, 1, "{}", cached_res.message);
-        assert_eq!(cached_res.stats.removed_points, uncached_res.stats.removed_points);
-        assert_eq!(cached_res.stats.removed_points, 1);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
     // Verify max_patch_snapshots bounds stored patch cloud memory while keeping all pose nodes,
     // loop closure, and clean archive write/restore intact.
     #[test]
@@ -2219,7 +2062,6 @@ mod tests {
         let mut cfg = OnlineMappingConfig::default();
         cfg.patch_voxel_m = 0.0;
         cfg.max_patch_snapshots = 8;
-        cfg.enable_online_dufo = false;
         cfg.online_config.voxel_m = 0.15;
         cfg.online_config.min_time_s = 30.0;
         cfg.online_config.submap_half_window = 2;
@@ -2246,13 +2088,13 @@ mod tests {
 
         let snap = ol.snapshot_for_save();
         assert_eq!(snap.keyframes.len(), 22);
-        assert!(!snap.keyframes[0].body_cloud.is_empty(), "anchor 0 must remain retained");
+        assert!(snap.keyframes[0].body_cloud.is_retained(), "anchor 0 must remain retained");
         let retained: usize = snap
             .keyframes
             .iter()
-            .filter(|k| !k.body_cloud.is_empty())
+            .filter(|k| k.body_cloud.is_retained())
             .count();
-        let stored_pts: usize = snap.keyframes.iter().map(|k| k.body_cloud.len()).sum();
+        let stored_pts: usize = snap.keyframes.iter().map(|k| k.body_cloud.point_count()).sum();
         assert!(retained <= 8 && retained >= 4, "retained={retained}");
         assert!(stored_pts <= 8 * single_frame_pts, "stored_pts={stored_pts}");
 
@@ -2281,7 +2123,6 @@ mod tests {
         let mut cfg = OnlineMappingConfig::default();
         cfg.patch_voxel_m = 0.0;
         cfg.max_patch_snapshots = 8;
-        cfg.enable_online_dufo = false;
         cfg.online_config.voxel_m = 0.15;
         cfg.online_config.min_time_s = 30.0;
         cfg.online_config.submap_half_window = 2;
@@ -2362,56 +2203,206 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // Verify disabling online DUFO skips spawning worker/cache and bounded sync_channel drops
-    // stale appends cleanly while still delivering Rebuild and Shutdown.
+    // Pure-time keyframes are skipped while stationary (dist < 0.10 m && yaw < 0.15 rad).
     #[test]
-    fn dufo_disabled_and_bounded() {
+    fn stationary_time_duplicates_skipped() {
         let mut cfg = OnlineMappingConfig::default();
-        cfg.patch_voxel_m = 0.0;
-        cfg.enable_online_dufo = false;
-        cfg.online_config.min_time_s = 1000.0;
-        let mut core = OnlineLoopCore::new(cfg).unwrap();
-        let cloud = room_body_cloud(&Pose3d::default());
-        for i in 0..4 {
-            let pose = Pose3d::translation(i as f64 * 0.4, 0.0, 0.0);
-            core.append_keyframe(1.0 + i as f64, &pose, None, &cloud, false)
-                .unwrap();
-        }
-        assert!(core.dufo_worker.is_none());
-        let snap = core.snapshot_for_save();
-        assert!(snap.dufo_cache.is_none());
+        cfg.keyframe_distance_m = 0.50;
+        cfg.keyframe_angle_rad = 0.25;
+        cfg.keyframe_min_interval_s = 1.0;
+        cfg.keyframe_max_time_s = 5.0;
+        let mut ol = OnlineLoopBackend::new(cfg).unwrap();
+        let sparse = vec![PointXyzit {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            intensity: 1.0,
+            offset_time_ns: 0,
+            line: 0,
+            tag: 0,
+        }];
+        ol.append_keyframe(1.0, &Pose3d::default(), None, &sparse, false)
+            .unwrap();
+
+        // Stationary jitter below (0.10 m, 0.15 rad) must NOT trigger even after 60 s.
+        let jitter_yaw = 0.05_f64;
+        let jitter = Pose3d {
+            x: 0.04,
+            y: -0.03,
+            z: 0.0,
+            qx: 0.0,
+            qy: 0.0,
+            qz: (0.5 * jitter_yaw).sin(),
+            qw: (0.5 * jitter_yaw).cos(),
+        };
+        assert!(!ol.should_accept_keyframe(61.0, &jitter, false));
+
+        // Translating >= 0.10 m breaks stationary deadband and allows max_time trigger.
+        let creep = Pose3d::translation(0.12, 0.0, 0.0);
+        assert!(ol.should_accept_keyframe(10.0, &creep, false));
+
+        // Rotating >= 0.15 rad also breaks stationary deadband and allows max_time trigger.
+        let turn_yaw = 0.18_f64;
+        let turn = Pose3d {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            qx: 0.0,
+            qy: 0.0,
+            qz: (0.5 * turn_yaw).sin(),
+            qw: (0.5 * turn_yaw).cos(),
+        };
+        assert!(ol.should_accept_keyframe(10.0, &turn, false));
+    }
+
+    // Spilled keyframe body clouds bound RAM cache, read back bit-for-bit identically,
+    // stream cleanly through write_archive + restore_archive, and unlink on drop.
+    #[test]
+    fn disk_spill_readback_bit_exact() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("lingtu-ol-nodufo-{nanos}"));
-        snap.write_to_dir(&dir, &[], [0.0; 3]).unwrap();
-        assert!(!dir.join(DUFO_CACHE_FILENAME).exists());
-        let _ = fs::remove_dir_all(&dir);
+        let work_dir = std::env::temp_dir().join(format!("lingtu-ol-spill-{nanos}"));
+        let spill_dir = work_dir.join("spill");
+        let archive_dir = work_dir.join("archive");
 
-        // Bounded DUFO worker drops burst appends without blocking and delivers Rebuild + Shutdown.
-        assert_eq!(DUFO_WORKER_QUEUE_CAP, 8);
-        let worker = OnlineDufoWorker::spawn();
-        let sample: Arc<[LtMapOptPoint]> = vec![
-            LtMapOptPoint {
-                x: 2.0,
-                y: 0.0,
-                z: 0.2,
-                intensity: 1.0,
-            };
-            64
-        ]
-        .into();
-        for _ in 0..32 {
-            let _ = worker.try_append(Arc::clone(&sample), LtMapOptPose::identity(), [0.0; 3]);
+        let mut cfg = OnlineMappingConfig::default();
+        cfg.patch_voxel_m = 0.0;
+        cfg.max_patch_snapshots = 12_000;
+        cfg.patch_ram_cache_limit = 4;
+        cfg.spill_dir = Some(spill_dir.clone());
+        cfg.online_config.min_time_s = 1000.0;
+
+        let mut ol = OnlineLoopBackend::new(cfg.clone()).unwrap();
+        let mut expected_clouds: Vec<Vec<LtMapOptPoint>> = Vec::new();
+        for kf_idx in 0..16usize {
+            let mut pts = Vec::with_capacity(24);
+            let mut exp = Vec::with_capacity(24);
+            for j in 0..24usize {
+                let x = (kf_idx as f32) * 1.125 + (j as f32) * 0.03125 + 0.1;
+                let y = -((j as f32) * 0.1875) + (kf_idx as f32) * 0.0625;
+                let z = ((kf_idx ^ j) as f32) * 0.015625;
+                let intensity = (kf_idx * 100 + j) as f32 + 0.25;
+                pts.push(PointXyzit {
+                    x,
+                    y,
+                    z,
+                    intensity,
+                    offset_time_ns: 0,
+                    line: 0,
+                    tag: 0,
+                });
+                exp.push(LtMapOptPoint { x, y, z, intensity });
+            }
+            let pose = Pose3d::translation(kf_idx as f64 * 0.6, 0.0, 0.0);
+            ol.append_keyframe(1.0 + kf_idx as f64 * 2.0, &pose, None, &pts, false)
+                .unwrap();
+            expected_clouds.push(exp);
         }
-        worker.send(DufoCmd::Rebuild {
-            keyframes: vec![Arc::clone(&sample), Arc::clone(&sample)],
-            poses: vec![LtMapOptPose::identity(), LtMapOptPose::identity()],
-            sensor_origin: [0.0; 3],
+
+        let sum = ol.summary();
+        assert_eq!(sum.keyframes, 16);
+        assert_eq!(sum.retained_patches, 16);
+        assert_eq!(sum.spilled_patches, 12);
+        assert_eq!(sum.max_patch_snapshots, 12_000);
+        // Only the 4 newest clouds (4 * 24 * 16 bytes) remain in RAM.
+        assert_eq!(sum.patch_point_bytes, 4 * 24 * std::mem::size_of::<LtMapOptPoint>());
+
+        // Every cloud (both spilled 0..12 and in-RAM 12..16) reads back bit-for-bit identically.
+        for (idx, exp) in expected_clouds.iter().enumerate() {
+            let loaded = ol
+                .load_keyframe_cloud(idx)
+                .expect("readback ok")
+                .expect("retained");
+            assert_eq!(loaded.len(), exp.len());
+            for (got, want) in loaded.iter().zip(exp.iter()) {
+                assert_eq!(got.x.to_bits(), want.x.to_bits());
+                assert_eq!(got.y.to_bits(), want.y.to_bits());
+                assert_eq!(got.z.to_bits(), want.z.to_bits());
+                assert_eq!(got.intensity.to_bits(), want.intensity.to_bits());
+            }
+        }
+
+        // write_archive streams all 16 patches + map.pcd without dropping spilled clouds.
+        let written = ol.write_archive(&archive_dir, &[], [0.0; 3]).unwrap();
+        assert_eq!(written, 16 * 24);
+        let saved_poses = read_poses(&archive_dir.join("poses.txt")).unwrap();
+        assert_eq!(saved_poses.len(), 16);
+        for (idx, exp) in expected_clouds.iter().enumerate() {
+            let disk_pts =
+                read_point_cloud(&archive_dir.join("patches").join(format!("patch_{idx:06}.pcd")))
+                    .unwrap();
+            assert_eq!(disk_pts.len(), exp.len());
+            for (got, want) in disk_pts.iter().zip(exp.iter()) {
+                assert_eq!(got.x.to_bits(), want.x.to_bits());
+                assert_eq!(got.y.to_bits(), want.y.to_bits());
+                assert_eq!(got.z.to_bits(), want.z.to_bits());
+                assert_eq!(got.intensity.to_bits(), want.intensity.to_bits());
+            }
+        }
+        let map_pts = read_point_cloud(&archive_dir.join("map.pcd")).unwrap();
+        assert_eq!(map_pts.len(), 16 * 24);
+
+        // Dropping OnlineLoopBackend closes and unlinks the temp spill file cleanly.
+        drop(ol);
+        let remaining_spill_files = fs::read_dir(&spill_dir)
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(remaining_spill_files, 0, "spill temp file leaked on drop");
+
+        let mut restored = OnlineLoopBackend::new(cfg).unwrap();
+        assert_eq!(restored.restore_archive(&archive_dir).unwrap(), 16);
+        assert_eq!(restored.summary().spilled_patches, 12);
+        drop(restored);
+
+        let _ = fs::remove_dir_all(&work_dir);
+    }
+
+    // rebuild_preview preserves already-coarsened resolution_m and covers evicted patches via 0.4 m filtered clouds.
+    #[test]
+    fn preview_preserves_res() {
+        let mut cfg = OnlineMappingConfig::default();
+        cfg.preview_voxel_m = 0.25;
+        cfg.preview_max_points = 40;
+        cfg.max_patch_snapshots = 2;
+        cfg.online_config.min_time_s = 1000.0;
+        let mut core = OnlineLoopCore::new(cfg).unwrap();
+
+        let cloud = room_body_cloud(&Pose3d::default());
+        for i in 0..4 {
+            let pose = Pose3d::translation(i as f64 * 4.0, 0.0, 0.0);
+            core.append_keyframe(1.0 + i as f64, &pose, None, &cloud, false)
+                .unwrap();
+        }
+        let coarsened = core.preview.resolution_m();
+        assert!(coarsened > 0.25, "expected resolution doubling, got {coarsened}");
+
+        core.rebuild_preview();
+        assert!(
+            core.preview.resolution_m() >= coarsened,
+            "rebuild_preview regressed resolution_m from {coarsened} to {}",
+            core.preview.resolution_m()
+        );
+        assert!(!core.preview.is_empty());
+    }
+
+    // request_snapshot_for_save returns without blocking and delivers snapshot on a background thread.
+    #[test]
+    fn async_save_snapshot_nonblocking() {
+        let mut cfg = OnlineMappingConfig::default();
+        cfg.online_config.min_time_s = 1000.0;
+        let mut ol = OnlineLoopBackend::new(cfg).unwrap();
+        ol.enable_async_worker("map".to_owned());
+
+        let cloud = Arc::new(Cloud {
+            stamp_s: 1.0,
+            frame_id: "body".to_owned(),
+            points: room_body_cloud(&Pose3d::default()),
         });
-        let cache = worker.snapshot().expect("rebuilt dufo cache");
-        assert_eq!(cache.integrated_count, 2);
-        drop(worker);
+        assert!(ol.submit_keyframe_async(1.0, &Pose3d::default(), None, cloud, false, true));
+        let pending = ol.request_snapshot_for_save();
+        let snap = thread::spawn(move || pending.recv()).join().unwrap();
+        assert_eq!(snap.keyframes.len(), 1);
     }
 }

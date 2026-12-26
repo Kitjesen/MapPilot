@@ -6,6 +6,8 @@
 //! Ported from `src/localization/ltlio/detail/IMUProcess.{h,cpp}` and
 //! `src/localization/ltlio/frontend.cpp` directly over `lingtu_slam_core::esekf`.
 
+use std::collections::VecDeque;
+
 use lingtu_slam_core::deskew::LtSlamImuPose;
 use lingtu_slam_core::esekf::{
     predict, quat_normalize, LtSlamEskfNoise, LtSlamEskfState, STATE_AZ, STATE_BA, STATE_BW,
@@ -49,8 +51,7 @@ impl Default for ImuConfig {
             gyro_spike_thresh_rad_s: 10.0,
             max_imu_gap_s: DEFAULT_MAX_IMU_GAP_S,
             buffer_capacity: DEFAULT_IMU_BUFFER_LEN,
-            // Match upstream FAST-LIO2 / LtSlamEskfNoise defaults (acc=1e-2, gyro=1e-4, ba_rw=1e-4)
-            // instead of 100x-tighter hardcoded variances that collapse covariance on revisits.
+            // Match FAST-LIO2 Mid-360 / LtSlamEskfNoise defaults (acc=5e-4, gyro=5e-4, ba_rw=5e-7, bw_rw=5e-7).
             noise: LtSlamEskfNoise::default(),
         }
     }
@@ -160,8 +161,8 @@ fn apply_elevator_entry_to_state(state: &mut LtSlamEskfState) {
 
 pub struct ImuProcess {
     cfg: ImuConfig,
-    /// Chronological ring buffer (oldest at index 0, newest at `len - 1`).
-    buffer: Vec<ImuBufferEntry>,
+    /// Chronological ring buffer (oldest at front, newest at back; O(1) front eviction).
+    buffer: VecDeque<ImuBufferEntry>,
     init_acc: Vec<[f64; 3]>,
     init_gyr: Vec<[f64; 3]>,
     initialized: bool,
@@ -180,7 +181,7 @@ impl ImuProcess {
                 buffer_capacity: cap,
                 ..cfg
             },
-            buffer: Vec::with_capacity(cap.min(1024)),
+            buffer: VecDeque::with_capacity(cap.min(1024)),
             init_acc: Vec::with_capacity(cfg.imu_init_samples.max(1).min(1024)),
             init_gyr: Vec::with_capacity(cfg.imu_init_samples.max(1).min(1024)),
             initialized: false,
@@ -255,15 +256,15 @@ impl ImuProcess {
     }
 
     pub fn latest_state(&self) -> Option<LtSlamEskfState> {
-        self.buffer.last().map(|e| e.state)
+        self.buffer.back().map(|e| e.state)
     }
 
     pub fn latest_time(&self) -> Option<f64> {
-        self.buffer.last().map(|e| e.state.time)
+        self.buffer.back().map(|e| e.state.time)
     }
 
     pub fn oldest_time(&self) -> Option<f64> {
-        self.buffer.first().map(|e| e.state.time)
+        self.buffer.front().map(|e| e.state.time)
     }
 
     pub fn contains_time(&self, t: f64) -> bool {
@@ -315,7 +316,7 @@ impl ImuProcess {
             gyr: filtered_gyr,
         };
 
-        let Some(prev) = self.buffer.last().copied() else {
+        let Some(prev) = self.buffer.back().copied() else {
             return false;
         };
         let dt = scaled_imu.stamp_s - prev.imu.stamp_s;
@@ -446,11 +447,10 @@ impl ImuProcess {
     }
 
     fn push_entry(&mut self, entry: ImuBufferEntry) {
-        if self.buffer.len() >= self.cfg.buffer_capacity {
-            let overflow = self.buffer.len() + 1 - self.cfg.buffer_capacity;
-            self.buffer.drain(0..overflow);
+        while self.buffer.len() >= self.cfg.buffer_capacity {
+            self.buffer.pop_front();
         }
-        self.buffer.push(entry);
+        self.buffer.push_back(entry);
     }
 
     /// Interpolates or propagates the ESKF state to timestamp `t`.
@@ -458,8 +458,8 @@ impl ImuProcess {
         if !self.initialized || self.buffer.is_empty() || !t.is_finite() {
             return None;
         }
-        let first = self.buffer.first()?;
-        let last = self.buffer.last()?;
+        let first = self.buffer.front()?;
+        let last = self.buffer.back()?;
         if t < first.state.time - 1.0e-6 {
             return None;
         }
@@ -510,7 +510,7 @@ impl ImuProcess {
             return false;
         }
         updated.time = t;
-        let first_t = self.buffer.first().map(|e| e.state.time).unwrap_or(t);
+        let first_t = self.buffer.front().map(|e| e.state.time).unwrap_or(t);
         if t < first_t - 1.0e-6 {
             return false;
         }
@@ -538,18 +538,15 @@ impl ImuProcess {
             return false;
         } else if pos == 0 {
             let next_imu = self.buffer[0].imu;
-            self.buffer.insert(
-                0,
-                ImuBufferEntry {
-                    state: updated,
-                    imu: RawImu {
-                        stamp_s: t,
-                        acc: next_imu.acc,
-                        gyr: next_imu.gyr,
-                    },
-                    entered_elevator: mark_entered_elevator,
+            self.buffer.push_front(ImuBufferEntry {
+                state: updated,
+                imu: RawImu {
+                    stamp_s: t,
+                    acc: next_imu.acc,
+                    gyr: next_imu.gyr,
                 },
-            );
+                entered_elevator: mark_entered_elevator,
+            });
             0
         } else {
             let prev = self.buffer[pos - 1];
@@ -597,9 +594,8 @@ impl ImuProcess {
             self.buffer[i].state = next_state;
         }
 
-        if self.buffer.len() > self.cfg.buffer_capacity {
-            let overflow = self.buffer.len() - self.cfg.buffer_capacity;
-            self.buffer.drain(0..overflow);
+        while self.buffer.len() > self.cfg.buffer_capacity {
+            self.buffer.pop_front();
         }
         true
     }
@@ -626,7 +622,7 @@ impl ImuProcess {
         poses.push(make_pose(&s1, &imu1, 0.0));
 
         let start_idx = self.buffer.partition_point(|e| e.state.time <= t1 + 1.0e-9);
-        for entry in &self.buffer[start_idx..] {
+        for entry in self.buffer.range(start_idx..) {
             if entry.state.time >= t_end - 1.0e-9 {
                 break;
             }
@@ -654,7 +650,7 @@ impl ImuProcess {
             0
         };
         let mut out = Vec::new();
-        for entry in &self.buffer[start..] {
+        for entry in self.buffer.range(start..) {
             if entry.state.time > up_to_s + 1.0e-9 {
                 break;
             }
@@ -664,8 +660,8 @@ impl ImuProcess {
     }
 
     fn interpolate_scaled_imu(&self, t: f64) -> Option<RawImu> {
-        let first = self.buffer.first()?;
-        let last = self.buffer.last()?;
+        let first = self.buffer.front()?;
+        let last = self.buffer.back()?;
         if t <= first.imu.stamp_s {
             return Some(RawImu {
                 stamp_s: t,
@@ -691,5 +687,62 @@ impl ImuProcess {
             acc: lerp3(prev.acc, next.acc, alpha),
             gyr: lerp3(prev.gyr, next.gyr, alpha),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    // 6,000 200 Hz IMU samples stay bounded at max_imu_buffer (4000) with O(1) front eviction
+    // and exact interpolation / tail re-integration across wrapped VecDeque storage.
+    #[test]
+    fn ring_buffer_6000_bounded() {
+        let mut cfg = ImuConfig::default();
+        cfg.imu_init_samples = 10;
+        cfg.buffer_capacity = 4000;
+        let mut imu = ImuProcess::new(cfg);
+
+        let t0 = Instant::now();
+        for i in 0..6000usize {
+            let stamp_s = 1.0 + (i as f64) * 0.005;
+            let ok = imu.add_imu_data(RawImu {
+                stamp_s,
+                acc: [0.0, 0.0, DEFAULT_GRAVITY_NORM],
+                gyr: [0.0; 3],
+            });
+            if i >= 9 {
+                assert!(ok);
+            }
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        assert!(imu.is_initialized());
+        assert_eq!(imu.len(), 4000);
+        // Samples 9..6000 were pushed (5991 entries); oldest retained is sample 2000 (t=11.000),
+        // newest is sample 5999 (t=30.995).
+        assert!((imu.oldest_time().unwrap() - (1.0 + 2000.0 * 0.005)).abs() < 1e-9);
+        assert!((imu.latest_time().unwrap() - (1.0 + 5999.0 * 0.005)).abs() < 1e-9);
+
+        // Interpolation, scan pose table, range query, and tail state update all work after wrap.
+        let query_t = 30.9225;
+        let mut mid = imu.get_state_at_t(query_t).expect("mid state");
+        mid.p[0] += 0.25;
+        assert!(imu.set_state_at_t(query_t, mid, false));
+        assert_eq!(imu.len(), 4000);
+        let latest = imu.latest_state().expect("latest");
+        assert!((latest.p[0] - 0.25).abs() < 1e-3);
+
+        let poses = imu.get_imu_poses_for_scan(30.89, 30.99).expect("scan poses");
+        assert!(poses.len() >= 15);
+        assert!((poses.last().unwrap().offset_time - 0.10).abs() < 1e-6);
+
+        let window = imu.entries_in_range(30.95, 30.995);
+        assert!(window.len() >= 8);
+        assert!(
+            elapsed_ms < 5_000.0,
+            "6000 IMU samples took unexpectedly long: {elapsed_ms:.1} ms"
+        );
     }
 }

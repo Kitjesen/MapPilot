@@ -2,8 +2,7 @@
 //! matching, 6-DoF localizability eigensolver, and fused IEKF pose6/full21
 //! normal-equation accumulation (`#![forbid(unsafe_code)]`, `std`-only).
 //!
-//! Eliminates thousands of per-point C++<->Rust FFI crossings per LiDAR scan
-//! by querying `IkdMap` (`VoxelMap` or clean-room `SpatialPointGrid`) directly inside Rust.
+//! Queries `IkdMap` (`VoxelMap`) directly inside Rust.
 
 #![forbid(unsafe_code)]
 
@@ -12,10 +11,7 @@ use crate::esekf::{full21_iter_step, skew3, LtSlamEskfState, STATE_DIM};
 use crate::icp_core::{
     plane_residual_variance, scaled_plane_information, LtSlamProbabilityPlane,
 };
-use crate::ikd_map::{
-    root_key, root_key_xyz, FastHashMap, HybridPointBucket, IkdMap, LtSlamHybridMapPoint,
-    LtSlamHybridPointBucketSpan, RootKey,
-};
+use crate::ikd_map::{IkdMap, LtSlamHybridMapPoint};
 use crate::math::{
     add3, dot3, is_finite3, is_finite_mat3, mat3_mul, mat3_vec, norm3, norm_sq3,
     quat_wxyz_to_rot, row_major_to_mat3, scale3, sub3, sym_eigen,
@@ -66,17 +62,6 @@ impl Default for LtSlamLocalizabilityResult {
             _pad: [0; 4],
         }
     }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LtSlamHybridPointMatch {
-    pub target: LtSlamHybridMapPoint,
-    pub candidate_points: usize,
-    pub visited_buckets: usize,
-    pub evaluated_points: usize,
-    pub found: u8,
-    pub _pad: [u8; 7],
 }
 
 #[repr(C)]
@@ -409,96 +394,6 @@ pub fn hybrid_discretization_variance(candidate_roots: usize, candidate_points: 
     }
 }
 
-#[inline]
-fn point_bucket_distance_squared_bounds(
-    query: [f64; 3],
-    minimum: [f64; 3],
-    maximum: [f64; 3],
-) -> f64 {
-    let mut d2 = 0.0_f64;
-    for a in 0..3 {
-        let clamped = query[a].max(minimum[a]).min(maximum[a]);
-        let diff = clamped - query[a];
-        d2 += diff * diff;
-    }
-    d2
-}
-
-pub fn find_hybrid_point_match_buckets(
-    query: [f64; 3],
-    buckets: &[HybridPointBucket],
-    candidates: &[usize],
-    max_distance_squared: f64,
-    prune: bool,
-) -> LtSlamHybridPointMatch {
-    let mut result = LtSlamHybridPointMatch::default();
-    let mut closest = max_distance_squared;
-    for &index in candidates {
-        let Some(bucket) = buckets.get(index) else {
-            continue;
-        };
-        result.candidate_points += bucket.points.len();
-        if prune
-            && point_bucket_distance_squared_bounds(query, bucket.minimum, bucket.maximum) >= closest
-        {
-            continue;
-        }
-        result.visited_buckets += 1;
-        for pt in &bucket.points {
-            result.evaluated_points += 1;
-            let distance = norm_sq3(sub3(pt.position, query));
-            if distance >= closest {
-                continue;
-            }
-            closest = distance;
-            result.target = *pt;
-            result.found = 1;
-        }
-    }
-    result
-}
-
-pub fn find_hybrid_point_match_flat(
-    query: [f64; 3],
-    buckets: &[LtSlamHybridPointBucketSpan],
-    bucket_points: &[LtSlamHybridMapPoint],
-    candidates: &[usize],
-    max_distance_squared: f64,
-    prune: bool,
-) -> Result<LtSlamHybridPointMatch, &'static str> {
-    let mut result = LtSlamHybridPointMatch::default();
-    let mut closest = max_distance_squared;
-    for &index in candidates {
-        let Some(bucket) = buckets.get(index) else {
-            return Err("candidate bucket index out of bounds");
-        };
-        let Some(end) = bucket.point_offset.checked_add(bucket.point_count) else {
-            return Err("bucket point span overflow");
-        };
-        if end > bucket_points.len() {
-            return Err("bucket point span exceeds point buffer");
-        }
-        result.candidate_points += bucket.point_count;
-        if prune
-            && point_bucket_distance_squared_bounds(query, bucket.minimum, bucket.maximum) >= closest
-        {
-            continue;
-        }
-        result.visited_buckets += 1;
-        for pt in &bucket_points[bucket.point_offset..end] {
-            result.evaluated_points += 1;
-            let distance = norm_sq3(sub3(pt.position, query));
-            if distance >= closest {
-                continue;
-            }
-            closest = distance;
-            result.target = *pt;
-            result.found = 1;
-        }
-    }
-    Ok(result)
-}
-
 #[derive(Clone, Copy, Debug)]
 pub enum LinearizeResult {
     Valid {
@@ -770,51 +665,6 @@ struct CachedMatch {
     discretization_variance: f64,
 }
 
-/// Inline small-set of unique root keys per query (zero heap allocation for `k <= 7`).
-#[derive(Clone, Default)]
-struct QueryRoots {
-    inline: [RootKey; 8],
-    len: u8,
-    spill: Vec<RootKey>,
-}
-
-impl QueryRoots {
-    #[inline]
-    fn clear(&mut self) {
-        self.len = 0;
-        self.spill.clear();
-    }
-
-    #[inline]
-    fn push_unique(&mut self, key: RootKey) {
-        let n = self.len as usize;
-        for i in 0..n {
-            if self.inline[i] == key {
-                return;
-            }
-        }
-        if !self.spill.is_empty() && self.spill.contains(&key) {
-            return;
-        }
-        if n < self.inline.len() {
-            self.inline[n] = key;
-            self.len = (n + 1) as u8;
-        } else {
-            self.spill.push(key);
-        }
-    }
-
-    #[inline]
-    fn for_each<F: FnMut(RootKey)>(&self, mut f: F) {
-        for i in 0..(self.len as usize) {
-            f(self.inline[i]);
-        }
-        for &k in &self.spill {
-            f(k);
-        }
-    }
-}
-
 /// Reusable per-estimator workspace holding scan points, cached correspondences
 /// across IEKF iterations, and the latest valid `H_pose` / `residuals` / `inv_var`.
 #[derive(Default)]
@@ -825,8 +675,6 @@ pub struct ScanMatchCache {
     r_il: [[f64; 3]; 3],
     lidar_range_sigma_m: f64,
     lidar_sin_angle_sigma: f64,
-    query_roots: Vec<QueryRoots>,
-    eligible: Vec<u8>,
     matches: Vec<CachedMatch>,
     status: Vec<u8>, // 0 = invalid, 1 = effective, 2 = coincident
     effective_indices: Vec<usize>,
@@ -839,8 +687,6 @@ pub struct ScanMatchCache {
     valid_row_count: usize,
     // Reusable scratch for full21 step (`n_eff * 21`).
     full21_h_scratch: Vec<f64>,
-    dirty_seen_scratch: FastHashMap<RootKey, ()>,
-    dirty_keys_scratch: Vec<RootKey>,
 }
 
 impl ScanMatchCache {
@@ -891,8 +737,6 @@ impl ScanMatchCache {
             self.point_imu.push(p_i);
         }
         self.point_world.resize(n, [0.0; 3]);
-        self.query_roots.resize_with(n, QueryRoots::default);
-        self.eligible.resize(n, 0);
         self.matches.resize(n, CachedMatch::default());
         self.status.clear();
         self.status.resize(n, 0);
@@ -997,7 +841,8 @@ impl ScanMatchCache {
             }
             let status_ref = &self.status;
             self.effective_indices.retain(|&idx| status_ref[idx] == 1);
-        } else if let Some(vm) = map.voxel_map() {
+        } else {
+            let vm = map.voxel_map();
             self.status.fill(0);
             self.effective_indices.clear();
             let max_d2 = params.neighbor_max_dist2;
@@ -1099,261 +944,6 @@ impl ScanMatchCache {
             } else {
                 vm_worker(0, &mut self.matches, &mut self.status);
             }
-            for i in 0..n {
-                if self.status[i] == 1 {
-                    self.effective_indices.push(i);
-                }
-            }
-        } else {
-            self.status.fill(0);
-            self.effective_indices.clear();
-
-            let near_k = params.knn.max(1) as usize;
-            let max_d2 = params.neighbor_max_dist2;
-            self.eligible.fill(0);
-
-            // Both plane and GenZ-LIO hybrid matching require at least one neighbor within `max_d2`,
-            // so always bound KNN by `max_d2.sqrt()` instead of `f64::INFINITY` (which triggers
-            // O(N_scan * N_map_buckets) full-map scans on isolated scan points).
-            let tree = map.tree();
-            let pw = &self.point_world;
-            let knn_max_dist = max_d2.sqrt();
-
-            let knn_worker = |pw_slice: &[[f64; 3]],
-                              roots_out: &mut [QueryRoots],
-                              elig_out: &mut [u8]| {
-                let mut near_stack = [LtSlamPoint::default(); 32];
-                let mut d2_stack = [0.0_f32; 32];
-                let mut near_heap = if near_k > 32 {
-                    vec![LtSlamPoint::default(); near_k]
-                } else {
-                    Vec::new()
-                };
-                let mut d2_heap = if near_k > 32 {
-                    vec![0.0_f32; near_k]
-                } else {
-                    Vec::new()
-                };
-                for i in 0..pw_slice.len() {
-                    roots_out[i].clear();
-                    let qf = [
-                        pw_slice[i][0] as f32,
-                        pw_slice[i][1] as f32,
-                        pw_slice[i][2] as f32,
-                    ];
-                    let (near_buf, d2_buf): (&mut [LtSlamPoint], &mut [f32]) = if near_k <= 32 {
-                        (&mut near_stack[..near_k], &mut d2_stack[..near_k])
-                    } else {
-                        (&mut near_heap[..near_k], &mut d2_heap[..near_k])
-                    };
-                    let found = tree.nearest_search(qf, near_k, knn_max_dist, near_buf, d2_buf);
-                    let enough_neighbors = found >= near_k;
-                    let hybrid_neighbors =
-                        hybrid_enabled && found > 0 && (d2_buf[0] as f64) <= max_d2;
-                    if !hybrid_neighbors
-                        && (!enough_neighbors || (d2_buf[near_k - 1] as f64) > max_d2)
-                    {
-                        continue;
-                    }
-                    elig_out[i] = 1;
-                    roots_out[i].push_unique(root_key_xyz(qf[0], qf[1], qf[2]));
-                    for near_pt in near_buf.iter().take(found) {
-                        roots_out[i].push_unique(root_key(near_pt));
-                    }
-                }
-            };
-
-            if n >= PARALLEL_SCAN_THRESHOLD {
-                crate::worker_pool::parallel_for_chunks2(
-                    &mut self.query_roots,
-                    &mut self.eligible,
-                    128,
-                    |start, roots_c, elig_c| {
-                        knn_worker(&pw[start..start + roots_c.len()], roots_c, elig_c);
-                    },
-                );
-            } else {
-                knn_worker(pw, &mut self.query_roots, &mut self.eligible);
-            }
-
-            // Phase 2: Refresh only dirty/missing roots in parallel (zero work on warm cache!).
-            let max_rmse = params.plane_fit_rmse_threshold;
-            self.dirty_seen_scratch.clear();
-            self.dirty_keys_scratch.clear();
-            for i in 0..n {
-                if self.eligible[i] == 0 {
-                    continue;
-                }
-                self.query_roots[i].for_each(|k| {
-                    if map.root_needs_refresh(k, max_rmse, hybrid_enabled)
-                        && self.dirty_seen_scratch.insert(k, ()).is_none()
-                    {
-                        self.dirty_keys_scratch.push(k);
-                    }
-                });
-            }
-            if !self.dirty_keys_scratch.is_empty() {
-                map.ensure_roots_refreshed(&self.dirty_keys_scratch, max_rmse, hybrid_enabled);
-            }
-
-            // Phase 3: Score candidate planes and optional GenZ-LIO hybrid point fallbacks
-            // directly against read-only `&map` with zero `PlaneBatch` copying.
-            let map_ref: &IkdMap = map;
-            let p_imu_all = &self.point_imu;
-            let p_lidar_all = &self.point_lidar;
-            let p_world_all = &self.point_world;
-            let q_roots_all = &self.query_roots;
-            let eligible_all = &self.eligible;
-            let pose_cov_blocks = PoseCovBlocks::from_state_cov(&state.cov);
-            let dev_q = params.matching_deviation_q_wxyz;
-            let dev_t = params.matching_deviation_t;
-            let init_thresh = params.hybrid_point_initial_threshold_m;
-            let hybrid_weight = params.hybrid_point_weight;
-
-            let score_worker = |start: usize,
-                                match_slice: &mut [CachedMatch],
-                                status_slice: &mut [u8]| {
-                for local_i in 0..match_slice.len() {
-                    let i = start + local_i;
-                    if eligible_all[i] == 0 {
-                        continue;
-                    }
-                    let pt_world = p_world_all[i];
-                    let pose_cov = pose_cov_blocks.eval(p_imu_all[i], &r_wb);
-                    let sensor_cov_i = if use_aniso {
-                        anisotropic_world_covariance(p_lidar_all[i], &r_wl, range_sigma, sin_angle)
-                    } else {
-                        sensor_cov
-                    };
-                    let mut best_ll = f64::NEG_INFINITY;
-                    let m_out = &mut match_slice[local_i];
-                    let st_out = &mut status_slice[local_i];
-
-                    q_roots_all[i].for_each(|rkey| {
-                        map_ref.visit_root_planes(rkey, &mut |plane| {
-                            let delta = sub3(pt_world, plane.center);
-                            let pd = dot3(plane.normal, delta);
-                            let tangent_d2 = (norm_sq3(delta) - pd * pd).max(0.0);
-                            let max_tangent = 9.0 * plane.radius * plane.radius;
-                            if tangent_d2 > max_tangent {
-                                return;
-                            }
-                            let res_var = plane_residual_variance(plane, pt_world, &sensor_cov_i);
-                            let n_v = plane.normal;
-                            let pc_n = mat3_vec(&pose_cov, n_v);
-                            let assoc_var = res_var + dot3(n_v, pc_n);
-                            if !assoc_var.is_finite()
-                                || !(res_var > 0.0)
-                                || !(assoc_var > 0.0)
-                                || pd * pd >= 9.0 * assoc_var
-                            {
-                                return;
-                            }
-                            let ll = -0.5 * (assoc_var.ln() + (pd * pd) / assoc_var);
-                            if ll <= best_ll {
-                                return;
-                            }
-                            best_ll = ll;
-                            m_out.norm_vec = plane.normal;
-                            m_out.d = pd;
-                            m_out.plane = *plane;
-                            m_out.residual_variance = res_var;
-                            m_out.point_match = false;
-                            *st_out = 1;
-                        });
-                    });
-
-                    if *st_out == 0 && hybrid_enabled {
-                        let gate = max_d2.min(hybrid_point_gate_squared(
-                            p_lidar_all[i],
-                            dev_q,
-                            dev_t,
-                            init_thresh,
-                        ));
-                        let mut closest = gate;
-                        let mut found = false;
-                        let mut best_target = LtSlamHybridMapPoint::default();
-                        let mut candidate_points = 0usize;
-                        let mut candidate_roots = 0usize;
-
-                        q_roots_all[i].for_each(|rkey| {
-                            if map_ref.has_root(rkey) {
-                                candidate_roots += 1;
-                                map_ref.visit_root_point_buckets(rkey, &mut |bucket| {
-                                    candidate_points += bucket.points.len();
-                                    if pruning_enabled
-                                        && point_bucket_distance_squared_bounds(
-                                            pt_world,
-                                            bucket.minimum,
-                                            bucket.maximum,
-                                        ) >= closest
-                                    {
-                                        return;
-                                    }
-                                    for pt in &bucket.points {
-                                        let dist = norm_sq3(sub3(pt.position, pt_world));
-                                        if dist >= closest {
-                                            continue;
-                                        }
-                                        closest = dist;
-                                        best_target = *pt;
-                                        found = true;
-                                    }
-                                });
-                            }
-                        });
-                        if !found {
-                            continue;
-                        }
-                        let disc_var =
-                            hybrid_discretization_variance(candidate_roots, candidate_points);
-                        m_out.discretization_variance = disc_var;
-                        match linearize_hybrid_point(
-                            pt_world,
-                            &best_target,
-                            &sensor_cov_i,
-                            disc_var,
-                            hybrid_weight,
-                        ) {
-                            LinearizeResult::Valid {
-                                direction,
-                                residual,
-                                variance,
-                            } => {
-                                m_out.norm_vec = direction;
-                                m_out.d = residual;
-                                m_out.residual_variance = variance;
-                                m_out.point_match = true;
-                                m_out.point_target = best_target;
-                                *st_out = 1;
-                            }
-                            LinearizeResult::Rejected {
-                                residual,
-                                coincident,
-                            } => {
-                                m_out.d = residual;
-                                if coincident {
-                                    *st_out = 2;
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-
-            if n >= PARALLEL_SCAN_THRESHOLD {
-                crate::worker_pool::parallel_for_chunks2(
-                    &mut self.matches,
-                    &mut self.status,
-                    128,
-                    |start, m_c, s_c| {
-                        score_worker(start, m_c, s_c);
-                    },
-                );
-            } else {
-                score_worker(0, &mut self.matches, &mut self.status);
-            }
-
             for i in 0..n {
                 if self.status[i] == 1 {
                     self.effective_indices.push(i);

@@ -130,6 +130,7 @@ struct VoxelOctoNode {
     update_enable: bool,
     all_points_num: usize,
     new_points_num: usize,
+    snapshot_points: usize,
     children: [Option<Box<VoxelOctoNode>>; 8],
 }
 
@@ -150,8 +151,23 @@ impl VoxelOctoNode {
             update_enable: true,
             all_points_num: 0,
             new_points_num: 0,
+            snapshot_points: 0,
             children: Default::default(),
         }
+    }
+
+    #[inline]
+    fn recompute_snapshot_points(&mut self, hybrid_enabled: bool) {
+        self.snapshot_points = if self.plane.is_some() || self.children.iter().all(|c| c.is_none())
+        {
+            if hybrid_enabled && !self.grid_points.is_empty() {
+                self.grid_points.len()
+            } else {
+                usize::from(self.pv_center.is_some())
+            }
+        } else {
+            self.children.iter().flatten().map(|c| c.snapshot_points).sum()
+        };
     }
 
     #[inline]
@@ -386,12 +402,16 @@ impl VoxelOctoNode {
         for child in self.children.iter_mut().flatten() {
             if child.points.len() > cfg.min_plane_points {
                 child.initialize(cfg);
+            } else {
+                child.recompute_snapshot_points(cfg.hybrid_enabled);
             }
         }
+        self.recompute_snapshot_points(cfg.hybrid_enabled);
     }
 
     fn initialize(&mut self, cfg: &VoxelMapConfig) {
         if self.points.len() <= cfg.min_plane_points {
+            self.recompute_snapshot_points(cfg.hybrid_enabled);
             return;
         }
         self.fit_plane(cfg.plane_fit_rmse_threshold);
@@ -413,6 +433,7 @@ impl VoxelOctoNode {
         }
         self.init_octo = true;
         self.new_points_num = 0;
+        self.recompute_snapshot_points(cfg.hybrid_enabled);
     }
 
     fn update(&mut self, pt: StoredPoint, cfg: &VoxelMapConfig) {
@@ -423,6 +444,8 @@ impl VoxelOctoNode {
             self.new_points_num += 1;
             if self.points.len() > cfg.min_plane_points {
                 self.initialize(cfg);
+            } else {
+                self.recompute_snapshot_points(cfg.hybrid_enabled);
             }
             return;
         }
@@ -446,6 +469,7 @@ impl VoxelOctoNode {
                     }
                 }
             }
+            self.recompute_snapshot_points(cfg.hybrid_enabled);
             return;
         }
 
@@ -460,6 +484,7 @@ impl VoxelOctoNode {
                 self.insert_into_child(old_pt, cfg);
             }
             self.insert_into_child(pt, cfg);
+            self.recompute_snapshot_points(cfg.hybrid_enabled);
         } else {
             if self.update_enable {
                 self.points.push(pt);
@@ -483,6 +508,7 @@ impl VoxelOctoNode {
             if !self.update_enable {
                 self.points = Vec::new();
             }
+            self.recompute_snapshot_points(cfg.hybrid_enabled);
         }
     }
 
@@ -505,6 +531,7 @@ impl VoxelOctoNode {
         child.update(pt, cfg);
     }
 
+    #[cfg(test)]
     fn count_snapshot_points(&self, hybrid_enabled: bool) -> usize {
         if self.plane.is_some() || self.children.iter().all(|c| c.is_none()) {
             if hybrid_enabled && !self.grid_points.is_empty() {
@@ -679,6 +706,7 @@ impl VoxelOctoNode {
 pub struct VoxelMap {
     config: VoxelMapConfig,
     roots: FastHashMap<RootKey, VoxelOctoNode>,
+    leaf_count: usize,
     last_pos: [f64; 3],
 }
 
@@ -698,6 +726,7 @@ impl VoxelMap {
         Ok(Self {
             config,
             roots: FastHashMap::default(),
+            leaf_count: 0,
             last_pos: [0.0; 3],
         })
     }
@@ -709,6 +738,7 @@ impl VoxelMap {
 
     pub fn reset(&mut self) {
         self.roots.clear();
+        self.leaf_count = 0;
         self.last_pos = [0.0; 3];
     }
 
@@ -757,34 +787,50 @@ impl VoxelMap {
                 .roots
                 .entry(key)
                 .or_insert_with(|| VoxelOctoNode::new(0, root_center(key, vs), 0.25 * vs));
+            let before = node.snapshot_points;
             if is_initial {
                 node.update_pv_center(&sp);
                 node.points.push(sp);
                 node.all_points_num += 1;
                 node.new_points_num += 1;
+                node.recompute_snapshot_points(cfg.hybrid_enabled);
             } else {
                 node.update(sp, &cfg);
             }
+            self.leaf_count = self.leaf_count - before + node.snapshot_points;
         }
 
         if is_initial {
             for node in self.roots.values_mut() {
                 if node.points.len() > cfg.min_plane_points {
+                    let before = node.snapshot_points;
                     node.initialize(&cfg);
+                    self.leaf_count = self.leaf_count - before + node.snapshot_points;
                 }
             }
         }
-        if cfg.max_map_points > 0 && self.roots.len() > cfg.max_map_points {
+        if cfg.max_map_points > 0 && self.leaf_count > cfg.max_map_points {
             let pos = self.last_pos;
-            let keep = cfg.max_map_points;
-            let mut ranked: Vec<(f64, RootKey)> = self
+            let mut ranked: Vec<(f64, RootKey, usize)> = self
                 .roots
                 .iter()
-                .map(|(&k, node)| (norm_sq3(sub3(node.center, pos)), k))
+                .map(|(&k, node)| (norm_sq3(sub3(node.center, pos)), k, node.snapshot_points))
                 .collect();
-            ranked.select_nth_unstable_by(keep, |a, b| a.0.total_cmp(&b.0));
-            for &(_, drop_key) in &ranked[keep..] {
-                self.roots.remove(&drop_key);
+            ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let mut kept = 0usize;
+            let mut drop_from = ranked.len();
+            for (idx, &(_, _, cnt)) in ranked.iter().enumerate() {
+                if kept + cnt <= cfg.max_map_points || kept == 0 {
+                    kept += cnt;
+                } else {
+                    drop_from = idx;
+                    break;
+                }
+            }
+            for &(_, key, cnt) in &ranked[drop_from..] {
+                if self.roots.remove(&key).is_some() {
+                    self.leaf_count = self.leaf_count.saturating_sub(cnt);
+                }
             }
         }
         Ok(points.len())
@@ -800,17 +846,20 @@ impl VoxelMap {
         }
         let r2 = self.config.map_range_m * self.config.map_range_m;
         let before = self.roots.len();
-        self.roots
-            .retain(|_, node| norm_sq3(sub3(node.center, current_pos)) < r2);
+        let leaf_count = &mut self.leaf_count;
+        self.roots.retain(|_, node| {
+            let keep = norm_sq3(sub3(node.center, current_pos)) < r2;
+            if !keep {
+                *leaf_count = leaf_count.saturating_sub(node.snapshot_points);
+            }
+            keep
+        });
         before.saturating_sub(self.roots.len())
     }
 
+    #[inline]
     pub fn valid_num(&self) -> usize {
-        let hybrid = self.config.hybrid_enabled;
-        self.roots
-            .values()
-            .map(|node| node.count_snapshot_points(hybrid))
-            .sum()
+        self.leaf_count
     }
 
     pub fn snapshot_into(&self, out_buf: &mut [LtSlamPoint]) -> usize {
@@ -943,5 +992,92 @@ impl VoxelMap {
         }
 
         best_target.map(|t| (t, visited_roots, searched_points))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pt(x: f32, y: f32, z: f32) -> LtSlamPoint {
+        LtSlamPoint {
+            x,
+            y,
+            z,
+            ..Default::default()
+        }
+    }
+
+    fn exact_count(vm: &VoxelMap) -> usize {
+        vm.roots
+            .values()
+            .map(|n| n.count_snapshot_points(vm.config.hybrid_enabled))
+            .sum()
+    }
+
+    // Incremental leaf_count matches recursive count across init, subdivision, revisit plane break,
+    // budget pruning, remove_far, and reset for both hybrid=false and hybrid=true.
+    #[test]
+    fn incremental_leaf_count() {
+        for hybrid in [false, true] {
+            let mut vm = VoxelMap::new(VoxelMapConfig {
+                root_voxel_size_m: 1.0,
+                max_layer: 3,
+                min_plane_points: 5,
+                update_stride: 3,
+                max_points_per_cell: 30,
+                map_range_m: 10.0,
+                max_map_points: 180,
+                hybrid_enabled: hybrid,
+                ..Default::default()
+            })
+            .unwrap();
+
+            // Initial flat patch + L-corner root that subdivides immediately.
+            let mut init_pts = Vec::new();
+            for ix in 0..4 {
+                for iy in 0..4 {
+                    init_pts.push(pt(0.1 + ix as f32 * 0.15, 0.1 + iy as f32 * 0.15, 0.05));
+                    init_pts.push(pt(2.1 + ix as f32 * 0.15, 0.1 + iy as f32 * 0.15, 0.05));
+                }
+            }
+            for iz in 0..4 {
+                for iy in 0..4 {
+                    init_pts.push(pt(2.85, 0.1 + iy as f32 * 0.15, 0.25 + iz as f32 * 0.15));
+                }
+            }
+            vm.add(&init_pts, None).unwrap();
+            assert_eq!(vm.valid_num(), exact_count(&vm));
+
+            // Revisit flat root [0, 1)^3 with orthogonal wall points to break coarse plane into children.
+            let mut break_pts = Vec::new();
+            for iz in 1..=6 {
+                for iy in 0..3 {
+                    break_pts.push(pt(0.85, 0.2 + iy as f32 * 0.2, 0.15 * iz as f32));
+                }
+            }
+            vm.add(&break_pts, None).unwrap();
+            assert_eq!(vm.valid_num(), exact_count(&vm));
+
+            // Add far roots to exercise max_map_points eviction + remove_far.
+            let mut more = Vec::new();
+            for rx in [4.0_f32, 6.0, 8.0] {
+                for ix in 0..8 {
+                    for iy in 0..8 {
+                        more.push(pt(rx + 0.05 + ix as f32 * 0.1, 0.05 + iy as f32 * 0.1, 0.05));
+                    }
+                }
+            }
+            vm.add(&more, None).unwrap();
+            assert_eq!(vm.valid_num(), exact_count(&vm));
+            assert!(vm.valid_num() <= 180);
+
+            vm.remove_far([5.0, 0.0, 0.0]);
+            assert_eq!(vm.valid_num(), exact_count(&vm));
+
+            vm.reset();
+            assert_eq!(vm.valid_num(), 0);
+            assert_eq!(exact_count(&vm), 0);
+        }
     }
 }

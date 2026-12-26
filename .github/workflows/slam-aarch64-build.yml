@@ -88,7 +88,5 @@ jobs:
           path: |
             build/slam_core/slamd
             build/slam_core/slamctl
-            build/map_optimization/lt_pgo
-            build/map_optimization/lt_loop_verify
           retention-days: 7
           if-no-files-found: error

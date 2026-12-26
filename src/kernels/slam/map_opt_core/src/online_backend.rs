@@ -3,26 +3,32 @@
 //!
 //! Pure safe Rust (`0 unsafe`, `std` only), replacing `gtsam::ISAM2` and PCL ICP
 //! in `src/localization/online_mapping/{backend.cpp,worker.cpp}`:
-//! - Incremental SE(3) pose graph with exact gauge anchoring on node 0
-//!   (mathematically identical global minimum to the weak global prior +
-//!   odometry/loop relative factors without Cholesky's 1e14 condition-number loss),
-//!   diagonal Gaussian odometry factors, and Huber-robust loop factors
+//! - Incremental 4-DoF gravity-locked pose graph (`solve_gravity_pgo`) locking
+//!   roll/pitch to IMU gravity and optimizing `[yaw, x, y, z]` with exact gauge
+//!   anchoring on node 0, diagonal Gaussian odometry factors, and Huber-robust loop factors
 //! - Uncapped deterministic voxel centroid submap downsampling
-//! - 32-hypothesis 3-step rigid SVD coarse candidate retrieval over a shared
-//!   coarse history union with SE(3) mode deduplication
-//! - Point-to-point SVD ICP fine registration + unbounded fitness score +
-//!   inlier overlap & RMSE verification
-//! - Competing-place ambiguity gate & 4-pose raw-odometry SE(3) cycle consistency
+//! - Descriptor-initialized 3-step rigid SVD coarse candidate retrieval with
+//!   floor `|dz|` gating, loop cooldown, and SE(3) mode deduplication
+//! - Point-to-point SVD ICP fine registration + truncated inlier RMSE + overlap,
+//!   correction, roll/pitch tilt, and point-to-plane observability verification
+//! - Competing-place ambiguity gate & raw-odometry SE(3) cycle consistency
 //! - Adaptive resolution-doubling voxel preview grid (`addPreviewPoint`)
 
 use std::time::Instant;
 
-use crate::loop_icp::FlatKdTree;
-use crate::pgo::{BlockSparseSystem, RobustKernel};
+use crate::loop_icp::{
+    descriptor_yaw_hypotheses, evaluate_p2plane_observability, make_descriptor, Descriptor,
+    FlatKdTree, LtMapOptLoopOptions,
+};
+use crate::pgo::{
+    solve_gravity_pgo, LtMapOptEdge, LtMapOptPgoConfig, RobustKernel, LT_MAP_OPT_KERNEL_CAUCHY,
+    LT_MAP_OPT_KERNEL_HUBER, LT_MAP_OPT_KERNEL_L2, LT_MAP_OPT_PGO_OK,
+    LT_MAP_OPT_SOLVER_SPARSE_CHOLESKY,
+};
 use crate::se3::{
     add3, between_poses, compose_pose, cross3, dot3, fast_map_with_capacity, inverse_pose,
     is_valid_pose, mat3_identity, mat3_mul, mat3_transpose, mat3_vec, norm3, normalize_pose,
-    pose_from_rt, se3_between_residual_and_jacobians, se3_exp, se3_log, so3_log, sub3,
+    pose_from_rt, pose_translation_distance, rot_from_pose, rot_z, se3_log, so3_log, sub3,
     FastHashMap, LtMapOptPoint, LtMapOptPose, Mat3, RigidTransform,
 };
 
@@ -89,7 +95,7 @@ impl Default for LtMapOptOnlineConfig {
             max_fitness: 0.3,
             correspondence_m: 2.0,
             inlier_distance_m: 0.3,
-            min_overlap: 0.5,
+            min_overlap: 0.45,
             translation_sigma_m: 0.1,
             rotation_sigma_rad: 0.05,
             huber_k: 1.345,
@@ -447,11 +453,28 @@ fn voxel_centroid_uncapped(points: &[LtMapOptPoint], leaf: f64) -> Vec<LtMapOptP
 // Online Incremental Pose-Graph Backend (`Backend`)
 // ============================================================================
 
+const LOOP_COOLDOWN_TRAVEL_M: f64 = 5.0;
+const LOOP_COOLDOWN_TIME_S: f64 = 5.0;
+const MAX_CANDIDATE_Z_M: f64 = 2.0;
+const MAX_LOOP_TILT_RAD: f64 = 5.0 * std::f64::consts::PI / 180.0;
+const MIN_PLANAR_INLIERS: usize = 30;
+const MIN_P2PLANE_EIGENVALUE: f64 = 0.01;
+const MAX_P2PLANE_CONDITION: f64 = 100.0;
+// Fast pre-screen gates before building a full submap and running fine ICP.
+const MIN_DESCRIPTOR_SIMILARITY: f64 = 0.45;
+const REJECT_CLUSTER_HALF_WINDOW: usize = 3;
+const REJECT_COOLDOWN_FRAMES: usize = 3;
+const REJECT_COOLDOWN_TRAVEL_M: f64 = 2.0;
+const MAX_COARSE_CANDIDATES: usize = 4;
+
 struct StoredFrame {
     stamp_s: f64,
     odom: LtMapOptPose,
+    gravity_ref: LtMapOptPose,
     session_id: u32,
     filtered: Vec<LtMapOptPoint>,
+    // Cached cylindrical descriptor over `[lo, hi]` around this anchor; invalidated on PGO.
+    cached_desc: Option<(usize, usize, Descriptor)>,
 }
 
 struct GraphEdge {
@@ -473,10 +496,25 @@ struct PendingObservation {
     measurement: LtMapOptPose,
 }
 
+struct RejectedCluster {
+    anchor: usize,
+    frame: usize,
+    travel_m: f64,
+}
+
+struct ScreenedAnchor {
+    dist: f64,
+    previous: usize,
+    desc_sim: f64,
+    yaw_seeds: Vec<f64>,
+}
+
 struct CoarseHypothesis {
     previous: usize,
     indices: Vec<usize>,
     coarse_score: f64,
+    desc_sim: f64,
+    dist: f64,
     guess_r: Mat3,
     guess_t: [f64; 3],
     mode: LtMapOptPose,
@@ -489,8 +527,12 @@ pub struct OnlineBackend {
     edges: Vec<GraphEdge>,
     records: Vec<StoredRecord>,
     pending: Vec<PendingObservation>,
+    rejected_clusters: Vec<RejectedCluster>,
     loops: usize,
     current_session_id: u32,
+    cumulative_travel_m: f64,
+    last_loop_stamp_s: Option<f64>,
+    last_loop_travel_m: Option<f64>,
 }
 
 impl OnlineBackend {
@@ -503,8 +545,12 @@ impl OnlineBackend {
             edges: Vec::new(),
             records: Vec::new(),
             pending: Vec::new(),
+            rejected_clusters: Vec::new(),
             loops: 0,
             current_session_id: 0,
+            cumulative_travel_m: 0.0,
+            last_loop_stamp_s: None,
+            last_loop_travel_m: None,
         })
     }
 
@@ -514,8 +560,12 @@ impl OnlineBackend {
         self.edges.clear();
         self.records.clear();
         self.pending.clear();
+        self.rejected_clusters.clear();
         self.loops = 0;
         self.current_session_id = 0;
+        self.cumulative_travel_m = 0.0;
+        self.last_loop_stamp_s = None;
+        self.last_loop_travel_m = None;
     }
 
     pub fn configure(&mut self, config: LtMapOptOnlineConfig) -> Result<(), &'static str> {
@@ -584,195 +634,66 @@ impl OnlineBackend {
         total
     }
 
-    /// Solve the incremental SE(3) pose graph holding node 0 anchored at `frames[0].odom`.
-    /// Because all between factors are strictly left-invariant in SE(3) and node 0's prior
-    /// is the sole absolute factor, fixing node 0 at `frames[0].odom` produces the exact
-    /// global optimum of the weak-prior + relative factor graph without any 1e14
-    /// ill-conditioning in Cholesky.
+    /// Solve the 4-DoF gravity-locked pose graph (`[yaw, x, y, z]`) holding node 0 fixed
+    /// and locking every node's roll/pitch to its IMU gravity reference so Z drift is
+    /// absorbed cleanly along Z rather than pitching/rolling the building floor.
     fn optimize_graph(&mut self) -> Result<(), &'static str> {
         let n = self.poses.len();
-        if n <= 1 {
+        if n <= 1 || self.edges.is_empty() {
             return Ok(());
         }
-        let mut states: Vec<(Mat3, [f64; 3])> = self
-            .poses
-            .iter()
-            .map(|&p| {
-                let tf = RigidTransform::from_pose(p);
-                (tf.r, tf.t)
-            })
-            .collect();
-
-        let free_n = n - 1;
-        let mut sys = BlockSparseSystem::<6>::new(free_n);
+        let mut pgo_edges = Vec::with_capacity(self.edges.len());
         for edge in &self.edges {
-            if edge.from > 0 && edge.to > 0 {
-                sys.add_block(edge.from - 1, edge.to - 1, &[[0.0; 6]; 6]);
+            let mut info_upper = [0.0; 21];
+            for (slot, &inv_v) in [0usize, 6, 11, 15, 18, 20].iter().zip(edge.inv_var.iter()) {
+                info_upper[*slot] = inv_v;
             }
+            let (robust_kernel, robust_delta) = match edge.kernel {
+                RobustKernel::L2 => (LT_MAP_OPT_KERNEL_L2, 0.0),
+                RobustKernel::Huber(k) => (LT_MAP_OPT_KERNEL_HUBER, k),
+                RobustKernel::Cauchy(k) => (LT_MAP_OPT_KERNEL_CAUCHY, k),
+            };
+            pgo_edges.push(LtMapOptEdge {
+                from_index: edge.from,
+                to_index: edge.to,
+                pose_from_to: pose_from_rt(&edge.rel_r, edge.rel_t),
+                information_upper: info_upper,
+                robust_kernel,
+                _pad: 0,
+                robust_delta,
+            });
         }
-        let order = sys.compute_min_degree_order();
-
-        let mut current_cost = self.eval_graph_cost(&states);
-        let mut lambda = 1e-9_f64;
-        let lambda_factor = 10.0_f64;
-        let max_lambda = 1e12_f64;
-        let mut candidate = states.clone();
-
-        for iter_idx in 0..50usize {
-            sys.clear();
-            for edge in &self.edges {
-                let (from_r, from_t) = states[edge.from];
-                let (to_r, to_t) = states[edge.to];
-                let (err, hf, ht) = se3_between_residual_and_jacobians(
-                    &edge.rel_r,
-                    edge.rel_t,
-                    &from_r,
-                    from_t,
-                    &to_r,
-                    to_t,
-                );
-                let mut s = 0.0;
-                for k in 0..6 {
-                    s += err[k] * err[k] * edge.inv_var[k];
-                }
-                let (_, w_irls) = edge.kernel.eval(s);
-                let mut w_diag = [0.0; 6];
-                let mut we = [0.0; 6];
-                for k in 0..6 {
-                    let w = edge.inv_var[k] * w_irls;
-                    w_diag[k] = w;
-                    we[k] = w * err[k];
-                }
-
-                if edge.from > 0 {
-                    let fi = edge.from - 1;
-                    let mut hff = [[0.0; 6]; 6];
-                    let mut gf = [0.0; 6];
-                    for r in 0..6 {
-                        let mut gsum = 0.0;
-                        for k in 0..6 {
-                            gsum += hf[k][r] * we[k];
-                        }
-                        gf[r] = gsum;
-                        for c in r..6 {
-                            let mut sum = 0.0;
-                            for k in 0..6 {
-                                sum += hf[k][r] * w_diag[k] * hf[k][c];
-                            }
-                            hff[r][c] = sum;
-                            hff[c][r] = sum;
-                        }
-                    }
-                    sys.add_block(fi, fi, &hff);
-                    sys.add_grad(fi, &gf);
-                }
-
-                if edge.to > 0 {
-                    let ti = edge.to - 1;
-                    let mut htt = [[0.0; 6]; 6];
-                    let mut gt = [0.0; 6];
-                    for r in 0..6 {
-                        let mut gsum = 0.0;
-                        for k in 0..6 {
-                            gsum += ht[k][r] * we[k];
-                        }
-                        gt[r] = gsum;
-                        for c in r..6 {
-                            let mut sum = 0.0;
-                            for k in 0..6 {
-                                sum += ht[k][r] * w_diag[k] * ht[k][c];
-                            }
-                            htt[r][c] = sum;
-                            htt[c][r] = sum;
-                        }
-                    }
-                    sys.add_block(ti, ti, &htt);
-                    sys.add_grad(ti, &gt);
-
-                    if edge.from > 0 {
-                        let fi = edge.from - 1;
-                        let mut hft = [[0.0; 6]; 6];
-                        for r in 0..6 {
-                            for c in 0..6 {
-                                let mut sum = 0.0;
-                                for k in 0..6 {
-                                    sum += hf[k][r] * w_diag[k] * ht[k][c];
-                                }
-                                hft[r][c] = sum;
-                            }
-                        }
-                        sys.add_block(fi, ti, &hft);
-                    }
-                }
-            }
-
-            if sys.grad_inf_norm() <= 1e-10 {
-                break;
-            }
-            let prev_cost = current_cost;
-            let mut accepted = false;
-            let mut max_step_sq = 0.0_f64;
-            for _try in 0..24 {
-                if let Some(dx) = sys.solve_sparse_cholesky(lambda, &order) {
-                    candidate[0] = states[0];
-                    let mut step_sq = 0.0;
-                    for i in 1..n {
-                        let delta = dx[i - 1];
-                        let mut d2 = 0.0;
-                        for &c in &delta {
-                            d2 += c * c;
-                        }
-                        if d2 > step_sq {
-                            step_sq = d2;
-                        }
-                        let (dr, dt) = se3_exp(&delta);
-                        let (cur_r, cur_t) = states[i];
-                        let new_r = mat3_mul(&cur_r, &dr);
-                        let new_t = add3(cur_t, mat3_vec(&cur_r, dt));
-                        candidate[i] = (new_r, new_t);
-                    }
-                    let new_cost = self.eval_graph_cost(&candidate);
-                    if new_cost.is_finite()
-                        && (new_cost <= prev_cost + 1e-14 * prev_cost.max(1.0) || step_sq == 0.0)
-                    {
-                        states.copy_from_slice(&candidate);
-                        current_cost = new_cost;
-                        max_step_sq = step_sq;
-                        lambda = (lambda / lambda_factor).max(1e-12);
-                        accepted = true;
-                        break;
-                    }
-                }
-                lambda *= lambda_factor;
-                if lambda > max_lambda {
-                    break;
-                }
-            }
-
-            if !accepted {
-                if iter_idx == 0 {
-                    return Err("online PGO LM failed to accept initial step");
-                }
-                break;
-            }
-            let decrease = (prev_cost - current_cost).abs();
-            if max_step_sq <= 1e-22
-                || decrease <= 1e-12
-                || (prev_cost > 0.0 && decrease / prev_cost <= 1e-12)
-            {
-                break;
-            }
+        let gravity_ref: Vec<LtMapOptPose> = self.frames.iter().map(|f| f.gravity_ref).collect();
+        let cfg = LtMapOptPgoConfig {
+            max_iterations: 100,
+            relative_error_tol: 1e-9,
+            absolute_error_tol: 1e-9,
+            // Loop edges are already gated <= 5 deg roll/pitch tilt; allow modest margin for
+            // archived records while still catching flipped/corrupt gravity frames.
+            max_gravity_error_rad: 10.0_f64.to_radians(),
+            lambda_initial: 1e-5,
+            lambda_factor: 10.0,
+            robust_delta: 0.0,
+            robust_kernel: LT_MAP_OPT_KERNEL_L2,
+            linear_solver: LT_MAP_OPT_SOLVER_SPARSE_CHOLESKY,
+            pcg_max_iterations: 200,
+            _pad: 0,
+            pcg_tolerance: 1e-10,
+        };
+        let (solved, report) = solve_gravity_pgo(&self.poses, &gravity_ref, &pgo_edges, &cfg);
+        if report.status != LT_MAP_OPT_PGO_OK || solved.len() != n {
+            return Err("online gravity PGO failed");
         }
-
-        let mut next_poses = Vec::with_capacity(states.len());
-        for (r, t) in &states {
-            let p = pose_from_rt(r, *t);
+        for &p in &solved {
             if !is_valid_pose(p) {
                 return Err("nonfinite iSAM2 estimate");
             }
-            next_poses.push(p);
         }
-        self.poses = next_poses;
+        self.poses = solved;
+        for frame in &mut self.frames {
+            frame.cached_desc = None;
+        }
+        self.rejected_clusters.clear();
         Ok(())
     }
 
@@ -835,9 +756,14 @@ impl OnlineBackend {
         let prev_records_len = self.records.len();
         let prev_session_id = self.current_session_id;
         let prev_loops = self.loops;
+        let prev_travel = self.cumulative_travel_m;
+        let prev_last_loop_stamp = self.last_loop_stamp_s;
+        let prev_last_loop_travel = self.last_loop_travel_m;
 
-        if index == 0 {
-            self.poses.push(initial_map_norm.unwrap_or(odom_norm));
+        let init_pose = if index == 0 {
+            let p0 = initial_map_norm.unwrap_or(odom_norm);
+            self.poses.push(p0);
+            p0
         } else {
             let (delta, init_pose) = if let Some(target_map) = initial_map_norm {
                 // Anchor to an explicit map pose across an odom session discontinuity.
@@ -846,10 +772,13 @@ impl OnlineBackend {
             } else {
                 let delta = between_poses(self.frames[index - 1].odom, odom_norm);
                 let init_pose = compose_pose(self.poses[index - 1], delta);
+                self.cumulative_travel_m +=
+                    pose_translation_distance(self.frames[index - 1].odom, odom_norm);
                 (delta, init_pose)
             };
             if !is_valid_pose(init_pose) {
                 self.current_session_id = prev_session_id;
+                self.cumulative_travel_m = prev_travel;
                 return Err("nonfinite iSAM2 estimate");
             }
             let mut variance = self.config.odom_variance;
@@ -857,6 +786,24 @@ impl OnlineBackend {
                 let rv = self.config.rotation_sigma_rad * self.config.rotation_sigma_rad;
                 let tv = self.config.translation_sigma_m * self.config.translation_sigma_m;
                 variance = [rv, rv, rv, tv, tv, tv];
+            } else {
+                // Physical per-step LIO drift floor for 4-DoF gravity-locked PGO: roll/pitch
+                // are hard-locked by solve_gravity_pgo, while yaw/XYZ must reflect realistic
+                // step drift so a single cooldown-gated loop closure absorbs real drift instead
+                // of being paralyzed by the legacy 1e-6/1e-4 6-DoF stiffness.
+                let step_m = if initial_map_norm.is_none() {
+                    pose_translation_distance(self.frames[index - 1].odom, odom_norm)
+                } else {
+                    pose_translation_distance(self.poses[index - 1], init_pose)
+                };
+                let min_rot_var = (0.015 * step_m).max(0.005).powi(2);
+                let min_trans_var = (0.05 * step_m).max(0.02).powi(2);
+                for v in &mut variance[0..3] {
+                    *v = v.max(min_rot_var);
+                }
+                for v in &mut variance[3..6] {
+                    *v = v.max(min_trans_var);
+                }
             }
             let delta_tf = RigidTransform::from_pose(delta);
             let mut inv_var = [0.0; 6];
@@ -872,14 +819,17 @@ impl OnlineBackend {
                 kernel: RobustKernel::L2,
             });
             self.poses.push(init_pose);
-        }
+            init_pose
+        };
 
         let filtered = voxel_centroid_uncapped(cloud, self.config.voxel_m);
         self.frames.push(StoredFrame {
             stamp_s,
             odom: odom_norm,
+            gravity_ref: init_pose,
             session_id: self.current_session_id,
             filtered,
+            cached_desc: None,
         });
 
         let started = Instant::now();
@@ -902,6 +852,8 @@ impl OnlineBackend {
                 });
                 self.optimize_graph().map(|()| {
                     self.loops += 1;
+                    self.last_loop_stamp_s = Some(stamp_s);
+                    self.last_loop_travel_m = Some(self.cumulative_travel_m);
                     (r, tf_slice.to_vec())
                 })
             } else {
@@ -924,6 +876,9 @@ impl OnlineBackend {
                 self.records.truncate(prev_records_len);
                 self.current_session_id = prev_session_id;
                 self.loops = prev_loops;
+                self.cumulative_travel_m = prev_travel;
+                self.last_loop_stamp_s = prev_last_loop_stamp;
+                self.last_loop_travel_m = prev_last_loop_travel;
                 return Err(err);
             }
         };
@@ -933,6 +888,10 @@ impl OnlineBackend {
     }
 
     fn submap(&self, indices: &[usize]) -> Vec<LtMapOptPoint> {
+        self.submap_with_voxel(indices, self.config.voxel_m)
+    }
+
+    fn submap_with_voxel(&self, indices: &[usize], voxel_m: f64) -> Vec<LtMapOptPoint> {
         let mut total_pts = 0usize;
         for &i in indices {
             total_pts += self.frames[i].filtered.len();
@@ -944,7 +903,83 @@ impl OnlineBackend {
                 accumulated.push(tf.apply_point(p));
             }
         }
-        voxel_centroid_uncapped(&accumulated, self.config.voxel_m)
+        voxel_centroid_uncapped(&accumulated, voxel_m)
+    }
+
+    fn is_cluster_in_cooldown(&self, anchor: usize) -> bool {
+        self.rejected_clusters
+            .iter()
+            .any(|r| anchor.abs_diff(r.anchor) <= REJECT_CLUSTER_HALF_WINDOW)
+    }
+
+    fn record_rejected_cluster(&mut self, anchor: usize, frame: usize) {
+        if let Some(entry) = self
+            .rejected_clusters
+            .iter_mut()
+            .find(|r| r.anchor == anchor)
+        {
+            entry.frame = frame;
+            entry.travel_m = self.cumulative_travel_m;
+        } else {
+            self.rejected_clusters.push(RejectedCluster {
+                anchor,
+                frame,
+                travel_m: self.cumulative_travel_m,
+            });
+        }
+    }
+
+    /// Return (computing and caching on miss) the local-submap cylindrical descriptor centered
+    /// at `poses[anchor]` over `±coarse_nbr` frames older than `min_time_s`.
+    fn anchor_descriptor(
+        &mut self,
+        anchor: usize,
+        current: usize,
+        current_stamp: f64,
+        coarse_nbr: usize,
+        desc_opts: &LtMapOptLoopOptions,
+    ) -> &Descriptor {
+        let lo = anchor.saturating_sub(coarse_nbr);
+        let max_hi = (anchor + coarse_nbr).min(current.saturating_sub(1));
+        let mut hi = anchor;
+        for i in (anchor + 1)..=max_hi {
+            if current_stamp - self.frames[i].stamp_s > self.config.min_time_s {
+                hi = i;
+            } else {
+                break;
+            }
+        }
+        let cache_hit = matches!(
+            self.frames[anchor].cached_desc,
+            Some((c_lo, c_hi, _)) if c_lo == lo && c_hi == hi
+        );
+        if !cache_hit {
+            let prev_t = [
+                self.poses[anchor].x,
+                self.poses[anchor].y,
+                self.poses[anchor].z,
+            ];
+            let mut total_pts = 0usize;
+            for i in lo..=hi {
+                total_pts += self.frames[i].filtered.len();
+            }
+            let mut prev_centered = Vec::with_capacity(total_pts);
+            for i in lo..=hi {
+                let tf = RigidTransform::from_pose(self.poses[i]);
+                for &p in &self.frames[i].filtered {
+                    let w = tf.apply(p.x as f64, p.y as f64, p.z as f64);
+                    prev_centered.push(LtMapOptPoint {
+                        x: (w[0] - prev_t[0]) as f32,
+                        y: (w[1] - prev_t[1]) as f32,
+                        z: (w[2] - prev_t[2]) as f32,
+                        intensity: p.intensity,
+                    });
+                }
+            }
+            let desc = make_descriptor(&prev_centered, desc_opts);
+            self.frames[anchor].cached_desc = Some((lo, hi, desc));
+        }
+        &self.frames[anchor].cached_desc.as_ref().unwrap().2
     }
 
     fn close_loop(&mut self) -> Result<(LtMapOptOnlineLoopResult, Vec<usize>), &'static str> {
@@ -956,9 +991,31 @@ impl OnlineBackend {
         result.current = current;
         result.stamp_s = current_stamp;
 
+        // Loop-closure cooldown matching LIO-SAM spacing & frequency to prevent 1 Hz PGO storms.
+        if let (Some(last_stamp), Some(last_travel)) =
+            (self.last_loop_stamp_s, self.last_loop_travel_m)
+        {
+            if current_stamp - last_stamp < LOOP_COOLDOWN_TIME_S
+                || self.cumulative_travel_m - last_travel < LOOP_COOLDOWN_TRAVEL_M
+            {
+                return Ok((result, Vec::new()));
+            }
+        }
+
+        // Expire per-cluster ICP rejection cooldowns once the robot has moved past them.
+        self.rejected_clusters.retain(|r| {
+            current.saturating_sub(r.frame) <= REJECT_COOLDOWN_FRAMES
+                && (self.cumulative_travel_m - r.travel_m) < REJECT_COOLDOWN_TRAVEL_M
+        });
+
+        let max_z_m = MAX_CANDIDATE_Z_M.min(self.config.radius_m);
         let mut anchors: Vec<(f64, usize)> = Vec::new();
         for i in 0..current {
             let p = self.poses[i];
+            // Floor gate: prevent pulling Floor N+1 onto Floor N across stairwells/atriums.
+            if (p.z - current_t[2]).abs() > max_z_m {
+                continue;
+            }
             let dist = norm3([p.x - current_t[0], p.y - current_t[1], p.z - current_t[2]]);
             if dist < self.config.radius_m
                 && current_stamp - self.frames[i].stamp_s > self.config.min_time_s
@@ -971,6 +1028,47 @@ impl OnlineBackend {
             return Ok((result, Vec::new()));
         }
 
+        // Cap & spatially thin revisited anchors (max 12 distinct spatial/temporal modes) so
+        // looping in a revisited room does not build a 300-anchor target cloud and run 300k
+        // single-threaded KD queries per keyframe.
+        const MAX_COARSE_ANCHORS: usize = 12;
+        const ANCHOR_MIN_SEP_SQ: f64 = 2.0 * 2.0;
+        const ANCHOR_MIN_IDX_GAP: usize = 20;
+        if anchors.len() > MAX_COARSE_ANCHORS {
+            let mut thinned: Vec<(f64, usize)> = Vec::with_capacity(MAX_COARSE_ANCHORS);
+            for &(dist, idx) in &anchors {
+                let p = self.poses[idx];
+                let sess = self.frames[idx].session_id;
+                let duplicate = thinned.iter().any(|&(_, kept_idx)| {
+                    if self.frames[kept_idx].session_id != sess
+                        || idx.abs_diff(kept_idx) >= ANCHOR_MIN_IDX_GAP
+                    {
+                        return false;
+                    }
+                    let q = self.poses[kept_idx];
+                    let dx = p.x - q.x;
+                    let dy = p.y - q.y;
+                    let dz = p.z - q.z;
+                    dx * dx + dy * dy + dz * dz < ANCHOR_MIN_SEP_SQ
+                });
+                if !duplicate {
+                    thinned.push((dist, idx));
+                    if thinned.len() >= MAX_COARSE_ANCHORS {
+                        break;
+                    }
+                }
+            }
+            if !thinned.is_empty() {
+                anchors = thinned;
+            }
+        }
+
+        // Skip candidate clusters that just failed fine ICP until the robot moves enough.
+        anchors.retain(|&(_, idx)| !self.is_cluster_in_cooldown(idx));
+        if anchors.is_empty() {
+            return Ok((result, Vec::new()));
+        }
+
         let source = self.submap(&[current]);
         result.source_points = source.len();
         if source.len() < 300 {
@@ -979,10 +1077,93 @@ impl OnlineBackend {
         }
 
         let half_win = self.config.submap_half_window as usize;
-        let coarse_indices: Vec<usize> = anchors.iter().map(|&(_, idx)| idx).collect();
-        let coarse_target = self.submap(&coarse_indices);
+        let coarse_nbr = half_win.min(2);
+        let desc_opts = LtMapOptLoopOptions::default();
+        let cur_centered: Vec<LtMapOptPoint> = source
+            .iter()
+            .map(|&p| LtMapOptPoint {
+                x: (p.x as f64 - current_t[0]) as f32,
+                y: (p.y as f64 - current_t[1]) as f32,
+                z: (p.z as f64 - current_t[2]) as f32,
+                intensity: p.intensity,
+            })
+            .collect();
+        let cur_desc = make_descriptor(&cur_centered, &desc_opts);
+
+        // Pre-screen anchors using cached cylindrical descriptors before building any coarse
+        // KD-tree or full submap, rejecting distant non-matching geometry in <0.2 ms.
+        let mut screened: Vec<ScreenedAnchor> = Vec::with_capacity(anchors.len());
+        let mut near_fallback: Option<ScreenedAnchor> = None;
+        for &(dist, previous) in &anchors {
+            let prev_desc =
+                self.anchor_descriptor(previous, current, current_stamp, coarse_nbr, &desc_opts);
+            let (yaw_hyps, _) = descriptor_yaw_hypotheses(prev_desc, &cur_desc, 3);
+            let desc_sim = yaw_hyps.first().map(|h| h.score).unwrap_or(0.0);
+            let mut yaw_seeds: Vec<f64> = Vec::with_capacity(4);
+            for h in &yaw_hyps {
+                if h.score > 0.0 && yaw_seeds.iter().all(|&y| (y - h.yaw_rad).abs() >= 0.05) {
+                    yaw_seeds.push(h.yaw_rad);
+                }
+            }
+            if yaw_seeds.iter().all(|&y| y.abs() >= 0.05) {
+                yaw_seeds.push(0.0);
+            }
+            let cand = ScreenedAnchor {
+                dist,
+                previous,
+                desc_sim,
+                yaw_seeds,
+            };
+            if desc_sim >= MIN_DESCRIPTOR_SIMILARITY {
+                screened.push(cand);
+            } else if dist <= 2.5
+                && near_fallback
+                    .as_ref()
+                    .is_none_or(|best| dist < best.dist)
+            {
+                near_fallback = Some(cand);
+            }
+        }
+        if screened.is_empty() {
+            if let Some(fb) = near_fallback {
+                screened.push(fb);
+            } else {
+                return Ok((result, Vec::new()));
+            }
+        }
+
+        // Prioritize closer anchors with higher descriptor similarity before coarse alignment.
+        let radius_scale = 0.15 / self.config.radius_m.max(1.0);
+        screened.sort_by(|a, b| {
+            let sa = a.desc_sim - radius_scale * a.dist;
+            let sb = b.desc_sim - radius_scale * b.dist;
+            sb.total_cmp(&sa)
+                .then_with(|| a.dist.total_cmp(&b.dist))
+                .then_with(|| a.previous.cmp(&b.previous))
+        });
+        screened.truncate(MAX_COARSE_CANDIDATES);
+
+        let mut coarse_indices: Vec<usize> =
+            Vec::with_capacity(screened.len() * (2 * coarse_nbr + 1));
+        for cand in &screened {
+            let lo = cand.previous.saturating_sub(coarse_nbr);
+            let hi = (cand.previous + coarse_nbr).min(current - 1);
+            for i in lo..=hi {
+                if current_stamp - self.frames[i].stamp_s > self.config.min_time_s {
+                    coarse_indices.push(i);
+                }
+            }
+        }
+        coarse_indices.sort_unstable();
+        coarse_indices.dedup();
+        // Cap coarse retrieval voxel at 0.5 * correspondence_m so quantization offset cannot
+        // starve coarse KD matches (e.g. production voxel_m=0.4, correspondence_m=1.0).
+        let coarse_voxel = (self.config.voxel_m * 2.0)
+            .min(0.5 * self.config.correspondence_m)
+            .max(self.config.voxel_m);
+        let coarse_target = self.submap_with_voxel(&coarse_indices, coarse_voxel);
         if coarse_target.is_empty() {
-            let first_prev = anchors[0].1;
+            let first_prev = screened[0].previous;
             result.previous = first_prev as i32;
             let lo = first_prev.saturating_sub(half_win);
             let hi = (first_prev + half_win).min(current - 1);
@@ -999,13 +1180,10 @@ impl OnlineBackend {
 
         let coarse_tree = FlatKdTree::build(&coarse_target);
         let max_corr_sq = self.config.correspondence_m * self.config.correspondence_m;
-        let sample_count = source.len().min(256);
-        let mut hypotheses: Vec<CoarseHypothesis> = Vec::new();
-        let mut discarded_score = f64::INFINITY;
-        let mut xs: Vec<[f64; 3]> = Vec::with_capacity(sample_count);
-        let mut ys: Vec<[f64; 3]> = Vec::with_capacity(sample_count);
-
-        for &(_, previous) in &anchors {
+        let score_cap_sq = (4.0 * max_corr_sq).max(4.0);
+        let sample_count = source.len().min(160);
+        let eval_anchor = |cand: &ScreenedAnchor| -> CoarseHypothesis {
+            let previous = cand.previous;
             let lo = previous.saturating_sub(half_win);
             let hi = (previous + half_win).min(current - 1);
             let mut indices = Vec::with_capacity(hi - lo + 1);
@@ -1014,83 +1192,121 @@ impl OnlineBackend {
                     indices.push(i);
                 }
             }
-
-            let mut guess_r = mat3_identity();
-            let mut guess_t = [
-                self.poses[previous].x - current_t[0],
-                self.poses[previous].y - current_t[1],
-                self.poses[previous].z - current_t[2],
+            let prev_t = [
+                self.poses[previous].x,
+                self.poses[previous].y,
+                self.poses[previous].z,
             ];
 
-            // Three bounded rigid SVD steps for coarse candidate retrieval only.
-            for _iteration in 0..3 {
-                xs.clear();
-                ys.clear();
-                let mut mx = [0.0; 3];
-                let mut my = [0.0; 3];
+            let mut best_score = f64::INFINITY;
+            let mut best_r = mat3_identity();
+            let mut best_t = sub3(prev_t, current_t);
+            let mut xs: Vec<[f64; 3]> = Vec::with_capacity(sample_count);
+            let mut ys: Vec<[f64; 3]> = Vec::with_capacity(sample_count);
+
+            for &yaw0 in &cand.yaw_seeds {
+                let mut guess_r = rot_z(yaw0);
+                let mut guess_t = sub3(prev_t, mat3_vec(&guess_r, current_t));
+
+                // Three bounded rigid SVD steps for coarse candidate retrieval only.
+                for _iteration in 0..3 {
+                    xs.clear();
+                    ys.clear();
+                    let mut mx = [0.0; 3];
+                    let mut my = [0.0; 3];
+                    for i in 0..sample_count {
+                        let pt = source[i * source.len() / sample_count];
+                        let x = add3(
+                            mat3_vec(&guess_r, [pt.x as f64, pt.y as f64, pt.z as f64]),
+                            guess_t,
+                        );
+                        let Some((nbr_idx, _)) = coarse_tree.nearest_xyz(x, max_corr_sq, true)
+                        else {
+                            continue;
+                        };
+                        let tp = coarse_target[nbr_idx];
+                        let y = [tp.x as f64, tp.y as f64, tp.z as f64];
+                        xs.push(x);
+                        ys.push(y);
+                        mx = add3(mx, x);
+                        my = add3(my, y);
+                    }
+                    if xs.len() < 6 {
+                        break;
+                    }
+                    let inv_n = 1.0 / (xs.len() as f64);
+                    mx = [mx[0] * inv_n, mx[1] * inv_n, mx[2] * inv_n];
+                    my = [my[0] * inv_n, my[1] * inv_n, my[2] * inv_n];
+                    let mut cross = [[0.0; 3]; 3];
+                    for (x, y) in xs.iter().zip(ys.iter()) {
+                        let dx = sub3(*x, mx);
+                        let dy = sub3(*y, my);
+                        for r in 0..3 {
+                            for c in 0..3 {
+                                cross[r][c] += dx[r] * dy[c];
+                            }
+                        }
+                    }
+                    let Some((rot, tr)) = kabsch_step(&cross, mx, my, 1e-6) else {
+                        break;
+                    };
+                    guess_r = mat3_mul(&rot, &guess_r);
+                    guess_t = add3(mat3_vec(&rot, guess_t), tr);
+                }
+
+                let mut coarse_score = 0.0;
                 for i in 0..sample_count {
                     let pt = source[i * source.len() / sample_count];
-                    let x = add3(
+                    let q = add3(
                         mat3_vec(&guess_r, [pt.x as f64, pt.y as f64, pt.z as f64]),
                         guess_t,
                     );
-                    let Some((nbr_idx, _)) = coarse_tree.nearest_xyz(x, max_corr_sq, true) else {
-                        continue;
-                    };
-                    let tp = coarse_target[nbr_idx];
-                    let y = [tp.x as f64, tp.y as f64, tp.z as f64];
-                    xs.push(x);
-                    ys.push(y);
-                    mx = add3(mx, x);
-                    my = add3(my, y);
-                }
-                if xs.len() < 6 {
-                    break;
-                }
-                let inv_n = 1.0 / (xs.len() as f64);
-                mx = [mx[0] * inv_n, mx[1] * inv_n, mx[2] * inv_n];
-                my = [my[0] * inv_n, my[1] * inv_n, my[2] * inv_n];
-                let mut cross = [[0.0; 3]; 3];
-                for (x, y) in xs.iter().zip(ys.iter()) {
-                    let dx = sub3(*x, mx);
-                    let dy = sub3(*y, my);
-                    for r in 0..3 {
-                        for c in 0..3 {
-                            cross[r][c] += dx[r] * dy[c];
-                        }
+                    if let Some((_, d2)) = coarse_tree.nearest_xyz(q, score_cap_sq, true) {
+                        coarse_score += d2;
+                    } else {
+                        coarse_score += score_cap_sq;
                     }
                 }
-                let Some((rot, tr)) = kabsch_step(&cross, mx, my, 1e-6) else {
-                    break;
-                };
-                guess_r = mat3_mul(&rot, &guess_r);
-                guess_t = add3(mat3_vec(&rot, guess_t), tr);
-            }
-
-            let mut coarse_score = 0.0;
-            for i in 0..sample_count {
-                let pt = source[i * source.len() / sample_count];
-                let q = add3(
-                    mat3_vec(&guess_r, [pt.x as f64, pt.y as f64, pt.z as f64]),
-                    guess_t,
-                );
-                if let Some((_, d2)) = coarse_tree.nearest_xyz(q, f64::INFINITY, false) {
-                    coarse_score += d2;
+                coarse_score /= sample_count as f64;
+                if coarse_score < best_score {
+                    best_score = coarse_score;
+                    best_r = guess_r;
+                    best_t = guess_t;
                 }
             }
-            coarse_score /= sample_count as f64;
 
-            let guess_pose = pose_from_rt(&guess_r, guess_t);
+            let guess_pose = pose_from_rt(&best_r, best_t);
             let mode = compose_pose(guess_pose, current_pose);
-            let hyp = CoarseHypothesis {
+            CoarseHypothesis {
                 previous,
                 indices,
-                coarse_score,
-                guess_r,
-                guess_t,
+                coarse_score: best_score,
+                desc_sim: cand.desc_sim,
+                dist: cand.dist,
+                guess_r: best_r,
+                guess_t: best_t,
                 mode,
-            };
+            }
+        };
 
+        let raw_hyps: Vec<CoarseHypothesis> = screened.iter().map(eval_anchor).collect();
+
+        // Drop coarse modes that already exceed verify_hypothesis's physical XY/Z correction
+        // gate (plus generous fine-ICP pull margin) so distant 9-15 m candidates cannot waste
+        // a 25-keyframe submap build or steal the top verification slot.
+        let max_xy_m = (0.5 * self.config.radius_m)
+            .clamp(3.0, 8.0)
+            .min(self.config.radius_m);
+        let coarse_max_xy = max_xy_m + 1.5 * self.config.correspondence_m;
+        let coarse_max_z = MAX_CANDIDATE_Z_M + self.config.correspondence_m;
+
+        let mut hypotheses: Vec<CoarseHypothesis> = Vec::new();
+        for hyp in raw_hyps {
+            let corr_xy = (hyp.mode.x - current_pose.x).hypot(hyp.mode.y - current_pose.y);
+            let corr_z = (hyp.mode.z - current_pose.z).abs();
+            if corr_xy > coarse_max_xy || corr_z > coarse_max_z {
+                continue;
+            }
             let mut match_pos = None;
             for (idx, existing) in hypotheses.iter().enumerate() {
                 let delta = between_poses(existing.mode, hyp.mode);
@@ -1108,59 +1324,70 @@ impl OnlineBackend {
                 continue;
             }
             hypotheses.push(hyp);
-            if hypotheses.len() > 32 {
-                hypotheses.sort_by(|a, b| {
-                    a.coarse_score
-                        .total_cmp(&b.coarse_score)
-                        .then_with(|| a.previous.cmp(&b.previous))
-                });
-                if let Some(dropped) = hypotheses.pop() {
-                    discarded_score = discarded_score.min(dropped.coarse_score);
-                }
-            }
         }
 
         result.candidate_count = hypotheses.len();
         if hypotheses.is_empty() {
-            result.reason_code = LT_MAP_OPT_ONLINE_REASON_INSUFFICIENT_GEOMETRY;
             return Ok((result, Vec::new()));
         }
         hypotheses.sort_by(|a, b| {
             a.coarse_score
                 .total_cmp(&b.coarse_score)
+                .then_with(|| b.desc_sim.total_cmp(&a.desc_sim))
+                .then_with(|| a.dist.total_cmp(&b.dist))
                 .then_with(|| a.previous.cmp(&b.previous))
         });
 
         let indistinguishable = self.config.translation_sigma_m * self.config.translation_sigma_m;
-        if discarded_score <= hypotheses[0].coarse_score + indistinguishable
-            || (hypotheses.len() > 2
-                && hypotheses[2].coarse_score <= hypotheses[0].coarse_score + indistinguishable)
-        {
-            result.reason_code = LT_MAP_OPT_ONLINE_REASON_CANDIDATE_BUDGET_PENDING;
-            return Ok((result, Vec::new()));
+
+        // Verify the single best candidate first; avoid building multiple full submaps and
+        // running parallel ICPs on distant non-matching candidates in the same tick.
+        let (primary, primary_tfs) = self.verify_hypothesis(current, &source, &hypotheses[0]);
+        if primary.reason_code != LT_MAP_OPT_ONLINE_REASON_VALID_GEOMETRY {
+            let anchor = hypotheses[0].previous;
+            let has_pending_near = self
+                .pending
+                .iter()
+                .any(|p| p.previous.abs_diff(anchor) <= REJECT_CLUSTER_HALF_WINDOW);
+            if !has_pending_near
+                && matches!(
+                    primary.reason_code,
+                    LT_MAP_OPT_ONLINE_REASON_FITNESS_REJECTED
+                        | LT_MAP_OPT_ONLINE_REASON_OVERLAP_REJECTED
+                        | LT_MAP_OPT_ONLINE_REASON_ICP_NOT_CONVERGED
+                        | LT_MAP_OPT_ONLINE_REASON_INSUFFICIENT_GEOMETRY
+                        | LT_MAP_OPT_ONLINE_REASON_NONFINITE_TRANSFORM
+                )
+            {
+                self.record_rejected_cluster(anchor, current);
+            }
+            let mut rejected = primary;
+            rejected.candidate_count = hypotheses.len();
+            rejected.verified_candidates = 1;
+            return Ok((rejected, primary_tfs));
         }
 
-        let verify_count = hypotheses.len().min(2);
-        let mut matches: Vec<(LtMapOptOnlineLoopResult, Vec<usize>)> = Vec::new();
-        let mut fallback_tfs: Vec<usize> = Vec::new();
-        for hyp in &hypotheses[..verify_count] {
+        // Only check competitive runner-ups when the primary candidate actually passed fine
+        // geometry verification, preserving competing-place ambiguity rejection at zero extra
+        // cost on non-matching ticks.
+        let mut verified_count = 1usize;
+        let mut matches: Vec<(LtMapOptOnlineLoopResult, Vec<usize>)> =
+            vec![(primary, primary_tfs)];
+        let coarse_tie_limit = hypotheses[0].coarse_score * 2.0 + indistinguishable;
+        for hyp in hypotheses.iter().skip(1) {
+            if hyp.coarse_score > coarse_tie_limit {
+                break;
+            }
             let (cand, cand_tfs) = self.verify_hypothesis(current, &source, hyp);
+            verified_count += 1;
             if cand.reason_code == LT_MAP_OPT_ONLINE_REASON_VALID_GEOMETRY {
                 matches.push((cand, cand_tfs));
-            } else if matches.is_empty() {
-                result = cand;
-                fallback_tfs = cand_tfs;
             }
-        }
-        if matches.is_empty() {
-            result.candidate_count = hypotheses.len();
-            result.verified_candidates = verify_count;
-            return Ok((result, fallback_tfs));
         }
         matches.sort_by(|a, b| a.0.fitness.total_cmp(&b.0.fitness));
         let (mut best, best_tfs) = matches.remove(0);
         best.candidate_count = hypotheses.len();
-        best.verified_candidates = verify_count;
+        best.verified_candidates = verified_count;
 
         let best_pose = compose_pose(
             self.poses[best.previous as usize],
@@ -1183,7 +1410,8 @@ impl OnlineBackend {
             }
         }
 
-        // 4-pose SE(3) cycle consistency check using raw odometry only.
+        // Raw-odometry SE(3) cycle consistency check (requiring source baseline >= confirm_distance_m
+        // so orthogonal intersection crossings targeting the same anchor still confirm).
         best.reason_code = LT_MAP_OPT_ONLINE_REASON_CONFIRMATION_PENDING;
         let mut confirmed = false;
         let prev_idx = best.previous as usize;
@@ -1191,18 +1419,18 @@ impl OnlineBackend {
         let prev_session = self.frames[prev_idx].session_id;
         for earlier in &self.pending {
             if earlier.current == prev_idx
+                || earlier.current == current
                 || self.frames[earlier.current].session_id != cur_session
                 || self.frames[earlier.previous].session_id != prev_session
             {
                 continue;
             }
             let source_delta = between_poses(self.frames[earlier.current].odom, self.frames[current].odom);
-            let target_delta = between_poses(self.frames[earlier.previous].odom, self.frames[prev_idx].odom);
             if norm3([source_delta.x, source_delta.y, source_delta.z]) < self.config.confirm_distance_m
-                || norm3([target_delta.x, target_delta.y, target_delta.z]) < self.config.confirm_distance_m
             {
                 continue;
             }
+            let target_delta = between_poses(self.frames[earlier.previous].odom, self.frames[prev_idx].odom);
             let predicted = compose_pose(
                 compose_pose(inverse_pose(source_delta), earlier.measurement),
                 target_delta,
@@ -1283,6 +1511,9 @@ impl OnlineBackend {
             return Ok((best, best_tfs));
         }
         self.loops += 1;
+        self.last_loop_stamp_s = Some(current_stamp);
+        self.last_loop_travel_m = Some(self.cumulative_travel_m);
+        self.pending.clear();
         best.accepted = 1;
         best.reason_code = LT_MAP_OPT_ONLINE_REASON_ACCEPTED;
         Ok((best, best_tfs))
@@ -1324,30 +1555,33 @@ impl OnlineBackend {
             .all(|row| row.iter().all(|v| v.is_finite()))
             && icp_t.iter().all(|v| v.is_finite());
 
-        // Single pass computes unbounded PCL fitness score + inlier overlap & RMSE.
+        // Truncated inlier RMSE within correspondence_m + tight inlier overlap & RMSE so a
+        // small fraction of newly visible outdoor background at far range cannot reject valid loops.
         let inlier_sq = self.config.inlier_distance_m * self.config.inlier_distance_m;
-        let mut total_d2 = 0.0_f64;
-        let mut total_hits = 0usize;
+        let mut corr_d2_sum = 0.0_f64;
+        let mut corr_hits = 0usize;
         let mut inliers = 0usize;
         let mut inlier_d2_sum = 0.0_f64;
+        let mut inlier_pairs: Vec<([f64; 3], usize)> = Vec::with_capacity(source.len());
         if all_finite {
             for &p in source {
                 let q = add3(
                     mat3_vec(&icp_r, [p.x as f64, p.y as f64, p.z as f64]),
                     icp_t,
                 );
-                if let Some((_, d2)) = fine_tree.nearest_xyz(q, f64::INFINITY, false) {
-                    total_d2 += d2;
-                    total_hits += 1;
+                if let Some((tgt_idx, d2)) = fine_tree.nearest_xyz(q, max_corr_sq, true) {
+                    corr_d2_sum += d2;
+                    corr_hits += 1;
                     if d2 <= inlier_sq {
                         inliers += 1;
                         inlier_d2_sum += d2;
+                        inlier_pairs.push((q, tgt_idx));
                     }
                 }
             }
         }
-        res.fitness = if total_hits > 0 {
-            total_d2 / (total_hits as f64)
+        res.fitness = if corr_hits > 0 {
+            (corr_d2_sum / (corr_hits as f64)).sqrt()
         } else {
             f64::MAX
         };
@@ -1376,9 +1610,42 @@ impl OnlineBackend {
             return (res, tfs);
         }
 
+        // Physical gates: roll/pitch tilt <= 5 deg, bounded |dz| and XY correction.
+        let tilt_rad = icp_r[2][2].clamp(-1.0, 1.0).acos();
+        if !tilt_rad.is_finite() || tilt_rad > MAX_LOOP_TILT_RAD {
+            res.reason_code = LT_MAP_OPT_ONLINE_REASON_FITNESS_REJECTED;
+            return (res, tfs);
+        }
         let icp_pose = pose_from_rt(&icp_r, icp_t);
         let cur_pose = self.poses[current];
-        let corrected = compose_pose(icp_pose, cur_pose);
+        let corrected_raw = compose_pose(icp_pose, cur_pose);
+        let corr_xy = (corrected_raw.x - cur_pose.x).hypot(corrected_raw.y - cur_pose.y);
+        let corr_z = (corrected_raw.z - cur_pose.z).abs();
+        let max_xy_m = (0.5 * self.config.radius_m)
+            .clamp(3.0, 8.0)
+            .min(self.config.radius_m);
+        if corr_xy > max_xy_m || corr_z > MAX_CANDIDATE_Z_M {
+            res.reason_code = LT_MAP_OPT_ONLINE_REASON_FITNESS_REJECTED;
+            return (res, tfs);
+        }
+
+        // Point-to-plane observability gate to reject featureless corridor slides.
+        let normal_radius = (self.config.voxel_m * 2.75).clamp(0.65, 1.5);
+        let obs = evaluate_p2plane_observability(&target, &inlier_pairs, normal_radius);
+        if obs.planar_inliers < MIN_PLANAR_INLIERS
+            || !obs.min_eigenvalue.is_finite()
+            || obs.min_eigenvalue < MIN_P2PLANE_EIGENVALUE
+            || !obs.condition.is_finite()
+            || obs.condition > MAX_P2PLANE_CONDITION
+        {
+            res.reason_code = LT_MAP_OPT_ONLINE_REASON_INSUFFICIENT_GEOMETRY;
+            return (res, tfs);
+        }
+
+        // Preserve cur_pose's IMU gravity roll/pitch while applying ICP's 3D translation and yaw.
+        let dyaw = icp_r[1][0].atan2(icp_r[0][0]);
+        let corr_rot = mat3_mul(&rot_z(dyaw), &rot_from_pose(cur_pose));
+        let corrected = pose_from_rt(&corr_rot, [corrected_raw.x, corrected_raw.y, corrected_raw.z]);
         res.correction_translation_m = norm3([
             corrected.x - cur_pose.x,
             corrected.y - cur_pose.y,
@@ -1386,9 +1653,13 @@ impl OnlineBackend {
         ]);
         res.correction_rotation_rad = norm3(so3_log(&icp_r));
 
-        let rot_var = self.config.rotation_sigma_rad * self.config.rotation_sigma_rad;
-        let trans_var = (self.config.translation_sigma_m * self.config.translation_sigma_m)
-            .max(res.inlier_rmse_m * res.inlier_rmse_m);
+        let eff_n = (inliers as f64).clamp(1.0, 25.0);
+        let rot_sigma = 0.25 * self.config.rotation_sigma_rad;
+        let rot_var = rot_sigma * rot_sigma;
+        let min_trans_var = (0.25 * self.config.translation_sigma_m).powi(2);
+        let max_trans_var = self.config.translation_sigma_m * self.config.translation_sigma_m;
+        let trans_var =
+            (res.inlier_rmse_m * res.inlier_rmse_m / eff_n).clamp(min_trans_var, max_trans_var);
         res.variance = [rot_var, rot_var, rot_var, trans_var, trans_var, trans_var];
         res.measurement = between_poses(corrected, self.poses[hypothesis.previous]);
         res.reason_code = LT_MAP_OPT_ONLINE_REASON_VALID_GEOMETRY;
@@ -1578,5 +1849,677 @@ impl OnlinePreviewGrid {
             };
         }
         Ok(self.cells.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_asymmetric_hall_cloud(pose: LtMapOptPose) -> Vec<LtMapOptPoint> {
+        let inv = RigidTransform::from_pose(inverse_pose(pose));
+        let mut pts = Vec::with_capacity(1600);
+        let step = 0.38_f64;
+        // Floor z = 0 spanning x in [-4, 10], y in [-4, 4].
+        for ix in 0..37 {
+            let x = -4.0 + ix as f64 * step;
+            for iy in 0..22 {
+                let y = -4.0 + iy as f64 * step;
+                let l = inv.apply(x, y, 0.0);
+                pts.push(LtMapOptPoint {
+                    x: l[0] as f32,
+                    y: l[1] as f32,
+                    z: l[2] as f32,
+                    intensity: 1.0,
+                });
+            }
+        }
+        // Asymmetric walls + corner pillar for unambiguous 3D registration.
+        for iz in 1..=9 {
+            let z = iz as f64 * step;
+            for ix in 0..37 {
+                let x = -4.0 + ix as f64 * step;
+                let l = inv.apply(x, -4.0, z);
+                pts.push(LtMapOptPoint {
+                    x: l[0] as f32,
+                    y: l[1] as f32,
+                    z: l[2] as f32,
+                    intensity: 1.0,
+                });
+            }
+            for iy in 0..22 {
+                let y = -4.0 + iy as f64 * step;
+                let l = inv.apply(10.0, y, z);
+                pts.push(LtMapOptPoint {
+                    x: l[0] as f32,
+                    y: l[1] as f32,
+                    z: l[2] as f32,
+                    intensity: 1.0,
+                });
+            }
+            for ix in 0..18 {
+                let x = -4.0 + ix as f64 * step;
+                let l = inv.apply(x, 4.0, z);
+                pts.push(LtMapOptPoint {
+                    x: l[0] as f32,
+                    y: l[1] as f32,
+                    z: l[2] as f32,
+                    intensity: 1.0,
+                });
+            }
+            for dy in 0..5 {
+                let l = inv.apply(2.0, 1.0 + dy as f64 * step, z);
+                pts.push(LtMapOptPoint {
+                    x: l[0] as f32,
+                    y: l[1] as f32,
+                    z: l[2] as f32,
+                    intensity: 1.0,
+                });
+            }
+        }
+        pts
+    }
+
+    // Production slam.yaml settings (voxel_m=0.4, correspondence_m=1.0) with >12 anchors
+    // under ~0.8 m drift must still retrieve coarse matches and confirm loop closure.
+    #[test]
+    fn prod_voxel_loop_under_drift() {
+        let mut cfg = LtMapOptOnlineConfig::default();
+        cfg.voxel_m = 0.4;
+        cfg.correspondence_m = 1.0;
+        cfg.inlier_distance_m = 0.4;
+        cfg.radius_m = 15.0;
+        cfg.min_time_s = 30.0;
+        cfg.submap_half_window = 3;
+        cfg.confirm_distance_m = 1.0;
+
+        let mut backend = OnlineBackend::new(cfg).expect("backend");
+        // 16 outbound frames (x: 0 -> 5.25) with modest drift, then 10 return frames back
+        // to the anchored start (x: 4.5 -> 0.0) accumulating ~0.80 m total drift (>12 anchors).
+        for i in 0..16 {
+            let x = i as f64 * 0.35;
+            let frac = i as f64 / 25.0;
+            let truth = LtMapOptPose { x, ..Default::default() };
+            let odom = LtMapOptPose {
+                x: x + 0.76 * frac,
+                y: 0.20 * frac,
+                z: 0.12 * frac,
+                ..Default::default()
+            };
+            let cloud = make_asymmetric_hall_cloud(truth);
+            backend
+                .append(1.0 + i as f64 * 2.0, odom, &cloud, false, None)
+                .expect("append outbound");
+        }
+        let mut last_truth = LtMapOptPose::identity();
+        let mut last_odom = LtMapOptPose::identity();
+        for k in 0..10 {
+            let x = 4.5 - k as f64 * 0.5;
+            let frac = (16 + k) as f64 / 25.0;
+            let truth = LtMapOptPose { x, ..Default::default() };
+            let odom = LtMapOptPose {
+                x: x + 0.76 * frac,
+                y: 0.20 * frac,
+                z: 0.12 * frac,
+                ..Default::default()
+            };
+            last_truth = truth;
+            last_odom = odom;
+            let cloud = make_asymmetric_hall_cloud(truth);
+            backend
+                .append(70.0 + k as f64 * 3.0, odom, &cloud, false, None)
+                .expect("append revisit");
+        }
+
+        assert!(
+            backend.loops() > 0,
+            "expected loop closure with voxel_m=0.4, correspondence_m=1.0 under ~0.8m drift"
+        );
+        let raw_drift = norm3([
+            last_odom.x - last_truth.x,
+            last_odom.y - last_truth.y,
+            last_odom.z - last_truth.z,
+        ]);
+        let est = *backend.poses().last().unwrap();
+        let err = norm3([
+            est.x - last_truth.x,
+            est.y - last_truth.y,
+            est.z - last_truth.z,
+        ]);
+        assert!(
+            err < raw_drift - 0.05,
+            "expected loop closure to reduce ~0.80m drift (raw={raw_drift:.3}m, err={err:.3}m)"
+        );
+    }
+
+    fn make_hall_at_z(pose: LtMapOptPose, floor_z: f64) -> Vec<LtMapOptPoint> {
+        let shifted = LtMapOptPose {
+            z: pose.z - floor_z,
+            ..pose
+        };
+        make_asymmetric_hall_cloud(shifted)
+    }
+
+    fn make_featureless_corridor_cloud(pose: LtMapOptPose) -> Vec<LtMapOptPoint> {
+        let inv = RigidTransform::from_pose(inverse_pose(pose));
+        let mut pts = Vec::with_capacity(2000);
+        let step = 0.35_f64;
+        for ix in 0..50 {
+            let x = -6.0 + ix as f64 * step;
+            for iy in 0..17 {
+                let y = -2.8 + iy as f64 * step;
+                let l = inv.apply(x, y, 0.0);
+                pts.push(LtMapOptPoint {
+                    x: l[0] as f32,
+                    y: l[1] as f32,
+                    z: l[2] as f32,
+                    intensity: 1.0,
+                });
+            }
+            for iz in 1..=8 {
+                let z = iz as f64 * step;
+                for &wall_y in &[-2.8, 2.8] {
+                    let l = inv.apply(x, wall_y, z);
+                    pts.push(LtMapOptPoint {
+                        x: l[0] as f32,
+                        y: l[1] as f32,
+                        z: l[2] as f32,
+                        intensity: 1.0,
+                    });
+                }
+            }
+        }
+        pts
+    }
+
+    // 1.0 m Z drift under default odom_variance must absorb into Z without bending roll/pitch.
+    #[test]
+    fn gravity_pgo_blocks_tilt() {
+        let mut cfg = LtMapOptOnlineConfig::default();
+        cfg.voxel_m = 0.3;
+        cfg.correspondence_m = 1.5;
+        cfg.inlier_distance_m = 0.4;
+        cfg.min_time_s = 30.0;
+        cfg.submap_half_window = 3;
+
+        let mut backend = OnlineBackend::new(cfg).expect("backend");
+        let total = 28usize;
+        for i in 0..18 {
+            let x = i as f64 * 0.35;
+            let frac = i as f64 / (total as f64);
+            let truth = LtMapOptPose { x, ..Default::default() };
+            let odom = LtMapOptPose {
+                x,
+                z: 1.0 * frac,
+                ..Default::default()
+            };
+            backend
+                .append(1.0 + i as f64 * 2.0, odom, &make_asymmetric_hall_cloud(truth), false, None)
+                .expect("outbound");
+        }
+        for k in 0..10 {
+            let x = 5.0 - k as f64 * 0.5;
+            let frac = (18 + k) as f64 / (total as f64);
+            let truth = LtMapOptPose { x, ..Default::default() };
+            let odom = LtMapOptPose {
+                x,
+                z: 1.0 * frac,
+                ..Default::default()
+            };
+            backend
+                .append(70.0 + k as f64 * 2.0, odom, &make_asymmetric_hall_cloud(truth), false, None)
+                .expect("revisit");
+        }
+
+        assert!(backend.loops() > 0, "expected Z-drift loop closure");
+        for (idx, &p) in backend.poses().iter().enumerate() {
+            let rpy = crate::se3::pose_rpy(p);
+            assert!(
+                rpy[0].abs() < 1e-9 && rpy[1].abs() < 1e-9,
+                "pose {idx} bent roll/pitch: roll={} pitch={}",
+                rpy[0],
+                rpy[1]
+            );
+        }
+        let final_z = backend.poses().last().unwrap().z;
+        assert!(final_z.abs() < 0.75, "expected Z drift reduced, got {final_z:.3}m");
+    }
+
+    // Identical geometry on Floor 2 (z=3.5m) above Floor 1 (z=0.0m) must never collapse floors.
+    #[test]
+    fn floor_gate_blocks_collapse() {
+        let mut cfg = LtMapOptOnlineConfig::default();
+        cfg.voxel_m = 0.3;
+        cfg.correspondence_m = 1.5;
+        cfg.inlier_distance_m = 0.4;
+        cfg.radius_m = 15.0;
+        cfg.min_time_s = 30.0;
+        cfg.submap_half_window = 3;
+
+        let mut backend = OnlineBackend::new(cfg).expect("backend");
+        for i in 0..10 {
+            let pose = LtMapOptPose { x: i as f64 * 0.4, z: 0.0, ..Default::default() };
+            backend
+                .append(1.0 + i as f64 * 2.0, pose, &make_hall_at_z(pose, 0.0), false, None)
+                .expect("floor1");
+        }
+        for k in 0..10 {
+            let pose = LtMapOptPose { x: 3.6 - k as f64 * 0.4, z: 3.5, ..Default::default() };
+            backend
+                .append(60.0 + k as f64 * 2.0, pose, &make_hall_at_z(pose, 3.5), false, None)
+                .expect("floor2");
+        }
+
+        assert_eq!(backend.loops(), 0, "Floor 2 must never close onto Floor 1");
+        for &p in &backend.poses()[10..] {
+            assert!((p.z - 3.5).abs() < 1e-6, "Floor 2 height pulled to {}", p.z);
+        }
+    }
+
+    // Loop cooldown prevents 1 Hz PGO storms within <5 m / <5 s and re-enables afterwards.
+    #[test]
+    fn cooldown_stops_pgo_storm() {
+        let mut cfg = LtMapOptOnlineConfig::default();
+        cfg.voxel_m = 0.3;
+        cfg.correspondence_m = 1.5;
+        cfg.inlier_distance_m = 0.4;
+        cfg.min_time_s = 30.0;
+        cfg.submap_half_window = 2;
+
+        let mut backend = OnlineBackend::new(cfg).expect("backend");
+        for i in 0..12 {
+            let pose = LtMapOptPose { x: i as f64 * 0.4, ..Default::default() };
+            backend
+                .append(1.0 + i as f64 * 2.0, pose, &make_asymmetric_hall_cloud(pose), false, None)
+                .expect("outbound");
+        }
+        // Revisit 3.6 m (< 5 m cooldown travel) at 1 Hz: only 1 loop should fire.
+        for k in 0..10 {
+            let pose = LtMapOptPose { x: 4.0 - k as f64 * 0.4, ..Default::default() };
+            backend
+                .append(60.0 + k as f64, pose, &make_asymmetric_hall_cloud(pose), false, None)
+                .expect("revisit1");
+        }
+        assert_eq!(backend.loops(), 1, "cooldown must prevent redundant PGO storm");
+
+        // Travel >= 6 m and >= 10 s before revisiting again so a second loop can accept.
+        for k in 0..12 {
+            let pose = LtMapOptPose { x: 0.4 + k as f64 * 0.5, ..Default::default() };
+            backend
+                .append(80.0 + k as f64 * 2.0, pose, &make_asymmetric_hall_cloud(pose), false, None)
+                .expect("excursion");
+        }
+        for k in 0..8 {
+            let pose = LtMapOptPose { x: 5.5 - k as f64 * 0.6, ..Default::default() };
+            backend
+                .append(110.0 + k as f64 * 2.0, pose, &make_asymmetric_hall_cloud(pose), false, None)
+                .expect("revisit2");
+        }
+        assert!(backend.loops() >= 2, "expected second loop after cooldown elapsed");
+    }
+
+    // 4% newly visible outdoor background points at 35 m must not reject valid loops.
+    #[test]
+    fn outdoor_outliers_still_close() {
+        let mut cfg = LtMapOptOnlineConfig::default();
+        cfg.voxel_m = 0.3;
+        cfg.correspondence_m = 1.5;
+        cfg.inlier_distance_m = 0.4;
+        cfg.min_time_s = 30.0;
+        cfg.submap_half_window = 2;
+
+        let mut backend = OnlineBackend::new(cfg).expect("backend");
+        for i in 0..12 {
+            let pose = LtMapOptPose { x: i as f64 * 0.4, ..Default::default() };
+            backend
+                .append(1.0 + i as f64 * 2.0, pose, &make_asymmetric_hall_cloud(pose), false, None)
+                .expect("outbound");
+        }
+        for k in 0..10 {
+            let truth = LtMapOptPose { x: 4.0 - k as f64 * 0.4, ..Default::default() };
+            let odom = LtMapOptPose { x: truth.x + 0.15, ..truth };
+            let mut cloud = make_asymmetric_hall_cloud(truth);
+            // Inject ~4% far outdoor background points at 35 m range.
+            for j in 0..60 {
+                let ang = (j as f64) * 0.10;
+                cloud.push(LtMapOptPoint {
+                    x: (35.0 * ang.cos()) as f32,
+                    y: (35.0 * ang.sin()) as f32,
+                    z: 2.0 + (j % 5) as f32 * 0.5,
+                    intensity: 1.0,
+                });
+            }
+            backend
+                .append(60.0 + k as f64 * 2.0, odom, &cloud, false, None)
+                .expect("revisit");
+        }
+        assert!(
+            backend.loops() > 0,
+            "truncated inlier RMSE must accept valid loop despite 35 m outdoor outliers"
+        );
+    }
+
+    // Opposite-heading revisit with 20 deg yaw drift must initialize via descriptor and close.
+    #[test]
+    fn yaw_drift_opposite_heading() {
+        let mut cfg = LtMapOptOnlineConfig::default();
+        cfg.voxel_m = 0.3;
+        cfg.correspondence_m = 1.5;
+        cfg.inlier_distance_m = 0.4;
+        cfg.min_time_s = 30.0;
+        cfg.submap_half_window = 3;
+
+        let mut backend = OnlineBackend::new(cfg).expect("backend");
+        let total = 22usize;
+        let max_yaw_drift = 20.0_f64.to_radians();
+        for i in 0..12 {
+            let x = i as f64 * 0.4;
+            let frac = i as f64 / (total as f64);
+            let truth = LtMapOptPose { x, ..Default::default() };
+            let odom = crate::se3::pose_with_rpy(truth, 0.0, 0.0, max_yaw_drift * frac);
+            backend
+                .append(1.0 + i as f64 * 2.0, odom, &make_asymmetric_hall_cloud(truth), false, None)
+                .expect("outbound");
+        }
+        let mut last_truth = LtMapOptPose::identity();
+        for k in 0..10 {
+            let x = 4.0 - k as f64 * 0.4;
+            let frac = (12 + k) as f64 / (total as f64);
+            let truth = crate::se3::pose_with_rpy(
+                LtMapOptPose { x, ..Default::default() },
+                0.0,
+                0.0,
+                std::f64::consts::PI,
+            );
+            let odom = crate::se3::pose_with_rpy(
+                LtMapOptPose { x, ..Default::default() },
+                0.0,
+                0.0,
+                std::f64::consts::PI + max_yaw_drift * frac,
+            );
+            last_truth = truth;
+            backend
+                .append(60.0 + k as f64 * 2.0, odom, &make_asymmetric_hall_cloud(truth), false, None)
+                .expect("revisit");
+        }
+        assert!(
+            backend.loops() > 0,
+            "descriptor yaw init must close opposite-heading 20-deg yaw-drifted revisit"
+        );
+        let final_pose = *backend.poses().last().unwrap();
+        let yaw_err = crate::se3::pose_yaw_difference(final_pose, last_truth);
+        assert!(
+            yaw_err < max_yaw_drift - 0.05,
+            "expected loop closure to reduce 20 deg yaw drift, remaining err={:.3} rad",
+            yaw_err
+        );
+    }
+
+    // Featureless corridor (parallel walls + floor, no X constraint) must fail observability gate.
+    #[test]
+    fn corridor_degeneracy_rejected() {
+        let mut cfg = LtMapOptOnlineConfig::default();
+        cfg.voxel_m = 0.3;
+        cfg.correspondence_m = 1.5;
+        cfg.inlier_distance_m = 0.4;
+        cfg.min_time_s = 30.0;
+        cfg.submap_half_window = 2;
+
+        let mut backend = OnlineBackend::new(cfg).expect("backend");
+        for i in 0..12 {
+            let pose = LtMapOptPose { x: i as f64 * 0.4, ..Default::default() };
+            backend
+                .append(
+                    1.0 + i as f64 * 2.0,
+                    pose,
+                    &make_featureless_corridor_cloud(pose),
+                    false,
+                    None,
+                )
+                .expect("outbound");
+        }
+        for k in 0..10 {
+            let pose = LtMapOptPose { x: 4.0 - k as f64 * 0.4, ..Default::default() };
+            backend
+                .append(
+                    60.0 + k as f64 * 2.0,
+                    pose,
+                    &make_featureless_corridor_cloud(pose),
+                    false,
+                    None,
+                )
+                .expect("revisit");
+        }
+        assert_eq!(
+            backend.loops(),
+            0,
+            "featureless corridor must be rejected by point-to-plane observability gate"
+        );
+    }
+
+    // Orthogonal crossing targeting the same intersection anchor must confirm via source baseline.
+    #[test]
+    fn orthogonal_crossing_confirms() {
+        let mut cfg = LtMapOptOnlineConfig::default();
+        cfg.voxel_m = 0.3;
+        cfg.correspondence_m = 1.5;
+        cfg.inlier_distance_m = 0.4;
+        cfg.min_time_s = 30.0;
+        cfg.submap_half_window = 2;
+        cfg.confirm_distance_m = 1.0;
+
+        let mut backend = OnlineBackend::new(cfg).expect("backend");
+        // Outbound north along x=2, y=-2..+2.
+        for i in 0..9 {
+            let pose = LtMapOptPose {
+                x: 2.0,
+                y: -2.0 + i as f64 * 0.5,
+                ..Default::default()
+            };
+            backend
+                .append(1.0 + i as f64 * 2.0, pose, &make_asymmetric_hall_cloud(pose), false, None)
+                .expect("north");
+        }
+        // Orthogonal east crossing along y=0, x=0.5..3.5 matching the single intersection anchor.
+        for k in 0..8 {
+            let pose = crate::se3::pose_with_rpy(
+                LtMapOptPose {
+                    x: 0.5 + k as f64 * 0.45,
+                    y: 0.0,
+                    ..Default::default()
+                },
+                0.0,
+                0.0,
+                std::f64::consts::FRAC_PI_2,
+            );
+            backend
+                .append(60.0 + k as f64 * 2.0, pose, &make_asymmetric_hall_cloud(pose), false, None)
+                .expect("east");
+        }
+        assert!(
+            backend.loops() > 0,
+            "orthogonal crossing with ||source_delta|| >= confirm_distance_m must confirm"
+        );
+    }
+
+    // Rejected-cluster cooldown skips redundant submap ICP for kf_j +/- 3 across the next 3
+    // keyframes (<2 m travel) while still accepting the true loop once the robot arrives.
+    #[test]
+    fn reject_cooldown_skips_icp() {
+        let mut cfg = LtMapOptOnlineConfig::default();
+        cfg.voxel_m = 0.3;
+        cfg.correspondence_m = 1.5;
+        cfg.inlier_distance_m = 0.4;
+        cfg.radius_m = 15.0;
+        cfg.min_time_s = 30.0;
+        cfg.submap_half_window = 2;
+        cfg.confirm_distance_m = 1.0;
+
+        let mut backend = OnlineBackend::new(cfg).expect("backend");
+        // 4 outbound keyframes (0..=3) inside the hall so every anchor is within +/-3 of kf 3.
+        for i in 0..4 {
+            let pose = LtMapOptPose {
+                x: i as f64 * 0.4,
+                ..Default::default()
+            };
+            backend
+                .append(
+                    1.0 + i as f64 * 2.0,
+                    pose,
+                    &make_asymmetric_hall_cloud(pose),
+                    false,
+                    None,
+                )
+                .expect("outbound");
+        }
+
+        // Partially similar cloud (~5 m away, inside max_xy_m=7.5 m): keeps the floor and
+        // coarse layout so descriptor cosine similarity passes >=0.45, while alternating wall
+        // offsets (+/-0.9 m) force fine ICP to fail fitness/overlap and arm cluster cooldown.
+        let mut warped_cloud = make_asymmetric_hall_cloud(LtMapOptPose {
+            x: 1.2,
+            ..Default::default()
+        });
+        for (idx, pt) in warped_cloud.iter_mut().enumerate() {
+            if pt.z > 0.1 {
+                let sign = if idx % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+                pt.x += 0.9 * sign;
+                pt.y += 0.9 * sign;
+            }
+        }
+
+        let first_rej = backend
+            .append(
+                40.0,
+                LtMapOptPose { x: 6.0, ..Default::default() },
+                &warped_cloud,
+                false,
+                None,
+            )
+            .expect("distant reject");
+        assert!(
+            matches!(
+                first_rej.reason_code,
+                LT_MAP_OPT_ONLINE_REASON_FITNESS_REJECTED
+                    | LT_MAP_OPT_ONLINE_REASON_OVERLAP_REJECTED
+            ),
+            "expected fitness/overlap rejection, got {}",
+            first_rej.reason_code
+        );
+        assert_eq!(first_rej.verified_candidates, 1);
+        assert!(backend.frames[3].cached_desc.is_some());
+
+        // Next 3 keyframes move 0.4 m each (total 1.2 m < 2.0 m): kf 0..=3 are in cooldown,
+        // so submap ICP must not re-run.
+        for k in 1..=3 {
+            let skipped = backend
+                .append(
+                    40.0 + k as f64,
+                    LtMapOptPose {
+                        x: 6.0 - k as f64 * 0.4,
+                        ..Default::default()
+                    },
+                    &warped_cloud,
+                    false,
+                    None,
+                )
+                .expect("cooldown frame");
+            assert_eq!(
+                skipped.verified_candidates, 0,
+                "cooldown frame {k} must skip redundant submap ICP"
+            );
+            assert_eq!(skipped.reason_code, LT_MAP_OPT_ONLINE_REASON_NO_CANDIDATE);
+        }
+
+        // Drive back to the true revisit point (>2 m travel clears cooldown) and confirm loop.
+        for k in 0..10 {
+            let x = 2.8 - k as f64 * 0.4;
+            let truth = LtMapOptPose { x, ..Default::default() };
+            let odom = LtMapOptPose {
+                x: x + 0.20,
+                ..Default::default()
+            };
+            backend
+                .append(
+                    45.0 + k as f64,
+                    odom,
+                    &make_asymmetric_hall_cloud(truth),
+                    false,
+                    None,
+                )
+                .expect("arrive revisit");
+        }
+        assert!(
+            backend.loops() > 0,
+            "true loop closure must still accept once robot arrives at revisit point"
+        );
+    }
+
+    // Dissimilar distant geometry inside radius_m must be rejected by cached descriptor cosine
+    // similarity before building any full submap or running ICP.
+    #[test]
+    fn descriptor_gate_skips_mismatch() {
+        let mut cfg = LtMapOptOnlineConfig::default();
+        cfg.voxel_m = 0.3;
+        cfg.correspondence_m = 1.5;
+        cfg.inlier_distance_m = 0.4;
+        cfg.radius_m = 15.0;
+        cfg.min_time_s = 30.0;
+        cfg.submap_half_window = 2;
+
+        let mut backend = OnlineBackend::new(cfg).expect("backend");
+        for i in 0..4 {
+            let pose = LtMapOptPose {
+                x: i as f64 * 0.4,
+                ..Default::default()
+            };
+            backend
+                .append(
+                    1.0 + i as f64 * 2.0,
+                    pose,
+                    &make_asymmetric_hall_cloud(pose),
+                    false,
+                    None,
+                )
+                .expect("outbound");
+        }
+
+        // Distant elevated ring at r ~ 20 m, z in [3.2, 4.8] m: >= 300 voxels, disjoint from
+        // the hall's near-range floor/walls so descriptor cosine similarity stays well below 0.45.
+        let mut disjoint_cloud = Vec::with_capacity(900);
+        for ia in 0..90 {
+            let ang = (ia as f64) * std::f64::consts::TAU / 90.0;
+            for ir in 0..3 {
+                let r = 19.0 + ir as f64 * 0.6;
+                for iz in 0..4 {
+                    disjoint_cloud.push(LtMapOptPoint {
+                        x: (r * ang.cos()) as f32,
+                        y: (r * ang.sin()) as f32,
+                        z: (3.2 + iz as f64 * 0.45) as f32,
+                        intensity: 1.0,
+                    });
+                }
+            }
+        }
+        for k in 0..4 {
+            let res = backend
+                .append(
+                    60.0 + k as f64 * 2.0,
+                    LtMapOptPose {
+                        x: 8.0 - k as f64 * 0.5,
+                        ..Default::default()
+                    },
+                    &disjoint_cloud,
+                    false,
+                    None,
+                )
+                .expect("mismatch");
+            assert_eq!(
+                res.verified_candidates, 0,
+                "descriptor similarity gate must reject dissimilar frame {k} before ICP"
+            );
+            assert_eq!(res.reason_code, LT_MAP_OPT_ONLINE_REASON_NO_CANDIDATE);
+        }
+        assert!(backend.frames[3].cached_desc.is_some());
     }
 }

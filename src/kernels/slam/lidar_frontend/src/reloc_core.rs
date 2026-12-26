@@ -310,9 +310,13 @@ pub fn compose_map_odom(
 pub fn parse_saved_pose_candidates_str(text: &str) -> Vec<LtSlamPose3d> {
     let mut endpoints = Vec::with_capacity(2);
     for line in text.lines() {
-        let mut parts = line.split_whitespace();
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
         let Some(_name) = parts.next() else {
-            return Vec::new();
+            continue;
         };
         let mut vals = [0.0_f64; 7];
         for slot in &mut vals {
@@ -485,5 +489,40 @@ mod tests {
         assert!((map_odom.x - 500_000.0).abs() < 1e-9);
         assert!((map_odom.y - 4_000_000.0).abs() < 1e-9);
         assert!((map_odom.z - 100.0).abs() < 1e-9);
+    }
+
+    // parse_saved_pose_candidates_str skips blank lines and `#` comments cleanly.
+    #[test]
+    fn parse_saved_poses_comments() {
+        let text = "\
+# header comment
+
+   # indented comment
+kf_0 1.0 2.0 3.0 1.0 0.0 0.0 0.0
+   
+# mid comment
+kf_1 4.0 5.0 6.0 1.0 0.0 0.0 0.0
+
+kf_2 7.0 8.0 9.0 0.0 0.0 0.0 1.0
+# trailing comment
+";
+        let cands = parse_saved_pose_candidates_str(text);
+        assert_eq!(cands.len(), 2);
+        // Endpoints returned in [last, first] order.
+        assert!((cands[0].x - 7.0).abs() < 1e-12);
+        assert!((cands[0].y - 8.0).abs() < 1e-12);
+        assert!((cands[0].z - 9.0).abs() < 1e-12);
+        assert!((cands[0].qz - 1.0).abs() < 1e-12);
+        assert!((cands[1].x - 1.0).abs() < 1e-12);
+        assert!((cands[1].y - 2.0).abs() < 1e-12);
+        assert!((cands[1].z - 3.0).abs() < 1e-12);
+        assert!((cands[1].qw - 1.0).abs() < 1e-12);
+
+        let single = "\n# only one pose\nkf_0 2.5 -1.5 0.5 1.0 0.0 0.0 0.0\n\n";
+        let one = parse_saved_pose_candidates_str(single);
+        assert_eq!(one.len(), 1);
+        assert!((one[0].x - 2.5).abs() < 1e-12);
+
+        assert!(parse_saved_pose_candidates_str("  \n# comment only\n\n").is_empty());
     }
 }

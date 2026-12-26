@@ -27,7 +27,7 @@ use lingtu_maps_rt::live_engine::{
     LiveEngineConfig, LiveEngineStats, LiveIngestMask, LiveMapEngine,
 };
 use lingtu_maps_rt::save_coord::{
-    run_commit_work_with_progress, SaveCoordinator, SaveCoordinatorConfig,
+    run_commit_work_with_progress, SaveCommitWork, SaveCoordinator, SaveCoordinatorConfig,
 };
 use lingtu_maps_rt::service::{dispatch_query_json_shared, MapsService};
 use lingtu_maps_rt::store::{write_text_atomic, MapStore};
@@ -43,6 +43,68 @@ use serde_json::json;
 mod mapctl_bin;
 
 const ACTIVATION_CACHE_SIZE: usize = 128;
+const STARTUP_KEEP_SAVE_JOBS: usize = 2;
+
+/// Sweeps orphaned `.save_staging_*`/`.save_work_*`, recovers or cleans `.save_backup_*`,
+/// and prunes `.save_jobs/*` by mtime keeping at most the newest `keep_save_jobs` entries.
+fn cleanup_stale_save_artifacts(map_root: &std::path::Path, keep_save_jobs: usize) {
+    if let Ok(entries) = std::fs::read_dir(map_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_s) = name.to_str() else { continue };
+            let path = entry.path();
+            if name_s.starts_with(".save_staging_") || name_s.starts_with(".save_work_") {
+                let _ = std::fs::remove_dir_all(&path);
+                continue;
+            }
+            let Some(rest) = name_s.strip_prefix(".save_backup_") else {
+                continue;
+            };
+            // Decode unique_dot_dir's three trailing numeric suffixes: <map_id>_<ms>_<pid>_<seq>.
+            let map_id = rest
+                .rsplit_once('_')
+                .filter(|(_, seq)| !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|(head, _)| head.rsplit_once('_'))
+                .filter(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|(head, _)| head.rsplit_once('_'))
+                .filter(|(_, ms)| !ms.is_empty() && ms.bytes().all(|b| b.is_ascii_digit()))
+                .map(|(id, _)| id)
+                .filter(|id| MapStore::normalize_map_id(id).is_ok())
+                .unwrap_or("");
+            if !map_id.is_empty() && !map_root.join(map_id).exists() {
+                let target = map_root.join(map_id);
+                if std::fs::rename(&path, &target).is_ok() {
+                    eprintln!("mapd: recovered map '{map_id}' from leftover backup {name_s}");
+                }
+            } else {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
+
+    let save_jobs_dir = map_root.join(".save_jobs");
+    if let Ok(entries) = std::fs::read_dir(&save_jobs_dir) {
+        let mut jobs: Vec<(SystemTime, String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                if !path.is_dir() {
+                    return None;
+                }
+                let mtime = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                let name = e.file_name().to_string_lossy().into_owned();
+                Some((mtime, name, path))
+            })
+            .collect();
+        jobs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, _, old_dir) in jobs.into_iter().skip(keep_save_jobs) {
+            let _ = std::fs::remove_dir_all(&old_dir);
+        }
+    }
+}
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -663,34 +725,7 @@ fn run_daemon(opts: Options) -> Result<(), String> {
         },
     )));
     let service = Arc::new(MapsService::new(store));
-    // Recover/clean leftover `.save_backup_<map_id>_<ms>_<pid>_<seq>` directories after power loss.
-    if let Ok(entries) = std::fs::read_dir(&opts.map_root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_s) = name.to_str() else { continue };
-            let Some(rest) = name_s.strip_prefix(".save_backup_") else { continue };
-            // Decode unique_dot_dir's three trailing numeric suffixes: <map_id>_<ms>_<pid>_<seq>.
-            let map_id = rest
-                .rsplit_once('_')
-                .filter(|(_, seq)| !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|(head, _)| head.rsplit_once('_'))
-                .filter(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|(head, _)| head.rsplit_once('_'))
-                .filter(|(_, ms)| !ms.is_empty() && ms.bytes().all(|b| b.is_ascii_digit()))
-                .map(|(id, _)| id)
-                .filter(|id| MapStore::normalize_map_id(id).is_ok())
-                .unwrap_or("");
-            let backup_path = entry.path();
-            if !map_id.is_empty() && !opts.map_root.join(map_id).exists() {
-                let target = opts.map_root.join(map_id);
-                if std::fs::rename(&backup_path, &target).is_ok() {
-                    eprintln!("mapd: recovered map '{map_id}' from leftover backup {name_s}");
-                }
-            } else {
-                let _ = std::fs::remove_dir_all(&backup_path);
-            }
-        }
-    }
+    cleanup_stale_save_artifacts(&opts.map_root, STARTUP_KEEP_SAVE_JOBS);
     let query_seq = Arc::new(AtomicU64::new(1));
 
     // Subscriptions
@@ -833,7 +868,6 @@ fn run_daemon(opts: Options) -> Result<(), String> {
     let mut col_sent_gen = 0u64;
     let mut accum_sent_gen = 0u64;
     let mut occ_sent_gen = 0u64;
-    let mut elev_sent_gen = 0u64;
     let mut esdf_sent_gen = 0u64;
     let mut scene_sent_gen = 0u64;
 
@@ -867,10 +901,12 @@ fn run_daemon(opts: Options) -> Result<(), String> {
         commit_handles.retain(|h| !h.is_finished());
 
         // 1. Drain outbound SaveMap SLAM snapshot requests & inbound SLAM snapshot ACKs.
-        let mut pending_commits = Vec::new();
+        let mut archived_commits = Vec::new();
+        let mut fresh_commits = Vec::new();
         {
             let mut sc = save_coord.lock().unwrap_or_else(|e| e.into_inner());
             sc.expire_timed_out_snapshots();
+            sc.retry_pending_snapshots();
             for req in sc.drain_outbound_requests() {
                 write_attempts += 1;
                 if let Err(err) = snap_req_pub.publish(&req) {
@@ -881,20 +917,15 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                     );
                 }
             }
-            pending_commits.extend(sc.drain_pending_commits());
+            archived_commits.extend(sc.drain_pending_commits());
             while let Ok(Some((ack, _))) = snap_ack_sub.take() {
                 if let Some(work) = sc.handle_snapshot_ack_async(&ack) {
-                    pending_commits.push(work);
+                    fresh_commits.push(work);
                 }
             }
         }
-        let persistent_terrain = if pending_commits.is_empty() {
-            None
-        } else {
-            engine.snapshot_terrain_persistent()
-        };
-        for mut work in pending_commits {
-            work.terrain_semantics = persistent_terrain.clone();
+        let pending_commits = prepare_commit_batch(archived_commits, fresh_commits, &engine);
+        for work in pending_commits {
             let sc_clone = Arc::clone(&save_coord);
             commit_handles.push(thread::spawn(move || {
                 let job_id = work.job_id.clone();
@@ -968,7 +999,6 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                 let occupancy = has_scene
                     || collision_pub.has_matching_subscribers()
                     || occupancy_pub.has_matching_subscribers()
-                    || elevation_pub.has_matching_subscribers()
                     || esdf_pub.has_matching_subscribers();
                 let accumulated = has_scene || accum_cloud_pub.has_matching_subscribers();
                 let decode_points =
@@ -1016,7 +1046,9 @@ fn run_daemon(opts: Options) -> Result<(), String> {
             if due_cloud || gen == last_cloud_gen {
                 let want_live = live_sent_gen != gen && live_cloud_pub.has_matching_subscribers();
                 let want_voxel = voxel_sent_gen != gen && voxel_cloud_pub.has_matching_subscribers();
-                let want_col = col_sent_gen != gen && collision_pub.has_matching_subscribers();
+                let want_col = engine.is_occupancy_allocated()
+                    && col_sent_gen != gen
+                    && collision_pub.has_matching_subscribers();
                 let ok1 = if want_live {
                     let live_cloud = engine.build_live_cloud();
                     let ok = publish_cdr_shm(&live_cloud_pub, &live_cloud, &mut write_attempts, &mut write_failures);
@@ -1057,14 +1089,14 @@ fn run_daemon(opts: Options) -> Result<(), String> {
             }
         }
 
-        // 5. Publish accumulated cloud + selective 2D occupancy/elevation/ESDF at map_hz when matched.
+        // 5. Publish accumulated cloud + selective 2D occupancy/ESDF at map_hz when matched.
         if gen > 0 {
             let due_map = gen != last_map_gen && now >= next_map;
             if due_map || gen == last_map_gen {
+                let occ_ready = engine.is_occupancy_allocated();
                 let want_accum = accum_sent_gen != gen && accum_cloud_pub.has_matching_subscribers();
-                let want_occ = occ_sent_gen != gen && occupancy_pub.has_matching_subscribers();
-                let want_elev = elev_sent_gen != gen && elevation_pub.has_matching_subscribers();
-                let want_esdf = esdf_sent_gen != gen && esdf_pub.has_matching_subscribers();
+                let want_occ = occ_ready && occ_sent_gen != gen && occupancy_pub.has_matching_subscribers();
+                let want_esdf = occ_ready && esdf_sent_gen != gen && esdf_pub.has_matching_subscribers();
                 let ok1 = if want_accum {
                     let accum = engine.build_accumulated_cloud();
                     let ok = publish_cdr_shm(&accum_cloud_pub, &accum, &mut write_attempts, &mut write_failures);
@@ -1075,7 +1107,8 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                 } else {
                     true
                 };
-                let (occ, elev, esdf) = engine.build_map_grids_selective(want_occ, want_elev, want_esdf);
+                // Skip /maps/elevation publishing: RollingOccupancyGrid does not compute elevation.
+                let (occ, _elev, esdf) = engine.build_map_grids_selective(want_occ, false, want_esdf);
                 let ok2 = if let Some(ref grid) = occ {
                     let ok = publish_cdr_shm(&occupancy_pub, grid, &mut write_attempts, &mut write_failures);
                     if ok {
@@ -1085,16 +1118,7 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                 } else {
                     true
                 };
-                let ok3 = if let Some(ref grid) = elev {
-                    let ok = publish_cdr_shm(&elevation_pub, grid, &mut write_attempts, &mut write_failures);
-                    if ok {
-                        elev_sent_gen = gen;
-                    }
-                    ok
-                } else {
-                    true
-                };
-                let ok4 = if let Some(ref grid) = esdf {
+                let ok3 = if let Some(ref grid) = esdf {
                     let ok = publish_cdr_shm(&esdf_pub, grid, &mut write_attempts, &mut write_failures);
                     if ok {
                         esdf_sent_gen = gen;
@@ -1104,7 +1128,7 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                     true
                 };
                 if due_map {
-                    if ok1 && ok2 && ok3 && ok4 {
+                    if ok1 && ok2 && ok3 {
                         last_map_gen = gen;
                     }
                     next_map = now + map_period;
@@ -1268,9 +1292,30 @@ fn run_daemon(opts: Options) -> Result<(), String> {
     Ok(())
 }
 
+// Attach live persistent terrain semantics only to fresh snapshot ACK commits;
+// archived reoptimize/retry/process commits keep None so existing terrain_semantics.bin is preserved.
+fn prepare_commit_batch(
+    archived: Vec<SaveCommitWork>,
+    mut fresh: Vec<SaveCommitWork>,
+    engine: &LiveMapEngine,
+) -> Vec<SaveCommitWork> {
+    if !fresh.is_empty() {
+        let persistent_terrain = engine.snapshot_terrain_persistent();
+        for work in &mut fresh {
+            work.terrain_semantics = persistent_terrain.clone();
+        }
+    }
+    let mut batch = archived;
+    batch.extend(fresh);
+    batch
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_options, status_snapshot_json, LiveEngineStats, PublisherStats};
+    use super::{
+        cleanup_stale_save_artifacts, parse_options, prepare_commit_batch, status_snapshot_json,
+        LiveEngineConfig, LiveEngineStats, LiveMapEngine, MapStore, PublisherStats, SaveCommitWork,
+    };
 
     #[test]
     fn parse_mujoco_range_flags() {
@@ -1339,5 +1384,180 @@ mod tests {
         assert_eq!(payload["capacity_limited"], true);
         assert_eq!(payload["accumulated_capacity_rejections"], 120);
         assert_eq!(payload["last_capacity_rejections"], 15);
+    }
+
+    // Archived reoptimize/retry/process commits must not be clobbered by live terrain semantics,
+    // whereas fresh snapshot ACK commits capture the live session's persistent terrain grid.
+    #[test]
+    fn archived_commit_keeps_terrain() {
+        use std::fs;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use lingtu_map_core_rs::common::LtMapPointXyz;
+        use lingtu_map_core_rs::pcd::write_binary_xyz_pcd_file;
+        use lingtu_map_core_rs::terrain_semantics::{
+            encode_observation, read_terrain_semantics, write_terrain_semantics_atomic,
+            TerrainSample, TerrainSemanticsGrid, TERRAIN_SEMANTICS_FILENAME,
+        };
+        use lingtu_maps_rt::save_coord::run_commit_work;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "lingtu_mapd_terrain_batch_{}_{nanos}",
+            std::process::id()
+        ));
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let pts = [
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 1.0, y: 0.0, z: 0.0 },
+        ];
+
+        // Seed archived map with its own terrain_semantics.bin (risk = 215).
+        let arch_dir = store.map_path("archived_site").unwrap();
+        fs::create_dir_all(&arch_dir).unwrap();
+        write_binary_xyz_pcd_file(&arch_dir.join("map.pcd"), &pts).unwrap();
+        let mut archived_grid = TerrainSemanticsGrid::new(0.15, 0.35, 10_000);
+        archived_grid.ingest_samples(&[TerrainSample {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            risk: 215,
+            steppable: 20,
+            preferred: 0,
+            weight: 100,
+        }]);
+        write_terrain_semantics_atomic(
+            &arch_dir.join(TERRAIN_SEMANTICS_FILENAME),
+            &archived_grid,
+        )
+        .unwrap();
+
+        // Populate live engine with different session terrain semantics (risk = 45).
+        let mut engine = LiveMapEngine::new(LiveEngineConfig::default()).unwrap();
+        let live_obs = encode_observation(
+            &[TerrainSample {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+                risk: 45,
+                steppable: 240,
+                preferred: 200,
+                weight: 100,
+            }],
+            1_000_000,
+            0.15,
+        );
+        engine.ingest_terrain_observation(&live_obs).unwrap();
+
+        let cap_arch = tmp.join("cap_arch");
+        let cap_fresh = tmp.join("cap_fresh");
+        fs::create_dir_all(&cap_arch).unwrap();
+        fs::create_dir_all(&cap_fresh).unwrap();
+        write_binary_xyz_pcd_file(&cap_arch.join("map.pcd"), &pts).unwrap();
+        write_binary_xyz_pcd_file(&cap_fresh.join("map.pcd"), &pts).unwrap();
+
+        let archived_work = SaveCommitWork {
+            job_id: "reopt-1".into(),
+            store: store.clone(),
+            map_id: "archived_site".into(),
+            capture_dir: cap_arch.clone(),
+            src_pcd: cap_arch.join("map.pcd"),
+            frame_id: "map".into(),
+            force_reoptimize: false,
+            clone_from_dir: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            terrain_semantics: None,
+        };
+        let fresh_work = SaveCommitWork {
+            job_id: "fresh-1".into(),
+            store: store.clone(),
+            map_id: "fresh_site".into(),
+            capture_dir: cap_fresh.clone(),
+            src_pcd: cap_fresh.join("map.pcd"),
+            frame_id: "map".into(),
+            force_reoptimize: false,
+            clone_from_dir: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            terrain_semantics: None,
+        };
+
+        let batch = prepare_commit_batch(vec![archived_work], vec![fresh_work], &engine);
+        assert_eq!(batch.len(), 2);
+        assert!(batch[0].terrain_semantics.is_none(), "archived work must keep None");
+        assert!(batch[1].terrain_semantics.is_some(), "fresh work must capture live terrain");
+
+        run_commit_work(&batch[0]).expect("commit archived");
+        run_commit_work(&batch[1]).expect("commit fresh");
+
+        let arch_loaded =
+            read_terrain_semantics(&arch_dir.join(TERRAIN_SEMANTICS_FILENAME)).unwrap();
+        assert_eq!(
+            arch_loaded.query_ground(1.0, 0.0, 0.0, 0.2, 32).unwrap().risk,
+            215,
+            "archived map terrain_semantics.bin must remain intact"
+        );
+        let fresh_dir = store.map_path("fresh_site").unwrap();
+        let fresh_loaded =
+            read_terrain_semantics(&fresh_dir.join(TERRAIN_SEMANTICS_FILENAME)).unwrap();
+        assert_eq!(
+            fresh_loaded.query_ground(1.0, 0.0, 0.0, 0.2, 32).unwrap().risk,
+            45,
+            "fresh map must persist live session terrain semantics"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Startup sweep removes orphaned staging/work dirs, recovers missing backup, and caps .save_jobs to 2.
+    #[test]
+    fn startup_sweeps_stale_dirs() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "lingtu_mapd_sweep_{}_{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        fs::create_dir_all(root.join(".save_staging_site_1_2_3")).unwrap();
+        fs::create_dir_all(root.join(".save_work_site_1_2_3")).unwrap();
+        fs::create_dir_all(root.join(".save_backup_lostmap_100_200_1")).unwrap();
+        fs::write(root.join(".save_backup_lostmap_100_200_1").join("marker"), b"ok").unwrap();
+        fs::create_dir_all(root.join("existing_map")).unwrap();
+        fs::create_dir_all(root.join(".save_backup_existing_map_100_200_2")).unwrap();
+
+        let jobs = root.join(".save_jobs");
+        for i in 1..=5 {
+            fs::create_dir_all(jobs.join(format!("save-000{i}"))).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        cleanup_stale_save_artifacts(&root, 2);
+
+        assert!(!root.join(".save_staging_site_1_2_3").exists());
+        assert!(!root.join(".save_work_site_1_2_3").exists());
+        assert!(root.join("lostmap").join("marker").is_file());
+        assert!(!root.join(".save_backup_existing_map_100_200_2").exists());
+
+        let mut remaining: Vec<String> = fs::read_dir(&jobs)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        remaining.sort();
+        assert_eq!(remaining, vec!["save-0004", "save-0005"]);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

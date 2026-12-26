@@ -108,9 +108,9 @@ def test_map_save_frame_is_not_a_tunable_setting():
 def test_standalone_scan_uses_selected_settings_directory(tmp_path):
     directory = tmp_path / "settings"
     copytree(SYSTEM_SETTINGS_DIR, directory)
-    path = directory / "maps.yaml"
+    path = directory / "local.yaml"
     settings = yaml.safe_load(path.read_text(encoding="utf-8"))
-    settings["maps"]["occupancy"]["resolution_m"] = 0.1
+    settings["native_nav"]["obstacle_voxel_size_m"] = 0.1
     path.write_text(yaml.safe_dump(settings), encoding="utf-8")
 
     compiled = compile_native_nav_config(
@@ -118,7 +118,7 @@ def test_standalone_scan_uses_selected_settings_directory(tmp_path):
         settings_directory=directory,
     )
 
-    assert compiled.map_resolution_m == 0.1
+    assert compiled.environment["LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M"] == "0.1"
 
 
 def test_saved_surface_preview_defaults_do_not_change_navigation(tmp_path):

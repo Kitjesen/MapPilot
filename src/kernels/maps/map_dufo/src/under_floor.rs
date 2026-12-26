@@ -25,8 +25,10 @@
 //!   of 0.1 m voxels were already proven behind solid floor by Pass 3 complete
 //!   co-located ghosts whose rays happened to cross a glossy no-return tile.
 //! - Isolated deep outliers: surviving points >1.0 m below the local floor
-//!   with zero other kept 0.1 m voxels within 0.35 m are removed without
-//!   touching any structure at or above floor level.
+//!   within 15 m of the sensor, with zero other kept 0.1 m voxels within
+//!   0.35 m AND at least 3 Pass-3 reflection ghost voxels within 2.0 m, are
+//!   removed without touching outdoor downhill embankments/ditches or any
+//!   structure at or above floor level.
 //!
 //! Operates directly on the already-transformed `map.pcd` slices (`frame_spans`)
 //! verified against the DUFOMap scan pass, avoiding redundant patch I/O.
@@ -101,12 +103,19 @@ const CC_FLOOR_GAP_M: f64 = 0.18;
 const CC_RING_CELLS: i32 = 2;
 const CC_MIN_REM_VOXELS: usize = 5;
 const CC_MIN_REM_FRAC: f64 = 0.50;
+/// Caps Pass-4A neighborhood ceiling map so multi-floor / outdoor slopes never explode.
+const CC_MAX_NBR_CELLS: usize = 262_144;
 /// Strictly below-floor isolated deep outlier cleanup thresholds: removes lone
-/// single-voxel spikes (>1.0 m below local floor with zero other kept 0.1 m
-/// voxels within 0.35 m) without touching sparse real lower-floor surfaces.
+/// single-voxel spikes (>1.0 m below local floor, within 15 m of the observing
+/// sensor, with zero other kept 0.1 m voxels within 0.35 m) ONLY when a Pass-3
+/// reflection ghost cluster (>= 3 distinct 0.1 m Pass-3 voxels within 2.0 m)
+/// sits nearby, so sparse outdoor downhill embankments/ditches stay intact.
 const DEEP_ISOLATED_M: f64 = 1.0;
+const DEEP_ISOLATED_MAX_RANGE_M: f64 = 15.0;
 const DEEP_ISOLATED_RADIUS_M: f64 = 0.35;
 const DEEP_ISOLATED_MAX_VOXELS: usize = 1;
+const DEEP_ISOLATED_GHOST_RADIUS_M: f64 = 2.0;
+const DEEP_ISOLATED_MIN_NEAR_GHOSTS: usize = 3;
 /// Temporary mask marker for points removed by Pass 3/4A so Pass 4B's neighbor
 /// check reads the pre-under-floor kept cloud and never cascades.
 const MASK_PENDING: u8 = 2;
@@ -418,6 +427,11 @@ fn cc_cell(v: f64) -> Option<i32> {
 #[inline]
 fn coarse_cell(v: f64) -> Option<i32> {
     quant_cell(v, DEEP_ISOLATED_RADIUS_M)
+}
+
+#[inline]
+fn ghost_cell(v: f64) -> Option<i32> {
+    quant_cell(v, DEEP_ISOLATED_GHOST_RADIUS_M)
 }
 
 #[inline]
@@ -755,6 +769,7 @@ struct SlabCandidate {
     idx: usize,
     p: [f64; 3],
     h_ref: f64,
+    range_sq: f64,
 }
 
 fn eval_slab_candidates(
@@ -795,7 +810,13 @@ fn eval_slab_candidates(
                 }
                 cands += 1;
                 let (hit, h_ref) = passes_through_slab(s, p, &pl, evidence);
-                let rec = SlabCandidate { idx, p, h_ref };
+                let (sdx, sdy, sdz) = (p[0] - s[0], p[1] - s[1], p[2] - s[2]);
+                let rec = SlabCandidate {
+                    idx,
+                    p,
+                    h_ref,
+                    range_sq: sdx * sdx + sdy * sdy + sdz * sdz,
+                };
                 if hit {
                     mask_slice[local_idx] = MASK_PENDING;
                     removed += 1;
@@ -863,77 +884,91 @@ fn mark_post_pass(
         return (0, Vec::new());
     }
 
-    // Build Pass-4A local floor cutoffs (`nbr_ceil`) when Pass 3 found enough seeds.
+    // Build Pass-4A local floor cutoffs (`nbr_ceil`) seeded ONLY from Pass-3 `removed_cands`
+    // (never all `surv_cands`, which span entire lower floors / outdoor slopes).
+    // Also collect deduplicated 0.1 m Pass-3 voxels whenever >= `DEEP_ISOLATED_MIN_NEAR_GHOSTS`
+    // so Pass 4B can require a nearby Pass-3 reflection cluster before pruning lone deep points.
+    let need_rem_vox = removed_cands.len() >= DEEP_ISOLATED_MIN_NEAR_GHOSTS;
     let run_cc = removed_cands.len() >= CC_MIN_REM_VOXELS;
-    let mut rem_vox10 = fast_set_with_capacity::<u64>(if run_cc {
+    let mut rem_vox10 = fast_set_with_capacity::<u64>(if need_rem_vox {
         removed_cands.len().min(1 << 16)
     } else {
         0
     });
     let mut kept_vox10 = fast_set_with_capacity::<u64>(if run_cc {
-        surv_cands.len().min(1 << 16)
+        removed_cands.len().min(1 << 16)
     } else {
         0
     });
     let mut nbr_ceil: FastHashMap<u64, f64> = fast_map_with_capacity(if run_cc {
-        (removed_cands.len() + surv_cands.len()).min(1 << 15) * 4
+        (removed_cands.len().min(1 << 14)) * 4
     } else {
         0
     });
     let mut cc_max_z = f64::NEG_INFINITY;
+    let mut cc_min_gx = i32::MAX;
+    let mut cc_max_gx = i32::MIN;
+    let mut cc_min_gy = i32::MAX;
+    let mut cc_max_gy = i32::MIN;
 
-    if run_cc {
-        let mut cell_ceil: FastHashMap<u64, f64> =
-            fast_map_with_capacity((removed_cands.len() + surv_cands.len()).min(1 << 15));
+    if need_rem_vox {
+        let mut cell_ceil: FastHashMap<u64, f64> = fast_map_with_capacity(if run_cc {
+            removed_cands.len().min(1 << 14)
+        } else {
+            0
+        });
         for c in removed_cands {
             if let (Some(ix), Some(iy), Some(iz)) = (cell(c.p[0]), cell(c.p[1]), cell(c.p[2])) {
                 rem_vox10.insert(pack_voxel(ix, iy, iz));
             }
-            if let (Some(gx), Some(gy), Some(gz)) =
-                (cc_cell(c.p[0]), cc_cell(c.p[1]), cc_cell(c.p[2]))
-            {
-                let ck = pack_voxel(gx, gy, gz);
-                let lim = c.h_ref - CC_FLOOR_GAP_M;
-                cell_ceil
-                    .entry(ck)
-                    .and_modify(|v| *v = v.min(lim))
-                    .or_insert(lim);
-            }
-        }
-        for c in surv_cands {
-            if let (Some(ix), Some(iy), Some(iz)) = (cell(c.p[0]), cell(c.p[1]), cell(c.p[2])) {
-                let vk = pack_voxel(ix, iy, iz);
-                if !rem_vox10.contains(&vk) {
-                    kept_vox10.insert(vk);
+            if run_cc {
+                if let (Some(gx), Some(gy), Some(gz)) =
+                    (cc_cell(c.p[0]), cc_cell(c.p[1]), cc_cell(c.p[2]))
+                {
+                    let ck = pack_voxel(gx, gy, gz);
+                    let lim = c.h_ref - CC_FLOOR_GAP_M;
+                    cell_ceil
+                        .entry(ck)
+                        .and_modify(|v| *v = v.min(lim))
+                        .or_insert(lim);
                 }
             }
-            if let (Some(gx), Some(gy), Some(gz)) =
-                (cc_cell(c.p[0]), cc_cell(c.p[1]), cc_cell(c.p[2]))
-            {
-                let ck = pack_voxel(gx, gy, gz);
-                let lim = c.h_ref - CC_FLOOR_GAP_M;
-                cell_ceil
-                    .entry(ck)
-                    .and_modify(|v| *v = v.min(lim))
-                    .or_insert(lim);
-            }
         }
-        if rem_vox10.len() >= CC_MIN_REM_VOXELS {
-            for (&ck, &lim) in &cell_ceil {
-                cc_max_z = cc_max_z.max(lim);
-                let (gx, gy, gz) = unpack_voxel(ck);
-                for ox in -CC_RING_CELLS..=CC_RING_CELLS {
-                    for oy in -CC_RING_CELLS..=CC_RING_CELLS {
-                        for oz in -CC_RING_CELLS..=CC_RING_CELLS {
-                            let (nx, ny, nz) = (gx + ox, gy + oy, gz + oz);
-                            if nx.abs() > MAX_CELL || ny.abs() > MAX_CELL || nz.abs() > MAX_CELL {
-                                continue;
+        if run_cc && rem_vox10.len() >= CC_MIN_REM_VOXELS && !cell_ceil.is_empty() {
+            // Pick a deterministic halo radius that bounds `nbr_ceil` <= `CC_MAX_NBR_CELLS`.
+            let halo_r = if cell_ceil.len().saturating_mul(125) <= CC_MAX_NBR_CELLS {
+                CC_RING_CELLS
+            } else if cell_ceil.len().saturating_mul(27) <= CC_MAX_NBR_CELLS {
+                1
+            } else if cell_ceil.len() <= CC_MAX_NBR_CELLS {
+                0
+            } else {
+                -1
+            };
+            if halo_r >= 0 {
+                for (&ck, &lim) in &cell_ceil {
+                    cc_max_z = cc_max_z.max(lim);
+                    let (gx, gy, gz) = unpack_voxel(ck);
+                    for ox in -halo_r..=halo_r {
+                        for oy in -halo_r..=halo_r {
+                            for oz in -halo_r..=halo_r {
+                                let (nx, ny, nz) = (gx + ox, gy + oy, gz + oz);
+                                if nx.abs() > MAX_CELL
+                                    || ny.abs() > MAX_CELL
+                                    || nz.abs() > MAX_CELL
+                                {
+                                    continue;
+                                }
+                                if nx < cc_min_gx { cc_min_gx = nx; }
+                                if nx > cc_max_gx { cc_max_gx = nx; }
+                                if ny < cc_min_gy { cc_min_gy = ny; }
+                                if ny > cc_max_gy { cc_max_gy = ny; }
+                                let nb = pack_voxel(nx, ny, nz);
+                                nbr_ceil
+                                    .entry(nb)
+                                    .and_modify(|v| *v = v.min(lim))
+                                    .or_insert(lim);
                             }
-                            let nb = pack_voxel(nx, ny, nz);
-                            nbr_ceil
-                                .entry(nb)
-                                .and_modify(|v| *v = v.min(lim))
-                                .or_insert(lim);
                         }
                     }
                 }
@@ -941,16 +976,139 @@ fn mark_post_pass(
         }
     }
 
-    // Build Pass-4B deep-outlier coarse neighborhood table.
-    let deep: Vec<&SlabCandidate> = surv_cands
-        .iter()
-        .filter(|c| c.h_ref - c.p[2] > DEEP_ISOLATED_M)
-        .collect();
+    let do_cc = !nbr_ceil.is_empty();
+    let (cc_x_lo, cc_x_hi, cc_y_lo, cc_y_hi) = if do_cc {
+        (
+            (cc_min_gx as f64 * CC_CELL_M - 1e-3) as f32,
+            ((cc_max_gx + 1) as f64 * CC_CELL_M + 1e-3) as f32,
+            (cc_min_gy as f64 * CC_CELL_M - 1e-3) as f32,
+            ((cc_max_gy + 1) as f64 * CC_CELL_M + 1e-3) as f32,
+        )
+    } else {
+        (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY)
+    };
+    if do_cc {
+        for c in surv_cands {
+            if c.p[0] < cc_x_lo as f64
+                || c.p[0] > cc_x_hi as f64
+                || c.p[1] < cc_y_lo as f64
+                || c.p[1] > cc_y_hi as f64
+            {
+                continue;
+            }
+            if let (Some(gx), Some(gy), Some(gz)) =
+                (cc_cell(c.p[0]), cc_cell(c.p[1]), cc_cell(c.p[2]))
+            {
+                if nbr_ceil.contains_key(&pack_voxel(gx, gy, gz)) {
+                    if let (Some(ix), Some(iy), Some(iz)) =
+                        (cell(c.p[0]), cell(c.p[1]), cell(c.p[2]))
+                    {
+                        let vk = pack_voxel(ix, iy, iz);
+                        if !rem_vox10.contains(&vk) {
+                            kept_vox10.insert(vk);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Build Pass-4B deep-outlier coarse neighborhood table (range-gated <= 15 m from sensor
+    // and gated to survivors within 2.0 m of a Pass-3 reflection ghost cluster so sparse
+    // outdoor downhill embankments/ditches whose rays never crossed a floor slab stay intact).
+    let deep_max_r2 = DEEP_ISOLATED_MAX_RANGE_M * DEEP_ISOLATED_MAX_RANGE_M;
+    let ghost_r2 = DEEP_ISOLATED_GHOST_RADIUS_M * DEEP_ISOLATED_GHOST_RADIUS_M;
+    let deep: Vec<&SlabCandidate> = if rem_vox10.len() >= DEEP_ISOLATED_MIN_NEAR_GHOSTS {
+        let mut rem_grid: FastHashMap<u64, Vec<[f64; 3]>> =
+            fast_map_with_capacity((rem_vox10.len() / 8).clamp(16, 1 << 14));
+        let (mut r_min_x, mut r_max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut r_min_y, mut r_max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut r_min_z, mut r_max_z) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &vk in &rem_vox10 {
+            let (ix, iy, iz) = unpack_voxel(vk);
+            let p = [
+                (ix as f64 + 0.5) * VOXEL_M,
+                (iy as f64 + 0.5) * VOXEL_M,
+                (iz as f64 + 0.5) * VOXEL_M,
+            ];
+            r_min_x = r_min_x.min(p[0]);
+            r_max_x = r_max_x.max(p[0]);
+            r_min_y = r_min_y.min(p[1]);
+            r_max_y = r_max_y.max(p[1]);
+            r_min_z = r_min_z.min(p[2]);
+            r_max_z = r_max_z.max(p[2]);
+            if let (Some(gx), Some(gy), Some(gz)) =
+                (ghost_cell(p[0]), ghost_cell(p[1]), ghost_cell(p[2]))
+            {
+                rem_grid.entry(pack_voxel(gx, gy, gz)).or_default().push(p);
+            }
+        }
+        let pad = DEEP_ISOLATED_GHOST_RADIUS_M + 1e-6;
+        let near_ghost_cluster = |p: [f64; 3]| -> bool {
+            if p[0] < r_min_x - pad
+                || p[0] > r_max_x + pad
+                || p[1] < r_min_y - pad
+                || p[1] > r_max_y + pad
+                || p[2] < r_min_z - pad
+                || p[2] > r_max_z + pad
+            {
+                return false;
+            }
+            let (Some(gx), Some(gy), Some(gz)) =
+                (ghost_cell(p[0]), ghost_cell(p[1]), ghost_cell(p[2]))
+            else {
+                return false;
+            };
+            let mut near = 0usize;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let (nx, ny, nz) = (gx + dx, gy + dy, gz + dz);
+                        if nx.abs() > MAX_CELL || ny.abs() > MAX_CELL || nz.abs() > MAX_CELL {
+                            continue;
+                        }
+                        if let Some(pts) = rem_grid.get(&pack_voxel(nx, ny, nz)) {
+                            for gp in pts {
+                                let ddx = gp[0] - p[0];
+                                let ddy = gp[1] - p[1];
+                                let ddz = gp[2] - p[2];
+                                if ddx * ddx + ddy * ddy + ddz * ddz <= ghost_r2 {
+                                    near += 1;
+                                    if near >= DEEP_ISOLATED_MIN_NEAR_GHOSTS {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        };
+        surv_cands
+            .iter()
+            .filter(|c| {
+                c.h_ref - c.p[2] > DEEP_ISOLATED_M
+                    && c.range_sq <= deep_max_r2
+                    && near_ghost_cluster(c.p)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut deep_min_x = f64::INFINITY;
+    let mut deep_max_x = f64::NEG_INFINITY;
+    let mut deep_min_y = f64::INFINITY;
+    let mut deep_max_y = f64::NEG_INFINITY;
     let mut deep_min_z = f64::INFINITY;
     let mut deep_max_z = f64::NEG_INFINITY;
     let mut center_coarse = fast_set_with_capacity::<u64>(deep.len().min(1 << 14));
     let mut needed_coarse = fast_set_with_capacity::<u64>(deep.len().min(1 << 15) * 4);
     for c in &deep {
+        deep_min_x = deep_min_x.min(c.p[0]);
+        deep_max_x = deep_max_x.max(c.p[0]);
+        deep_min_y = deep_min_y.min(c.p[1]);
+        deep_max_y = deep_max_y.max(c.p[1]);
         deep_min_z = deep_min_z.min(c.p[2]);
         deep_max_z = deep_max_z.max(c.p[2]);
         let (Some(gx), Some(gy), Some(gz)) = (
@@ -975,12 +1133,16 @@ fn mark_post_pass(
         }
     }
 
-    let do_cc = !nbr_ceil.is_empty();
     let do_iso = !needed_coarse.is_empty();
     if !do_cc && !do_iso {
         return (0, Vec::new());
     }
 
+    let iso_pad = 2.0 * DEEP_ISOLATED_RADIUS_M + 1e-3;
+    let iso_x_lo = (deep_min_x - iso_pad) as f32;
+    let iso_x_hi = (deep_max_x + iso_pad) as f32;
+    let iso_y_lo = (deep_min_y - iso_pad) as f32;
+    let iso_y_hi = (deep_max_y + iso_pad) as f32;
     let iso_z_lo = (deep_min_z - DEEP_ISOLATED_RADIUS_M - 1e-3) as f32;
     let iso_z_hi = (deep_max_z + DEEP_ISOLATED_RADIUS_M + 1e-3) as f32;
     let cc_z_hi = (cc_max_z + 1e-3) as f32;
@@ -1004,6 +1166,22 @@ fn mark_post_pass(
             if !(q.z <= scan_z_hi) {
                 continue;
             }
+            let in_cc_xy = do_cc
+                && q.x >= cc_x_lo
+                && q.x <= cc_x_hi
+                && q.y >= cc_y_lo
+                && q.y <= cc_y_hi
+                && q.z <= cc_z_hi;
+            let in_iso_box = do_iso
+                && q.z >= iso_z_lo
+                && q.z <= iso_z_hi
+                && q.x >= iso_x_lo
+                && q.x <= iso_x_hi
+                && q.y >= iso_y_lo
+                && q.y <= iso_y_hi;
+            if !in_cc_xy && !in_iso_box {
+                continue;
+            }
             // `mask == 1` is prior DUFOMap removal; `0` is kept; `MASK_PENDING` is Pass 3.
             let m = mask_ref[idx];
             if m == 1 || !finite_pt(q) {
@@ -1012,7 +1190,7 @@ fn mark_post_pass(
             let (px, py, pz) = (q.x as f64, q.y as f64, q.z as f64);
             let mut cached_v10: Option<u64> = None;
 
-            if do_cc && m == 0 {
+            if in_cc_xy && m == 0 {
                 if let (Some(gx), Some(gy), Some(gz)) = (cc_cell(px), cc_cell(py), cc_cell(pz)) {
                     if let Some(&lim) = nbr_ceil.get(&pack_voxel(gx, gy, gz)) {
                         if pz < lim {
@@ -1029,7 +1207,7 @@ fn mark_post_pass(
             }
             // Treat `MASK_PENDING` points as pre-UF neighbors for 4B so isolated
             // cleanup never cascades from Pass-3 removals.
-            if do_iso && q.z >= iso_z_lo && q.z <= iso_z_hi {
+            if in_iso_box {
                 if let (Some(gx), Some(gy), Some(gz)) =
                     (coarse_cell(px), coarse_cell(py), coarse_cell(pz))
                 {
@@ -1164,6 +1342,13 @@ fn mark_post_pass(
 
         if !ghost_cells.is_empty() {
             for c in surv_cands {
+                if c.p[0] < cc_x_lo as f64
+                    || c.p[0] > cc_x_hi as f64
+                    || c.p[1] < cc_y_lo as f64
+                    || c.p[1] > cc_y_hi as f64
+                {
+                    continue;
+                }
                 if let (Some(gx), Some(gy), Some(gz)) =
                     (cc_cell(c.p[0]), cc_cell(c.p[1]), cc_cell(c.p[2]))
                 {
@@ -2159,30 +2344,44 @@ mod tests {
         assert_eq!(hit, total, "removed {hit}/{total} steep ghosts through surrounded hole");
     }
 
-    // Lone deep outlier (>1 m below floor, 0 neighbors within 0.35 m) is removed
-    // even outside floor evidence, while a sparse real lower surface is kept.
+    // Lone deep outlier (>1 m below floor, 0 neighbors within 0.35 m) next to a Pass-3
+    // reflection ghost cluster is removed even when its own ray crossed a glossy void,
+    // while a sparse real lower surface and an outdoor lone point far from ghosts stay intact.
     #[test]
     fn isolated_deep_spike_removed() {
-        // Floor terminates at x = 4.5; robot drives x = 0..4.
-        let floor = |x: f64, _: f64| (x < 4.5).then_some(0.0);
+        // Solid indoor floor for x < 4.5 and y > 0.7 (up to x < 7.0); open air beyond x >= 4.5, y <= 0.7.
+        let floor = |x: f64, y: f64| (x < 4.5 || (x < 7.0 && y > 0.7)).then_some(0.0);
         let mut frames = Vec::new();
         for (k, r) in robots(0.0, 4.0, 0.0).into_iter().enumerate() {
             let mut extra = Vec::new();
             if k == 8 {
-                // Robot at x = 4.0: ray to x = 14.0, z = -2.5 crosses z = 0 at x = 5.8 > 4.5
-                // (outside floor evidence), isolating Pass 4 from Pass 3.
+                // Robot at (4.0, 0.0): ray to (14.0, 0.0, -2.5) crosses z = 0 at (5.8, 0.0)
+                // inside the glossy strip (isolating Pass 4B from Pass 3), within 2.0 m of
+                // the Pass-3 ghost cluster below -> removed.
                 extra.push([14.0, 0.0, -2.5]);
-                // Sparse real lower surface (3 voxels spaced 0.15 m apart at z = -2.5).
+                // Sparse real lower surface (3 voxels spaced 0.15 m apart at z = -2.5) -> kept.
                 extra.push([14.0, 3.0, -2.5]);
                 extra.push([14.15, 3.0, -2.5]);
                 extra.push([14.0, 3.15, -2.5]);
+                // Lone outdoor downhill point within 15 m but > 2.0 m from any Pass-3 ghost -> kept.
+                extra.push([14.0, -4.5, -2.5]);
             }
             frames.push((r, floor_ring(r, &floor), extra));
         }
+        // Adjacent Pass-3 reflection cluster behind solid floor (y > 0.7) within 1.65 m of spike.
+        let r_ghost = [4.0, 2.0];
+        let ghost_cluster = vec![
+            [13.2, 1.4, -2.2],
+            [13.4, 1.4, -2.2],
+            [13.2, 1.4, -2.4],
+            [13.4, 1.4, -2.4],
+        ];
+        frames.push((r_ghost, floor_ring(r_ghost, &floor), ghost_cluster));
         let (stats, removed) = run(frames);
         assert!(stats.evaluated, "{}", stats.skip_reason);
+        assert!(removed[9].iter().all(|&b| b), "seed Pass-3 cluster must be removed: {:?}", removed[9]);
         let flags = &removed[8];
-        assert_eq!(flags, &vec![true, false, false, false]);
+        assert_eq!(flags, &vec![true, false, false, false, false]);
     }
 
     // Multi-thread execution produces bit-exact identical mask and stats for 1/2/4/8 threads.
@@ -2369,5 +2568,108 @@ mod tests {
         assert!(!pit_idx.is_empty());
         assert_eq!(pit_fp, 0, "removed {pit_fp}/{} real pit points", pit_idx.len());
         assert!(g_hit as f64 >= 0.8 * ghost_idx.len() as f64, "removed {g_hit}/{}", ghost_idx.len());
+    }
+
+    // Sparse downhill outdoor embankment/ditch points (both near <=15 m without nearby
+    // Pass-3 reflection ghosts and distant >15 m) are preserved by Pass 4B, while a near
+    // lone deep mirror dot within 2.0 m of a Pass-3 reflection cluster is still removed.
+    #[test]
+    fn distant_embankment_kept() {
+        let floor = |x: f64, y: f64| (x < 4.5 || (x < 7.0 && y > 0.7)).then_some(0.0);
+        let mut frames = Vec::new();
+        for (k, r) in robots(0.0, 4.0, 0.0).into_iter().enumerate() {
+            let mut extra = Vec::new();
+            if k == 8 {
+                // Near (<= 15 m) lone mirror dot within 2.0 m of Pass-3 cluster -> removed.
+                extra.push([14.0, 0.0, -2.5]);
+                // Near (<= 15 m) lone outdoor ditch point with no nearby Pass-3 ghost -> kept.
+                extra.push([12.0, -4.0, -2.0]);
+                // Distant (> 15 m) downhill outdoor embankment -> kept.
+                extra.push([26.0, 0.0, -4.0]);
+            }
+            frames.push((r, floor_ring(r, &floor), extra));
+        }
+        let r_ghost = [4.0, 2.0];
+        let ghost_cluster = vec![
+            [13.2, 1.4, -2.2],
+            [13.4, 1.4, -2.2],
+            [13.2, 1.4, -2.4],
+            [13.4, 1.4, -2.4],
+        ];
+        frames.push((r_ghost, floor_ring(r_ghost, &floor), ghost_cluster));
+        let (stats, removed) = run(frames);
+        assert!(stats.evaluated, "{}", stats.skip_reason);
+        assert!(removed[9].iter().all(|&b| b));
+        assert_eq!(removed[8], vec![true, false, false]);
+    }
+
+    // Pure outdoor road edge with zero Pass-3 floor reflections must preserve 100% of
+    // sparse downhill embankment/ditch points even within 15 m of the sensor.
+    #[test]
+    fn outdoor_embankment_kept() {
+        let floor = |x: f64, _: f64| (x < 4.5).then_some(0.0);
+        let mut frames = Vec::new();
+        for (k, r) in robots(0.0, 4.0, 0.0).into_iter().enumerate() {
+            let mut extra = Vec::new();
+            if k == 8 {
+                // Sparse downhill ditch/embankment points at 4..12 m range (> 0.35 m apart).
+                extra.push([8.0, 0.0, -1.3]);
+                extra.push([10.0, -1.5, -1.8]);
+                extra.push([12.5, 1.2, -2.4]);
+                extra.push([14.0, 0.0, -3.1]);
+            }
+            frames.push((r, floor_ring(r, &floor), extra));
+        }
+        let (stats, removed) = run(frames);
+        assert!(stats.evaluated, "{}", stats.skip_reason);
+        assert_eq!(stats.removed, 0);
+        assert_eq!(removed[8], vec![false, false, false, false]);
+    }
+
+    // Large multi-floor / outdoor slope survivor clouds do not explode Pass-4A `nbr_ceil`
+    // and stay 100% preserved while small Pass-3 ghost clusters are still completed.
+    #[test]
+    fn many_survivors_fast_4a() {
+        // Terrace floor ends at x = 4.5; outdoor downhill slope starts at x = 20 in open air.
+        let floor = |x: f64, y: f64| (x < 4.5 && y.abs() < 6.0).then_some(0.0);
+        let mut poses = Vec::new();
+        let mut source = Vec::new();
+        let mut spans = Vec::new();
+        let mut slope_idx = Vec::new();
+        let mut ghost_idx = Vec::new();
+
+        for (k, r) in robots(0.0, 3.5, 0.0).into_iter().enumerate() {
+            let start = source.len();
+            for fp in floor_ring(r, &floor) {
+                source.push(pt(fp));
+            }
+            // Small Pass-3 mirror ghost cluster behind solid terrace floor (crossings at x < 3.5).
+            for iz in 0..8 {
+                let g = [2.5, 1.8, -0.45 - iz as f64 * 0.09];
+                ghost_idx.push(source.len());
+                source.push(pt(g));
+            }
+            // 40,000 wide-spread outdoor downhill points (120 m x 120 m slope past terrace edge).
+            if k == 4 {
+                for ix in 0..200 {
+                    for iy in 0..200 {
+                        let px = 20.0 + ix as f64 * 0.6;
+                        let py = -60.0 + iy as f64 * 0.6;
+                        let pz = -1.5 - (ix as f64) * 0.02;
+                        slope_idx.push(source.len());
+                        source.push(pt([px, py, pz]));
+                    }
+                }
+            }
+            spans.push((start, source.len()));
+            poses.push(pose(r[0], r[1]));
+        }
+        let mut mask = vec![0u8; source.len()];
+        let stats = mark_under_floor(&poses, [0.0, 0.0, SENSOR_Z as f32], &spans, &source, &mut mask);
+        assert!(stats.evaluated, "{}", stats.skip_reason);
+        let slope_removed = slope_idx.iter().filter(|&&i| mask[i] == 1).count();
+        let ghost_removed = ghost_idx.iter().filter(|&&i| mask[i] == 1).count();
+        assert_eq!(slope_removed, 0, "slope points falsely removed: {slope_removed}");
+        assert!(ghost_removed >= ghost_idx.len() / 2);
     }
 }

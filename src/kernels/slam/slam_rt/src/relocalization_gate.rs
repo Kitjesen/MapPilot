@@ -5,7 +5,10 @@
 
 use std::f64::consts::PI;
 
+use crate::frames::{compose_poses, inverse_pose};
 use crate::types::Pose3d;
+
+const MAX_ALIGNMENT_ABSOLUTE_TILT_RAD: f64 = 12.0 * PI / 180.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RelocalizationGateConfig {
@@ -73,6 +76,7 @@ impl Default for RelocalizationGateInput {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RelocalizationGateDecision {
     pub accepted: bool,
+    pub jump_override: bool,
     pub reason: String,
     pub correction_translation_m: f64,
     pub correction_yaw_rad: f64,
@@ -155,12 +159,48 @@ pub fn evaluate_relocalization_gate(
         decision.reason = "relocalization_transform_invalid".to_owned();
         return decision;
     }
-    decision.alignment_tilt_rad = pose_tilt(&input.candidate_map_odom);
-    if !decision.alignment_tilt_rad.is_finite() {
+    let abs_tilt_rad = pose_tilt(&input.candidate_map_odom);
+    if !abs_tilt_rad.is_finite() {
         decision.reason = "relocalization_transform_invalid".to_owned();
         return decision;
     }
-    if decision.alignment_tilt_rad > config.max_alignment_tilt_rad.max(0.0) {
+    let max_tilt = config.max_alignment_tilt_rad.max(0.0);
+    if !input.alignment_update {
+        decision.alignment_tilt_rad = abs_tilt_rad;
+        if abs_tilt_rad > max_tilt {
+            decision.reason = "relocalization_tilt_rejected".to_owned();
+            return decision;
+        }
+        if config.require_alignment_degeneracy_metrics
+            && (input.inliers < 0 || input.evaluated_points < 0 || input.pos_cov_trace < 0.0)
+        {
+            decision.reason = "relocalization_degeneracy_metrics_unavailable".to_owned();
+            return decision;
+        }
+        decision.accepted = true;
+        decision.reason = "accepted".to_owned();
+        return decision;
+    }
+    if !input.current_map_odom.is_finite() {
+        decision.reason = "relocalization_current_transform_invalid".to_owned();
+        return decision;
+    }
+    let delta_tf = compose_poses(
+        &input.candidate_map_odom,
+        &inverse_pose(&input.current_map_odom),
+    );
+    let delta_tilt_rad = pose_tilt(&delta_tf);
+    if !delta_tilt_rad.is_finite() {
+        decision.reason = "relocalization_transform_invalid".to_owned();
+        return decision;
+    }
+    let max_abs_tilt = MAX_ALIGNMENT_ABSOLUTE_TILT_RAD.max(max_tilt);
+    decision.alignment_tilt_rad = if abs_tilt_rad > max_abs_tilt {
+        abs_tilt_rad
+    } else {
+        delta_tilt_rad
+    };
+    if delta_tilt_rad > max_tilt || abs_tilt_rad > max_abs_tilt {
         decision.reason = "relocalization_tilt_rejected".to_owned();
         return decision;
     }
@@ -168,15 +208,6 @@ pub fn evaluate_relocalization_gate(
         && (input.inliers < 0 || input.evaluated_points < 0 || input.pos_cov_trace < 0.0)
     {
         decision.reason = "relocalization_degeneracy_metrics_unavailable".to_owned();
-        return decision;
-    }
-    if !input.alignment_update {
-        decision.accepted = true;
-        decision.reason = "accepted".to_owned();
-        return decision;
-    }
-    if !input.current_map_odom.is_finite() {
-        decision.reason = "relocalization_current_transform_invalid".to_owned();
         return decision;
     }
     let (ref_pos, cand_pos) = match (input.current_map_body, input.candidate_map_body) {
@@ -191,12 +222,40 @@ pub fn evaluate_relocalization_gate(
         pose_yaw(&input.candidate_map_odom),
         pose_yaw(&input.current_map_odom),
     );
-    if decision.correction_translation_m > config.max_alignment_translation_m.max(0.0) {
-        decision.reason = "relocalization_translation_jump_rejected".to_owned();
-        return decision;
-    }
-    if decision.correction_yaw_rad > config.max_alignment_yaw_rad.max(0.0) {
-        decision.reason = "relocalization_yaw_jump_rejected".to_owned();
+    let max_trans = config.max_alignment_translation_m.max(0.0);
+    let max_yaw = config.max_alignment_yaw_rad.max(0.0);
+    let trans_exceeded = decision.correction_translation_m > max_trans;
+    let yaw_exceeded = decision.correction_yaw_rad > max_yaw;
+    if trans_exceeded || yaw_exceeded {
+        let overlap = if input.evaluated_points > 0 {
+            (input.inliers as f64) / (input.evaluated_points as f64)
+        } else {
+            0.0
+        };
+        // Allow bounded jump recovery on unambiguous millimeter-grade fits while still
+        // requiring callers to emit a discrete `map_frame_jump` via `decision.jump_override`.
+        let high_conf_recovery = max_trans > 0.0
+            && max_yaw > 0.0
+            && input.inliers >= 500
+            && overlap >= 0.90
+            && input.fitness <= 0.004
+            && input.pos_cov_trace >= 0.0
+            && input.pos_cov_trace <= 0.005
+            && delta_tilt_rad <= 2.0_f64.to_radians()
+            && decision.correction_translation_m <= max_trans * 2.0
+            && decision.correction_yaw_rad <= (max_yaw * 3.5).min(30.0_f64.to_radians());
+        if high_conf_recovery {
+            decision.accepted = true;
+            decision.jump_override = true;
+            decision.reason = "accepted".to_owned();
+            return decision;
+        }
+        decision.reason = if trans_exceeded {
+            "relocalization_translation_jump_rejected"
+        } else {
+            "relocalization_yaw_jump_rejected"
+        }
+        .to_owned();
         return decision;
     }
     decision.accepted = true;
@@ -372,5 +431,93 @@ mod tests {
             evaluate_relocalization_gate(&config, &big_body_jump).reason,
             "relocalization_translation_jump_rejected"
         );
+    }
+
+    // Periodic alignment checks delta tilt against max_alignment_tilt_rad with a 12-deg abs cap.
+    #[test]
+    fn alignment_delta_tilt_gate() {
+        let config = RelocalizationGateConfig::default();
+        let base = RelocalizationGateInput {
+            converged: true,
+            fitness: 0.02,
+            inliers: 100,
+            evaluated_points: 100,
+            pos_cov_trace: 0.05,
+            alignment_update: true,
+            current_map_odom: make_pose(0.0, 0.3, 0.0, 5.1_f64.to_radians()),
+            candidate_map_odom: make_pose(0.05, 0.31, 0.0, 5.2_f64.to_radians()),
+            current_map_body: None,
+            candidate_map_body: None,
+        };
+        let ok = evaluate_relocalization_gate(&config, &base);
+        assert!(ok.accepted, "small delta at 5.1 deg pitch rejected: {}", ok.reason);
+
+        // Large delta tilt (> 5 deg) is still rejected even when absolute tilt <= 12 deg.
+        let big_delta = RelocalizationGateInput {
+            candidate_map_odom: make_pose(0.05, 0.31, 0.0, 10.5_f64.to_radians()),
+            ..base
+        };
+        assert_eq!(
+            evaluate_relocalization_gate(&config, &big_delta).reason,
+            "relocalization_tilt_rejected"
+        );
+
+        // Absolute tilt past the 12-deg sanity cap is rejected even with a small delta.
+        let over_abs_cap = RelocalizationGateInput {
+            current_map_odom: make_pose(0.0, 0.3, 0.0, 11.5_f64.to_radians()),
+            candidate_map_odom: make_pose(0.05, 0.31, 0.0, 12.5_f64.to_radians()),
+            ..base
+        };
+        assert_eq!(
+            evaluate_relocalization_gate(&config, &over_abs_cap).reason,
+            "relocalization_tilt_rejected"
+        );
+    }
+
+    // High-confidence millimeter ICP recovers bounded translation/yaw jumps with jump_override,
+    // while weaker/false-lock matches and gross rotations stay rejected.
+    #[test]
+    fn high_confidence_jump_override() {
+        let config = RelocalizationGateConfig {
+            max_alignment_translation_m: 1.50,
+            max_alignment_yaw_rad: 8.0_f64.to_radians(),
+            max_alignment_tilt_rad: 8.0_f64.to_radians(),
+            ..RelocalizationGateConfig::default()
+        };
+        let high_conf = RelocalizationGateInput {
+            converged: true,
+            fitness: 0.0013,
+            inliers: 8800,
+            evaluated_points: 8800,
+            pos_cov_trace: 0.0001,
+            alignment_update: true,
+            current_map_odom: make_pose(0.0, 0.0, 0.0, 0.0),
+            candidate_map_odom: make_pose(2.20, 15.0_f64.to_radians(), 0.0, 0.0),
+            current_map_body: None,
+            candidate_map_body: None,
+        };
+        let ok = evaluate_relocalization_gate(&config, &high_conf);
+        assert!(ok.accepted && ok.jump_override, "expected jump_override accept: {ok:?}");
+
+        // L06-like false lock (fitness=0.014, overlap=0.79, 4.45 m) must stay rejected.
+        let false_lock = RelocalizationGateInput {
+            fitness: 0.014,
+            inliers: 790,
+            evaluated_points: 1000,
+            candidate_map_odom: make_pose(4.45, 10.0_f64.to_radians(), 0.0, 0.0),
+            ..high_conf
+        };
+        let rej = evaluate_relocalization_gate(&config, &false_lock);
+        assert!(!rej.accepted && !rej.jump_override);
+        assert_eq!(rej.reason, "relocalization_translation_jump_rejected");
+
+        // Gross 180-deg flip must stay rejected even with perfect metrics.
+        let flip = RelocalizationGateInput {
+            candidate_map_odom: make_pose(0.2, PI, 0.0, 0.0),
+            ..high_conf
+        };
+        let rej_flip = evaluate_relocalization_gate(&config, &flip);
+        assert!(!rej_flip.accepted && !rej_flip.jump_override);
+        assert_eq!(rej_flip.reason, "relocalization_yaw_jump_rejected");
     }
 }

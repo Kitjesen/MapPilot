@@ -208,6 +208,18 @@ pub fn validate_no_go_region(
 }
 
 pub fn parse_no_go_regions_json(text: &str) -> MapResult<Vec<NoGoRegion>> {
+    parse_no_go_regions_json_for_frame(text, "map")
+}
+
+pub fn parse_no_go_regions_json_for_frame(
+    text: &str,
+    expected_frame_id: &str,
+) -> MapResult<Vec<NoGoRegion>> {
+    let expected = if expected_frame_id.is_empty() {
+        "map"
+    } else {
+        expected_frame_id
+    };
     let doc = parse_json(text)?;
     let obj = doc.as_object("no-go document")?;
     let schema = obj
@@ -218,10 +230,10 @@ pub fn parse_no_go_regions_json(text: &str) -> MapResult<Vec<NoGoRegion>> {
         .get("frame_id")
         .ok_or_else(|| MapError::invalid_arg("no-go document missing frame_id"))?
         .as_str("frame_id")?;
-    if schema != "lingtu.no_go.v1" || frame_id != "map" {
-        return Err(MapError::invalid_arg(
-            "no-go document requires lingtu.no_go.v1 in frame map",
-        ));
+    if schema != "lingtu.no_go.v1" || frame_id != expected {
+        return Err(MapError::invalid_arg(format!(
+            "no-go document requires lingtu.no_go.v1 in frame {expected}"
+        )));
     }
     let arr = obj
         .get("regions")
@@ -312,8 +324,15 @@ pub fn parse_no_go_regions_json(text: &str) -> MapResult<Vec<NoGoRegion>> {
 }
 
 pub fn serialize_no_go_regions_json(regions: &[NoGoRegion]) -> String {
+    serialize_no_go_regions_json_with_frame(regions, "map")
+}
+
+pub fn serialize_no_go_regions_json_with_frame(regions: &[NoGoRegion], frame_id: &str) -> String {
+    let frame = if frame_id.is_empty() { "map" } else { frame_id };
     let mut out = String::with_capacity(64 + regions.len() * 128);
-    out.push_str("{\"schema\":\"lingtu.no_go.v1\",\"frame_id\":\"map\",\"regions\":[");
+    out.push_str("{\"schema\":\"lingtu.no_go.v1\",\"frame_id\":");
+    json_escape_into(frame, &mut out);
+    out.push_str(",\"regions\":[");
     for (i, region) in regions.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -357,4 +376,27 @@ pub fn serialize_no_go_regions_json(regions: &[NoGoRegion]) -> String {
     }
     out.push_str("]}");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Verifies frame-matched serialization/parsing and rejection of mismatched frames.
+    #[test]
+    fn no_go_frame_roundtrip() {
+        let regions = vec![NoGoRegion {
+            id: "z_odom".into(),
+            min: [0.0, 0.0, -0.5],
+            max: [1.0, 1.0, 1.5],
+            label: "Ramp".into(),
+            kind: "no_go".into(),
+            polygon: Vec::new(),
+        }];
+        let json = serialize_no_go_regions_json_with_frame(&regions, "odom");
+        let parsed = parse_no_go_regions_json_for_frame(&json, "odom").expect("odom parse");
+        assert_eq!(parsed, regions);
+        assert!(parse_no_go_regions_json(&json).is_err());
+        assert!(parse_no_go_regions_json_for_frame(&json, "map").is_err());
+    }
 }

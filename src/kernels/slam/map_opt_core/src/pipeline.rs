@@ -34,7 +34,7 @@ use crate::pgo::{
     LT_MAP_OPT_SOLVER_SPARSE_CHOLESKY,
 };
 use crate::pose_math::is_valid_pose;
-use crate::se3::{LtMapOptPoint, LtMapOptPose};
+use crate::se3::{between_poses, pose_translation_distance, LtMapOptPoint, LtMapOptPose};
 
 #[derive(Clone, Debug)]
 pub struct OptimizeOptions {
@@ -617,6 +617,37 @@ pub fn pgo(map: &MapArtifacts, constraints: Vec<LtMapOptEdge>) -> MapResult {
 // Automatic Pose-Graph Constraint Assembly (`assembly.cpp`)
 // ============================================================================
 
+fn make_lio_fallback_edge(
+    from_index: usize,
+    to_index: usize,
+    raw_poses: &[LtMapOptPose],
+) -> LtMapOptEdge {
+    let rel = between_poses(raw_poses[from_index], raw_poses[to_index]);
+    let step_m = pose_translation_distance(raw_poses[from_index], raw_poses[to_index]);
+    // Conservative LIO covariance (~1000x softer than verified planar ICP) so drift absorbs
+    // smoothly across degenerate outdoor/corridor stretches without warping indoor rooms.
+    let trans_sigma = (0.10 + 0.05 * step_m).clamp(0.10, 0.50);
+    let rot_sigma = 0.05_f64;
+    let inv_r = 1.0 / (rot_sigma * rot_sigma);
+    let inv_t = 1.0 / (trans_sigma * trans_sigma);
+    let mut info = [0.0; 21];
+    for idx in [0usize, 6, 11] {
+        info[idx] = inv_r;
+    }
+    for idx in [15usize, 18, 20] {
+        info[idx] = inv_t;
+    }
+    LtMapOptEdge {
+        from_index,
+        to_index,
+        pose_from_to: rel,
+        information_upper: info,
+        robust_kernel: LT_MAP_OPT_KERNEL_L2,
+        _pad: 0,
+        robust_delta: 0.0,
+    }
+}
+
 /// Assembles a complete measured graph (adjacent sequential edges + bridges + verified loops)
 /// directly from a saved map bundle with bounded sliding-window memory.
 pub fn assemble_pose_graph_constraints(
@@ -682,6 +713,24 @@ pub fn assemble_pose_graph_constraints(
     }
 
     let n = keyframes.len();
+    let raw_poses_path = map.map_dir.join("poses.raw.txt");
+    let raw_poses: Option<Vec<LtMapOptPose>> = if raw_poses_path.is_file() {
+        read_poses(&raw_poses_path).ok().and_then(|raw_kfs| {
+            if raw_kfs.len() == n
+                && raw_kfs
+                    .iter()
+                    .zip(keyframes.iter())
+                    .all(|(r, k)| r.patch_name == k.patch_name && is_valid_pose(r.pose))
+            {
+                Some(raw_kfs.into_iter().map(|r| r.pose).collect())
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
     let mut body_clouds: Vec<Vec<LtMapOptPoint>> = vec![Vec::new(); n];
     let mut load_errors: Vec<Option<String>> = vec![None; n];
     let mut prepared: Vec<Option<PreparedCloud>> = (0..n).map(|_| None).collect();
@@ -760,42 +809,55 @@ pub fn assemble_pose_graph_constraints(
                     return result;
                 }
             };
-            if to_index < 2 {
-                continue;
-            }
-            let candidates =
-                match select_sequential_bridges(n, &sequential_pairs, to_index, adjacent_ok, 4) {
-                    Ok(c) => c,
-                    Err(err) => {
-                        result.code = "sequential_registration_failed".to_string();
-                        result.message = err.to_string();
-                        return result;
+            if to_index >= 2 {
+                let candidates =
+                    match select_sequential_bridges(n, &sequential_pairs, to_index, adjacent_ok, 4)
+                    {
+                        Ok(c) => c,
+                        Err(err) => {
+                            result.code = "sequential_registration_failed".to_string();
+                            result.message = err.to_string();
+                            return result;
+                        }
+                    };
+                if !candidates.is_empty() {
+                    let mut component = connected_pose_indices(n, &sequential_pairs, to_index)
+                        .unwrap_or_default();
+                    for from in candidates {
+                        if component.binary_search(&from).is_ok() {
+                            continue;
+                        }
+                        match verify_pair(from, to_index) {
+                            Ok(Some(edge)) => {
+                                sequential_pairs.push((edge.from_index, edge.to_index));
+                                sequential_constraints.push(edge);
+                                component = connected_pose_indices(n, &sequential_pairs, to_index)
+                                    .unwrap_or_default();
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                result.code = "sequential_registration_failed".to_string();
+                                result.message = format!(
+                                    "edge {from_index}->{to_index}: sequential_registration_failed: {err}"
+                                );
+                                result.constraints.clear();
+                                return result;
+                            }
+                        }
                     }
-                };
-            if candidates.is_empty() {
-                continue;
-            }
-            let mut component = connected_pose_indices(n, &sequential_pairs, to_index)
-                .unwrap_or_default();
-            for from in candidates {
-                if component.binary_search(&from).is_ok() {
-                    continue;
                 }
-                match verify_pair(from, to_index) {
-                    Ok(Some(edge)) => {
+            }
+            // When all sequential ICP bridges across a degenerate outdoor/corridor stretch
+            // fail, fall back to the raw LIO odometry edge instead of aborting global PGO.
+            if !adjacent_ok {
+                let connected_to_prev = connected_pose_indices(n, &sequential_pairs, to_index)
+                    .map(|comp| comp.binary_search(&from_index).is_ok())
+                    .unwrap_or(false);
+                if !connected_to_prev {
+                    if let Some(ref raw) = raw_poses {
+                        let edge = make_lio_fallback_edge(from_index, to_index, raw);
                         sequential_pairs.push((edge.from_index, edge.to_index));
                         sequential_constraints.push(edge);
-                        component = connected_pose_indices(n, &sequential_pairs, to_index)
-                            .unwrap_or_default();
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        result.code = "sequential_registration_failed".to_string();
-                        result.message = format!(
-                            "edge {from_index}->{to_index}: sequential_registration_failed: {err}"
-                        );
-                        result.constraints.clear();
-                        return result;
                     }
                 }
             }
@@ -1293,4 +1355,113 @@ pub fn write_loop_constraints_report(
         let _ = fs::remove_file(&temp);
     }
     write_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud_io::write_pcd_binary;
+    use crate::map::files;
+
+    fn room_patch(body_x: f64, phase: f32) -> Vec<LtMapOptPoint> {
+        let mut pts = Vec::with_capacity(25 * 25 * 3);
+        for a in -12..=12 {
+            for b in -12..=12 {
+                let u = (a as f32) * 0.20;
+                let v = (b as f32) * 0.20;
+                let noise = 0.006 * (0.7 * u + 0.3 * v + phase).sin();
+                let bx = body_x as f32;
+                pts.push(LtMapOptPoint { x: u - bx, y: v, z: noise, intensity: 1.0 });
+                pts.push(LtMapOptPoint { x: u - bx, y: -2.2 + noise, z: v, intensity: 1.0 });
+                pts.push(LtMapOptPoint { x: 2.4 + noise - bx, y: u, z: v, intensity: 1.0 });
+            }
+        }
+        pts
+    }
+
+    fn flat_outdoor_patch() -> Vec<LtMapOptPoint> {
+        let mut pts = Vec::with_capacity(121);
+        for a in -5..=5 {
+            for b in -5..=5 {
+                pts.push(LtMapOptPoint {
+                    x: (a as f32) * 0.4,
+                    y: (b as f32) * 0.4,
+                    z: 0.0,
+                    intensity: 1.0,
+                });
+            }
+        }
+        pts
+    }
+
+    // Degenerate 6-frame outdoor stretch (>4-frame ICP bridge horizon) must fall back to
+    // poses.raw.txt LIO odometry edges instead of aborting global offline PGO.
+    #[test]
+    fn lio_fallback_bridges_outdoor() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu-pipe-lio-fallback-{}-{nonce}",
+            std::process::id()
+        ));
+        let map_dir = dir.join("map");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(map_dir.join("patches")).unwrap();
+
+        let mut positions = Vec::new();
+        for x in 0..=12 {
+            positions.push(x as f64);
+        }
+        for x in (0..=11).rev() {
+            positions.push(x as f64);
+        }
+        let mut poses_txt = String::new();
+        for (idx, &pos) in positions.iter().enumerate() {
+            let name = format!("{idx}.pcd");
+            let est_x = pos + 0.005 * (idx as f64);
+            poses_txt.push_str(&format!("{name} {est_x} 0 0 1 0 0 0\n"));
+            // Frames 7..=12 form a 6 m flat outdoor stretch where all ICP & 4-frame bridges fail.
+            let cloud = if (7..=12).contains(&idx) {
+                flat_outdoor_patch()
+            } else {
+                room_patch(pos, (idx as f32) * 0.37)
+            };
+            write_pcd_binary(&map_dir.join("patches").join(&name), &cloud).unwrap();
+        }
+        fs::write(map_dir.join("poses.txt"), &poses_txt).unwrap();
+        fs::write(map_dir.join("poses.raw.txt"), &poses_txt).unwrap();
+        write_pcd_binary(&map_dir.join("map.pcd"), &room_patch(0.0, 0.0)).unwrap();
+        fs::write(
+            map_dir.join("patch_bundle.manifest"),
+            format!(
+                "LINGTU_PATCH_BUNDLE_V1\ncomplete 1\ndropped_count 0\nfirst_sequence 0\n\
+                 last_sequence {}\npatch_count {}\n",
+                positions.len() - 1,
+                positions.len()
+            ),
+        )
+        .unwrap();
+
+        let artifacts = files(&map_dir, Some(&out_dir));
+        let assembly = assemble_pose_graph_constraints(&artifacts, &LtMapOptLoopOptions::default());
+        assert!(
+            assembly.ready,
+            "expected LIO fallback to keep graph connected, got {}: {}",
+            assembly.code,
+            assembly.message
+        );
+        assert!(assembly.loop_count >= 1);
+        assert!(assembly.sequential_count >= positions.len() - 1);
+
+        let solved = pgo(&artifacts, assembly.constraints);
+        assert!(
+            solved.ok && solved.changed && solved.code == "optimized",
+            "expected offline PGO to succeed across outdoor fallback: {} {}",
+            solved.code,
+            solved.message
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -63,9 +63,9 @@ pub fn is_finite_point(p: LtMapPointXyz) -> bool {
     p.x.is_finite()
         && p.y.is_finite()
         && p.z.is_finite()
-        && p.x.abs() < 2000.0
-        && p.y.abs() < 2000.0
-        && p.z.abs() < 2000.0
+        && p.x.abs() < 1.0e7
+        && p.y.abs() < 1.0e7
+        && p.z.abs() < 1.0e7
 }
 
 fn parse_positive_usize(s: &str) -> Option<usize> {
@@ -592,13 +592,20 @@ fn read_binary_point_at(
         .ok_or_else(|| MapError::format("PCD binary offset overflow"))?;
     file.seek(SeekFrom::Start(byte_offset))
         .map_err(|_| MapError::format("PCD binary payload is unreadable"))?;
-    let mut buf = vec![0u8; span];
-    file.read_exact(&mut buf)
+    let mut stack_buf = [0u8; 64];
+    let mut heap_buf = Vec::new();
+    let buf: &mut [u8] = if span <= stack_buf.len() {
+        &mut stack_buf[..span]
+    } else {
+        heap_buf.resize(span, 0);
+        &mut heap_buf
+    };
+    file.read_exact(buf)
         .map_err(|_| MapError::format("PCD binary payload is unreadable"))?;
     Ok(LtMapPointXyz {
-        x: read_le_f32(&buf, layout.x_byte - min_byte),
-        y: read_le_f32(&buf, layout.y_byte - min_byte),
-        z: read_le_f32(&buf, layout.z_byte - min_byte),
+        x: read_le_f32(buf, layout.x_byte - min_byte),
+        y: read_le_f32(buf, layout.y_byte - min_byte),
+        z: read_le_f32(buf, layout.z_byte - min_byte),
     })
 }
 
@@ -1113,7 +1120,7 @@ pub fn filter_pcd_points(
     }
 
     let inv = 1.0 / options.voxel_size;
-    let mut seen = fast_set_with_capacity::<(i64, i64, i64)>(bounded.len().min(65_536));
+    let mut seen = fast_set_with_capacity::<(i64, i64, i64)>(bounded.len().min(4_194_304));
     let mut out = Vec::with_capacity(bounded.len());
     for pt in bounded {
         let key = (

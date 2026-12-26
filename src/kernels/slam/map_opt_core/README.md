@@ -1,6 +1,6 @@
 # `lingtu_map_opt_core`
 
-Zero-dependency (`std`-only) Rust compute kernel (`rlib` + `lt_pgo` / `lt_loop_verify` binaries) for LingTu's SLAM backend pose-graph optimization, loop-closure registration/verification, online LIO-SAM incremental loop-closure backend, and map assembly.
+Zero-dependency (`std`-only) Rust compute kernel (`rlib`) for LingTu's SLAM backend pose-graph optimization, loop-closure registration/verification, online LIO-SAM incremental loop-closure backend, and map assembly.
 
 ## Submodules (`#[forbid(unsafe_code)]`)
 

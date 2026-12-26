@@ -10,11 +10,11 @@
 //! - Lock-free parallel scan integration and parallel `remove_mask` via
 //!   `std::thread::scope` (zero external crates).
 //! - Field-preserving PCD I/O supporting `ascii`, `binary`, and LZF
-//!   `binary_compressed` (reusing `lingtu_map_io::pcd::lzf_decompress`).
+//!   `binary_compressed` (delegating pure XYZ I/O and LZF to `lingtu_map_io::pcd`).
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -22,25 +22,25 @@ use std::sync::Mutex;
 use lingtu_map_io::common::{
     fast_map_with_capacity, json_escape_into, FastHashMap, LtMapPointXyz, MapError, MapResult,
 };
-use lingtu_map_io::pcd::{is_finite_point, lzf_decompress};
+use lingtu_map_io::pcd::{is_finite_point, load_pcd_file, lzf_decompress, write_binary_xyz_pcd_file};
 use crate::under_floor::{mark_under_floor_threads, UnderFloorStats};
+use crate::vertical_glass::{mark_vertical_glass_threads, VerticalGlassStats};
 
 pub const DUFO_DEPTH_LEVELS: u8 = 20;
 pub const DUFO_HALF_MAX_VALUE: u32 = 1u32 << (DUFO_DEPTH_LEVELS - 2);
 pub const DUFO_MAX_KEY_VALUE: u32 = DUFO_HALF_MAX_VALUE * 2;
+pub const DUFO_DEFAULT_RESOLUTION_M: f64 = 0.10;
+pub const DUFO_DEFAULT_MAX_RANGE_M: f32 = 40.0;
 pub const DUFO_DEFAULT_MIN_RANGE_M: f32 = 0.2;
 pub const DUFO_DEFAULT_INFLATE_HITS_DIST_M: f32 = 0.2;
 pub const DUFO_DEFAULT_INFLATE_UNKNOWN: u32 = 1;
-pub const DUFO_CACHE_FILENAME: &str = "dufo_cache.bin";
 
 const WIDE_WORDS: usize = 256; // 64(X) x 16(Y) x 16(Z) voxels = 16x16 words of 64 X-bits (2 KB)
-const LOCAL_X: usize = 16; // 16 * 64 * 0.05 = 51.2 m (±25.6 m X)
-const LOCAL_Y: usize = 64; // 64 * 16 * 0.05 = 51.2 m (±25.6 m Y)
-const LOCAL_Z: usize = 16; // 16 * 16 * 0.05 = 12.8 m (±6.4 m Z)
+const LOCAL_X: usize = 16; // 16 * 64 * 0.10 = 102.4 m (±51.2 m X)
+const LOCAL_Y: usize = 64; // 64 * 16 * 0.10 = 102.4 m (±51.2 m Y)
+const LOCAL_Z: usize = 16; // 16 * 16 * 0.10 = 25.6 m (±12.8 m Z)
 const LOCAL_SLOTS: usize = LOCAL_X * LOCAL_Y * LOCAL_Z; // 16384 slots = 32 KB
-const DUFO_CACHE_MAGIC: &[u8; 8] = b"LTDUFO03";
-const DUFO_CACHE_END_MAGIC: &[u8; 8] = b"ENDDUFO3";
-const SMALL_PCD_READ_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_RETAINED_FAR_BLOCKS: usize = 256; // 512 KB cap per LocalGrid between scans
 const BULK_READ_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const PARTITION_OUT_BUF_BYTES: usize = 1024 * 1024;
 
@@ -100,8 +100,9 @@ pub struct LtMapDufoConfig {
 impl Default for LtMapDufoConfig {
     fn default() -> Self {
         Self {
-            resolution_m: 0.05,
-            max_range_m: -1.0,
+            // Upstream DUFOMap default (`dufomap/assets/config.toml`: resolution = 0.10 m).
+            resolution_m: DUFO_DEFAULT_RESOLUTION_M,
+            max_range_m: DUFO_DEFAULT_MAX_RANGE_M,
             min_range_m: DUFO_DEFAULT_MIN_RANGE_M,
             inflate_hits_dist_m: DUFO_DEFAULT_INFLATE_HITS_DIST_M,
             inflate_unknown: DUFO_DEFAULT_INFLATE_UNKNOWN,
@@ -144,6 +145,10 @@ pub struct CleanStaticOptions {
     /// Also remove below-floor returns that pass through an observed floor
     /// slab (`under_floor`); DUFOMap's free-space test cannot reach them.
     pub remove_under_floor: bool,
+    /// Opt-in removal of mirror-symmetric virtual ghost points behind multi-frame
+    /// reflective vertical planes (`vertical_glass`). Defaults to `false` so
+    /// outdoor scenes behind glass facades or guardrails are not silently pruned.
+    pub remove_vertical_glass: bool,
     /// Return surviving finite XYZ points in memory so callers avoid re-reading `map.pcd`.
     pub collect_kept_xyz: bool,
     /// Skip writing `map.clean.pcd` and replacing `map.pcd` when the caller
@@ -159,14 +164,15 @@ impl Default for CleanStaticOptions {
             output_clean_pcd: None,
             output_removed_pcd: None,
             sensor_origin: None,
-            voxel_size_m: 0.05,
-            max_range_m: -1.0,
+            voxel_size_m: DUFO_DEFAULT_RESOLUTION_M,
+            max_range_m: DUFO_DEFAULT_MAX_RANGE_M as f64,
             keyframe_step_m: 0.0,
             overwrite: false,
             apply_to_map: false,
             dry_run: false,
             num_threads: 0,
             remove_under_floor: true,
+            remove_vertical_glass: false,
             collect_kept_xyz: false,
             skip_clean_pcd_write: false,
         }
@@ -193,6 +199,7 @@ pub struct CleanStaticResult {
     pub removed_pcd: String,
     pub backup_pcd: String,
     pub under_floor: UnderFloorStats,
+    pub vertical_glass: VerticalGlassStats,
     pub kept_points_xyz: Option<Vec<LtMapPointXyz>>,
 }
 
@@ -206,6 +213,7 @@ impl CleanStaticResult {
             removed_pcd: String::new(),
             backup_pcd: String::new(),
             under_floor: UnderFloorStats::default(),
+            vertical_glass: VerticalGlassStats::default(),
             kept_points_xyz: None,
         }
     }
@@ -259,6 +267,16 @@ impl CleanStaticResult {
         out.push_str(&format!(
             ", \"frames\": {}, \"floor_frames\": {}, \"sensor_height_m\": {:.4}, \"candidates\": {}, \"removed_points\": {}, \"semantics\": \"ray_through_observed_floor_slab\"}},\n",
             uf.frames, uf.floor_frames, uf_sensor_h, uf.candidates, uf.removed,
+        ));
+        let vg = &self.vertical_glass;
+        out.push_str(&format!(
+            "  \"vertical_glass\": {{\"evaluated\": {}, \"skip_reason\": ",
+            vg.evaluated
+        ));
+        json_escape_into(&vg.skip_reason, &mut out);
+        out.push_str(&format!(
+            ", \"frames\": {}, \"planes_found\": {}, \"candidates\": {}, \"removed_points\": {}}},\n",
+            vg.frames, vg.planes_found, vg.candidates, vg.removed,
         ));
         out.push_str("  \"algorithm\": \"dufomap.9e239ddd_ufomap.fcb20f44\",\n");
         out.push_str(
@@ -573,6 +591,11 @@ impl LocalGrid {
             }
             self.far_used = 0;
         }
+        if self.far_arena.len() > MAX_RETAINED_FAR_BLOCKS {
+            self.far_arena.truncate(MAX_RETAINED_FAR_BLOCKS);
+            self.far_arena.shrink_to(MAX_RETAINED_FAR_BLOCKS);
+            self.far.shrink_to(MAX_RETAINED_FAR_BLOCKS);
+        }
         self.ox = (origin_key[0] >> 6).wrapping_sub((LOCAL_X / 2) as u32);
         self.oy = (origin_key[1] >> 4).wrapping_sub((LOCAL_Y / 2) as u32);
         self.oz = (origin_key[2] >> 4).wrapping_sub((LOCAL_Z / 2) as u32);
@@ -880,30 +903,63 @@ fn erode_wide_block_sep(
     }
 }
 
-fn erode_pass_radius1_local(
-    free_grid: &LocalGrid,
-    hit_grid: &LocalGrid,
+fn erode_block_with_lookup<'a>(
+    bx: u32,
+    by: u32,
+    bz: u32,
+    free_blk: &'a WideBlock,
+    hit_blk: Option<&'a WideBlock>,
+    lookup_free: impl Fn(u32, u32, u32) -> Option<&'a WideBlock>,
     out_grids: &mut FastHashMap<u64, WideBlock>,
 ) {
-    free_grid.for_each_block(|bx, by, bz, free_blk| {
-        let mut nb_blocks: [Option<&WideBlock>; 27] = [None; 27];
-        for dz in -1i32..=1 {
-            let nbz = bz.wrapping_add(dz as u32);
-            for dy in -1i32..=1 {
-                let nby = by.wrapping_add(dy as u32);
-                for dx in -1i32..=1 {
-                    let idx = ((dz + 1) * 9 + (dy + 1) * 3 + (dx + 1)) as usize;
-                    nb_blocks[idx] = if dx == 0 && dy == 0 && dz == 0 {
-                        Some(free_blk)
-                    } else {
-                        free_grid.get_block(bx.wrapping_add(dx as u32), nby, nbz)
-                    };
+    let mut nb_blocks: [Option<&WideBlock>; 27] = [None; 27];
+    for dz in -1i32..=1 {
+        let nbz = bz.wrapping_add(dz as u32);
+        for dy in -1i32..=1 {
+            let nby = by.wrapping_add(dy as u32);
+            for dx in -1i32..=1 {
+                let idx = ((dz + 1) * 9 + (dy + 1) * 3 + (dx + 1)) as usize;
+                nb_blocks[idx] = if dx == 0 && dy == 0 && dz == 0 {
+                    Some(free_blk)
+                } else {
+                    lookup_free(bx.wrapping_add(dx as u32), nby, nbz)
+                };
+            }
+        }
+    }
+    erode_wide_block_sep(bx, by, bz, free_blk, hit_blk, &nb_blocks, out_grids);
+}
+
+fn or_free_minus_hit_block(
+    bkey: u64,
+    free_blk: &WideBlock,
+    hit_blk: Option<&WideBlock>,
+    seen_free: &mut FastHashMap<u64, WideBlock>,
+) {
+    let mut out_blk = seen_free.get_mut(&bkey);
+    let mut nz = free_blk.non_zero_z;
+    while nz != 0 {
+        let sz = nz.trailing_zeros() as usize;
+        nz &= nz - 1;
+        let base = sz << 4;
+        for sy in 0usize..16 {
+            let w = base | sy;
+            let res = match hit_blk {
+                Some(hb) => free_blk.words[w] & !hb.words[w],
+                None => free_blk.words[w],
+            };
+            if res != 0 {
+                if out_blk.is_none() {
+                    seen_free.insert(bkey, WideBlock::new_zeroed());
+                    out_blk = seen_free.get_mut(&bkey);
+                }
+                if let Some(ref mut dst) = out_blk {
+                    dst.words[w] |= res;
+                    dst.non_zero_z |= 1u16 << sz;
                 }
             }
         }
-        let hit_blk = hit_grid.get_block(bx, by, bz);
-        erode_wide_block_sep(bx, by, bz, free_blk, hit_blk, &nb_blocks, out_grids);
-    });
+    }
 }
 
 fn erode_pass_radius1_map(
@@ -916,23 +972,15 @@ fn erode_pass_radius1_map(
             continue;
         }
         let (bx, by, bz) = unpack_block_key(bkey);
-        let mut nb_blocks: [Option<&WideBlock>; 27] = [None; 27];
-        for dz in -1i32..=1 {
-            let nbz = bz.wrapping_add(dz as u32);
-            for dy in -1i32..=1 {
-                let nby = by.wrapping_add(dy as u32);
-                for dx in -1i32..=1 {
-                    let idx = ((dz + 1) * 9 + (dy + 1) * 3 + (dx + 1)) as usize;
-                    nb_blocks[idx] = if dx == 0 && dy == 0 && dz == 0 {
-                        Some(free_blk)
-                    } else {
-                        free_grids.get(&pack_block_key(bx.wrapping_add(dx as u32), nby, nbz))
-                    };
-                }
-            }
-        }
-        let hit_blk = hit_grids.and_then(|h| h.get(&bkey));
-        erode_wide_block_sep(bx, by, bz, free_blk, hit_blk, &nb_blocks, out_grids);
+        erode_block_with_lookup(
+            bx,
+            by,
+            bz,
+            free_blk,
+            hit_grids.and_then(|h| h.get(&bkey)),
+            |x, y, z| free_grids.get(&pack_block_key(x, y, z)),
+            out_grids,
+        );
     }
 }
 
@@ -943,41 +991,31 @@ fn accumulate_eroded_local(
     seen_free: &mut FastHashMap<u64, WideBlock>,
 ) {
     match inflate_unknown {
-        0 => {
-            free_grid.for_each_block(|bx, by, bz, free_blk| {
-                let hit_blk = hit_grid.get_block(bx, by, bz);
-                let bkey = pack_block_key(bx, by, bz);
-                let mut out_blk = seen_free.get_mut(&bkey);
-                let mut nz = free_blk.non_zero_z;
-                while nz != 0 {
-                    let sz = nz.trailing_zeros() as usize;
-                    nz &= nz - 1;
-                    let base = sz << 4;
-                    for sy in 0usize..16 {
-                        let w = base | sy;
-                        let res = match hit_blk {
-                            Some(hb) => free_blk.words[w] & !hb.words[w],
-                            None => free_blk.words[w],
-                        };
-                        if res != 0 {
-                            if out_blk.is_none() {
-                                seen_free.insert(bkey, WideBlock::new_zeroed());
-                                out_blk = seen_free.get_mut(&bkey);
-                            }
-                            if let Some(ref mut dst) = out_blk {
-                                dst.words[w] |= res;
-                                dst.non_zero_z |= 1u16 << sz;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-        1 => erode_pass_radius1_local(free_grid, hit_grid, seen_free),
+        0 => free_grid.for_each_block(|bx, by, bz, free_blk| {
+            or_free_minus_hit_block(
+                pack_block_key(bx, by, bz),
+                free_blk,
+                hit_grid.get_block(bx, by, bz),
+                seen_free,
+            );
+        }),
+        1 => free_grid.for_each_block(|bx, by, bz, free_blk| {
+            erode_block_with_lookup(
+                bx,
+                by,
+                bz,
+                free_blk,
+                hit_grid.get_block(bx, by, bz),
+                |x, y, z| free_grid.get_block(x, y, z),
+                seen_free,
+            );
+        }),
         r => {
-            let mut free_map = fast_map_with_capacity(free_grid.dirty_slots.len() + free_grid.far.len());
+            let mut free_map =
+                fast_map_with_capacity(free_grid.dirty_slots.len() + free_grid.far.len());
             free_grid.merge_into(&mut free_map);
-            let mut hit_map = fast_map_with_capacity(hit_grid.dirty_slots.len() + hit_grid.far.len());
+            let mut hit_map =
+                fast_map_with_capacity(hit_grid.dirty_slots.len() + hit_grid.far.len());
             hit_grid.merge_into(&mut hit_map);
             accumulate_eroded_map(r, &free_map, &hit_map, seen_free);
         }
@@ -993,31 +1031,7 @@ fn accumulate_eroded_map(
     match inflate_unknown {
         0 => {
             for (&bkey, free_blk) in free_grids.iter() {
-                let hit_blk = hit_grids.get(&bkey);
-                let mut out_blk = seen_free.get_mut(&bkey);
-                let mut nz = free_blk.non_zero_z;
-                while nz != 0 {
-                    let sz = nz.trailing_zeros() as usize;
-                    nz &= nz - 1;
-                    let base = sz << 4;
-                    for sy in 0usize..16 {
-                        let w = base | sy;
-                        let res = match hit_blk {
-                            Some(hb) => free_blk.words[w] & !hb.words[w],
-                            None => free_blk.words[w],
-                        };
-                        if res != 0 {
-                            if out_blk.is_none() {
-                                seen_free.insert(bkey, WideBlock::new_zeroed());
-                                out_blk = seen_free.get_mut(&bkey);
-                            }
-                            if let Some(ref mut dst) = out_blk {
-                                dst.words[w] |= res;
-                                dst.non_zero_z |= 1u16 << sz;
-                            }
-                        }
-                    }
-                }
+                or_free_minus_hit_block(bkey, free_blk, hit_grids.get(&bkey), seen_free);
             }
         }
         1 => erode_pass_radius1_map(free_grids, Some(hit_grids), seen_free),
@@ -1584,16 +1598,75 @@ fn cast_miss_ray_local(
     let has_x = ray.step[0] != 0;
     let sx_pos = ray.step[0] > 0;
 
-    if ray_passthrough_hits {
-        'pass: loop {
-            let slot = misses.slot_unchecked(kx >> 6, ky >> 4, kz >> 4);
-            let blk = misses.get_or_insert_by_slot(slot);
-            let mut nz = blk.non_zero_z;
-            let mut w = (((kz & 15) << 4) | (ky & 15)) as usize;
-            let mut bit = 1u64 << (kx & 63);
-            let mut acc = bit;
-            nz |= 1u16 << (kz & 15);
-            let mut t_yz = if tmy <= tmz { tmy } else { tmz };
+    'ray: loop {
+        let slot = misses.slot_unchecked(kx >> 6, ky >> 4, kz >> 4);
+        let hit_blk = (!ray_passthrough_hits)
+            .then(|| hits.get_block_by_slot(slot))
+            .flatten();
+        let blk = misses.get_or_insert_by_slot(slot);
+        let mut nz = blk.non_zero_z;
+        let mut w = (((kz & 15) << 4) | (ky & 15)) as usize;
+        let mut bit = 1u64 << (kx & 63);
+        let mut acc = bit;
+        nz |= 1u16 << (kz & 15);
+        let mut t_yz = if tmy <= tmz { tmy } else { tmz };
+        if let Some(hb) = hit_blk {
+            let mut hw = hb.words[w];
+            while steps > 0 {
+                if has_x && tmx <= t_yz {
+                    while steps > 0 && tmx <= t_yz {
+                        if (hw & bit) != 0 {
+                            blk.words[w] |= acc;
+                            blk.non_zero_z = nz;
+                            break 'ray;
+                        }
+                        steps -= 1;
+                        tmx += tdx;
+                        kx = kx.wrapping_add(sx);
+                        bit = if sx_pos { bit << 1 } else { bit >> 1 };
+                        if bit == 0 {
+                            blk.words[w] |= acc;
+                            blk.non_zero_z = nz;
+                            continue 'ray;
+                        }
+                        acc |= bit;
+                    }
+                    if steps == 0 {
+                        break;
+                    }
+                }
+                if (hw & bit) != 0 {
+                    blk.words[w] |= acc;
+                    blk.non_zero_z = nz;
+                    break 'ray;
+                }
+                blk.words[w] |= acc;
+                steps -= 1;
+                if tmy <= tmz {
+                    let py = ky;
+                    ky = py.wrapping_add(sy);
+                    tmy += tdy;
+                    if ((py ^ ky) & !15u32) != 0 {
+                        blk.non_zero_z = nz;
+                        continue 'ray;
+                    }
+                    w = (((kz & 15) << 4) | (ky & 15)) as usize;
+                } else {
+                    let pz = kz;
+                    kz = pz.wrapping_add(sz);
+                    tmz += tdz;
+                    if ((pz ^ kz) & !15u32) != 0 {
+                        blk.non_zero_z = nz;
+                        continue 'ray;
+                    }
+                    w = (((kz & 15) << 4) | (ky & 15)) as usize;
+                    nz |= 1u16 << (kz & 15);
+                }
+                acc = bit;
+                hw = hb.words[w];
+                t_yz = if tmy <= tmz { tmy } else { tmz };
+            }
+        } else {
             while steps > 0 {
                 if has_x && tmx <= t_yz {
                     while steps > 0 && tmx <= t_yz {
@@ -1604,7 +1677,7 @@ fn cast_miss_ray_local(
                         if bit == 0 {
                             blk.words[w] |= acc;
                             blk.non_zero_z = nz;
-                            continue 'pass;
+                            continue 'ray;
                         }
                         acc |= bit;
                     }
@@ -1620,7 +1693,7 @@ fn cast_miss_ray_local(
                     tmy += tdy;
                     if ((py ^ ky) & !15u32) != 0 {
                         blk.non_zero_z = nz;
-                        continue 'pass;
+                        continue 'ray;
                     }
                     w = (((kz & 15) << 4) | (ky & 15)) as usize;
                 } else {
@@ -1629,7 +1702,7 @@ fn cast_miss_ray_local(
                     tmz += tdz;
                     if ((pz ^ kz) & !15u32) != 0 {
                         blk.non_zero_z = nz;
-                        continue 'pass;
+                        continue 'ray;
                     }
                     w = (((kz & 15) << 4) | (ky & 15)) as usize;
                     nz |= 1u16 << (kz & 15);
@@ -1637,126 +1710,10 @@ fn cast_miss_ray_local(
                 acc = bit;
                 t_yz = if tmy <= tmz { tmy } else { tmz };
             }
-            blk.words[w] |= acc;
-            blk.non_zero_z = nz;
-            break;
         }
-    } else {
-        'ray: loop {
-            let slot = misses.slot_unchecked(kx >> 6, ky >> 4, kz >> 4);
-            let hit_blk = hits.get_block_by_slot(slot);
-            let blk = misses.get_or_insert_by_slot(slot);
-            let mut nz = blk.non_zero_z;
-            let mut w = (((kz & 15) << 4) | (ky & 15)) as usize;
-            let mut bit = 1u64 << (kx & 63);
-            let mut acc = bit;
-            nz |= 1u16 << (kz & 15);
-            let mut t_yz = if tmy <= tmz { tmy } else { tmz };
-            if let Some(hb) = hit_blk {
-                let mut hw = hb.words[w];
-                while steps > 0 {
-                    if has_x && tmx <= t_yz {
-                        while steps > 0 && tmx <= t_yz {
-                            if (hw & bit) != 0 {
-                                blk.words[w] |= acc;
-                                blk.non_zero_z = nz;
-                                break 'ray;
-                            }
-                            steps -= 1;
-                            tmx += tdx;
-                            kx = kx.wrapping_add(sx);
-                            bit = if sx_pos { bit << 1 } else { bit >> 1 };
-                            if bit == 0 {
-                                blk.words[w] |= acc;
-                                blk.non_zero_z = nz;
-                                continue 'ray;
-                            }
-                            acc |= bit;
-                        }
-                        if steps == 0 {
-                            break;
-                        }
-                    }
-                    if (hw & bit) != 0 {
-                        blk.words[w] |= acc;
-                        blk.non_zero_z = nz;
-                        break 'ray;
-                    }
-                    blk.words[w] |= acc;
-                    steps -= 1;
-                    if tmy <= tmz {
-                        let py = ky;
-                        ky = py.wrapping_add(sy);
-                        tmy += tdy;
-                        if ((py ^ ky) & !15u32) != 0 {
-                            blk.non_zero_z = nz;
-                            continue 'ray;
-                        }
-                        w = (((kz & 15) << 4) | (ky & 15)) as usize;
-                    } else {
-                        let pz = kz;
-                        kz = pz.wrapping_add(sz);
-                        tmz += tdz;
-                        if ((pz ^ kz) & !15u32) != 0 {
-                            blk.non_zero_z = nz;
-                            continue 'ray;
-                        }
-                        w = (((kz & 15) << 4) | (ky & 15)) as usize;
-                        nz |= 1u16 << (kz & 15);
-                    }
-                    acc = bit;
-                    hw = hb.words[w];
-                    t_yz = if tmy <= tmz { tmy } else { tmz };
-                }
-            } else {
-                while steps > 0 {
-                    if has_x && tmx <= t_yz {
-                        while steps > 0 && tmx <= t_yz {
-                            steps -= 1;
-                            tmx += tdx;
-                            kx = kx.wrapping_add(sx);
-                            bit = if sx_pos { bit << 1 } else { bit >> 1 };
-                            if bit == 0 {
-                                blk.words[w] |= acc;
-                                blk.non_zero_z = nz;
-                                continue 'ray;
-                            }
-                            acc |= bit;
-                        }
-                        if steps == 0 {
-                            break;
-                        }
-                    }
-                    blk.words[w] |= acc;
-                    steps -= 1;
-                    if tmy <= tmz {
-                        let py = ky;
-                        ky = py.wrapping_add(sy);
-                        tmy += tdy;
-                        if ((py ^ ky) & !15u32) != 0 {
-                            blk.non_zero_z = nz;
-                            continue 'ray;
-                        }
-                        w = (((kz & 15) << 4) | (ky & 15)) as usize;
-                    } else {
-                        let pz = kz;
-                        kz = pz.wrapping_add(sz);
-                        tmz += tdz;
-                        if ((pz ^ kz) & !15u32) != 0 {
-                            blk.non_zero_z = nz;
-                            continue 'ray;
-                        }
-                        w = (((kz & 15) << 4) | (ky & 15)) as usize;
-                        nz |= 1u16 << (kz & 15);
-                    }
-                    acc = bit;
-                    t_yz = if tmy <= tmz { tmy } else { tmz };
-                }
-            }
-            blk.words[w] |= acc;
-            blk.non_zero_z = nz;
-            break;
-        }
+        blk.words[w] |= acc;
+        blk.non_zero_z = nz;
+        break;
     }
 
     if compensate_inflate_unknown > 0 {
@@ -1801,34 +1758,13 @@ fn cast_miss_ray(
     if ray.distance <= 0.0_f32 || !ray.distance.is_finite() {
         return;
     }
-    let distance = ray.distance.min(max_distance);
     let step = ray.step;
     if step[0] == 0 && step[1] == 0 && step[2] == 0 {
         return;
     }
-
-    let (mut tmx, tdx, s0) = if step[0] != 0 {
-        let tm = (voxel_border[0] + (step[0] as f32) * half) * ray.inv_dir[0];
-        let sc = fast_ceil_f32((distance - tm) * ray.abs_dir_inv_grid[0]);
-        (tm, ray.t_delta[0], sc)
-    } else {
-        (f32::MAX, f32::MAX, 0.0_f32)
-    };
-    let (mut tmy, tdy, s1) = if step[1] != 0 {
-        let tm = (voxel_border[1] + (step[1] as f32) * half) * ray.inv_dir[1];
-        let sc = fast_ceil_f32((distance - tm) * ray.abs_dir_inv_grid[1]);
-        (tm, ray.t_delta[1], sc)
-    } else {
-        (f32::MAX, f32::MAX, 0.0_f32)
-    };
-    let (mut tmz, tdz, s2) = if step[2] != 0 {
-        let tm = (voxel_border[2] + (step[2] as f32) * half) * ray.inv_dir[2];
-        let sc = fast_ceil_f32((distance - tm) * ray.abs_dir_inv_grid[2]);
-        (tm, ray.t_delta[2], sc)
-    } else {
-        (f32::MAX, f32::MAX, 0.0_f32)
-    };
-    let mut steps = (s0 + s1 + s2).max(0.0_f32) as usize;
+    let (t_init, td, mut steps) = init_miss_dda(ray, voxel_border, half, max_distance);
+    let (mut tmx, mut tmy, mut tmz) = (t_init[0], t_init[1], t_init[2]);
+    let (tdx, tdy, tdz) = (td[0], td[1], td[2]);
     let (mut kx, mut ky, mut kz) = (k[0], k[1], k[2]);
     let (sx, sy, sz) = (
         step[0] as i32 as u32,
@@ -1836,13 +1772,48 @@ fn cast_miss_ray(
         step[2] as i32 as u32,
     );
 
-    if ray_passthrough_hits {
-        'pass: loop {
-            let blk = misses.get_or_insert_block(kx >> 6, ky >> 4, kz >> 4);
-            let mut nz = blk.non_zero_z;
-            let (w0, b0) = WideBlock::word_and_bit(kx, ky, kz);
-            blk.words[w0] |= 1u64 << b0;
-            nz |= 1u16 << (kz & 15);
+    'ray: loop {
+        let (bx, by, bz) = (kx >> 6, ky >> 4, kz >> 4);
+        let hit_blk = (!ray_passthrough_hits)
+            .then(|| hits.get_block(bx, by, bz))
+            .flatten();
+        let blk = misses.get_or_insert_block(bx, by, bz);
+        let mut nz = blk.non_zero_z;
+        let (mut w, mut b) = WideBlock::word_and_bit(kx, ky, kz);
+        let mut bit = 1u64 << b;
+        blk.words[w] |= bit;
+        nz |= 1u16 << (kz & 15);
+        if let Some(hb) = hit_blk {
+            while steps > 0 {
+                if (hb.words[w] & bit) != 0 {
+                    blk.non_zero_z = nz;
+                    break 'ray;
+                }
+                steps -= 1;
+                let cx = tmx <= tmy && tmx <= tmz;
+                let cy = !cx && (tmy <= tmz);
+                let cz = !(cx | cy);
+                let px = kx;
+                let py = ky;
+                let pz = kz;
+                kx = px.wrapping_add(0u32.wrapping_sub(u32::from(cx)) & sx);
+                ky = py.wrapping_add(0u32.wrapping_sub(u32::from(cy)) & sy);
+                kz = pz.wrapping_add(0u32.wrapping_sub(u32::from(cz)) & sz);
+                tmx += if cx { tdx } else { 0.0 };
+                tmy += if cy { tdy } else { 0.0 };
+                tmz += if cz { tdz } else { 0.0 };
+                if (((px ^ kx) & !63u32) | (((py ^ ky) | (pz ^ kz)) & !15u32)) != 0 {
+                    blk.non_zero_z = nz;
+                    continue 'ray;
+                }
+                let nb = WideBlock::word_and_bit(kx, ky, kz);
+                w = nb.0;
+                b = nb.1;
+                bit = 1u64 << b;
+                blk.words[w] |= bit;
+                nz |= 1u16 << (kz & 15);
+            }
+        } else {
             while steps > 0 {
                 steps -= 1;
                 let cx = tmx <= tmy && tmx <= tmz;
@@ -1859,82 +1830,15 @@ fn cast_miss_ray(
                 tmz += if cz { tdz } else { 0.0 };
                 if (((px ^ kx) & !63u32) | (((py ^ ky) | (pz ^ kz)) & !15u32)) != 0 {
                     blk.non_zero_z = nz;
-                    continue 'pass;
+                    continue 'ray;
                 }
-                let (w, b) = WideBlock::word_and_bit(kx, ky, kz);
-                blk.words[w] |= 1u64 << b;
+                let (nw, nb) = WideBlock::word_and_bit(kx, ky, kz);
+                blk.words[nw] |= 1u64 << nb;
                 nz |= 1u16 << (kz & 15);
             }
-            blk.non_zero_z = nz;
-            break;
         }
-    } else {
-        'ray: loop {
-            let (bx, by, bz) = (kx >> 6, ky >> 4, kz >> 4);
-            let hit_blk = hits.get_block(bx, by, bz);
-            let blk = misses.get_or_insert_block(bx, by, bz);
-            let mut nz = blk.non_zero_z;
-            let (mut w, mut b) = WideBlock::word_and_bit(kx, ky, kz);
-            let mut bit = 1u64 << b;
-            blk.words[w] |= bit;
-            nz |= 1u16 << (kz & 15);
-            if let Some(hb) = hit_blk {
-                while steps > 0 {
-                    if (hb.words[w] & bit) != 0 {
-                        blk.non_zero_z = nz;
-                        break 'ray;
-                    }
-                    steps -= 1;
-                    let cx = tmx <= tmy && tmx <= tmz;
-                    let cy = !cx && (tmy <= tmz);
-                    let cz = !(cx | cy);
-                    let px = kx;
-                    let py = ky;
-                    let pz = kz;
-                    kx = px.wrapping_add(0u32.wrapping_sub(u32::from(cx)) & sx);
-                    ky = py.wrapping_add(0u32.wrapping_sub(u32::from(cy)) & sy);
-                    kz = pz.wrapping_add(0u32.wrapping_sub(u32::from(cz)) & sz);
-                    tmx += if cx { tdx } else { 0.0 };
-                    tmy += if cy { tdy } else { 0.0 };
-                    tmz += if cz { tdz } else { 0.0 };
-                    if (((px ^ kx) & !63u32) | (((py ^ ky) | (pz ^ kz)) & !15u32)) != 0 {
-                        blk.non_zero_z = nz;
-                        continue 'ray;
-                    }
-                    let nb = WideBlock::word_and_bit(kx, ky, kz);
-                    w = nb.0;
-                    b = nb.1;
-                    bit = 1u64 << b;
-                    blk.words[w] |= bit;
-                    nz |= 1u16 << (kz & 15);
-                }
-            } else {
-                while steps > 0 {
-                    steps -= 1;
-                    let cx = tmx <= tmy && tmx <= tmz;
-                    let cy = !cx && (tmy <= tmz);
-                    let cz = !(cx | cy);
-                    let px = kx;
-                    let py = ky;
-                    let pz = kz;
-                    kx = px.wrapping_add(0u32.wrapping_sub(u32::from(cx)) & sx);
-                    ky = py.wrapping_add(0u32.wrapping_sub(u32::from(cy)) & sy);
-                    kz = pz.wrapping_add(0u32.wrapping_sub(u32::from(cz)) & sz);
-                    tmx += if cx { tdx } else { 0.0 };
-                    tmy += if cy { tdy } else { 0.0 };
-                    tmz += if cz { tdz } else { 0.0 };
-                    if (((px ^ kx) & !63u32) | (((py ^ ky) | (pz ^ kz)) & !15u32)) != 0 {
-                        blk.non_zero_z = nz;
-                        continue 'ray;
-                    }
-                    let (nw, nb) = WideBlock::word_and_bit(kx, ky, kz);
-                    blk.words[nw] |= 1u64 << nb;
-                    nz |= 1u16 << (kz & 15);
-                }
-            }
-            blk.non_zero_z = nz;
-            break;
-        }
+        blk.non_zero_z = nz;
+        break;
     }
 
     if compensate_inflate_unknown > 0 {
@@ -2112,8 +2016,15 @@ impl ScanScratch {
         let half = (cfg.resolution_m as f32) * 0.5_f32;
 
         // Pass 1: Inflate hits along `[goal - dir * inflate_hits_dist, goal]`.
+        let max_hit_dist = if cfg.max_distance < f32::MAX {
+            cfg.max_distance
+                + cfg.inflate_hits_dist_m
+                + (cfg.inflate_unknown as f32 + 2.0) * (cfg.resolution_m as f32)
+        } else {
+            f32::MAX
+        };
         for ray in &self.goal_rays {
-            if cfg.min_range_m > ray.distance {
+            if cfg.min_range_m > ray.distance || ray.distance > max_hit_dist {
                 continue;
             }
             let hit_origin = [
@@ -2275,16 +2186,6 @@ impl ValidatedConfig {
             num_threads: resolve_thread_count(cfg.num_threads as usize),
         })
     }
-
-    fn matches_cache(&self, other: &ValidatedConfig) -> bool {
-        self.resolution_m == other.resolution_m
-            && self.max_distance == other.max_distance
-            && self.min_range_m == other.min_range_m
-            && self.inflate_hits_dist_m == other.inflate_hits_dist_m
-            && self.inflate_unknown == other.inflate_unknown
-            && self.compensate_inflate_unknown == other.compensate_inflate_unknown
-            && self.ray_passthrough_hits == other.ray_passthrough_hits
-    }
 }
 
 fn resolve_thread_count(requested: usize) -> usize {
@@ -2295,1018 +2196,6 @@ fn resolve_thread_count(requested: usize) -> usize {
         .map(|n| n.get())
         .unwrap_or(4);
     avail.clamp(2, 12)
-}
-
-// ============================================================================
-// Verified Sparse Seen-Free Cache (`dufo_cache.bin`, magic `LTDUFO03`)
-// ============================================================================
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DufoPatchSpan {
-    pub len: u32,
-    pub first_world: [f32; 3],
-    pub last_world: [f32; 3],
-}
-
-#[derive(Clone)]
-pub struct DufoGridSnapshot {
-    cfg: ValidatedConfig,
-    seen_free: FastHashMap<u64, WideBlock>,
-}
-
-#[inline(always)]
-fn mix64(mut x: u64) -> u64 {
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
-/// Computes a format-stable digest over ordered `(patch_name, pose)` entries
-/// quantized to 1e-6 (immune to ASCII float formatting, sensitive to >= 1 um/urad).
-pub fn compute_poses_digest(poses: &[(&str, LtMapDufoPose)]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    let feed = |state: &mut u64, v: u64| {
-        *state = mix64(*state ^ v);
-    };
-    let feed_f64 = |state: &mut u64, v: f64| {
-        if v.is_finite() {
-            feed(state, (v * 1e6).round() as i64 as u64);
-        } else {
-            feed(state, u64::MAX);
-            feed(state, v.to_bits());
-        }
-    };
-    feed(&mut h, poses.len() as u64);
-    for &(name, p) in poses {
-        feed(&mut h, name.len() as u64);
-        for chunk in name.as_bytes().chunks(8) {
-            let mut buf = [0u8; 8];
-            buf[..chunk.len()].copy_from_slice(chunk);
-            feed(&mut h, u64::from_le_bytes(buf));
-        }
-        feed_f64(&mut h, p.tx);
-        feed_f64(&mut h, p.ty);
-        feed_f64(&mut h, p.tz);
-        feed_f64(&mut h, p.qw);
-        feed_f64(&mut h, p.qx);
-        feed_f64(&mut h, p.qy);
-        feed_f64(&mut h, p.qz);
-    }
-    h
-}
-
-/// Computes a fast digest over `len` and up to 64 evenly strided XYZ samples.
-pub fn compute_sample_digest_fn<F: Fn(usize) -> [f32; 3]>(len: usize, get: F) -> u64 {
-    let mut h = mix64(0xcbf2_9ce4_8422_2325_u64 ^ (len as u64));
-    if len == 0 {
-        return h;
-    }
-    let samples = len.min(64);
-    for k in 0..samples {
-        let idx = (k * len) / samples;
-        let p = get(idx);
-        let packed = (p[0].to_bits() as u64) | ((p[1].to_bits() as u64) << 32);
-        h = mix64(h ^ packed);
-        h = mix64(h ^ (p[2].to_bits() as u64));
-    }
-    h
-}
-
-pub fn compute_sample_digest(points: &[LtMapDufoPointXyzi]) -> u64 {
-    compute_sample_digest_fn(points.len(), |i| [points[i].x, points[i].y, points[i].z])
-}
-
-/// Reusable block-cached cursor over a `DufoGridSnapshot` for fast sequential point queries.
-pub struct DufoGridCursor<'a> {
-    seen_free: &'a FastHashMap<u64, WideBlock>,
-    inv_res: f64,
-    cached_bkey: u64,
-    cached_blk: Option<&'a WideBlock>,
-}
-
-impl<'a> DufoGridCursor<'a> {
-    #[inline(always)]
-    pub fn eval(&mut self, x: f32, y: f32, z: f32) -> bool {
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-            return false;
-        }
-        let half = DUFO_HALF_MAX_VALUE as f64;
-        let qx = (x as f64) * self.inv_res;
-        let qy = (y as f64) * self.inv_res;
-        let qz = (z as f64) * self.inv_res;
-        if !(qx >= -half && qx < half && qy >= -half && qy < half && qz >= -half && qz < half) {
-            return false;
-        }
-        let kx = (fast_floor_i64(qx) + DUFO_HALF_MAX_VALUE as i64) as u32;
-        let ky = (fast_floor_i64(qy) + DUFO_HALF_MAX_VALUE as i64) as u32;
-        let kz = (fast_floor_i64(qz) + DUFO_HALF_MAX_VALUE as i64) as u32;
-        let bkey = pack_block_key(kx >> 6, ky >> 4, kz >> 4);
-        if bkey != self.cached_bkey {
-            self.cached_bkey = bkey;
-            self.cached_blk = self.seen_free.get(&bkey);
-        }
-        self.cached_blk.is_some_and(|blk| blk.test(kx, ky, kz))
-    }
-}
-
-impl DufoGridSnapshot {
-    pub fn block_count(&self) -> usize {
-        self.seen_free.len()
-    }
-
-    #[inline(always)]
-    pub fn cursor(&self) -> DufoGridCursor<'_> {
-        DufoGridCursor {
-            seen_free: &self.seen_free,
-            inv_res: 1.0_f64 / self.cfg.resolution_m,
-            cached_bkey: u64::MAX,
-            cached_blk: None,
-        }
-    }
-
-    #[inline(always)]
-    pub fn eval_point_free(&self, x: f32, y: f32, z: f32) -> bool {
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-            return false;
-        }
-        let inv_res = 1.0_f64 / self.cfg.resolution_m;
-        let half = DUFO_HALF_MAX_VALUE as f64;
-        let qx = (x as f64) * inv_res;
-        let qy = (y as f64) * inv_res;
-        let qz = (z as f64) * inv_res;
-        if !(qx >= -half && qx < half && qy >= -half && qy < half && qz >= -half && qz < half) {
-            return false;
-        }
-        let kx = (fast_floor_i64(qx) + DUFO_HALF_MAX_VALUE as i64) as u32;
-        let ky = (fast_floor_i64(qy) + DUFO_HALF_MAX_VALUE as i64) as u32;
-        let kz = (fast_floor_i64(qz) + DUFO_HALF_MAX_VALUE as i64) as u32;
-        self.seen_free
-            .get(&pack_block_key(kx >> 6, ky >> 4, kz >> 4))
-            .is_some_and(|blk| blk.test(kx, ky, kz))
-    }
-
-    pub fn write_mask_cache(
-        &self,
-        path: &Path,
-        sensor_origin: [f32; 3],
-        poses_digest: u64,
-        spans: &[DufoPatchSpan],
-        sample_digest: u64,
-        mask_bytes: &[u8],
-    ) -> MapResult<()> {
-        self.write_mask_cache_full(
-            path,
-            sensor_origin,
-            poses_digest,
-            spans,
-            sample_digest,
-            mask_bytes,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn write_mask_cache_full(
-        &self,
-        path: &Path,
-        sensor_origin: [f32; 3],
-        poses_digest: u64,
-        spans: &[DufoPatchSpan],
-        sample_digest: u64,
-        mask_bytes: &[u8],
-        under_floor: Option<(&UnderFloorStats, &[u32])>,
-    ) -> MapResult<()> {
-        let total_points: u64 = spans.iter().map(|s| s.len as u64).sum();
-        let expected_bytes = ((total_points as usize) + 7) / 8;
-        if mask_bytes.len() != expected_bytes {
-            return Err(MapError::invalid_arg(
-                "dufo mask cache byte length does not match total_points",
-            ));
-        }
-        let file = File::create(path)
-            .map_err(|e| MapError::io(format!("failed to create dufo cache: {e}")))?;
-        let mut w = BufWriter::with_capacity(256 * 1024, file);
-        let io_err = |e: std::io::Error| MapError::io(format!("failed to write dufo cache: {e}"));
-
-        w.write_all(DUFO_CACHE_MAGIC).map_err(io_err)?;
-        w.write_all(&self.cfg.resolution_m.to_le_bytes()).map_err(io_err)?;
-        w.write_all(&self.cfg.max_distance.to_le_bytes()).map_err(io_err)?;
-        w.write_all(&self.cfg.min_range_m.to_le_bytes()).map_err(io_err)?;
-        w.write_all(&self.cfg.inflate_hits_dist_m.to_le_bytes()).map_err(io_err)?;
-        w.write_all(&self.cfg.inflate_unknown.to_le_bytes()).map_err(io_err)?;
-        w.write_all(&self.cfg.compensate_inflate_unknown.to_le_bytes()).map_err(io_err)?;
-        w.write_all(&[
-            u8::from(self.cfg.ray_passthrough_hits),
-            u8::from(under_floor.is_some()),
-            0,
-            0,
-        ])
-        .map_err(io_err)?;
-        for &c in &sensor_origin {
-            w.write_all(&c.to_le_bytes()).map_err(io_err)?;
-        }
-        w.write_all(&(spans.len() as u64).to_le_bytes()).map_err(io_err)?;
-        w.write_all(&total_points.to_le_bytes()).map_err(io_err)?;
-        w.write_all(&poses_digest.to_le_bytes()).map_err(io_err)?;
-        w.write_all(&sample_digest.to_le_bytes()).map_err(io_err)?;
-        if let Some((uf, uf_indices)) = under_floor {
-            let reason_bytes = uf.skip_reason.as_bytes();
-            let reason_len = reason_bytes.len().min(u16::MAX as usize);
-            w.write_all(&[u8::from(uf.evaluated)]).map_err(io_err)?;
-            w.write_all(&(reason_len as u16).to_le_bytes()).map_err(io_err)?;
-            w.write_all(&reason_bytes[..reason_len]).map_err(io_err)?;
-            w.write_all(&(uf.frames as u64).to_le_bytes()).map_err(io_err)?;
-            w.write_all(&(uf.floor_frames as u64).to_le_bytes()).map_err(io_err)?;
-            w.write_all(&uf.sensor_height_m.to_le_bytes()).map_err(io_err)?;
-            w.write_all(&uf.candidates.to_le_bytes()).map_err(io_err)?;
-            w.write_all(&uf.removed.to_le_bytes()).map_err(io_err)?;
-            w.write_all(&(uf_indices.len() as u64).to_le_bytes()).map_err(io_err)?;
-            let mut idx_buf = Vec::with_capacity(uf_indices.len().min(4096) * 4);
-            for chunk in uf_indices.chunks(4096) {
-                idx_buf.clear();
-                for &idx in chunk {
-                    idx_buf.extend_from_slice(&idx.to_le_bytes());
-                }
-                w.write_all(&idx_buf).map_err(io_err)?;
-            }
-        }
-        for s in spans {
-            w.write_all(&s.len.to_le_bytes()).map_err(io_err)?;
-            for &c in &s.first_world {
-                w.write_all(&c.to_le_bytes()).map_err(io_err)?;
-            }
-            for &c in &s.last_world {
-                w.write_all(&c.to_le_bytes()).map_err(io_err)?;
-            }
-        }
-        w.write_all(mask_bytes).map_err(io_err)?;
-        w.write_all(DUFO_CACHE_END_MAGIC).map_err(io_err)?;
-        w.flush().map_err(io_err)?;
-        Ok(())
-    }
-
-    pub fn eval_and_write_cache(
-        &self,
-        path: &Path,
-        sensor_origin: [f32; 3],
-        poses_digest: u64,
-        spans: &[DufoPatchSpan],
-        world_points: &[LtMapDufoPointXyzi],
-        num_threads: usize,
-    ) -> MapResult<()> {
-        let mut mask = vec![0u8; world_points.len()];
-        fill_remove_mask_from_grid(
-            &self.seen_free,
-            self.cfg.resolution_m,
-            resolve_thread_count(num_threads),
-            world_points,
-            &mut mask,
-        );
-        let mask_bytes = pack_mask_bits(&mask);
-        let sample_digest = compute_sample_digest(world_points);
-        self.write_mask_cache_full(
-            path,
-            sensor_origin,
-            poses_digest,
-            spans,
-            sample_digest,
-            &mask_bytes,
-            None,
-        )
-    }
-
-    /// Evaluates both DUFOMap seen-free and `under_floor` masks and writes `LTDUFO03` cache.
-    #[allow(clippy::too_many_arguments)]
-    pub fn eval_and_write_cache_with_poses(
-        &self,
-        path: &Path,
-        sensor_origin: [f32; 3],
-        poses: &[LtMapDufoPose],
-        poses_digest: u64,
-        spans: &[DufoPatchSpan],
-        world_points: &[LtMapDufoPointXyzi],
-        num_threads: usize,
-    ) -> MapResult<()> {
-        let threads = resolve_thread_count(num_threads);
-        let mut mask = vec![0u8; world_points.len()];
-        fill_remove_mask_from_grid(
-            &self.seen_free,
-            self.cfg.resolution_m,
-            threads,
-            world_points,
-            &mut mask,
-        );
-        let dufo_bits = pack_mask_bits(&mask);
-        let mut frame_spans = Vec::with_capacity(spans.len());
-        let mut cursor = 0usize;
-        for s in spans {
-            let end = cursor.saturating_add(s.len as usize);
-            frame_spans.push((cursor, end));
-            cursor = end;
-        }
-        let uf_stats = mark_under_floor_threads(
-            poses,
-            sensor_origin,
-            &frame_spans,
-            world_points,
-            &mut mask,
-            threads,
-        );
-        let mut uf_indices = Vec::new();
-        for (i, &m) in mask.iter().enumerate() {
-            if m != 0 && (dufo_bits[i >> 3] & (1u8 << (i & 7))) == 0 {
-                if let Ok(idx) = u32::try_from(i) {
-                    uf_indices.push(idx);
-                } else {
-                    return Err(MapError::overflow("point index exceeds u32 cache limit"));
-                }
-            }
-        }
-        let sample_digest = compute_sample_digest(world_points);
-        self.write_mask_cache_full(
-            path,
-            sensor_origin,
-            poses_digest,
-            spans,
-            sample_digest,
-            &dufo_bits,
-            Some((&uf_stats, &uf_indices)),
-        )
-    }
-}
-
-pub fn pack_mask_bits(mask: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; (mask.len() + 7) / 8];
-    let pack_chunk = |src: &[u8], dst: &mut [u8]| {
-        for (byte_idx, chunk) in src.chunks(8).enumerate() {
-            let mut b = 0u8;
-            for (bit, &v) in chunk.iter().enumerate() {
-                if v != 0 {
-                    b |= 1u8 << bit;
-                }
-            }
-            dst[byte_idx] = b;
-        }
-    };
-    if mask.len() < 262_144 {
-        pack_chunk(mask, &mut out);
-    } else {
-        let threads = resolve_thread_count(0).min(6).max(1);
-        let chunk_bytes = out.len().div_ceil(threads).max(1);
-        let chunk_pts = chunk_bytes * 8;
-        std::thread::scope(|scope| {
-            for (src, dst) in mask.chunks(chunk_pts).zip(out.chunks_mut(chunk_bytes)) {
-                scope.spawn(move || pack_chunk(src, dst));
-            }
-        });
-    }
-    out
-}
-
-fn unpack_mask_bits(packed: &[u8], total_points: usize, num_threads: usize) -> Vec<u8> {
-    let mut mask = vec![0u8; total_points];
-    let unpack_chunk = |bytes: &[u8], dst: &mut [u8]| {
-        for (bi, &byte) in bytes.iter().enumerate() {
-            if byte == 0 {
-                continue;
-            }
-            let base = bi * 8;
-            let rem = (dst.len() - base).min(8);
-            for bit in 0..rem {
-                if (byte & (1u8 << bit)) != 0 {
-                    dst[base + bit] = 1;
-                }
-            }
-        }
-    };
-    if num_threads <= 1 || total_points < 262_144 {
-        unpack_chunk(packed, &mut mask);
-    } else {
-        let chunk_bytes = packed.len().div_ceil(num_threads).max(1);
-        let chunk_pts = chunk_bytes * 8;
-        std::thread::scope(|scope| {
-            for (src, dst) in packed.chunks(chunk_bytes).zip(mask.chunks_mut(chunk_pts)) {
-                scope.spawn(move || unpack_chunk(src, dst));
-            }
-        });
-    }
-    mask
-}
-
-struct ParsedCacheV3 {
-    sample_digest: u64,
-    spans: Vec<(usize, usize, [f32; 3], [f32; 3])>,
-    packed_mask: Vec<u8>,
-    under_floor: UnderFloorStats,
-    has_under_floor: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_parse_cache_v3(
-    path: &Path,
-    expected_cfg: &ValidatedConfig,
-    expected_origin: [f32; 3],
-    expected_pose_count: usize,
-    expected_digest: u64,
-    expected_points: usize,
-    want_under_floor: bool,
-    require_under_floor: bool,
-) -> Option<ParsedCacheV3> {
-    let mut bytes = fs::read(path).ok()?;
-    let min_header = 8 + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 12 + 8 + 8 + 8 + 8 + 8;
-    if bytes.len() < min_header || &bytes[..8] != DUFO_CACHE_MAGIC {
-        return None;
-    }
-    let end_body = bytes.len() - 8;
-    if &bytes[end_body..] != DUFO_CACHE_END_MAGIC {
-        return None;
-    }
-    let body = &bytes[..end_body];
-    let mut off = 8usize;
-    let take_u8 = |off: &mut usize| -> Option<u8> {
-        let b = *body.get(*off)?;
-        *off += 1;
-        Some(b)
-    };
-    let take_u16 = |off: &mut usize| -> Option<u16> {
-        let s = body.get(*off..off.checked_add(2)?)?;
-        *off += 2;
-        Some(u16::from_le_bytes(s.try_into().ok()?))
-    };
-    let take_u32 = |off: &mut usize| -> Option<u32> {
-        let s = body.get(*off..off.checked_add(4)?)?;
-        *off += 4;
-        Some(u32::from_le_bytes(s.try_into().ok()?))
-    };
-    let take_u64 = |off: &mut usize| -> Option<u64> {
-        let s = body.get(*off..off.checked_add(8)?)?;
-        *off += 8;
-        Some(u64::from_le_bytes(s.try_into().ok()?))
-    };
-    let take_f32 = |off: &mut usize| -> Option<f32> { Some(f32::from_bits(take_u32(off)?)) };
-    let take_f64 = |off: &mut usize| -> Option<f64> { Some(f64::from_bits(take_u64(off)?)) };
-
-    let cfg = ValidatedConfig {
-        resolution_m: take_f64(&mut off)?,
-        max_distance: take_f32(&mut off)?,
-        min_range_m: take_f32(&mut off)?,
-        inflate_hits_dist_m: take_f32(&mut off)?,
-        inflate_unknown: take_u32(&mut off)?,
-        compensate_inflate_unknown: take_u32(&mut off)?,
-        ray_passthrough_hits: take_u8(&mut off)? != 0,
-        num_threads: expected_cfg.num_threads,
-    };
-    let has_under_floor = take_u8(&mut off)? != 0;
-    off = off.checked_add(2)?;
-    if !cfg.matches_cache(expected_cfg) {
-        return None;
-    }
-    let origin = [take_f32(&mut off)?, take_f32(&mut off)?, take_f32(&mut off)?];
-    if (origin[0] - expected_origin[0]).abs() > 1e-6
-        || (origin[1] - expected_origin[1]).abs() > 1e-6
-        || (origin[2] - expected_origin[2]).abs() > 1e-6
-    {
-        return None;
-    }
-    let pose_count = usize::try_from(take_u64(&mut off)?).ok()?;
-    let total_points = usize::try_from(take_u64(&mut off)?).ok()?;
-    let digest = take_u64(&mut off)?;
-    let sample_digest = take_u64(&mut off)?;
-    if pose_count != expected_pose_count || total_points != expected_points || digest != expected_digest {
-        return None;
-    }
-    if require_under_floor && !has_under_floor {
-        return None;
-    }
-
-    let mut under_floor = UnderFloorStats::default();
-    let mut uf_indices = Vec::new();
-    if has_under_floor {
-        let evaluated = take_u8(&mut off)? != 0;
-        let reason_len = take_u16(&mut off)? as usize;
-        let reason_slice = body.get(off..off.checked_add(reason_len)?)?;
-        off += reason_len;
-        let skip_reason = String::from_utf8(reason_slice.to_vec()).ok()?;
-        let frames = usize::try_from(take_u64(&mut off)?).ok()?;
-        let floor_frames = usize::try_from(take_u64(&mut off)?).ok()?;
-        let sensor_height_m = take_f64(&mut off)?;
-        let candidates = take_u64(&mut off)?;
-        let removed = take_u64(&mut off)?;
-        let uf_count = usize::try_from(take_u64(&mut off)?).ok()?;
-        let uf_bytes = uf_count.checked_mul(4)?;
-        let raw_uf = body.get(off..off.checked_add(uf_bytes)?)?;
-        off += uf_bytes;
-        if want_under_floor {
-            uf_indices.reserve(uf_count);
-            for c in raw_uf.chunks_exact(4) {
-                let idx = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize;
-                if idx >= total_points {
-                    return None;
-                }
-                uf_indices.push(idx);
-            }
-            under_floor = UnderFloorStats {
-                evaluated,
-                skip_reason,
-                frames,
-                floor_frames,
-                sensor_height_m,
-                candidates,
-                removed,
-            };
-        } else {
-            under_floor.skip_reason = "disabled".into();
-        }
-    } else if !want_under_floor {
-        under_floor.skip_reason = "disabled".into();
-    }
-
-    let mut spans = Vec::with_capacity(pose_count);
-    let mut pt_cursor = 0usize;
-    for _ in 0..pose_count {
-        let len = take_u32(&mut off)? as usize;
-        let fw = [take_f32(&mut off)?, take_f32(&mut off)?, take_f32(&mut off)?];
-        let lw = [take_f32(&mut off)?, take_f32(&mut off)?, take_f32(&mut off)?];
-        let end = pt_cursor.checked_add(len)?;
-        if end > total_points {
-            return None;
-        }
-        spans.push((pt_cursor, end, fw, lw));
-        pt_cursor = end;
-    }
-    if pt_cursor != total_points {
-        return None;
-    }
-
-    let expected_bytes = (total_points + 7) / 8;
-    if end_body.checked_sub(off)? != expected_bytes {
-        return None;
-    }
-    bytes.copy_within(off..end_body, 0);
-    bytes.truncate(expected_bytes);
-    let mut packed_mask = bytes;
-    if let Some(last) = packed_mask.last() {
-        let rem = total_points & 7;
-        if rem != 0 && (*last & !((1u8 << rem) - 1)) != 0 {
-            return None;
-        }
-    }
-    if want_under_floor {
-        for idx in uf_indices {
-            packed_mask[idx >> 3] |= 1u8 << (idx & 7);
-        }
-    }
-    Some(ParsedCacheV3 {
-        sample_digest,
-        spans,
-        packed_mask,
-        under_floor,
-        has_under_floor,
-    })
-}
-
-fn count_mask_bits(packed: &[u8]) -> u64 {
-    let mut total = 0u64;
-    let mut chunks = packed.chunks_exact(8);
-    for c in &mut chunks {
-        total += u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]).count_ones() as u64;
-    }
-    for &b in chunks.remainder() {
-        total += b.count_ones() as u64;
-    }
-    total
-}
-
-#[allow(clippy::too_many_arguments)]
-fn verify_binary_sample_digest(
-    file: &mut File,
-    payload_off: u64,
-    stride: usize,
-    x_off: usize,
-    y_off: usize,
-    z_off: usize,
-    count: usize,
-    expected_digest: u64,
-) -> MapResult<bool> {
-    let min_off = x_off.min(y_off).min(z_off);
-    let max_off = x_off.max(y_off).max(z_off);
-    let span = max_off - min_off + 4;
-    let mut buf = vec![0u8; span];
-    let mut h = mix64(0xcbf2_9ce4_8422_2325_u64 ^ (count as u64));
-    let samples = count.min(64);
-    for k in 0..samples {
-        let idx = (k * count) / samples;
-        let pos = payload_off + (idx as u64) * (stride as u64) + (min_off as u64);
-        file.seek(SeekFrom::Start(pos))
-            .map_err(|e| MapError::io(format!("failed to seek PCD sample: {e}")))?;
-        file.read_exact(&mut buf)
-            .map_err(|_| MapError::format("truncated PCD point data"))?;
-        let x = read_le_f32(&buf, x_off - min_off);
-        let y = read_le_f32(&buf, y_off - min_off);
-        let z = read_le_f32(&buf, z_off - min_off);
-        let packed = (x.to_bits() as u64) | ((y.to_bits() as u64) << 32);
-        h = mix64(h ^ packed);
-        h = mix64(h ^ (z.to_bits() as u64));
-    }
-    Ok(h == expected_digest)
-}
-
-struct StreamFilterOutcome {
-    all_finite: bool,
-    spans_ok: bool,
-    kept_points: Option<Vec<LtMapPointXyz>>,
-    removed_chunks: Vec<Vec<LtMapDufoPointXyzi>>,
-    removed_count: u64,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn stream_filter_cached_binary(
-    path: &Path,
-    header: &RawPcdHeader,
-    x_off: usize,
-    y_off: usize,
-    z_off: usize,
-    i_off: Option<usize>,
-    cache: &ParsedCacheV3,
-    collect_kept: bool,
-    collect_removed: bool,
-    num_threads: usize,
-) -> MapResult<StreamFilterOutcome> {
-    let count = usize::try_from(header.points)
-        .map_err(|_| MapError::overflow("PCD point count exceeds addressable memory"))?;
-    let stride = header.stride();
-    let payload_off = header.payload_offset;
-    let total_removed = count_mask_bits(&cache.packed_mask);
-    let total_kept = count - (total_removed as usize);
-    let packed_len = cache.packed_mask.len();
-    let workers = if count < 131_072 {
-        1
-    } else {
-        num_threads.min(8).min(packed_len).max(1)
-    };
-    let bytes_per_worker = packed_len.div_ceil(workers).max(1);
-
-    let mut ranges = Vec::with_capacity(workers);
-    let mut byte_start = 0usize;
-    while byte_start < packed_len {
-        let byte_end = (byte_start + bytes_per_worker).min(packed_len);
-        let pt_start = byte_start * 8;
-        let pt_end = (byte_end * 8).min(count);
-        let rem_w = count_mask_bits(&cache.packed_mask[byte_start..byte_end]) as usize;
-        let kept_w = (pt_end - pt_start) - rem_w;
-        ranges.push((byte_start, byte_end, pt_start, pt_end, kept_w));
-        byte_start = byte_end;
-    }
-
-    let mut kept_buf = if collect_kept {
-        vec![LtMapPointXyz::default(); total_kept]
-    } else {
-        Vec::new()
-    };
-    let mut worker_slices: Vec<(usize, usize, usize, usize, &mut [LtMapPointXyz])> =
-        Vec::with_capacity(ranges.len());
-    let mut rest = kept_buf.as_mut_slice();
-    for (bs, be, ps, pe, kw) in ranges {
-        let slice = if collect_kept {
-            let (head, tail) = rest.split_at_mut(kw);
-            rest = tail;
-            head
-        } else {
-            &mut []
-        };
-        worker_slices.push((bs, be, ps, pe, slice));
-    }
-
-    let mask_ref = cache.packed_mask.as_slice();
-    let spans_ref = cache.spans.as_slice();
-    let close = |x: f32, y: f32, z: f32, p: [f32; 3]| {
-        (x - p[0]).abs() < 1e-3 && (y - p[1]).abs() < 1e-3 && (z - p[2]).abs() < 1e-3
-    };
-
-    let parts: Vec<MapResult<(bool, bool, bool, Vec<Vec<LtMapDufoPointXyzi>>)>> =
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = worker_slices
-                .into_iter()
-                .map(|(byte_start, _byte_end, pt_start, pt_end, dst)| {
-                    scope.spawn(move || {
-                        let mut file = File::open(path).map_err(|_| {
-                            MapError::io(format!("failed to open PCD: {}", path.display()))
-                        })?;
-                        file.seek(SeekFrom::Start(
-                            payload_off + (pt_start as u64) * (stride as u64),
-                        ))
-                        .map_err(|_| {
-                            MapError::format(format!("truncated PCD point data: {}", path.display()))
-                        })?;
-                        let batch_pts = (((512 * 1024) / (stride * 8)).max(1)) * 8;
-                        let mut buf = vec![0u8; (pt_end - pt_start).min(batch_pts) * stride];
-                        let mut local_removed = Vec::new();
-                        let mut all_finite = true;
-                        let mut spans_ok = true;
-                        let mut had_oob = false;
-                        let mut k_pos = 0usize;
-                        let mut s_idx = spans_ref.partition_point(|s| s.1 <= pt_start);
-                        let mut cur_pt = pt_start;
-                        let mut cur_byte = byte_start;
-
-                        while cur_pt < pt_end {
-                            let batch = (pt_end - cur_pt).min(batch_pts);
-                            let bytes = batch * stride;
-                            file.read_exact(&mut buf[..bytes]).map_err(|_| {
-                                MapError::format(format!(
-                                    "truncated PCD point data: {}",
-                                    path.display()
-                                ))
-                            })?;
-                            let batch_end = cur_pt + batch;
-
-                            // Verify any patch span start/end endpoints falling inside this batch.
-                            while spans_ok && s_idx < spans_ref.len() {
-                                let (ss, se, fw, lw) = spans_ref[s_idx];
-                                if ss >= batch_end {
-                                    break;
-                                }
-                                if se > ss {
-                                    if ss >= cur_pt && ss < batch_end {
-                                        let off = (ss - cur_pt) * stride;
-                                        if !close(
-                                            read_le_f32(&buf, off + x_off),
-                                            read_le_f32(&buf, off + y_off),
-                                            read_le_f32(&buf, off + z_off),
-                                            fw,
-                                        ) {
-                                            spans_ok = false;
-                                            break;
-                                        }
-                                    }
-                                    let last_idx = se - 1;
-                                    if last_idx >= cur_pt && last_idx < batch_end {
-                                        let off = (last_idx - cur_pt) * stride;
-                                        if !close(
-                                            read_le_f32(&buf, off + x_off),
-                                            read_le_f32(&buf, off + y_off),
-                                            read_le_f32(&buf, off + z_off),
-                                            lw,
-                                        ) {
-                                            spans_ok = false;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if se <= batch_end {
-                                    s_idx += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            if !spans_ok {
-                                break;
-                            }
-
-                            let full_bytes = batch / 8;
-                            let mut row_off = 0usize;
-                            for bi in 0..full_bytes {
-                                let mbyte = mask_ref[cur_byte + bi];
-                                if mbyte == 0 {
-                                    // Hot path (~98% of bytes): all 8 points kept, zero mask branch.
-                                    for _ in 0..8 {
-                                        let x = read_le_f32(&buf, row_off + x_off);
-                                        let y = read_le_f32(&buf, row_off + y_off);
-                                        let z = read_le_f32(&buf, row_off + z_off);
-                                        row_off += stride;
-                                        if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-                                            all_finite = false;
-                                        }
-                                        if collect_kept {
-                                            if !(x.abs() < 2000.0
-                                                && y.abs() < 2000.0
-                                                && z.abs() < 2000.0)
-                                            {
-                                                had_oob = true;
-                                            }
-                                            dst[k_pos] = LtMapPointXyz { x, y, z };
-                                            k_pos += 1;
-                                        }
-                                    }
-                                } else {
-                                    for bit in 0..8 {
-                                        let x = read_le_f32(&buf, row_off + x_off);
-                                        let y = read_le_f32(&buf, row_off + y_off);
-                                        let z = read_le_f32(&buf, row_off + z_off);
-                                        let intensity =
-                                            i_off.map_or(1.0_f32, |io| read_le_f32(&buf, row_off + io));
-                                        row_off += stride;
-                                        if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-                                            all_finite = false;
-                                        }
-                                        if (mbyte & (1u8 << bit)) == 0 {
-                                            if collect_kept {
-                                                if !(x.abs() < 2000.0
-                                                    && y.abs() < 2000.0
-                                                    && z.abs() < 2000.0)
-                                                {
-                                                    had_oob = true;
-                                                }
-                                                dst[k_pos] = LtMapPointXyz { x, y, z };
-                                                k_pos += 1;
-                                            }
-                                        } else if collect_removed {
-                                            local_removed.push(LtMapDufoPointXyzi {
-                                                x,
-                                                y,
-                                                z,
-                                                intensity,
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-
-                            let rem = batch & 7;
-                            if rem != 0 {
-                                let mbyte = mask_ref[cur_byte + full_bytes];
-                                for bit in 0..rem {
-                                    let x = read_le_f32(&buf, row_off + x_off);
-                                    let y = read_le_f32(&buf, row_off + y_off);
-                                    let z = read_le_f32(&buf, row_off + z_off);
-                                    let intensity =
-                                        i_off.map_or(1.0_f32, |io| read_le_f32(&buf, row_off + io));
-                                    row_off += stride;
-                                    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-                                        all_finite = false;
-                                    }
-                                    if (mbyte & (1u8 << bit)) == 0 {
-                                        if collect_kept {
-                                            if !(x.abs() < 2000.0
-                                                && y.abs() < 2000.0
-                                                && z.abs() < 2000.0)
-                                            {
-                                                had_oob = true;
-                                            }
-                                            dst[k_pos] = LtMapPointXyz { x, y, z };
-                                            k_pos += 1;
-                                        }
-                                    } else if collect_removed {
-                                        local_removed.push(LtMapDufoPointXyzi {
-                                            x,
-                                            y,
-                                            z,
-                                            intensity,
-                                        });
-                                    }
-                                }
-                            }
-
-                            cur_pt = batch_end;
-                            cur_byte += full_bytes + usize::from(rem != 0);
-                        }
-
-                        Ok((
-                            all_finite,
-                            spans_ok,
-                            had_oob,
-                            if local_removed.is_empty() {
-                                Vec::new()
-                            } else {
-                                vec![local_removed]
-                            },
-                        ))
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-
-    let mut all_finite = true;
-    let mut spans_ok = true;
-    let mut any_oob = false;
-    let mut removed_chunks = Vec::new();
-    for p in parts {
-        let (fin, sok, oob, rc) = p?;
-        all_finite &= fin;
-        spans_ok &= sok;
-        any_oob |= oob;
-        removed_chunks.extend(rc);
-    }
-    let kept_points = if collect_kept && spans_ok && all_finite {
-        if any_oob {
-            kept_buf.retain(|&p| is_finite_point(p));
-        }
-        Some(kept_buf)
-    } else {
-        None
-    };
-    Ok(StreamFilterOutcome {
-        all_finite,
-        spans_ok,
-        kept_points,
-        removed_chunks,
-        removed_count: total_removed,
-    })
-}
-
-fn write_removed_chunks(
-    path: &Path,
-    chunks: &[Vec<LtMapDufoPointXyzi>],
-    removed_count: u64,
-    with_intensity: bool,
-) -> MapResult<()> {
-    let file = File::create(path)
-        .map_err(|_| MapError::io(format!("failed to write PCD: {}", path.display())))?;
-    let mut out = BufWriter::with_capacity(PARTITION_OUT_BUF_BYTES, file);
-    let header = if with_intensity {
-        format!(
-            "# .PCD v0.7 - Point Cloud Data file format\n\
-             VERSION 0.7\n\
-             FIELDS x y z intensity\n\
-             SIZE 4 4 4 4\n\
-             TYPE F F F F\n\
-             COUNT 1 1 1 1\n\
-             WIDTH {removed_count}\n\
-             HEIGHT 1\n\
-             VIEWPOINT 0 0 0 1 0 0 0\n\
-             POINTS {removed_count}\n\
-             DATA binary\n"
-        )
-    } else {
-        format!(
-            "# .PCD v0.7 - Point Cloud Data file format\n\
-             VERSION 0.7\n\
-             FIELDS x y z\n\
-             SIZE 4 4 4\n\
-             TYPE F F F\n\
-             COUNT 1 1 1\n\
-             WIDTH {removed_count}\n\
-             HEIGHT 1\n\
-             VIEWPOINT 0 0 0 1 0 0 0\n\
-             POINTS {removed_count}\n\
-             DATA binary\n"
-        )
-    };
-    out.write_all(header.as_bytes())
-        .map_err(|_| MapError::io(format!("failed to write PCD: {}", path.display())))?;
-    let stride = if with_intensity { 16 } else { 12 };
-    let mut buf = Vec::with_capacity(removed_count.min(65_536) as usize * stride);
-    for chunk in chunks {
-        for p in chunk {
-            buf.extend_from_slice(&p.x.to_le_bytes());
-            buf.extend_from_slice(&p.y.to_le_bytes());
-            buf.extend_from_slice(&p.z.to_le_bytes());
-            if with_intensity {
-                buf.extend_from_slice(&p.intensity.to_le_bytes());
-            }
-            if buf.len() >= 65_536 * stride {
-                out.write_all(&buf)
-                    .map_err(|_| MapError::io("failed to finish PCD partition outputs"))?;
-                buf.clear();
-            }
-        }
-    }
-    if !buf.is_empty() {
-        out.write_all(&buf)
-            .map_err(|_| MapError::io("failed to finish PCD partition outputs"))?;
-    }
-    out.flush()
-        .map_err(|_| MapError::io("failed to finish PCD partition outputs"))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_load_verified_cache(
-    path: &Path,
-    expected_cfg: &ValidatedConfig,
-    expected_origin: [f32; 3],
-    expected_pose_count: usize,
-    expected_digest: u64,
-    source_map: &[LtMapDufoPointXyzi],
-    want_under_floor: bool,
-) -> Option<(Vec<u8>, Vec<(usize, usize)>, UnderFloorStats, bool)> {
-    let parsed = try_parse_cache_v3(
-        path,
-        expected_cfg,
-        expected_origin,
-        expected_pose_count,
-        expected_digest,
-        source_map.len(),
-        want_under_floor,
-        false,
-    )?;
-    if parsed.sample_digest != compute_sample_digest(source_map) {
-        return None;
-    }
-    let close = |q: &LtMapDufoPointXyzi, p: [f32; 3]| {
-        (q.x - p[0]).abs() < 1e-3 && (q.y - p[1]).abs() < 1e-3 && (q.z - p[2]).abs() < 1e-3
-    };
-    let mut spans = Vec::with_capacity(parsed.spans.len());
-    for &(start, end, fw, lw) in &parsed.spans {
-        if end > start && (!close(&source_map[start], fw) || !close(&source_map[end - 1], lw)) {
-            return None;
-        }
-        spans.push((start, end));
-    }
-    let mask = unpack_mask_bits(&parsed.packed_mask, source_map.len(), expected_cfg.num_threads);
-    Some((mask, spans, parsed.under_floor, parsed.has_under_floor))
 }
 
 pub struct DufoMap {
@@ -3344,35 +2233,6 @@ impl DufoMap {
 
     pub fn set_num_threads(&mut self, num_threads: usize) {
         self.cfg.num_threads = resolve_thread_count(num_threads);
-    }
-
-    pub fn snapshot_grid(&self) -> DufoGridSnapshot {
-        DufoGridSnapshot {
-            cfg: self.cfg,
-            seen_free: self.seen_free.clone(),
-        }
-    }
-
-    pub fn eval_and_write_cache(
-        &self,
-        path: &Path,
-        sensor_origin: [f32; 3],
-        poses_digest: u64,
-        spans: &[DufoPatchSpan],
-        world_points: &[LtMapDufoPointXyzi],
-    ) -> MapResult<()> {
-        DufoGridSnapshot {
-            cfg: self.cfg,
-            seen_free: self.seen_free.clone(),
-        }
-        .eval_and_write_cache(
-            path,
-            sensor_origin,
-            poses_digest,
-            spans,
-            world_points,
-            self.cfg.num_threads,
-        )
     }
 
     pub fn observe(
@@ -3600,26 +2460,6 @@ impl DufoMap {
             .is_some_and(|blk| blk.test(kx, ky, kz))
     }
 
-    pub fn fill_remove_mask(
-        &self,
-        source: &[LtMapDufoPointXyzi],
-        mask_out: &mut [u8],
-    ) -> MapResult<()> {
-        if source.len() != mask_out.len() {
-            return Err(MapError::invalid_arg(
-                "remove_mask buffer length must match source point count",
-            ));
-        }
-        fill_remove_mask_from_grid(
-            &self.seen_free,
-            self.cfg.resolution_m,
-            self.cfg.num_threads,
-            source,
-            mask_out,
-        );
-        Ok(())
-    }
-
     pub fn remove_mask(&self, source: &[LtMapDufoPointXyzi]) -> Vec<u8> {
         let mut mask = vec![0u8; source.len()];
         fill_remove_mask_from_grid(
@@ -3764,8 +2604,15 @@ fn fill_mask_from_target(
 }
 
 // ============================================================================
-// Field-Preserving PCD I/O (ASCII, Binary, LZF Binary_Compressed)
+// Field-Preserving PCD I/O (delegating pure XYZ & LZF to `lingtu_map_io::pcd`)
 // ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BinaryPcdKind {
+    Other,
+    XyzF32,
+    XyziF32,
+}
 
 struct RawPcdHeader {
     lines: Vec<String>,
@@ -3783,44 +2630,59 @@ impl RawPcdHeader {
         self.fields.iter().position(|f| f == name)
     }
 
+    fn is_f32(&self, idx: usize) -> bool {
+        self.types[idx] == b'F' && self.sizes[idx] == 4 && self.counts[idx] == 1
+    }
+
     fn stride(&self) -> usize {
-        self.counts
-            .iter()
-            .zip(self.sizes.iter())
-            .map(|(&c, &s)| c * s)
-            .sum()
+        self.counts.iter().zip(self.sizes.iter()).map(|(&c, &s)| c * s).sum()
     }
 
     fn field_offsets(&self, binary: bool) -> Vec<usize> {
-        let mut offsets = Vec::with_capacity(self.fields.len());
         let mut off = 0usize;
-        for i in 0..self.fields.len() {
-            offsets.push(off);
-            off += self.counts[i] * if binary { self.sizes[i] } else { 1 };
-        }
-        offsets
+        (0..self.fields.len())
+            .map(|i| {
+                let cur = off;
+                off += self.counts[i] * if binary { self.sizes[i] } else { 1 };
+                cur
+            })
+            .collect()
     }
 
-    fn total_ascii_scalars(&self) -> usize {
-        self.counts.iter().sum()
+    fn binary_kind(&self) -> BinaryPcdKind {
+        if self.data != "binary" {
+            return BinaryPcdKind::Other;
+        }
+        match self.fields.as_slice() {
+            [a, b, c, d]
+                if a == "x"
+                    && b == "y"
+                    && c == "z"
+                    && d == "intensity"
+                    && (0..4).all(|i| self.is_f32(i)) =>
+            {
+                BinaryPcdKind::XyziF32
+            }
+            [a, b, c]
+                if a == "x" && b == "y" && c == "z" && (0..3).all(|i| self.is_f32(i)) =>
+            {
+                BinaryPcdKind::XyzF32
+            }
+            _ => BinaryPcdKind::Other,
+        }
     }
 }
 
-fn read_pcd_header_from_buf<R: BufRead>(
-    reader: &mut R,
-    path: &Path,
-    file_len: Option<u64>,
-) -> MapResult<RawPcdHeader> {
+fn read_pcd_header(reader: &mut BufReader<File>, path: &Path) -> MapResult<RawPcdHeader> {
+    let file_len = reader
+        .get_ref()
+        .metadata()
+        .map_err(|e| MapError::io(format!("failed to stat PCD {}: {e}", path.display())))?
+        .len();
+    let meta_err = || MapError::format(format!("unsupported PCD field metadata: {}", path.display()));
     let mut lines = Vec::new();
-    let mut fields = Vec::new();
-    let mut sizes = Vec::new();
-    let mut types = Vec::new();
-    let mut counts = Vec::new();
-    let mut points = 0u64;
-    let mut has_points = false;
-    let mut data = String::new();
-    let mut payload_offset = 0u64;
-
+    let (mut fields, mut sizes, mut types, mut counts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut points, mut has_points, mut data, mut payload_offset) = (0u64, false, String::new(), 0u64);
     let mut raw_line = Vec::new();
     loop {
         raw_line.clear();
@@ -3844,53 +2706,25 @@ fn read_pcd_header_from_buf<R: BufRead>(
             continue;
         }
         let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.is_empty() {
-            continue;
-        }
-        match parts[0] {
-            "FIELDS" => {
-                fields = parts[1..].iter().map(|s| (*s).to_string()).collect();
-            }
+        match parts.first().copied().unwrap_or("") {
+            "FIELDS" => fields = parts[1..].iter().map(|s| (*s).to_string()).collect(),
             "SIZE" => {
-                sizes.clear();
-                for &p in &parts[1..] {
-                    let v: i64 = p.parse().map_err(|_| {
-                        MapError::format(format!("unsupported PCD field metadata: {}", path.display()))
-                    })?;
-                    if v <= 0 {
-                        return Err(MapError::format(format!(
-                            "unsupported PCD field metadata: {}",
-                            path.display()
-                        )));
-                    }
-                    sizes.push(v as usize);
-                }
+                sizes = parts[1..]
+                    .iter()
+                    .map(|p| p.parse::<i64>().ok().filter(|&v| v > 0).map(|v| v as usize).ok_or_else(meta_err))
+                    .collect::<MapResult<_>>()?;
             }
-            "TYPE" => {
-                types.clear();
-                for &p in &parts[1..] {
-                    types.push(p.as_bytes().first().copied().unwrap_or(b'F'));
-                }
-            }
+            "TYPE" => types = parts[1..].iter().map(|p| p.as_bytes().first().copied().unwrap_or(b'F')).collect(),
             "COUNT" => {
-                counts.clear();
-                for &p in &parts[1..] {
-                    let v: i64 = p.parse().map_err(|_| {
-                        MapError::format(format!("unsupported PCD field metadata: {}", path.display()))
-                    })?;
-                    if v <= 0 {
-                        return Err(MapError::format(format!(
-                            "unsupported PCD field metadata: {}",
-                            path.display()
-                        )));
-                    }
-                    counts.push(v as usize);
-                }
+                counts = parts[1..]
+                    .iter()
+                    .map(|p| p.parse::<i64>().ok().filter(|&v| v > 0).map(|v| v as usize).ok_or_else(meta_err))
+                    .collect::<MapResult<_>>()?;
             }
             "POINTS" if parts.len() >= 2 => {
-                points = parts[1].parse::<u64>().map_err(|_| {
-                    MapError::format(format!("invalid PCD header: {}", path.display()))
-                })?;
+                points = parts[1]
+                    .parse::<u64>()
+                    .map_err(|_| MapError::format(format!("invalid PCD header: {}", path.display())))?;
                 has_points = true;
             }
             "DATA" if parts.len() >= 2 => {
@@ -3900,12 +2734,8 @@ fn read_pcd_header_from_buf<R: BufRead>(
             _ => {}
         }
     }
-
     if fields.is_empty() || data.is_empty() || !has_points {
-        return Err(MapError::format(format!(
-            "invalid PCD header: {}",
-            path.display()
-        )));
+        return Err(MapError::format(format!("invalid PCD header: {}", path.display())));
     }
     if sizes.is_empty() {
         sizes = vec![4; fields.len()];
@@ -3917,12 +2747,8 @@ fn read_pcd_header_from_buf<R: BufRead>(
         counts = vec![1; fields.len()];
     }
     if sizes.len() != fields.len() || types.len() != fields.len() || counts.len() != fields.len() {
-        return Err(MapError::format(format!(
-            "unsupported PCD field metadata: {}",
-            path.display()
-        )));
+        return Err(meta_err());
     }
-
     let header = RawPcdHeader {
         lines,
         fields,
@@ -3933,26 +2759,18 @@ fn read_pcd_header_from_buf<R: BufRead>(
         data,
         payload_offset,
     };
-
     if header.field_index("x").is_none()
         || header.field_index("y").is_none()
         || header.field_index("z").is_none()
     {
-        return Err(MapError::format(format!(
-            "PCD is missing x/y/z fields: {}",
-            path.display()
-        )));
+        return Err(MapError::format(format!("PCD is missing x/y/z fields: {}", path.display())));
     }
     for i in 0..header.fields.len() {
-        let sz = header.sizes[i];
-        let ty = header.types[i];
+        let (sz, ty) = (header.sizes[i], header.types[i]);
         let valid = (ty == b'F' && (sz == 4 || sz == 8))
             || ((ty == b'I' || ty == b'U') && matches!(sz, 1 | 2 | 4 | 8));
         if header.counts[i] == 0 || !valid {
-            return Err(MapError::format(format!(
-                "unsupported PCD field metadata: {}",
-                path.display()
-            )));
+            return Err(meta_err());
         }
     }
     for name in ["x", "y", "z", "intensity"] {
@@ -3965,40 +2783,21 @@ fn read_pcd_header_from_buf<R: BufRead>(
             }
         }
     }
-    if header.data != "ascii" && header.data != "binary" && header.data != "binary_compressed" {
-        return Err(MapError::format(format!(
-            "unsupported PCD DATA mode: {}",
-            header.data
-        )));
+    if !matches!(header.data.as_str(), "ascii" | "binary" | "binary_compressed") {
+        return Err(MapError::format(format!("unsupported PCD DATA mode: {}", header.data)));
     }
     if header.data == "binary" {
-        if let Some(file_len) = file_len {
-            let stride = header.stride() as u64;
-            let expected = header.points.checked_mul(stride).ok_or_else(|| {
-                MapError::format(format!(
-                    "truncated or inconsistent binary PCD point data: {}",
-                    path.display()
-                ))
-            })?;
-            let remaining = file_len.saturating_sub(header.payload_offset);
-            if file_len < header.payload_offset || remaining != expected {
-                return Err(MapError::format(format!(
-                    "truncated or inconsistent binary PCD point data: {}",
-                    path.display()
-                )));
-            }
+        let expected = header.points.checked_mul(header.stride() as u64);
+        if file_len < header.payload_offset
+            || expected != Some(file_len.saturating_sub(header.payload_offset))
+        {
+            return Err(MapError::format(format!(
+                "truncated or inconsistent binary PCD point data: {}",
+                path.display()
+            )));
         }
     }
     Ok(header)
-}
-
-fn read_pcd_header(reader: &mut BufReader<File>, path: &Path) -> MapResult<RawPcdHeader> {
-    let file_len = reader
-        .get_ref()
-        .metadata()
-        .map_err(|e| MapError::io(format!("failed to stat PCD {}: {e}", path.display())))?
-        .len();
-    read_pcd_header_from_buf(reader, path, Some(file_len))
 }
 
 #[inline(always)]
@@ -4009,54 +2808,20 @@ fn read_le_f32(buf: &[u8], off: usize) -> f32 {
 #[inline]
 fn read_scalar_f32(row: &[u8], header: &RawPcdHeader, offsets: &[usize], idx: usize) -> MapResult<f32> {
     let off = offsets[idx];
-    let sz = header.sizes[idx];
-    let ty = header.types[idx];
-    let v = match (ty, sz) {
-        (b'F', 4) => f32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]),
-        (b'F', 8) => f64::from_le_bytes([
-            row[off],
-            row[off + 1],
-            row[off + 2],
-            row[off + 3],
-            row[off + 4],
-            row[off + 5],
-            row[off + 6],
-            row[off + 7],
-        ]) as f32,
-        (b'U', 1) => row[off] as f32,
-        (b'U', 2) => u16::from_le_bytes([row[off], row[off + 1]]) as f32,
-        (b'U', 4) => u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]) as f32,
-        (b'U', 8) => u64::from_le_bytes([
-            row[off],
-            row[off + 1],
-            row[off + 2],
-            row[off + 3],
-            row[off + 4],
-            row[off + 5],
-            row[off + 6],
-            row[off + 7],
-        ]) as f32,
-        (b'I', 1) => (row[off] as i8) as f32,
-        (b'I', 2) => i16::from_le_bytes([row[off], row[off + 1]]) as f32,
-        (b'I', 4) => i32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]) as f32,
-        (b'I', 8) => i64::from_le_bytes([
-            row[off],
-            row[off + 1],
-            row[off + 2],
-            row[off + 3],
-            row[off + 4],
-            row[off + 5],
-            row[off + 6],
-            row[off + 7],
-        ]) as f32,
-        _ => {
-            return Err(MapError::format(format!(
-                "unsupported PCD scalar field: {}",
-                header.fields[idx]
-            )));
-        }
-    };
-    Ok(v)
+    let s = &row[off..off + header.sizes[idx]];
+    Ok(match (header.types[idx], header.sizes[idx]) {
+        (b'F', 4) => f32::from_le_bytes(s.try_into().unwrap()),
+        (b'F', 8) => f64::from_le_bytes(s.try_into().unwrap()) as f32,
+        (b'U', 1) => s[0] as f32,
+        (b'U', 2) => u16::from_le_bytes(s.try_into().unwrap()) as f32,
+        (b'U', 4) => u32::from_le_bytes(s.try_into().unwrap()) as f32,
+        (b'U', 8) => u64::from_le_bytes(s.try_into().unwrap()) as f32,
+        (b'I', 1) => (s[0] as i8) as f32,
+        (b'I', 2) => i16::from_le_bytes(s.try_into().unwrap()) as f32,
+        (b'I', 4) => i32::from_le_bytes(s.try_into().unwrap()) as f32,
+        (b'I', 8) => i64::from_le_bytes(s.try_into().unwrap()) as f32,
+        _ => return Err(MapError::format(format!("unsupported PCD scalar field: {}", header.fields[idx]))),
+    })
 }
 
 fn read_ascii_row<R: BufRead>(
@@ -4073,375 +2838,100 @@ fn read_ascii_row<R: BufRead>(
         if n == 0 {
             return Ok(false);
         }
-        if line_buf.ends_with('\n') {
-            line_buf.pop();
-        }
-        if line_buf.ends_with('\r') {
+        while line_buf.ends_with(['\n', '\r']) {
             line_buf.pop();
         }
         let cleaned = line_buf.trim();
         if cleaned.is_empty() || cleaned.starts_with('#') {
             continue;
         }
-        let count = line_buf.split_whitespace().count();
-        if count != expected_scalars {
-            return Err(MapError::format(format!(
-                "inconsistent ASCII PCD point data: {}",
-                path.display()
-            )));
+        if line_buf.split_whitespace().count() != expected_scalars {
+            return Err(MapError::format(format!("inconsistent ASCII PCD point data: {}", path.display())));
         }
         return Ok(true);
     }
 }
 
-fn decompress_pcd_payload<R: Read>(
-    reader: &mut R,
-    header: &RawPcdHeader,
-    path: &Path,
-) -> MapResult<Vec<u8>> {
+fn decompress_pcd_payload<R: Read>(reader: &mut R, header: &RawPcdHeader, path: &Path) -> MapResult<Vec<u8>> {
     let mut size_buf = [0u8; 8];
-    reader.read_exact(&mut size_buf).map_err(|_| {
-        MapError::format(format!(
-            "truncated binary_compressed PCD header: {}",
-            path.display()
-        ))
-    })?;
-    let comp_size = u32::from_le_bytes([size_buf[0], size_buf[1], size_buf[2], size_buf[3]]) as usize;
-    let uncomp_size =
-        u32::from_le_bytes([size_buf[4], size_buf[5], size_buf[6], size_buf[7]]) as u64;
-    let expected = header
-        .points
-        .checked_mul(header.stride() as u64)
-        .ok_or_else(|| {
-            MapError::format(format!(
-                "truncated or inconsistent binary_compressed PCD point data: {}",
-                path.display()
-            ))
-        })?;
-    if uncomp_size != expected {
+    reader
+        .read_exact(&mut size_buf)
+        .map_err(|_| MapError::format(format!("truncated binary_compressed PCD header: {}", path.display())))?;
+    let comp_size = u32::from_le_bytes(size_buf[0..4].try_into().unwrap()) as usize;
+    let uncomp_size = u32::from_le_bytes(size_buf[4..8].try_into().unwrap()) as u64;
+    if header.points.checked_mul(header.stride() as u64) != Some(uncomp_size) {
         return Err(MapError::format(format!(
             "truncated or inconsistent binary_compressed PCD point data: {}",
             path.display()
         )));
     }
     let mut compressed = vec![0u8; comp_size];
-    reader.read_exact(&mut compressed).map_err(|_| {
-        MapError::format(format!(
-            "truncated binary_compressed PCD payload: {}",
-            path.display()
-        ))
-    })?;
+    reader
+        .read_exact(&mut compressed)
+        .map_err(|_| MapError::format(format!("truncated binary_compressed PCD payload: {}", path.display())))?;
     lzf_decompress(&compressed, uncomp_size as usize).ok_or_else(|| {
-        MapError::format(format!(
-            "corrupt LZF binary_compressed PCD payload: {}",
-            path.display()
-        ))
+        MapError::format(format!("corrupt LZF binary_compressed PCD payload: {}", path.display()))
     })
 }
 
-fn decode_binary_f32_slice(
-    payload: &[u8],
-    stride: usize,
-    x_off: usize,
-    y_off: usize,
-    z_off: usize,
-    i_off: Option<usize>,
-) -> (Vec<LtMapDufoPointXyzi>, bool) {
-    let mut points = Vec::with_capacity(payload.len() / stride);
-    let mut all_finite = true;
-    if let Some(ioff) = i_off {
-        for row in payload.chunks_exact(stride) {
-            let x = read_le_f32(row, x_off);
-            let y = read_le_f32(row, y_off);
-            let z = read_le_f32(row, z_off);
-            if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-                all_finite = false;
-            }
-            points.push(LtMapDufoPointXyzi {
-                x,
-                y,
-                z,
-                intensity: read_le_f32(row, ioff),
-            });
-        }
-    } else {
-        for row in payload.chunks_exact(stride) {
-            let x = read_le_f32(row, x_off);
-            let y = read_le_f32(row, y_off);
-            let z = read_le_f32(row, z_off);
-            if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-                all_finite = false;
-            }
-            points.push(LtMapDufoPointXyzi {
-                x,
-                y,
-                z,
-                intensity: 1.0_f32,
-            });
-        }
-    }
-    (points, all_finite)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BinaryPcdKind {
-    Other,
-    XyzF32,
-    XyziF32,
-}
-
-fn classify_binary_pcd(header: &RawPcdHeader) -> BinaryPcdKind {
-    if header.data != "binary" {
-        return BinaryPcdKind::Other;
-    }
-    let is_f32 = |i: usize| header.types[i] == b'F' && header.sizes[i] == 4 && header.counts[i] == 1;
-    match header.fields.len() {
-        4 if header.fields[0] == "x"
-            && header.fields[1] == "y"
-            && header.fields[2] == "z"
-            && header.fields[3] == "intensity"
-            && is_f32(0)
-            && is_f32(1)
-            && is_f32(2)
-            && is_f32(3) =>
-        {
-            BinaryPcdKind::XyziF32
-        }
-        3 if header.fields[0] == "x"
-            && header.fields[1] == "y"
-            && header.fields[2] == "z"
-            && is_f32(0)
-            && is_f32(1)
-            && is_f32(2) =>
-        {
-            BinaryPcdKind::XyzF32
-        }
-        _ => BinaryPcdKind::Other,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn read_binary_f32_parallel(
-    path: &Path,
-    header: &RawPcdHeader,
-    x_off: usize,
-    y_off: usize,
-    z_off: usize,
-    i_off: Option<usize>,
-    num_threads: usize,
-) -> MapResult<(Vec<LtMapDufoPointXyzi>, bool)> {
-    let count = usize::try_from(header.points)
-        .map_err(|_| MapError::overflow("PCD point count exceeds addressable memory"))?;
-    let stride = header.stride();
-    let workers = num_threads.min(8).min(count / 32_768).max(1);
-    let chunk_pts = count.div_ceil(workers);
-    let payload_off = header.payload_offset;
-    let mut points = vec![LtMapDufoPointXyzi::default(); count];
-
-    let results: Vec<MapResult<bool>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = points
-            .chunks_mut(chunk_pts)
-            .enumerate()
-            .map(|(chunk_idx, dst)| {
-                let start_pt = chunk_idx * chunk_pts;
-                scope.spawn(move || -> MapResult<bool> {
-                    let mut file = File::open(path).map_err(|_| {
-                        MapError::io(format!("failed to open PCD: {}", path.display()))
-                    })?;
-                    let seek_pos = payload_off + (start_pt as u64) * (stride as u64);
-                    file.seek(SeekFrom::Start(seek_pos)).map_err(|_| {
-                        MapError::format(format!("truncated PCD point data: {}", path.display()))
-                    })?;
-                    let batch_pts = ((512 * 1024) / stride).max(1);
-                    let mut buf = vec![0u8; dst.len().min(batch_pts) * stride];
-                    let mut written = 0usize;
-                    let mut all_finite = true;
-                    while written < dst.len() {
-                        let batch = (dst.len() - written).min(batch_pts);
-                        let bytes = batch * stride;
-                        file.read_exact(&mut buf[..bytes]).map_err(|_| {
-                            MapError::format(format!("truncated PCD point data: {}", path.display()))
-                        })?;
-                        if let Some(ioff) = i_off {
-                            for (row, out) in buf[..bytes]
-                                .chunks_exact(stride)
-                                .zip(dst[written..written + batch].iter_mut())
-                            {
-                                let x = read_le_f32(row, x_off);
-                                let y = read_le_f32(row, y_off);
-                                let z = read_le_f32(row, z_off);
-                                if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-                                    all_finite = false;
-                                }
-                                *out = LtMapDufoPointXyzi {
-                                    x,
-                                    y,
-                                    z,
-                                    intensity: read_le_f32(row, ioff),
-                                };
-                            }
-                        } else {
-                            for (row, out) in buf[..bytes]
-                                .chunks_exact(stride)
-                                .zip(dst[written..written + batch].iter_mut())
-                            {
-                                let x = read_le_f32(row, x_off);
-                                let y = read_le_f32(row, y_off);
-                                let z = read_le_f32(row, z_off);
-                                if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-                                    all_finite = false;
-                                }
-                                *out = LtMapDufoPointXyzi {
-                                    x,
-                                    y,
-                                    z,
-                                    intensity: 1.0_f32,
-                                };
-                            }
-                        }
-                        written += batch;
-                    }
-                    Ok(all_finite)
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-
-    let mut all_finite = true;
-    for res in results {
-        all_finite &= res?;
-    }
-    Ok((points, all_finite))
-}
-
-fn read_pcd_xyzi_checked(
-    path: &Path,
-    num_threads: usize,
-) -> MapResult<(Vec<LtMapDufoPointXyzi>, Option<bool>, BinaryPcdKind)> {
-    let file_len = fs::metadata(path)
-        .map_err(|_| MapError::io(format!("failed to open PCD: {}", path.display())))?
-        .len();
-    if file_len <= SMALL_PCD_READ_BYTES {
-        let raw = fs::read(path)
-            .map_err(|_| MapError::io(format!("failed to open PCD: {}", path.display())))?;
-        let mut cursor = Cursor::new(raw.as_slice());
-        let header = read_pcd_header_from_buf(&mut cursor, path, Some(raw.len() as u64))?;
-        let kind = classify_binary_pcd(&header);
-        let x_idx = header.field_index("x").unwrap();
-        let y_idx = header.field_index("y").unwrap();
-        let z_idx = header.field_index("z").unwrap();
-        let i_idx = header.field_index("intensity");
-        let count = usize::try_from(header.points)
-            .map_err(|_| MapError::overflow("PCD point count exceeds addressable memory"))?;
-        if header.data == "binary" && count > 0 {
-            let stride = header.stride();
-            let offsets = header.field_offsets(true);
-            let is_f32 = |idx: usize| {
-                header.types[idx] == b'F' && header.sizes[idx] == 4 && header.counts[idx] == 1
-            };
-            if is_f32(x_idx) && is_f32(y_idx) && is_f32(z_idx) && i_idx.map_or(true, is_f32) {
-                let start = header.payload_offset as usize;
-                let payload = &raw[start..start + count * stride];
-                let (points, all_finite) = decode_binary_f32_slice(
-                    payload,
-                    stride,
-                    offsets[x_idx],
-                    offsets[y_idx],
-                    offsets[z_idx],
-                    i_idx.map(|idx| offsets[idx]),
-                );
-                return Ok((points, Some(all_finite), kind));
-            }
-        }
-        let (points, finite) = decode_pcd_from_reader(&mut cursor, &header, path)?;
-        return Ok((points, finite, kind));
-    }
-
+fn read_pcd_xyzi_checked(path: &Path) -> MapResult<(Vec<LtMapDufoPointXyzi>, Option<bool>, BinaryPcdKind)> {
     let file = File::open(path)
         .map_err(|_| MapError::io(format!("failed to open PCD: {}", path.display())))?;
     let mut reader = BufReader::with_capacity(256 * 1024, file);
-    let header = read_pcd_header_from_buf(&mut reader, path, Some(file_len))?;
-    let kind = classify_binary_pcd(&header);
-    if num_threads > 1 && header.data == "binary" {
-        let x_idx = header.field_index("x").unwrap();
-        let y_idx = header.field_index("y").unwrap();
-        let z_idx = header.field_index("z").unwrap();
-        let i_idx = header.field_index("intensity");
-        let is_f32 = |idx: usize| {
-            header.types[idx] == b'F' && header.sizes[idx] == 4 && header.counts[idx] == 1
-        };
-        let count = usize::try_from(header.points)
-            .map_err(|_| MapError::overflow("PCD point count exceeds addressable memory"))?;
-        if count >= 131_072
-            && is_f32(x_idx)
-            && is_f32(y_idx)
-            && is_f32(z_idx)
-            && i_idx.map_or(true, is_f32)
-        {
-            drop(reader);
-            let offsets = header.field_offsets(true);
-            let (points, all_finite) = read_binary_f32_parallel(
-                path,
-                &header,
-                offsets[x_idx],
-                offsets[y_idx],
-                offsets[z_idx],
-                i_idx.map(|idx| offsets[idx]),
-                num_threads,
-            )?;
-            return Ok((points, Some(all_finite), kind));
-        }
-    }
-    let (points, finite) = decode_pcd_from_reader(&mut reader, &header, path)?;
-    Ok((points, finite, kind))
-}
-
-fn decode_pcd_from_reader<R: BufRead>(
-    reader: &mut R,
-    header: &RawPcdHeader,
-    path: &Path,
-) -> MapResult<(Vec<LtMapDufoPointXyzi>, Option<bool>)> {
+    let header = read_pcd_header(&mut reader, path)?;
+    let kind = header.binary_kind();
     let x_idx = header.field_index("x").unwrap();
     let y_idx = header.field_index("y").unwrap();
     let z_idx = header.field_index("z").unwrap();
     let i_idx = header.field_index("intensity");
     let count = usize::try_from(header.points)
         .map_err(|_| MapError::overflow("PCD point count exceeds addressable memory"))?;
-    let mut points = Vec::with_capacity(count);
 
+    // Delegate pure binary f32 XYZ files to `lingtu_map_io::pcd::load_pcd_file` (reusing its
+    // parallel reader). If `load_pcd_file` filtered any non-finite/OOB points, fall through below
+    // so callers observe exact counts and NaN diagnostics.
+    if header.data == "binary"
+        && i_idx.is_none()
+        && header.is_f32(x_idx)
+        && header.is_f32(y_idx)
+        && header.is_f32(z_idx)
+    {
+        let xyz = load_pcd_file(path)?;
+        if xyz.len() == count {
+            let pts = xyz
+                .into_iter()
+                .map(|p| LtMapDufoPointXyzi {
+                    x: p.x,
+                    y: p.y,
+                    z: p.z,
+                    intensity: 1.0,
+                })
+                .collect();
+            return Ok((pts, Some(true), kind));
+        }
+    }
+
+    let mut points = Vec::with_capacity(count);
     if header.data == "ascii" {
         let offsets = header.field_offsets(false);
-        let expected_scalars = header.total_ascii_scalars();
-        let x_col = offsets[x_idx];
-        let y_col = offsets[y_idx];
-        let z_col = offsets[z_idx];
-        let i_col = i_idx.map(|idx| offsets[idx]);
+        let expected_scalars: usize = header.counts.iter().sum();
+        let (xc, yc, zc, ic) = (offsets[x_idx], offsets[y_idx], offsets[z_idx], i_idx.map(|i| offsets[i]));
+        let parse_f = |tok: &str| {
+            tok.parse::<f32>()
+                .map_err(|_| MapError::format(format!("invalid ASCII float in {}", path.display())))
+        };
         let mut line = String::new();
-        while read_ascii_row(reader, expected_scalars, path, &mut line)? {
-            let mut vals = line.split_whitespace();
-            let mut x = 0.0_f32;
-            let mut y = 0.0_f32;
-            let mut z = 0.0_f32;
-            let mut intensity = 1.0_f32;
-            for col in 0..expected_scalars {
-                let tok = vals.next().unwrap();
-                if col == x_col {
-                    x = tok.parse::<f32>().map_err(|_| {
-                        MapError::format(format!("invalid ASCII float in {}", path.display()))
-                    })?;
-                } else if col == y_col {
-                    y = tok.parse::<f32>().map_err(|_| {
-                        MapError::format(format!("invalid ASCII float in {}", path.display()))
-                    })?;
-                } else if col == z_col {
-                    z = tok.parse::<f32>().map_err(|_| {
-                        MapError::format(format!("invalid ASCII float in {}", path.display()))
-                    })?;
-                } else if i_col == Some(col) {
-                    intensity = tok.parse::<f32>().map_err(|_| {
-                        MapError::format(format!("invalid ASCII float in {}", path.display()))
-                    })?;
+        while read_ascii_row(&mut reader, expected_scalars, path, &mut line)? {
+            let (mut x, mut y, mut z, mut intensity) = (0.0_f32, 0.0_f32, 0.0_f32, 1.0_f32);
+            for (col, tok) in line.split_whitespace().enumerate() {
+                if col == xc {
+                    x = parse_f(tok)?;
+                } else if col == yc {
+                    y = parse_f(tok)?;
+                } else if col == zc {
+                    z = parse_f(tok)?;
+                } else if ic == Some(col) {
+                    intensity = parse_f(tok)?;
                 }
             }
             points.push(LtMapDufoPointXyzi { x, y, z, intensity });
@@ -4452,32 +2942,30 @@ fn decode_pcd_from_reader<R: BufRead>(
                 path.display()
             )));
         }
-        return Ok((points, None));
+        return Ok((points, None, kind));
     }
 
     if count == 0 {
-        return Ok((points, Some(true)));
+        return Ok((points, Some(true), kind));
     }
 
     let stride = header.stride();
     let offsets = header.field_offsets(true);
-    let is_f32 =
-        |idx: usize| header.types[idx] == b'F' && header.sizes[idx] == 4 && header.counts[idx] == 1;
-    let f32_geom = is_f32(x_idx) && is_f32(y_idx) && is_f32(z_idx) && i_idx.map_or(true, is_f32);
+    let f32_geom = header.is_f32(x_idx)
+        && header.is_f32(y_idx)
+        && header.is_f32(z_idx)
+        && i_idx.map_or(true, |idx| header.is_f32(idx));
 
     if header.data == "binary_compressed" {
-        let data = decompress_pcd_payload(reader, header, path)?;
-        let mut field_bases = Vec::with_capacity(header.fields.len());
+        let data = decompress_pcd_payload(&mut reader, &header, path)?;
+        let mut bases = Vec::with_capacity(header.fields.len());
         let mut base = 0usize;
-        for idx in 0..header.fields.len() {
-            field_bases.push(base);
-            base += count * header.counts[idx] * header.sizes[idx];
+        for f in 0..header.fields.len() {
+            bases.push(base);
+            base += count * header.counts[f] * header.sizes[f];
         }
         if f32_geom {
-            let xb = field_bases[x_idx];
-            let yb = field_bases[y_idx];
-            let zb = field_bases[z_idx];
-            let ib = i_idx.map(|idx| field_bases[idx]);
+            let (xb, yb, zb, ib) = (bases[x_idx], bases[y_idx], bases[z_idx], i_idx.map(|i| bases[i]));
             for i in 0..count {
                 let off = i * 4;
                 points.push(LtMapDufoPointXyzi {
@@ -4488,106 +2976,74 @@ fn decode_pcd_from_reader<R: BufRead>(
                 });
             }
         } else {
-            let mut row_tmp = vec![0u8; stride];
+            let mut row = vec![0u8; stride];
             for i in 0..count {
                 for f in 0..header.fields.len() {
                     let fsz = header.counts[f] * header.sizes[f];
-                    let src_off = field_bases[f] + i * fsz;
-                    row_tmp[offsets[f]..offsets[f] + fsz]
-                        .copy_from_slice(&data[src_off..src_off + fsz]);
+                    row[offsets[f]..offsets[f] + fsz]
+                        .copy_from_slice(&data[bases[f] + i * fsz..bases[f] + (i + 1) * fsz]);
                 }
                 points.push(LtMapDufoPointXyzi {
-                    x: read_scalar_f32(&row_tmp, header, &offsets, x_idx)?,
-                    y: read_scalar_f32(&row_tmp, header, &offsets, y_idx)?,
-                    z: read_scalar_f32(&row_tmp, header, &offsets, z_idx)?,
+                    x: read_scalar_f32(&row, &header, &offsets, x_idx)?,
+                    y: read_scalar_f32(&row, &header, &offsets, y_idx)?,
+                    z: read_scalar_f32(&row, &header, &offsets, z_idx)?,
                     intensity: match i_idx {
-                        Some(idx) => read_scalar_f32(&row_tmp, header, &offsets, idx)?,
+                        Some(idx) => read_scalar_f32(&row, &header, &offsets, idx)?,
                         None => 1.0_f32,
                     },
                 });
             }
         }
-        return Ok((points, None));
+        return Ok((points, None, kind));
     }
 
-    let x_off = offsets[x_idx];
-    let y_off = offsets[y_idx];
-    let z_off = offsets[z_idx];
-    let i_off = i_idx.map(|idx| offsets[idx]);
-    let chunk_points = (BULK_READ_CHUNK_BYTES / stride).max(1);
-    let mut chunk_buf = vec![0u8; count.min(chunk_points) * stride];
+    let (xo, yo, zo, io) = (offsets[x_idx], offsets[y_idx], offsets[z_idx], i_idx.map(|i| offsets[i]));
+    let chunk_pts = (BULK_READ_CHUNK_BYTES / stride).max(1);
+    let mut chunk_buf = vec![0u8; count.min(chunk_pts) * stride];
     let mut remaining = count;
     let mut all_finite = true;
-
     while remaining > 0 {
-        let batch = remaining.min(chunk_points);
+        let batch = remaining.min(chunk_pts);
         let bytes = batch * stride;
-        reader.read_exact(&mut chunk_buf[..bytes]).map_err(|_| {
-            MapError::format(format!("truncated PCD point data: {}", path.display()))
-        })?;
-        if f32_geom {
-            if let Some(ioff) = i_off {
-                for row in chunk_buf[..bytes].chunks_exact(stride) {
-                    let x = read_le_f32(row, x_off);
-                    let y = read_le_f32(row, y_off);
-                    let z = read_le_f32(row, z_off);
-                    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-                        all_finite = false;
-                    }
-                    points.push(LtMapDufoPointXyzi {
-                        x,
-                        y,
-                        z,
-                        intensity: read_le_f32(row, ioff),
-                    });
-                }
+        reader
+            .read_exact(&mut chunk_buf[..bytes])
+            .map_err(|_| MapError::format(format!("truncated PCD point data: {}", path.display())))?;
+        for row in chunk_buf[..bytes].chunks_exact(stride) {
+            let (x, y, z, intensity) = if f32_geom {
+                (
+                    read_le_f32(row, xo),
+                    read_le_f32(row, yo),
+                    read_le_f32(row, zo),
+                    io.map_or(1.0_f32, |o| read_le_f32(row, o)),
+                )
             } else {
-                for row in chunk_buf[..bytes].chunks_exact(stride) {
-                    let x = read_le_f32(row, x_off);
-                    let y = read_le_f32(row, y_off);
-                    let z = read_le_f32(row, z_off);
-                    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-                        all_finite = false;
-                    }
-                    points.push(LtMapDufoPointXyzi {
-                        x,
-                        y,
-                        z,
-                        intensity: 1.0_f32,
-                    });
-                }
-            }
-        } else {
-            for row in chunk_buf[..bytes].chunks_exact(stride) {
-                let x = read_scalar_f32(row, header, &offsets, x_idx)?;
-                let y = read_scalar_f32(row, header, &offsets, y_idx)?;
-                let z = read_scalar_f32(row, header, &offsets, z_idx)?;
-                if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-                    all_finite = false;
-                }
-                points.push(LtMapDufoPointXyzi {
-                    x,
-                    y,
-                    z,
-                    intensity: match i_idx {
-                        Some(idx) => read_scalar_f32(row, header, &offsets, idx)?,
+                (
+                    read_scalar_f32(row, &header, &offsets, x_idx)?,
+                    read_scalar_f32(row, &header, &offsets, y_idx)?,
+                    read_scalar_f32(row, &header, &offsets, z_idx)?,
+                    match i_idx {
+                        Some(idx) => read_scalar_f32(row, &header, &offsets, idx)?,
                         None => 1.0_f32,
                     },
-                });
-            }
+                )
+            };
+            all_finite &= x.is_finite() && y.is_finite() && z.is_finite();
+            points.push(LtMapDufoPointXyzi { x, y, z, intensity });
         }
         remaining -= batch;
     }
-
-    Ok((points, Some(all_finite)))
+    Ok((points, Some(all_finite), kind))
 }
 
 pub fn read_pcd_xyzi(path: &Path) -> MapResult<Vec<LtMapDufoPointXyzi>> {
-    let (points, _, _) = read_pcd_xyzi_checked(path, 1)?;
-    Ok(points)
+    Ok(read_pcd_xyzi_checked(path)?.0)
 }
 
-pub fn write_pcd_xyzi(path: &Path, points: &[LtMapDufoPointXyzi]) -> MapResult<()> {
+fn write_binary_xyzi_iter<'a>(
+    path: &Path,
+    count: u64,
+    points: impl Iterator<Item = &'a LtMapDufoPointXyzi>,
+) -> MapResult<()> {
     let file = File::create(path)
         .map_err(|_| MapError::io(format!("failed to write PCD: {}", path.display())))?;
     let mut out = BufWriter::with_capacity(PARTITION_OUT_BUF_BYTES, file);
@@ -4598,138 +3054,21 @@ pub fn write_pcd_xyzi(path: &Path, points: &[LtMapDufoPointXyzi]) -> MapResult<(
          SIZE 4 4 4 4\n\
          TYPE F F F F\n\
          COUNT 1 1 1 1\n\
-         WIDTH {}\n\
+         WIDTH {count}\n\
          HEIGHT 1\n\
          VIEWPOINT 0 0 0 1 0 0 0\n\
-         POINTS {}\n\
-         DATA binary\n",
-        points.len(),
-        points.len()
+         POINTS {count}\n\
+         DATA binary\n"
     );
     out.write_all(header.as_bytes())
         .map_err(|_| MapError::io(format!("failed to write PCD: {}", path.display())))?;
-    let mut buf = Vec::with_capacity(points.len().min(65_536) * 16);
-    for chunk in points.chunks(65_536) {
-        buf.clear();
-        for p in chunk {
-            buf.extend_from_slice(&p.x.to_le_bytes());
-            buf.extend_from_slice(&p.y.to_le_bytes());
-            buf.extend_from_slice(&p.z.to_le_bytes());
-            buf.extend_from_slice(&p.intensity.to_le_bytes());
-        }
-        out.write_all(&buf)
-            .map_err(|_| MapError::io(format!("failed to finish PCD output: {}", path.display())))?;
-    }
-    out.flush()
-        .map_err(|_| MapError::io(format!("failed to finish PCD output: {}", path.display())))?;
-    Ok(())
-}
-
-fn write_partition_header<W: Write>(
-    out: &mut W,
-    header: &RawPcdHeader,
-    points: u64,
-    force_binary: bool,
-) -> MapResult<()> {
-    let mut has_width = false;
-    let mut has_height = false;
-    for line in &header.lines {
-        let key = line.split_whitespace().next().unwrap_or("");
-        match key {
-            "WIDTH" => {
-                writeln!(out, "WIDTH {points}")
-                    .map_err(|_| MapError::io("failed to write PCD partition header"))?;
-                has_width = true;
-            }
-            "HEIGHT" => {
-                writeln!(out, "HEIGHT 1")
-                    .map_err(|_| MapError::io("failed to write PCD partition header"))?;
-                has_height = true;
-            }
-            "POINTS" => {
-                writeln!(out, "POINTS {points}")
-                    .map_err(|_| MapError::io("failed to write PCD partition header"))?;
-            }
-            "DATA" => {
-                if !has_width {
-                    writeln!(out, "WIDTH {points}")
-                        .map_err(|_| MapError::io("failed to write PCD partition header"))?;
-                }
-                if !has_height {
-                    writeln!(out, "HEIGHT 1")
-                        .map_err(|_| MapError::io("failed to write PCD partition header"))?;
-                }
-                if force_binary {
-                    writeln!(out, "DATA binary")
-                        .map_err(|_| MapError::io("failed to write PCD partition header"))?;
-                } else {
-                    writeln!(out, "{line}")
-                        .map_err(|_| MapError::io("failed to write PCD partition header"))?;
-                }
-            }
-            _ => {
-                writeln!(out, "{line}")
-                    .map_err(|_| MapError::io("failed to write PCD partition header"))?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn write_removed_from_mem(
-    path: &Path,
-    source: &[LtMapDufoPointXyzi],
-    remove_mask: &[u8],
-    removed_count: u64,
-    with_intensity: bool,
-) -> MapResult<()> {
-    let file = File::create(path)
-        .map_err(|_| MapError::io(format!("failed to write PCD: {}", path.display())))?;
-    let mut out = BufWriter::with_capacity(PARTITION_OUT_BUF_BYTES, file);
-    let header = if with_intensity {
-        format!(
-            "# .PCD v0.7 - Point Cloud Data file format\n\
-             VERSION 0.7\n\
-             FIELDS x y z intensity\n\
-             SIZE 4 4 4 4\n\
-             TYPE F F F F\n\
-             COUNT 1 1 1 1\n\
-             WIDTH {removed_count}\n\
-             HEIGHT 1\n\
-             VIEWPOINT 0 0 0 1 0 0 0\n\
-             POINTS {removed_count}\n\
-             DATA binary\n"
-        )
-    } else {
-        format!(
-            "# .PCD v0.7 - Point Cloud Data file format\n\
-             VERSION 0.7\n\
-             FIELDS x y z\n\
-             SIZE 4 4 4\n\
-             TYPE F F F\n\
-             COUNT 1 1 1\n\
-             WIDTH {removed_count}\n\
-             HEIGHT 1\n\
-             VIEWPOINT 0 0 0 1 0 0 0\n\
-             POINTS {removed_count}\n\
-             DATA binary\n"
-        )
-    };
-    out.write_all(header.as_bytes())
-        .map_err(|_| MapError::io(format!("failed to write PCD: {}", path.display())))?;
-    let stride = if with_intensity { 16 } else { 12 };
-    let mut buf = Vec::with_capacity(removed_count.min(65_536) as usize * stride);
-    for (p, &flag) in source.iter().zip(remove_mask.iter()) {
-        if flag == 0 {
-            continue;
-        }
+    let mut buf = Vec::with_capacity(count.min(65_536) as usize * 16);
+    for p in points {
         buf.extend_from_slice(&p.x.to_le_bytes());
         buf.extend_from_slice(&p.y.to_le_bytes());
         buf.extend_from_slice(&p.z.to_le_bytes());
-        if with_intensity {
-            buf.extend_from_slice(&p.intensity.to_le_bytes());
-        }
-        if buf.len() >= 65_536 * stride {
+        buf.extend_from_slice(&p.intensity.to_le_bytes());
+        if buf.len() >= 65_536 * 16 {
             out.write_all(&buf)
                 .map_err(|_| MapError::io("failed to finish PCD partition outputs"))?;
             buf.clear();
@@ -4743,108 +3082,71 @@ fn write_removed_from_mem(
         .map_err(|_| MapError::io("failed to finish PCD partition outputs"))
 }
 
-fn write_removed_from_source(
-    source: &Path,
-    removed: &Path,
-    remove_mask: &[u8],
-) -> MapResult<()> {
-    let file = File::open(source)
-        .map_err(|_| MapError::io(format!("failed to open PCD: {}", source.display())))?;
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
-    let header = read_pcd_header(&mut reader, source)?;
-    if remove_mask.len() as u64 != header.points || !remove_mask.iter().all(|&v| v <= 1) {
-        return Err(MapError::invalid_arg(
-            "PCD partition mask must contain one 0/1 entry per source point",
-        ));
-    }
-    let removed_count = remove_mask.iter().filter(|&&v| v == 1).count() as u64;
-    let removed_file = File::create(removed)
-        .map_err(|_| MapError::io("failed to open PCD partition outputs"))?;
-    let mut removed_out = BufWriter::with_capacity(PARTITION_OUT_BUF_BYTES, removed_file);
-    let force_binary = header.data == "binary_compressed";
-    write_partition_header(&mut removed_out, &header, removed_count, force_binary)?;
+pub fn write_pcd_xyzi(path: &Path, points: &[LtMapDufoPointXyzi]) -> MapResult<()> {
+    write_binary_xyzi_iter(path, points.len() as u64, points.iter())
+}
 
-    if header.data == "binary" {
-        let stride = header.stride();
-        let total = remove_mask.len();
-        if total > 0 {
-            let chunk_points = (BULK_READ_CHUNK_BYTES / stride).max(1);
-            let mut in_buf = vec![0u8; total.min(chunk_points) * stride];
-            let mut offset = 0usize;
-            while offset < total {
-                let batch = (total - offset).min(chunk_points);
-                let bytes = batch * stride;
-                reader.read_exact(&mut in_buf[..bytes]).map_err(|_| {
-                    MapError::format(format!("truncated PCD point data: {}", source.display()))
-                })?;
-                let mut j = 0usize;
-                while j < batch {
-                    if remove_mask[offset + j] == 0 {
-                        j += 1;
-                        continue;
-                    }
-                    let mut run_end = j + 1;
-                    while run_end < batch && remove_mask[offset + run_end] != 0 {
-                        run_end += 1;
-                    }
-                    removed_out
-                        .write_all(&in_buf[j * stride..run_end * stride])
-                        .map_err(|_| MapError::io("failed to finish PCD partition outputs"))?;
-                    j = run_end;
+fn write_partition_header<W: Write>(
+    out: &mut W,
+    header: &RawPcdHeader,
+    points: u64,
+    force_binary: bool,
+) -> MapResult<()> {
+    let (mut has_width, mut has_height) = (false, false);
+    let err = |_| MapError::io("failed to write PCD partition header");
+    for line in &header.lines {
+        match line.split_whitespace().next().unwrap_or("") {
+            "WIDTH" => {
+                writeln!(out, "WIDTH {points}").map_err(err)?;
+                has_width = true;
+            }
+            "HEIGHT" => {
+                writeln!(out, "HEIGHT 1").map_err(err)?;
+                has_height = true;
+            }
+            "POINTS" => writeln!(out, "POINTS {points}").map_err(err)?,
+            "DATA" => {
+                if !has_width {
+                    writeln!(out, "WIDTH {points}").map_err(err)?;
                 }
-                offset += batch;
+                if !has_height {
+                    writeln!(out, "HEIGHT 1").map_err(err)?;
+                }
+                if force_binary {
+                    writeln!(out, "DATA binary").map_err(err)?;
+                } else {
+                    writeln!(out, "{line}").map_err(err)?;
+                }
             }
-        }
-    } else if header.data == "binary_compressed" {
-        let data = decompress_pcd_payload(&mut reader, &header, source)?;
-        let count = remove_mask.len();
-        let stride = header.stride();
-        let offsets = header.field_offsets(true);
-        let mut field_bases = Vec::with_capacity(header.fields.len());
-        let mut base = 0usize;
-        for f in 0..header.fields.len() {
-            field_bases.push(base);
-            base += count * header.counts[f] * header.sizes[f];
-        }
-        let mut row = vec![0u8; stride];
-        for (i, &flag) in remove_mask.iter().enumerate() {
-            if flag == 0 {
-                continue;
-            }
-            for f in 0..header.fields.len() {
-                let fsz = header.counts[f] * header.sizes[f];
-                let src_off = field_bases[f] + i * fsz;
-                row[offsets[f]..offsets[f] + fsz].copy_from_slice(&data[src_off..src_off + fsz]);
-            }
-            removed_out
-                .write_all(&row)
-                .map_err(|_| MapError::io("failed to finish PCD partition outputs"))?;
-        }
-    } else {
-        let expected_scalars = header.total_ascii_scalars();
-        let mut line = String::new();
-        for &flag in remove_mask {
-            if !read_ascii_row(&mut reader, expected_scalars, source, &mut line)? {
-                return Err(MapError::format(format!(
-                    "truncated ASCII PCD point data: {}",
-                    source.display()
-                )));
-            }
-            if flag != 0 {
-                writeln!(removed_out, "{line}")
-                    .map_err(|_| MapError::io("failed to finish PCD partition outputs"))?;
-            }
-        }
-        if read_ascii_row(&mut reader, expected_scalars, source, &mut line)? {
-            return Err(MapError::format(format!(
-                "inconsistent ASCII PCD point count: {}",
-                source.display()
-            )));
+            _ => writeln!(out, "{line}").map_err(err)?,
         }
     }
-    removed_out
-        .flush()
-        .map_err(|_| MapError::io("failed to finish PCD partition outputs"))
+    Ok(())
+}
+
+fn write_removed_from_mem(
+    path: &Path,
+    source: &[LtMapDufoPointXyzi],
+    remove_mask: &[u8],
+    removed_count: u64,
+    with_intensity: bool,
+) -> MapResult<()> {
+    if !with_intensity {
+        let xyz: Vec<LtMapPointXyz> = source
+            .iter()
+            .zip(remove_mask.iter())
+            .filter_map(|(p, &flag)| (flag != 0).then_some(LtMapPointXyz { x: p.x, y: p.y, z: p.z }))
+            .collect();
+        return write_binary_xyz_pcd_file(path, &xyz);
+    }
+    write_binary_xyzi_iter(
+        path,
+        removed_count,
+        source
+            .iter()
+            .zip(remove_mask.iter())
+            .filter_map(|(p, &flag)| (flag != 0).then_some(p)),
+    )
 }
 
 fn backup_map_pcd(map_pcd: &Path, backup_pcd: &Path) -> Result<(), String> {
@@ -4852,19 +3154,15 @@ fn backup_map_pcd(map_pcd: &Path, backup_pcd: &Path) -> Result<(), String> {
         return Ok(());
     }
     if fs::hard_link(map_pcd, backup_pcd).is_err() {
-        fs::copy(map_pcd, backup_pcd).map_err(|e| {
-            format!(
-                "failed to backup map.pcd to {}: {e}",
-                backup_pcd.display()
-            )
-        })?;
+        fs::copy(map_pcd, backup_pcd)
+            .map_err(|e| format!("failed to backup map.pcd to {}: {e}", backup_pcd.display()))?;
     }
     Ok(())
 }
 
-pub fn partition_pcd(
+fn partition_pcd_impl(
     source: &Path,
-    clean: &Path,
+    clean: Option<&Path>,
     removed: &Path,
     remove_mask: &[u8],
 ) -> MapResult<()> {
@@ -4872,7 +3170,6 @@ pub fn partition_pcd(
         .map_err(|_| MapError::io(format!("failed to open PCD: {}", source.display())))?;
     let mut reader = BufReader::with_capacity(256 * 1024, file);
     let header = read_pcd_header(&mut reader, source)?;
-
     if remove_mask.len() as u64 != header.points || !remove_mask.iter().all(|&v| v <= 1) {
         return Err(MapError::invalid_arg(
             "PCD partition mask must contain one 0/1 entry per source point",
@@ -4880,33 +3177,33 @@ pub fn partition_pcd(
     }
 
     let removed_count = remove_mask.iter().filter(|&&v| v == 1).count() as u64;
-    let clean_file = File::create(clean)
-        .map_err(|_| MapError::io("failed to open PCD partition outputs"))?;
+    let force_binary = header.data == "binary_compressed";
+    let mut clean_out = match clean {
+        Some(path) => {
+            let f = File::create(path)
+                .map_err(|_| MapError::io("failed to open PCD partition outputs"))?;
+            let mut w = BufWriter::with_capacity(PARTITION_OUT_BUF_BYTES, f);
+            write_partition_header(&mut w, &header, header.points - removed_count, force_binary)?;
+            Some(w)
+        }
+        None => None,
+    };
     let removed_file = File::create(removed)
         .map_err(|_| MapError::io("failed to open PCD partition outputs"))?;
-    let mut clean_out = BufWriter::with_capacity(PARTITION_OUT_BUF_BYTES, clean_file);
     let mut removed_out = BufWriter::with_capacity(PARTITION_OUT_BUF_BYTES, removed_file);
-
-    let force_binary = header.data == "binary_compressed";
-    write_partition_header(
-        &mut clean_out,
-        &header,
-        header.points - removed_count,
-        force_binary,
-    )?;
     write_partition_header(&mut removed_out, &header, removed_count, force_binary)?;
 
+    let write_err = || MapError::io("failed to finish PCD partition outputs");
     if header.data == "binary" {
         let stride = header.stride();
         let total = remove_mask.len();
         if total > 0 {
-            let chunk_points = (BULK_READ_CHUNK_BYTES / stride).max(1);
-            let mut in_buf = vec![0u8; total.min(chunk_points) * stride];
+            let chunk_pts = (BULK_READ_CHUNK_BYTES / stride).max(1);
+            let mut in_buf = vec![0u8; total.min(chunk_pts) * stride];
             let mut offset = 0usize;
             while offset < total {
-                let batch = (total - offset).min(chunk_points);
-                let bytes = batch * stride;
-                reader.read_exact(&mut in_buf[..bytes]).map_err(|_| {
+                let batch = (total - offset).min(chunk_pts);
+                reader.read_exact(&mut in_buf[..batch * stride]).map_err(|_| {
                     MapError::format(format!("truncated PCD point data: {}", source.display()))
                 })?;
                 let mut j = 0usize;
@@ -4918,13 +3215,9 @@ pub fn partition_pcd(
                     }
                     let slice = &in_buf[j * stride..run_end * stride];
                     if flag != 0 {
-                        removed_out.write_all(slice).map_err(|_| {
-                            MapError::io("failed to finish PCD partition outputs")
-                        })?;
-                    } else {
-                        clean_out.write_all(slice).map_err(|_| {
-                            MapError::io("failed to finish PCD partition outputs")
-                        })?;
+                        removed_out.write_all(slice).map_err(|_| write_err())?;
+                    } else if let Some(co) = clean_out.as_mut() {
+                        co.write_all(slice).map_err(|_| write_err())?;
                     }
                     j = run_end;
                 }
@@ -4933,34 +3226,31 @@ pub fn partition_pcd(
         }
     } else if header.data == "binary_compressed" {
         let data = decompress_pcd_payload(&mut reader, &header, source)?;
-        let count = remove_mask.len();
-        let stride = header.stride();
-        let offsets = header.field_offsets(true);
-        let mut field_bases = Vec::with_capacity(header.fields.len());
+        let (count, stride, offsets) = (remove_mask.len(), header.stride(), header.field_offsets(true));
+        let mut bases = Vec::with_capacity(header.fields.len());
         let mut base = 0usize;
         for f in 0..header.fields.len() {
-            field_bases.push(base);
+            bases.push(base);
             base += count * header.counts[f] * header.sizes[f];
         }
         let mut row = vec![0u8; stride];
         for (i, &flag) in remove_mask.iter().enumerate() {
+            if flag == 0 && clean_out.is_none() {
+                continue;
+            }
             for f in 0..header.fields.len() {
                 let fsz = header.counts[f] * header.sizes[f];
-                let src_off = field_bases[f] + i * fsz;
-                row[offsets[f]..offsets[f] + fsz].copy_from_slice(&data[src_off..src_off + fsz]);
+                row[offsets[f]..offsets[f] + fsz]
+                    .copy_from_slice(&data[bases[f] + i * fsz..bases[f] + (i + 1) * fsz]);
             }
             if flag != 0 {
-                removed_out
-                    .write_all(&row)
-                    .map_err(|_| MapError::io("failed to finish PCD partition outputs"))?;
-            } else {
-                clean_out
-                    .write_all(&row)
-                    .map_err(|_| MapError::io("failed to finish PCD partition outputs"))?;
+                removed_out.write_all(&row).map_err(|_| write_err())?;
+            } else if let Some(co) = clean_out.as_mut() {
+                co.write_all(&row).map_err(|_| write_err())?;
             }
         }
     } else {
-        let expected_scalars = header.total_ascii_scalars();
+        let expected_scalars: usize = header.counts.iter().sum();
         let mut line = String::new();
         for &flag in remove_mask {
             if !read_ascii_row(&mut reader, expected_scalars, source, &mut line)? {
@@ -4969,13 +3259,11 @@ pub fn partition_pcd(
                     source.display()
                 )));
             }
-            let target = if flag != 0 {
-                &mut removed_out
-            } else {
-                &mut clean_out
-            };
-            writeln!(target, "{line}")
-                .map_err(|_| MapError::io("failed to finish PCD partition outputs"))?;
+            if flag != 0 {
+                writeln!(removed_out, "{line}").map_err(|_| write_err())?;
+            } else if let Some(co) = clean_out.as_mut() {
+                writeln!(co, "{line}").map_err(|_| write_err())?;
+            }
         }
         if read_ascii_row(&mut reader, expected_scalars, source, &mut line)? {
             return Err(MapError::format(format!(
@@ -4985,13 +3273,23 @@ pub fn partition_pcd(
         }
     }
 
-    clean_out
-        .flush()
-        .map_err(|_| MapError::io("failed to finish PCD partition outputs"))?;
-    removed_out
-        .flush()
-        .map_err(|_| MapError::io("failed to finish PCD partition outputs"))?;
-    Ok(())
+    if let Some(co) = clean_out.as_mut() {
+        co.flush().map_err(|_| write_err())?;
+    }
+    removed_out.flush().map_err(|_| write_err())
+}
+
+fn write_removed_from_source(source: &Path, removed: &Path, remove_mask: &[u8]) -> MapResult<()> {
+    partition_pcd_impl(source, None, removed, remove_mask)
+}
+
+pub fn partition_pcd(
+    source: &Path,
+    clean: &Path,
+    removed: &Path,
+    remove_mask: &[u8],
+) -> MapResult<()> {
+    partition_pcd_impl(source, Some(clean), removed, remove_mask)
 }
 
 // ============================================================================
@@ -5206,6 +3504,7 @@ pub fn write_cleaned_map(options: &SaveMapOptions, remove_mask: &[u8]) -> CleanS
             String::new()
         },
         under_floor: UnderFloorStats::default(),
+        vertical_glass: VerticalGlassStats::default(),
         kept_points_xyz: None,
     };
     res.stats.dry_run = 0;
@@ -5276,6 +3575,17 @@ fn all_points_finite(points: &[LtMapDufoPointXyzi]) -> bool {
 }
 
 pub fn clean_static_map(options: &CleanStaticOptions) -> CleanStaticResult {
+    clean_static_map_with_cancel(options, None)
+}
+
+pub fn clean_static_map_with_cancel(
+    options: &CleanStaticOptions,
+    cancel: Option<&AtomicBool>,
+) -> CleanStaticResult {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if is_cancelled() {
+        return CleanStaticResult::fail("cancelled", "cancelled");
+    }
     if options.map_dir.as_os_str().is_empty() {
         return CleanStaticResult::fail("missing_map_dir", "missing --map-dir");
     }
@@ -5540,220 +3850,13 @@ pub fn clean_static_map(options: &CleanStaticOptions) -> CleanStaticResult {
         );
     }
 
-    // Ultra-fast path: `LTDUFO03` cache + single-pass parallel stream-filter avoids
-    // materializing `source_map` (187 MB), `remove_mask` (11.7 MB), and `under_floor`.
-    let cache_path = map_dir.join(DUFO_CACHE_FILENAME);
-    let can_stream_cache = options.keyframe_step_m == 0.0
-        && cache_path.is_file()
-        && (options.dry_run || (options.skip_clean_pcd_write && options.collect_kept_xyz));
-    let expected_digest = if options.keyframe_step_m == 0.0 && cache_path.is_file() {
-        let digest_input: Vec<(&str, LtMapDufoPose)> = matched_scans
-            .iter()
-            .map(|s| (s.name.as_str(), s.pose))
-            .collect();
-        compute_poses_digest(&digest_input)
-    } else {
-        0
-    };
-
-    if can_stream_cache {
-        if let Ok(mut file) = File::open(&map_pcd) {
-            if let Ok(meta) = file.metadata() {
-                let mut reader = BufReader::with_capacity(64 * 1024, file);
-                if let Ok(header) = read_pcd_header_from_buf(&mut reader, &map_pcd, Some(meta.len()))
-                {
-                    let is_f32 = |idx: usize| {
-                        header.types[idx] == b'F' && header.sizes[idx] == 4 && header.counts[idx] == 1
-                    };
-                    if header.data == "binary" && header.points > 0 {
-                        let x_idx = header.field_index("x").unwrap();
-                        let y_idx = header.field_index("y").unwrap();
-                        let z_idx = header.field_index("z").unwrap();
-                        let i_idx = header.field_index("intensity");
-                        if is_f32(x_idx)
-                            && is_f32(y_idx)
-                            && is_f32(z_idx)
-                            && i_idx.map_or(true, is_f32)
-                        {
-                            let count = header.points as usize;
-                            if let Some(parsed) = try_parse_cache_v3(
-                                &cache_path,
-                                &dufo_cfg,
-                                sensor_origin,
-                                matched_scans.len(),
-                                expected_digest,
-                                count,
-                                options.remove_under_floor,
-                                options.remove_under_floor,
-                            ) {
-                                let pcd_kind = classify_binary_pcd(&header);
-                                let offsets = header.field_offsets(true);
-                                let stride = header.stride();
-                                file = reader.into_inner();
-                                if verify_binary_sample_digest(
-                                    &mut file,
-                                    header.payload_offset,
-                                    stride,
-                                    offsets[x_idx],
-                                    offsets[y_idx],
-                                    offsets[z_idx],
-                                    count,
-                                    parsed.sample_digest,
-                                )
-                                .unwrap_or(false)
-                                {
-                                    drop(file);
-                                    let collect_removed = !options.dry_run
-                                        && matches!(
-                                            pcd_kind,
-                                            BinaryPcdKind::XyziF32 | BinaryPcdKind::XyzF32
-                                        );
-                                    let pre_removed = count_mask_bits(&parsed.packed_mask);
-                                    let collect_kept = options.collect_kept_xyz
-                                        && !(!options.dry_run
-                                            && options.apply_to_map
-                                            && pre_removed == header.points);
-                                    if let Ok(outcome) = stream_filter_cached_binary(
-                                        &map_pcd,
-                                        &header,
-                                        offsets[x_idx],
-                                        offsets[y_idx],
-                                        offsets[z_idx],
-                                        i_idx.map(|i| offsets[i]),
-                                        &parsed,
-                                        collect_kept,
-                                        collect_removed,
-                                        dufo_cfg.num_threads,
-                                    ) {
-                                        if outcome.spans_ok {
-                                            if !outcome.all_finite {
-                                                return CleanStaticResult::fail(
-                                                    "invalid_map_point",
-                                                    "map.pcd contains non-finite coordinates",
-                                                );
-                                            }
-                                            if !options.dry_run
-                                                && options.apply_to_map
-                                                && outcome.removed_count == header.points
-                                            {
-                                                return CleanStaticResult::fail(
-                                                    "empty_clean_map",
-                                                    "refusing to replace map.pcd with an empty result; use --dry-run to inspect",
-                                                );
-                                            }
-                                            let source_points = header.points;
-                                            let removed_points = outcome.removed_count;
-                                            let kept_points = source_points - removed_points;
-                                            let mut res = CleanStaticResult {
-                                                stats: LtMapDufoCleanStats {
-                                                    success: 1,
-                                                    dry_run: u8::from(options.dry_run),
-                                                    applied: 0,
-                                                    _pad: [0; 5],
-                                                    unmatched_patch_count: patches.len() as u64
-                                                        - matched_patches,
-                                                    patch_count: matched_patches,
-                                                    pose_count: poses.len() as u64,
-                                                    source_points,
-                                                    kept_points,
-                                                    removed_points,
-                                                },
-                                                reason_code: if options.dry_run {
-                                                    "analyzed".to_string()
-                                                } else {
-                                                    "cleaned".to_string()
-                                                },
-                                                message: if options.dry_run {
-                                                    "analysis completed; no files written"
-                                                        .to_string()
-                                                } else {
-                                                    "DUFOMap saved-map cleanup completed"
-                                                        .to_string()
-                                                },
-                                                clean_pcd: String::new(),
-                                                removed_pcd: String::new(),
-                                                backup_pcd: String::new(),
-                                                under_floor: parsed.under_floor,
-                                                kept_points_xyz: outcome.kept_points,
-                                            };
-                                            if !options.dry_run {
-                                                if let Some(parent) = removed_path.parent() {
-                                                    if !parent.as_os_str().is_empty() {
-                                                        if let Err(e) = fs::create_dir_all(parent) {
-                                                            return CleanStaticResult::fail(
-                                                                "exception",
-                                                                format!(
-                                                                    "failed to create directory: {e}"
-                                                                ),
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                                let write_res = match pcd_kind {
-                                                    BinaryPcdKind::XyziF32 => write_removed_chunks(
-                                                        &removed_path,
-                                                        &outcome.removed_chunks,
-                                                        removed_points,
-                                                        true,
-                                                    ),
-                                                    BinaryPcdKind::XyzF32 => write_removed_chunks(
-                                                        &removed_path,
-                                                        &outcome.removed_chunks,
-                                                        removed_points,
-                                                        false,
-                                                    ),
-                                                    BinaryPcdKind::Other => {
-                                                        let full_mask = unpack_mask_bits(
-                                                            &parsed.packed_mask,
-                                                            count,
-                                                            dufo_cfg.num_threads,
-                                                        );
-                                                        write_removed_from_source(
-                                                            &map_pcd,
-                                                            &removed_path,
-                                                            &full_mask,
-                                                        )
-                                                    }
-                                                };
-                                                if let Err(e) = write_res {
-                                                    return CleanStaticResult::fail(
-                                                        "exception",
-                                                        e.message,
-                                                    );
-                                                }
-                                                if options.apply_to_map {
-                                                    if let Err(msg) =
-                                                        backup_map_pcd(&map_pcd, &backup_path)
-                                                    {
-                                                        return CleanStaticResult::fail(
-                                                            "backup_failed",
-                                                            msg,
-                                                        );
-                                                    }
-                                                    res.backup_pcd =
-                                                        generic_path_string(&backup_path);
-                                                    res.stats.applied = 1;
-                                                }
-                                                res.removed_pcd =
-                                                    generic_path_string(&removed_path);
-                                            }
-                                            return res;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    if is_cancelled() {
+        return CleanStaticResult::fail("cancelled", "cancelled");
     }
-
-    let (source_map, finite_checked, pcd_kind) =
-        match read_pcd_xyzi_checked(&map_pcd, dufo_cfg.num_threads) {
-            Ok(v) => v,
-            Err(e) => return CleanStaticResult::fail("exception", e.message),
-        };
+    let (source_map, finite_checked, pcd_kind) = match read_pcd_xyzi_checked(&map_pcd) {
+        Ok(v) => v,
+        Err(e) => return CleanStaticResult::fail("exception", e.message),
+    };
     if source_map.is_empty() {
         return CleanStaticResult::fail("empty_source_map", "map.pcd contains no points");
     }
@@ -5767,338 +3870,235 @@ pub fn clean_static_map(options: &CleanStaticOptions) -> CleanStaticResult {
 
     let mut remove_mask = vec![0u8; source_map.len()];
     let mut under_floor = UnderFloorStats::default();
+    let mut vertical_glass = VerticalGlassStats::default();
 
-    // Fallback cache check (for non-streaming CLI `--apply` or non-binary PCDs).
-    let cache_hit = if options.keyframe_step_m == 0.0 && cache_path.is_file() {
-        try_load_verified_cache(
-            &cache_path,
-            &dufo_cfg,
-            sensor_origin,
-            matched_scans.len(),
-            expected_digest,
+    let need_spans = options.remove_under_floor || options.remove_vertical_glass;
+    let all_frames: Vec<(String, PathBuf, LtMapDufoPose)> = if need_spans {
+        matched_scans
+            .iter()
+            .map(|s| (s.name.clone(), s.path.clone(), s.pose))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let selected_scans = select_keyframes(matched_scans, options.keyframe_step_m);
+
+    let shared_scan_meta: Mutex<HashMap<String, ScanSpanMeta>> =
+        Mutex::new(HashMap::with_capacity(if need_spans {
+            selected_scans.len()
+        } else {
+            0
+        }));
+    let collect_meta = need_spans;
+    let has_scan_points = AtomicBool::new(false);
+    let next_scan = AtomicUsize::new(0);
+    let first_error: Mutex<Option<(usize, String, String)>> = Mutex::new(None);
+    let failed_flag = AtomicBool::new(false);
+    let worker_count = dufo_cfg.num_threads.min(selected_scans.len().max(1));
+
+    let target_grid = if dufo_cfg.inflate_unknown <= 1 {
+        match TargetGrid::from_points(
             &source_map,
-            options.remove_under_floor,
-        )
+            dufo_cfg.resolution_m,
+            dufo_cfg.num_threads,
+        ) {
+            Ok(g) => Some(g),
+            Err(e) => return CleanStaticResult::fail("exception", e.message),
+        }
     } else {
         None
     };
-
-    if let Some((cached_mask, cached_spans, cached_uf, has_uf)) = cache_hit {
-        remove_mask = cached_mask;
-        if !options.remove_under_floor {
-            under_floor.skip_reason = "disabled".into();
-        } else if has_uf {
-            under_floor = cached_uf;
-        } else {
-            let frame_poses: Vec<LtMapDufoPose> = matched_scans.iter().map(|s| s.pose).collect();
-            under_floor = mark_under_floor_threads(
-                &frame_poses,
-                sensor_origin,
-                &cached_spans,
-                &source_map,
-                &mut remove_mask,
-                dufo_cfg.num_threads,
-            );
-        }
-    } else {
-        let all_frames: Vec<(String, PathBuf, LtMapDufoPose)> = if options.remove_under_floor {
-            matched_scans
-                .iter()
-                .map(|s| (s.name.clone(), s.path.clone(), s.pose))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let selected_scans = select_keyframes(matched_scans, options.keyframe_step_m);
-
-        let shared_scan_meta: Mutex<HashMap<String, ScanSpanMeta>> =
-            Mutex::new(HashMap::with_capacity(if options.remove_under_floor {
-                selected_scans.len()
-            } else {
-                0
-            }));
-        let collect_meta = options.remove_under_floor;
-        let has_scan_points = AtomicBool::new(false);
-        let next_scan = AtomicUsize::new(0);
-        let first_error: Mutex<Option<(usize, String, String)>> = Mutex::new(None);
-        let failed_flag = AtomicBool::new(false);
-        let worker_count = dufo_cfg.num_threads.min(selected_scans.len().max(1));
-
-        if dufo_cfg.inflate_unknown <= 1 {
-            let target_grid = match TargetGrid::from_points(
-                &source_map,
-                dufo_cfg.resolution_m,
-                dufo_cfg.num_threads,
-            ) {
-                Ok(g) => g,
-                Err(e) => return CleanStaticResult::fail("exception", e.message),
-            };
-            std::thread::scope(|scope| {
-                for _ in 0..worker_count {
-                    let target_ref = &target_grid;
-                    scope.spawn(|| {
-                        let mut scratch = ScanScratch::new();
-                        let mut local_meta = Vec::new();
-                        loop {
-                            if failed_flag.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let idx = next_scan.fetch_add(1, Ordering::Relaxed);
-                            if idx >= selected_scans.len() {
-                                break;
-                            }
-                            let scan = &selected_scans[idx];
-                            let points = match read_pcd_xyzi(&scan.path) {
-                                Ok(pts) => pts,
-                                Err(e) => {
-                                    record_scan_error(
-                                        &first_error,
-                                        &failed_flag,
-                                        idx,
-                                        "exception",
-                                        e.message,
-                                    );
-                                    break;
-                                }
-                            };
-                            if !all_points_finite(&points) {
-                                record_scan_error(
-                                    &first_error,
-                                    &failed_flag,
-                                    idx,
-                                    "invalid_scan_point",
-                                    format!("scan contains non-finite coordinates: {}", scan.name),
-                                );
-                                break;
-                            }
-                            if !points.is_empty() {
-                                has_scan_points.store(true, Ordering::Relaxed);
-                            }
-                            if collect_meta {
-                                let xf = PoseTransform::from_pose(&scan.pose);
-                                let first_world =
-                                    points.first().map(|p| xf.apply_xyz(p.x, p.y, p.z));
-                                let last_world =
-                                    points.last().map(|p| xf.apply_xyz(p.x, p.y, p.z));
-                                local_meta.push((
-                                    scan.name.clone(),
-                                    ScanSpanMeta {
-                                        len: points.len(),
-                                        first_world,
-                                        last_world,
-                                    },
-                                ));
-                            }
-                            if let Err(e) = scratch.integrate_into_target(
-                                &dufo_cfg,
-                                &points,
-                                &scan.pose,
-                                sensor_origin,
-                                target_ref,
-                            ) {
-                                record_scan_error(
-                                    &first_error,
-                                    &failed_flag,
-                                    idx,
-                                    "exception",
-                                    e.message,
-                                );
-                                break;
-                            }
-                        }
-                        if !local_meta.is_empty() {
-                            let mut guard =
-                                shared_scan_meta.lock().unwrap_or_else(|e| e.into_inner());
-                            for (name, meta) in local_meta {
-                                guard.insert(name, meta);
-                            }
-                        }
-                    });
-                }
-            });
-            if let Some((_, reason, message)) =
-                first_error.into_inner().unwrap_or_else(|e| e.into_inner())
-            {
-                return CleanStaticResult::fail(reason, message);
-            }
-            if !has_scan_points.load(Ordering::Relaxed) {
-                return CleanStaticResult::fail(
-                    "no_matched_patch_evidence",
-                    "no patch PCD files matched poses.txt",
-                );
-            }
-            fill_mask_from_target(
-                &target_grid,
-                dufo_cfg.resolution_m,
-                dufo_cfg.num_threads,
-                &source_map,
-                &mut remove_mask,
-            );
-        } else {
-            let shared_seen_free: Mutex<FastHashMap<u64, WideBlock>> =
-                Mutex::new(fast_map_with_capacity(256));
-            std::thread::scope(|scope| {
-                for _ in 0..worker_count {
-                    scope.spawn(|| {
-                        let mut scratch = ScanScratch::new();
-                        let mut local_seen = fast_map_with_capacity::<u64, WideBlock>(256);
-                        let mut local_meta = Vec::new();
-                        loop {
-                            if failed_flag.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let idx = next_scan.fetch_add(1, Ordering::Relaxed);
-                            if idx >= selected_scans.len() {
-                                break;
-                            }
-                            let scan = &selected_scans[idx];
-                            let points = match read_pcd_xyzi(&scan.path) {
-                                Ok(pts) => pts,
-                                Err(e) => {
-                                    record_scan_error(
-                                        &first_error,
-                                        &failed_flag,
-                                        idx,
-                                        "exception",
-                                        e.message,
-                                    );
-                                    break;
-                                }
-                            };
-                            if !all_points_finite(&points) {
-                                record_scan_error(
-                                    &first_error,
-                                    &failed_flag,
-                                    idx,
-                                    "invalid_scan_point",
-                                    format!("scan contains non-finite coordinates: {}", scan.name),
-                                );
-                                break;
-                            }
-                            if !points.is_empty() {
-                                has_scan_points.store(true, Ordering::Relaxed);
-                            }
-                            if collect_meta {
-                                let xf = PoseTransform::from_pose(&scan.pose);
-                                let first_world =
-                                    points.first().map(|p| xf.apply_xyz(p.x, p.y, p.z));
-                                let last_world =
-                                    points.last().map(|p| xf.apply_xyz(p.x, p.y, p.z));
-                                local_meta.push((
-                                    scan.name.clone(),
-                                    ScanSpanMeta {
-                                        len: points.len(),
-                                        first_world,
-                                        last_world,
-                                    },
-                                ));
-                            }
-                            if let Err(e) = scratch.integrate_single_scan(
-                                &dufo_cfg,
-                                &points,
-                                &scan.pose,
-                                sensor_origin,
-                                &mut local_seen,
-                            ) {
-                                record_scan_error(
-                                    &first_error,
-                                    &failed_flag,
-                                    idx,
-                                    "exception",
-                                    e.message,
-                                );
-                                break;
-                            }
-                        }
-                        if !local_seen.is_empty() {
-                            let mut guard =
-                                shared_seen_free.lock().unwrap_or_else(|e| e.into_inner());
-                            merge_block_maps(&mut guard, local_seen);
-                        }
-                        if !local_meta.is_empty() {
-                            let mut guard =
-                                shared_scan_meta.lock().unwrap_or_else(|e| e.into_inner());
-                            for (name, meta) in local_meta {
-                                guard.insert(name, meta);
-                            }
-                        }
-                    });
-                }
-            });
-            if let Some((_, reason, message)) =
-                first_error.into_inner().unwrap_or_else(|e| e.into_inner())
-            {
-                return CleanStaticResult::fail(reason, message);
-            }
-            if !has_scan_points.load(Ordering::Relaxed) {
-                return CleanStaticResult::fail(
-                    "no_matched_patch_evidence",
-                    "no patch PCD files matched poses.txt",
-                );
-            }
-            let seen_free = shared_seen_free
-                .into_inner()
-                .unwrap_or_else(|e| e.into_inner());
-            fill_remove_mask_from_grid(
-                &seen_free,
-                dufo_cfg.resolution_m,
-                dufo_cfg.num_threads,
-                &source_map,
-                &mut remove_mask,
-            );
-        }
-
-        if !options.remove_under_floor {
-            under_floor.skip_reason = "disabled".into();
-        } else {
-            let mut scan_meta = shared_scan_meta
-                .into_inner()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut frame_poses = Vec::with_capacity(all_frames.len());
-            let mut frame_spans = Vec::with_capacity(all_frames.len());
-            let mut offset = 0usize;
-            let mut matched = true;
-            let close = |q: &LtMapDufoPointXyzi, p: [f32; 3]| {
-                (q.x - p[0]).abs() < 1e-3 && (q.y - p[1]).abs() < 1e-3 && (q.z - p[2]).abs() < 1e-3
-            };
-            for (name, path, pose) in &all_frames {
-                let meta = if let Some(m) = scan_meta.remove(name) {
-                    m
-                } else {
-                    // Only reached when --keyframe-step skipped this patch in the DUFOMap pass.
-                    let pts = match read_pcd_xyzi(path) {
-                        Ok(pts) => pts,
-                        Err(e) => return CleanStaticResult::fail("exception", e.message),
-                    };
-                    let xf = PoseTransform::from_pose(pose);
-                    ScanSpanMeta {
-                        len: pts.len(),
-                        first_world: pts.first().map(|p| xf.apply_xyz(p.x, p.y, p.z)),
-                        last_world: pts.last().map(|p| xf.apply_xyz(p.x, p.y, p.z)),
+    let shared_seen_free: Mutex<FastHashMap<u64, WideBlock>> = Mutex::new(
+        fast_map_with_capacity(if target_grid.is_none() { 256 } else { 0 }),
+    );
+    let target_ref = target_grid.as_ref();
+    let shared_seen_ref = &shared_seen_free;
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                let mut scratch = ScanScratch::new();
+                let mut local_seen =
+                    fast_map_with_capacity::<u64, WideBlock>(if target_ref.is_none() { 256 } else { 0 });
+                let mut local_meta = Vec::new();
+                loop {
+                    if failed_flag.load(Ordering::Relaxed) || is_cancelled() {
+                        break;
                     }
+                    let idx = next_scan.fetch_add(1, Ordering::Relaxed);
+                    if idx >= selected_scans.len() {
+                        break;
+                    }
+                    let scan = &selected_scans[idx];
+                    let points = match read_pcd_xyzi(&scan.path) {
+                        Ok(pts) => pts,
+                        Err(e) => {
+                            record_scan_error(
+                                &first_error,
+                                &failed_flag,
+                                idx,
+                                "exception",
+                                e.message,
+                            );
+                            break;
+                        }
+                    };
+                    if !all_points_finite(&points) {
+                        record_scan_error(
+                            &first_error,
+                            &failed_flag,
+                            idx,
+                            "invalid_scan_point",
+                            format!("scan contains non-finite coordinates: {}", scan.name),
+                        );
+                        break;
+                    }
+                    if !points.is_empty() {
+                        has_scan_points.store(true, Ordering::Relaxed);
+                    }
+                    if collect_meta {
+                        let xf = PoseTransform::from_pose(&scan.pose);
+                        local_meta.push((
+                            scan.name.clone(),
+                            ScanSpanMeta {
+                                len: points.len(),
+                                first_world: points.first().map(|p| xf.apply_xyz(p.x, p.y, p.z)),
+                                last_world: points.last().map(|p| xf.apply_xyz(p.x, p.y, p.z)),
+                            },
+                        ));
+                    }
+                    let integrate_res = match target_ref {
+                        Some(tg) => scratch.integrate_into_target(
+                            &dufo_cfg,
+                            &points,
+                            &scan.pose,
+                            sensor_origin,
+                            tg,
+                        ),
+                        None => scratch.integrate_single_scan(
+                            &dufo_cfg,
+                            &points,
+                            &scan.pose,
+                            sensor_origin,
+                            &mut local_seen,
+                        ),
+                    };
+                    if let Err(e) = integrate_res {
+                        record_scan_error(
+                            &first_error,
+                            &failed_flag,
+                            idx,
+                            "exception",
+                            e.message,
+                        );
+                        break;
+                    }
+                }
+                if !local_seen.is_empty() {
+                    let mut guard =
+                        shared_seen_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    merge_block_maps(&mut guard, local_seen);
+                }
+                if !local_meta.is_empty() {
+                    let mut guard =
+                        shared_scan_meta.lock().unwrap_or_else(|e| e.into_inner());
+                    for (name, meta) in local_meta {
+                        guard.insert(name, meta);
+                    }
+                }
+            });
+        }
+    });
+    if let Some((_, reason, message)) =
+        first_error.into_inner().unwrap_or_else(|e| e.into_inner())
+    {
+        return CleanStaticResult::fail(reason, message);
+    }
+    if is_cancelled() {
+        return CleanStaticResult::fail("cancelled", "cancelled");
+    }
+    if !has_scan_points.load(Ordering::Relaxed) {
+        return CleanStaticResult::fail(
+            "no_matched_patch_evidence",
+            "no patch PCD files matched poses.txt",
+        );
+    }
+    if let Some(tg) = target_grid {
+        fill_mask_from_target(
+            &tg,
+            dufo_cfg.resolution_m,
+            dufo_cfg.num_threads,
+            &source_map,
+            &mut remove_mask,
+        );
+    } else {
+        let seen_free = shared_seen_free
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        fill_remove_mask_from_grid(
+            &seen_free,
+            dufo_cfg.resolution_m,
+            dufo_cfg.num_threads,
+            &source_map,
+            &mut remove_mask,
+        );
+    }
+
+    if !need_spans {
+        under_floor.skip_reason = "disabled".into();
+        vertical_glass.skip_reason = "disabled".into();
+    } else {
+        let mut scan_meta = shared_scan_meta
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut frame_poses = Vec::with_capacity(all_frames.len());
+        let mut frame_spans = Vec::with_capacity(all_frames.len());
+        let mut offset = 0usize;
+        let mut matched = true;
+        let close = |q: &LtMapDufoPointXyzi, p: [f32; 3]| {
+            (q.x - p[0]).abs() < 1e-3 && (q.y - p[1]).abs() < 1e-3 && (q.z - p[2]).abs() < 1e-3
+        };
+        for (name, path, pose) in &all_frames {
+            let meta = if let Some(m) = scan_meta.remove(name) {
+                m
+            } else {
+                // Only reached when --keyframe-step skipped this patch in the DUFOMap pass.
+                let pts = match read_pcd_xyzi(path) {
+                    Ok(pts) => pts,
+                    Err(e) => return CleanStaticResult::fail("exception", e.message),
                 };
-                let end = offset.saturating_add(meta.len);
-                if end > source_map.len() {
+                let xf = PoseTransform::from_pose(pose);
+                ScanSpanMeta {
+                    len: pts.len(),
+                    first_world: pts.first().map(|p| xf.apply_xyz(p.x, p.y, p.z)),
+                    last_world: pts.last().map(|p| xf.apply_xyz(p.x, p.y, p.z)),
+                }
+            };
+            let end = offset.saturating_add(meta.len);
+            if end > source_map.len() {
+                matched = false;
+                break;
+            }
+            if let Some(fw) = meta.first_world {
+                if !close(&source_map[offset], fw) {
                     matched = false;
                     break;
                 }
-                if let Some(fw) = meta.first_world {
-                    if !close(&source_map[offset], fw) {
-                        matched = false;
-                        break;
-                    }
-                }
-                if let Some(lw) = meta.last_world {
-                    if !close(&source_map[end - 1], lw) {
-                        matched = false;
-                        break;
-                    }
-                }
-                frame_poses.push(*pose);
-                frame_spans.push((offset, end));
-                offset = end;
             }
-            if matched && offset == source_map.len() {
+            if let Some(lw) = meta.last_world {
+                if !close(&source_map[end - 1], lw) {
+                    matched = false;
+                    break;
+                }
+            }
+            frame_poses.push(*pose);
+            frame_spans.push((offset, end));
+            offset = end;
+        }
+        if matched && offset == source_map.len() {
+            if is_cancelled() {
+                return CleanStaticResult::fail("cancelled", "cancelled");
+            }
+            if options.remove_under_floor {
                 under_floor = mark_under_floor_threads(
                     &frame_poses,
                     sensor_origin,
@@ -6108,12 +4108,42 @@ pub fn clean_static_map(options: &CleanStaticOptions) -> CleanStaticResult {
                     dufo_cfg.num_threads,
                 );
             } else {
+                under_floor.skip_reason = "disabled".into();
+            }
+            if is_cancelled() {
+                return CleanStaticResult::fail("cancelled", "cancelled");
+            }
+            if options.remove_vertical_glass {
+                vertical_glass = mark_vertical_glass_threads(
+                    &frame_poses,
+                    sensor_origin,
+                    &frame_spans,
+                    &source_map,
+                    &mut remove_mask,
+                    dufo_cfg.num_threads,
+                );
+            } else {
+                vertical_glass.skip_reason = "disabled".into();
+            }
+        } else {
+            if options.remove_under_floor {
                 under_floor.frames = all_frames.len();
                 under_floor.skip_reason = "map_patch_mismatch".into();
+            } else {
+                under_floor.skip_reason = "disabled".into();
+            }
+            if options.remove_vertical_glass {
+                vertical_glass.frames = all_frames.len();
+                vertical_glass.skip_reason = "map_patch_mismatch".into();
+            } else {
+                vertical_glass.skip_reason = "disabled".into();
             }
         }
     }
 
+    if is_cancelled() {
+        return CleanStaticResult::fail("cancelled", "cancelled");
+    }
     let removed_points = remove_mask.iter().filter(|&&v| v == 1).count() as u64;
     let source_points = source_map.len() as u64;
     let kept_points = source_points - removed_points;
@@ -6164,6 +4194,7 @@ pub fn clean_static_map(options: &CleanStaticOptions) -> CleanStaticResult {
         removed_pcd: String::new(),
         backup_pcd: String::new(),
         under_floor,
+        vertical_glass,
         kept_points_xyz,
     };
 
@@ -6732,156 +4763,6 @@ mod tests {
         assert_eq!(mask_skip, vec![1, 0, 1]);
     }
 
-    // Verify dufo_cache.bin roundtrip, cache hit, and tamper invalidation.
-    #[test]
-    fn dufo_cache_roundtrip_and_tamper() {
-        let root = std::env::temp_dir().join(format!(
-            "lt_dufo_cache_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let patches = root.join("patches");
-        fs::create_dir_all(&patches).unwrap();
-
-        let ghost = pt(2.025, 0.025, 0.025);
-        let wall = pt(4.0, 0.0, 0.0);
-        let plane = make_wall_plane(4.0);
-        let scans_pts = [vec![ghost, wall], plane.clone(), plane.clone()];
-        let poses = [
-            ("p0.pcd", LtMapDufoPose::default()),
-            ("p1.pcd", LtMapDufoPose::default()),
-            ("p2.pcd", LtMapDufoPose::default()),
-        ];
-
-        let mut map_pts = Vec::new();
-        let mut spans = Vec::new();
-        let mut poses_txt = String::new();
-        for ((name, pose), pts) in poses.iter().zip(scans_pts.iter()) {
-            write_pcd_xyzi(&patches.join(name), pts).unwrap();
-            let xf = PoseTransform::from_pose(pose);
-            spans.push(DufoPatchSpan {
-                len: pts.len() as u32,
-                first_world: xf.apply_xyz(pts[0].x, pts[0].y, pts[0].z),
-                last_world: xf.apply_xyz(pts.last().unwrap().x, pts.last().unwrap().y, pts.last().unwrap().z),
-            });
-            for p in pts {
-                let w = xf.apply_xyz(p.x, p.y, p.z);
-                map_pts.push(pt(w[0], w[1], w[2]));
-            }
-            poses_txt.push_str(&format!("{name} 0 0 0 1 0 0 0\n"));
-        }
-        write_pcd_xyzi(&root.join("map.pcd"), &map_pts).unwrap();
-        fs::write(root.join("poses.txt"), &poses_txt).unwrap();
-        fs::write(root.join("scan_origin.txt"), "lidar_origin_in_patch 0 0 0\n").unwrap();
-
-        let mut map = DufoMap::with_resolution(0.05, -1.0).unwrap();
-        let batch: Vec<(&[LtMapDufoPointXyzi], LtMapDufoPose)> = scans_pts
-            .iter()
-            .zip(poses.iter())
-            .map(|(pts, (_, pose))| (pts.as_slice(), *pose))
-            .collect();
-        map.integrate_batch(&batch, [0.0; 3]).unwrap();
-        let digest = compute_poses_digest(&poses);
-        let dufo_poses: Vec<LtMapDufoPose> = poses.iter().map(|(_, p)| *p).collect();
-        map.snapshot_grid()
-            .eval_and_write_cache_with_poses(
-                &root.join(DUFO_CACHE_FILENAME),
-                [0.0; 3],
-                &dufo_poses,
-                digest,
-                &spans,
-                &map_pts,
-                4,
-            )
-            .unwrap();
-
-        let opts = CleanStaticOptions {
-            map_dir: root.clone(),
-            dry_run: true,
-            remove_under_floor: true,
-            ..CleanStaticOptions::default()
-        };
-        let baseline = {
-            let mut o = opts.clone();
-            o.keyframe_step_m = 0.0;
-            let cache_bak = root.join("cache.bak");
-            fs::rename(root.join(DUFO_CACHE_FILENAME), &cache_bak).unwrap();
-            let r = clean_static_map(&o);
-            fs::rename(&cache_bak, root.join(DUFO_CACHE_FILENAME)).unwrap();
-            r
-        };
-        // Corrupt patch payloads to prove cache-hit skips reading patch files entirely.
-        for (name, _) in &poses {
-            fs::write(patches.join(name), b"corrupt").unwrap();
-        }
-        let hit = clean_static_map(&opts);
-        assert_eq!(hit.stats.success, 1, "{}", hit.message);
-        assert_eq!(hit.stats.removed_points, baseline.stats.removed_points);
-        assert_eq!(hit.under_floor.skip_reason, baseline.under_floor.skip_reason);
-
-        // Verify streaming SaveMap fast path (skip_clean_pcd_write + collect_kept_xyz).
-        let save_hit = clean_static_map(&CleanStaticOptions {
-            map_dir: root.clone(),
-            apply_to_map: true,
-            overwrite: true,
-            collect_kept_xyz: true,
-            skip_clean_pcd_write: true,
-            remove_under_floor: true,
-            ..CleanStaticOptions::default()
-        });
-        assert_eq!(save_hit.stats.success, 1, "{}", save_hit.message);
-        assert_eq!(save_hit.stats.applied, 1);
-        assert_eq!(save_hit.stats.removed_points, baseline.stats.removed_points);
-        assert_eq!(
-            save_hit.kept_points_xyz.as_ref().map(Vec::len),
-            Some(map_pts.len() - baseline.stats.removed_points as usize)
-        );
-        assert!(root.join("map.removed.pcd").is_file());
-        assert!(root.join("map.before_clean.pcd").is_file());
-        assert!(!root.join("map.clean.pcd").exists());
-
-        // Changing a mid-file point invalidates cache via sample_digest.
-        let mut tampered_pts = map_pts.clone();
-        let mid_idx = tampered_pts.len() / 2;
-        tampered_pts[mid_idx].x += 1.0;
-        write_pcd_xyzi(&root.join("map.pcd"), &tampered_pts).unwrap();
-        let miss_mid = clean_static_map(&opts);
-        assert_eq!(miss_mid.stats.success, 0);
-        write_pcd_xyzi(&root.join("map.pcd"), &map_pts).unwrap();
-
-        // Changing pose invalidates cache and falls back to reading patches (fails on corrupt patch).
-        fs::write(
-            root.join("poses.txt"),
-            "p0.pcd 0.01 0 0 1 0 0 0\np1.pcd 0 0 0 1 0 0 0\np2.pcd 0 0 0 1 0 0 0\n",
-        )
-        .unwrap();
-        let miss = clean_static_map(&opts);
-        assert_eq!(miss.stats.success, 0);
-
-        // Restoring poses + changing sensor origin invalidates cache.
-        fs::write(root.join("poses.txt"), &poses_txt).unwrap();
-        fs::write(root.join("scan_origin.txt"), "lidar_origin_in_patch 0 0 0.2\n").unwrap();
-        let miss_origin = clean_static_map(&opts);
-        assert_eq!(miss_origin.stats.success, 0);
-
-        // Restoring origin + changing voxel size invalidates cache.
-        fs::write(root.join("scan_origin.txt"), "lidar_origin_in_patch 0 0 0\n").unwrap();
-        let mut opts_res = opts.clone();
-        opts_res.voxel_size_m = 0.10;
-        let miss_res = clean_static_map(&opts_res);
-        assert_eq!(miss_res.stats.success, 0);
-
-        // Truncated cache falls back to reading patches.
-        fs::write(root.join(DUFO_CACHE_FILENAME), b"LTDUFO03short").unwrap();
-        let miss_trunc = clean_static_map(&opts);
-        assert_eq!(miss_trunc.stats.success, 0);
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
     // Verify skip_clean_pcd_write preserves map.removed.pcd, backup, and empty_clean_map guard.
     #[test]
     fn skip_clean_write_keeps_backup_and_removed() {
@@ -7020,105 +4901,29 @@ mod tests {
         }
     }
 
-    // Verify DUFO-only cache hits via fallback and computes under_floor when requested.
+    // Upstream DUFOMap 0.10 m default cleans dynamic ghosts while preserving static walls.
     #[test]
-    fn dufo_only_cache_hits_with_uf() {
-        let root = std::env::temp_dir().join(format!(
-            "lt_dufo_only_cache_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let patches = root.join("patches");
-        fs::create_dir_all(&patches).unwrap();
+    fn default_resolution_010m() {
+        assert!((CleanStaticOptions::default().voxel_size_m - 0.10).abs() < 1e-12);
+        assert!((LtMapDufoConfig::default().resolution_m - 0.10).abs() < 1e-12);
 
-        let ghost = pt(2.025, 0.025, 0.025);
+        let mut map = DufoMap::new(LtMapDufoConfig::default()).unwrap();
+        let ghost = pt(2.05, 0.05, 0.05);
         let wall = pt(4.0, 0.0, 0.0);
+        let unseen = pt(10.0, 10.0, 10.0);
+        let id = LtMapDufoPose::default();
         let plane = make_wall_plane(4.0);
-        let scans_pts = [vec![ghost, wall], plane.clone(), plane.clone()];
-        let poses = [
-            ("p0.pcd", LtMapDufoPose::default()),
-            ("p1.pcd", LtMapDufoPose::default()),
-            ("p2.pcd", LtMapDufoPose::default()),
-        ];
-
-        let mut map_pts = Vec::new();
-        let mut spans = Vec::new();
-        let mut poses_txt = String::new();
-        for ((name, pose), pts) in poses.iter().zip(scans_pts.iter()) {
-            write_pcd_xyzi(&patches.join(name), pts).unwrap();
-            let xf = PoseTransform::from_pose(pose);
-            spans.push(DufoPatchSpan {
-                len: pts.len() as u32,
-                first_world: xf.apply_xyz(pts[0].x, pts[0].y, pts[0].z),
-                last_world: xf.apply_xyz(pts.last().unwrap().x, pts.last().unwrap().y, pts.last().unwrap().z),
-            });
-            for p in pts {
-                let w = xf.apply_xyz(p.x, p.y, p.z);
-                map_pts.push(pt(w[0], w[1], w[2]));
-            }
-            poses_txt.push_str(&format!("{name} 0 0 0 1 0 0 0\n"));
-        }
-        write_pcd_xyzi(&root.join("map.pcd"), &map_pts).unwrap();
-        fs::write(root.join("poses.txt"), &poses_txt).unwrap();
-        fs::write(root.join("scan_origin.txt"), "lidar_origin_in_patch 0 0 0\n").unwrap();
-
-        let mut map = DufoMap::with_resolution(0.05, -1.0).unwrap();
-        let batch: Vec<(&[LtMapDufoPointXyzi], LtMapDufoPose)> = scans_pts
-            .iter()
-            .zip(poses.iter())
-            .map(|(pts, (_, pose))| (pts.as_slice(), *pose))
-            .collect();
-        map.integrate_batch(&batch, [0.0; 3]).unwrap();
-        let digest = compute_poses_digest(&poses);
-        map.snapshot_grid()
-            .eval_and_write_cache(
-                &root.join(DUFO_CACHE_FILENAME),
-                [0.0; 3],
-                digest,
-                &spans,
-                &map_pts,
-                2,
-            )
-            .unwrap();
-
-        let baseline = {
-            let bak = root.join("cache.bak");
-            fs::rename(root.join(DUFO_CACHE_FILENAME), &bak).unwrap();
-            let r = clean_static_map(&CleanStaticOptions {
-                map_dir: root.clone(),
-                dry_run: true,
-                remove_under_floor: true,
-                ..CleanStaticOptions::default()
-            });
-            fs::rename(&bak, root.join(DUFO_CACHE_FILENAME)).unwrap();
-            r
-        };
-        assert_eq!(baseline.stats.success, 1, "{}", baseline.message);
-
-        // Corrupt patches so success proves try_load_verified_cache reused the DUFO-only cache.
-        for (name, _) in &poses {
-            fs::write(patches.join(name), b"corrupt").unwrap();
-        }
-        let hit = clean_static_map(&CleanStaticOptions {
-            map_dir: root.clone(),
-            dry_run: true,
-            remove_under_floor: true,
-            ..CleanStaticOptions::default()
-        });
-        assert_eq!(hit.stats.success, 1, "{}", hit.message);
-        assert_eq!(hit.stats.removed_points, baseline.stats.removed_points);
-        assert_eq!(hit.under_floor.skip_reason, baseline.under_floor.skip_reason);
-        let _ = fs::remove_dir_all(&root);
+        map.observe(&[ghost, wall], &id, [0.0; 3]).unwrap();
+        map.observe(&plane, &id, [0.0; 3]).unwrap();
+        assert_eq!(map.remove_mask(&[ghost, wall, unseen]), vec![1, 0, 0]);
     }
 
-    // Verify invalid_map_point and span fallback take precedence over empty_clean_map.
+    // Pure binary XYZ PCDs delegate cleanly through `lingtu_map_io::pcd` for reading and
+    // removed-point writing while preserving NaN and truncation diagnostics.
     #[test]
-    fn stream_cache_nan_precedes_empty() {
+    fn xyz_pcd_delegation_roundtrip() {
         let root = std::env::temp_dir().join(format!(
-            "lt_dufo_stream_order_{}_{}",
+            "lt_dufo_xyz_del_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -7128,220 +4933,129 @@ mod tests {
         let patches = root.join("patches");
         fs::create_dir_all(&patches).unwrap();
 
-        let nan_pts = [pt(f32::NAN, 0.0, 0.0), pt(1.0, 0.0, 0.0)];
-        let poses = [("p0.pcd", LtMapDufoPose::default())];
-        write_pcd_xyzi(&patches.join("p0.pcd"), &nan_pts).unwrap();
-        write_pcd_xyzi(&root.join("map.pcd"), &nan_pts).unwrap();
-        fs::write(root.join("poses.txt"), "p0.pcd 0 0 0 1 0 0 0\n").unwrap();
+        let ghost = LtMapPointXyz { x: 2.05, y: 0.05, z: 0.05 };
+        let wall = LtMapPointXyz { x: 4.0, y: 0.0, z: 0.0 };
+        let unseen = LtMapPointXyz { x: 10.0, y: 10.0, z: 10.0 };
+        let map_pcd = root.join("map.pcd");
+        write_binary_xyz_pcd_file(&map_pcd, &[ghost, wall, unseen]).unwrap();
+        let plane = make_wall_plane(4.0);
+        write_pcd_xyzi(&patches.join("a.pcd"), &[pt(ghost.x, ghost.y, ghost.z), pt(wall.x, wall.y, wall.z)]).unwrap();
+        write_pcd_xyzi(&patches.join("b.pcd"), &plane).unwrap();
+        fs::write(root.join("poses.txt"), "a.pcd 0 0 0 1 0 0 0\nb.pcd 0 0 0 1 0 0 0\n").unwrap();
         fs::write(root.join("scan_origin.txt"), "lidar_origin_in_patch 0 0 0\n").unwrap();
 
-        let spans = [DufoPatchSpan {
-            len: nan_pts.len() as u32,
-            first_world: [0.0, 0.0, 0.0],
-            last_world: [1.0, 0.0, 0.0],
-        }];
-        let all_removed_mask = [0b0000_0011_u8];
-        let snap = DufoMap::with_resolution(0.05, -1.0).unwrap().snapshot_grid();
-        let digest = compute_poses_digest(&poses);
-        let uf = UnderFloorStats::default();
-        snap.write_mask_cache_full(
-            &root.join(DUFO_CACHE_FILENAME),
-            [0.0; 3],
-            digest,
-            &spans,
-            compute_sample_digest(&nan_pts),
-            &all_removed_mask,
-            Some((&uf, &[])),
-        )
-        .unwrap();
-
-        // Span 0's first_world is NaN in map.pcd, so span check fails and fallback catches NaN.
-        let opts = CleanStaticOptions {
+        let res = clean_static_map(&CleanStaticOptions {
             map_dir: root.clone(),
             apply_to_map: true,
             overwrite: true,
             collect_kept_xyz: true,
             skip_clean_pcd_write: true,
-            remove_under_floor: true,
-            ..CleanStaticOptions::default()
-        };
-        let res_stale_span = clean_static_map(&opts);
-        assert_eq!(res_stale_span.reason_code, "invalid_map_point");
-
-        // Now place NaN in the middle so sample_digest and span endpoints match the stream path.
-        let mid_nan = [pt(0.0, 0.0, 0.0), pt(f32::NAN, 0.0, 0.0), pt(1.0, 0.0, 0.0)];
-        let mid_spans = [DufoPatchSpan {
-            len: mid_nan.len() as u32,
-            first_world: [0.0, 0.0, 0.0],
-            last_world: [1.0, 0.0, 0.0],
-        }];
-        write_pcd_xyzi(&root.join("map.pcd"), &mid_nan).unwrap();
-        fs::write(patches.join("p0.pcd"), b"corrupt").unwrap();
-        snap.write_mask_cache_full(
-            &root.join(DUFO_CACHE_FILENAME),
-            [0.0; 3],
-            digest,
-            &mid_spans,
-            compute_sample_digest(&mid_nan),
-            &[0b0000_0111_u8],
-            Some((&uf, &[])),
-        )
-        .unwrap();
-        let res_mid_nan = clean_static_map(&opts);
-        assert_eq!(res_mid_nan.reason_code, "invalid_map_point");
-
-        // Without NaN, all-removed streaming path reports empty_clean_map.
-        let finite_all_rem = [pt(0.0, 0.0, 0.0), pt(0.5, 0.0, 0.0), pt(1.0, 0.0, 0.0)];
-        write_pcd_xyzi(&root.join("map.pcd"), &finite_all_rem).unwrap();
-        snap.write_mask_cache_full(
-            &root.join(DUFO_CACHE_FILENAME),
-            [0.0; 3],
-            digest,
-            &mid_spans,
-            compute_sample_digest(&finite_all_rem),
-            &[0b0000_0111_u8],
-            Some((&uf, &[])),
-        )
-        .unwrap();
-        let res_empty = clean_static_map(&opts);
-        assert_eq!(res_empty.reason_code, "empty_clean_map");
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    // Real-data SaveMap cache-hit benchmark on hardlinked copy of wall_681p.
-    #[test]
-    #[ignore]
-    fn bench_dufo_cache_wall() {
-        use std::time::Instant;
-        let src_dir = PathBuf::from(r"D:\inovxio\brain\lingtu\artifacts\maps\wall-repair-20261107\native-auto");
-        if !src_dir.join("map.pcd").is_file() {
-            return;
-        }
-        let tmp = std::env::temp_dir().join(format!("lt_dufo_bench_wall_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(tmp.join("patches")).unwrap();
-        for name in ["map.pcd", "poses.txt", "scan_origin.txt"] {
-            let s = src_dir.join(name);
-            let d = tmp.join(name);
-            if fs::hard_link(&s, &d).is_err() {
-                fs::copy(&s, &d).unwrap();
-            }
-        }
-        for e in fs::read_dir(src_dir.join("patches")).unwrap() {
-            let p = e.unwrap().path();
-            if p.extension().and_then(|s| s.to_str()) == Some("pcd") {
-                let d = tmp.join("patches").join(p.file_name().unwrap());
-                if fs::hard_link(&p, &d).is_err() {
-                    fs::copy(&p, &d).unwrap();
-                }
-            }
-        }
-
-        let origin = read_sensor_origin(&tmp.join("scan_origin.txt")).unwrap().unwrap();
-        let (poses, order) = read_lingtu_poses(&tmp.join("poses.txt")).unwrap();
-        let mut loaded = Vec::with_capacity(order.len());
-        let mut spans = Vec::with_capacity(order.len());
-        let mut digest_in = Vec::with_capacity(order.len());
-        for name in &order {
-            let pose = poses[name];
-            let pts = read_pcd_xyzi(&tmp.join("patches").join(name)).unwrap();
-            let xf = PoseTransform::from_pose(&pose);
-            spans.push(DufoPatchSpan {
-                len: pts.len() as u32,
-                first_world: xf.apply_xyz(pts[0].x, pts[0].y, pts[0].z),
-                last_world: xf.apply_xyz(pts.last().unwrap().x, pts.last().unwrap().y, pts.last().unwrap().z),
-            });
-            digest_in.push((name.as_str(), pose));
-            loaded.push((pts, pose));
-        }
-        let batch: Vec<(&[LtMapDufoPointXyzi], LtMapDufoPose)> =
-            loaded.iter().map(|(pts, p)| (pts.as_slice(), *p)).collect();
-        let mut dufo = DufoMap::with_resolution(0.05, -1.0).unwrap();
-        let t_build = Instant::now();
-        dufo.integrate_batch(&batch, origin).unwrap();
-        let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
-        let digest = compute_poses_digest(&digest_in);
-        let dufo_poses: Vec<LtMapDufoPose> = order.iter().map(|n| poses[n]).collect();
-        let cache_path = tmp.join(DUFO_CACHE_FILENAME);
-        let t_read_map = Instant::now();
-        let (source_map, _, _) = read_pcd_xyzi_checked(&tmp.join("map.pcd"), 12).unwrap();
-        let read_map_ms = t_read_map.elapsed().as_secs_f64() * 1e3;
-        let t_write = Instant::now();
-        dufo.snapshot_grid()
-            .eval_and_write_cache_with_poses(
-                &cache_path,
-                origin,
-                &dufo_poses,
-                digest,
-                &spans,
-                &source_map,
-                12,
-            )
-            .unwrap();
-        let write_ms = t_write.elapsed().as_secs_f64() * 1e3;
-        let cache_bytes = fs::metadata(&cache_path).unwrap().len();
-
-        // Warm cache-parse-only latency (DUFO + under_floor bits) + streaming SaveMap timings.
-        let cfg = ValidatedConfig::from_raw(&LtMapDufoConfig::default()).unwrap();
-        let t_cache_parse = Instant::now();
-        let parsed = try_parse_cache_v3(&cache_path, &cfg, origin, order.len(), digest, source_map.len(), true, true).expect("cache hit");
-        let cache_parse_ms = t_cache_parse.elapsed().as_secs_f64() * 1e3;
-        let cache_total_removed = count_mask_bits(&parsed.packed_mask);
-
-        let t_dry_dufo = Instant::now();
-        let r_dufo = clean_static_map(&CleanStaticOptions {
-            map_dir: tmp.clone(),
-            dry_run: true,
             remove_under_floor: false,
             ..CleanStaticOptions::default()
         });
-        let dry_dufo_ms = t_dry_dufo.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(res.stats.success, 1, "{}", res.message);
+        assert_eq!(res.stats.removed_points, 1);
+        assert_eq!(res.kept_points_xyz.as_ref().map(Vec::len), Some(2));
+        let rem = load_pcd_file(&root.join("map.removed.pcd")).unwrap();
+        assert_eq!(rem, vec![ghost]);
 
-        let t_dry_full = Instant::now();
-        let r_full = clean_static_map(&CleanStaticOptions {
-            map_dir: tmp.clone(),
+        // NaN point in pure binary XYZ map.pcd triggers `invalid_map_point` via fallback decode.
+        write_binary_xyz_pcd_file(&map_pcd, &[LtMapPointXyz { x: f32::NAN, y: 0.0, z: 0.0 }, wall]).unwrap();
+        let res_nan = clean_static_map(&CleanStaticOptions {
+            map_dir: root.clone(),
             dry_run: true,
-            remove_under_floor: true,
             ..CleanStaticOptions::default()
         });
-        let dry_full_ms = t_dry_full.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(res_nan.stats.success, 0);
+        assert_eq!(res_nan.reason_code, "invalid_map_point");
 
-        let t_savemap = Instant::now();
-        let r_save = clean_static_map(&CleanStaticOptions {
-            map_dir: tmp.clone(),
-            apply_to_map: true,
-            overwrite: true,
-            collect_kept_xyz: true,
-            skip_clean_pcd_write: true,
-            remove_under_floor: true,
+        // Truncated binary XYZ file preserves "truncated" diagnostic.
+        write_binary_xyz_pcd_file(&map_pcd, &[ghost, wall]).unwrap();
+        let raw = fs::read(&map_pcd).unwrap();
+        fs::write(&map_pcd, &raw[..raw.len() - 4]).unwrap();
+        let err = read_pcd_xyzi(&map_pcd).unwrap_err();
+        assert!(err.message.contains("truncated"), "{}", err.message);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Default max_range_m is bounded to 40 m, far_arena shrinks between scans, and cancel aborts early.
+    #[test]
+    fn max_range_far_arena_and_cancel() {
+        assert!((CleanStaticOptions::default().voxel_size_m - 0.10).abs() < 1e-12);
+        assert!((LtMapDufoConfig::default().resolution_m - 0.10).abs() < 1e-12);
+        assert!((CleanStaticOptions::default().max_range_m - 40.0).abs() < 1e-9);
+        assert!((LtMapDufoConfig::default().max_range_m - 40.0).abs() < 1e-6);
+
+        let mut grid = LocalGrid::new();
+        let origin = [DUFO_HALF_MAX_VALUE; 3];
+        grid.reset(origin);
+        for i in 0..600u32 {
+            // Far outside the local window so every block lands in `far_arena`.
+            let bx = (origin[0] >> 6) + 100 + i;
+            grid.get_or_insert_block(bx, origin[1] >> 4, origin[2] >> 4)
+                .set(bx << 6, origin[1], origin[2]);
+        }
+        assert_eq!(grid.far_arena.len(), 600);
+        grid.reset(origin);
+        assert!(grid.far_arena.len() <= MAX_RETAINED_FAR_BLOCKS);
+        assert!(grid.far.is_empty());
+
+        let cancel = AtomicBool::new(true);
+        let res = clean_static_map_with_cancel(
+            &CleanStaticOptions {
+                map_dir: PathBuf::from("nonexistent"),
+                ..CleanStaticOptions::default()
+            },
+            Some(&cancel),
+        );
+        assert_eq!(res.stats.success, 0);
+        assert_eq!(res.reason_code, "cancelled");
+    }
+
+    // vertical_glass must default to off (opt-in) so outdoor terrain behind glass
+    // facades or guardrails is never silently deleted, while opt-in still runs.
+    #[test]
+    fn vertical_glass_defaults_off_opt_in() {
+        let def = CleanStaticOptions::default();
+        assert!(!def.remove_vertical_glass);
+        assert!(def.remove_under_floor);
+
+        let root = std::env::temp_dir().join(format!(
+            "lt_dufo_vg_default_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let patches = root.join("patches");
+        fs::create_dir_all(&patches).unwrap();
+
+        let p0 = vec![pt(2.0, 0.0, 0.0), pt(4.0, 0.0, 0.0)];
+        write_pcd_xyzi(&root.join("map.pcd"), &p0).unwrap();
+        write_pcd_xyzi(&patches.join("a.pcd"), &p0).unwrap();
+        fs::write(root.join("poses.txt"), "a.pcd 0 0 0 1 0 0 0\n").unwrap();
+        fs::write(root.join("scan_origin.txt"), "lidar_origin_in_patch 0 0 0\n").unwrap();
+
+        let res_off = clean_static_map(&CleanStaticOptions {
+            map_dir: root.clone(),
+            dry_run: true,
             ..CleanStaticOptions::default()
         });
-        let savemap_ms = t_savemap.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(res_off.stats.success, 1, "{}", res_off.message);
+        assert!(!res_off.vertical_glass.evaluated);
+        assert_eq!(res_off.vertical_glass.skip_reason, "disabled");
 
-        println!(
-            "[DUFO_CACHE_WALL] cache_mb={:.2} | read_map_ms={read_map_ms:.1} | build_batch_ms={build_ms:.1} | eval+write_ms={write_ms:.1} | cache_parse_ms={cache_parse_ms:.2} (rem={cache_total_removed}) | clean_cache_hit_dufo_ms={dry_dufo_ms:.1} (rem={}) | clean_cache_hit_full_ms={dry_full_ms:.1} (rem={}, uf={}) | clean_cache_hit_savemap_ms={savemap_ms:.1} (kept={})",
-            cache_bytes as f64 / (1024.0 * 1024.0),
-            r_dufo.stats.removed_points,
-            r_full.stats.removed_points,
-            r_full.under_floor.removed,
-            r_save.kept_points_xyz.as_ref().map_or(0, Vec::len),
-        );
-        assert_eq!(cache_total_removed, 253_030);
-        assert_eq!(r_dufo.stats.removed_points, 250_674);
-        assert_eq!(r_full.stats.removed_points, 253_030);
-        assert_eq!(r_full.under_floor.removed, 2_356);
-        assert_eq!(r_save.stats.success, 1, "{}", r_save.message);
-        assert_eq!(r_save.stats.applied, 1);
-        assert_eq!(r_save.stats.removed_points, 253_030);
-        assert_eq!(r_save.under_floor.removed, 2_356);
-        assert_eq!(
-            r_save.kept_points_xyz.as_ref().map(Vec::len),
-            Some(source_map.len() - 253_030)
-        );
-        assert!(tmp.join("map.removed.pcd").is_file());
-        assert!(tmp.join("map.before_clean.pcd").is_file());
-        assert!(!tmp.join("map.clean.pcd").exists());
-        let _ = fs::remove_dir_all(&tmp);
+        let res_on = clean_static_map(&CleanStaticOptions {
+            map_dir: root.clone(),
+            dry_run: true,
+            remove_vertical_glass: true,
+            ..CleanStaticOptions::default()
+        });
+        assert_eq!(res_on.stats.success, 1, "{}", res_on.message);
+        assert_ne!(res_on.vertical_glass.skip_reason, "disabled");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -36,10 +36,9 @@ def test_gateway_relocalization_routes_do_not_spawn_processes() -> None:
         filename="operations.py",
     )
 
-    for function_name in ("localization_relocalize", "localization_map_tracking"):
-        matches = _function_defs(tree, function_name)
-        assert len(matches) == 1
-        assert not _contains_subprocess_call(matches[0])
+    matches = _function_defs(tree, "relocalize")
+    assert len(matches) == 1
+    assert not _contains_subprocess_call(tree)
 
 
 def test_removed_ros_relocalization_shell_does_not_return() -> None:
@@ -356,3 +355,112 @@ def test_native_abi_dispatch(monkeypatch) -> None:
     assert result.message == "aligned"
     assert result.quality == 0.92
     assert recorded == [(b"relocalize", 1, 1.5, -2.0, 0.25, 0.75, 8000)]
+
+
+# Transient seeded-ICP rejection must not abort hold-release watcher before BBS3D fallback finishes.
+def test_reloc_watch_survives_seed_reject(tmp_path, monkeypatch) -> None:
+    import json
+    import time
+
+    import lingtu.mode_controller as mc
+
+    monkeypatch.setattr(mc, "_RELOC_HOLD_TIMEOUT_S", 2.0)
+    monkeypatch.setattr(mc, "_RELOC_POLL_INTERVAL_S", 0.02)
+    monkeypatch.setattr(mc, "_RELOC_SETTLE_DELAY_S", 0.02)
+
+    slam_status = tmp_path / "slam_status.json"
+    nav_status = tmp_path / "nav_status.json"
+    slam_status.write_text(
+        json.dumps({"mode": "odometry", "map_loaded": False, "relocalization_state": "idle"}),
+        encoding="utf-8",
+    )
+    resumed: list[str] = []
+
+    class _NavStub:
+        def stop_motion(self, reason: str = "stop", *, request_id: str = "") -> bool:
+            nav_status.write_text(
+                json.dumps({
+                    "stamp_s": time.time(),
+                    "motion_stop_evidence": {"request_id": request_id, "state": "CONFIRMED"},
+                }),
+                encoding="utf-8",
+            )
+            return True
+
+        def slam_command(self, action: str, **_kwargs):
+            return {"success": True, "action": action, "message": "ok"}
+
+        def configure_mode(self, **_kwargs):
+            return {"accepted": True, "reason": "ok"}
+
+        def resume_autonomy_with_receipt(self, reason: str = "resume"):
+            resumed.append(reason)
+            return {"accepted": True, "reason": "ok"}
+
+    def _map_activator(op: str, operand: str | None, _timeout: float):
+        map_id = operand or ""
+        ident = {
+            "present": bool(map_id),
+            "map_id": map_id,
+            "content_epoch": 1,
+            "frame_id": "map",
+            "artifacts": [
+                {"type": "POINTCLOUD", "uri": f"file://{tmp_path.as_posix()}/{map_id}/map.pcd"}
+            ] if map_id else [],
+        }
+        return {
+            "schema_version": mc.MAP_ACTIVATION_TOKEN_SCHEMA,
+            "operation": op,
+            "accepted": True,
+            "target": ident,
+            "active": ident,
+        }
+
+    controller = mc.RuntimeModeController(
+        env="sim",
+        profile="standard",
+        nav_commands=_NavStub(),
+        map_activator=_map_activator,
+        environment={
+            "LINGTU_RECORDING_BIN": "",
+            "LINGTU_SLAM_STATUS_FILE": str(slam_status),
+            "LINGTU_NAV_STATUS_FILE": str(nav_status),
+        },
+    )
+    controller.switch_mode("nav", map_name="office")
+    assert controller.current_mode().relocalization_pending is True
+
+    # Emit transient seed rejections while BBS3D global fallback is still pending.
+    for transient_msg, stamp in (("seed_quality_rejected", 10.0), ("seed_outside_search_window", 11.0)):
+        slam_status.write_text(
+            json.dumps({
+                "mode": "localization",
+                "map_loaded": True,
+                "global_relocalization_supported": True,
+                "relocalization_state": "failed",
+                "last_relocalization_message": transient_msg,
+                "stamp_s": stamp,
+            }),
+            encoding="utf-8",
+        )
+        time.sleep(0.08)
+        assert controller.current_mode().last_error is None
+
+    # Emit BBS3D success -> watcher must still be alive and release navd hold.
+    slam_status.write_text(
+        json.dumps({
+            "mode": "localization",
+            "map_loaded": True,
+            "global_relocalization_supported": True,
+            "relocalization_state": "localized",
+            "last_relocalization_message": "bbs3d_ok",
+            "stamp_s": 12.0,
+        }),
+        encoding="utf-8",
+    )
+    deadline = time.monotonic() + 1.5
+    while controller.current_mode().relocalization_pending and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert controller.current_mode().relocalization_pending is False
+    assert controller.current_mode().last_error is None
+    assert len(resumed) == 2

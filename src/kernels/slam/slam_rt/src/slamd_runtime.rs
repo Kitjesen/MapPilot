@@ -9,7 +9,6 @@
 //! async map snapshots, and async manual/periodic saved-map tracking.
 
 use std::env;
-use std::fmt::Write as FmtWrite;
 use std::fs::{self, File};
 use std::io::Write as IoWrite;
 use std::path::{Path, PathBuf};
@@ -20,14 +19,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lingtu_zenoh_bus::generated::{messages as msg, topics};
 use lingtu_zenoh_bus::{BusSession, CdrDecode, TypedPublisher, TypedSubscriber};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::distance::TravelDistance;
 use crate::frames::{compose_poses, resolve_map_frames};
 use crate::imu_frame_contract::{
     imu_frame_rejection_reason, validate_imu_frame, ImuFrameValidation, IMU_FRAME_ID,
 };
-use crate::json_escape::json_escape;
 use crate::ltlio_backend::LtlioBackend;
 use crate::ltlio_geometry_json::ltlio_geometry_json;
 use crate::manual_relocalization::{
@@ -42,8 +40,7 @@ use crate::mode_switch::{
 use crate::types::{
     BodyTwist, Cloud, ElevatorStatus, GnssFusionHealth, ImuSample, LidarFrame,
     LtlioLidarUpdateDiagnostics, MapGeometrySnapshot, OdomSample, PointXyzit, Pose3d,
-    RelocalizationSearch, SlamBackend, SlamConfig, SlamMode, SlamOutputs, SlamState, Status,
-    Transform3d,
+    RelocalizationSearch, SlamBackend, SlamConfig, SlamMode, SlamOutputs, SlamState, Transform3d,
 };
 
 pub const DEFAULT_TICK_HZ: f64 = 50.0;
@@ -298,7 +295,7 @@ pub fn parse_args(args: &[String]) -> Result<SlamdCliConfig, String> {
         cfg.status_json_path = status_json_env;
     } else if env_or_empty("LINGTU_ENV") == "sim" {
         let session_root = env_or_empty("LINGTU_SESSION_ROOT");
-        if !session_root.empty_or_ws() {
+        if !session_root.trim().is_empty() {
             cfg.status_json_path = Path::new(&session_root)
                 .join("slam.status.json")
                 .to_string_lossy()
@@ -388,16 +385,6 @@ pub fn parse_args(args: &[String]) -> Result<SlamdCliConfig, String> {
         return Err("SLAM track-against-map period must be 0 or at least 1 second".to_owned());
     }
     Ok(cfg)
-}
-
-trait StrExt {
-    fn empty_or_ws(&self) -> bool;
-}
-
-impl StrExt for String {
-    fn empty_or_ws(&self) -> bool {
-        self.trim().is_empty()
-    }
 }
 
 // ============================================================================
@@ -690,10 +677,11 @@ pub fn to_dds_map_observation(
 // Runtime Tracking, IMU Contract Counters & Rate Tracking
 // ============================================================================
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct RuntimeMapTrackingStatus {
     pub enabled: bool,
     pub period_s: f64,
+    pub map_id: String,
     pub consecutive_failures: i32,
     pub attempts: u64,
     pub successes: u64,
@@ -798,16 +786,20 @@ fn is_stationary_for_recovery(out: &SlamOutputs) -> bool {
         && vel <= 0.08
 }
 
-fn stationary_recovery_seed(out: &SlamOutputs, consecutive_failures: i32) -> Option<Pose3d> {
-    if consecutive_failures < TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT
-        || !is_stationary_for_recovery(out)
-    {
+fn jump_recovery_seed(out: &SlamOutputs, consecutive_failures: i32) -> Option<Pose3d> {
+    if !out.global_relocalization_supported {
         return None;
     }
-    if !matches!(
-        out.last_relocalization_message.as_str(),
-        "relocalization_translation_jump_rejected" | "relocalization_yaw_jump_rejected"
-    ) {
+    let jump_rejected = consecutive_failures >= TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT
+        && matches!(
+            out.last_relocalization_message.as_str(),
+            "relocalization_translation_jump_rejected"
+                | "relocalization_yaw_jump_rejected"
+                | "relocalization_tilt_rejected"
+        );
+    let ongoing_degraded =
+        consecutive_failures >= TRACK_AGAINST_MAP_ONGOING_DEGRADED_FAILURE_COUNT;
+    if !jump_rejected && !ongoing_degraded {
         return None;
     }
     let tf = out.map_odom_tf.as_ref()?;
@@ -849,8 +841,43 @@ fn map_tracking_search(
 }
 
 fn should_discard_track_seed(explicit_seed: bool, successes: u64, consecutive_failures: i32) -> bool {
+    if !explicit_seed && successes == 0 && consecutive_failures >= 1 {
+        return true;
+    }
     consecutive_failures == TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT
         && !(explicit_seed && successes == 0)
+}
+
+fn map_id_from_path(map_path: &str) -> String {
+    if map_path.is_empty() {
+        return String::new();
+    }
+    let mut dir = PathBuf::from(map_path);
+    if dir
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pcd"))
+        || (!dir.is_dir() && dir.exists())
+    {
+        if let Some(parent) = dir.parent() {
+            dir = parent.to_path_buf();
+        }
+    }
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn project_pending_bbs_reloc_state(out: &mut SlamOutputs, tracking: &MapTrackingState) {
+    if tracking.enabled
+        && out.map_odom_tf.is_none()
+        && out.global_relocalization_supported
+        && tracking.seed.is_none()
+        && tracking.global_failures == 0
+        && matches!(out.relocalization_state.as_str(), "failed" | "ready")
+    {
+        out.relocalization_state = "localizing".to_owned();
+    }
 }
 
 fn projected_health(
@@ -881,188 +908,143 @@ fn projected_health(
 // JSON Formatters (Exact wire/snapshot schema parity with cyclone_runtime.cpp)
 // ============================================================================
 
-fn finite_json_number(value: f64) -> String {
-    if value.is_finite() {
-        format!("{value}")
-    } else {
-        "null".to_owned()
-    }
+fn imu_frame_input_val(status: &ImuFrameInputStatus) -> Value {
+    json!({
+        "expected_frame_id": IMU_FRAME_ID,
+        "accepted_frames": status.accepted_frames,
+        "rejected_missing": status.rejected_missing,
+        "rejected_mismatch": status.rejected_mismatch,
+        "last_rejection_reason": status.last_rejection_reason,
+    })
 }
 
-fn push_f64(out: &mut String, value: f64) {
-    if value.is_finite() {
-        let _ = write!(out, "{value}");
-    } else {
-        out.push_str("null");
-    }
+fn pose_val(pose: &Pose3d) -> Value {
+    json!({
+        "x": pose.x, "y": pose.y, "z": pose.z,
+        "qx": pose.qx, "qy": pose.qy, "qz": pose.qz, "qw": pose.qw,
+    })
 }
 
-fn imu_frame_input_json(status: &ImuFrameInputStatus) -> String {
-    format!(
-        "{{\"expected_frame_id\":\"{}\",\"accepted_frames\":{},\"rejected_missing\":{},\"rejected_mismatch\":{},\"last_rejection_reason\":\"{}\"}}",
-        IMU_FRAME_ID,
-        status.accepted_frames,
-        status.rejected_missing,
-        status.rejected_mismatch,
-        json_escape(&status.last_rejection_reason)
-    )
-}
-
-fn map_odom_tf_json(map_odom_tf: Option<&Transform3d>, stamp_s: f64) -> String {
+fn map_odom_tf_val(map_odom_tf: Option<&Transform3d>, stamp_s: f64) -> Value {
     let Some(tf) = map_odom_tf else {
-        return "null".to_owned();
+        return Value::Null;
     };
-    let mut s = String::with_capacity(192);
-    let _ = write!(
-        s,
-        "{{\"valid\":true,\"frame_id\":\"{}\",\"child_frame_id\":\"{}\",\"tx\":",
-        json_escape(&tf.frame_id),
-        json_escape(&tf.child_frame_id),
-    );
-    push_f64(&mut s, tf.pose.x);
-    s.push_str(",\"ty\":");
-    push_f64(&mut s, tf.pose.y);
-    s.push_str(",\"tz\":");
-    push_f64(&mut s, tf.pose.z);
-    s.push_str(",\"qx\":");
-    push_f64(&mut s, tf.pose.qx);
-    s.push_str(",\"qy\":");
-    push_f64(&mut s, tf.pose.qy);
-    s.push_str(",\"qz\":");
-    push_f64(&mut s, tf.pose.qz);
-    s.push_str(",\"qw\":");
-    push_f64(&mut s, tf.pose.qw);
-    s.push_str(",\"ts\":");
-    push_f64(&mut s, stamp_s);
-    s.push('}');
-    s
+    json!({
+        "valid": true,
+        "frame_id": tf.frame_id,
+        "child_frame_id": tf.child_frame_id,
+        "tx": tf.pose.x, "ty": tf.pose.y, "tz": tf.pose.z,
+        "qx": tf.pose.qx, "qy": tf.pose.qy, "qz": tf.pose.qz, "qw": tf.pose.qw,
+        "ts": stamp_s,
+    })
 }
 
-fn pose_json(pose: &Pose3d) -> String {
-    let mut s = String::with_capacity(128);
-    s.push_str("{\"x\":");
-    push_f64(&mut s, pose.x);
-    s.push_str(",\"y\":");
-    push_f64(&mut s, pose.y);
-    s.push_str(",\"z\":");
-    push_f64(&mut s, pose.z);
-    s.push_str(",\"qx\":");
-    push_f64(&mut s, pose.qx);
-    s.push_str(",\"qy\":");
-    push_f64(&mut s, pose.qy);
-    s.push_str(",\"qz\":");
-    push_f64(&mut s, pose.qz);
-    s.push_str(",\"qw\":");
-    push_f64(&mut s, pose.qw);
-    s.push('}');
-    s
+fn gnss_fusion_health_val(health: &GnssFusionHealth) -> Value {
+    json!({
+        "enabled": health.enabled,
+        "alignment_locked": health.alignment_locked,
+        "last_fix_type": health.last_fix_type,
+        "last_gnss_age_s": health.last_gnss_age_s,
+        "last_residual_m": health.last_residual_m,
+        "relock_count": health.relock_count,
+    })
 }
 
-fn simulation_identity_json() -> String {
-    if env_or_empty("LINGTU_ENV") != "sim" {
-        return String::new();
-    }
-    let session_id = product_session_id();
-    format!(
-        "\"native_product\":{{\"product\":\"{}\",\"product_session_id\":\"{}\"}},",
-        json_escape(&env_or_empty("LINGTU_PRODUCT")),
-        json_escape(&session_id)
-    )
+fn elevator_val(value: &ElevatorStatus) -> Value {
+    json!({
+        "mode": value.mode,
+        "phase": value.phase,
+        "active": value.active,
+        "height_m": value.height_m,
+        "velocity_mps": value.velocity_mps,
+        "acceleration_mps2": value.acceleration_mps2,
+        "range_quantile_m": value.range_quantile_m,
+        "velocity_variance": value.velocity_variance,
+        "entries": value.entries,
+        "exits": value.exits,
+    })
 }
 
-fn gnss_fusion_health_json(health: &GnssFusionHealth) -> String {
-    format!(
-        "{{\"enabled\":{},\"alignment_locked\":{},\"last_fix_type\":\"{}\",\"last_gnss_age_s\":{},\"last_residual_m\":{},\"relock_count\":{}}}",
-        health.enabled,
-        health.alignment_locked,
-        json_escape(&health.last_fix_type),
-        finite_json_number(health.last_gnss_age_s),
-        finite_json_number(health.last_residual_m),
-        health.relock_count
-    )
-}
-
-fn elevator_json(value: &ElevatorStatus) -> String {
-    format!(
-        "{{\"mode\":\"{}\",\"phase\":\"{}\",\"active\":{},\"height_m\":{},\"velocity_mps\":{},\"acceleration_mps2\":{},\"range_quantile_m\":{},\"velocity_variance\":{},\"entries\":{},\"exits\":{}}}",
-        json_escape(&value.mode),
-        json_escape(&value.phase),
-        value.active,
-        finite_json_number(value.height_m),
-        finite_json_number(value.velocity_mps),
-        finite_json_number(value.acceleration_mps2),
-        finite_json_number(value.range_quantile_m),
-        finite_json_number(value.velocity_variance),
-        value.entries,
-        value.exits
-    )
+fn ltlio_lidar_update_val(diag: &LtlioLidarUpdateDiagnostics) -> Value {
+    json!({
+        "attempted": diag.attempted,
+        "accepted": diag.accepted,
+        "attempt_sequence": diag.attempt_sequence,
+        "rejection_reason": diag.rejection_reason,
+        "previous_rejection_reason": diag.previous_rejection_reason,
+        "consecutive_rejections": diag.consecutive_rejections,
+        "downsampled_points": diag.downsampled_points,
+        "effective_points": diag.effective_points,
+        "candidate": {
+            "translation_m": diag.candidate_translation_m,
+            "rotation_rad": diag.candidate_rotation_rad,
+            "velocity_mps": diag.candidate_velocity_mps,
+            "velocity_delta_mps": diag.candidate_velocity_delta_mps,
+        },
+        "thresholds": {
+            "max_translation_m": diag.max_update_translation_m,
+            "max_rotation_rad": diag.max_update_rotation_rad,
+            "max_velocity_mps": diag.max_update_velocity_mps,
+            "max_velocity_delta_mps": diag.max_update_velocity_delta_mps,
+        },
+        "information_ldlt": {
+            "evaluated": diag.information_ldlt_evaluated,
+            "decomposition_success": diag.information_ldlt_decomposition_success,
+            "positive": diag.information_ldlt_positive,
+        },
+        "candidate_covariance": {
+            "evaluated": diag.candidate_covariance_evaluated,
+            "finite": diag.candidate_covariance_finite,
+            "positive_diagonal": diag.candidate_covariance_positive_diagonal,
+        },
+        "posterior_covariance": {
+            "evaluated": diag.posterior_covariance_evaluated,
+            "finite": diag.posterior_covariance_finite,
+            "positive_diagonal": diag.posterior_covariance_positive_diagonal,
+        },
+    })
 }
 
 pub fn ltlio_lidar_update_json(diag: &LtlioLidarUpdateDiagnostics) -> String {
-    format!(
-        "{{\"attempted\":{},\"accepted\":{},\"attempt_sequence\":{},\"rejection_reason\":\"{}\",\"previous_rejection_reason\":\"{}\",\"consecutive_rejections\":{},\"downsampled_points\":{},\"effective_points\":{},\"candidate\":{{\"translation_m\":{},\"rotation_rad\":{},\"velocity_mps\":{},\"velocity_delta_mps\":{}}},\"thresholds\":{{\"max_translation_m\":{},\"max_rotation_rad\":{},\"max_velocity_mps\":{},\"max_velocity_delta_mps\":{}}},\"information_ldlt\":{{\"evaluated\":{},\"decomposition_success\":{},\"positive\":{}}},\"candidate_covariance\":{{\"evaluated\":{},\"finite\":{},\"positive_diagonal\":{}}},\"posterior_covariance\":{{\"evaluated\":{},\"finite\":{},\"positive_diagonal\":{}}}}}",
-        diag.attempted,
-        diag.accepted,
-        diag.attempt_sequence,
-        json_escape(&diag.rejection_reason),
-        json_escape(&diag.previous_rejection_reason),
-        diag.consecutive_rejections,
-        diag.downsampled_points,
-        diag.effective_points,
-        finite_json_number(diag.candidate_translation_m),
-        finite_json_number(diag.candidate_rotation_rad),
-        finite_json_number(diag.candidate_velocity_mps),
-        finite_json_number(diag.candidate_velocity_delta_mps),
-        finite_json_number(diag.max_update_translation_m),
-        finite_json_number(diag.max_update_rotation_rad),
-        finite_json_number(diag.max_update_velocity_mps),
-        finite_json_number(diag.max_update_velocity_delta_mps),
-        diag.information_ldlt_evaluated,
-        diag.information_ldlt_decomposition_success,
-        diag.information_ldlt_positive,
-        diag.candidate_covariance_evaluated,
-        diag.candidate_covariance_finite,
-        diag.candidate_covariance_positive_diagonal,
-        diag.posterior_covariance_evaluated,
-        diag.posterior_covariance_finite,
-        diag.posterior_covariance_positive_diagonal
-    )
+    ltlio_lidar_update_val(diag).to_string()
 }
 
-pub fn global_mapping_json(out: &SlamOutputs) -> String {
+fn global_mapping_val(out: &SlamOutputs) -> Value {
     let (frame_id, stamp_s, points) = match out.global_map_cloud.as_ref() {
         Some(c) => (c.frame_id.as_str(), c.stamp_s, c.points.len()),
         None => ("", 0.0, 0),
     };
-    format!(
-        "{{\"state\":\"{}\",\"revision\":{},\"source_epoch\":{},\"keyframes\":{},\"registered_keyframes\":{},\"rejected_keyframes\":{},\"dropped_frames\":{},\"loops\":{},\"optimizations\":{},\"optimization_failures\":{},\"busy\":{},\"frame_id\":\"{}\",\"stamp_s\":{},\"points\":{}}}",
-        json_escape(&out.global_map_state),
-        out.global_map_revision,
-        out.source_epoch,
-        out.global_map_keyframes,
-        out.global_map_registered_keyframes,
-        out.global_map_rejected_keyframes,
-        out.global_map_dropped_frames,
-        out.global_map_loops,
-        out.global_map_optimizations,
-        out.global_map_optimization_failures,
-        out.global_map_busy,
-        json_escape(frame_id),
-        finite_json_number(stamp_s),
-        points
-    )
+    json!({
+        "state": out.global_map_state,
+        "revision": out.global_map_revision,
+        "source_epoch": out.source_epoch,
+        "keyframes": out.global_map_keyframes,
+        "registered_keyframes": out.global_map_registered_keyframes,
+        "rejected_keyframes": out.global_map_rejected_keyframes,
+        "dropped_frames": out.global_map_dropped_frames,
+        "loops": out.global_map_loops,
+        "optimizations": out.global_map_optimizations,
+        "optimization_failures": out.global_map_optimization_failures,
+        "busy": out.global_map_busy,
+        "frame_id": frame_id,
+        "stamp_s": stamp_s,
+        "points": points,
+    })
 }
 
-fn relocalization_progress_json(out: &SlamOutputs) -> String {
+pub fn global_mapping_json(out: &SlamOutputs) -> String {
+    global_mapping_val(out).to_string()
+}
+
+fn relocalization_progress_val(out: &SlamOutputs) -> Value {
     let p = &out.relocalization_progress;
-    format!(
-        "{{\"active\":{},\"phase\":\"{}\",\"progress\":{},\"attempt\":{},\"elapsed_s\":{}}}",
-        p.active,
-        json_escape(&p.phase),
-        finite_json_number(p.progress.clamp(0.0, 1.0)),
-        p.attempt,
-        finite_json_number(p.elapsed_s.max(0.0))
-    )
+    json!({
+        "active": p.active,
+        "phase": p.phase,
+        "progress": p.progress.clamp(0.0, 1.0),
+        "attempt": p.attempt,
+        "elapsed_s": p.elapsed_s.max(0.0),
+    })
 }
 
 pub fn health_json(
@@ -1071,45 +1053,50 @@ pub fn health_json(
     imu_frame_input: &ImuFrameInputStatus,
 ) -> String {
     let health = projected_health(out, tracking);
-    let tf_json = map_odom_tf_json(out.map_odom_tf.as_ref(), out.stamp_s);
-    format!(
-        "{{\"runtime_instance_id\":\"{}\",\"mode\":\"{}\",\"map_loaded\":{},\"state\":\"{}\",\"ts\":{},\"confidence\":{},\"map_frame_jump_sequence\":{},\"source_epoch\":{},\"backend\":\"cpp_cyclone_slam\",\"implementation\":\"rust_zenoh_slam\",\"reason\":\"{}\",\"map_odom_tf\":{},\"track_against_map\":{{\"enabled\":{},\"consecutive_failures\":{},\"successes\":{},\"last_success_age_s\":{},\"stale_after_s\":{},\"degraded\":{}}},\"relocalization_supported\":{},\"saved_map_relocalization_supported\":{},\"global_relocalization_supported\":{},\"relocalization_state\":\"{}\",\"relocalization_progress\":{},\"last_relocalization_message\":\"{}\",\"relocalization_quality\":{},\"relocalization_refine_input_points\":{},\"relocalization_refine_evaluated_points\":{},\"relocalization_min_inliers\":{},\"relocalization_min_evaluated_points\":{},\"relocalization_refine_support_ratio\":{},\"relocalization_refine_overlap_inlier_ratio\":{},\"odom_prior_enabled\":{},\"odom_prior_active\":{},\"odom_prior_age_s\":{},\"odom_prior_error_xy_m\":{},\"odom_prior_map_points\":{},\"imu_input\":{}}}",
-        json_escape(runtime_instance_id()),
-        json_escape(&out.mode),
-        out.map_loaded,
-        health.state.as_str(),
-        finite_json_number(out.stamp_s),
-        finite_json_number(health.confidence),
-        out.map_frame_jump_sequence,
-        out.source_epoch,
-        json_escape(&health.reason),
-        tf_json,
-        tracking.enabled,
-        tracking.consecutive_failures,
-        tracking.successes,
-        finite_json_number(tracking.last_success_age_s),
-        finite_json_number(health.stale_after_s),
-        health.degraded,
-        out.relocalization_supported,
-        out.saved_map_relocalization_supported,
-        out.global_relocalization_supported,
-        json_escape(&out.relocalization_state),
-        relocalization_progress_json(out),
-        json_escape(&out.last_relocalization_message),
-        finite_json_number(out.relocalization_quality),
-        out.relocalization_refine_input_points,
-        out.relocalization_refine_evaluated_points,
-        out.relocalization_min_inliers,
-        out.relocalization_min_evaluated_points,
-        finite_json_number(out.relocalization_refine_support_ratio),
-        finite_json_number(out.relocalization_refine_overlap_inlier_ratio),
-        out.odom_prior_enabled,
-        out.odom_prior_active,
-        finite_json_number(out.odom_prior_age_s),
-        finite_json_number(out.odom_prior_error_xy_m),
-        out.odom_prior_map_points,
-        imu_frame_input_json(imu_frame_input)
-    )
+    json!({
+        "runtime_instance_id": runtime_instance_id(),
+        "mode": out.mode,
+        "map_loaded": out.map_loaded,
+        "map_id": if out.map_loaded { tracking.map_id.as_str() } else { "" },
+        "saved_map_revision": out.saved_map_revision,
+        "state": health.state.as_str(),
+        "ts": out.stamp_s,
+        "confidence": health.confidence,
+        "map_frame_jump_sequence": out.map_frame_jump_sequence,
+        "source_epoch": out.source_epoch,
+        "backend": "cpp_cyclone_slam",
+        "implementation": "rust_zenoh_slam",
+        "reason": health.reason,
+        "map_odom_tf": map_odom_tf_val(out.map_odom_tf.as_ref(), out.stamp_s),
+        "track_against_map": {
+            "enabled": tracking.enabled,
+            "consecutive_failures": tracking.consecutive_failures,
+            "successes": tracking.successes,
+            "last_success_age_s": tracking.last_success_age_s,
+            "stale_after_s": health.stale_after_s,
+            "degraded": health.degraded,
+        },
+        "relocalization_supported": out.relocalization_supported,
+        "saved_map_relocalization_supported": out.saved_map_relocalization_supported,
+        "global_relocalization_supported": out.global_relocalization_supported,
+        "relocalization_state": out.relocalization_state,
+        "relocalization_progress": relocalization_progress_val(out),
+        "last_relocalization_message": out.last_relocalization_message,
+        "relocalization_quality": out.relocalization_quality,
+        "relocalization_refine_input_points": out.relocalization_refine_input_points,
+        "relocalization_refine_evaluated_points": out.relocalization_refine_evaluated_points,
+        "relocalization_min_inliers": out.relocalization_min_inliers,
+        "relocalization_min_evaluated_points": out.relocalization_min_evaluated_points,
+        "relocalization_refine_support_ratio": out.relocalization_refine_support_ratio,
+        "relocalization_refine_overlap_inlier_ratio": out.relocalization_refine_overlap_inlier_ratio,
+        "odom_prior_enabled": out.odom_prior_enabled,
+        "odom_prior_active": out.odom_prior_active,
+        "odom_prior_age_s": out.odom_prior_age_s,
+        "odom_prior_error_xy_m": out.odom_prior_error_xy_m,
+        "odom_prior_map_points": out.odom_prior_map_points,
+        "imu_input": imu_frame_input_val(imu_frame_input),
+    })
+    .to_string()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1125,267 +1112,182 @@ pub fn status_snapshot_json(
 ) -> String {
     let health = projected_health(out, tracking);
     let localization_quality = projected_localization_quality(out, &health);
-    let registered_points = out
-        .registered_cloud_body
-        .as_ref()
-        .map_or(0, |c| c.points.len());
+    let registered_points = out.registered_cloud_body.as_ref().map_or(0, |c| c.points.len());
     let map_points = out.map_cloud_map.as_ref().map_or(0, |c| c.points.len());
     let saved_map_points = out
         .saved_map_cloud_map
         .as_ref()
         .map_or(out.saved_map_points as usize, |c| c.points.len());
-    let registered_cloud_frame_id = out
-        .registered_cloud_body
-        .as_ref()
-        .map_or("", |c| c.frame_id.as_str());
-    let map_cloud_frame_id = out
-        .map_cloud_map
-        .as_ref()
-        .map_or("", |c| c.frame_id.as_str());
+    let registered_cloud_frame_id = out.registered_cloud_body.as_ref().map_or("", |c| c.frame_id.as_str());
+    let map_cloud_frame_id = out.map_cloud_map.as_ref().map_or("", |c| c.frame_id.as_str());
     let saved_map_cloud_frame_id = if let Some(c) = out.saved_map_cloud_map.as_ref() {
         c.frame_id.as_str()
     } else if out.saved_map_points > 0 {
-        out.map_odom_tf
-            .as_ref()
-            .map_or("", |tf| tf.frame_id.as_str())
+        out.map_odom_tf.as_ref().map_or("", |tf| tf.frame_id.as_str())
     } else {
         ""
     };
     let pose = out.odometry_odom_body.unwrap_or_default();
     let frames = resolve_map_frames(out, body_sensor);
-    let map_odometry_json = match (frames.body, out.odometry_twist_body) {
-        (Some(body), Some(twist)) => {
-            let dist_str = match distance.meters() {
-                Some(m) => finite_json_number(m),
-                None => "null".to_owned(),
-            };
-            format!(
-                "{{\"frame_id\":\"map\",\"child_frame_id\":\"body\",\"pose\":{},\"twist\":{{\"vx\":{},\"vy\":{},\"vz\":{},\"wx\":{},\"wy\":{},\"wz\":{}}},\"session_distance_m\":{},\"session_distance_source\":\"slam_odom\"}}",
-                pose_json(&body),
-                finite_json_number(twist.vx),
-                finite_json_number(twist.vy),
-                finite_json_number(twist.vz),
-                finite_json_number(twist.wx),
-                finite_json_number(twist.wy),
-                finite_json_number(twist.wz),
-                dist_str
-            )
-        }
-        _ => "null".to_owned(),
+    let map_odometry = match (frames.body, out.odometry_twist_body) {
+        (Some(body), Some(twist)) => json!({
+            "frame_id": "map",
+            "child_frame_id": "body",
+            "pose": pose_val(&body),
+            "twist": {
+                "vx": twist.vx, "vy": twist.vy, "vz": twist.vz,
+                "wx": twist.wx, "wy": twist.wy, "wz": twist.wz,
+            },
+            "session_distance_m": distance.meters(),
+            "session_distance_source": "slam_odom",
+        }),
+        _ => Value::Null,
     };
-    let map_scan_json = match (
-        frames.scan_body,
-        frames.scan_lidar,
-        out.registered_cloud_body.as_ref(),
-    ) {
-        (Some(sb), Some(sl), Some(rc)) => format!(
-            "{{\"stamp_s\":{},\"frame_id\":\"map\",\"child_frame_id\":\"body\",\"pose\":{},\"sensor_origin\":{}}}",
-            finite_json_number(rc.stamp_s),
-            pose_json(&sb),
-            pose_json(&sl)
-        ),
-        _ => "null".to_owned(),
+    let map_scan_pose = match (frames.scan_body, frames.scan_lidar, out.registered_cloud_body.as_ref()) {
+        (Some(sb), Some(sl), Some(rc)) => json!({
+            "stamp_s": rc.stamp_s,
+            "frame_id": "map",
+            "child_frame_id": "body",
+            "pose": pose_val(&sb),
+            "sensor_origin": pose_val(&sl),
+        }),
+        _ => Value::Null,
     };
-    let state_estimation_at_scan_json = match out.state_estimation_at_scan {
-        Some(se) => {
-            let se_stamp = out
-                .registered_cloud_body
-                .as_ref()
-                .map_or(out.stamp_s, |c| c.stamp_s);
-            format!(
-                "{{\"stamp_s\":{},\"frame_id\":\"odom\",\"child_frame_id\":\"body\",\"pose\":{}}}",
-                finite_json_number(se_stamp),
-                pose_json(&se)
-            )
-        }
-        None => "null".to_owned(),
-    };
-    let relocalization_map_body_json = out
-        .relocalization_map_body
-        .as_ref()
-        .map_or_else(|| "null".to_owned(), pose_json);
-    let tf_json = map_odom_tf_json(out.map_odom_tf.as_ref(), out.stamp_s);
+    let state_estimation_at_scan = out.state_estimation_at_scan.map(|se| {
+        let se_stamp = out.registered_cloud_body.as_ref().map_or(out.stamp_s, |c| c.stamp_s);
+        json!({
+            "stamp_s": se_stamp,
+            "frame_id": "odom",
+            "child_frame_id": "body",
+            "pose": pose_val(&se),
+        })
+    });
+    let degeneracy: Value =
+        serde_json::from_str(&ltlio_geometry_json(out)).unwrap_or(Value::Null);
 
-    format!(
-        "{{\"schema_version\":\"lingtu.slam.status_snapshot.v1\",\
-\"runtime_instance_id\":\"{}\",\
-\"source\":\"cpp_cyclone_slam\",\
-\"implementation\":\"rust_zenoh_slam\",\
-{}\
-\"backend\":\"{}\",\
-\"mode\":\"{}\",\
-\"state\":\"{}\",\
-\"reason\":\"{}\",\
-\"alive\":{},\
-\"has_odom\":{},\
-\"snapshot_written_at_s\":{},\
-\"boottime_ns\":{},\
-\"stamp_s\":{},\
-\"confidence\":{},\
-\"localization_quality\":{},\
-\"odom_prior_enabled\":{},\
-\"odom_prior_active\":{},\
-\"odom_prior_age_s\":{},\
-\"odom_prior_error_xy_m\":{},\
-\"odom_prior_map_points\":{},\
-\"ltlio_velocity\":{{\"x\":{},\"y\":{},\"z\":{}}},\
-\"ltlio_degeneracy\":{},\
-\"ltlio_lidar_update\":{},\
-\"elevator\":{},\
-\"status_target_hz\":{},\
-\"imu_input\":{},\
-\"imu_input_hz\":{},\
-\"lidar_input_hz\":{},\
-\"slam_tick_hz\":{},\
-\"processed_scan_hz\":{},\
-\"registered_points\":{},\
-\"observation_sequence\":{},\
-\"source_epoch\":{},\
-\"map_points\":{},\
-\"saved_map_points\":{},\
-\"saved_map_revision\":{},\
-\"global_mapping\":{},\
-\"registered_cloud_frame_id\":\"{}\",\
-\"map_cloud_frame_id\":\"{}\",\
-\"saved_map_cloud_frame_id\":\"{}\",\
-\"imu_buffer\":{},\
-\"lidar_buffer\":{},\
-\"imu_batch\":{},\
-\"scan_start_s\":{},\
-\"scan_end_s\":{},\
-\"last_imu_s\":{},\
-\"sync_wait_count\":{},\
-\"imu_rollback_count\":{},\
-\"lidar_rollback_count\":{},\
-\"dropped_lidar_frames\":{},\
-\"dropped_imu_frames\":{},\
-\"map_loaded\":{},\
-\"map_frame_jump\":{},\
-\"map_frame_jump_sequence\":{},\
-\"relocalization_supported\":{},\
-\"saved_map_relocalization_supported\":{},\
-\"global_relocalization_supported\":{},\
-\"track_against_map\":{{\"enabled\":{},\"period_s\":{},\"consecutive_failures\":{},\"attempts\":{},\"successes\":{},\"rejections\":{},\"waits\":{},\"last_success_age_s\":{},\"async_in_flight\":{},\"global_cooldown_remaining_s\":{},\"stale_after_s\":{},\"degraded\":{}}},\
-\"relocalization_state\":\"{}\",\
-\"relocalization_progress\":{},\
-\"last_relocalization_message\":\"{}\",\
-\"relocalization_quality\":{},\
-\"relocalization_map_body\":{},\
-\"relocalization_refine_backend\":\"{}\",\
-\"relocalization_refine_iterations\":{},\
-\"relocalization_refine_inliers\":{},\
-\"relocalization_refine_input_points\":{},\
-\"relocalization_refine_evaluated_points\":{},\
-\"relocalization_min_inliers\":{},\
-\"relocalization_min_evaluated_points\":{},\
-\"relocalization_refine_support_ratio\":{},\
-\"relocalization_refine_overlap_inlier_ratio\":{},\
-\"relocalization_refine_converged\":{},\
-\"relocalization_refine_pos_cov_trace\":{},\
-\"scene_mode\":\"{}\",\
-\"gnss_fusion_health\":{},\
-\"map_odom_tf\":{},\
-\"map_odometry\":{},\
-\"map_scan_pose\":{},\
-\"state_estimation_at_scan\":{},\
-\"rss_bytes\":{},\
-\"odometry\":{{\"frame_id\":\"odom\",\"child_frame_id\":\"body\",\"pose\":{}}}}}",
-        json_escape(runtime_instance_id()),
-        simulation_identity_json(),
-        json_escape(backend),
-        json_escape(mode),
-        health.state.as_str(),
-        json_escape(&health.reason),
-        out.alive,
-        out.odometry_odom_body.is_some(),
-        finite_json_number(now_seconds()),
-        now_boottime_ns(),
-        finite_json_number(out.stamp_s),
-        finite_json_number(health.confidence),
-        finite_json_number(localization_quality),
-        out.odom_prior_enabled,
-        out.odom_prior_active,
-        finite_json_number(out.odom_prior_age_s),
-        finite_json_number(out.odom_prior_error_xy_m),
-        out.odom_prior_map_points,
-        finite_json_number(out.ltlio_velocity_x),
-        finite_json_number(out.ltlio_velocity_y),
-        finite_json_number(out.ltlio_velocity_z),
-        ltlio_geometry_json(out),
-        ltlio_lidar_update_json(&out.ltlio_lidar_update),
-        elevator_json(&out.elevator),
-        finite_json_number(rates.status_target_hz),
-        imu_frame_input_json(imu_frame_input),
-        finite_json_number(rates.imu_input_hz),
-        finite_json_number(rates.lidar_input_hz),
-        finite_json_number(rates.slam_tick_hz),
-        finite_json_number(rates.processed_scan_hz),
-        registered_points,
-        out.observation_sequence,
-        out.source_epoch,
-        map_points,
-        saved_map_points,
-        out.saved_map_revision,
-        global_mapping_json(out),
-        json_escape(registered_cloud_frame_id),
-        json_escape(map_cloud_frame_id),
-        json_escape(saved_map_cloud_frame_id),
-        out.imu_buffer,
-        out.lidar_buffer,
-        out.imu_batch,
-        finite_json_number(out.scan_start_s),
-        finite_json_number(out.scan_end_s),
-        finite_json_number(out.last_imu_s),
-        out.sync_wait_count,
-        out.imu_rollback_count,
-        out.lidar_rollback_count,
-        out.dropped_lidar_frames,
-        out.dropped_imu_frames,
-        out.map_loaded,
-        out.map_frame_jump,
-        out.map_frame_jump_sequence,
-        out.relocalization_supported,
-        out.saved_map_relocalization_supported,
-        out.global_relocalization_supported,
-        tracking.enabled,
-        finite_json_number(tracking.period_s),
-        tracking.consecutive_failures,
-        tracking.attempts,
-        tracking.successes,
-        tracking.rejections,
-        tracking.waits,
-        finite_json_number(tracking.last_success_age_s),
-        tracking.async_in_flight,
-        finite_json_number(tracking.global_cooldown_remaining_s),
-        finite_json_number(health.stale_after_s),
-        health.degraded,
-        json_escape(&out.relocalization_state),
-        relocalization_progress_json(out),
-        json_escape(&out.last_relocalization_message),
-        finite_json_number(out.relocalization_quality),
-        relocalization_map_body_json,
-        json_escape(&out.relocalization_refine_backend),
-        out.relocalization_refine_iterations,
-        out.relocalization_refine_inliers,
-        out.relocalization_refine_input_points,
-        out.relocalization_refine_evaluated_points,
-        out.relocalization_min_inliers,
-        out.relocalization_min_evaluated_points,
-        finite_json_number(out.relocalization_refine_support_ratio),
-        finite_json_number(out.relocalization_refine_overlap_inlier_ratio),
-        out.relocalization_refine_converged,
-        finite_json_number(out.relocalization_refine_pos_cov_trace),
-        json_escape(&out.scene_mode),
-        gnss_fusion_health_json(&out.gnss_fusion_health),
-        tf_json,
-        map_odometry_json,
-        map_scan_json,
-        state_estimation_at_scan_json,
-        lingtu_zenoh_bus::process_rss_bytes()
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "null".to_owned()),
-        pose_json(&pose),
-    )
+    let mut obj = json!({
+        "schema_version": "lingtu.slam.status_snapshot.v1",
+        "runtime_instance_id": runtime_instance_id(),
+        "source": "cpp_cyclone_slam",
+        "implementation": "rust_zenoh_slam",
+        "backend": backend,
+        "mode": mode,
+        "state": health.state.as_str(),
+        "reason": health.reason,
+        "alive": out.alive,
+        "has_odom": out.odometry_odom_body.is_some(),
+        "snapshot_written_at_s": now_seconds(),
+        "boottime_ns": now_boottime_ns(),
+        "stamp_s": out.stamp_s,
+        "confidence": health.confidence,
+        "localization_quality": localization_quality,
+        "odom_prior_enabled": out.odom_prior_enabled,
+        "odom_prior_active": out.odom_prior_active,
+        "odom_prior_age_s": out.odom_prior_age_s,
+        "odom_prior_error_xy_m": out.odom_prior_error_xy_m,
+        "odom_prior_map_points": out.odom_prior_map_points,
+        "ltlio_velocity": {
+            "x": out.ltlio_velocity_x,
+            "y": out.ltlio_velocity_y,
+            "z": out.ltlio_velocity_z,
+        },
+        "ltlio_degeneracy": degeneracy,
+        "ltlio_lidar_update": ltlio_lidar_update_val(&out.ltlio_lidar_update),
+        "elevator": elevator_val(&out.elevator),
+    });
+    let part2 = json!({
+        "status_target_hz": rates.status_target_hz,
+        "imu_input": imu_frame_input_val(imu_frame_input),
+        "imu_input_hz": rates.imu_input_hz,
+        "lidar_input_hz": rates.lidar_input_hz,
+        "slam_tick_hz": rates.slam_tick_hz,
+        "processed_scan_hz": rates.processed_scan_hz,
+        "registered_points": registered_points,
+        "observation_sequence": out.observation_sequence,
+        "source_epoch": out.source_epoch,
+        "map_points": map_points,
+        "saved_map_points": saved_map_points,
+        "saved_map_revision": out.saved_map_revision,
+        "global_mapping": global_mapping_val(out),
+        "registered_cloud_frame_id": registered_cloud_frame_id,
+        "map_cloud_frame_id": map_cloud_frame_id,
+        "saved_map_cloud_frame_id": saved_map_cloud_frame_id,
+        "imu_buffer": out.imu_buffer,
+        "lidar_buffer": out.lidar_buffer,
+        "imu_batch": out.imu_batch,
+        "scan_start_s": out.scan_start_s,
+        "scan_end_s": out.scan_end_s,
+        "last_imu_s": out.last_imu_s,
+        "sync_wait_count": out.sync_wait_count,
+        "imu_rollback_count": out.imu_rollback_count,
+        "lidar_rollback_count": out.lidar_rollback_count,
+        "dropped_lidar_frames": out.dropped_lidar_frames,
+        "dropped_imu_frames": out.dropped_imu_frames,
+    });
+    let part3 = json!({
+        "map_loaded": out.map_loaded,
+        "map_frame_jump": out.map_frame_jump,
+        "map_frame_jump_sequence": out.map_frame_jump_sequence,
+        "relocalization_supported": out.relocalization_supported,
+        "saved_map_relocalization_supported": out.saved_map_relocalization_supported,
+        "global_relocalization_supported": out.global_relocalization_supported,
+        "track_against_map": {
+            "enabled": tracking.enabled,
+            "period_s": tracking.period_s,
+            "consecutive_failures": tracking.consecutive_failures,
+            "attempts": tracking.attempts,
+            "successes": tracking.successes,
+            "rejections": tracking.rejections,
+            "waits": tracking.waits,
+            "last_success_age_s": tracking.last_success_age_s,
+            "async_in_flight": tracking.async_in_flight,
+            "global_cooldown_remaining_s": tracking.global_cooldown_remaining_s,
+            "stale_after_s": health.stale_after_s,
+            "degraded": health.degraded,
+        },
+        "relocalization_state": out.relocalization_state,
+        "relocalization_progress": relocalization_progress_val(out),
+        "last_relocalization_message": out.last_relocalization_message,
+        "relocalization_quality": out.relocalization_quality,
+        "relocalization_map_body": out.relocalization_map_body.as_ref().map(pose_val),
+        "relocalization_refine_backend": out.relocalization_refine_backend,
+        "relocalization_refine_iterations": out.relocalization_refine_iterations,
+        "relocalization_refine_inliers": out.relocalization_refine_inliers,
+        "relocalization_refine_input_points": out.relocalization_refine_input_points,
+        "relocalization_refine_evaluated_points": out.relocalization_refine_evaluated_points,
+        "relocalization_min_inliers": out.relocalization_min_inliers,
+        "relocalization_min_evaluated_points": out.relocalization_min_evaluated_points,
+        "relocalization_refine_support_ratio": out.relocalization_refine_support_ratio,
+        "relocalization_refine_overlap_inlier_ratio": out.relocalization_refine_overlap_inlier_ratio,
+        "relocalization_refine_converged": out.relocalization_refine_converged,
+        "relocalization_refine_pos_cov_trace": out.relocalization_refine_pos_cov_trace,
+        "scene_mode": out.scene_mode,
+        "gnss_fusion_health": gnss_fusion_health_val(&out.gnss_fusion_health),
+        "map_odom_tf": map_odom_tf_val(out.map_odom_tf.as_ref(), out.stamp_s),
+        "map_odometry": map_odometry,
+        "map_scan_pose": map_scan_pose,
+        "state_estimation_at_scan": state_estimation_at_scan,
+        "rss_bytes": lingtu_zenoh_bus::process_rss_bytes(),
+        "odometry": {
+            "frame_id": "odom",
+            "child_frame_id": "body",
+            "pose": pose_val(&pose),
+        },
+    });
+    if let Some(dst) = obj.as_object_mut() {
+        for part in [part2, part3] {
+            if let Value::Object(extra) = part {
+                dst.extend(extra);
+            }
+        }
+    }
+    if env_or_empty("LINGTU_ENV") == "sim" {
+        obj["native_product"] = json!({
+            "product": env_or_empty("LINGTU_PRODUCT"),
+            "product_session_id": product_session_id(),
+        });
+    }
+    obj.to_string()
 }
 
 // ============================================================================
@@ -1683,6 +1585,7 @@ impl MapTrackingState {
         RuntimeMapTrackingStatus {
             enabled: self.enabled,
             period_s,
+            map_id: map_id_from_path(&self.path),
             consecutive_failures: self.failures,
             attempts: self.attempts,
             successes: self.successes,
@@ -1706,11 +1609,12 @@ pub fn save_track_seed(path: &str, map_path: &str, pose: Option<Pose3d>) {
     if path.is_empty() {
         return;
     }
-    let body = format!(
-        "{{\"schema_version\":\"lingtu.slam.track_seed.v1\",\"map_path\":\"{}\",\"pose\":{}}}",
-        json_escape(map_path),
-        pose_json(&p)
-    );
+    let body = json!({
+        "schema_version": "lingtu.slam.track_seed.v1",
+        "map_path": map_path,
+        "pose": pose_val(&p),
+    })
+    .to_string();
     let _ = write_text_atomic(path, &body);
 }
 
@@ -1780,7 +1684,12 @@ fn snapshot_ack(
     let frame_id = saved_cloud
         .filter(|c| !c.frame_id.is_empty())
         .map_or_else(|| "map".to_owned(), |c| c.frame_id.clone());
-    let captured_stamp_s = saved_cloud.map_or(out.stamp_s, |c| c.stamp_s);
+    // Prefer capture-time `out.stamp_s` over live `map_cloud_map` or loaded `saved_map_cloud_map`.
+    let captured_stamp_s = if out.stamp_s.is_finite() && out.stamp_s > 0.0 {
+        out.stamp_s
+    } else {
+        saved_cloud.map_or(out.stamp_s, |c| c.stamp_s)
+    };
     let observation_sequence = if success && out.saved_map_observation_sequence > 0 {
         out.saved_map_observation_sequence
     } else {
@@ -1893,9 +1802,11 @@ fn finish_pending_snapshot(
     let mut captured = out.clone();
     captured.source_epoch = pending.source_epoch;
     captured.observation_sequence = pending.observation_sequence;
+    captured.saved_map_observation_sequence = pending.observation_sequence;
     captured.stamp_s = pending.stamp_s;
     captured.state = pending.state;
     captured.reason = pending.reason;
+    captured.saved_map_cloud_map = None;
     let req = msg::SlamMapSnapshotRequest {
         request_id: pending.request_id,
         map_id: pending.map_id,
@@ -2239,97 +2150,23 @@ impl ZenohSlamBus {
         }
     }
 
-    fn write_tf(&self, msg: &msg::TFMessage) {
-        log_zenoh_err(self.tf_writer.publish(msg), "zenoh publish(tf)");
-    }
-
-    fn write_odom(&self, msg: &msg::Odometry) {
-        log_zenoh_err(self.odom_writer.publish(msg), "zenoh publish(odom)");
-    }
-
-    fn write_state(&self, msg: &msg::Odometry) {
-        log_zenoh_err(self.state_writer.publish(msg), "zenoh publish(state)");
-    }
-
-    fn has_registered_subscribers(&self) -> bool {
-        self.registered_writer.matched_subscribers() > 0
-    }
-
-    fn write_registered(&self, msg: &msg::PointCloud2) {
-        log_zenoh_err(
-            self.registered_writer.publish(msg),
-            "zenoh publish(registered_cloud)",
-        );
-    }
-
-    fn has_map_observation_subscribers(&self) -> bool {
-        self.map_observation_writer.matched_subscribers() > 0
-    }
-
-    fn write_map_observation(&self, msg: &msg::MapObservation) {
-        log_zenoh_err(
-            self.map_observation_writer.publish(msg),
-            "zenoh publish(map_observation)",
-        );
-    }
-
-    fn write_map(&self, msg: &msg::PointCloud2) {
-        log_zenoh_err(self.map_writer.publish(msg), "zenoh publish(map_cloud)");
-    }
-
-    fn has_map_subscribers(&self) -> bool {
-        self.map_writer.matched_subscribers() > 0
-    }
-
-    fn write_global_map(&self, msg: &msg::PointCloud2) {
-        log_zenoh_err(
-            self.global_map_writer.publish(msg),
-            "zenoh publish(cumulative_map_cloud)",
-        );
-    }
-
-    fn has_global_map_subscribers(&self) -> bool {
-        self.global_map_writer.matched_subscribers() > 0
-    }
-
-    fn write_saved_map(&self, msg: &msg::PointCloud2) {
-        log_zenoh_err(
-            self.saved_map_writer.publish(msg),
-            "zenoh publish(saved_map_cloud)",
-        );
-    }
-
-    fn has_saved_map_subscribers(&self) -> bool {
-        self.saved_map_writer.matched_subscribers() > 0
-    }
-
-    fn write_map_snapshot_ack(&self, ack: &msg::SlamMapSnapshotAck) {
-        log_zenoh_err(
-            self.map_snapshot_ack_writer.publish(ack),
-            "zenoh publish(map_snapshot_ack)",
-        );
-    }
-
-    fn write_relocalization_response(&self, resp: &msg::RelocalizationResponse) {
-        log_zenoh_err(
-            self.relocalization_response_writer.publish(resp),
-            "zenoh publish(relocalization_response)",
-        );
-    }
-
-    fn write_quality(&self, quality: f32) {
-        log_zenoh_err(
-            self.quality_writer.publish(&msg::Float32 { data: quality }),
-            "zenoh publish(quality)",
-        );
-    }
-
-    fn write_health(&self, health: String) {
-        log_zenoh_err(
-            self.health_writer.publish(&msg::Text { data: health }),
-            "zenoh publish(health)",
-        );
-    }
+    fn write_tf(&self, msg: &msg::TFMessage) { log_zenoh_err(self.tf_writer.publish(msg), "zenoh publish(tf)"); }
+    fn write_odom(&self, msg: &msg::Odometry) { log_zenoh_err(self.odom_writer.publish(msg), "zenoh publish(odom)"); }
+    fn write_state(&self, msg: &msg::Odometry) { log_zenoh_err(self.state_writer.publish(msg), "zenoh publish(state)"); }
+    fn has_registered_subscribers(&self) -> bool { self.registered_writer.matched_subscribers() > 0 }
+    fn write_registered(&self, msg: &msg::PointCloud2) { log_zenoh_err(self.registered_writer.publish(msg), "zenoh publish(registered_cloud)"); }
+    fn has_map_observation_subscribers(&self) -> bool { self.map_observation_writer.matched_subscribers() > 0 }
+    fn write_map_observation(&self, msg: &msg::MapObservation) { log_zenoh_err(self.map_observation_writer.publish(msg), "zenoh publish(map_observation)"); }
+    fn write_map(&self, msg: &msg::PointCloud2) { log_zenoh_err(self.map_writer.publish(msg), "zenoh publish(map_cloud)"); }
+    fn has_map_subscribers(&self) -> bool { self.map_writer.matched_subscribers() > 0 }
+    fn write_global_map(&self, msg: &msg::PointCloud2) { log_zenoh_err(self.global_map_writer.publish(msg), "zenoh publish(cumulative_map_cloud)"); }
+    fn has_global_map_subscribers(&self) -> bool { self.global_map_writer.matched_subscribers() > 0 }
+    fn write_saved_map(&self, msg: &msg::PointCloud2) { log_zenoh_err(self.saved_map_writer.publish(msg), "zenoh publish(saved_map_cloud)"); }
+    fn has_saved_map_subscribers(&self) -> bool { self.saved_map_writer.matched_subscribers() > 0 }
+    fn write_map_snapshot_ack(&self, ack: &msg::SlamMapSnapshotAck) { log_zenoh_err(self.map_snapshot_ack_writer.publish(ack), "zenoh publish(map_snapshot_ack)"); }
+    fn write_relocalization_response(&self, resp: &msg::RelocalizationResponse) { log_zenoh_err(self.relocalization_response_writer.publish(resp), "zenoh publish(relocalization_response)"); }
+    fn write_quality(&self, quality: f32) { log_zenoh_err(self.quality_writer.publish(&msg::Float32 { data: quality }), "zenoh publish(quality)"); }
+    fn write_health(&self, health: String) { log_zenoh_err(self.health_writer.publish(&msg::Text { data: health }), "zenoh publish(health)"); }
 }
 
 fn read_reference_map_epoch(map_path: &str) -> (String, i64) {
@@ -2466,6 +2303,103 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
     let mut travel_distance = TravelDistance::new();
     let mut last_snapshot_jump_seq: u64 = 0;
     let stop_file_path = (!cli.stop_file.is_empty()).then(|| PathBuf::from(&cli.stop_file));
+
+    let send_reloc = |bus: &ZenohSlamBus,
+                      cache: &mut RecentRelocResponses,
+                      backend: &dyn SlamBackend,
+                      req: &msg::RelocalizationRequest,
+                      ok: bool,
+                      message: &str,
+                      loc_mode: bool,
+                      track_on: bool,
+                      track_fails: i32| {
+        let out = backend.outputs();
+        let resp = relocalization_response(req, ok, message, &out, loc_mode, track_on, track_fails);
+        cache.record(&resp);
+        bus.write_relocalization_response(&resp);
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    let finish_loaded_map = |bus: &ZenohSlamBus,
+                             cache: &mut RecentRelocResponses,
+                             backend: &mut dyn SlamBackend,
+                             manual: &mut ManualRelocalization,
+                             tracking: &mut MapTrackingState,
+                             runtime_mode: &mut SlamMode,
+                             resume_after_alignment: &mut bool,
+                             odometry_only: &mut bool,
+                             seed_file: &str,
+                             req: &msg::RelocalizationRequest,
+                             action: &str,
+                             load_msg: &str| {
+        match action {
+            "start_localization" | "restore_mapping" => {
+                let mode_st = if action == "restore_mapping" {
+                    backend.restore_mapping_loaded(&req.map_path)
+                } else {
+                    backend.set_mode(SlamMode::Localization, "")
+                };
+                if mode_st.ok {
+                    *runtime_mode = SlamMode::Localization;
+                    *resume_after_alignment = action == "restore_mapping";
+                    *odometry_only = false;
+                    tracking.reset_for_mode(
+                        true,
+                        &req.map_path,
+                        req.has_initial_pose.then(|| pose_from_dds(&req.initial_pose)),
+                        seed_file,
+                    );
+                }
+                send_reloc(
+                    bus, cache, backend, req, mode_st.ok, &mode_st.message,
+                    *runtime_mode == SlamMode::Localization, tracking.enabled, tracking.failures,
+                );
+            }
+            "load_map" => {
+                tracking.set_loaded_map(&req.map_path, seed_file);
+                send_reloc(
+                    bus, cache, backend, req, true, load_msg,
+                    *runtime_mode == SlamMode::Localization, tracking.enabled, tracking.failures,
+                );
+            }
+            "track_against_map" => {
+                tracking.reset_for_track_request(
+                    &req.map_path,
+                    req.has_initial_pose.then(|| pose_from_dds(&req.initial_pose)),
+                    seed_file,
+                );
+                send_reloc(
+                    bus, cache, backend, req, true, "track_against_map_started",
+                    true, true, tracking.failures,
+                );
+            }
+            _ => {
+                tracking.set_loaded_map(&req.map_path, seed_file);
+                let guess = (action != "global_relocalize").then(|| pose_from_dds(&req.initial_pose));
+                let search = if action == "global_relocalize" {
+                    RelocalizationSearch::Global
+                } else {
+                    RelocalizationSearch::Automatic
+                };
+                let st = manual.start(
+                    backend,
+                    RelocalizationRequestIdentity {
+                        request_id: req.request_id.clone(),
+                        action: action.to_owned(),
+                        engine: req.engine.clone(),
+                    },
+                    guess.as_ref(),
+                    search,
+                );
+                if !st.ok {
+                    send_reloc(
+                        bus, cache, backend, req, false, &st.message,
+                        *runtime_mode == SlamMode::Localization, tracking.enabled, tracking.failures,
+                    );
+                }
+            }
+        }
+    };
 
     let write_manual_reply = |bus: &ZenohSlamBus,
                               cache: &mut RecentRelocResponses,
@@ -2629,20 +2563,13 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
             if action == "query_status" {
                 let out = backend.outputs();
                 let resp = relocalization_response(
-                    &request,
-                    true,
-                    "status",
-                    &out,
-                    runtime_mode == SlamMode::Localization,
-                    tracking.enabled,
-                    tracking.failures,
+                    &request, true, "status", &out,
+                    runtime_mode == SlamMode::Localization, tracking.enabled, tracking.failures,
                 );
                 bus.write_relocalization_response(&resp);
                 return;
             }
-            if pending_map_load
-                .as_ref()
-                .is_some_and(|pending| pending.owns(&request.request_id))
+            if pending_map_load.as_ref().is_some_and(|p| p.owns(&request.request_id))
                 || manual_relocalization.owns(&request.request_id)
             {
                 return;
@@ -2652,50 +2579,39 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 return;
             }
             if pending_map_load.is_some() || backend.load_map_async_in_flight() {
-                let out = backend.outputs();
-                let resp = relocalization_response(
-                    &request,
-                    false,
-                    "map_load_in_progress",
-                    &out,
-                    runtime_mode == SlamMode::Localization,
-                    tracking.enabled,
-                    tracking.failures,
-                );
-                recent_reloc_responses.record(&resp);
-                bus.write_relocalization_response(&resp);
-                return;
+                if matches!(action.as_str(), "start_odometry" | "start_mapping") {
+                    if let Some(cancelled_load) = pending_map_load.take() {
+                        send_reloc(
+                            &bus, &mut recent_reloc_responses, backend.as_ref(),
+                            &cancelled_load.request, false, "map_load_cancelled_by_mode_switch",
+                            runtime_mode == SlamMode::Localization, tracking.enabled, tracking.failures,
+                        );
+                    }
+                } else {
+                    send_reloc(
+                        &bus, &mut recent_reloc_responses, backend.as_ref(), &request,
+                        false, "map_load_in_progress",
+                        runtime_mode == SlamMode::Localization, tracking.enabled, tracking.failures,
+                    );
+                    return;
+                }
             }
             if is_slam_mode_command(&action) {
                 if action == "start_localization" || action == "restore_mapping" {
                     if pending_map_snapshot.is_some() || backend.save_map_async_in_flight() {
-                        let out = backend.outputs();
-                        let resp = relocalization_response(
-                            &request,
-                            false,
-                            "map_snapshot_in_progress",
-                            &out,
-                            runtime_mode == SlamMode::Localization,
-                            tracking.enabled,
-                            tracking.failures,
+                        send_reloc(
+                            &bus, &mut recent_reloc_responses, backend.as_ref(), &request,
+                            false, "map_snapshot_in_progress",
+                            runtime_mode == SlamMode::Localization, tracking.enabled, tracking.failures,
                         );
-                        recent_reloc_responses.record(&resp);
-                        bus.write_relocalization_response(&resp);
                         return;
                     }
                     if request.map_path.is_empty() {
-                        let out = backend.outputs();
-                        let resp = relocalization_response(
-                            &request,
-                            false,
-                            "missing_map_path",
-                            &out,
-                            runtime_mode == SlamMode::Localization,
-                            tracking.enabled,
-                            tracking.failures,
+                        send_reloc(
+                            &bus, &mut recent_reloc_responses, backend.as_ref(), &request,
+                            false, "missing_map_path",
+                            runtime_mode == SlamMode::Localization, tracking.enabled, tracking.failures,
                         );
-                        recent_reloc_responses.record(&resp);
-                        bus.write_relocalization_response(&resp);
                         return;
                     }
                     if manual_relocalization.pending() || backend.relocalize_async_in_flight() {
@@ -2703,66 +2619,30 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                         let out = backend.outputs();
                         if let Some(c) = cancelled.as_ref() {
                             write_manual_reply(
-                                &bus,
-                                &mut recent_reloc_responses,
-                                c,
-                                &out,
-                                runtime_mode,
-                                tracking.enabled,
-                                tracking.failures,
+                                &bus, &mut recent_reloc_responses, c, &out,
+                                runtime_mode, tracking.enabled, tracking.failures,
                             );
                         }
                     }
                     let load_st = backend.start_load_map_async(&request.map_path);
                     if !load_st.ok {
-                        let out = backend.outputs();
-                        let resp = relocalization_response(
-                            &request,
-                            false,
-                            &load_st.message,
-                            &out,
-                            runtime_mode == SlamMode::Localization,
-                            tracking.enabled,
-                            tracking.failures,
+                        send_reloc(
+                            &bus, &mut recent_reloc_responses, backend.as_ref(), &request,
+                            false, &load_st.message,
+                            runtime_mode == SlamMode::Localization, tracking.enabled, tracking.failures,
                         );
-                        recent_reloc_responses.record(&resp);
-                        bus.write_relocalization_response(&resp);
                         return;
                     }
                     if backend.load_map_async_in_flight() {
                         pending_map_load = Some(PendingMapLoad { request, action });
                         return;
                     }
-                    let mode_st = if action == "restore_mapping" {
-                        backend.restore_mapping_loaded(&request.map_path)
-                    } else {
-                        backend.set_mode(SlamMode::Localization, "")
-                    };
-                    if mode_st.ok {
-                        runtime_mode = SlamMode::Localization;
-                        resume_after_alignment = action == "restore_mapping";
-                        odometry_only = false;
-                        tracking.reset_for_mode(
-                            true,
-                            &request.map_path,
-                            request
-                                .has_initial_pose
-                                .then(|| pose_from_dds(&request.initial_pose)),
-                            &cli.track_against_map_seed_file,
-                        );
-                    }
-                    let out = backend.outputs();
-                    let resp = relocalization_response(
-                        &request,
-                        mode_st.ok,
-                        &mode_st.message,
-                        &out,
-                        runtime_mode == SlamMode::Localization,
-                        tracking.enabled,
-                        tracking.failures,
+                    finish_loaded_map(
+                        &bus, &mut recent_reloc_responses, backend.as_mut(),
+                        &mut manual_relocalization, &mut tracking, &mut runtime_mode,
+                        &mut resume_after_alignment, &mut odometry_only,
+                        &cli.track_against_map_seed_file, &request, &action, &load_st.message,
                     );
-                    recent_reloc_responses.record(&resp);
-                    bus.write_relocalization_response(&resp);
                     return;
                 }
                 let mut mode_state = SlamModeRuntimeState {
@@ -2792,32 +2672,20 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     tracking.reset_for_mode(
                         runtime_mode == SlamMode::Localization,
                         target_path,
-                        request
-                            .has_initial_pose
-                            .then(|| pose_from_dds(&request.initial_pose)),
+                        request.has_initial_pose.then(|| pose_from_dds(&request.initial_pose)),
                         &cli.track_against_map_seed_file,
                     );
                 }
                 let out = backend.outputs();
                 if let Some(cancelled) = mode_result.cancelled_relocalization.as_ref() {
                     write_manual_reply(
-                        &bus,
-                        &mut recent_reloc_responses,
-                        cancelled,
-                        &out,
-                        runtime_mode,
-                        tracking.enabled,
-                        tracking.failures,
+                        &bus, &mut recent_reloc_responses, cancelled, &out,
+                        runtime_mode, tracking.enabled, tracking.failures,
                     );
                 }
                 let resp = relocalization_response(
-                    &request,
-                    mode_result.status.ok,
-                    &mode_result.status.message,
-                    &out,
-                    runtime_mode == SlamMode::Localization,
-                    tracking.enabled,
-                    tracking.failures,
+                    &request, mode_result.status.ok, &mode_result.status.message, &out,
+                    runtime_mode == SlamMode::Localization, tracking.enabled, tracking.failures,
                 );
                 recent_reloc_responses.record(&resp);
                 bus.write_relocalization_response(&resp);
@@ -2837,68 +2705,38 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 tracking.in_flight_global = false;
             }
             if manual_relocalization.pending() || backend.relocalize_async_in_flight() {
-                let out = backend.outputs();
-                let resp = relocalization_response(
-                    &request,
-                    false,
-                    "async_relocalization_in_progress",
-                    &out,
-                    runtime_mode == SlamMode::Localization,
-                    tracking.enabled,
-                    tracking.failures,
+                send_reloc(
+                    &bus, &mut recent_reloc_responses, backend.as_ref(), &request,
+                    false, "async_relocalization_in_progress",
+                    runtime_mode == SlamMode::Localization, tracking.enabled, tracking.failures,
                 );
-                recent_reloc_responses.record(&resp);
-                bus.write_relocalization_response(&resp);
                 return;
             }
             if action == "disable_map_tracking" {
                 tracking.enabled = false;
                 tracking.in_flight_global = false;
-                let out = backend.outputs();
-                let resp = relocalization_response(
-                    &request,
-                    true,
-                    "map_tracking_disabled",
-                    &out,
-                    runtime_mode == SlamMode::Localization,
-                    false,
-                    tracking.failures,
+                send_reloc(
+                    &bus, &mut recent_reloc_responses, backend.as_ref(), &request,
+                    true, "map_tracking_disabled",
+                    runtime_mode == SlamMode::Localization, false, tracking.failures,
                 );
-                recent_reloc_responses.record(&resp);
-                bus.write_relocalization_response(&resp);
                 return;
             }
             if action == "track_against_map" {
                 if runtime_mode != SlamMode::Localization {
-                    let out = backend.outputs();
-                    let resp = relocalization_response(
-                        &request,
-                        false,
-                        "localization_mode_required",
-                        &out,
-                        false,
-                        false,
-                        0,
+                    send_reloc(
+                        &bus, &mut recent_reloc_responses, backend.as_ref(), &request,
+                        false, "localization_mode_required", false, false, 0,
                     );
-                    recent_reloc_responses.record(&resp);
-                    bus.write_relocalization_response(&resp);
                     return;
                 }
                 if !request.map_path.is_empty() {
                     let load_st = backend.start_load_map_async(&request.map_path);
                     if !load_st.ok {
-                        let out = backend.outputs();
-                        let resp = relocalization_response(
-                            &request,
-                            false,
-                            &load_st.message,
-                            &out,
-                            false,
-                            false,
-                            0,
+                        send_reloc(
+                            &bus, &mut recent_reloc_responses, backend.as_ref(), &request,
+                            false, &load_st.message, false, false, 0,
                         );
-                        recent_reloc_responses.record(&resp);
-                        bus.write_relocalization_response(&resp);
                         return;
                     }
                     if backend.load_map_async_in_flight() {
@@ -2906,165 +2744,62 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                         return;
                     }
                 }
-                tracking.reset_for_track_request(
-                    &request.map_path,
-                    request
-                        .has_initial_pose
-                        .then(|| pose_from_dds(&request.initial_pose)),
-                    &cli.track_against_map_seed_file,
+                finish_loaded_map(
+                    &bus, &mut recent_reloc_responses, backend.as_mut(),
+                    &mut manual_relocalization, &mut tracking, &mut runtime_mode,
+                    &mut resume_after_alignment, &mut odometry_only,
+                    &cli.track_against_map_seed_file, &request, &action, "",
                 );
-                let out = backend.outputs();
-                let resp = relocalization_response(
-                    &request,
-                    true,
-                    "track_against_map_started",
-                    &out,
-                    true,
-                    true,
-                    tracking.failures,
-                );
-                recent_reloc_responses.record(&resp);
-                bus.write_relocalization_response(&resp);
                 return;
             }
-            if action != "load_map"
-                && action != "seeded_relocalize"
-                && action != "global_relocalize"
-            {
-                let out = backend.outputs();
-                let resp = relocalization_response(
-                    &request,
-                    false,
-                    "unsupported_relocalization_action",
-                    &out,
-                    false,
-                    false,
-                    0,
+            let bad_reason = if !matches!(
+                action.as_str(),
+                "load_map" | "seeded_relocalize" | "global_relocalize"
+            ) {
+                Some("unsupported_relocalization_action")
+            } else if action == "load_map" && request.map_path.is_empty() {
+                Some("missing_map_path")
+            } else if action != "load_map" && runtime_mode != SlamMode::Localization {
+                Some("localization_mode_required")
+            } else if action == "seeded_relocalize" && !request.has_initial_pose {
+                Some("missing_initial_pose")
+            } else {
+                None
+            };
+            if let Some(reason) = bad_reason {
+                send_reloc(
+                    &bus, &mut recent_reloc_responses, backend.as_ref(), &request,
+                    false, reason, false, false, 0,
                 );
-                recent_reloc_responses.record(&resp);
-                bus.write_relocalization_response(&resp);
-                return;
-            }
-            if action == "load_map" && request.map_path.is_empty() {
-                let out = backend.outputs();
-                let resp = relocalization_response(
-                    &request,
-                    false,
-                    "missing_map_path",
-                    &out,
-                    false,
-                    false,
-                    0,
-                );
-                recent_reloc_responses.record(&resp);
-                bus.write_relocalization_response(&resp);
-                return;
-            }
-            if (action == "seeded_relocalize" || action == "global_relocalize")
-                && runtime_mode != SlamMode::Localization
-            {
-                let out = backend.outputs();
-                let resp = relocalization_response(
-                    &request,
-                    false,
-                    "localization_mode_required",
-                    &out,
-                    false,
-                    false,
-                    0,
-                );
-                recent_reloc_responses.record(&resp);
-                bus.write_relocalization_response(&resp);
-                return;
-            }
-            if action == "seeded_relocalize" && !request.has_initial_pose {
-                let out = backend.outputs();
-                let resp = relocalization_response(
-                    &request,
-                    false,
-                    "missing_initial_pose",
-                    &out,
-                    false,
-                    false,
-                    0,
-                );
-                recent_reloc_responses.record(&resp);
-                bus.write_relocalization_response(&resp);
                 return;
             }
 
-            let command_status: Status = if action == "load_map" {
-                let st = backend.start_load_map_async(&request.map_path);
-                if st.ok && backend.load_map_async_in_flight() {
+            let load_msg = if action == "load_map" || !request.map_path.is_empty() {
+                let load_st = backend.start_load_map_async(&request.map_path);
+                if !load_st.ok {
+                    let loc = if action == "load_map" { runtime_mode == SlamMode::Localization } else { false };
+                    let trk = if action == "load_map" { tracking.enabled } else { false };
+                    let fls = if action == "load_map" { tracking.failures } else { 0 };
+                    send_reloc(
+                        &bus, &mut recent_reloc_responses, backend.as_ref(), &request,
+                        false, &load_st.message, loc, trk, fls,
+                    );
+                    return;
+                }
+                if backend.load_map_async_in_flight() {
                     pending_map_load = Some(PendingMapLoad { request, action });
                     return;
                 }
-                if st.ok {
-                    tracking.set_loaded_map(&request.map_path, &cli.track_against_map_seed_file);
-                }
-                st
+                load_st.message
             } else {
-                if !request.map_path.is_empty() {
-                    let load_st = backend.start_load_map_async(&request.map_path);
-                    if !load_st.ok {
-                        let out = backend.outputs();
-                        let resp = relocalization_response(
-                            &request,
-                            false,
-                            &load_st.message,
-                            &out,
-                            false,
-                            false,
-                            0,
-                        );
-                        recent_reloc_responses.record(&resp);
-                        bus.write_relocalization_response(&resp);
-                        return;
-                    }
-                    if backend.load_map_async_in_flight() {
-                        pending_map_load = Some(PendingMapLoad { request, action });
-                        return;
-                    }
-                    tracking.set_loaded_map(&request.map_path, &cli.track_against_map_seed_file);
-                }
-                let guess = if action == "global_relocalize" {
-                    None
-                } else {
-                    Some(pose_from_dds(&request.initial_pose))
-                };
-                let search = if action == "global_relocalize" {
-                    RelocalizationSearch::Global
-                } else {
-                    RelocalizationSearch::Automatic
-                };
-                let st = manual_relocalization.start(
-                    backend.as_mut(),
-                    RelocalizationRequestIdentity {
-                        request_id: request.request_id.clone(),
-                        action: action.clone(),
-                        engine: request.engine.clone(),
-                    },
-                    guess.as_ref(),
-                    search,
-                );
-                if st.ok {
-                    return;
-                }
-                st
+                String::new()
             };
-
-            let out = backend.outputs();
-            let resp = relocalization_response(
-                &request,
-                command_status.ok,
-                &command_status.message,
-                &out,
-                runtime_mode == SlamMode::Localization,
-                tracking.enabled,
-                tracking.failures,
+            finish_loaded_map(
+                &bus, &mut recent_reloc_responses, backend.as_mut(),
+                &mut manual_relocalization, &mut tracking, &mut runtime_mode,
+                &mut resume_after_alignment, &mut odometry_only,
+                &cli.track_against_map_seed_file, &request, &action, &load_msg,
             );
-            recent_reloc_responses.record(&resp);
-            bus.write_relocalization_response(&resp);
         });
 
         // 6. Tick backend and poll async completions.
@@ -3076,120 +2811,20 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
         if pending_map_load.is_some() {
             if let Some(load_st) = backend.poll_load_map_async() {
                 if let Some(pending) = pending_map_load.take() {
-                    let req = pending.request;
-                    let action = pending.action;
                     if !load_st.ok {
-                        let out = backend.outputs();
-                        let resp = relocalization_response(
-                            &req,
-                            false,
-                            &load_st.message,
-                            &out,
-                            runtime_mode == SlamMode::Localization,
-                            tracking.enabled,
-                            tracking.failures,
+                        send_reloc(
+                            &bus, &mut recent_reloc_responses, backend.as_ref(), &pending.request,
+                            false, &load_st.message,
+                            runtime_mode == SlamMode::Localization, tracking.enabled, tracking.failures,
                         );
-                        recent_reloc_responses.record(&resp);
-                        bus.write_relocalization_response(&resp);
-                    } else if action == "start_localization" || action == "restore_mapping" {
-                        let mode_st = if action == "restore_mapping" {
-                            backend.restore_mapping_loaded(&req.map_path)
-                        } else {
-                            backend.set_mode(SlamMode::Localization, "")
-                        };
-                        if mode_st.ok {
-                            runtime_mode = SlamMode::Localization;
-                            resume_after_alignment = action == "restore_mapping";
-                            odometry_only = false;
-                            tracking.reset_for_mode(
-                                true,
-                                &req.map_path,
-                                req.has_initial_pose
-                                    .then(|| pose_from_dds(&req.initial_pose)),
-                                &cli.track_against_map_seed_file,
-                            );
-                        }
-                        let out = backend.outputs();
-                        let resp = relocalization_response(
-                            &req,
-                            mode_st.ok,
-                            &mode_st.message,
-                            &out,
-                            runtime_mode == SlamMode::Localization,
-                            tracking.enabled,
-                            tracking.failures,
-                        );
-                        recent_reloc_responses.record(&resp);
-                        bus.write_relocalization_response(&resp);
-                    } else if action == "load_map" {
-                        tracking.set_loaded_map(&req.map_path, &cli.track_against_map_seed_file);
-                        let out = backend.outputs();
-                        let resp = relocalization_response(
-                            &req,
-                            true,
-                            &load_st.message,
-                            &out,
-                            runtime_mode == SlamMode::Localization,
-                            tracking.enabled,
-                            tracking.failures,
-                        );
-                        recent_reloc_responses.record(&resp);
-                        bus.write_relocalization_response(&resp);
-                    } else if action == "track_against_map" {
-                        tracking.reset_for_track_request(
-                            &req.map_path,
-                            req.has_initial_pose
-                                .then(|| pose_from_dds(&req.initial_pose)),
-                            &cli.track_against_map_seed_file,
-                        );
-                        let out = backend.outputs();
-                        let resp = relocalization_response(
-                            &req,
-                            true,
-                            "track_against_map_started",
-                            &out,
-                            true,
-                            true,
-                            tracking.failures,
-                        );
-                        recent_reloc_responses.record(&resp);
-                        bus.write_relocalization_response(&resp);
                     } else {
-                        tracking.set_loaded_map(&req.map_path, &cli.track_against_map_seed_file);
-                        let guess = if action == "global_relocalize" {
-                            None
-                        } else {
-                            Some(pose_from_dds(&req.initial_pose))
-                        };
-                        let search = if action == "global_relocalize" {
-                            RelocalizationSearch::Global
-                        } else {
-                            RelocalizationSearch::Automatic
-                        };
-                        let st = manual_relocalization.start(
-                            backend.as_mut(),
-                            RelocalizationRequestIdentity {
-                                request_id: req.request_id.clone(),
-                                action: action.clone(),
-                                engine: req.engine.clone(),
-                            },
-                            guess.as_ref(),
-                            search,
+                        finish_loaded_map(
+                            &bus, &mut recent_reloc_responses, backend.as_mut(),
+                            &mut manual_relocalization, &mut tracking, &mut runtime_mode,
+                            &mut resume_after_alignment, &mut odometry_only,
+                            &cli.track_against_map_seed_file, &pending.request, &pending.action,
+                            &load_st.message,
                         );
-                        if !st.ok {
-                            let out = backend.outputs();
-                            let resp = relocalization_response(
-                                &req,
-                                false,
-                                &st.message,
-                                &out,
-                                runtime_mode == SlamMode::Localization,
-                                tracking.enabled,
-                                tracking.failures,
-                            );
-                            recent_reloc_responses.record(&resp);
-                            bus.write_relocalization_response(&resp);
-                        }
                     }
                 }
             }
@@ -3285,6 +2920,9 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                         tracking.failures,
                     ) {
                         if tracking.seed.take().is_some() {
+                            if !tracking.seed_explicit && tracking.successes == 0 {
+                                tracking.last_attempt_s = -1.0;
+                            }
                             eprintln!(
                                 "track_against_map degraded after repeated localization failures; discarded saved seed"
                             );
@@ -3332,20 +2970,25 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                         let recovery_seed = if tracking.seed.is_none()
                             && search == RelocalizationSearch::Automatic
                         {
-                            stationary_recovery_seed(&out, tracking.failures)
+                            jump_recovery_seed(&out, tracking.failures)
                         } else {
                             None
                         };
                         let effective_seed = tracking.seed.or(recovery_seed);
-                        let start_st =
-                            backend.start_relocalize_async(effective_seed.as_ref(), search);
+                        let effective_search = if recovery_seed.is_some() {
+                            RelocalizationSearch::LocalRecovery
+                        } else {
+                            search
+                        };
+                        let start_st = backend
+                            .start_relocalize_async(effective_seed.as_ref(), effective_search);
                         if !start_st.ok && is_track_against_map_input_wait(&start_st.message) {
                             tracking.waits += 1;
                             eprintln!("track_against_map waiting: {}", start_st.message);
                         } else if !start_st.ok {
                             tracking.failures += 1;
                             tracking.rejections += 1;
-                            if search == RelocalizationSearch::Global {
+                            if effective_search == RelocalizationSearch::Global {
                                 tracking.note_global_failure(t);
                             }
                             out = backend.outputs();
@@ -3363,13 +3006,17 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                                 tracking.successes,
                                 tracking.failures,
                             ) {
+                                if !tracking.seed_explicit && tracking.successes == 0 {
+                                    tracking.last_attempt_s = -1.0;
+                                }
                                 tracking.seed = None;
                             }
                         } else {
-                            tracking.in_flight_global = search == RelocalizationSearch::Global;
+                            tracking.in_flight_global =
+                                effective_search == RelocalizationSearch::Global;
                             if recovery_seed.is_some() {
                                 eprintln!(
-                                    "track_against_map stationary recovery start failures={} scan_sequence={} stamp={:.6}",
+                                    "track_against_map local recovery start failures={} scan_sequence={} stamp={:.6}",
                                     tracking.failures, out.observation_sequence, out.stamp_s
                                 );
                             } else {
@@ -3581,18 +3228,20 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                         last_map_snapshot_stamp_s = c.stamp_s;
                     }
                 }
-                if let Some(c) = out.saved_map_cloud_map.as_ref() {
-                    if (last_saved_snapshot_epoch != out.source_epoch
-                        || last_saved_snapshot_revision != out.saved_map_revision)
-                        && write_cloud_snapshot_atomic(
-                            &base.join("saved_map_cloud.bin"),
-                            c.stamp_s,
-                            &c.frame_id,
-                            &c.points,
-                        )
-                    {
-                        last_saved_snapshot_epoch = out.source_epoch;
-                        last_saved_snapshot_revision = out.saved_map_revision;
+                if runtime_mode == SlamMode::Localization {
+                    if let Some(c) = out.saved_map_cloud_map.as_ref() {
+                        if (last_saved_snapshot_epoch != out.source_epoch
+                            || last_saved_snapshot_revision != out.saved_map_revision)
+                            && write_cloud_snapshot_atomic(
+                                &base.join("saved_map_cloud.bin"),
+                                c.stamp_s,
+                                &c.frame_id,
+                                &c.points,
+                            )
+                        {
+                            last_saved_snapshot_epoch = out.source_epoch;
+                            last_saved_snapshot_revision = out.saved_map_revision;
+                        }
                     }
                 }
                 if let Some(c) = out.global_map_cloud.as_ref() {
@@ -3625,6 +3274,7 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
             runtime_mode.as_str()
         };
         out.mode = mode_label.to_owned();
+        project_pending_bbs_reloc_state(&mut out, &tracking);
         bus.write_quality(projected_localization_quality(&out, &health) as f32);
         bus.write_health(health_json(&out, &tracking_status, &imu_frame_input));
 
@@ -3994,7 +3644,8 @@ mod tests {
         );
     }
 
-    // Degraded map tracking breaks jump deadlocks when stationary without allowing mid-motion global jumps.
+    // Moving robot escalates repeated jump/tilt rejections to bounded LocalRecovery without
+    // allowing mid-motion whole-map Global jumps; stationary degraded robot still escalates to Global.
     #[test]
     fn stationary_degraded_tracking_recovers() {
         let mut out = SlamOutputs {
@@ -4014,19 +3665,27 @@ mod tests {
             ..SlamOutputs::default()
         };
 
-        // Moving robot stays strictly local even after many failures.
-        assert!(stationary_recovery_seed(&out, TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT).is_none());
+        // Below degraded threshold, no recovery escalation yet.
+        assert!(jump_recovery_seed(&out, TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT - 1).is_none());
+
+        // Moving robot escalates after repeated jump rejections to bounded LocalRecovery
+        // seed while whole-map Global search stays disabled mid-motion.
+        let moving_seed = jump_recovery_seed(&out, TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT)
+            .expect("moving jump recovery seed");
+        assert!((moving_seed.x - 1.5).abs() < 1e-9);
+        assert!((moving_seed.y - 1.5).abs() < 1e-9);
         assert_eq!(
             map_tracking_search(&out, false, false, TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT * 2),
             Some(RelocalizationSearch::Automatic)
         );
 
-        // Stationary degraded robot first tries seeded local re-anchor, then escalates to Global BBS3D.
+        // Non-jump failures wait until ongoing degraded threshold before bounded LocalRecovery.
+        out.last_relocalization_message = "icp_overlap_rejected".into();
+        assert!(jump_recovery_seed(&out, TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT).is_none());
+        assert!(jump_recovery_seed(&out, TRACK_AGAINST_MAP_ONGOING_DEGRADED_FAILURE_COUNT).is_some());
+
+        // Stationary degraded robot still escalates to whole-map Global BBS3D at 2x failures.
         out.odometry_twist_body = Some(BodyTwist::default());
-        let seed = stationary_recovery_seed(&out, TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT)
-            .expect("stationary recovery seed");
-        assert!((seed.x - 1.5).abs() < 1e-9);
-        assert!((seed.y - 1.5).abs() < 1e-9);
         assert_eq!(
             map_tracking_search(&out, false, false, TRACK_AGAINST_MAP_DEGRADED_FAILURE_COUNT),
             Some(RelocalizationSearch::Automatic)
@@ -4154,5 +3813,115 @@ mod tests {
 
         tracking.reset_global_cooldown();
         assert!(tracking.global_reloc_allowed(46.0));
+    }
+
+    // Async snapshot ack must keep capture-time sequence and stamp_s even when newer
+    // live clouds or stale saved_map_cloud_map exist on post-save SlamOutputs.
+    #[test]
+    fn async_ack_keeps_capture_meta() {
+        let pending = PendingMapSnapshot {
+            request_id: "req-cap".into(),
+            map_id: "hall".into(),
+            product_session_id: "sess-1".into(),
+            output_path: "/maps/.save_jobs/j2/capture/map.pcd".into(),
+            source_epoch: 7,
+            observation_sequence: 34,
+            stamp_s: 56.0,
+            state: SlamState::Tracking,
+            reason: "tracking".into(),
+        };
+        let mut out = SlamOutputs::default();
+        out.alive = true;
+        out.source_epoch = 8;
+        out.observation_sequence = 99;
+        out.saved_map_observation_sequence = 99;
+        out.stamp_s = 120.0;
+        out.saved_map_points = 4321;
+        out.map_cloud_map = Some(Arc::new(Cloud {
+            stamp_s: 120.0,
+            frame_id: "map".into(),
+            points: vec![PointXyzit {
+                x: 1.0,
+                y: 2.0,
+                z: 0.0,
+                intensity: 1.0,
+                offset_time_ns: 0,
+                line: 0,
+                tag: 0,
+            }],
+        }));
+        out.saved_map_cloud_map = Some(Arc::new(Cloud {
+            stamp_s: 10.0,
+            frame_id: "old_map".into(),
+            points: vec![PointXyzit {
+                x: 9.0,
+                y: 9.0,
+                z: 0.0,
+                intensity: 1.0,
+                offset_time_ns: 0,
+                line: 0,
+                tag: 0,
+            }],
+        }));
+
+        let ack = finish_pending_snapshot(pending, true, "saved_4321_points", &out);
+        assert!(ack.success);
+        assert!(ack.healthy);
+        assert_eq!(ack.reset_epoch, 7);
+        assert_eq!(ack.observation_sequence, 34);
+        assert_eq!(ack.captured_at_ns, 56_000_000_000);
+        assert_eq!(ack.point_count, 4321);
+        assert_eq!(ack.frame_id, "map");
+    }
+
+    // /slam/localization_health publishes map_id (when loaded) and saved_map_revision.
+    #[test]
+    fn health_json_includes_map_id() {
+        assert_eq!(map_id_from_path("/var/lib/lingtu/maps/office_f1/map.pcd"), "office_f1");
+        assert_eq!(map_id_from_path("/var/lib/lingtu/maps/yard_v2"), "yard_v2");
+        assert_eq!(map_id_from_path(""), "");
+
+        let mut out = SlamOutputs::default();
+        out.mode = "localization".to_owned();
+        out.map_loaded = true;
+        out.saved_map_revision = 7;
+        out.state = SlamState::Tracking;
+
+        let tracking = MapTrackingState::new(true, "/maps/campus_west/map.pcd".into(), None, "");
+        let status = tracking.status(10.0, 5.0, false);
+        let imu_in = ImuFrameInputStatus::default();
+        let val: Value =
+            serde_json::from_str(&health_json(&out, &status, &imu_in)).expect("valid health json");
+        assert_eq!(val["map_id"], "campus_west");
+        assert_eq!(val["saved_map_revision"], 7);
+
+        out.map_loaded = false;
+        let unloaded: Value =
+            serde_json::from_str(&health_json(&out, &status, &imu_in)).expect("valid health json");
+        assert_eq!(unloaded["map_id"], "");
+        assert_eq!(unloaded["saved_map_revision"], 7);
+    }
+
+    // Stale non-explicit track_seed.json discards after 1 rejection and keeps relocalization_state localizing while BBS3D fallback is pending.
+    #[test]
+    fn stale_seed_discards_once() {
+        assert!(should_discard_track_seed(false, 0, 1));
+        assert!(!should_discard_track_seed(true, 0, 1));
+
+        let mut tracking = MapTrackingState::new(true, "/maps/a/map.pcd".into(), None, "");
+        tracking.seed = None;
+        let mut out = SlamOutputs {
+            global_relocalization_supported: true,
+            relocalization_state: "failed".to_owned(),
+            ..SlamOutputs::default()
+        };
+        project_pending_bbs_reloc_state(&mut out, &tracking);
+        assert_eq!(out.relocalization_state, "localizing");
+
+        // Once global BBS3D itself fails, surface "failed" truthfully.
+        tracking.global_failures = 1;
+        out.relocalization_state = "failed".to_owned();
+        project_pending_bbs_reloc_state(&mut out, &tracking);
+        assert_eq!(out.relocalization_state, "failed");
     }
 }

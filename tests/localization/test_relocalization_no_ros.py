@@ -51,8 +51,9 @@ def test_native_slam_ci_tracks_and_uploads_pure_rust_targets():
     assert workflow.count("src/kernels/slam/**") == 2
     assert "build/slam_core/slamd" in workflow
     assert "build/slam_core/slamctl" in workflow
-    assert "build/map_optimization/lt_pgo" in workflow
-    assert "build/map_optimization/lt_loop_verify" in workflow
+    assert "scripts/build/build_map_opt.sh" in workflow
+    assert "build/map_optimization/lt_pgo" not in workflow
+    assert "build/map_optimization/lt_loop_verify" not in workflow
     for text in (workflow, release_workflow, dockerfile):
         assert "libpcl-dev" not in text
         assert "prepare_gtsam.sh" not in text

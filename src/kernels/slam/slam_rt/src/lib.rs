@@ -23,7 +23,6 @@ pub mod native_relocalizer;
 pub mod online_loop;
 pub mod profile;
 pub mod relocalization_gate;
-pub mod semantic_map_client;
 pub mod slamctl_cli;
 pub mod slamd_runtime;
 pub mod types;
