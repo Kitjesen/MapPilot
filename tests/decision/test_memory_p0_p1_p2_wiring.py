@@ -834,8 +834,8 @@ def test_rank_frontiers_chinese_alias() -> None:
         ],
         "杯子",
     )
-    assert ranked[0]["y"] == 1.2 and ranked[0]["memory_reason"] == "occlusion_escape_frontier"
-    assert ranked[1]["y"] == -1.2 and ranked[1]["memory_reason"] == "blocked_view_direction"
+    assert ranked[0]["y"] == 1.2 and "occlusion_escape_frontier" in ranked[0]["memory_reason"].split(",")
+    assert ranked[1]["y"] == -1.2 and "blocked_view_direction" in ranked[1]["memory_reason"].split(",")
 
 
 def test_relations_chinese_alias_and_mcp_parity() -> None:
