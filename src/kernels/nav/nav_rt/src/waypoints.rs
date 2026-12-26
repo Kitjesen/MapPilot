@@ -28,33 +28,6 @@ pub struct WaypointResumeMeta {
     pub returning_home: bool,
 }
 
-pub fn encode_resume_checkpoint_reason(
-    base_reason: &str,
-    home_xyz: [f64; 3],
-    home_yaw: Option<f64>,
-    reverse_leg: bool,
-    returning_home: bool,
-) -> String {
-    let clean_base = base_reason
-        .split_once(WAYPOINT_RESUME_META_MARKER)
-        .map_or(base_reason, |(b, _)| b)
-        .trim();
-    let meta = WaypointResumeMeta {
-        home_xyz,
-        home_yaw: home_yaw.filter(|y| y.is_finite()),
-        reverse_leg,
-        returning_home,
-    };
-    let encoded = serde_json::to_string(&meta).unwrap_or_default();
-    if encoded.is_empty() {
-        clean_base.to_owned()
-    } else if clean_base.is_empty() {
-        format!("{WAYPOINT_RESUME_META_MARKER}{encoded}")
-    } else {
-        format!("{clean_base}{WAYPOINT_RESUME_META_MARKER}{encoded}")
-    }
-}
-
 pub fn parse_resume_checkpoint_reason(reason: &str) -> (String, Option<WaypointResumeMeta>) {
     let Some((base, raw_meta)) = reason.split_once(WAYPOINT_RESUME_META_MARKER) else {
         return (reason.trim().to_owned(), None);
@@ -662,126 +635,6 @@ impl WaypointMission {
             reason: self.reason.clone(),
             updated_at: now_s,
         }
-    }
-
-    pub fn from_checkpoint(
-        cp: &WaypointCheckpoint,
-        fallback_radius_m: f64,
-    ) -> Result<Self, String> {
-        if !cp.resumable {
-            return Err("checkpoint_not_resumable".to_owned());
-        }
-        if cp.waypoints.is_empty() {
-            return Err("checkpoint_waypoints_empty".to_owned());
-        }
-        if cp.waypoints.len() > MAX_WAYPOINTS {
-            return Err(format!("too_many_waypoints:max_{MAX_WAYPOINTS}"));
-        }
-        let loop_mode = match cp.loop_mode.trim().to_ascii_lowercase().as_str() {
-            "" | "once" => enums::WaypointLoopMode::ONCE,
-            "loop" | "repeat" | "patrol" => enums::WaypointLoopMode::LOOP,
-            "ping_pong" | "pingpong" | "shuttle" | "round_trip" => {
-                enums::WaypointLoopMode::PING_PONG
-            }
-            "return_home" | "return" | "home" => enums::WaypointLoopMode::RETURN_HOME,
-            _ => return Err("invalid_checkpoint_loop_mode".to_owned()),
-        };
-        let failure_policy = match cp.failure_policy.trim().to_ascii_lowercase().as_str() {
-            "" | "stop" => enums::WaypointFailurePolicy::STOP,
-            "skip" => enums::WaypointFailurePolicy::SKIP,
-            "retry" => enums::WaypointFailurePolicy::RETRY,
-            _ => return Err("invalid_checkpoint_failure_policy".to_owned()),
-        };
-        let default_radius_m = if cp.default_radius_m.is_finite() && cp.default_radius_m > 0.01 {
-            cp.default_radius_m.clamp(0.05, 5.0)
-        } else {
-            fallback_radius_m.clamp(0.05, 5.0)
-        };
-        let default_speed_mps = cp
-            .default_speed_mps
-            .filter(|v| v.is_finite() && *v > 0.01)
-            .map(|v| v.clamp(0.05, 5.0));
-
-        let mut waypoints = Vec::with_capacity(cp.waypoints.len());
-        for (i, item) in cp.waypoints.iter().enumerate() {
-            if !(item.x.is_finite() && item.y.is_finite() && item.z.is_finite()) {
-                return Err(format!("checkpoint_waypoint[{i}] coordinates non-finite"));
-            }
-            let dwell_s = if item.dwell_s.is_finite() && item.dwell_s >= 0.0 {
-                item.dwell_s.clamp(0.0, 3600.0)
-            } else {
-                0.0
-            };
-            let yaw = item.yaw.filter(|y| y.is_finite());
-            let acceptance_radius_m =
-                if item.acceptance_radius_m.is_finite() && item.acceptance_radius_m > 0.01 {
-                    item.acceptance_radius_m.clamp(0.05, 5.0)
-                } else {
-                    default_radius_m
-                };
-            let max_speed_mps = if item.max_speed_mps.is_finite() && item.max_speed_mps > 0.01 {
-                Some(item.max_speed_mps.clamp(0.05, 5.0))
-            } else {
-                default_speed_mps
-            };
-            let pass_through = item.pass_through && dwell_s <= 0.0 && yaw.is_none();
-            waypoints.push(WaypointSpec {
-                id: if item.id.trim().is_empty() {
-                    format!("wp-{}", i + 1)
-                } else {
-                    item.id.trim().to_owned()
-                },
-                label: item.label.trim().to_owned(),
-                xyz: [item.x, item.y, item.z],
-                yaw,
-                acceptance_radius_m,
-                max_speed_mps,
-                dwell_s,
-                pass_through,
-            });
-        }
-
-        let current_index = cp.current_index.min(waypoints.len().saturating_sub(1));
-        Ok(Self {
-            task_id: if cp.task_id.trim().is_empty() {
-                format!("wp-resumed-{}", std::process::id())
-            } else {
-                cp.task_id.trim().to_owned()
-            },
-            state: if cp.paused {
-                enums::WaypointMissionState::PAUSED
-            } else {
-                enums::WaypointMissionState::PLANNING
-            },
-            loop_mode,
-            loop_count: match loop_mode {
-                enums::WaypointLoopMode::ONCE | enums::WaypointLoopMode::RETURN_HOME => 1,
-                _ => cp.loop_count,
-            },
-            loop_interval_s: if cp.loop_interval_s.is_finite() && cp.loop_interval_s >= 0.0 {
-                cp.loop_interval_s.clamp(0.0, 3600.0)
-            } else {
-                0.0
-            },
-            failure_policy,
-            max_retries: cp.max_retries.min(10),
-            default_radius_m,
-            default_speed_mps,
-            waypoints,
-            home_xyz: cp.home_xyz,
-            home_yaw: cp.home_yaw.filter(|y| y.is_finite()),
-            current_index,
-            reverse_leg: cp.reverse_leg,
-            returning_home: cp.returning_home,
-            current_loop: cp.current_loop,
-            completed_waypoints: cp.completed_waypoints,
-            skipped_waypoints: cp.skipped_waypoints,
-            retry_count: 0,
-            reached_in_cycle: cp.completed_waypoints > 0,
-            dwell_deadline_s: None,
-            loop_wait_deadline_s: None,
-            reason: "resumed_from_checkpoint".to_owned(),
-        })
     }
 
     pub fn is_active(&self) -> bool {
@@ -1758,13 +1611,6 @@ mod tests {
         assert!(loaded.resumable);
         assert_eq!(loaded.disconnect_policy, "pause");
 
-        let restored = WaypointMission::from_checkpoint(&loaded, 0.35).unwrap();
-        assert_eq!(restored.task_id, "m1");
-        assert_eq!(restored.current_index, 1);
-        assert_eq!(restored.current_loop, 2);
-        assert_eq!(restored.loop_mode, enums::WaypointLoopMode::PING_PONG);
-        assert_eq!(restored.state, enums::WaypointMissionState::PAUSED);
-
         // Also verify START with target_index > 0 resumes directly at that waypoint index.
         let mut start_at_2 = mk_req(
             enums::WaypointLoopMode::LOOP,
@@ -1796,12 +1642,15 @@ mod tests {
             ],
         );
         req.target_index = 1;
-        req.reason = encode_resume_checkpoint_reason(
-            "operator_resume_checkpoint",
-            [1.5, -2.0, 3.5],
-            Some(0.75),
-            true,
-            true,
+        req.reason = format!(
+            "operator_resume_checkpoint{WAYPOINT_RESUME_META_MARKER}{}",
+            serde_json::to_string(&WaypointResumeMeta {
+                home_xyz: [1.5, -2.0, 3.5],
+                home_yaw: Some(0.75),
+                reverse_leg: true,
+                returning_home: true,
+            })
+            .unwrap()
         );
         let m =
             WaypointMission::start_from_request(&req, ([9.0, 9.0, 0.0], -1.0), 0.35).unwrap();

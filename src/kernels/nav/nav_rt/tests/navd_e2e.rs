@@ -1617,9 +1617,9 @@ fn navd_swarm_safety_and_state_e2e() {
     });
     assert!(g_ack.accepted, "goal should be accepted when ready: {g_ack:?}");
 
-    // Publish 1.5m map->odom relocalization jump (<10m): clears stale spatial state and
+    // Publish 2.5m map->odom relocalization teleport (>=2.0m): clears stale spatial state and
     // triggers seamless replanning without cancelling the active goal.
-    pub_tf(1.5);
+    pub_tf(2.5);
     let mut jump_cancelled = false;
     let mut st_after_jump = read_status();
     let j_dl = Instant::now() + Duration::from_secs(3);
@@ -1653,7 +1653,7 @@ fn navd_swarm_safety_and_state_e2e() {
 
     // P0 #4: Start inspection route, then STOP cancels active InspectionExecutor & emits Cancelled event.
     for i in 0..3u64 {
-        pub_tf(1.5);
+        pub_tf(2.5);
         odom.header = now_header("odom");
         odom_pub.publish(&odom).unwrap();
         pub_health("TRACKING");

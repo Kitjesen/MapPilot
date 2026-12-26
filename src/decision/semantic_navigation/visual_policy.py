@@ -41,6 +41,9 @@ class VisualPolicyOutput:
     latency_ms: float = 0.0
     source: str = "fast_vision"
     landmarks: tuple[dict[str, Any], ...] = ()
+    waypoints: tuple[tuple[float, float, float], ...] = ()
+    is_stop: bool = False
+    is_wait: bool = False
 
 
 def _resize_image(bgr: np.ndarray, max_width: int) -> np.ndarray:
@@ -74,6 +77,25 @@ def _parse_bbox(raw: Any, scale_x: float, scale_y: float) -> tuple[int, int, int
     if vals[2] <= vals[0] or vals[3] <= vals[1]:
         return None
     return vals[0], vals[1], vals[2], vals[3]
+
+
+def _parse_waypoints(raw: Any) -> tuple[tuple[float, float, float], ...]:
+    """Validate finite robot-local SE(2) [forward_m, lateral_m, yaw_rad] waypoints."""
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    out: list[tuple[float, float, float]] = []
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) < 3:
+            continue
+        if any(isinstance(v, bool) for v in item[:3]):
+            continue
+        try:
+            vals = (float(item[0]), float(item[1]), float(item[2]))
+        except (TypeError, ValueError):
+            continue
+        if all(math.isfinite(v) for v in vals):
+            out.append(vals)
+    return tuple(out)
 
 
 def _ip_flags(host: str) -> tuple[bool, bool]:
@@ -533,8 +555,10 @@ class HTTPVLAPolicyClient(_BaseHTTPClient):
         bgr: np.ndarray,
         instruction: str,
         robot_pose: PoseStamped | Sequence[float] | None = None,
+        *,
+        reset: bool = False,
     ) -> VisualPolicyOutput | None:
-        """Query external LightNav/VLA server for Affordance Point + Object Point predictions."""
+        """Query external LightNav/VLA server for pointing and optional SE(2) waypoints."""
         try:
             img_b64 = _encode_jpeg_b64(bgr, max_width=512, quality=80)
         except ValueError:
@@ -547,11 +571,16 @@ class HTTPVLAPolicyClient(_BaseHTTPClient):
             if all(math.isfinite(v) for v in vals):
                 pose_vec = vals
 
+        payload: dict[str, Any] = {
+            "image_b64": img_b64,
+            "instruction": instruction,
+            "pose": pose_vec,
+        }
+        if reset:
+            payload["reset"] = True
+
         t0 = time.monotonic()
-        data = self._post_json(
-            "/predict",
-            {"image_b64": img_b64, "instruction": instruction, "pose": pose_vec},
-        )
+        data = self._post_json("/predict", payload)
         if data is None:
             return None
         obj_pt = _clamp_norm_point(data.get("object_point"))
@@ -571,4 +600,7 @@ class HTTPVLAPolicyClient(_BaseHTTPClient):
             reason=str(data.get("reason") or "vla_policy")[:120],
             latency_ms=lat_ms,
             source="vla_policy",
+            waypoints=_parse_waypoints(data.get("waypoints")),
+            is_stop=bool(data.get("is_stop", False)),
+            is_wait=bool(data.get("is_wait", False)),
         )

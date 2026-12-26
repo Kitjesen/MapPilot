@@ -53,6 +53,15 @@ geometry:
   support_height_tolerance: 0.05
   sensor_offset_x: 0.3
   sensor_offset_y: 0.0
+  # All-terrain 3D body profile and climbing limits (m / rad).
+  # 0.23 m cleanly separates <=0.22 m steps from 0.35 m curbs on 0.08 m local voxels.
+  lower_body_half_length: 0.38
+  lower_body_half_width: 0.17
+  wheelbase_half_length: 0.22
+  track_half_width: 0.14
+  max_step_height: 0.23
+  max_climb_pitch_rad: 0.72
+  min_tread_depth: 0.20
 
 # Speed limits (m/s, rad/s)
 speed:
@@ -61,12 +70,7 @@ speed:
 
 # Hardware safety limits
 safety:
-  obstacle_height_thre: 0.2
-  ground_height_thre: 0.1
-  stop_distance: 0.8
-  slow_distance: 2.0
-  deadman_timeout_ms: 300.0
-  cmd_vel_timeout_ms: 200.0
+  cmd_vel_timeout_ms: 450.0
   tilt_limit_deg: 30.0
 
 # Motion adapter
@@ -114,7 +118,7 @@ perception:
   # Keep RGB-D capture at 30 Hz while running the detector at about 15 Hz
   # on the Orin NX so the native navigation loop keeps its deadline budget.
   skip_frames: 2
-  default_classes: "door . window . stairs . elevator . exit sign . fire extinguisher . safety cone . barrier . chair . desk . table . shelf . cabinet . monitor . laptop . keyboard . phone . sink . toilet . refrigerator . trash can . bottle . cup . car . truck . bicycle . motorcycle . person . dog . cat . forklift . pallet . pipe . valve . control panel . switch . button . obstacle . rock . pole . backpack"
+  default_classes: "door . glass wall . glass door . window . stairs . elevator . exit sign . fire extinguisher . safety cone . barrier . chair . desk . table . shelf . cabinet . monitor . laptop . keyboard . phone . sink . toilet . refrigerator . trash can . bottle . cup . car . truck . bicycle . motorcycle . person . dog . cat . forklift . pallet . pipe . valve . control panel . switch . button . obstacle . rock . pole . backpack"
   detector:
     backend: "yolo_trt"
     model_path: "/var/lib/lingtu/models/person.engine"

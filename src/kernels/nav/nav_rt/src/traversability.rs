@@ -1,7 +1,5 @@
-//! Pure-Rust traversability geometry, observed-free ray cache, 2D safety/risk grids,
-//! rolling exploration projection, and PointCloud2 packing for `lingtu_traversability_dds`.
-
-use std::collections::{HashMap, VecDeque};
+//! Pure-Rust traversability geometry, 2D safety/risk grids, unified 3D rolling exploration
+//! & multi-level surface extraction, and PointCloud2 packing for `lingtu_traversability_dds`.
 
 use lingtu_map_core_rs::common::{CloudSlice, LT_MAP_CLOUD_XYZ_F32_INTERLEAVED};
 use lingtu_map_core_rs::exploration_projection::LtMapExplorationProjectionConfig;
@@ -11,397 +9,8 @@ use lingtu_map_core_rs::rolling_occupancy::{
 use lingtu_mls_core::{extract_surfaces_with_free, SurfaceCell, SurfaceConfig};
 use lingtu_zenoh_bus::generated::messages as msg;
 
-pub const SURFACE_FLAG_FRONTIER: u8 = 1;
-pub const SURFACE_FLAG_STAIR: u8 = 2;
-
-// ============================================================================
-// 6DOF Rigid Transform & Time-Indexed Transform Buffer
-// ============================================================================
-
-#[derive(Clone, Copy, Debug)]
-pub struct RigidTransform {
-    pub tx: f64,
-    pub ty: f64,
-    pub tz: f64,
-    pub qx: f64,
-    pub qy: f64,
-    pub qz: f64,
-    pub qw: f64,
-    pub stamp_s: f64,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Pose6D {
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-    pub roll: f64,
-    pub pitch: f64,
-    pub yaw: f64,
-}
-
-impl RigidTransform {
-    pub fn from_pose_stamp(pos: &msg::Point, q: &msg::Quaternion, stamp_s: f64) -> Option<Self> {
-        if !pos.x.is_finite()
-            || !pos.y.is_finite()
-            || !pos.z.is_finite()
-            || !q.x.is_finite()
-            || !q.y.is_finite()
-            || !q.z.is_finite()
-            || !q.w.is_finite()
-        {
-            return None;
-        }
-        let norm = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt();
-        if !(norm > 1e-9) {
-            return None;
-        }
-        Some(Self {
-            tx: pos.x,
-            ty: pos.y,
-            tz: pos.z,
-            qx: q.x / norm,
-            qy: q.y / norm,
-            qz: q.z / norm,
-            qw: q.w / norm,
-            stamp_s,
-        })
-    }
-
-    pub fn from_odometry(odom: &msg::Odometry) -> Option<Self> {
-        let s = (odom.header.stamp.sec as f64) + (odom.header.stamp.nanosec as f64) * 1e-9;
-        Self::from_pose_stamp(&odom.pose.pose.position, &odom.pose.pose.orientation, s)
-    }
-
-    pub fn from_tf_frames(tf: &msg::TFMessage, parent: &str, child: &str) -> Option<Self> {
-        for t in &tf.transforms {
-            if t.header.frame_id == parent && t.child_frame_id == child {
-                let s = (t.header.stamp.sec as f64) + (t.header.stamp.nanosec as f64) * 1e-9;
-                let pos = msg::Point {
-                    x: t.transform.translation.x,
-                    y: t.transform.translation.y,
-                    z: t.transform.translation.z,
-                };
-                return Self::from_pose_stamp(&pos, &t.transform.rotation, s);
-            }
-        }
-        None
-    }
-
-    pub fn from_tf_map_odom(tf: &msg::TFMessage) -> Option<Self> {
-        Self::from_tf_frames(tf, "map", "odom")
-    }
-
-    /// Interpolate translation (LERP) and orientation (shortest-arc SLERP).
-    pub fn interpolate(&self, other: &Self, alpha: f64, stamp_s: f64) -> Self {
-        let t = alpha.clamp(0.0, 1.0);
-        let (mut bx, mut by, mut bz, mut bw) = (other.qx, other.qy, other.qz, other.qw);
-        let mut dot = self.qx * bx + self.qy * by + self.qz * bz + self.qw * bw;
-        if dot < 0.0 {
-            dot = -dot;
-            bx = -bx;
-            by = -by;
-            bz = -bz;
-            bw = -bw;
-        }
-        let (qx, qy, qz, qw) = if dot > 0.9995 {
-            (
-                self.qx + t * (bx - self.qx),
-                self.qy + t * (by - self.qy),
-                self.qz + t * (bz - self.qz),
-                self.qw + t * (bw - self.qw),
-            )
-        } else {
-            let theta = dot.clamp(-1.0, 1.0).acos();
-            let sin_t = theta.sin().max(1e-12);
-            let w0 = ((1.0 - t) * theta).sin() / sin_t;
-            let w1 = (t * theta).sin() / sin_t;
-            (
-                w0 * self.qx + w1 * bx,
-                w0 * self.qy + w1 * by,
-                w0 * self.qz + w1 * bz,
-                w0 * self.qw + w1 * bw,
-            )
-        };
-        let norm = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt().max(1e-12);
-        Self {
-            tx: self.tx + t * (other.tx - self.tx),
-            ty: self.ty + t * (other.ty - self.ty),
-            tz: self.tz + t * (other.tz - self.tz),
-            qx: qx / norm,
-            qy: qy / norm,
-            qz: qz / norm,
-            qw: qw / norm,
-            stamp_s,
-        }
-    }
-
-    /// Short-horizon constant-velocity LERP + SLERP extrapolation ahead of `other`.
-    /// Returns `None` if implied linear (>5 m/s) or angular (>4 rad/s) speed is implausible.
-    pub fn extrapolate_from(&self, other: &Self, span_s: f64, ahead_s: f64, stamp_s: f64) -> Option<Self> {
-        if !(span_s >= 2e-3 && span_s <= 0.15 && ahead_s > 0.0 && ahead_s <= 0.15) {
-            return None;
-        }
-        let dx = other.tx - self.tx;
-        let dy = other.ty - self.ty;
-        let dz = other.tz - self.tz;
-        let lin_speed = (dx * dx + dy * dy + dz * dz).sqrt() / span_s;
-        if !lin_speed.is_finite() || lin_speed > 5.0 {
-            return None;
-        }
-        let (mut bx, mut by, mut bz, mut bw) = (other.qx, other.qy, other.qz, other.qw);
-        let mut dot = self.qx * bx + self.qy * by + self.qz * bz + self.qw * bw;
-        if dot < 0.0 {
-            dot = -dot;
-            bx = -bx;
-            by = -by;
-            bz = -bz;
-            bw = -bw;
-        }
-        let half_theta = dot.clamp(-1.0, 1.0).acos();
-        let omega = (2.0 * half_theta) / span_s;
-        if !omega.is_finite() || omega > 4.0 {
-            return None;
-        }
-        let t = 1.0 + ahead_s / span_s;
-        let (qx, qy, qz, qw) = if dot > 0.999_999 {
-            (
-                self.qx + t * (bx - self.qx),
-                self.qy + t * (by - self.qy),
-                self.qz + t * (bz - self.qz),
-                self.qw + t * (bw - self.qw),
-            )
-        } else {
-            let sin_t = half_theta.sin().max(1e-12);
-            let w0 = ((1.0 - t) * half_theta).sin() / sin_t;
-            let w1 = (t * half_theta).sin() / sin_t;
-            (
-                w0 * self.qx + w1 * bx,
-                w0 * self.qy + w1 * by,
-                w0 * self.qz + w1 * bz,
-                w0 * self.qw + w1 * bw,
-            )
-        };
-        let norm = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
-        if !norm.is_finite() || norm <= 1e-12 {
-            return None;
-        }
-        Some(Self {
-            tx: self.tx + t * dx,
-            ty: self.ty + t * dy,
-            tz: self.tz + t * dz,
-            qx: qx / norm,
-            qy: qy / norm,
-            qz: qz / norm,
-            qw: qw / norm,
-            stamp_s,
-        })
-    }
-
-    pub fn rot_matrix(&self) -> [[f64; 3]; 3] {
-        let (x, y, z, w) = (self.qx, self.qy, self.qz, self.qw);
-        [
-            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
-            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
-            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
-        ]
-    }
-
-    pub fn rotate(&self, p: [f64; 3]) -> [f64; 3] {
-        let r = self.rot_matrix();
-        [
-            r[0][0] * p[0] + r[0][1] * p[1] + r[0][2] * p[2],
-            r[1][0] * p[0] + r[1][1] * p[1] + r[1][2] * p[2],
-            r[2][0] * p[0] + r[2][1] * p[1] + r[2][2] * p[2],
-        ]
-    }
-
-    pub fn transform_point(&self, p: [f64; 3]) -> [f64; 3] {
-        let rp = self.rotate(p);
-        [self.tx + rp[0], self.ty + rp[1], self.tz + rp[2]]
-    }
-
-    pub fn compose(&self, rhs: &Self) -> Self {
-        let t = self.transform_point([rhs.tx, rhs.ty, rhs.tz]);
-        let (ax, ay, az, aw) = (self.qx, self.qy, self.qz, self.qw);
-        let (bx, by, bz, bw) = (rhs.qx, rhs.qy, rhs.qz, rhs.qw);
-        let qx = aw * bx + ax * bw + ay * bz - az * by;
-        let qy = aw * by - ax * bz + ay * bw + az * bx;
-        let qz = aw * bz + ax * by - ay * bx + az * bw;
-        let qw = aw * bw - ax * bx - ay * by - az * bz;
-        let norm = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt().max(1e-12);
-        Self {
-            tx: t[0],
-            ty: t[1],
-            tz: t[2],
-            qx: qx / norm,
-            qy: qy / norm,
-            qz: qz / norm,
-            qw: qw / norm,
-            stamp_s: rhs.stamp_s,
-        }
-    }
-
-    pub fn inverse(&self) -> Self {
-        let inv_q = (-self.qx, -self.qy, -self.qz, self.qw);
-        let q_only = Self {
-            tx: 0.0,
-            ty: 0.0,
-            tz: 0.0,
-            qx: inv_q.0,
-            qy: inv_q.1,
-            qz: inv_q.2,
-            qw: inv_q.3,
-            stamp_s: self.stamp_s,
-        };
-        let t = q_only.rotate([-self.tx, -self.ty, -self.tz]);
-        Self {
-            tx: t[0],
-            ty: t[1],
-            tz: t[2],
-            ..q_only
-        }
-    }
-
-    pub fn to_pose6d(&self) -> Pose6D {
-        let (x, y, z, w) = (self.qx, self.qy, self.qz, self.qw);
-        let sinr_cosp = 2.0 * (w * x + y * z);
-        let cosr_cosp = 1.0 - 2.0 * (x * x + y * y);
-        let roll = sinr_cosp.atan2(cosr_cosp);
-        let sinp = (2.0 * (w * y - z * x)).clamp(-1.0, 1.0);
-        let pitch = sinp.asin();
-        let siny_cosp = 2.0 * (w * z + x * y);
-        let cosy_cosp = 1.0 - 2.0 * (y * y + z * z);
-        let yaw = siny_cosp.atan2(cosy_cosp);
-        Pose6D {
-            x: self.tx,
-            y: self.ty,
-            z: self.tz,
-            roll,
-            pitch,
-            yaw,
-        }
-    }
-
-    /// Forward-nose elevation angle (`> 0` when body `+X` tilts upward in world `+Z`).
-    /// Standard REP-103 `to_pose6d().pitch` is a right-handed `+Y` rotation (`< 0` nose-up).
-    pub fn nose_up_pitch(&self) -> f64 {
-        self.rot_matrix()[2][0].clamp(-1.0, 1.0).asin()
-    }
-}
-
-pub struct TransformBuffer {
-    window_s: f64,
-    entries: VecDeque<(f64, RigidTransform)>,
-}
-
-impl TransformBuffer {
-    pub fn new(window_s: f64) -> Self {
-        Self {
-            window_s: window_s.max(0.1),
-            entries: VecDeque::with_capacity(64),
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    pub fn push(&mut self, stamp_s: f64, tf: RigidTransform) {
-        const MAX_ENTRIES: usize = 512;
-        if !stamp_s.is_finite() || stamp_s <= 0.0 {
-            return;
-        }
-        if let Some(last) = self.entries.back_mut() {
-            if (stamp_s - last.0).abs() <= 1e-9 {
-                *last = (stamp_s, tf);
-                return;
-            }
-        }
-        self.entries.push_back((stamp_s, tf));
-        while let Some(&(front_s, _)) = self.entries.front() {
-            if (stamp_s - front_s > self.window_s && self.entries.len() > 2)
-                || self.entries.len() > MAX_ENTRIES
-            {
-                self.entries.pop_front();
-            } else {
-                break;
-            }
-        }
-    }
-
-    pub fn latest_stamp(&self) -> Option<f64> {
-        self.entries
-            .iter()
-            .map(|&(ts, _)| ts)
-            .reduce(f64::max)
-    }
-
-    pub fn sample(&self, stamp_s: f64, max_gap_s: f64) -> Option<(RigidTransform, f64)> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        // Bracketed LERP + SLERP when two samples surround `stamp_s`.
-        let mut before: Option<(f64, RigidTransform)> = None;
-        let mut after: Option<(f64, RigidTransform)> = None;
-        for &(ts, tf) in &self.entries {
-            if ts <= stamp_s {
-                if before.is_none_or(|(b_ts, _)| ts >= b_ts) {
-                    before = Some((ts, tf));
-                }
-            }
-            if ts >= stamp_s {
-                if after.is_none_or(|(a_ts, _)| ts <= a_ts) {
-                    after = Some((ts, tf));
-                }
-            }
-        }
-        if let (Some((t0, tf0)), Some((t1, tf1))) = (before, after) {
-            let span = t1 - t0;
-            if span <= 1e-9 {
-                return Some((tf0, (stamp_s - t0).abs()));
-            }
-            let max_span = if max_gap_s > 0.0 {
-                (max_gap_s * 2.0).max(0.5)
-            } else {
-                f64::INFINITY
-            };
-            if span <= max_span {
-                let alpha = (stamp_s - t0) / span;
-                let gap = (stamp_s - t0).min(t1 - stamp_s);
-                if max_gap_s <= 0.0 || gap <= max_gap_s {
-                    return Some((tf0.interpolate(&tf1, alpha, stamp_s), gap));
-                }
-            }
-        }
-        // When a body-frame cloud slightly leads the latest pose (e.g. during brisk turns),
-        // extrapolate over a bounded short window instead of clamping to stale yaw.
-        if let (Some((t1, tf1)), None) = (before, after) {
-            let ahead = stamp_s - t1;
-            if ahead > 1e-6 && ahead <= 0.15 && (max_gap_s <= 0.0 || ahead <= max_gap_s) {
-                let mut prev: Option<(f64, RigidTransform)> = None;
-                for &(ts, tf) in &self.entries {
-                    if ts < t1 - 1e-6 && prev.is_none_or(|(p_ts, _)| ts > p_ts) {
-                        prev = Some((ts, tf));
-                    }
-                }
-                if let Some((t0, tf0)) = prev {
-                    if let Some(ext) = tf0.extrapolate_from(&tf1, t1 - t0, ahead, stamp_s) {
-                        return Some((ext, ahead));
-                    }
-                }
-            }
-        }
-        let mut best: Option<(RigidTransform, f64)> = None;
-        for &(ts, tf) in &self.entries {
-            let gap = (ts - stamp_s).abs();
-            if best.is_none_or(|(_, g)| gap < g) {
-                best = Some((tf, gap));
-            }
-        }
-        best.filter(|(_, gap)| max_gap_s <= 0.0 || *gap <= max_gap_s)
-    }
-}
+pub use crate::transform::{Pose6D, RigidTransform, TransformBuffer};
+pub use lingtu_explore_core_rs::{SURFACE_FLAG_FRONTIER, SURFACE_FLAG_STAIR};
 
 // ============================================================================
 // 2D Safety & Risk Grids
@@ -460,259 +69,6 @@ impl SafetyGrid2D {
             && (self.origin_x - other.origin_x).abs() <= 1e-4
             && (self.origin_y - other.origin_y).abs() <= 1e-4
     }
-
-    /// Merge `other` into `self` with element-wise max, projecting across shifted origins
-    /// or differing resolutions. Fast integer-shift path when resolutions match.
-    pub fn merge_max(&mut self, other: &Self) -> bool {
-        if self.rows == 0 || self.cols == 0 || other.rows == 0 || other.cols == 0 {
-            return false;
-        }
-        if self.same_geometry(other) {
-            for (dst, &src) in self.data.iter_mut().zip(&other.data) {
-                if src.is_finite() {
-                    *dst = dst.max(src);
-                }
-            }
-            return true;
-        }
-        if (self.resolution - other.resolution).abs() <= 1e-6 && self.resolution > 0.0 {
-            let fx = (self.origin_x - other.origin_x) / self.resolution;
-            let fy = (self.origin_y - other.origin_y) / self.resolution;
-            let dx = fx.round() as isize;
-            let dy = fy.round() as isize;
-            if (fx - dx as f64).abs() <= 1e-3 && (fy - dy as f64).abs() <= 1e-3 {
-                let r_start = (-dy).max(0) as usize;
-                let r_end = (other.rows as isize - dy).min(self.rows as isize).max(0) as usize;
-                let c_start = (-dx).max(0) as usize;
-                let c_end = (other.cols as isize - dx).min(self.cols as isize).max(0) as usize;
-                if r_start >= r_end || c_start >= c_end {
-                    return false;
-                }
-                for r in r_start..r_end {
-                    let sr = (r as isize + dy) as usize;
-                    let dst_row = r * self.cols;
-                    let src_row = sr * other.cols;
-                    for c in c_start..c_end {
-                        let di = dst_row + c;
-                        let sc = (c as isize + dx) as usize;
-                        let v = other.data[src_row + sc];
-                        if v.is_finite() {
-                            self.data[di] = self.data[di].max(v);
-                        }
-                    }
-                }
-                return true;
-            }
-        }
-        let mut overlapped = false;
-        for r in 0..self.rows {
-            let wy = self.origin_y + (r as f64 + 0.5) * self.resolution;
-            let row_off = r * self.cols;
-            for c in 0..self.cols {
-                let di = row_off + c;
-                let wx = self.origin_x + (c as f64 + 0.5) * self.resolution;
-                if let Some((sr, sc)) = other.world_to_cell(wx, wy) {
-                    overlapped = true;
-                    let v = other.data[other.index(sr, sc)];
-                    if v.is_finite() {
-                        self.data[di] = self.data[di].max(v);
-                    }
-                }
-            }
-        }
-        overlapped
-    }
-
-    /// Project this risk grid (`[0, 100]`) onto `target`'s geometry as `u8`,
-    /// filling out-of-bounds cells with `default_cost`. Returns `(costs, any_overlap)`.
-    /// Circularly inflates cells with cost >= `hard_threshold` to 100.0 and marks them observed.
-    pub fn inflate_hard_obstacles(
-        &mut self,
-        observed: &mut [u8],
-        hard_threshold: f32,
-        radius_m: f64,
-    ) {
-        if !(radius_m > 0.0) || !radius_m.is_finite() || self.resolution <= 0.0 {
-            return;
-        }
-        let n = self.rows * self.cols;
-        if n == 0 || observed.len() != n {
-            return;
-        }
-        let mut hard_cells: Vec<(usize, usize)> = Vec::new();
-        for r in 0..self.rows {
-            let off = r * self.cols;
-            for c in 0..self.cols {
-                let i = off + c;
-                if observed[i] != 0 && (!self.data[i].is_finite() || self.data[i] >= hard_threshold) {
-                    hard_cells.push((r, c));
-                }
-            }
-        }
-        if hard_cells.is_empty() {
-            return;
-        }
-        let max_dim = self.rows.max(self.cols) as isize;
-        let r_cells = ((radius_m / self.resolution).ceil() as isize).min(max_dim);
-        let r_sq = radius_m * radius_m + 1e-12;
-        let mut spans: Vec<(isize, isize, isize)> = Vec::new();
-        for dr in -r_cells..=r_cells {
-            let dy = (dr as f64) * self.resolution;
-            let dy2 = dy * dy;
-            if dy2 > r_sq {
-                continue;
-            }
-            let mut dc_min = isize::MAX;
-            let mut dc_max = isize::MIN;
-            for dc in -r_cells..=r_cells {
-                let dx = (dc as f64) * self.resolution;
-                if dx * dx + dy2 <= r_sq {
-                    dc_min = dc_min.min(dc);
-                    dc_max = dc_max.max(dc);
-                }
-            }
-            if dc_min <= dc_max {
-                spans.push((dr, dc_min, dc_max));
-            }
-        }
-        let rows_i = self.rows as isize;
-        let cols_i = self.cols as isize;
-        for (r, c) in hard_cells {
-            let ri = r as isize;
-            let ci = c as isize;
-            for &(dr, dc_min, dc_max) in &spans {
-                let nr = ri + dr;
-                if nr < 0 || nr >= rows_i {
-                    continue;
-                }
-                let c0 = (ci + dc_min).max(0) as usize;
-                let c1 = (ci + dc_max).min(cols_i - 1) as usize;
-                if c0 <= c1 {
-                    let off = (nr as usize) * self.cols;
-                    self.data[off + c0..=off + c1].fill(100.0);
-                    observed[off + c0..=off + c1].fill(1);
-                }
-            }
-        }
-    }
-
-    /// Fuses slope/step terrain analysis into a flat-slice grid: clears false flat-slice
-    /// obstacle hits on proven walkable ground surfaces (`support == 1 && risk < 80`) while
-    /// preserving or raising all hard obstacles, walls, steep slopes, steps, and overhangs.
-    pub fn apply_terrain_surface(
-        &mut self,
-        observed: Option<&mut [u8]>,
-        terrain_risk: &Self,
-        terrain_support: &[u8],
-    ) {
-        if self.rows == 0
-            || self.cols == 0
-            || terrain_risk.rows == 0
-            || terrain_risk.cols == 0
-            || terrain_support.len() != terrain_risk.rows * terrain_risk.cols
-        {
-            return;
-        }
-        let mut obs = observed;
-        for r in 0..self.rows {
-            let wy = self.origin_y + (r as f64 + 0.5) * self.resolution;
-            let row_off = r * self.cols;
-            for c in 0..self.cols {
-                let wx = self.origin_x + (c as f64 + 0.5) * self.resolution;
-                let Some((tr, tc)) = terrain_risk.world_to_cell(wx, wy) else {
-                    continue;
-                };
-                let di = row_off + c;
-                let ti = terrain_risk.index(tr, tc);
-                let tv = terrain_risk.data[ti];
-                if !tv.is_finite() {
-                    continue;
-                }
-                let has_support = terrain_support[ti] != 0;
-                if tv >= 80.0 {
-                    // Hard risk (>= 80) is only emitted where LiDAR returns proved a wall,
-                    // steep slope, step, or negative drop — always mark observed & occupied.
-                    self.data[di] = 100.0;
-                    if let Some(ref mut mask) = obs {
-                        mask[di] = 1;
-                    }
-                } else if has_support {
-                    self.data[di] = tv;
-                    if let Some(ref mut mask) = obs {
-                        mask[di] = 1;
-                    }
-                } else if obs.as_ref().is_none_or(|m| m[di] != 0) {
-                    self.data[di] = self.data[di].max(tv);
-                }
-            }
-        }
-    }
-
-    pub fn project_u8(&self, target: &Self, default_cost: u8) -> (Vec<u8>, bool) {
-        let n = target.rows * target.cols;
-        if n == 0 || self.rows == 0 || self.cols == 0 {
-            return (vec![default_cost; n], false);
-        }
-        if target.same_geometry(self) {
-            let out = self
-                .data
-                .iter()
-                .map(|&v| {
-                    if v.is_finite() {
-                        v.clamp(0.0, 100.0).round() as u8
-                    } else {
-                        default_cost
-                    }
-                })
-                .collect();
-            return (out, true);
-        }
-        let mut out = vec![default_cost; n];
-        if (target.resolution - self.resolution).abs() <= 1e-6 && target.resolution > 0.0 {
-            let fx = (target.origin_x - self.origin_x) / target.resolution;
-            let fy = (target.origin_y - self.origin_y) / target.resolution;
-            let dx = fx.round() as isize;
-            let dy = fy.round() as isize;
-            if (fx - dx as f64).abs() <= 1e-3 && (fy - dy as f64).abs() <= 1e-3 {
-                let r_start = (-dy).max(0) as usize;
-                let r_end = (self.rows as isize - dy).min(target.rows as isize).max(0) as usize;
-                let c_start = (-dx).max(0) as usize;
-                let c_end = (self.cols as isize - dx).min(target.cols as isize).max(0) as usize;
-                if r_start >= r_end || c_start >= c_end {
-                    return (out, false);
-                }
-                for r in r_start..r_end {
-                    let sr = (r as isize + dy) as usize;
-                    let dst_row = r * target.cols;
-                    let src_row = sr * self.cols;
-                    for c in c_start..c_end {
-                        let sc = (c as isize + dx) as usize;
-                        let v = self.data[src_row + sc];
-                        if v.is_finite() {
-                            out[dst_row + c] = v.clamp(0.0, 100.0).round() as u8;
-                        }
-                    }
-                }
-                return (out, true);
-            }
-        }
-        let mut overlapped = false;
-        for r in 0..target.rows {
-            let wy = target.origin_y + (r as f64 + 0.5) * target.resolution;
-            let row_off = r * target.cols;
-            for c in 0..target.cols {
-                let wx = target.origin_x + (c as f64 + 0.5) * target.resolution;
-                if let Some((sr, sc)) = self.world_to_cell(wx, wy) {
-                    overlapped = true;
-                    let v = self.data[self.index(sr, sc)];
-                    if v.is_finite() {
-                        out[row_off + c] = v.clamp(0.0, 100.0).round() as u8;
-                    }
-                }
-            }
-        }
-        (out, overlapped)
-    }
 }
 
 /// Convert a terrain metric into the shared `[0, 100]` traversability contract:
@@ -731,331 +87,14 @@ pub fn graded_risk_cost(value: f64, soft_thre: f64, hard_thre: f64) -> f32 {
     (40.0 + 40.0 * ratio) as f32
 }
 
-pub fn build_height_risk_grid(
-    terrain_xyzi: &[f32],
-    pose: Pose6D,
-    radius: f64,
-    resolution: f64,
-    soft_height_m: f64,
-    hard_height_m: f64,
-) -> SafetyGrid2D {
-    let size = ((2.0 * radius) / resolution + 1e-9).floor().max(1.0) as usize;
-    let ox = SafetyGrid2D::snapped_origin(pose.x, radius, resolution);
-    let oy = SafetyGrid2D::snapped_origin(pose.y, radius, resolution);
-    let mut grid = SafetyGrid2D::new(size, size, resolution, ox, oy, 0.0);
-    for c in terrain_xyzi.chunks_exact(4) {
-        let cost = graded_risk_cost(c[3] as f64, soft_height_m, hard_height_m);
-        if cost <= 0.0 {
-            continue;
-        }
-        if let Some((r, col)) = grid.world_to_cell(c[0] as f64, c[1] as f64) {
-            let idx = grid.index(r, col);
-            grid.data[idx] = grid.data[idx].max(cost);
-        }
-    }
-    grid
-}
-
-/// Computes local surface slope/step risk alongside a per-cell ground-support mask
-/// (`1` iff continuous ground returns exist with no vertical obstacle or low overhang column).
-#[allow(clippy::too_many_arguments)]
-pub fn build_surface_risk_mask(
-    terrain_xyzi: &[f32],
-    pose: Pose6D,
-    radius: f64,
-    resolution: f64,
-    z_min: f64,
-    z_max: f64,
-    soft_height_m: f64,
-    hard_height_m: f64,
-    soft_slope_deg: f64,
-    hard_slope_deg: f64,
-    canopy_height_m: f64,
-) -> (SafetyGrid2D, Vec<u8>) {
-    let size = ((2.0 * radius) / resolution + 1e-9).floor().max(1.0) as usize;
-    let ox = SafetyGrid2D::snapped_origin(pose.x, radius, resolution);
-    let oy = SafetyGrid2D::snapped_origin(pose.y, radius, resolution);
-    let n = size * size;
-    let mut min_z = vec![f32::INFINITY; n];
-    let mut max_z = vec![f32::NEG_INFINITY; n];
-    let z_floor = pose.z + z_min;
-    let z_ceil = pose.z + z_max;
-    let mut grid = SafetyGrid2D::new(size, size, resolution, ox, oy, 0.0);
-
-    for c in terrain_xyzi.chunks_exact(4) {
-        let (x, y, z, h) = (c[0] as f64, c[1] as f64, c[2] as f64, c[3]);
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() || !h.is_finite() || z <= z_floor || z >= z_ceil {
-            continue;
-        }
-        if let Some((r, col)) = grid.world_to_cell(x, y) {
-            let idx = grid.index(r, col);
-            min_z[idx] = min_z[idx].min(c[2]);
-        }
-    }
-    // Exclude overhead tree canopies / doorway lintels above robot clearance height.
-    let canopy_limit = if canopy_height_m.is_finite() && canopy_height_m > 0.3 {
-        canopy_height_m as f32
-    } else {
-        0.78_f32
-    };
-    for c in terrain_xyzi.chunks_exact(4) {
-        let (x, y, z, h) = (c[0] as f64, c[1] as f64, c[2] as f64, c[3]);
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() || !h.is_finite() || z <= z_floor || z >= z_ceil {
-            continue;
-        }
-        if let Some((r, col)) = grid.world_to_cell(x, y) {
-            let idx = grid.index(r, col);
-            if min_z[idx].is_finite() && (c[2] - min_z[idx]) <= canopy_limit {
-                max_z[idx] = max_z[idx].max(c[2]);
-            }
-        }
-    }
-
-    let mut support_z = vec![f32::NAN; n];
-    for i in 0..n {
-        // Judge surface continuity from this cell's own vertical thickness (< hard_height_m)
-        // rather than coarse 1 m terrain patch height `max_h`, which rises > 0.25 m on > 14 deg ramps.
-        if min_z[i].is_finite() && ((max_z[i] - min_z[i]) as f64) < hard_height_m {
-            support_z[i] = min_z[i];
-        }
-    }
-
-    let rad2deg = 180.0 / std::f64::consts::PI;
-    // Fit macro slope over a body-scale patch (~0.8-1.0 m) while checking single-cell step height
-    // independently, so 15-18 cm stair risers read their true ~29 deg slope instead of >35 deg artifacts.
-    let fit_r = ((0.4 / resolution).round() as isize).clamp(2, 4);
-    for r in 0..size {
-        for c in 0..size {
-            let idx = r * size + c;
-            let z0 = support_z[idx];
-            if !z0.is_finite() {
-                continue;
-            }
-            let mut max_step = 0.0_f64;
-            for dr in -1isize..=1 {
-                for dc in -1isize..=1 {
-                    if dr == 0 && dc == 0 {
-                        continue;
-                    }
-                    let (nr, nc) = (r as isize + dr, c as isize + dc);
-                    if nr < 0 || nr >= size as isize || nc < 0 || nc >= size as isize {
-                        continue;
-                    }
-                    let nz = support_z[(nr as usize) * size + (nc as usize)];
-                    if nz.is_finite() {
-                        max_step = max_step.max(((nz - z0).abs()) as f64);
-                    }
-                }
-            }
-
-            // Local plane fit z = a*x + b*y + d in centered coordinates around (r, c).
-            let mut count = 0.0_f64;
-            let (mut sx, mut sy, mut sz) = (0.0_f64, 0.0_f64, 0.0_f64);
-            let (mut sxx, mut sxy, mut syy) = (0.0_f64, 0.0_f64, 0.0_f64);
-            let (mut sxz, mut syz) = (0.0_f64, 0.0_f64);
-            for dr in -fit_r..=fit_r {
-                let nr = r as isize + dr;
-                if nr < 0 || nr >= size as isize {
-                    continue;
-                }
-                let dy = (dr as f64) * resolution;
-                for dc in -fit_r..=fit_r {
-                    let nc = c as isize + dc;
-                    if nc < 0 || nc >= size as isize {
-                        continue;
-                    }
-                    let nz = support_z[(nr as usize) * size + (nc as usize)];
-                    if !nz.is_finite() {
-                        continue;
-                    }
-                    let dx = (dc as f64) * resolution;
-                    let dz = (nz - z0) as f64;
-                    count += 1.0;
-                    sx += dx;
-                    sy += dy;
-                    sz += dz;
-                    sxx += dx * dx;
-                    sxy += dx * dy;
-                    syy += dy * dy;
-                    sxz += dx * dz;
-                    syz += dy * dz;
-                }
-            }
-            let slope_deg = if count >= 3.0 {
-                let inv = 1.0 / count;
-                let (mx, my, mz) = (sx * inv, sy * inv, sz * inv);
-                let cxx = sxx - count * mx * mx;
-                let cxy = sxy - count * mx * my;
-                let cyy = syy - count * my * my;
-                let cxz = sxz - count * mx * mz;
-                let cyz = syz - count * my * mz;
-                let det = cxx * cyy - cxy * cxy;
-                if det > 1e-8 {
-                    let a = (cyy * cxz - cxy * cyz) / det;
-                    let b = (cxx * cyz - cxy * cxz) / det;
-                    a.hypot(b).atan() * rad2deg
-                } else if cxx > 1e-8 {
-                    (cxz / cxx).abs().atan() * rad2deg
-                } else if cyy > 1e-8 {
-                    (cyz / cyy).abs().atan() * rad2deg
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
-
-            let slope_cost = graded_risk_cost(slope_deg, soft_slope_deg, hard_slope_deg);
-            let step_cost = graded_risk_cost(max_step, soft_height_m, hard_height_m);
-            grid.data[idx] = slope_cost.max(step_cost);
-        }
-    }
-    let support_mask: Vec<u8> = support_z.iter().map(|z| u8::from(z.is_finite())).collect();
-    (grid, support_mask)
-}
-
-/// Projects a map-frame risk grid into odom frame centered around `odom_pos`.
-pub fn project_risk_to_odom(
-    map_grid: &SafetyGrid2D,
-    map_odom: &RigidTransform,
-    odom_pos: [f64; 3],
-    unknown_cost: f32,
-) -> SafetyGrid2D {
-    let half = 0.5 * (map_grid.cols as f64) * map_grid.resolution;
-    let ox = SafetyGrid2D::snapped_origin(odom_pos[0], half, map_grid.resolution);
-    let oy = SafetyGrid2D::snapped_origin(odom_pos[1], half, map_grid.resolution);
-    let mut out = SafetyGrid2D::new(map_grid.rows, map_grid.cols, map_grid.resolution, ox, oy, unknown_cost);
-    for r in 0..out.rows {
-        let wy = oy + (r as f64 + 0.5) * out.resolution;
-        for c in 0..out.cols {
-            let wx = ox + (c as f64 + 0.5) * out.resolution;
-            let mp = map_odom.transform_point([wx, wy, odom_pos[2]]);
-            if let Some((mr, mc)) = map_grid.world_to_cell(mp[0], mp[1]) {
-                out.data[r * out.cols + c] = map_grid.data[mr * map_grid.cols + mc];
-            }
-        }
-    }
-    out
-}
-
 // ============================================================================
-// Observed-Free Ray Cache
-// ============================================================================
-
-pub struct ObservedFreeCache {
-    res: f64,
-    cells: HashMap<(i64, i64), f64>,
-}
-
-impl ObservedFreeCache {
-    pub fn new(resolution_m: f64) -> Self {
-        Self {
-            res: resolution_m.max(0.01),
-            cells: HashMap::with_capacity(4096),
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.cells.clear();
-    }
-
-    pub fn len(&self) -> usize {
-        self.cells.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.cells.is_empty()
-    }
-
-    pub fn observe_cloud(&mut self, ox: f64, oy: f64, xyz: &[f32], stamp_s: f64, max_range_m: f64) {
-        if !ox.is_finite() || !oy.is_finite() || !stamp_s.is_finite() || stamp_s <= 0.0 {
-            return;
-        }
-        let step = (self.res * 0.5).max(0.05);
-        for c in xyz.chunks_exact(3) {
-            let (hx, hy) = (c[0] as f64, c[1] as f64);
-            if !hx.is_finite() || !hy.is_finite() {
-                continue;
-            }
-            let (dx, dy) = (hx - ox, hy - oy);
-            let dist = dx.hypot(dy);
-            if !dist.is_finite() {
-                continue;
-            }
-            let trav = if max_range_m > 0.0 { dist.min(max_range_m) } else { dist };
-            let steps = ((trav / step).ceil() as usize).max(1);
-            for s in 0..=steps {
-                let frac = if dist > 1e-12 {
-                    ((s as f64) * trav / (steps as f64)) / dist
-                } else {
-                    0.0
-                };
-                let cx = ((ox + dx * frac) / self.res).floor() as i64;
-                let cy = ((oy + dy * frac) / self.res).floor() as i64;
-                let entry = self.cells.entry((cx, cy)).or_insert(0.0);
-                if stamp_s > *entry {
-                    *entry = stamp_s;
-                }
-            }
-        }
-    }
-
-    pub fn apply(&mut self, grid: &mut SafetyGrid2D, now_s: f64, ttl_s: f64, free_cost: f32) -> usize {
-        let cutoff = now_s - ttl_s.max(0.0);
-        self.cells.retain(|_, &mut ts| ts.is_finite() && ts >= cutoff);
-        let mut applied = 0usize;
-        for &(cx, cy) in self.cells.keys() {
-            let wx = (cx as f64 + 0.5) * self.res;
-            let wy = (cy as f64 + 0.5) * self.res;
-            if let Some((r, c)) = grid.world_to_cell(wx, wy) {
-                let idx = grid.index(r, c);
-                grid.data[idx] = free_cost;
-                applied += 1;
-            }
-        }
-        applied
-    }
-}
-
-pub fn build_fast_occupancy_grid(
-    xyz: &[f32],
-    pose: Pose6D,
-    sensor_origin: [f64; 3],
-    stamp_s: f64,
-    observed_free: &mut ObservedFreeCache,
-    radius: f64,
-    resolution: f64,
-    observed_free_ttl_s: f64,
-    obstacle_min_z: f64,
-    z_max: f64,
-) -> (SafetyGrid2D, Vec<u8>) {
-    let size = ((2.0 * radius) / resolution + 1e-9).floor().max(1.0) as usize;
-    let ox = SafetyGrid2D::snapped_origin(pose.x, radius, resolution);
-    let oy = SafetyGrid2D::snapped_origin(pose.y, radius, resolution);
-    let mut grid = SafetyGrid2D::new(size, size, resolution, ox, oy, 100.0);
-    observed_free.observe_cloud(sensor_origin[0], sensor_origin[1], xyz, stamp_s, radius * 2.0);
-    observed_free.apply(&mut grid, stamp_s, observed_free_ttl_s, 0.0);
-    let observed: Vec<u8> = grid.data.iter().map(|&v| u8::from(v < 100.0)).collect();
-    for c in xyz.chunks_exact(3) {
-        let rel_z = (c[2] as f64) - pose.z;
-        if rel_z < obstacle_min_z || rel_z > z_max {
-            continue;
-        }
-        if let Some((r, col)) = grid.world_to_cell(c[0] as f64, c[1] as f64) {
-            let idx = grid.index(r, col);
-            grid.data[idx] = 100.0;
-        }
-    }
-    (grid, observed)
-}
-
-// ============================================================================
-// Rolling Exploration Projection (wrapping lingtu_map_core_rs directly)
+// Unified 3D Rolling Occupancy, Multi-Level Surface & 2D Projection Pipeline
 // ============================================================================
 
 pub struct ExplorationSnapshotOut {
     pub grid: SafetyGrid2D,
     pub observed: Vec<u8>,
+    pub traversability: SafetyGrid2D,
     pub surfaces: Vec<msg::SurfaceNode3D>,
     pub generation: u64,
     pub stamp_ns: i64,
@@ -1071,6 +110,10 @@ pub struct RollingExplorationMap {
     obstacle_min_z: f32,
     obstacle_max_z: f32,
     inflation_radius_m: f32,
+    soft_height_m: f64,
+    hard_height_m: f64,
+    soft_slope_deg: f64,
+    hard_slope_deg: f64,
 }
 
 impl RollingExplorationMap {
@@ -1120,7 +163,29 @@ impl RollingExplorationMap {
             obstacle_min_z,
             obstacle_max_z,
             inflation_radius_m,
+            soft_height_m: 0.14,
+            hard_height_m: 0.25,
+            soft_slope_deg: 20.0,
+            hard_slope_deg: 35.0,
         })
+    }
+
+    pub fn with_terrain_thresholds(
+        mut self,
+        soft_height_m: f64,
+        hard_height_m: f64,
+        soft_slope_deg: f64,
+        hard_slope_deg: f64,
+    ) -> Self {
+        if soft_height_m.is_finite() && hard_height_m.is_finite() && soft_height_m >= 0.0 && hard_height_m > soft_height_m {
+            self.soft_height_m = soft_height_m;
+            self.hard_height_m = hard_height_m;
+        }
+        if soft_slope_deg.is_finite() && hard_slope_deg.is_finite() && soft_slope_deg >= 0.0 && hard_slope_deg > soft_slope_deg {
+            self.soft_slope_deg = soft_slope_deg;
+            self.hard_slope_deg = hard_slope_deg;
+        }
+        self
     }
 
     pub fn clear(&mut self) {
@@ -1128,30 +193,24 @@ impl RollingExplorationMap {
         self.frame_generation = 0;
     }
 
-    pub fn update(
-        &mut self,
-        xyz: &[f32],
-        sensor_origin: [f64; 3],
-        robot_z: f64,
-        stamp_ns: i64,
-    ) -> Result<ExplorationSnapshotOut, String> {
-        self.update_with_terrain(xyz, sensor_origin, robot_z, stamp_ns, None)
-    }
-
     /// Extracts 3D multi-level standable surfaces directly from the rolling 3D occupancy
     /// bitmaps via `mls_core::extract_surfaces_with_free`, computing per-layer plane-fit
     /// slope, single-step risk, per-layer 3D wall clearance, and 3D frontier/stair tags.
-    fn extract_multi_level_surfaces(&self) -> Vec<msg::SurfaceNode3D> {
+    pub fn extract_multi_level_surfaces(&self) -> Vec<msg::SurfaceNode3D> {
+        self.extract_multi_level_surfaces_with_base().0
+    }
+
+    fn extract_multi_level_surfaces_with_base(&self) -> (Vec<msg::SurfaceNode3D>, Vec<u8>, f64) {
         let cfg = self.occ.config();
         let sx = cfg.size_x;
         let sy = cfg.size_y;
         let res = cfg.resolution_m;
         if sx <= 0 || sy <= 0 || !(res > 0.0) {
-            return Vec::new();
+            return (Vec::new(), Vec::new(), 0.0);
         }
         let (occ_vox, _free_vox, origin) = self.occ.extract_observed_voxels();
         if occ_vox.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new(), origin[2]);
         }
         let occ_cells: Vec<SurfaceCell> = occ_vox
             .into_iter()
@@ -1172,24 +231,33 @@ impl RollingExplorationMap {
         );
         let plane = (sx as usize) * (sy as usize);
         let mut columns: Vec<Vec<(i32, f64)>> = vec![Vec::new(); plane];
-        let admit = |columns: &mut [Vec<(i32, f64)>], cell: SurfaceCell, z_m: f64| {
-            if cell.x < 0 || cell.x >= sx || cell.y < 0 || cell.y >= sy {
-                return;
-            }
-            // Only admit surfaces whose free headroom above has actually been observed;
-            // prevents Floor 1 ceiling-underside hits from registering as explored Floor 2.
-            let headroom_observed = (1..=2).any(|dz| {
-                self.occ.is_logical_observed(cell.x, cell.y, cell.z + dz)
-                    && !self.occ.is_logical_occupied(cell.x, cell.y, cell.z + dz)
-            });
-            if !headroom_observed {
-                return;
-            }
+        let is_free = |lx: i32, ly: i32, lz: i32| -> bool {
+            self.occ.is_logical_observed(lx, ly, lz) && !self.occ.is_logical_occupied(lx, ly, lz)
+        };
+        let free_below = |lx: i32, ly: i32, lz: i32| -> bool {
+            is_free(lx, ly, lz - 1) || is_free(lx, ly, lz - 2)
+        };
+        let insert_col = |columns: &mut [Vec<(i32, f64)>], cell: SurfaceCell, z_m: f64| {
             let col_vec = &mut columns[(cell.y as usize) * (sx as usize) + (cell.x as usize)];
             if !col_vec.iter().any(|&(ez, _)| ez == cell.z) {
                 col_vec.push((cell.z, z_m));
             }
         };
+        let admit = |columns: &mut [Vec<(i32, f64)>], cell: SurfaceCell, z_m: f64| -> bool {
+            if cell.x < 0 || cell.x >= sx || cell.y < 0 || cell.y >= sy {
+                return false;
+            }
+            // Only admit surfaces whose free headroom above has actually been observed;
+            // prevents Floor 1 ceiling-underside hits from registering as explored Floor 2.
+            let headroom_observed = (1..=2).any(|dz| is_free(cell.x, cell.y, cell.z + dz));
+            if !headroom_observed {
+                return false;
+            }
+            insert_col(columns, cell, z_m);
+            true
+        };
+        let mut deferred_cols: Vec<Vec<(i32, f64)>> = vec![Vec::new(); plane];
+        let mut bfs: Vec<(i32, i32, i32, usize)> = Vec::new();
         for &cell in &smap.observed {
             // Sub-voxel measured top elevation eliminates 0.20 m voxel-boundary step jumps
             // when a floor or stair landing straddles a voxel plane (e.g. z = 1.800 m).
@@ -1197,14 +265,52 @@ impl RollingExplorationMap {
                 .occ
                 .logical_hit_z_bounds(cell.x, cell.y, cell.z)
                 .map_or(origin[2] + (cell.z as f64 + 0.5) * res, |(_, z_max)| z_max);
-            admit(&mut columns, cell, z_m);
+            if admit(&mut columns, cell, z_m) {
+                bfs.push((cell.x, cell.y, cell.z, 0));
+            } else if cell.x >= 0
+                && cell.x < sx
+                && cell.y >= 0
+                && cell.y < sy
+                && !free_below(cell.x, cell.y, cell.z)
+                && !(1..=clearance_cells)
+                    .any(|dz| self.occ.is_logical_occupied(cell.x, cell.y, cell.z + dz))
+            {
+                let col_vec = &mut deferred_cols[(cell.y as usize) * (sx as usize) + (cell.x as usize)];
+                if !col_vec.iter().any(|&(ez, _)| ez == cell.z) {
+                    col_vec.push((cell.z, z_m));
+                }
+            }
         }
-        let is_free = |lx: i32, ly: i32, lz: i32| -> bool {
-            self.occ.is_logical_observed(lx, ly, lz) && !self.occ.is_logical_occupied(lx, ly, lz)
-        };
-        let free_below = |lx: i32, ly: i32, lz: i32| -> bool {
-            is_free(lx, ly, lz - 1) || is_free(lx, ly, lz - 2)
-        };
+        // Bounded multi-hop BFS from headroom-observed seeds across grazing-ray ground sheets
+        // (4-connected, |ez - cell.z| <= 1, solid below, clear headroom). Ceilings stay rejected
+        // via `free_below` and vertical disconnection, while outdoor ground reaches the full window.
+        let max_hops = (sx + sy) as usize;
+        let mut qh = 0usize;
+        while qh < bfs.len() {
+            let (cx, cy, cz, hops) = bfs[qh];
+            qh += 1;
+            if hops >= max_hops {
+                continue;
+            }
+            for &(dx, dy) in &[(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                let (nx, ny) = (cx + dx, cy + dy);
+                if nx < 0 || nx >= sx || ny < 0 || ny >= sy {
+                    continue;
+                }
+                let col = &mut deferred_cols[(ny as usize) * (sx as usize) + (nx as usize)];
+                let mut i = 0;
+                while i < col.len() {
+                    let (nz, nz_m) = col[i];
+                    if (nz - cz).abs() <= 1 {
+                        col.swap_remove(i);
+                        insert_col(&mut columns, SurfaceCell::new(nx, ny, nz), nz_m);
+                        bfs.push((nx, ny, nz, hops + 1));
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
         let mut inferred_admit: Vec<(SurfaceCell, f64)> = Vec::with_capacity(smap.inferred.len());
         for &cell in &smap.inferred {
             // Reject closing across confirmed solid-ground voids (e.g. 0.2-0.4 m trenches where
@@ -1288,7 +394,9 @@ impl RollingExplorationMap {
         let wall_r = ((self.inflation_radius_m as f64 / res).floor() as i32).max(0);
         let wall_r_sq = (self.inflation_radius_m as f64) * (self.inflation_radius_m as f64) + 1e-9;
         let rad2deg = 180.0 / std::f64::consts::PI;
-        let mut out = Vec::with_capacity(smap.observed.len() + smap.inferred.len());
+        let cap = smap.observed.len() + smap.inferred.len();
+        let mut out = Vec::with_capacity(cap);
+        let mut base_costs = Vec::with_capacity(cap);
 
         for ly in 0..sy {
             for lx in 0..sx {
@@ -1303,10 +411,10 @@ impl RollingExplorationMap {
                             }
                             if let Some((_, nz_m)) = closest_z_in(lx + dx, ly + dy, z_m, 0.45) {
                                 let step_m = (nz_m - z_m).abs();
-                                // Downward under-stair floor jumps (>0.28 m) belong to a lower sheet
-                                // (real drops are guarded by `confirmed_void`); upward steps up to
-                                // 0.45 m remain penalized as curbs/cliffs.
-                                if nz_m >= z_m || step_m <= 0.28 + 1e-6 {
+                                // Downward under-stair floor jumps (>0.28 m) off floating slabs belong
+                                // to a lower sheet (real drops are guarded by `confirmed_void`);
+                                // solid-ground curbs and upward steps up to 0.45 m remain penalized.
+                                if nz_m >= z_m || step_m <= 0.28 + 1e-6 || !free_below(lx, ly, lz) {
                                     max_step_m = max_step_m.max(step_m);
                                     neighbor_count += 1;
                                 }
@@ -1399,40 +507,12 @@ impl RollingExplorationMap {
 
                     // On coarse voxel grids (e.g. res=0.20 m), a smooth ramp must step by 1 voxel;
                     // rely on body-scale plane slope & RMS roughness for 1-voxel transitions and
-                    // treat multi-voxel jumps (> max(0.25, 1.5*res)) as hard cliffs.
-                    let step_soft = 0.14_f64.max(res + 0.01);
-                    let step_hard = 0.25_f64.max(1.5 * res);
-                    let mut cost = graded_risk_cost(slope_deg, 20.0, 35.0)
+                    // treat multi-voxel jumps (> max(hard_height_m, 1.5*res)) as hard cliffs.
+                    let step_soft = self.soft_height_m.max(res + 0.01);
+                    let step_hard = self.hard_height_m.max(1.5 * res - 1e-6);
+                    let mut base_cost = graded_risk_cost(slope_deg, self.soft_slope_deg, self.hard_slope_deg)
                         .max(graded_risk_cost(max_step_m, step_soft, step_hard))
                         .max(graded_risk_cost(roughness_m, 0.07, 0.14));
-
-                    // Per-layer 3D wall inflation: inflate when a nearby column has body-height
-                    // occupancy without a connected walkable surface at this floor (protects rising
-                    // stair treads while still inflating 0.4-0.8 m tables/crates/walls).
-                    if cost < 80.0 && wall_r > 0 {
-                        'wall: for dy in -wall_r..=wall_r {
-                            let dym = (dy as f64) * res;
-                            for dx in -wall_r..=wall_r {
-                                if dx == 0 && dy == 0 {
-                                    continue;
-                                }
-                                let dxm = (dx as f64) * res;
-                                if dxm * dxm + dym * dym > wall_r_sq {
-                                    continue;
-                                }
-                                let (nx, ny) = (lx + dx, ly + dy);
-                                if closest_z_in(nx, ny, z_m, 0.35).is_some() {
-                                    continue;
-                                }
-                                for kz in (lz + 2)..=(lz + clearance_cells) {
-                                    if self.occ.is_logical_occupied(nx, ny, kz) {
-                                        cost = 100.0;
-                                        break 'wall;
-                                    }
-                                }
-                            }
-                        }
-                    }
 
                     // Confirmed negative-obstacle protection: if an adjacent column has no walkable
                     // support within 0.45 m of `z_m` and LiDAR rays observed empty free air >= 2 voxels
@@ -1506,7 +586,48 @@ impl RollingExplorationMap {
                         }
                     }
                     if confirmed_drop {
-                        cost = cost.max(95.0);
+                        base_cost = base_cost.max(95.0);
+                    }
+
+                    // Per-layer 3D wall inflation: inflate when a nearby column has body-height
+                    // occupancy without a connected walkable surface at this floor (protects rising
+                    // stair treads while still inflating 0.4-0.8 m tables/crates/walls).
+                    let mut cost = base_cost;
+                    if cost < 80.0 && wall_r > 0 {
+                        'wall: for dy in -wall_r..=wall_r {
+                            let dym = (dy as f64) * res;
+                            for dx in -wall_r..=wall_r {
+                                if dx == 0 && dy == 0 {
+                                    continue;
+                                }
+                                let dxm = (dx as f64) * res;
+                                if dxm * dxm + dym * dym > wall_r_sq {
+                                    continue;
+                                }
+                                let (nx, ny) = (lx + dx, ly + dy);
+                                if closest_z_in(nx, ny, z_m, 0.35).is_some() {
+                                    continue;
+                                }
+                                for kz in (lz + 1)..=(lz + clearance_cells) {
+                                    if self.occ.is_logical_occupied(nx, ny, kz) {
+                                        if kz == lz + 1 {
+                                            let top_z = self
+                                                .occ
+                                                .logical_hit_z_bounds(nx, ny, kz)
+                                                .map_or(
+                                                    origin[2] + (kz as f64 + 0.5) * res,
+                                                    |(_, z_max)| z_max,
+                                                );
+                                            if top_z - z_m < self.hard_height_m - 1e-6 {
+                                                continue;
+                                            }
+                                        }
+                                        cost = 100.0;
+                                        break 'wall;
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     let mut flags = 0u8;
@@ -1526,19 +647,22 @@ impl RollingExplorationMap {
                         terrain_cost: cost.clamp(0.0, 100.0).round() as u8,
                         flags,
                     });
+                    base_costs.push(base_cost.clamp(0.0, 100.0).round() as u8);
                 }
             }
         }
-        out
+        (out, base_costs, origin[2])
     }
 
-    pub fn update_with_terrain(
+    /// Single-pipeline 3D update: updates rolling 3D occupancy, extracts multi-level 3D
+    /// surfaces with slope/step/roughness/drop/wall-inflation costs, and derives both the
+    /// uninflated `/nav/traversability` risk grid and the inflated 2D exploration grid.
+    pub fn update(
         &mut self,
         xyz: &[f32],
         sensor_origin: [f64; 3],
         robot_z: f64,
         stamp_ns: i64,
-        terrain: Option<(&SafetyGrid2D, &[u8])>,
     ) -> Result<ExplorationSnapshotOut, String> {
         if !self.initialized {
             self.occ
@@ -1546,10 +670,9 @@ impl RollingExplorationMap {
                 .map_err(|e| e.message)?;
             self.initialized = true;
         }
-        let n = xyz.len() / 3;
         let cloud = CloudSlice {
             layout: LT_MAP_CLOUD_XYZ_F32_INTERLEAVED,
-            point_count: n,
+            point_count: xyz.len() / 3,
             interleaved: xyz,
             x: &[],
             y: &[],
@@ -1564,10 +687,18 @@ impl RollingExplorationMap {
             sensor_origin_z_m: sensor_origin[2],
         };
         let _ = self.occ.update(&cloud, "map", &params).map_err(|e| e.message)?;
-        let plane = (self.occ.config().size_x as usize) * (self.occ.config().size_y as usize);
+
+        let (surfaces, base_costs, origin_z) = self.extract_multi_level_surfaces_with_base();
+        let cfg = self.occ.config();
+        let sx = cfg.size_x as usize;
+        let sy = cfg.size_y as usize;
+        let res = cfg.resolution_m;
+        let plane = sx * sy;
         let mut grid_data = vec![0.0_f32; plane];
         let mut observed = vec![0u8; plane];
-        let proj_inflation = if terrain.is_some() { 0.0 } else { self.inflation_radius_m };
+        // When 3D surfaces exist, per-layer 3D wall inflation handles obstacles cleanly without
+        // falsely inflating walkable uphill ramps/stairs from the flat Z slice.
+        let proj_inflation = if surfaces.is_empty() { self.inflation_radius_m } else { 0.0 };
         let summary = self
             .occ
             .project_exploration_2d_into(
@@ -1581,40 +712,123 @@ impl RollingExplorationMap {
                 &mut observed,
             )
             .map_err(|e| e.message)?;
-        let mut grid = SafetyGrid2D {
-            rows: summary.meta.rows as usize,
-            cols: summary.meta.cols as usize,
+
+        // Project the active-level 3D surface per XY column closest to robot_z, guarding
+        // against upper-floor decks overwriting a lower-floor wall directly beneath them.
+        let mut best: Vec<Option<(f64, u8, u8)>> = vec![None; plane];
+        let z_obs_lo = robot_z + f64::from(self.obstacle_min_z);
+        for (node, &base_cost) in surfaces.iter().zip(&base_costs) {
+            if node.row < 0 || node.col < 0 || (node.row as usize) >= sy || (node.col as usize) >= sx {
+                continue;
+            }
+            let sz = f64::from(node.z_m);
+            if !sz.is_finite() || sz < robot_z - 1.5 || sz > robot_z + 1.8 {
+                continue;
+            }
+            if sz > robot_z + 1.1 && res > 0.0 {
+                let z0 = ((z_obs_lo - origin_z) / res).floor() as i32;
+                let z1 = (((sz - 0.35) - origin_z) / res).floor() as i32;
+                let lower_wall = (z0.max(0)..=z1.min(cfg.size_z - 1))
+                    .any(|lz| self.occ.is_logical_occupied(node.col, node.row, lz));
+                if lower_wall {
+                    continue;
+                }
+            }
+            let idx = (node.row as usize) * sx + (node.col as usize);
+            let dz = (sz - robot_z).abs();
+            if best[idx].is_none_or(|(prev_dz, _, _)| dz < prev_dz) {
+                best[idx] = Some((dz, base_cost, node.terrain_cost));
+            }
+        }
+
+        let mut trav_data = vec![100.0_f32; plane];
+        let mut fallback_obs: Vec<usize> = Vec::new();
+        for idx in 0..plane {
+            if let Some((_, base_cost, inf_cost)) = best[idx] {
+                observed[idx] = 1;
+                trav_data[idx] = base_cost as f32;
+                grid_data[idx] = inf_cost as f32;
+            } else if observed[idx] != 0 {
+                trav_data[idx] = grid_data[idx];
+                if grid_data[idx] >= 80.0 {
+                    fallback_obs.push(idx);
+                }
+            }
+        }
+        // Circularly inflate 2D-fallback hard obstacle cells without overwriting valid 3D
+        // surfaces (which already have per-layer 3D wall inflation at their own elevation).
+        if !fallback_obs.is_empty() && self.inflation_radius_m > 0.0 && res > 0.0 {
+            let inf_r = f64::from(self.inflation_radius_m);
+            let inf_r_sq = inf_r * inf_r + 1e-9;
+            let inf_cells = ((inf_r / res).ceil() as i32).min(sx.max(sy) as i32);
+            let mut offsets: Vec<(i32, i32)> = Vec::new();
+            for dy in -inf_cells..=inf_cells {
+                let dym = (dy as f64) * res;
+                for dx in -inf_cells..=inf_cells {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let dxm = (dx as f64) * res;
+                    if dxm * dxm + dym * dym <= inf_r_sq {
+                        offsets.push((dx, dy));
+                    }
+                }
+            }
+            let sx_i = sx as i32;
+            let sy_i = sy as i32;
+            for idx in fallback_obs {
+                let cy = (idx / sx) as i32;
+                let cx = (idx % sx) as i32;
+                for &(dx, dy) in &offsets {
+                    let (nx, ny) = (cx + dx, cy + dy);
+                    if nx < 0 || nx >= sx_i || ny < 0 || ny >= sy_i {
+                        continue;
+                    }
+                    let nidx = (ny as usize) * sx + (nx as usize);
+                    if best[nidx].is_none() {
+                        grid_data[nidx] = 100.0;
+                        observed[nidx] = 1;
+                    }
+                }
+            }
+        }
+        let mut free_cells = 0usize;
+        let mut occupied_cells = 0usize;
+        let mut unknown_cells = 0usize;
+        for idx in 0..plane {
+            if observed[idx] == 0 {
+                unknown_cells += 1;
+            } else if !grid_data[idx].is_finite() || grid_data[idx] >= 80.0 {
+                occupied_cells += 1;
+            } else {
+                free_cells += 1;
+            }
+        }
+        let rows = summary.meta.rows as usize;
+        let cols = summary.meta.cols as usize;
+        let grid = SafetyGrid2D {
+            rows,
+            cols,
             resolution: summary.meta.resolution,
             origin_x: summary.meta.origin_x,
             origin_y: summary.meta.origin_y,
             data: grid_data,
         };
-        let (free_cells, occupied_cells, unknown_cells) = if let Some((tr, sup)) = terrain {
-            grid.apply_terrain_surface(Some(&mut observed), tr, sup);
-            grid.inflate_hard_obstacles(&mut observed, 80.0, self.inflation_radius_m as f64);
-            let mut free = 0usize;
-            let mut occ = 0usize;
-            let mut unk = 0usize;
-            for (&v, &obs) in grid.data.iter().zip(&observed) {
-                if obs == 0 {
-                    unk += 1;
-                } else if !v.is_finite() || v >= 80.0 {
-                    occ += 1;
-                } else {
-                    free += 1;
-                }
-            }
-            (free, occ, unk)
-        } else {
-            (summary.free_cells, summary.occupied_cells, summary.unknown_cells)
+        let traversability = SafetyGrid2D {
+            rows,
+            cols,
+            resolution: summary.meta.resolution,
+            origin_x: summary.meta.origin_x,
+            origin_y: summary.meta.origin_y,
+            data: trav_data,
         };
         // Advance monotonically per accepted frame so static saturated scans do not freeze
         // generation and deadlock explore SegmentReplanBarrier.
         self.frame_generation = self.frame_generation.max(self.occ.generation()) + 1;
-        let surfaces = self.extract_multi_level_surfaces();
         Ok(ExplorationSnapshotOut {
             grid,
             observed,
+            traversability,
             surfaces,
             generation: self.frame_generation,
             stamp_ns: stamp_ns.max(1),
@@ -1747,122 +961,11 @@ pub fn encode_trinary_exploration(grid: &SafetyGrid2D, observed: &[u8]) -> Vec<u
 mod tests {
     use super::*;
 
-    // Shifted-origin SafetyGrid2D merge and u8 projection must preserve world coordinates.
-    #[test]
-    fn shifted_grid_merge_and_project() {
-        let mut dst = SafetyGrid2D::new(4, 4, 0.5, 0.0, 0.0, 0.0);
-        let mut src = SafetyGrid2D::new(4, 4, 0.5, 0.5, 0.5, 0.0);
-        // World point (1.25, 1.25) -> src cell (1, 1), dst cell (2, 2).
-        let si = src.index(1, 1);
-        src.data[si] = 75.0;
-        assert!(dst.merge_max(&src));
-        assert!((dst.data[dst.index(2, 2)] - 75.0).abs() < 1e-6);
-        assert!((dst.data[dst.index(1, 1)] - 0.0).abs() < 1e-6);
-
-        let (costs, overlap) = src.project_u8(&dst, 100);
-        assert!(overlap);
-        assert_eq!(costs[dst.index(2, 2)], 75);
-        assert_eq!(costs[dst.index(0, 0)], 100);
-    }
-
-    // TransformBuffer must LERP translation and shortest-arc SLERP rotation across antipodal quats.
-    #[test]
-    fn transform_buffer_slerp_interpolates_midpoint() {
-        let mut buf = TransformBuffer::new(2.0);
-        let tf0 = RigidTransform {
-            tx: 0.0,
-            ty: 0.0,
-            tz: 0.4,
-            qx: 0.0,
-            qy: 0.0,
-            qz: 0.0,
-            qw: 1.0,
-            stamp_s: 1.0,
-        };
-        // Yaw = pi/2 with negated (antipodal) quaternion sign.
-        let half = std::f64::consts::FRAC_PI_4;
-        let tf1 = RigidTransform {
-            tx: 2.0,
-            ty: 0.0,
-            tz: 0.6,
-            qx: 0.0,
-            qy: 0.0,
-            qz: -half.sin(),
-            qw: -half.cos(),
-            stamp_s: 1.1,
-        };
-        buf.push(1.0, tf0);
-        buf.push(1.1, tf1);
-        let (mid, gap) = buf.sample(1.05, 0.35).expect("midpoint sample");
-        assert!(gap <= 0.051);
-        assert!((mid.tx - 1.0).abs() < 1e-6);
-        assert!((mid.tz - 0.5).abs() < 1e-6);
-        assert!((mid.to_pose6d().yaw - std::f64::consts::FRAC_PI_4).abs() < 1e-5);
-    }
-
-    // REP-103 uphill nose-up tilt yields negative Euler pitch but positive nose_up_pitch.
-    #[test]
-    fn nose_up_pitch_sign_matches_body_forward_z() {
-        let slope_rad = 0.5_f64.atan();
-        // Right-handed rotation about +Y by -slope_rad tilts body +X upward (+Z).
-        let half = -0.5 * slope_rad;
-        let tf = RigidTransform {
-            tx: 0.0,
-            ty: 0.0,
-            tz: 0.5,
-            qx: 0.0,
-            qy: half.sin(),
-            qz: 0.0,
-            qw: half.cos(),
-            stamp_s: 1.0,
-        };
-        assert!(tf.rotate([1.0, 0.0, 0.0])[2] > 0.44);
-        assert!((tf.to_pose6d().pitch + slope_rad).abs() < 1e-9);
-        assert!((tf.nose_up_pitch() - slope_rad).abs() < 1e-9);
-    }
-
-    // Short-horizon extrapolation predicts turn yaw lead and caps duplicate pushes.
-    #[test]
-    fn transform_buffer_extrapolates_turn_and_caps() {
-        let mut buf = TransformBuffer::new(2.0);
-        let mk = |t: f64, yaw: f64| RigidTransform {
-            tx: t,
-            ty: 0.0,
-            tz: 0.4,
-            qx: 0.0,
-            qy: 0.0,
-            qz: (0.5 * yaw).sin(),
-            qw: (0.5 * yaw).cos(),
-            stamp_s: t,
-        };
-        buf.push(1.00, mk(1.00, 0.0));
-        buf.push(1.05, mk(1.05, 0.06)); // 1.2 rad/s yaw rate
-        let (ext, gap) = buf.sample(1.15, 0.35).expect("extrapolated");
-        assert!((gap - 0.10).abs() < 1e-9);
-        assert!((ext.tx - 1.15).abs() < 1e-6);
-        assert!((ext.to_pose6d().yaw - 0.18).abs() < 1e-4);
-
-        // Frozen duplicate timestamps must not grow the buffer unboundedly.
-        for _ in 0..600 {
-            buf.push(1.05, mk(1.05, 0.06));
-        }
-        assert!(buf.entries.len() <= 512);
-    }
-
-    // Terrain fusion clears false flat-slice walls on a 20 deg uphill ramp while blocking
-    // walls, steep drops, and low overhangs above the ramp.
+    // Unified 3D pipeline keeps a smooth 20 deg uphill ramp free while blocking a vertical
+    // boulder on the ramp and a steep negative cliff drop.
     #[test]
     fn terrain_ramp_cliff() {
-        let pose = Pose6D {
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
-            roll: 0.0,
-            pitch: 0.0,
-            yaw: 0.0,
-        };
         let mut xyz = Vec::new();
-        let mut xyzi = Vec::new();
         // Smooth 20-deg uphill ramp (tan(20 deg) ~= 0.364) for x in [-2.0, 2.6], y in [-2.0, 2.0],
         // with a steep negative cliff/ditch drop to z = -0.6 m at ix <= -8 (x <= -1.4), y in [-0.6, 0.8].
         for ix in -10..=12 {
@@ -1875,7 +978,6 @@ mod tests {
                     x.max(0.0) * 0.364
                 };
                 xyz.extend_from_slice(&[x, y, z]);
-                xyzi.extend_from_slice(&[x, y, z, 0.0]);
             }
         }
         // Real vertical boulder/wall at cell center (1.7, 1.3) rising +0.6 m above the ramp.
@@ -1883,45 +985,38 @@ mod tests {
         for iz in 1..=6 {
             let z = wall_base + iz as f32 * 0.1;
             xyz.extend_from_slice(&[1.7, 1.3, z]);
-            xyzi.extend_from_slice(&[1.7, 1.3, z, iz as f32 * 0.1]);
         }
 
-        let mut risk = build_height_risk_grid(&xyzi, pose, 3.0, 0.2, 0.14, 0.25);
-        let (surf, support) =
-            build_surface_risk_mask(&xyzi, pose, 3.0, 0.2, -1.5, 1.8, 0.14, 0.25, 20.0, 35.0, 0.78);
-        let _ = risk.merge_max(&surf);
-
         let mut rolling = RollingExplorationMap::new(30, 24, 0.2, 8.0, 0.10, 1.80, 0.25).unwrap();
-        let flat_snap = rolling.update(&xyz, [0.0, 0.0, 0.5], 0.0, 1_000_000_000).unwrap();
-        let flat_trinary = encode_trinary_exploration(&flat_snap.grid, &flat_snap.observed);
-        let ramp_cell = flat_snap.grid.world_to_cell(1.7, 0.1).unwrap();
-        let ramp_idx = flat_snap.grid.index(ramp_cell.0, ramp_cell.1);
-        assert_eq!(
-            flat_trinary[ramp_idx], 100,
-            "baseline flat slice falsely marks 20-deg uphill ramp as occupied"
-        );
-
-        let fused_snap = rolling
-            .update_with_terrain(&xyz, [0.0, 0.0, 0.5], 0.0, 2_000_000_000, Some((&risk, &support)))
+        let snap = rolling
+            .update(&xyz, [0.0, 0.0, 0.5], 0.0, 1_000_000_000)
             .unwrap();
-        let fused_trinary = encode_trinary_exploration(&fused_snap.grid, &fused_snap.observed);
-        let ramp_cell2 = fused_snap.grid.world_to_cell(1.7, 0.1).unwrap();
+        let trinary = encode_trinary_exploration(&snap.grid, &snap.observed);
+        let ramp_cell = snap.grid.world_to_cell(1.7, 0.1).unwrap();
+        let ramp_idx = snap.grid.index(ramp_cell.0, ramp_cell.1);
         assert_eq!(
-            fused_trinary[fused_snap.grid.index(ramp_cell2.0, ramp_cell2.1)],
-            0,
-            "walkable 20-deg uphill ramp must stay free after terrain fusion"
+            trinary[ramp_idx], 0,
+            "walkable 20-deg uphill ramp must stay free in unified 3D pipeline"
         );
-        let wall_cell = fused_snap.grid.world_to_cell(1.7, 1.3).unwrap();
-        assert_eq!(
-            fused_trinary[fused_snap.grid.index(wall_cell.0, wall_cell.1)],
-            100,
-            "real obstacle on ramp must remain occupied"
+        assert!(
+            snap.traversability.data[ramp_idx] <= 68.0,
+            "walkable 20-deg uphill ramp traversability must stay passable, got {}",
+            snap.traversability.data[ramp_idx]
         );
-        let cliff_cell = fused_snap.grid.world_to_cell(-1.5, 0.1).unwrap();
+        let wall_cell = snap.grid.world_to_cell(1.7, 1.3).unwrap();
+        let wall_idx = snap.grid.index(wall_cell.0, wall_cell.1);
+        assert_eq!(trinary[wall_idx], 100, "real obstacle on ramp must remain occupied");
+        assert_eq!(snap.traversability.data[wall_idx], 100.0);
+        let cliff_cell = snap.grid.world_to_cell(-1.5, 0.1).unwrap();
         assert_eq!(
-            fused_trinary[fused_snap.grid.index(cliff_cell.0, cliff_cell.1)],
+            trinary[snap.grid.index(cliff_cell.0, cliff_cell.1)],
             100,
             "steep negative cliff drop must be marked occupied"
+        );
+        let lip_cell = snap.grid.world_to_cell(-1.3, 0.1).unwrap();
+        assert!(
+            snap.traversability.data[snap.grid.index(lip_cell.0, lip_cell.1)] >= 95.0,
+            "negative cliff lip must be blocked in traversability"
         );
     }
 
@@ -1929,15 +1024,7 @@ mod tests {
     // while a 40 deg cliff ramp and a 30 cm vertical curb are still blocked at 100.
     #[test]
     fn terrain_fusion_stairs_passable() {
-        let pose = Pose6D {
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
-            roll: 0.0,
-            pitch: 0.0,
-            yaw: 0.0,
-        };
-        let mut xyzi = Vec::new();
+        let mut xyz = Vec::new();
         for ix in -10..=12 {
             let x = (ix as f32 + 0.5) * 0.2;
             for iy in -10..=9 {
@@ -1954,29 +1041,31 @@ mod tests {
                 } else {
                     0.0
                 };
-                xyzi.extend_from_slice(&[x, y, z, 0.0]);
+                xyz.extend_from_slice(&[x, y, z]);
             }
         }
-        let (surf, support) =
-            build_surface_risk_mask(&xyzi, pose, 3.0, 0.2, -1.5, 2.5, 0.14, 0.25, 20.0, 35.0, 0.78);
+        let mut rolling = RollingExplorationMap::new(30, 32, 0.2, 8.0, 0.10, 2.50, 0.0).unwrap();
+        let snap = rolling
+            .update(&xyz, [0.0, 0.0, 1.8], 0.0, 1_000_000_000)
+            .unwrap();
 
-        // Mid-staircase cell must keep ground support and risk <= navd resume limit (68).
-        let stair_c = surf.world_to_cell(1.1, 0.1).unwrap();
-        let stair_i = surf.index(stair_c.0, stair_c.1);
-        assert_eq!(support[stair_i], 1, "stair tread should keep continuous ground support");
+        // Mid-staircase cell must keep observed ground support and risk <= navd resume limit (68).
+        let stair_c = snap.traversability.world_to_cell(1.1, 0.1).unwrap();
+        let stair_i = snap.traversability.index(stair_c.0, stair_c.1);
+        assert_eq!(snap.observed[stair_i], 1, "stair tread should keep observed ground support");
         assert!(
-            surf.data[stair_i] <= 68.0,
+            snap.traversability.data[stair_i] <= 68.0,
             "16x28cm stair should remain passable (<=68), got {}",
-            surf.data[stair_i]
+            snap.traversability.data[stair_i]
         );
 
         // 40 deg ramp must be blocked as 100.
-        let steep_c = surf.world_to_cell(1.1, 1.7).unwrap();
-        assert_eq!(surf.data[surf.index(steep_c.0, steep_c.1)], 100.0);
+        let steep_c = snap.traversability.world_to_cell(1.1, 1.7).unwrap();
+        assert_eq!(snap.traversability.data[snap.traversability.index(steep_c.0, steep_c.1)], 100.0);
 
         // 30 cm vertical curb must be blocked as 100.
-        let curb_c = surf.world_to_cell(-1.3, 0.1).unwrap();
-        assert_eq!(surf.data[surf.index(curb_c.0, curb_c.1)], 100.0);
+        let curb_c = snap.traversability.world_to_cell(-1.3, 0.1).unwrap();
+        assert_eq!(snap.traversability.data[snap.traversability.index(curb_c.0, curb_c.1)], 100.0);
     }
 
     // Two stacked floors (z=0.0 and z=2.2 m) sharing the same XY columns extract independent
@@ -2077,7 +1166,9 @@ mod tests {
                 xyz.extend_from_slice(&[x, y, z]);
             }
         }
-        let snap = rolling.update(&xyz, [0.0, 0.0, 1.2], 0.0, 1_000_000_000).unwrap();
+        let snap = rolling
+            .update(&xyz, [0.0, 0.0, 1.2], 0.0, 1_000_000_000)
+            .unwrap();
         let ramp_c = snap.grid.world_to_cell(1.1, 0.1).unwrap();
         let ramp = snap
             .surfaces
@@ -2182,7 +1273,9 @@ mod tests {
                 xyz.extend_from_slice(&[x, y, 0.90]);
             }
         }
-        let snap1 = rolling.update(&xyz, [-0.3, 0.1, 1.26], 0.9, 1_000_000_000).unwrap();
+        let snap1 = rolling
+            .update(&xyz, [-0.3, 0.1, 1.26], 0.9, 1_000_000_000)
+            .unwrap();
         for gx in [0.5_f64, 0.7_f64] {
             let gc = snap1.grid.world_to_cell(gx, 0.1).unwrap();
             let node = snap1
@@ -2217,7 +1310,9 @@ mod tests {
                 }
             }
         }
-        let snap2 = r2.update(&xyz2, [0.1, 0.1, 2.25], 1.8, 1_000_000_000).unwrap();
+        let snap2 = r2
+            .update(&xyz2, [0.1, 0.1, 2.25], 1.8, 1_000_000_000)
+            .unwrap();
         let step_c = snap2.grid.world_to_cell(0.5, 0.1).unwrap();
         let top_c = snap2.grid.world_to_cell(0.7, 0.1).unwrap();
         let step_n = snap2
@@ -2463,5 +1558,105 @@ mod tests {
                 lip.flags
             );
         }
+    }
+
+    // Flat outdoor ground at r = 5.5 m with z_sensor = 0.45 m is admitted via multi-hop BFS
+    // across grazing-ray sheets, while an overhead ceiling slab stays strictly rejected.
+    #[test]
+    fn outdoor_ground_far_bfs() {
+        let mut rolling = RollingExplorationMap::new(64, 32, 0.2, 12.0, 0.10, 1.80, 0.25).unwrap();
+        let mut xyz = Vec::new();
+        for ix in -30i32..=30 {
+            let x = (ix as f32 + 0.5) * 0.2;
+            for iy in -10i32..=10 {
+                let y = (iy as f32 + 0.5) * 0.2;
+                xyz.extend_from_slice(&[x, y, 0.0]);
+            }
+        }
+        // Overhead ceiling directly above the sensor (has free_below = true and is disconnected).
+        for ix in -5i32..=5 {
+            let x = (ix as f32 + 0.5) * 0.2;
+            for iy in -5i32..=5 {
+                let y = (iy as f32 + 0.5) * 0.2;
+                xyz.extend_from_slice(&[x, y, 2.4]);
+            }
+        }
+        let snap = rolling
+            .update(&xyz, [0.0, 0.0, 0.45], 0.0, 1_000_000_000)
+            .unwrap();
+
+        let far_c = snap.grid.world_to_cell(5.5, 0.1).unwrap();
+        let far_node = snap
+            .surfaces
+            .iter()
+            .find(|n| n.row == far_c.0 as i32 && n.col == far_c.1 as i32);
+        assert!(
+            far_node.is_some(),
+            "flat outdoor ground at r=5.5 m must be admitted via multi-hop BFS"
+        );
+        let far_node = far_node.unwrap();
+        assert!((far_node.z_m - 0.0).abs() < 0.25);
+        assert!(
+            far_node.terrain_cost <= 68,
+            "far flat outdoor ground must stay passable, got cost={}",
+            far_node.terrain_cost
+        );
+
+        let ceil_c = snap.grid.world_to_cell(0.1, 0.1).unwrap();
+        let ceil_node = snap
+            .surfaces
+            .iter()
+            .find(|n| n.row == ceil_c.0 as i32 && n.col == ceil_c.1 as i32 && n.z_m > 1.8);
+        assert!(
+            ceil_node.is_none(),
+            "overhead ceiling must stay strictly rejected: {ceil_node:?}"
+        );
+    }
+
+    // 0.30 m curb/post at lz + 1 inflates adjacent floor in 3D, and 2D-fallback walls inflate
+    // adjacent 2D-fallback free cells without overwriting valid elevated 3D surfaces.
+    #[test]
+    fn curb_and_2d_wall_inflate() {
+        let mut rolling = RollingExplorationMap::new(32, 32, 0.2, 8.0, 0.10, 1.80, 0.25).unwrap();
+        let mut xyz = Vec::new();
+        for ix in -6i32..=6 {
+            let x = (ix as f32 + 0.5) * 0.2;
+            for iy in -6i32..=6 {
+                let y = (iy as f32 + 0.5) * 0.2;
+                xyz.extend_from_slice(&[x, y, 0.0]);
+            }
+        }
+        // Single-column 0.30 m post occupying lz + 1 only (no voxel at lz + 2).
+        xyz.extend_from_slice(&[0.7, 0.1, 0.30]);
+        // Freestanding wall beyond the ground sheet at x = -2.1 m so x = -1.9 m is 2D-fallback free.
+        for iy in -2i32..=2 {
+            let y = (iy as f32 + 0.5) * 0.2;
+            xyz.extend_from_slice(&[-2.1, y, 0.50]);
+            xyz.extend_from_slice(&[-2.1, y, 0.70]);
+        }
+        let snap = rolling
+            .update(&xyz, [0.0, 0.0, 0.55], 0.0, 1_000_000_000)
+            .unwrap();
+
+        let adj_post = snap.grid.world_to_cell(0.5, 0.1).unwrap();
+        let post_surf = snap
+            .surfaces
+            .iter()
+            .find(|n| n.row == adj_post.0 as i32 && n.col == adj_post.1 as i32)
+            .expect("floor surface adjacent to 0.30 m post");
+        assert!(
+            post_surf.terrain_cost >= 80,
+            "0.30 m post at lz+1 must inflate adjacent floor, got cost={}",
+            post_surf.terrain_cost
+        );
+
+        let fb_c = snap.grid.world_to_cell(-1.9, 0.1).unwrap();
+        let fb_idx = snap.grid.index(fb_c.0, fb_c.1);
+        assert_eq!(snap.observed[fb_idx], 1);
+        assert!(
+            snap.grid.data[fb_idx] >= 80.0,
+            "2D-fallback wall must circularly inflate adjacent 2D-fallback cell, got {}",
+            snap.grid.data[fb_idx]
+        );
     }
 }

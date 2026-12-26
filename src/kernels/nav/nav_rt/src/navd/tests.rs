@@ -744,7 +744,7 @@ fn software_handoff_respects_motion_and_takeover() {
 fn octo_defaults_align_with_global_settings() {
     let cfg = NavdConfig::default();
     assert_eq!(cfg.octo_options.max_step_height, 0.25);
-    assert_eq!(cfg.octo_options.floor_change_penalty, 4.0);
+    assert_eq!(cfg.octo_options.floor_change_penalty, 1.5);
 }
 
 // Verifies AsyncObstacleScene ingests clouds off-thread and drops stale snapshots on clear().
@@ -905,7 +905,7 @@ fn pure_yaw_and_blockage_predictions() {
         min_z: 0.0,
         max_z: 1.0,
     };
-    fsm.record_blockage(&tid, Some([0.05, 1.05, 0.45]), Some(0.35), 1, pos, 0.30, 0.15);
+    fsm.record_blockage_at(&tid, Some([0.05, 1.05, 0.45]), Some(0.35), 1, pos, 0.30, 0.15, 10.05);
     assert!(fsm.has_blockages());
 
     // Static-only view sees empty space, while predicted view keeps the blockage intact.
@@ -1162,6 +1162,8 @@ fn loc_gate_tiers_degraded_reasons() {
         (false, "localization_not_tracking", true)
     );
 
+    // Brief DEGRADED within TRANSIENT_DEGRADED_GRACE_S stays operable after prior TRACKING,
+    // and fails closed once sustained past the grace window.
     gate.on_health_json(
         r#"{"state":"DEGRADED","reason":"translation_jump_rejected","mode":"localization","map_loaded":true,"source_epoch":1,"map_frame_jump_sequence":1}"#,
         11.5,
@@ -1178,6 +1180,26 @@ fn loc_gate_tiers_degraded_reasons() {
             true,
             None,
             11.6,
+            2.0,
+        ),
+        (true, "ready", true)
+    );
+    gate.on_health_json(
+        r#"{"state":"DEGRADED","reason":"translation_jump_rejected","mode":"localization","map_loaded":true,"source_epoch":1,"map_frame_jump_sequence":1}"#,
+        21.5,
+    );
+    assert_eq!(
+        gate.evaluate(
+            enums::NavigationControlMode::AUTONOMY,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            None,
+            21.6,
             2.0,
         ),
         (false, "localization_unhealthy", true)
@@ -2033,28 +2055,18 @@ fn blocked_forward_allows_inplace_turn() {
 }
 
 #[test]
-fn tracker_projects_cursor_forward() {
-    let cfg = NavdConfig::default();
-    let mut tracker = PathTracker::default();
-    tracker.set_path(
-        vec![
-            [3.0, 4.0, 0.45],
-            [24.5, 17.5, 0.45],
-            [38.3, 17.5, 0.45],
-            [56.0, 32.0, 0.45],
-        ],
-        0.25,
-        0.75,
-    );
-    assert_eq!(tracker.cursor, 0);
-    match tracker.step([34.69, 17.94, 0.45], 0.0, &cfg, None) {
-        TrackOutcome::Follow { twist, .. } => {
-            assert!(tracker.cursor >= 2, "cursor stayed stale: {}", tracker.cursor);
-            assert!(twist.vx > 0.3, "expected forward vx, got {:?}", twist);
-            assert!(!tracker.aligning_heading, "unexpected backward turn alignment");
-        }
-        TrackOutcome::Reached => panic!("expected Follow, got Reached"),
-    }
+fn active_route_flat_xyz_and_clear() {
+    let mut route = ActiveRoute::default();
+    assert!(!route.has_path());
+    route.set_path(vec![[1.0, 2.0, 0.5], [3.0, 4.0, 0.5]]);
+    assert!(route.has_path());
+    assert_eq!(route.waypoints_flat_xyz(), vec![1.0, 2.0, 0.5, 3.0, 4.0, 0.5]);
+    route.aligning_heading = true;
+    route.last_heading_error_rad = 0.7;
+    route.clear();
+    assert!(!route.has_path());
+    assert!(!route.aligning_heading);
+    assert_eq!(route.last_heading_error_rad, 0.0);
 }
 
 // Verifies confirmed moving clusters clear earlier open-sky static ghost voxels while
@@ -2654,7 +2666,8 @@ fn classify_fail_keeps_unobs_layers() {
         );
         assert!(!ok, "test setup: void-with-wall scene must fail classification (bfs_reached == 0)");
 
-        // Wall stays a real full-body obstacle, footing is Unobserved, and SCAN brakes forward drive.
+        // Wall stays a real full-body obstacle, footing at origin is Unobserved, and SCAN brakes
+        // both approaching the wall and crossing the confirmed known_free drop-off void.
         assert!(
             v.full_body_occupancy_3d([1.05, 0.0, 0.45], 0.0, 0.0, 0.0) > 0,
             "wall must remain occupied in full_body_occupancy_3d"
@@ -2665,7 +2678,7 @@ fn classify_fail_keeps_unobs_layers() {
         ));
         assert!(
             v.braking_occupancy_pitched(
-                robot_pos,
+                [0.65, 0.0, 0.45],
                 0.0,
                 0.0,
                 cfg.octo_options.support_height_m,
@@ -2676,7 +2689,94 @@ fn classify_fail_keeps_unobs_layers() {
                 1.5,
                 1.5,
             ) > 0,
-            "SCAN full-body braking must block forward motion over zero-support void"
+            "SCAN full-body braking must still block wall approach when support is empty"
+        );
+        assert!(
+            v.braking_occupancy_pitched(
+                [1.80, 0.0, 0.45],
+                0.0,
+                0.0,
+                cfg.octo_options.support_height_m,
+                0.40,
+                0.0,
+                0.0,
+                0.20,
+                1.5,
+                1.5,
+            ) > 0,
+            "SCAN full-body braking must block confirmed known_free sub-ground void"
         );
     });
+}
+
+// Explicit lower_body_half_* must not inflate to turn_half_extents_m, upper_half_width_m must
+// respect vehicle_width_m instead of twin-cylinder radius bloat, and upper_clearance_above_m
+// must preserve Go2's 0.24 m envelope while keeping fallback formulas unchanged when unset.
+#[test]
+fn body_profile_explicit_bounds() {
+    // Go2 physical envelope (length=0.76, width=0.31, hard_margin=0.05 -> turn=[0.43, 0.205]).
+    let mut go2 = NavdConfig::default();
+    go2.vehicle_width_m = 0.31;
+    go2.collision_hard_margin_m = 0.05;
+    go2.turn_half_extents_m = Some([0.43, 0.205]);
+    go2.collision_cylinder_radius_m = 0.25;
+    go2.collision_cylinder_offset_m = 0.19;
+    go2.collision_clearance_below_m = 0.10;
+    go2.collision_clearance_above_m = 0.24;
+    go2.octo_options.support_height_m = 0.35;
+    go2.lower_body_half_length_m = 0.38;
+    go2.lower_body_half_width_m = 0.17;
+    go2.wheelbase_half_length_m = 0.22;
+    go2.track_half_width_m = 0.14;
+    go2.max_step_height_m = 0.23;
+    go2.max_climb_pitch_rad = 0.72;
+    let bp_g = go2.body_profile_3d();
+    assert!((bp_g.lower_half_length_m - 0.38).abs() < 1e-9);
+    assert!((bp_g.lower_half_width_m - 0.17).abs() < 1e-9);
+    assert!((bp_g.wheelbase_half_m - 0.22).abs() < 1e-9);
+    assert!((bp_g.track_half_m - 0.14).abs() < 1e-9);
+    assert!((bp_g.upper_half_width_m - 0.195).abs() < 1e-9);
+    assert!((bp_g.upper_clearance_above_m - 0.24).abs() < 1e-9);
+    assert!((bp_g.max_step_height_m - 0.23).abs() < 1e-9);
+    assert!((bp_g.max_climb_pitch_rad - 0.72).abs() < 1e-9);
+    assert_eq!(go2.mppi_config(0.25, None).rect_half_extents, Some([0.38, 0.17]));
+
+    // Thunder V4 physical envelope (length=1.0, width=0.60, hard_margin=0.05 -> turn=[0.55, 0.35]).
+    let mut th = NavdConfig::default();
+    th.vehicle_width_m = 0.60;
+    th.collision_hard_margin_m = 0.05;
+    th.turn_half_extents_m = Some([0.55, 0.35]);
+    th.collision_cylinder_radius_m = 0.31;
+    th.collision_cylinder_offset_m = 0.17;
+    th.collision_clearance_below_m = 0.05;
+    th.collision_clearance_above_m = 0.35;
+    th.octo_options.support_height_m = 0.39;
+    th.lower_body_half_length_m = 0.50;
+    th.lower_body_half_width_m = 0.31;
+    th.wheelbase_half_length_m = 0.35;
+    th.track_half_width_m = 0.23;
+    th.max_step_height_m = 0.25;
+    th.max_climb_pitch_rad = 0.65;
+    let bp_t = th.body_profile_3d();
+    assert!((bp_t.lower_half_length_m - 0.50).abs() < 1e-9);
+    assert!((bp_t.lower_half_width_m - 0.31).abs() < 1e-9);
+    assert!((bp_t.wheelbase_half_m - 0.35).abs() < 1e-9);
+    assert!((bp_t.track_half_m - 0.23).abs() < 1e-9);
+    assert!((bp_t.upper_half_width_m - 0.34).abs() < 1e-9);
+    assert!((bp_t.upper_clearance_above_m - 0.35).abs() < 1e-9);
+    assert!((bp_t.max_step_height_m - 0.25).abs() < 1e-9);
+    assert!((bp_t.max_climb_pitch_rad - 0.65).abs() < 1e-9);
+    assert_eq!(th.mppi_config(0.25, None).rect_half_extents, Some([0.50, 0.31]));
+
+    // Unset lower_body_half_* preserves legacy turn_half_extents_m fallback unchanged.
+    let mut fb = NavdConfig::default();
+    fb.vehicle_width_m = 0.31;
+    fb.collision_hard_margin_m = 0.05;
+    fb.turn_half_extents_m = Some([0.43, 0.205]);
+    fb.collision_cylinder_radius_m = 0.25;
+    fb.collision_cylinder_offset_m = 0.19;
+    let bp_f = fb.body_profile_3d();
+    assert!((bp_f.lower_half_length_m - 0.44).abs() < 1e-9);
+    assert!((bp_f.lower_half_width_m - 0.25).abs() < 1e-9);
+    assert!((bp_f.upper_half_width_m - 0.25).abs() < 1e-9);
 }

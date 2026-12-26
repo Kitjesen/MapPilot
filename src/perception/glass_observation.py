@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -78,6 +79,7 @@ class GlassInstance2D:
     mask_w: int = 0
     mask_h: int = 0
     mask_rle: tuple[int, ...] = ()
+    plane_3d: dict[str, Any] | None = None
 
     def to_wire(self) -> dict[str, Any]:
         entry: dict[str, Any] = {
@@ -90,6 +92,8 @@ class GlassInstance2D:
             entry["mask_w"] = self.mask_w
             entry["mask_h"] = self.mask_h
             entry["mask_rle"] = list(self.mask_rle)
+        if self.plane_3d is not None:
+            entry["plane_3d"] = dict(self.plane_3d)
         return entry
 
 
@@ -201,6 +205,8 @@ def build_glass_payload(
 class GlassObservationPublisher:
     """Optional lazy Zenoh publisher for real 2D glass observations."""
 
+    _RETRY_BACKOFF_S = 5.0
+
     def __init__(self, *, enabled: bool | None = None, domain_id: int | None = None) -> None:
         if enabled is None:
             raw = os.getenv("LINGTU_GLASS_OBSERVATION_ZENOH", "1").strip().lower()
@@ -209,25 +215,54 @@ class GlassObservationPublisher:
         self._domain_id = domain_id
         self._publisher: Any | None = None
         self._unavailable = False
+        self._retry_after_s = 0.0
+        self._warned_unavailable = False
+        self._published_count = 0
+        self._failed_count = 0
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    @property
+    def ready(self) -> bool:
+        return self._enabled and not self._unavailable
+
+    @property
+    def published_count(self) -> int:
+        return self._published_count
+
+    @property
+    def failed_count(self) -> int:
+        return self._failed_count
 
     def publish(self, payload: dict[str, Any]) -> bool:
-        if not self._enabled or self._unavailable:
+        if not self._enabled:
             return False
         pub = self._ensure_publisher()
         if pub is None:
+            self._failed_count += 1
             return False
         stamp_s = float(payload.get("stamp_s", 0.0) or 0.0)
         source_ts_ns = int(stamp_s * 1e9) if math.isfinite(stamp_s) and stamp_s > 0.0 else 0
         try:
             pub.publish_json(payload, source_ts_ns=source_ts_ns)
+            self._published_count += 1
+            self._warned_unavailable = False
             return True
         except Exception as exc:
-            logger.debug("glass observation Zenoh publish skipped: %s", exc)
+            self._failed_count += 1
+            if not self._warned_unavailable:
+                self._warned_unavailable = True
+                logger.warning("glass observation Zenoh publish failed: %s", exc)
             return False
 
     def _ensure_publisher(self) -> Any | None:
         if self._publisher is not None:
             return self._publisher
+        now = time.monotonic()
+        if self._unavailable and now < self._retry_after_s:
+            return None
         try:
             from transport.zenoh_client import QosProfile, shared_session
 
@@ -243,10 +278,15 @@ class GlassObservationPublisher:
                 GLASS_OBSERVATION_TOPIC,
                 QosProfile.SENSOR_STREAM,
             )
+            self._unavailable = False
+            self._warned_unavailable = False
             return self._publisher
         except Exception as exc:
             self._unavailable = True
-            logger.debug("glass observation Zenoh transport unavailable: %s", exc)
+            self._retry_after_s = now + self._RETRY_BACKOFF_S
+            if not self._warned_unavailable:
+                self._warned_unavailable = True
+                logger.warning("glass observation Zenoh transport unavailable: %s", exc)
             return None
 
     def close(self) -> None:

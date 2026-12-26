@@ -74,6 +74,7 @@ class PerceptionStage:
     reason: str
     outcome: PerceptionOutcome | None = None
     glass_observations: tuple[Any, ...] = ()
+    glass_throttled: bool = False
 
 
 class PerceptionPipeline:
@@ -166,6 +167,16 @@ class PerceptionPipeline:
                     else frame.color.to_bgr().data
                 )
                 if _image_is_blurry(blur_input, threshold=self._settings.laplacian_threshold):
+                    glass_obs: tuple[Any, ...] = ()
+                    glass_throttled = False
+                    glass_only = getattr(self._source, "observe_glass_only", None)
+                    if callable(glass_only) and not bool(
+                        getattr(self._source, "_defer_glass_recon", False)
+                    ):
+                        try:
+                            glass_obs, glass_throttled = glass_only(frame)
+                        except Exception:
+                            glass_obs, glass_throttled = (), True
                     return PerceptionStage(
                         frame=frame,
                         robot_pose=robot_pose,
@@ -177,6 +188,8 @@ class PerceptionPipeline:
                         status="negative",
                         reason="blurry_image",
                         outcome=self._discard("dropped", "blurry_image", frame.timestamp),
+                        glass_observations=tuple(glass_obs or ()),
+                        glass_throttled=bool(glass_throttled),
                     )
             except (TypeError, ValueError):
                 return PerceptionStage(
@@ -236,6 +249,7 @@ class PerceptionPipeline:
 
         unprojected_people = tuple(getattr(batch, "unprojected_people", ()) or ())
         glass_observations = tuple(getattr(batch, "glass_observations", ()) or ())
+        glass_throttled = bool(getattr(batch, "glass_throttled", False))
         if batch.observed_count > 0 and not batch.detections and not unprojected_people:
             return PerceptionStage(
                 frame=frame,
@@ -249,6 +263,7 @@ class PerceptionPipeline:
                 reason="projection_empty",
                 outcome=self._discard("dropped", "projection_empty", frame.timestamp),
                 glass_observations=glass_observations,
+                glass_throttled=glass_throttled,
             )
 
         detections = tuple(batch.detections)
@@ -275,6 +290,7 @@ class PerceptionPipeline:
             status=status,
             reason=reason,
             glass_observations=glass_observations,
+            glass_throttled=glass_throttled,
         )
 
     def finalize_scene_graph(self, stage: PerceptionStage) -> PerceptionOutcome:

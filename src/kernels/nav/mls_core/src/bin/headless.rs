@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Instant, UNIX_EPOCH};
 
 use lingtu_mls_core::planner::LtMlsPlannerConfig;
 use lingtu_mls_core::session::{
@@ -315,7 +315,9 @@ struct BenchmarkOptions {
 }
 
 struct HeadlessRequest {
+    request_id: Option<String>,
     map_path: String,
+    no_go_path: Option<PathBuf>,
     plan: PlanRequest,
     benchmark: Option<BenchmarkOptions>,
 }
@@ -417,7 +419,6 @@ fn apply_options(opts: &mut LtMlsPlannerConfig, body: &BTreeMap<String, JsonVal>
     opts.body_collision = opt_bool_u8(body, "body_collision", opts.body_collision)?;
     opts.ground_support = opt_bool_u8(body, "ground_support", opts.ground_support)?;
     opts.direct_support_only = opt_bool_u8(body, "direct_support_only", opts.direct_support_only)?;
-    opts.support_depth_cells = opt_i32(body, "support_depth_cells", opts.support_depth_cells)?;
     opts.search_resolution_m = opt_f64(body, "search_resolution_m", opts.search_resolution_m)?;
     opts.surface_closing_radius_m = opt_f64(
         body,
@@ -430,43 +431,9 @@ fn apply_options(opts: &mut LtMlsPlannerConfig, body: &BTreeMap<String, JsonVal>
         "support_height_tolerance_m",
         opts.support_height_tolerance_m,
     )?;
-    opts.support_patch_radius_cells = opt_i32(
-        body,
-        "support_patch_radius_cells",
-        opts.support_patch_radius_cells,
-    )?;
-    opts.support_patch_min_samples = opt_i32(
-        body,
-        "support_patch_min_samples",
-        opts.support_patch_min_samples,
-    )?;
-    opts.enable_preblocked_costmap = opt_bool_u8(
-        body,
-        "enable_preblocked_costmap",
-        opts.enable_preblocked_costmap,
-    )?;
-    opts.preblocked_costmap_radius_cells = opt_i32(
-        body,
-        "preblocked_costmap_radius_cells",
-        opts.preblocked_costmap_radius_cells,
-    )?;
-    opts.preblocked_costmap_weight = opt_f64(
-        body,
-        "preblocked_costmap_weight",
-        opts.preblocked_costmap_weight,
-    )?;
-    opts.lowest_traversable_only = opt_bool_u8(
-        body,
-        "lowest_traversable_only",
-        opts.lowest_traversable_only,
-    )?;
     opts.floor_change_penalty = opt_f64(body, "floor_change_penalty", opts.floor_change_penalty)?;
     opts.max_step_height = opt_f64(body, "max_step_height", opts.max_step_height)?;
     opts.max_slope = opt_f64(body, "max_slope", opts.max_slope)?;
-    opts.same_floor_preference =
-        opt_bool_u8(body, "same_floor_preference", opts.same_floor_preference)?;
-    opts.same_floor_z_tolerance =
-        opt_f64(body, "same_floor_z_tolerance", opts.same_floor_z_tolerance)?;
     opts.obstacle_clearance_radius_cells = opt_i32(
         body,
         "obstacle_clearance_radius_cells",
@@ -506,7 +473,17 @@ fn parse_optional_yaw(obj: &BTreeMap<String, JsonVal>, key: &str) -> Result<(f64
 fn parse_request(input: &str) -> Result<HeadlessRequest, String> {
     let root = parse_json(input)?;
     let obj = req_object(&root, "request")?;
+    let request_id = match obj.get("id") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::String(s)) => Some(s.clone()),
+        Some(_) => return Err("invalid string field: id".to_string()),
+    };
     let map_path = req_str(obj, "map_path")?.to_string();
+    let no_go_path = match obj.get("no_go_path") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::String(s)) if !s.is_empty() => Some(PathBuf::from(s)),
+        Some(_) => return Err("invalid string field: no_go_path".to_string()),
+    };
     let start_pt = parse_point(obj, "start")?;
     let goal_pt = parse_point(obj, "goal")?;
     let (start_yaw, start_has_yaw) = parse_optional_yaw(obj, "start_yaw")?;
@@ -565,10 +542,22 @@ fn parse_request(input: &str) -> Result<HeadlessRequest, String> {
         return Err("map_path must not be empty".to_string());
     }
     Ok(HeadlessRequest {
+        request_id,
         map_path,
+        no_go_path,
         plan,
         benchmark,
     })
+}
+
+fn extract_request_id(input: &str) -> Option<String> {
+    let JsonVal::Object(map) = parse_json(input).ok()? else {
+        return None;
+    };
+    match map.get("id") {
+        Some(JsonVal::String(s)) => Some(s.clone()),
+        _ => None,
+    }
 }
 
 fn parse_no_go_json(text: &str) -> Result<Vec<LtMlsMetricRegion>, String> {
@@ -650,17 +639,38 @@ fn parse_no_go_json(text: &str) -> Result<Vec<LtMlsMetricRegion>, String> {
     Ok(regions)
 }
 
-fn load_no_go_regions(map_path: &Path) -> Result<Vec<LtMlsMetricRegion>, String> {
-    let no_go_path = match map_path.parent() {
+fn no_go_path_for_map(map_path: &Path) -> PathBuf {
+    match map_path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir.join("no_go.json"),
         _ => PathBuf::from("no_go.json"),
-    };
+    }
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, i64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
+    Some((meta.len(), mtime_ns))
+}
+
+fn load_no_go_from_path(no_go_path: &Path, required: bool) -> Result<Vec<LtMlsMetricRegion>, String> {
     if !no_go_path.exists() {
+        if required {
+            return Err("cannot read no_go.json".to_string());
+        }
         return Ok(Vec::new());
     }
     let text =
-        std::fs::read_to_string(&no_go_path).map_err(|_| "cannot read no_go.json".to_string())?;
+        std::fs::read_to_string(no_go_path).map_err(|_| "cannot read no_go.json".to_string())?;
     parse_no_go_json(&text)
+}
+
+fn load_no_go_regions(map_path: &Path) -> Result<Vec<LtMlsMetricRegion>, String> {
+    load_no_go_from_path(&no_go_path_for_map(map_path), false)
 }
 
 fn same_plan_result(a: &PlanResult, b: &PlanResult) -> bool {
@@ -770,13 +780,12 @@ fn write_constraints(out: &mut String, opts: &LtMlsPlannerConfig) {
     write_json_f64(out, opts.body_clearance_above_m);
     let _ = write!(
         out,
-        ",\"max_iterations\":{},\"snap_search_radius_cells\":{},\"body_collision\":{},\"ground_support\":{},\"direct_support_only\":{},\"support_depth_cells\":{},\"search_resolution_m\":",
+        ",\"max_iterations\":{},\"snap_search_radius_cells\":{},\"body_collision\":{},\"ground_support\":{},\"direct_support_only\":{},\"search_resolution_m\":",
         opts.max_iterations,
         opts.snap_search_radius_cells,
         b(opts.body_collision),
         b(opts.ground_support),
         b(opts.direct_support_only),
-        opts.support_depth_cells,
     );
     write_json_f64(out, opts.search_resolution_m);
     out.push_str(",\"surface_closing_radius_m\":");
@@ -785,31 +794,12 @@ fn write_constraints(out: &mut String, opts: &LtMlsPlannerConfig) {
     write_json_f64(out, opts.support_height_m);
     out.push_str(",\"support_height_tolerance_m\":");
     write_json_f64(out, opts.support_height_tolerance_m);
-    let _ = write!(
-        out,
-        ",\"support_patch_radius_cells\":{},\"support_patch_min_samples\":{},\"enable_preblocked_costmap\":{},\"preblocked_costmap_radius_cells\":{},\"preblocked_costmap_weight\":",
-        opts.support_patch_radius_cells,
-        opts.support_patch_min_samples,
-        b(opts.enable_preblocked_costmap),
-        opts.preblocked_costmap_radius_cells,
-    );
-    write_json_f64(out, opts.preblocked_costmap_weight);
-    let _ = write!(
-        out,
-        ",\"lowest_traversable_only\":{},\"floor_change_penalty\":",
-        b(opts.lowest_traversable_only),
-    );
+    out.push_str(",\"floor_change_penalty\":");
     write_json_f64(out, opts.floor_change_penalty);
     out.push_str(",\"max_step_height\":");
     write_json_f64(out, opts.max_step_height);
     out.push_str(",\"max_slope\":");
     write_json_f64(out, opts.max_slope);
-    let _ = write!(
-        out,
-        ",\"same_floor_preference\":{},\"same_floor_z_tolerance\":",
-        b(opts.same_floor_preference),
-    );
-    write_json_f64(out, opts.same_floor_z_tolerance);
     let _ = write!(
         out,
         ",\"obstacle_clearance_radius_cells\":{},\"obstacle_clearance_weight\":",
@@ -825,9 +815,19 @@ fn write_constraints(out: &mut String, opts: &LtMlsPlannerConfig) {
     out.push('}');
 }
 
-fn format_error(message: &str) -> String {
+fn write_id_prefix(out: &mut String, request_id: Option<&str>) {
+    out.push('{');
+    if let Some(id) = request_id {
+        out.push_str("\"id\":");
+        write_json_str(out, id);
+        out.push(',');
+    }
+}
+
+fn format_error(message: &str, request_id: Option<&str>) -> String {
     let mut out = String::with_capacity(512 + message.len());
-    out.push_str("{\"planner\":\"octoplanner3d\",\"protocol_version\":1,\"ok\":false,\"error\":");
+    write_id_prefix(&mut out, request_id);
+    out.push_str("\"planner\":\"octoplanner3d\",\"protocol_version\":1,\"ok\":false,\"error\":");
     write_json_str(&mut out, message);
     out.push_str(
         ",\"diagnostics\":{\"source\":\"octoplanner3d_headless\",\"ros2_required\":false,\"pcd_conversion\":false,\"octomap_file\":false,",
@@ -837,11 +837,16 @@ fn format_error(message: &str) -> String {
     out
 }
 
-fn format_success(result: &PlanResult, benchmark: Option<&BenchmarkResult>) -> String {
+fn format_success(
+    result: &PlanResult,
+    benchmark: Option<&BenchmarkResult>,
+    request_id: Option<&str>,
+) -> String {
     let mut out = String::with_capacity(1024 + result.path.len() * 48);
+    write_id_prefix(&mut out, request_id);
     let _ = write!(
         out,
-        "{{\"planner\":\"octoplanner3d\",\"protocol_version\":1,\"ok\":{},",
+        "\"planner\":\"octoplanner3d\",\"protocol_version\":1,\"ok\":{},",
         result.ok,
     );
     if !result.ok {
@@ -951,23 +956,124 @@ fn format_success(result: &PlanResult, benchmark: Option<&BenchmarkResult>) -> S
 
 fn execute(input: &str) -> Result<(String, bool), String> {
     let request = parse_request(input)?;
-    let no_go = load_no_go_regions(Path::new(&request.map_path))?;
+    let no_go = match request.no_go_path.as_deref() {
+        Some(path) => load_no_go_from_path(path, true)?,
+        None => load_no_go_regions(Path::new(&request.map_path))?,
+    };
+    let req_id = request.request_id.as_deref();
     if let Some(bench_opts) = request.benchmark.as_ref() {
         let (result, bench) = run_benchmark(&request, bench_opts, &no_go)?;
         let ok = result.ok;
-        Ok((format_success(&result, Some(&bench)), ok))
+        Ok((format_success(&result, Some(&bench), req_id), ok))
     } else {
         let result = run_plan_once(&request.map_path, &request.plan, &no_go, || false)
             .map_err(|e| e.0)?;
         let ok = result.ok;
-        Ok((format_success(&result, None), ok))
+        Ok((format_success(&result, None, req_id), ok))
+    }
+}
+
+struct BatchSession {
+    session: PlannerSession,
+    cached_no_go_path: Option<PathBuf>,
+    cached_no_go_stamp: Option<(u64, i64)>,
+    cached_no_go: Vec<LtMlsMetricRegion>,
+}
+
+impl BatchSession {
+    fn new() -> Self {
+        Self {
+            session: PlannerSession::new(None),
+            cached_no_go_path: None,
+            cached_no_go_stamp: None,
+            cached_no_go: Vec::new(),
+        }
+    }
+
+    fn resolve_no_go(&mut self, request: &HeadlessRequest) -> Result<&[LtMlsMetricRegion], String> {
+        let (path, required) = match request.no_go_path.as_ref() {
+            Some(p) => (p.clone(), true),
+            None => (no_go_path_for_map(Path::new(&request.map_path)), false),
+        };
+        let stamp = file_stamp(&path);
+        if self.cached_no_go_path.as_ref() != Some(&path) || self.cached_no_go_stamp != stamp {
+            self.cached_no_go = load_no_go_from_path(&path, required)?;
+            self.cached_no_go_path = Some(path);
+            self.cached_no_go_stamp = stamp;
+        }
+        Ok(&self.cached_no_go)
+    }
+
+    fn execute_line(&mut self, line: &str) -> String {
+        let request = match parse_request(line) {
+            Ok(req) => req,
+            Err(msg) => return format_error(&msg, extract_request_id(line).as_deref()),
+        };
+        let req_id = request.request_id.clone();
+        let res = (|| -> Result<String, String> {
+            let no_go = self.resolve_no_go(&request)?.to_vec();
+            if let Some(bench_opts) = request.benchmark.as_ref() {
+                let (result, bench) = run_benchmark(&request, bench_opts, &no_go)?;
+                Ok(format_success(&result, Some(&bench), req_id.as_deref()))
+            } else {
+                // Derive content_epoch from (size, mtime_ns) so in-place PCD overwrites invalidate cache.
+                let content_epoch = file_stamp(Path::new(&request.map_path))
+                    .map(|(size, mtime_ns)| {
+                        let mixed = size.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (mtime_ns as u64);
+                        ((mixed & (i64::MAX as u64)) as i64).max(1)
+                    })
+                    .unwrap_or(1);
+                let identity = MapIdentity::new(request.map_path.clone(), content_epoch, "map");
+                let result = self
+                    .session
+                    .run(&request.map_path, &identity, &request.plan, &no_go, || false)
+                    .map_err(|e| e.0)?;
+                Ok(format_success(&result, None, req_id.as_deref()))
+            }
+        })();
+        match res {
+            Ok(json) => json,
+            Err(msg) => format_error(&msg, req_id.as_deref()),
+        }
+    }
+
+    fn run_stream<R: BufRead, W: io::Write>(
+        &mut self,
+        reader: R,
+        mut writer: W,
+    ) -> io::Result<()> {
+        for line_res in reader.lines() {
+            let line = line_res?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let json = self.execute_line(&line);
+            writeln!(writer, "{json}")?;
+            writer.flush()?;
+        }
+        Ok(())
     }
 }
 
 fn main() -> ExitCode {
+    if std::env::args().any(|a| a == "--batch") {
+        let mut batch = BatchSession::new();
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        return match batch.run_stream(stdin.lock(), stdout.lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("batch I/O error: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let mut input = String::new();
     if let Err(err) = io::stdin().read_to_string(&mut input) {
-        println!("{}", format_error(&format!("failed to read stdin: {err}")));
+        println!(
+            "{}",
+            format_error(&format!("failed to read stdin: {err}"), None)
+        );
         return ExitCode::from(1);
     }
     match execute(&input) {
@@ -980,7 +1086,7 @@ fn main() -> ExitCode {
             }
         }
         Err(msg) => {
-            println!("{}", format_error(&msg));
+            println!("{}", format_error(&msg, None));
             ExitCode::from(1)
         }
     }
@@ -1007,6 +1113,9 @@ mod tests {
                 "robot_radius": 0.22,
                 "max_iterations": 12345,
                 "body_collision": true,
+                "support_depth_cells": 2,
+                "same_floor_preference": true,
+                "preblocked_costmap_weight": 1.0,
                 "nested_ignored": {"max_iterations": 1, "start": [0, 0, 0]}
             },
             "benchmark": {
@@ -1063,7 +1172,7 @@ mod tests {
     #[test]
     fn escape_windows_paths_and_controls() {
         let msg = "map_path does not exist: D:\\missing\\\"dir\"\\a\nb\rc\td\x07.pcd";
-        let rendered = format_error(msg);
+        let rendered = format_error(msg, None);
         let parsed = parse_json(&rendered).unwrap();
         let obj = req_object(&parsed, "error").unwrap();
         assert_eq!(req_str(obj, "error").unwrap(), msg);
@@ -1144,6 +1253,91 @@ mod tests {
         let (blocked_out, blocked_ok) = execute(&blocked_req).unwrap();
         assert!(!blocked_ok, "expected no_go wall to block route: {blocked_out}");
         assert!(parse_json(&blocked_out).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Reuses one prepared MLS surface graph across multi-query --batch requests and refreshes no_go.
+    #[test]
+    fn batch_mode_reuses_session() {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu_headless_batch_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = dir.join("map.pcd");
+        let mut pcd = String::from(
+            "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nDATA ascii\n",
+        );
+        for x in -10..=10 {
+            for y in -6..=6 {
+                let _ = writeln!(
+                    pcd,
+                    "{} {} 0.0",
+                    (x as f64 + 0.5) * 0.2,
+                    (y as f64 + 0.5) * 0.2
+                );
+            }
+        }
+        std::fs::write(&map, pcd).unwrap();
+
+        let mut map_json = String::new();
+        write_json_str(&mut map_json, &map.to_string_lossy());
+        let opts = r#"{"robot_radius":0.15,"support_height_m":0.35,"support_height_tolerance_m":0.05,"search_resolution_m":0.2}"#;
+        let stream_in = format!(
+            "\n{{\"id\":\"q0\",\"map_path\":{map_json},\"start\":[-1.5,-0.5,0.35],\"goal\":[1.5,0.5,0.35],\"options\":{opts}}}\n\
+             \n\
+             {{\"id\":\"q1\",\"map_path\":{map_json},\"start\":[-1.5,0.5,0.35],\"goal\":[1.5,-0.5,0.35],\"options\":{opts}}}\n\
+             {{\"id\":\"q2\",\"map_path\":{map_json},\"start\":[1.5,0.1,0.35],\"goal\":[-1.5,0.1,0.35],\"options\":{opts}}}\n"
+        );
+
+        let mut batch = BatchSession::new();
+        let mut out_bytes = Vec::new();
+        batch
+            .run_stream(io::Cursor::new(stream_in.as_bytes()), &mut out_bytes)
+            .unwrap();
+        let out_str = String::from_utf8(out_bytes).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 3, "expected 3 compact JSON lines: {out_str}");
+        for (i, line) in lines.iter().enumerate() {
+            let doc = parse_json(line).unwrap();
+            let root = req_object(&doc, "batch_out").unwrap();
+            assert_eq!(
+                root.get("id"),
+                Some(&JsonVal::String(format!("q{i}"))),
+                "expected echoed query id"
+            );
+            assert_eq!(root.get("ok"), Some(&JsonVal::Bool(true)));
+            assert_eq!(root.get("reached_goal"), Some(&JsonVal::Bool(true)));
+        }
+        let stats = batch.session.stats();
+        assert_eq!(stats.prepare_count, 1);
+        assert_eq!(stats.map_load_count, 1);
+
+        // Adding no_go.json must invalidate the no-go cache without rebuilding the MLS graph.
+        std::fs::write(
+            dir.join("no_go.json"),
+            r#"{"schema":"lingtu.no_go.v1","frame_id":"map","regions":[{"id":"wall","min":[-0.2,-3.0,-0.5],"max":[0.2,3.0,1.5]}]}"#,
+        )
+        .unwrap();
+        let blocked_line = format!(
+            "{{\"id\":\"q_blocked\",\"map_path\":{map_json},\"start\":[-1.5,0.1,0.35],\"goal\":[1.5,0.1,0.35],\"options\":{opts}}}\n"
+        );
+        let mut blocked_bytes = Vec::new();
+        batch
+            .run_stream(io::Cursor::new(blocked_line.as_bytes()), &mut blocked_bytes)
+            .unwrap();
+        let blocked_str = String::from_utf8(blocked_bytes).unwrap();
+        let blocked_doc = parse_json(blocked_str.trim()).unwrap();
+        let blocked_root = req_object(&blocked_doc, "blocked_out").unwrap();
+        assert_eq!(
+            blocked_root.get("id"),
+            Some(&JsonVal::String("q_blocked".to_string()))
+        );
+        assert_eq!(blocked_root.get("ok"), Some(&JsonVal::Bool(false)));
+        assert_eq!(batch.session.stats().prepare_count, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

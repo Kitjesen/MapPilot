@@ -16,7 +16,7 @@ def test_stair_recognition_and_kernel_executor_preserve_stair_segments() -> None
     maps_service = MAPS_SERVICE.read_text(encoding="utf-8")
 
     assert "pub has_stair_override: u8," in recovery
-    assert "pub stair_ordinary: u8," in recovery
+    assert "input.has_stair_override == 0" in recovery
     assert "fn ref_route_on_stair(" in navd_source
     assert "fn on_steep_stair(" in navd_source
     assert "pub fn recognize_stair_geometry(" in map_stairs
@@ -28,7 +28,6 @@ def test_navd_route_activation_wires_blockage_gate_stair_boundary() -> None:
     navd_source = NAVD_BIN.read_text(encoding="utf-8")
     goal_flow = NAVD_GOAL_FLOW.read_text(encoding="utf-8")
 
-    assert "self.tracker.set_path_with_yaw(" in goal_flow
-    assert "base_gate_in.has_stair_override = u8::from(on_stair);" in navd_source
-    assert "base_gate_in.stair_ordinary = u8::from(!on_stair);" in navd_source
+    assert "self.route.set_path(" in goal_flow
+    assert "base_gate_in.has_stair_override = u8::from(ref_route_on_stair(pos, ref_flat));" in navd_source
     assert "self.blockage_gate" in navd_source

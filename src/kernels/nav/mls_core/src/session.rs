@@ -1,5 +1,5 @@
 //! Single-source-of-truth OctoPlanner3D planning session, `.nav/` disk cache,
-//! temporary-overlay validation, live obstacle clearing, and slice projection.
+//! temporary-overlay validation, and live obstacle clearing.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,6 @@ use crate::planner::{
     self, LtMlsExternalBlockedRegion, LtMlsPlanMeta, LtMlsPlannerConfig,
     LT_MLS_ENDPOINT_FAIL_GOAL_SNAP, LT_MLS_ENDPOINT_FAIL_START_SNAP, LT_MLS_OUTCOME_CANCELLED,
     LT_MLS_OUTCOME_EXHAUSTED, LT_MLS_OUTCOME_FOUND, LT_MLS_OUTCOME_ITERATION_LIMIT,
-    LT_MLS_SLICE_CANCELLED, LT_MLS_SLICE_GRID_LIMIT, LT_MLS_SLICE_OK,
     LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BELOW, LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY,
     LT_MLS_TRAV_FAIL_GROUND_SUPPORT, LT_MLS_TRAV_FAIL_OCCUPIED_BODY,
 };
@@ -24,15 +23,13 @@ use crate::{
 
 pub const MAX_TEMPORARY_BLOCKED_REGIONS: usize = 64;
 pub const MAX_TEMPORARY_OVERLAY_RASTER_CELLS: f64 = 500_000.0;
-pub const DEFAULT_SLICE_MAX_CELLS: u64 = 250_000;
 pub const PREPARATION_PROFILE_LEN: usize = 13;
 
 const METRIC_TOLERANCE_EPSILON_M: f64 = 1e-6;
 const DEFAULT_MAX_ITERATIONS: i32 = 500_000;
 const DEFAULT_ROBOT_RADIUS_FALLBACK_M: f64 = 0.20;
-const DEFAULT_FLOOR_CHANGE_PENALTY: f64 = 4.0;
+const DEFAULT_FLOOR_CHANGE_PENALTY: f64 = 1.5;
 const DEFAULT_MAX_STEP_HEIGHT_M: f64 = 0.25;
-const DEFAULT_SAME_FLOOR_Z_TOLERANCE_M: f64 = 0.75;
 const DEFAULT_OBSTACLE_CLEARANCE_WEIGHT: f64 = 0.5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,19 +135,6 @@ pub struct PlanResult {
     pub overlay_obstacle_generation: u64,
 }
 
-/// Result of a 2D height-slice traversability projection.
-#[derive(Clone, Debug)]
-pub struct ProjectionResult {
-    pub available: bool,
-    pub reason: String,
-    pub resolution: f64,
-    pub rows: i32,
-    pub cols: i32,
-    pub origin: LtMlsPoint,
-    pub reference_z: f64,
-    pub cells: Vec<u8>,
-}
-
 /// World-frame cleared column passed to [`PlannerSession::clear_observed`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -196,8 +180,8 @@ pub type SessionStats = LtMlsSessionStats;
 /// `lingtu::nav::plan::GlobalPlannerOptions`.
 pub fn default_planner_config() -> LtMlsPlannerConfig {
     LtMlsPlannerConfig {
-        surface_closing_radius_m: 0.20,
-        search_resolution_m: 0.10,
+        surface_closing_radius_m: 0.60,
+        search_resolution_m: 0.40,
         robot_radius: 0.25,
         body_offset_m: 0.0,
         body_clearance_below_m: 0.0,
@@ -207,26 +191,17 @@ pub fn default_planner_config() -> LtMlsPlannerConfig {
         terminal_goal_z_tolerance_m: 0.75,
         support_height_m: 0.0,
         support_height_tolerance_m: 0.0,
-        preblocked_costmap_weight: 0.0,
         floor_change_penalty: DEFAULT_FLOOR_CHANGE_PENALTY,
         max_step_height: DEFAULT_MAX_STEP_HEIGHT_M,
         max_slope: 0.0,
-        same_floor_z_tolerance: DEFAULT_SAME_FLOOR_Z_TOLERANCE_M,
         obstacle_clearance_weight: DEFAULT_OBSTACLE_CLEARANCE_WEIGHT,
         max_iterations: DEFAULT_MAX_ITERATIONS,
         snap_search_radius_cells: 6,
-        support_depth_cells: 2,
-        support_patch_radius_cells: 0,
-        support_patch_min_samples: 0,
-        preblocked_costmap_radius_cells: 3,
         obstacle_clearance_radius_cells: 2,
         _reserved: 0,
         body_collision: 0,
         ground_support: 1,
         direct_support_only: 0,
-        enable_preblocked_costmap: 0,
-        lowest_traversable_only: 0,
-        same_floor_preference: 0,
         _pad: [0; 2],
     }
 }
@@ -245,8 +220,8 @@ fn nonnegative_or_default(value: f64, fallback: f64) -> f64 {
 pub fn sanitize_planner_config(options: &LtMlsPlannerConfig) -> LtMlsPlannerConfig {
     let terminal_goal_tolerance_m = nonnegative_or_default(options.terminal_goal_tolerance_m, 0.5);
     LtMlsPlannerConfig {
-        surface_closing_radius_m: nonnegative_or_default(options.surface_closing_radius_m, 0.20),
-        search_resolution_m: nonnegative_or_default(options.search_resolution_m, 0.10),
+        surface_closing_radius_m: nonnegative_or_default(options.surface_closing_radius_m, 0.60),
+        search_resolution_m: nonnegative_or_default(options.search_resolution_m, 0.40),
         robot_radius: if options.robot_radius.is_finite() && options.robot_radius > 0.0 {
             options.robot_radius
         } else {
@@ -283,17 +258,12 @@ pub fn sanitize_planner_config(options: &LtMlsPlannerConfig) -> LtMlsPlannerConf
             0.0
         },
         support_height_tolerance_m: nonnegative_or_default(options.support_height_tolerance_m, 0.0),
-        preblocked_costmap_weight: nonnegative_or_default(options.preblocked_costmap_weight, 0.0),
         floor_change_penalty: nonnegative_or_default(
             options.floor_change_penalty,
             DEFAULT_FLOOR_CHANGE_PENALTY,
         ),
         max_step_height: nonnegative_or_default(options.max_step_height, DEFAULT_MAX_STEP_HEIGHT_M),
         max_slope: nonnegative_or_default(options.max_slope, 0.0),
-        same_floor_z_tolerance: nonnegative_or_default(
-            options.same_floor_z_tolerance,
-            DEFAULT_SAME_FLOOR_Z_TOLERANCE_M,
-        ),
         obstacle_clearance_weight: nonnegative_or_default(
             options.obstacle_clearance_weight,
             DEFAULT_OBSTACLE_CLEARANCE_WEIGHT,
@@ -304,18 +274,11 @@ pub fn sanitize_planner_config(options: &LtMlsPlannerConfig) -> LtMlsPlannerConf
             DEFAULT_MAX_ITERATIONS
         },
         snap_search_radius_cells: options.snap_search_radius_cells.max(0),
-        support_depth_cells: options.support_depth_cells.max(1),
-        support_patch_radius_cells: options.support_patch_radius_cells.max(0),
-        support_patch_min_samples: options.support_patch_min_samples.clamp(0, 5),
-        preblocked_costmap_radius_cells: options.preblocked_costmap_radius_cells.max(0),
         obstacle_clearance_radius_cells: options.obstacle_clearance_radius_cells.max(0),
         _reserved: 0,
         body_collision: u8::from(options.body_collision != 0),
         ground_support: u8::from(options.ground_support != 0),
         direct_support_only: u8::from(options.direct_support_only != 0),
-        enable_preblocked_costmap: u8::from(options.enable_preblocked_costmap != 0),
-        lowest_traversable_only: u8::from(options.lowest_traversable_only != 0),
-        same_floor_preference: u8::from(options.same_floor_preference != 0),
         _pad: [0; 2],
     }
 }
@@ -565,7 +528,11 @@ fn endpoint_failure_reason(meta: &LtMlsPlanMeta) -> &'static str {
                 "goal_snap_exhausted"
             }
         }
-        _ => "",
+        _ => match meta.failure_stage {
+            LT_MLS_QUERY_START_ATTACH => "start_snap_exhausted",
+            LT_MLS_QUERY_GOAL_ATTACH => "goal_snap_exhausted",
+            _ => "",
+        },
     }
 }
 
@@ -583,13 +550,18 @@ fn file_cache_stamp(map_path: &Path) -> Option<(u64, i64)> {
 pub(crate) fn build_state_from_pcd(
     map_path: &Path,
     sanitized_cfg: &LtMlsPlannerConfig,
-    resolution: f64,
-) -> Result<PlannerState, SessionError> {
-    let (sc, gc, step_limit_m) =
+) -> Result<(PlannerState, f64), SessionError> {
+    let points =
+        crate::pcd::load_pcd_points_from_path(map_path).map_err(|e| SessionError(e.0))?;
+    let resolution = crate::pcd::select_adaptive_voxel_resolution(&points);
+    let voxel_map = crate::pcd::voxelize_loaded_points(&points, resolution)
+        .map_err(|e| SessionError(e.0))?;
+    let trajectory = crate::pcd::load_sibling_trajectory(map_path);
+    let (sc, gc, step_limit_m, clearance_m) =
         planner::derive_pcd_surface_and_graph_config(sanitized_cfg, resolution)
             .map_err(|code| SessionError(format!("invalid MLS surface/graph config: {code}")))?;
-    PlannerState::from_pcd_path_with_step_limit(
-        map_path,
+    let state = PlannerState::from_voxel_map_with_metric_and_traj(
+        voxel_map,
         resolution,
         SurfaceConfig {
             clearance_cells: sc.clearance_cells,
@@ -608,8 +580,11 @@ pub(crate) fn build_state_from_pcd(
             horizontal_hop_cells: gc.horizontal_hop_cells,
         },
         step_limit_m,
-    )
-    .map_err(|e| SessionError(e.0))
+        clearance_m,
+        &trajectory,
+        sanitized_cfg.support_height_m,
+    );
+    Ok((state, resolution))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -620,6 +595,7 @@ fn execute_prepared_plan(
     sanitized_cfg: &LtMlsPlannerConfig,
     req: &PlanRequest,
     no_go: &[LtMlsMetricRegion],
+    live_aabbs: &[LtMlsMetricRegion],
     cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
     mut cancel: impl FnMut() -> bool,
     started: Instant,
@@ -631,7 +607,7 @@ fn execute_prepared_plan(
     validate_pose(req.goal)?;
 
     let mut result = empty_plan_result(req);
-    let plan_outcome = planner::plan_route_with_cost(
+    let plan_outcome = planner::plan_route_with_live_and_cost(
         state,
         sanitized_cfg,
         resolution,
@@ -639,6 +615,7 @@ fn execute_prepared_plan(
         req.start,
         req.goal,
         no_go,
+        live_aabbs,
         &req.temporary_overlay.blocked_regions,
         cost_scale,
         &mut cancel,
@@ -763,10 +740,15 @@ impl SessionInner {
     fn load_map(&mut self, map_path: &Path, identity: &MapIdentity) -> Result<(), SessionError> {
         let file_stamp = read_file_stamp(map_path);
         if self.map_loaded
-            && self.map_identity.same_map(identity)
+            && self.map_identity.map_id == identity.map_id
+            && self.map_identity.frame_id == identity.frame_id
             && self.map_path == map_path
+            && file_stamp.is_some()
             && self.map_file_stamp == file_stamp
         {
+            // No-go / POI metadata edits bump `content_epoch` without changing `map.pcd`.
+            // Keep the prepared geometry/graph/ALT hot and update the session identity.
+            self.map_identity = identity.clone();
             return Ok(());
         }
         require_pcd_map_path(map_path)?;
@@ -793,7 +775,6 @@ impl SessionInner {
             return Ok(false);
         }
 
-        let resolution = pcd_voxel_resolution(sanitized_cfg);
         let cache_stamp = self
             .cache_dir
             .as_ref()
@@ -807,9 +788,11 @@ impl SessionInner {
         if let (Some(slot), Some((source_file_size, source_mtime_ns))) =
             (cache_slot.as_ref(), cache_stamp)
         {
+            // Geometry cache is keyed by `(map_id, frame_id, pcd_size, pcd_mtime_ns, profile)`;
+            // no-go/POI edits bump `content_epoch` without modifying static geometry.
             let meta = CacheMeta {
                 map_id: &self.map_identity.map_id,
-                content_epoch: self.map_identity.content_epoch,
+                content_epoch: 0,
                 frame_id: &self.map_identity.frame_id,
                 source_file_size,
                 source_mtime_ns,
@@ -821,13 +804,18 @@ impl SessionInner {
             }
         }
 
-        let state = match loaded_state {
-            Some(s) => s,
+        let (state, resolution) = match loaded_state {
+            Some(s) => {
+                let res = s
+                    .resolution()
+                    .unwrap_or_else(|| pcd_voxel_resolution(sanitized_cfg));
+                (s, res)
+            }
             None => {
                 if cancel() {
                     return Ok(false);
                 }
-                let built = build_state_from_pcd(&self.map_path, sanitized_cfg, resolution)?;
+                let (built, res) = build_state_from_pcd(&self.map_path, sanitized_cfg)?;
                 if cancel() {
                     return Ok(false);
                 }
@@ -837,7 +825,7 @@ impl SessionInner {
                 {
                     let meta = CacheMeta {
                         map_id: &self.map_identity.map_id,
-                        content_epoch: self.map_identity.content_epoch,
+                        content_epoch: 0,
                         frame_id: &self.map_identity.frame_id,
                         source_file_size,
                         source_mtime_ns,
@@ -845,7 +833,7 @@ impl SessionInner {
                     };
                     let _ = cache::save_to_file(&built, 1, slot, &meta);
                 }
-                built
+                (built, res)
             }
         };
 
@@ -858,6 +846,25 @@ impl SessionInner {
         });
         self.prepare_count += 1;
         Ok(true)
+    }
+
+    // Return true if `(map_id, content_epoch)` matches the loaded map, refreshing
+    // `content_epoch` in-place on metadata-only bumps whose `map.pcd` stamp is unchanged.
+    fn matches_or_refresh_epoch(&mut self, map_id: &str, content_epoch: i64) -> bool {
+        if !self.map_loaded || self.map_identity.map_id != map_id {
+            return false;
+        }
+        if self.map_identity.content_epoch == content_epoch {
+            return true;
+        }
+        let same_file = content_epoch > self.map_identity.content_epoch
+            && self.map_file_stamp.is_some()
+            && read_file_stamp(&self.map_path) == self.map_file_stamp;
+        if !same_file {
+            return false;
+        }
+        self.map_identity.content_epoch = content_epoch;
+        true
     }
 }
 
@@ -875,11 +882,15 @@ fn collect_live_cells(
     mut accept_xy: impl FnMut(f64, f64) -> bool,
 ) -> std::collections::HashMap<(i32, i32), (f64, f64, f64, f64)> {
     let res = prep.resolution;
+    // Initialize `query_surface` first so `Index::new` reuses its `Arc<ColumnGrid>` directly.
+    let surface = prep
+        .state
+        .query_surface
+        .get_or_init(|| crate::query::Surface::new(&prep.state));
     let index = prep
         .state
         .geometry_index
         .get_or_init(|| crate::route_check::Index::new(&prep.state));
-    let clearance_cells = prep.state.surface_config.clearance_cells.max(1);
 
     let mut filtered: std::collections::HashMap<(i32, i32), (f64, f64, f64, f64)> =
         std::collections::HashMap::new();
@@ -897,13 +908,27 @@ fn collect_live_cells(
         let cy = (wy / res).floor() as i32;
         // Match pcd.rs voxelization `floor(z/res - 0.5)`: for 0.20 m voxels and live
         // obstacles >= ground_z + 0.22 m, z_lo_cell stays strictly above the static floor.
+        // Keep z_hi_cell bounded to the live box itself (never overhead clearance) so
+        // dynamic obstacles standing under doorframes or stair flights are never hidden.
         let z_lo_cell = (min_z / res - 0.5).floor() as i32;
-        let z_hi_cell = ((max_z / res - 0.5).floor() as i32).max(z_lo_cell + clearance_cells);
+        let z_hi_cell = (max_z / res - 0.5).floor() as i32;
         let mut in_static_map = false;
         'static_nb: for dx in -1..=1 {
             for dy in -1..=1 {
                 if let Some(levels) = index.occupied_levels(cx + dx, cy + dy) {
                     if levels.iter().any(|&oz| oz >= z_lo_cell && oz <= z_hi_cell) {
+                        in_static_map = true;
+                        break 'static_nb;
+                    }
+                }
+                // Suppress live returns that lie within the static map's walkable surface
+                // envelope (observed or closed stair treads/risers) while preserving new
+                // boxes/people rising > 0.16 m above that surface.
+                if let Some(entries) = index.surface_entries(cx + dx, cy + dy) {
+                    if entries.iter().any(|&(_, idx)| {
+                        let z_surf = surface.cell_z_m(idx as usize, res);
+                        max_z <= z_surf + 0.16 && min_z >= z_surf - 0.24
+                    }) {
                         in_static_map = true;
                         break 'static_nb;
                     }
@@ -1176,6 +1201,20 @@ impl PlannerSession {
         req: &PlanRequest,
         no_go: &[LtMlsMetricRegion],
         cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
+        cancel: impl FnMut() -> bool,
+    ) -> Result<PlanResult, SessionError> {
+        self.run_with_live_and_cost_scale(map_path, identity, req, no_go, &[], cost_scale, cancel)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with_live_and_cost_scale(
+        &self,
+        map_path: impl AsRef<Path>,
+        identity: &MapIdentity,
+        req: &PlanRequest,
+        no_go: &[LtMlsMetricRegion],
+        live_aabbs: &[LtMlsMetricRegion],
+        cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
         mut cancel: impl FnMut() -> bool,
     ) -> Result<PlanResult, SessionError> {
         let map_path = map_path.as_ref();
@@ -1219,119 +1258,11 @@ impl PlannerSession {
             &sanitized,
             req,
             no_go,
+            live_aabbs,
             cost_scale,
             cancel,
             started,
         )
-    }
-
-    /// Project a 2D height slice at `reference_z` over the prepared map.
-    #[allow(clippy::too_many_arguments)]
-    pub fn project(
-        &self,
-        map_path: impl AsRef<Path>,
-        identity: &MapIdentity,
-        options: &LtMlsPlannerConfig,
-        reference_z: f64,
-        max_cells: u64,
-        no_go: &[LtMlsMetricRegion],
-        mut cancel: impl FnMut() -> bool,
-    ) -> Result<ProjectionResult, SessionError> {
-        let map_path = map_path.as_ref();
-        if map_path.as_os_str().is_empty() || !identity.is_valid() {
-            return Err(SessionError(
-                "planning projection requires an active map identity".to_string(),
-            ));
-        }
-        let sanitized = sanitize_planner_config(options);
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.load_map(map_path, identity)?;
-        if !inner.prepare_state(&sanitized, &mut cancel)? {
-            return Ok(ProjectionResult {
-                available: false,
-                reason: "cancelled".to_string(),
-                resolution: 0.0,
-                rows: 0,
-                cols: 0,
-                origin: LtMlsPoint::default(),
-                reference_z,
-                cells: Vec::new(),
-            });
-        }
-        let prep = inner
-            .prepared
-            .as_ref()
-            .expect("prepare_state succeeded without populating prepared state");
-        let cell_limit = if max_cells == 0 {
-            DEFAULT_SLICE_MAX_CELLS
-        } else {
-            max_cells
-        };
-        let slice = planner::project_planning_slice(
-            &prep.state,
-            &sanitized,
-            prep.resolution,
-            prep.bounds,
-            reference_z,
-            cell_limit,
-            no_go,
-            &[],
-            cancel,
-        );
-        match slice {
-            Err(_) => Ok(ProjectionResult {
-                available: false,
-                reason: "planning_map_not_ready".to_string(),
-                resolution: 0.0,
-                rows: 0,
-                cols: 0,
-                origin: LtMlsPoint::default(),
-                reference_z,
-                cells: Vec::new(),
-            }),
-            Ok((cells, origin, rows, cols, status)) => match status {
-                LT_MLS_SLICE_OK => Ok(ProjectionResult {
-                    available: true,
-                    reason: String::new(),
-                    resolution: prep.resolution,
-                    rows,
-                    cols,
-                    origin,
-                    reference_z,
-                    cells,
-                }),
-                LT_MLS_SLICE_GRID_LIMIT => Ok(ProjectionResult {
-                    available: false,
-                    reason: "planning_map_grid_limit".to_string(),
-                    resolution: prep.resolution,
-                    rows: 0,
-                    cols: 0,
-                    origin: LtMlsPoint::default(),
-                    reference_z,
-                    cells: Vec::new(),
-                }),
-                LT_MLS_SLICE_CANCELLED => Ok(ProjectionResult {
-                    available: false,
-                    reason: "planning_map_cancelled".to_string(),
-                    resolution: prep.resolution,
-                    rows: 0,
-                    cols: 0,
-                    origin: LtMlsPoint::default(),
-                    reference_z,
-                    cells: Vec::new(),
-                }),
-                _ => Ok(ProjectionResult {
-                    available: false,
-                    reason: "planning_map_not_ready".to_string(),
-                    resolution: 0.0,
-                    rows: 0,
-                    cols: 0,
-                    origin: LtMlsPoint::default(),
-                    reference_z,
-                    cells: Vec::new(),
-                }),
-            },
-        }
     }
 
     /// Non-blocking in-memory clearing of static obstacles confirmed absent by
@@ -1348,10 +1279,7 @@ impl PlannerSession {
         let Ok(mut inner) = self.inner.try_lock() else {
             return LiveClearResult::default();
         };
-        if !inner.map_loaded
-            || inner.map_identity.map_id != map_id
-            || inner.map_identity.content_epoch != content_epoch
-        {
+        if !inner.matches_or_refresh_epoch(map_id, content_epoch) {
             return LiveClearResult::default();
         }
         let Some(ref mut prep) = inner.prepared else {
@@ -1412,135 +1340,6 @@ impl PlannerSession {
         }
     }
 
-    pub fn filter_live_obstacles_to_regions(
-        &self,
-        map_id: &str,
-        content_epoch: i64,
-        start: LtMlsPoint,
-        options: &LtMlsPlannerConfig,
-        live_cols: &[[f64; 4]],
-        max_regions: usize,
-    ) -> Vec<LtMlsExternalBlockedRegion> {
-        if map_id.is_empty()
-            || content_epoch <= 0
-            || live_cols.is_empty()
-            || max_regions == 0
-            || !start.finite()
-        {
-            return Vec::new();
-        }
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.map_loaded
-            || inner.map_identity.map_id != map_id
-            || inner.map_identity.content_epoch != content_epoch
-        {
-            return Vec::new();
-        }
-        let Some(ref prep) = inner.prepared else {
-            return Vec::new();
-        };
-        let res = prep.resolution;
-        if !res.is_finite() || res <= 0.0 {
-            return Vec::new();
-        }
-        let sanitized = sanitize_planner_config(options);
-        let reach = sanitized.robot_radius;
-        // Include half-voxel snap offset so cell_ground_point(start) stays clear of AABBs.
-        let start_margin = 0.5 * res + 0.05;
-        let filtered = collect_live_cells(prep, live_cols, |wx, wy| {
-            let cheb = (wx - start.x).abs().max((wy - start.y).abs());
-            let box_clearance = cheb - reach - start_margin;
-            box_clearance.is_finite() && box_clearance >= 0.08
-        });
-
-        if filtered.is_empty() {
-            return Vec::new();
-        }
-
-        let mut unvisited: Vec<(i32, i32)> = filtered.keys().copied().collect();
-        unvisited.sort_unstable();
-        let mut seen = std::collections::HashSet::with_capacity(filtered.len());
-        let mut queue = std::collections::VecDeque::new();
-        let mut clusters: Vec<(f64, LtMlsExternalBlockedRegion)> = Vec::new();
-        // Cap clusters at <= 2x2 cells (0.40 m) so thin live edges do not bloat into large squares.
-        const MAX_CLUSTER_RADIUS_M: f64 = 0.29;
-
-        for seed in unvisited {
-            if !seen.insert(seed) {
-                continue;
-            }
-            let (_, _, s_min_z, s_max_z) = filtered[&seed];
-            let (mut min_cx, mut max_cx) = (seed.0, seed.0);
-            let (mut min_cy, mut max_cy) = (seed.1, seed.1);
-            let (mut min_z, mut max_z) = (s_min_z, s_max_z);
-            queue.clear();
-            queue.push_back(seed);
-            while let Some((cx, cy)) = queue.pop_front() {
-                for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        if dx == 0 && dy == 0 {
-                            continue;
-                        }
-                        let nb = (cx + dx, cy + dy);
-                        let Some(&(_, _, nb_min_z, nb_max_z)) = filtered.get(&nb) else {
-                            continue;
-                        };
-                        if seen.contains(&nb) {
-                            continue;
-                        }
-                        let cand_dx = (max_cx.max(nb.0) - min_cx.min(nb.0) + 1) as f64 * res * 0.5;
-                        let cand_dy = (max_cy.max(nb.1) - min_cy.min(nb.1) + 1) as f64 * res * 0.5;
-                        if cand_dx.hypot(cand_dy) > MAX_CLUSTER_RADIUS_M {
-                            continue;
-                        }
-                        seen.insert(nb);
-                        min_cx = min_cx.min(nb.0);
-                        max_cx = max_cx.max(nb.0);
-                        min_cy = min_cy.min(nb.1);
-                        max_cy = max_cy.max(nb.1);
-                        min_z = min_z.min(nb_min_z);
-                        max_z = max_z.max(nb_max_z);
-                        queue.push_back(nb);
-                    }
-                }
-            }
-            let min_x = min_cx as f64 * res;
-            let max_x = (max_cx + 1) as f64 * res;
-            let min_y = min_cy as f64 * res;
-            let max_y = (max_cy + 1) as f64 * res;
-            let center_x = 0.5 * (min_x + max_x);
-            let center_y = 0.5 * (min_y + max_y);
-            let half_span = (0.5 * (max_x - min_x)).max(0.5 * (max_y - min_y));
-            let cheb = (center_x - start.x).abs().max((center_y - start.y).abs());
-            let box_clearance = cheb - reach - start_margin;
-            let radius = half_span.max(0.5 * res).min(box_clearance);
-            if !radius.is_finite() || radius < 0.08 {
-                continue;
-            }
-            let dist_sq = (center_x - start.x).powi(2) + (center_y - start.y).powi(2);
-            clusters.push((
-                dist_sq,
-                LtMlsExternalBlockedRegion {
-                    center: LtMlsPoint {
-                        x: center_x,
-                        y: center_y,
-                        z: 0.5 * (min_z + max_z),
-                    },
-                    radius_xy_m: radius,
-                    min_z: min_z - 0.05,
-                    max_z: max_z + 0.05,
-                },
-            ));
-        }
-
-        clusters.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        clusters
-            .into_iter()
-            .take(max_regions)
-            .map(|(_, r)| r)
-            .collect()
-    }
-
     /// Filter live obstacle columns against the static map and merge them into compact
     /// non-puncturing AABBs (`LtMlsMetricRegion`) that preserve adjacent narrow-corridor walls.
     pub fn filter_live_obstacles_to_aabbs(
@@ -1560,11 +1359,8 @@ impl PlannerSession {
         {
             return Vec::new();
         }
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.map_loaded
-            || inner.map_identity.map_id != map_id
-            || inner.map_identity.content_epoch != content_epoch
-        {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.matches_or_refresh_epoch(map_id, content_epoch) {
             return Vec::new();
         }
         let Some(ref prep) = inner.prepared else {
@@ -1633,11 +1429,10 @@ pub fn run_plan_once(
     }
     require_pcd_map_path(map_path)?;
     let sanitized = sanitize_planner_config(&req.options);
-    let resolution = pcd_voxel_resolution(&sanitized);
     if cancel() {
         return Ok(cancelled_result(req, started));
     }
-    let state = build_state_from_pcd(map_path, &sanitized, resolution)?;
+    let (state, resolution) = build_state_from_pcd(map_path, &sanitized)?;
     if cancel() {
         return Ok(cancelled_result(req, started));
     }
@@ -1656,6 +1451,7 @@ pub fn run_plan_once(
         &sanitized,
         req,
         no_go,
+        &[],
         None,
         cancel,
         started,
@@ -1750,31 +1546,22 @@ mod tests {
             terminal_goal_z_tolerance_m: -0.1,
             support_height_m: -0.2,
             support_height_tolerance_m: -0.1,
-            preblocked_costmap_weight: -1.0,
             floor_change_penalty: f64::NAN,
             max_step_height: -0.5,
             max_slope: f64::NAN,
-            same_floor_z_tolerance: -1.0,
             obstacle_clearance_weight: -0.5,
             max_iterations: 0,
             snap_search_radius_cells: -4,
-            support_depth_cells: 0,
-            support_patch_radius_cells: -2,
-            support_patch_min_samples: 99,
-            preblocked_costmap_radius_cells: -3,
             obstacle_clearance_radius_cells: -1,
             _reserved: 7,
             body_collision: 3,
             ground_support: 2,
             direct_support_only: 0,
-            enable_preblocked_costmap: 9,
-            lowest_traversable_only: 0,
-            same_floor_preference: 4,
             _pad: [1, 2],
         };
         let s = sanitize_planner_config(&raw);
-        assert_eq!(s.surface_closing_radius_m, 0.20);
-        assert_eq!(s.search_resolution_m, 0.10);
+        assert_eq!(s.surface_closing_radius_m, 0.60);
+        assert_eq!(s.search_resolution_m, 0.40);
         assert_eq!(s.robot_radius, 0.20);
         assert_eq!(s.body_offset_m, 0.0);
         assert_eq!(s.body_clearance_below_m, 0.0);
@@ -1784,21 +1571,14 @@ mod tests {
         assert_eq!(s.terminal_goal_z_tolerance_m, 0.75);
         assert_eq!(s.support_height_m, 0.0);
         assert_eq!(s.support_height_tolerance_m, 0.0);
-        assert_eq!(s.floor_change_penalty, 4.0);
+        assert_eq!(s.floor_change_penalty, 1.5);
         assert_eq!(s.max_step_height, 0.25);
-        assert_eq!(s.same_floor_z_tolerance, 0.75);
         assert_eq!(s.obstacle_clearance_weight, 0.5);
         assert_eq!(s.max_iterations, 500_000);
         assert_eq!(s.snap_search_radius_cells, 0);
-        assert_eq!(s.support_depth_cells, 1);
-        assert_eq!(s.support_patch_radius_cells, 0);
-        assert_eq!(s.support_patch_min_samples, 5);
-        assert_eq!(s.preblocked_costmap_radius_cells, 0);
         assert_eq!(s.obstacle_clearance_radius_cells, 0);
         assert_eq!(s.body_collision, 1);
         assert_eq!(s.ground_support, 1);
-        assert_eq!(s.enable_preblocked_costmap, 1);
-        assert_eq!(s.same_floor_preference, 1);
     }
 
     // Cache hits reuse .nav slots, ignore inert legacy fields, separate effective profiles,
@@ -1826,22 +1606,13 @@ mod tests {
         assert!(first.ok && first.reached_goal);
         assert_eq!(cold.stats(), SessionStats { map_load_count: 1, prepare_count: 1, cache_load_count: 0 });
 
-        // Changing inert fields must NOT trigger in-memory rebuild OR disk cache miss.
+        // Changing non-preparation query fields must NOT trigger in-memory rebuild OR disk cache miss.
         let mut inert_cfg = cfg;
         inert_cfg.body_collision = 1;
         inert_cfg.ground_support = 0;
-        inert_cfg.support_depth_cells = 9;
         inert_cfg.support_height_tolerance_m = 0.25;
-        inert_cfg.support_patch_radius_cells = 3;
-        inert_cfg.support_patch_min_samples = 4;
-        inert_cfg.enable_preblocked_costmap = 1;
-        inert_cfg.preblocked_costmap_radius_cells = 8;
-        inert_cfg.preblocked_costmap_weight = 4.0;
-        inert_cfg.lowest_traversable_only = 1;
         inert_cfg.max_iterations = 9999;
         inert_cfg.snap_search_radius_cells = 12;
-        inert_cfg.same_floor_preference = 1;
-        inert_cfg.same_floor_z_tolerance = 1.25;
         assert_eq!(
             preparation_profile(&sanitize_planner_config(&cfg)),
             preparation_profile(&sanitize_planner_config(&inert_cfg))
@@ -1863,11 +1634,14 @@ mod tests {
         assert!(warm_orig.prepare(&pcd, &id, &cfg, || false).unwrap());
         assert_eq!(warm_orig.stats().cache_load_count, 1);
 
-        // Epoch bump invalidates cached slot; truncating slot self-heals on rebuild.
+        // Metadata-only epoch bump (e.g. no-go/POI edit without changing map.pcd) reuses both
+        // in-memory state and cached .nav slot; truncating slot still self-heals on rebuild.
         let id2 = MapIdentity::new("office", 2, "map");
+        assert!(cold.prepare(&pcd, &id2, &cfg, || false).unwrap());
+        assert_eq!(cold.stats(), SessionStats { map_load_count: 1, prepare_count: 1, cache_load_count: 0 });
         let bumped = PlannerSession::new(Some(cache_dir.clone()));
         assert!(bumped.prepare(&pcd, &id2, &cfg, || false).unwrap());
-        assert_eq!(bumped.stats(), SessionStats { map_load_count: 1, prepare_count: 1, cache_load_count: 0 });
+        assert_eq!(bumped.stats(), SessionStats { map_load_count: 0, prepare_count: 1, cache_load_count: 1 });
 
         let slot = profile_slot_path(&cache_dir, &id2, &preparation_profile(&sanitize_planner_config(&cfg)));
         std::fs::write(&slot, b"LTMLS").expect("corrupt slot");
@@ -2028,7 +1802,7 @@ mod tests {
 
     // Live observed clearing unlocks a sealed wall in-memory and leaves disk map untouched.
     #[test]
-    fn session_live_clear_and_project() {
+    fn session_live_clear() {
         let dir = temp_dir("clear");
         let pcd = dir.join("map.pcd");
         write_ascii_pcd(&pcd, &floor_points(10, 5, Some(0)));
@@ -2065,181 +1839,61 @@ mod tests {
         assert!(replanned.ok && replanned.reached_goal);
         assert_eq!(std::fs::read(&pcd).unwrap(), raw_before);
 
-        // Slice projection + grid limit + cancellation.
-        let slice = session.project(&pcd, &id, &cfg, 0.35, 0, &[], || false).unwrap();
-        assert!(slice.available && slice.rows > 0 && slice.cols > 0);
-        assert_eq!(slice.cells.len(), (slice.rows * slice.cols) as usize);
-        let limited = session.project(&pcd, &id, &cfg, 0.35, 4, &[], || false).unwrap();
-        assert!(!limited.available && limited.reason == "planning_map_grid_limit");
-        let cancelled = session.project(&pcd, &id, &cfg, 0.35, 0, &[], || true).unwrap();
-        assert!(!cancelled.available && cancelled.reason == "planning_map_cancelled");
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // Verifies static-wall 3x3 exclusion, start Chebyshev margin, and new obstacle detouring.
+    // Dynamic obstacles standing under a static doorframe or stair flight must not be hidden
+    // by overhead static voxels, while static walls at obstacle Z remain suppressed.
     #[test]
-    fn live_overlay_skips_static_walls() {
-        let dir = temp_dir("live_overlay");
+    fn live_aabbs_keep_obstacle_under_overhead() {
+        let dir = temp_dir("overhead_live_aabb");
         let pcd = dir.join("room.pcd");
-        // Floor x in [-2.0, 2.2), y in [-1.0, 1.2) with a static wall pillar at gx=5 (x=1.10).
         let mut pts = floor_points(10, 5, None);
+        // Overhead doorframe lintel at x=0.30, y=0.10, z in [1.00, 1.40] (above robot headroom).
+        for z in [1.00, 1.20, 1.40] {
+            pts.push([0.30, 0.10, z]);
+        }
+        // Static pillar at x=1.10, y=0.70, z in [0.20, 1.00].
         for z in 1..=5 {
             pts.push([1.10, 0.70, z as f64 * 0.2]);
         }
         write_ascii_pcd(&pcd, &pts);
 
-        let session = PlannerSession::new(Some(dir.join(".nav")));
-        let id = MapIdentity::new("overlay_room", 1, "map");
-        let cfg = test_cfg();
+        let session = PlannerSession::new(None);
+        let id = MapIdentity::new("overhead_room", 1, "map");
+        let mut cfg = test_cfg();
+        // 0.80 m body height -> clearance_cells = 4, matching Go2/Thunder so a 1.00 m lintel
+        // sits at cz=4 (inside old z_lo + clearance_cells = 4, outside live box z_hi = 2).
+        cfg.body_clearance_above_m = 0.45;
         session.prepare(&pcd, &id, &cfg, || false).unwrap();
+        let start = LtMlsPoint { x: -1.5, y: 0.1, z: 0.35 };
 
-        let start_pt = LtMlsPoint { x: -1.5, y: 0.1, z: 0.35 };
-        // Live hit within 3x3 (1 cell) of static wall (1.10, 0.70) and hit on start must be skipped.
-        let filtered_skip = session.filter_live_obstacles_to_regions(
-            "overlay_room",
-            1,
-            start_pt,
-            &cfg,
-            &[
-                [1.25, 0.72, 0.25, 0.85],
-                [-1.45, 0.10, 0.25, 0.85],
-            ],
-            32,
-        );
-        assert!(
-            filtered_skip.is_empty(),
-            "3x3 static neighbors and start overlap must be excluded, got {filtered_skip:?}"
-        );
-
-        // New live obstacle in the middle of the corridor at (-0.30, 0.10) emits a region & detours.
-        let regions = session.filter_live_obstacles_to_regions(
-            "overlay_room",
-            1,
-            start_pt,
-            &cfg,
-            &[
-                [-0.30, 0.10, 0.25, 0.85],
-                [-0.30, 0.30, 0.25, 0.85],
-            ],
-            32,
-        );
-        assert!(!regions.is_empty(), "new corridor obstacle must produce temporary region");
-
-        let req = PlanRequest {
-            start: pose(-1.5, 0.1, 0.35),
-            goal: pose(0.7, 0.1, 0.35),
-            options: cfg,
-            temporary_overlay: TemporaryOverlay {
-                revision: 1,
-                frame_epoch: 1,
-                obstacle_generation: 1,
-                blocked_regions: regions,
-            },
-        };
-        let planned = session.run(&pcd, &id, &req, &[], || false).unwrap();
-        assert!(planned.ok && planned.reached_goal, "expected detour route around new live obstacle");
-        let min_clear_y = planned
-            .path
-            .iter()
-            .filter(|p| (p.point.x - (-0.30)).abs() <= 0.25)
-            .map(|p| (p.point.y - 0.10).abs())
-            .fold(f64::INFINITY, f64::min);
-        assert!(
-            min_clear_y >= 0.25,
-            "route must detour around new corridor obstacle (min |dy|={min_clear_y})"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    // Floor near the upper edge of a 0.20 m voxel (e.g. Thunder V4 at -0.39 m in cz=-2)
-    // must not mask live obstacles at ground_z + 0.22 m (-0.17 m) as static walls.
-    #[test]
-    fn live_overlay_keeps_obstacle_on_high_floor() {
-        let dir = temp_dir("high_floor_overlay");
-        let pcd = dir.join("room.pcd");
-        let mut pts = Vec::new();
-        for ix in -10..=10 {
-            for iy in -5..=5 {
-                pts.push([ix as f64 * 0.2 + 0.1, iy as f64 * 0.2 + 0.1, -0.39]);
-            }
-        }
-        write_ascii_pcd(&pcd, &pts);
-
-        let session = PlannerSession::new(Some(dir.join(".nav")));
-        let id = MapIdentity::new("thunder_room", 1, "map");
-        let cfg = test_cfg();
-        session.prepare(&pcd, &id, &cfg, || false).unwrap();
-
-        let regions = session.filter_live_obstacles_to_regions(
-            "thunder_room",
-            1,
-            LtMlsPoint { x: -1.5, y: 0.1, z: 0.0 },
-            &cfg,
-            &[[0.30, 0.10, -0.17, 0.35]],
-            32,
-        );
-        assert!(
-            !regions.is_empty(),
-            "live obstacle at z=-0.17 over floor z=-0.39 must not be masked by static floor"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    // Low static walls in cz=-2 over a -0.39 m floor must match static voxels (not leak as live
-    // obstacles), and elongated live obstacle strips must split into compact <= 0.25 m half-span boxes.
-    #[test]
-    fn live_overlay_skips_low_static_wall() {
-        let dir = temp_dir("low_static_wall_overlay");
-        let pcd = dir.join("room.pcd");
-        let mut pts = Vec::new();
-        for ix in -10..=10 {
-            for iy in -5..=5 {
-                pts.push([ix as f64 * 0.2 + 0.1, iy as f64 * 0.2 + 0.1, -0.39]);
-            }
-        }
-        // Low static baseboard/curb at x=0.50, y=0.10, z=-0.15 -> voxel cz = floor(-0.15/0.2 - 0.5) = -2.
-        pts.push([0.50, 0.10, -0.15]);
-        write_ascii_pcd(&pcd, &pts);
-
-        let session = PlannerSession::new(Some(dir.join(".nav")));
-        let id = MapIdentity::new("curb_room", 1, "map");
-        let cfg = test_cfg();
-        session.prepare(&pcd, &id, &cfg, || false).unwrap();
-
-        let start = LtMlsPoint { x: -1.5, y: 0.1, z: 0.0 };
-        let skipped = session.filter_live_obstacles_to_regions(
-            "curb_room",
+        // Dynamic box (z in [0.25, 0.55]) directly under the 1.00 m lintel must be kept.
+        let under_lintel = session.filter_live_obstacles_to_aabbs(
+            "overhead_room",
             1,
             start,
             &cfg,
-            &[[0.50, 0.10, -0.15, -0.12]],
+            &[[0.30, 0.10, 0.25, 0.55]],
             32,
         );
         assert!(
-            skipped.is_empty(),
-            "static obstacle in cz=-2 must match static map and not leak: {skipped:?}"
+            !under_lintel.is_empty(),
+            "dynamic obstacle under overhead lintel must not be suppressed"
         );
 
-        // 1x4 elongated live obstacle strip (0.80 m long) must split into compact regions (<= 0.21 m).
-        let strip = session.filter_live_obstacles_to_regions(
-            "curb_room",
+        // Live return overlapping the static pillar at the same Z must be suppressed.
+        let static_hit = session.filter_live_obstacles_to_aabbs(
+            "overhead_room",
             1,
             start,
             &cfg,
-            &[
-                [0.10, -0.70, -0.15, 0.30],
-                [0.30, -0.70, -0.15, 0.30],
-                [0.50, -0.70, -0.15, 0.30],
-                [0.70, -0.70, -0.15, 0.30],
-            ],
+            &[[1.20, 0.70, 0.25, 0.85]],
             32,
         );
-        assert!(strip.len() >= 2, "0.80 m strip must split instead of bloating into one square");
         assert!(
-            strip.iter().all(|r| r.radius_xy_m <= 0.21),
-            "compact live regions must cap half-span <= 0.21 m, got {strip:?}"
+            static_hit.is_empty(),
+            "static wall at same Z must be suppressed, got {static_hit:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2334,6 +1988,88 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Bug 9b: metadata-only content_epoch bumps (unchanged map.pcd) allow clear_observed
+    // to refresh session epoch immediately, while stale epochs and changed files are rejected.
+    #[test]
+    fn clear_observed_metadata_epoch() {
+        let dir = temp_dir("clear_epoch_bump");
+        let pcd = dir.join("map.pcd");
+        write_ascii_pcd(&pcd, &floor_points(10, 5, Some(0)));
+
+        let id1 = MapIdentity::new("epoch_door", 1, "map");
+        let cfg = test_cfg();
+        let session = PlannerSession::new(None);
+        assert!(session.prepare(&pcd, &id1, &cfg, || false).unwrap());
+
+        let cols: Vec<ObservedClearColumn> = (-2..=2)
+            .map(|y| ObservedClearColumn {
+                x: 0.1,
+                y: (y as f64 + 0.5) * 0.2,
+                floor_z: f64::NAN,
+                clear_min_z: 0.2,
+                clear_max_z: 1.0,
+            })
+            .collect();
+
+        // Metadata-only bump (epoch 1 -> 2, unchanged map.pcd) succeeds and advances epoch.
+        let cleared = session.clear_observed("epoch_door", 2, &cols);
+        assert!(
+            cleared.applied && cleared.cleared_cells >= 20,
+            "clear_observed should succeed after metadata-only epoch bump: {cleared:?}"
+        );
+
+        // Stale older epoch (1 < 2) must be rejected.
+        let stale = session.clear_observed("epoch_door", 1, &cols);
+        assert!(!stale.applied, "stale older epoch must be rejected");
+
+        // Re-prepare at epoch 2, then modify map.pcd on disk: epoch 3 must be rejected.
+        write_ascii_pcd(&pcd, &floor_points(10, 5, Some(0)));
+        let session2 = PlannerSession::new(None);
+        let id2 = MapIdentity::new("epoch_door", 2, "map");
+        assert!(session2.prepare(&pcd, &id2, &cfg, || false).unwrap());
+        let mut pts_changed = floor_points(10, 5, Some(0));
+        pts_changed.push([1.9, 0.9, 0.0]);
+        write_ascii_pcd(&pcd, &pts_changed);
+        let changed = session2.clear_observed("epoch_door", 3, &cols);
+        assert!(
+            !changed.applied,
+            "clear_observed must reject epoch bump when map.pcd file stamp changed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Metadata-only epoch bumps refresh session epoch in live-obstacle AABB filtering
+    // while rejecting stale epochs and on-disk file changes.
+    #[test]
+    fn live_filter_metadata_epoch() {
+        let dir = temp_dir("live_filter_epoch_bump");
+        let pcd = dir.join("map.pcd");
+        write_ascii_pcd(&pcd, &floor_points(10, 5, None));
+
+        let cfg = test_cfg();
+        let start = LtMlsPoint { x: -1.5, y: 0.1, z: 0.0 };
+        let live_cols = [[0.50, 0.10, 0.25, 0.80]];
+
+        // filter_live_obstacles_to_aabbs accepts metadata-only bump (1 -> 2) and rejects stale (1).
+        let s_aabb = PlannerSession::new(None);
+        assert!(s_aabb.prepare(&pcd, &MapIdentity::new("epoch_live", 1, "map"), &cfg, || false).unwrap());
+        let aabbs = s_aabb.filter_live_obstacles_to_aabbs("epoch_live", 2, start, &cfg, &live_cols, 16);
+        assert!(!aabbs.is_empty(), "aabbs filter must succeed after metadata-only epoch bump");
+        let stale_aabbs = s_aabb.filter_live_obstacles_to_aabbs("epoch_live", 1, start, &cfg, &live_cols, 16);
+        assert!(stale_aabbs.is_empty(), "aabbs filter must reject stale epoch");
+
+        // Modifying map.pcd on disk causes the filter to reject epoch 3.
+        let mut pts_changed = floor_points(10, 5, None);
+        pts_changed.push([1.9, 0.9, 0.0]);
+        write_ascii_pcd(&pcd, &pts_changed);
+        assert!(s_aabb
+            .filter_live_obstacles_to_aabbs("epoch_live", 3, start, &cfg, &live_cols, 16)
+            .is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

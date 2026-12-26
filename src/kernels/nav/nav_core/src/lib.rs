@@ -5,10 +5,8 @@
 //! `lingtu_nav_local`, `lingtu_nav_ctrl`).
 
 pub use lingtu_nav_ctrl::{control, mppi_3d, nav_fsm, nav_gates, recovery};
-pub use lingtu_nav_geom::{body, scan_grid, terrain};
-pub use lingtu_nav_local::{
-    dyn_astar, dynamic_clear, esdf_3d, local_map, motion_layer, surface_classify,
-};
+pub use lingtu_nav_geom::{body, scan_grid};
+pub use lingtu_nav_local::{dyn_astar, esdf_3d, local_map, motion_layer, surface_classify};
 
 pub const LT_NAV_CORE_ABI_VERSION: u32 = 7;
 
@@ -18,7 +16,6 @@ mod w6_bench {
     use std::time::Instant;
 
     use crate::control::LtNavTwist;
-    use crate::dynamic_clear::{DynamicClearCore, DynamicClearParams};
     use crate::esdf_3d::LocalEsdf3d;
     use crate::local_map::{LocalMapConfig, LocalObstacleMap};
     use crate::mppi_3d::{Mppi3dConfig, Mppi3dController};
@@ -46,7 +43,6 @@ mod w6_bench {
         // Synthesize 20k Livox MID-360 indoor corridor scan
         const N_PTS: usize = 20_000;
         let mut scan_xyzh = Vec::with_capacity(N_PTS * 4);
-        let mut scan_xyz = Vec::with_capacity(N_PTS * 3);
         let mut rng = 0xABCD_1234_5678_90EFu64;
         let mut next_f32 = || -> f32 {
             rng = rng
@@ -62,7 +58,6 @@ mod w6_bench {
             let y = r * el.cos() * az.sin();
             let z = (0.35 + r * el.sin()).clamp(-0.02, 2.2);
             scan_xyzh.extend_from_slice(&[x, y, z, 1.0]);
-            scan_xyz.extend_from_slice(&[x, y, z]);
         }
 
         let mut lm = LocalObstacleMap::new(LocalMapConfig::default()).unwrap();
@@ -87,21 +82,6 @@ mod w6_bench {
         let live_obs_us = median_us(2, 7, 10, || {
             let cols = lm.extract_live_obstacle_columns(0.20, [0.0, 0.0, 0.35], 4.5, 0.0, 0.75);
             black_box(cols.len());
-        });
-
-        // DynamicClearCore 20k rolling + 20k current scan
-        let mut dc = DynamicClearCore::new(DynamicClearParams::default());
-        let _ = dc.filter(&scan_xyzh, &scan_xyz, Some([0.0, 0.0, 0.35]), 1.0);
-        let mut stamp = 1.1;
-        let dc_us = median_us(2, 7, 5, || {
-            stamp += 0.1;
-            let r = dc.filter(
-                black_box(&scan_xyzh),
-                black_box(&scan_xyz),
-                Some([0.0, 0.0, 0.35]),
-                stamp,
-            );
-            black_box(r.stats.kept_points);
         });
 
         // MPPI 3D step with dynamic predictions + corridor obstacles
@@ -224,7 +204,7 @@ mod w6_bench {
         });
 
         println!(
-            "[W6_BENCH nav_core] local_map_20k_update_pack={lm_update_us:.1}us | extract_clear_cols={clear_cols_us:.1}us | extract_live_obs={live_obs_us:.1}us | dynamic_clear_20k={dc_us:.1}us | mppi_3d_dyn_step={mppi_us:.1}us"
+            "[W6_BENCH nav_core] local_map_20k_update_pack={lm_update_us:.1}us | extract_clear_cols={clear_cols_us:.1}us | extract_live_obs={live_obs_us:.1}us | mppi_3d_dyn_step={mppi_us:.1}us"
         );
     }
 
@@ -258,7 +238,6 @@ mod w6_bench {
         let mut meas_buf = vec![0u8; meta0.bitmap_bytes];
         let mut free_buf = vec![0u8; meta0.bitmap_bytes];
         let mut frame_xyzh = vec![0.0f32; N_PTS * 4];
-        let mut frame_xyz = vec![0.0f32; N_PTS * 3];
 
         let mut step = 0usize;
         let mut last_inflated = 0usize;
@@ -304,37 +283,8 @@ mod w6_bench {
             t_upd / nc, t_pinf / nc, t_pmeas / nc, t_pfree / nc, lm.hit_bounds_count()
         );
 
-        let mut dc = DynamicClearCore::new(DynamicClearParams::default());
-        let mut dstep = 0usize;
-        let dc_moving_us = median_us(2, 7, 3, || {
-            dstep += 1;
-            let rx = dstep as f32 * 0.25;
-            let ped_y = -1.0 + (dstep as f32 * 0.15).sin();
-            for (i, &[bx, by, bz]) in base_rel.iter().enumerate() {
-                let (wx, wy) = if i < 600 {
-                    (rx + 2.0 + (i % 15) as f32 * 0.03, ped_y + ((i / 15) % 15) as f32 * 0.03)
-                } else {
-                    (rx + bx, by)
-                };
-                frame_xyzh[i * 4] = wx;
-                frame_xyzh[i * 4 + 1] = wy;
-                frame_xyzh[i * 4 + 2] = bz;
-                frame_xyzh[i * 4 + 3] = 1.0;
-                frame_xyz[i * 3] = wx;
-                frame_xyz[i * 3 + 1] = wy;
-                frame_xyz[i * 3 + 2] = bz;
-            }
-            let r = dc.filter(
-                black_box(&frame_xyzh),
-                black_box(&frame_xyz),
-                Some([rx as f64, 0.0, 0.35]),
-                1.0 + dstep as f64 * 0.1,
-            );
-            black_box(r.stats.kept_points);
-        });
-
         println!(
-            "[FALSIFY_MOVING nav_core] moving_local_map_20k_update_pack={lm_moving_us:.1}us | moving_dynamic_clear_20k={dc_moving_us:.1}us | inflated_cells={last_inflated}"
+            "[FALSIFY_MOVING nav_core] moving_local_map_20k_update_pack={lm_moving_us:.1}us | inflated_cells={last_inflated}"
         );
     }
 }

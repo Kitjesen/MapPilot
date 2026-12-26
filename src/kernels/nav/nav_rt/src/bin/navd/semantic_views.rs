@@ -58,9 +58,8 @@ fn ray_has_obstacle(grid: &GridView<'_>, x0: f64, y0: f64, x1: f64, y1: f64) -> 
 
 fn grid_from_execution(
     grid: &msg::ExplorationExecutionGrid,
-    risk_limit: f64,
+    view: &ExecutionGrid<'_>,
 ) -> Result<(Vec<i8>, usize, usize, f64, f64, f64), &'static str> {
-    let view = ExecutionGrid::new(grid, risk_limit)?;
     let w = grid.info.width as usize;
     let h = grid.info.height as usize;
     let res = grid.info.resolution as f64;
@@ -182,10 +181,10 @@ pub(super) fn compute_semantic_view_candidates(
     scene: &mut AsyncObstacleScene,
 ) -> Result<(Vec<msg::SemanticViewCandidate>, bool), &'static str> {
     if !grid.terrain_risk_ready {
-        eprintln!("[semantic_views] not ready: terrain_risk_ready=false");
         return Err("semantic_search_inputs_not_ready");
     }
-    let (mut cells, w, h, res, ox, oy) = grid_from_execution(grid, risk_limit)?;
+    let exec_view = ExecutionGrid::new(grid, risk_limit)?;
+    let (mut cells, w, h, res, ox, oy) = grid_from_execution(grid, &exec_view)?;
 
     // Clear the LiDAR self-filter/downward blind spot under the robot so Dijkstra
     // reaches surrounding free ground without modifying any obstacle cells.
@@ -226,47 +225,15 @@ pub(super) fn compute_semantic_view_candidates(
         if cells[ridx] == CELL_UNKNOWN {
             cells[ridx] = CELL_FREE;
         } else if cells[ridx] == CELL_OCCUPIED {
-            let max_ring = (1.6 / res).ceil().clamp(1.0, 8.0) as isize;
-            let mut best_dist = f64::INFINITY;
-            let mut snapped = None;
-            for r in 1..=max_ring {
-                for dr in -r..=r {
-                    for dc in -r..=r {
-                        if dr.abs() != r && dc.abs() != r {
-                            continue;
-                        }
-                        let nr = rc.row as isize + dr;
-                        let nc = rc.col as isize + dc;
-                        if nr >= 0 && nc >= 0 && (nr as usize) < h && (nc as usize) < w {
-                            let idx = (nr as usize) * w + (nc as usize);
-                            if cells[idx] == CELL_FREE {
-                                let sx = ox + (nc as f64 + 0.5) * res;
-                                let sy = oy + (nr as f64 + 0.5) * res;
-                                let d = (sx - pose_pos[0]).hypot(sy - pose_pos[1]);
-                                if d <= 1.6 && d < best_dist {
-                                    best_dist = d;
-                                    snapped = Some([sx, sy]);
-                                }
-                            }
-                        }
-                    }
-                }
-                if snapped.is_some() {
-                    break;
-                }
-            }
-            if let Some(s) = snapped {
-                seed_pose = s;
+            let max_cells = (1.6 / res).ceil().clamp(1.0, 8.0) as isize;
+            if let Some(snapped) = exec_view.snap_free_near(pose_pos, max_cells) {
+                seed_pose = [snapped[0], snapped[1]];
             }
         }
     }
 
     let free_count = cells.iter().filter(|&&c| c == CELL_FREE).count();
     if free_count < 16 {
-        eprintln!(
-            "[semantic_views] not ready: terrain_ready={} free_count={} reachable=0 clusters=0 raw=0 chosen=0",
-            grid.terrain_risk_ready, free_count
-        );
         return Err("semantic_search_inputs_not_ready");
     }
 
@@ -291,32 +258,15 @@ pub(super) fn compute_semantic_view_candidates(
         &mut || false,
     );
     if !analysis.valid || analysis.reachable_free_cells < 8 {
-        eprintln!(
-            "[semantic_views] not ready: terrain_ready={} free_count={} valid={} reachable={} clusters={} raw=0 chosen=0",
-            grid.terrain_risk_ready,
-            free_count,
-            analysis.valid,
-            analysis.reachable_free_cells,
-            analysis.clusters.len()
-        );
         return Err("semantic_search_inputs_not_ready");
     }
     if analysis.clusters.is_empty() {
         if analysis.reachable_free_cells >= 25 {
-            eprintln!(
-                "[semantic_views] exhausted: terrain_ready={} free_count={} reachable={} clusters=0 raw=0 chosen=0",
-                grid.terrain_risk_ready, free_count, analysis.reachable_free_cells
-            );
             return Ok((Vec::new(), true));
         }
-        eprintln!(
-            "[semantic_views] not ready: terrain_ready={} free_count={} reachable={} clusters=0 raw=0 chosen=0",
-            grid.terrain_risk_ready, free_count, analysis.reachable_free_cells
-        );
         return Err("semantic_search_inputs_not_ready");
     }
 
-    let cluster_count = analysis.clusters.len();
     let sub_clusters = split_wide_clusters(&analysis.clusters, &grid_view, [pose_pos[0], pose_pos[1]], 4);
     let cam_range = if camera_range_m.is_finite() {
         camera_range_m.clamp(2.0, 12.0)
@@ -438,56 +388,31 @@ pub(super) fn compute_semantic_view_candidates(
 
     // Keep at least 4 local openings (<= 14 m route cost) before filling remaining slots up to 12.
     let mut chosen: Vec<RankedSemanticView> = Vec::new();
-    for item in &raw {
-        if item.route_cost_m > 14.0 {
-            continue;
-        }
-        if chosen
+    let push_distinct = |chosen: &mut Vec<RankedSemanticView>, item: &RankedSemanticView| {
+        if !chosen
             .iter()
             .any(|c| (item.x - c.x).hypot(item.y - c.y) < 2.2)
         {
-            continue;
+            chosen.push(item.clone());
         }
-        chosen.push(item.clone());
+    };
+    for item in raw.iter().filter(|i| i.route_cost_m <= 14.0) {
         if chosen.len() >= 4 {
             break;
         }
+        push_distinct(&mut chosen, item);
     }
     for item in &raw {
         if chosen.len() >= 12 {
             break;
         }
-        if chosen
-            .iter()
-            .any(|c| (item.x - c.x).hypot(item.y - c.y) < 2.2)
-        {
-            continue;
-        }
-        chosen.push(item.clone());
+        push_distinct(&mut chosen, item);
     }
     chosen.sort_by(|a, b| b.score.total_cmp(&a.score));
 
     let exhaustion = chosen.is_empty();
-    if exhaustion {
-        if analysis.reachable_free_cells < 25 {
-            eprintln!(
-                "[semantic_views] not ready: terrain_ready={} free_count={} reachable={} clusters={} raw={} chosen=0",
-                grid.terrain_risk_ready,
-                free_count,
-                analysis.reachable_free_cells,
-                cluster_count,
-                raw.len()
-            );
-            return Err("semantic_search_inputs_not_ready");
-        }
-        eprintln!(
-            "[semantic_views] exhausted: terrain_ready={} free_count={} reachable={} clusters={} raw={} chosen=0",
-            grid.terrain_risk_ready,
-            free_count,
-            analysis.reachable_free_cells,
-            cluster_count,
-            raw.len()
-        );
+    if exhaustion && analysis.reachable_free_cells < 25 {
+        return Err("semantic_search_inputs_not_ready");
     }
     let out = chosen
         .into_iter()
@@ -527,62 +452,52 @@ impl NavdRuntime {
             candidates: Vec::new(),
         };
 
-        if !req.boot_id.is_empty() && req.boot_id != self.boot_id {
-            reply.reason = "boot_id_mismatch".to_owned();
-            let _ = res_pub.publish(&reply);
-            return;
-        }
-        if req.map_id != self.map_id || req.map_content_epoch != self.map_content_epoch {
-            reply.reason = "map_identity_mismatch".to_owned();
-            let _ = res_pub.publish(&reply);
-            return;
-        }
-        if req.frame_epoch > 0 && req.frame_epoch != self.semantic_view_frame_epoch {
-            reply.reason = "frame_epoch_mismatch".to_owned();
-            let _ = res_pub.publish(&reply);
-            return;
-        }
-        let Some((pose_pos, pose_yaw)) = self.pose else {
-            reply.reason = "semantic_search_inputs_not_ready".to_owned();
-            let _ = res_pub.publish(&reply);
-            return;
+        let reject_reason = if !req.boot_id.is_empty() && req.boot_id != self.boot_id {
+            Some("boot_id_mismatch")
+        } else if req.map_id != self.map_id || req.map_content_epoch != self.map_content_epoch {
+            Some("map_identity_mismatch")
+        } else if req.frame_epoch > 0 && req.frame_epoch != self.semantic_view_frame_epoch {
+            Some("frame_epoch_mismatch")
+        } else if self.pose.is_none()
+            || !self
+                .exec_grid
+                .as_ref()
+                .is_some_and(|(_, at)| mono_s - *at <= self.cfg.segment_map_max_age_s)
+        {
+            Some("semantic_search_inputs_not_ready")
+        } else {
+            None
         };
-        let max_age_s = self.cfg.segment_map_max_age_s;
-        let Some((grid, grid_at)) = self.exec_grid.as_ref() else {
-            reply.reason = "semantic_search_inputs_not_ready".to_owned();
-            let _ = res_pub.publish(&reply);
-            return;
-        };
-        if mono_s - *grid_at > max_age_s {
-            reply.reason = "semantic_search_inputs_not_ready".to_owned();
-            let _ = res_pub.publish(&reply);
-            return;
-        }
 
-        match compute_semantic_view_candidates(
-            grid,
-            pose_pos,
-            pose_yaw,
-            self.cfg.segment_risk_resume,
-            req.camera_range_m,
-            req.camera_horizontal_fov_rad,
-            &req.views,
-            &self.geofence,
-            &mut self.scene,
-        ) {
-            Ok((candidates, exhausted)) => {
-                reply.available = true;
-                reply.geometry_exhausted = exhausted;
-                reply.reason = if exhausted {
-                    "no_reachable_frontiers".to_owned()
-                } else {
-                    "ok".to_owned()
-                };
-                reply.candidates = candidates;
-            }
-            Err(reason) => {
-                reply.available = false;
-                reply.reason = reason.to_owned();
+        if let Some(reason) = reject_reason {
+            reply.reason = reason.to_owned();
+        } else {
+            let (pose_pos, pose_yaw) = self.pose.unwrap();
+            let (grid, _) = self.exec_grid.as_ref().unwrap();
+            match compute_semantic_view_candidates(
+                grid,
+                pose_pos,
+                pose_yaw,
+                self.cfg.segment_risk_resume,
+                req.camera_range_m,
+                req.camera_horizontal_fov_rad,
+                &req.views,
+                &self.geofence,
+                &mut self.scene,
+            ) {
+                Ok((candidates, exhausted)) => {
+                    reply.available = true;
+                    reply.geometry_exhausted = exhausted;
+                    reply.reason = if exhausted {
+                        "no_reachable_frontiers".to_owned()
+                    } else {
+                        "ok".to_owned()
+                    };
+                    reply.candidates = candidates;
+                }
+                Err(reason) => {
+                    reply.reason = reason.to_owned();
+                }
             }
         }
         let _ = res_pub.publish(&reply);

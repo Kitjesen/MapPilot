@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-from perception.backends import DetectorSpec, ObservationSource
+from perception.backends import DetectorSpec, ObservationSource, _merge_glass_obs
 from perception.frames import FrameDrop, FrameResult, FrameSynchronizer, SynchronizedFrame
 from perception.glass_observation import GlassObservationPublisher, build_glass_payload
 from perception.pipeline import PerceptionOutcome, PerceptionPipeline, PerceptionSettings
@@ -27,6 +27,8 @@ from runtime.stream import In, Out
 logger = logging.getLogger(__name__)
 
 _PUBLISHABLE_OUTCOMES = frozenset({"positive", "negative", "degraded"})
+_EMPTY_GLASS_HEARTBEAT_S = 0.35
+_WORKER_STOP_TIMEOUT_S = 3.0
 
 
 @register("perception", "scene", description="RGB-D semantic scene perception module")
@@ -84,6 +86,7 @@ class PerceptionModule(Module, layer=3):
         self._pending: SynchronizedFrame | None = None
         self._latest_accepted_ts: float | None = None
         self._latest_published_ts: float | None = None
+        self._latest_glass_published_ts: float | None = None
         self._context_revision = self._synchronizer.context_revision()
         self._observation_sequence = 0
         self._spatial_reset_pending = False
@@ -106,13 +109,23 @@ class PerceptionModule(Module, layer=3):
         self._failure_counts: dict[str, int] = {}
         self._glass_publisher = GlassObservationPublisher(enabled=publish_glass_zenoh)
         self._last_had_glass = False
+        self._last_empty_glass_pub_s = 0.0
         self._last_glass_payload: dict[str, Any] | None = None
+        self._glass_condition = threading.Condition()
+        self._glass_pending: tuple[SynchronizedFrame, tuple[Any, ...], bool] | None = None
+        self._glass_worker: threading.Thread | None = None
+        self._glass_deferred = False
 
     def setup(self) -> None:
         """Load the configured backend before exposing any input callback."""
 
         try:
             self._pipeline.setup()
+            source = getattr(self._pipeline, "_source", None)
+            set_defer = getattr(source, "set_defer_glass_recon", None)
+            if callable(set_defer) and callable(getattr(source, "observe_glass_only", None)):
+                set_defer(True)
+                self._glass_deferred = True
             self.color_image.subscribe(self._on_color)
             self.depth_image.subscribe(self._on_depth)
             self.camera_info.subscribe(self._on_camera_info)
@@ -125,7 +138,7 @@ class PerceptionModule(Module, layer=3):
         self._setup_complete = True
 
     def start(self) -> None:
-        """Start the sole inference worker after setup has loaded the backend."""
+        """Start the inference worker and optional decoupled glass worker."""
 
         if not self._setup_complete:
             raise RuntimeError("PerceptionModule.setup() must complete before start()")
@@ -140,11 +153,23 @@ class PerceptionModule(Module, layer=3):
                 daemon=True,
             )
             worker = self._worker
+        glass_worker: threading.Thread | None = None
+        if self._glass_deferred:
+            with self._glass_condition:
+                self._glass_pending = None
+                self._glass_worker = threading.Thread(
+                    target=self._glass_worker_main,
+                    name="perception-glass-worker",
+                    daemon=True,
+                )
+                glass_worker = self._glass_worker
         super().start()
         worker.start()
+        if glass_worker is not None:
+            glass_worker.start()
 
     def stop(self) -> None:
-        """Close inputs, discard pending work, then wait for in-flight inference."""
+        """Close inputs, discard pending work, and join workers within bounded timeout."""
 
         with self._stop_lock:
             if self._stop_started:
@@ -159,10 +184,22 @@ class PerceptionModule(Module, layer=3):
                 self._shutdown = True
                 self._condition.notify_all()
                 worker = self._worker
+            with self._glass_condition:
+                self._glass_pending = None
+                self._glass_condition.notify_all()
+                glass_worker = self._glass_worker
+            if glass_worker is not None and glass_worker is not threading.current_thread():
+                glass_worker.join(timeout=_WORKER_STOP_TIMEOUT_S)
             if worker is None:
                 self._close_pipeline_once()
             elif worker is not threading.current_thread():
-                worker.join()
+                worker.join(timeout=_WORKER_STOP_TIMEOUT_S)
+                if worker.is_alive():
+                    logger.warning(
+                        "PerceptionModule worker still busy after %.1fs; closing publisher cleanly",
+                        _WORKER_STOP_TIMEOUT_S,
+                    )
+                    self._glass_publisher.close()
 
     def startup_readiness(self) -> str | None:
         """Require a live worker and loaded detector without gating Gateway on scene frames."""
@@ -220,6 +257,15 @@ class PerceptionModule(Module, layer=3):
                 "detector_tracker_ready": bool(
                     source_health.get("detector_tracker_ready", False)
                 ),
+                "glass_depth_prior_ready": bool(
+                    source_health.get("glass_depth_prior_ready", False)
+                ),
+                "glass_mask_model_ready": bool(
+                    source_health.get("glass_mask_model_ready", False)
+                ),
+                "glass_publisher_ready": bool(self._glass_publisher.ready),
+                "glass_published_count": int(self._glass_publisher.published_count),
+                "glass_failed_count": int(self._glass_publisher.failed_count),
                 "detector": {
                     "configured_backend": self._detector_name,
                     "backend": str(
@@ -281,6 +327,7 @@ class PerceptionModule(Module, layer=3):
                 self._pending = None
                 self._latest_accepted_ts = None
                 self._latest_published_ts = None
+                self._latest_glass_published_ts = None
                 invalidation_reason = "context_changed"
                 if any(
                     isinstance(result, FrameDrop)
@@ -306,6 +353,11 @@ class PerceptionModule(Module, layer=3):
                     invalidation_reason,
                 )
         if invalidation_reason:
+            with self._publish_lock:
+                self._last_had_glass = False
+                self._last_empty_glass_pub_s = 0.0
+            with self._glass_condition:
+                self._glass_pending = None
             timestamp = next(
                 (
                     result.timestamp
@@ -439,19 +491,114 @@ class PerceptionModule(Module, layer=3):
                     publish_follow=not staged_follow,
                 )
         finally:
+            glass_worker = self._glass_worker
+            if glass_worker is not None and glass_worker is not threading.current_thread():
+                with self._glass_condition:
+                    self._glass_condition.notify_all()
+                glass_worker.join(timeout=1.0)
             self._close_pipeline_once()
 
     def _publish_glass_stage(self, frame: SynchronizedFrame, stage: Any) -> None:
-        instances = tuple(getattr(stage, "glass_observations", ()) or ())
-        if not instances and not self._last_had_glass:
+        outcome = getattr(stage, "outcome", None)
+        reason = str(getattr(stage, "reason", "") or "")
+        # Keep 2D glass-only scenes (`projection_empty`) and blurry frames (positive-only);
+        # never treat hard frame/detector errors as negative clear-space evidence.
+        if outcome is not None and reason not in {"blurry_image", "projection_empty"}:
             return
+        # On blurry frames the 2D detector was skipped; never emit empty clear-space heartbeats
+        # during fast turns that could falsely evict confirmed glass walls.
+        allow_empty = reason != "blurry_image"
+        det_glass = tuple(getattr(stage, "glass_observations", ()) or ())
+        if self._glass_deferred and self._glass_worker is not None and self._glass_worker.is_alive():
+            with self._glass_condition:
+                if not self._shutdown:
+                    self._glass_pending = (frame, det_glass, allow_empty)
+                    self._glass_condition.notify()
+            return
+        throttled = bool(getattr(stage, "glass_throttled", False))
+        self._publish_glass_instances(
+            frame,
+            det_glass,
+            throttled=throttled,
+            allow_empty=allow_empty,
+        )
+
+    def _glass_worker_main(self) -> None:
+        source = getattr(self._pipeline, "_source", None)
+        observe_glass_only = getattr(source, "observe_glass_only", None)
+        if not callable(observe_glass_only):
+            return
+        while True:
+            with self._glass_condition:
+                while self._glass_pending is None and not self._shutdown:
+                    self._glass_condition.wait()
+                if self._shutdown:
+                    return
+                item = self._glass_pending
+                self._glass_pending = None
+            assert item is not None
+            frame, det_glass, allow_empty = item
+            if self._glass_frame_stale_reason(frame):
+                continue
+            try:
+                recon_obs, throttled = observe_glass_only(frame)
+            except Exception as exc:
+                logger.warning("Glass recon worker frame failed: %s", exc)
+                if det_glass:
+                    self._publish_glass_instances(
+                        frame,
+                        det_glass,
+                        throttled=False,
+                        allow_empty=False,
+                    )
+                continue
+            merged = _merge_glass_obs(det_glass, tuple(recon_obs or ()))
+            self._publish_glass_instances(
+                frame,
+                merged,
+                throttled=bool(throttled),
+                allow_empty=allow_empty,
+            )
+
+    def _glass_frame_stale_reason(self, frame: SynchronizedFrame) -> str:
+        if frame.context_revision != self._synchronizer.context_revision():
+            return "context_changed"
+        with self._condition:
+            if frame.context_revision != self._context_revision:
+                return "context_changed"
+            if (
+                self._latest_glass_published_ts is not None
+                and frame.timestamp <= self._latest_glass_published_ts
+            ):
+                return "stale_frame"
+        return ""
+
+    def _publish_glass_instances(
+        self,
+        frame: SynchronizedFrame,
+        instances: tuple[Any, ...],
+        *,
+        throttled: bool,
+        allow_empty: bool = True,
+    ) -> None:
+        if not instances and (throttled or not allow_empty):
+            return
+        now = time.monotonic()
         with self._publish_lock:
-            if not self._can_publish() or self._frame_stale_reason(frame):
+            if not self._can_publish() or self._glass_frame_stale_reason(frame):
                 return
+            if not instances and not self._last_had_glass:
+                if (now - self._last_empty_glass_pub_s) < _EMPTY_GLASS_HEARTBEAT_S:
+                    return
             payload = build_glass_payload(frame, instances)
-            self._last_had_glass = bool(instances)
             self._last_glass_payload = payload
-            self._glass_publisher.publish(payload)
+            published = self._glass_publisher.publish(payload)
+            if published or not self._glass_publisher.enabled:
+                with self._condition:
+                    self._latest_glass_published_ts = float(frame.timestamp)
+                self._last_had_glass = bool(instances)
+                if not instances:
+                    self._last_empty_glass_pub_s = now
 
     def _publish_follow_stage(self, frame: SynchronizedFrame, stage: Any) -> int | None:
         with self._publish_lock:

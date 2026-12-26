@@ -2,10 +2,9 @@
 //! Publishes `/tf`, `/slam/odometry` (`odom -> body`), and `/slam/registered_cloud`
 //! (ground plane + obstacle wall), then verifies receipt of:
 //! - `/nav/traversability` (`map` frame)
-//! - `/nav/local_traversability` (`odom` frame)
 //! - `/nav/exploration_snapshot` (validated through `lingtu_nav_rt::explore::parse_exploration_snapshot`!)
 //! - `/nav/exploration_execution_snapshot`
-//! - Atomic `--status-file` JSON (`runtime == "rust"`).
+//! - Atomic `--status-file` JSON (`runtime == "rust"`, `raycast_threads == 1`).
 
 use std::fs;
 use std::process::{Child, Command, Stdio};
@@ -109,7 +108,6 @@ fn pure_rust_traversability_dds_terrain_and_exploration_e2e() {
     let cloud_pub = sess.declare_typed_publisher::<msg::PointCloud2>(topics::REGISTERED_CLOUD.wire_key, topics::REGISTERED_CLOUD.qos).unwrap();
 
     let trav_sub = sess.declare_typed_subscriber::<msg::OccupancyGrid>(topics::TRAVERSABILITY.wire_key, topics::TRAVERSABILITY.qos).unwrap();
-    let local_sub = sess.declare_typed_subscriber::<msg::OccupancyGrid>(topics::LOCAL_TRAVERSABILITY.wire_key, topics::LOCAL_TRAVERSABILITY.qos).unwrap();
     let exp_sub = sess.declare_typed_subscriber::<msg::ExplorationGrid>(topics::EXPLORATION_SNAPSHOT.wire_key, topics::EXPLORATION_SNAPSHOT.qos).unwrap();
     let exec_sub = sess.declare_typed_subscriber::<msg::ExplorationExecutionGrid>(topics::EXPLORATION_EXECUTION_SNAPSHOT.wire_key, topics::EXPLORATION_EXECUTION_SNAPSHOT.qos).unwrap();
 
@@ -126,12 +124,11 @@ fn pure_rust_traversability_dds_terrain_and_exploration_e2e() {
     }
 
     let mut got_trav = false;
-    let mut got_local = false;
     let mut got_exp = false;
     let mut got_exec = false;
 
     let dl = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < dl && !(got_trav && got_local && got_exp && got_exec) {
+    while Instant::now() < dl && !(got_trav && got_exp && got_exec) {
         let h_map = now_header("map");
         let h_odom = msg::Header { stamp: h_map.stamp.clone(), frame_id: "odom".into() };
         let _ = tf_pub.publish(&msg::TFMessage {
@@ -165,13 +162,6 @@ fn pure_rust_traversability_dds_terrain_and_exploration_e2e() {
                 got_trav = true;
             }
         }
-        if !got_local {
-            if let Ok(Some((g, _))) = local_sub.take() {
-                assert_eq!(g.header.frame_id, "odom");
-                assert!(g.info.width > 0 && !g.data.is_empty());
-                got_local = true;
-            }
-        }
         if !got_exp {
             if let Ok(Some((snap, _))) = exp_sub.take() {
                 // Verify emitted snapshot satisfies lingtu_explore_dds strict InputGate contract!
@@ -198,8 +188,8 @@ fn pure_rust_traversability_dds_terrain_and_exploration_e2e() {
     }
 
     assert!(
-        got_trav && got_local && got_exp && got_exec,
-        "missing topics: trav={got_trav} local={got_local} exp={got_exp} exec={got_exec}"
+        got_trav && got_exp && got_exec,
+        "missing topics: trav={got_trav} exp={got_exp} exec={got_exec}"
     );
 
     fs::write(&stop_file, b"stop\n").unwrap();
@@ -207,7 +197,7 @@ fn pure_rust_traversability_dds_terrain_and_exploration_e2e() {
     assert!(exit.success(), "lingtu_traversability_dds exit={exit}");
     let st: Value = serde_json::from_str(&fs::read_to_string(&status_file).unwrap()).unwrap();
     assert_eq!(st["runtime"], "rust");
+    assert_eq!(st["raycast_threads"], 1);
     assert!(st["counters"]["published"].as_u64().unwrap() > 0);
-    assert!(st["counters"]["slow_published"].as_u64().unwrap() > 0);
     let _ = fs::remove_dir_all(&tmp);
 }

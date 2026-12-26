@@ -6,11 +6,10 @@
 
 use std::collections::HashMap;
 use std::f64::consts::FRAC_PI_2;
-use std::hash::{BuildHasherDefault, Hasher};
 
 use lingtu_zenoh_bus::generated::messages as msg;
 
-use crate::traversability::RigidTransform;
+use crate::transform::RigidTransform;
 
 const MAX_DEPTH_VOXELS: usize = 4096;
 
@@ -131,9 +130,6 @@ pub struct DepthStats {
     pub active_voxels: usize,
     pub confirmed_voxels: usize,
     pub last_mono_s: Option<f64>,
-    pub ground_samples: usize,
-    pub ground_delta_z_m: Option<f64>,
-    pub ground_pitch_err_deg: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -145,8 +141,63 @@ struct VoxelState {
 
 #[derive(Clone, Copy)]
 enum DepthEncoding {
-    U16Le(f64),
+    U16Le { scale: f64, min_raw: u16, max_raw: u16 },
     F32Le,
+}
+
+impl DepthEncoding {
+    #[inline(always)]
+    fn read_valid(
+        self,
+        data: &[u8],
+        row: usize,
+        row_up: usize,
+        row_dn: usize,
+        u: usize,
+        min_r: f64,
+        max_r: f64,
+    ) -> Option<f64> {
+        match self {
+            Self::U16Le { scale, min_raw, max_raw } => {
+                let off = u * 2;
+                let raw = read_u16_le(data, row + off);
+                if raw < min_raw || raw > max_raw {
+                    return None;
+                }
+                let l = read_u16_le(data, row + off - 2);
+                let r = read_u16_le(data, row + off + 2);
+                let up = read_u16_le(data, row_up + off);
+                let dn = read_u16_le(data, row_dn + off);
+                if l == 0 || r == 0 || up == 0 || dn == 0 {
+                    return None;
+                }
+                let d = (raw as f64) * scale;
+                if d < min_r || d > max_r {
+                    return None;
+                }
+                let max_diff = raw
+                    .abs_diff(l)
+                    .max(raw.abs_diff(r))
+                    .max(raw.abs_diff(up))
+                    .max(raw.abs_diff(dn));
+                ((max_diff as f64) * scale <= 0.08_f64.max(0.06 * d)).then_some(d)
+            }
+            Self::F32Le => {
+                let off = u * 4;
+                let d = read_f32_le(data, row + off);
+                if !d.is_finite() || d < min_r || d > max_r {
+                    return None;
+                }
+                let lim = 0.08_f64.max(0.06 * d);
+                let ok = |v: f64| v > 0.0 && (v - d).abs() <= lim;
+                (ok(read_f32_le(data, row + off - 4))
+                    && ok(read_f32_le(data, row + off + 4))
+                    && ok(read_f32_le(data, row_up + off))
+                    && ok(read_f32_le(data, row_dn + off)))
+                    .then_some(d)
+            }
+        }
+    }
 }
 
 /// Build a body-from-camera `RigidTransform` using intrinsic ZYX `Rz(yaw) * Ry(pitch) * Rx(roll)`.
@@ -179,30 +230,6 @@ fn chassis_self_filtered(p_body: [f64; 3]) -> bool {
         && p_body[2] <= 0.12
 }
 
-#[derive(Default)]
-struct FastVoxelHasher(u64);
-
-impl Hasher for FastVoxelHasher {
-    #[inline(always)]
-    fn finish(&self) -> u64 {
-        self.0 ^ (self.0 >> 32)
-    }
-
-    #[inline(always)]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        }
-    }
-
-    #[inline(always)]
-    fn write_i32(&mut self, i: i32) {
-        self.0 = (self.0 ^ (i as u32 as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    }
-}
-
-type FastVoxelMap<K, V> = HashMap<K, V, BuildHasherDefault<FastVoxelHasher>>;
-
 #[inline(always)]
 fn read_u16_le(data: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([data[off], data[off + 1]])
@@ -218,18 +245,24 @@ pub struct DepthSupplementFilter {
     cam_to_body_r: [[f64; 3]; 3],
     cam_to_body_t: [f64; 3],
     voxel_size_m: f64,
-    voxels: FastVoxelMap<(i32, i32, i32), VoxelState>,
+    voxels: HashMap<(i32, i32, i32), VoxelState>,
     confirmed_points: Vec<[f64; 3]>,
     next_points_scratch: Vec<[f64; 3]>,
     keys_scratch: Vec<(i32, i32, i32)>,
-    frame_counts: FastVoxelMap<(i32, i32, i32), u16>,
+    frame_counts: HashMap<(i32, i32, i32), u16>,
     stats: DepthStats,
-    last_applied_mono_s: Option<f64>,
     last_source_stamp_s: Option<f64>,
 }
 
 impl DepthSupplementFilter {
-    pub fn new(cfg: DepthConfig, voxel_size_m: f64) -> Self {
+    pub fn new(mut cfg: DepthConfig, voxel_size_m: f64) -> Self {
+        cfg.min_range_m = cfg.min_range_m.clamp(0.10, 2.0);
+        cfg.max_range_m = cfg.max_range_m.clamp(cfg.min_range_m + 0.10, 5.0);
+        cfg.max_hz = cfg.max_hz.clamp(1.0, 30.0);
+        cfg.pixel_stride = cfg.pixel_stride.clamp(1, 16);
+        cfg.min_frame_hits = cfg.min_frame_hits.max(1);
+        cfg.confirm_frames = cfg.confirm_frames.clamp(1, 5);
+        cfg.ttl_s = cfg.ttl_s.clamp(0.10, 2.0);
         let enabled = cfg.enabled;
         let cam_to_body = transform_from_xyz_rpy(cfg.camera_to_body);
         let cam_to_body_r = cam_to_body.rot_matrix();
@@ -244,20 +277,16 @@ impl DepthSupplementFilter {
             cam_to_body_r,
             cam_to_body_t,
             voxel_size_m: res,
-            voxels: FastVoxelMap::with_capacity_and_hasher(512, BuildHasherDefault::default()),
+            voxels: HashMap::with_capacity(512),
             confirmed_points: Vec::new(),
             next_points_scratch: Vec::new(),
             keys_scratch: Vec::new(),
-            frame_counts: FastVoxelMap::with_capacity_and_hasher(
-                512,
-                BuildHasherDefault::default(),
-            ),
+            frame_counts: HashMap::with_capacity(512),
             stats: DepthStats {
                 enabled,
                 source: "none",
                 ..DepthStats::default()
             },
-            last_applied_mono_s: None,
             last_source_stamp_s: None,
         }
     }
@@ -275,7 +304,7 @@ impl DepthSupplementFilter {
         frame: &DepthFrame,
         intr: &DepthIntrinsics,
         map_body: &RigidTransform,
-        support_height_m: f64,
+        _support_height_m: f64,
         mono_s: f64,
     ) -> bool {
         if !self.cfg.enabled {
@@ -295,24 +324,22 @@ impl DepthSupplementFilter {
                 }
             }
         }
-        let min_period_s = 1.0 / self.cfg.max_hz.clamp(1.0, 30.0);
-        if let Some(prev_s) = self.last_applied_mono_s {
-            if mono_s >= prev_s && (mono_s - prev_s) < min_period_s {
-                return false;
-            }
-        }
 
         let eff_scale = if intr.depth_scale.is_finite() && intr.depth_scale > 0.0 {
             intr.depth_scale
         } else {
             self.cfg.depth_scale
         };
+        let min_r = self.cfg.min_range_m;
+        let max_r = self.cfg.max_range_m;
         let (enc, bpp) = match frame.encoding.as_str() {
             "16UC1" | "mono16" => {
                 if !eff_scale.is_finite() || eff_scale <= 0.0 {
                     return false;
                 }
-                (DepthEncoding::U16Le(eff_scale), 2usize)
+                let min_raw = ((min_r / eff_scale).floor().clamp(1.0, u16::MAX as f64)) as u16;
+                let max_raw = ((max_r / eff_scale).ceil().clamp(0.0, u16::MAX as f64)) as u16;
+                (DepthEncoding::U16Le { scale: eff_scale, min_raw, max_raw }, 2usize)
             }
             "32FC1" => (DepthEncoding::F32Le, 4usize),
             _ => return false,
@@ -342,11 +369,8 @@ impl DepthSupplementFilter {
         let inv_fy = 1.0 / (intr.fy * sy);
         let cx = intr.cx * sx;
         let cy = intr.cy * sy;
-        let stride = self.cfg.pixel_stride.clamp(1, 16);
-        let min_r = self.cfg.min_range_m.clamp(0.10, 2.0);
-        let max_r = self.cfg.max_range_m.clamp(min_r + 0.10, 5.0);
+        let stride = self.cfg.pixel_stride;
         let inv_res = 1.0 / self.voxel_size_m;
-        let expected_ground_z = -support_height_m;
 
         let r_cb = self.cam_to_body_r;
         let t_cb = self.cam_to_body_t;
@@ -354,139 +378,53 @@ impl DepthSupplementFilter {
         let t_mb = [map_body.tx, map_body.ty, map_body.tz];
 
         self.frame_counts.clear();
-        let mut g_n = 0usize;
-        let mut g_sum_dz = 0.0_f64;
-        let mut g_sum_x = 0.0_f64;
-        let mut g_sum_xx = 0.0_f64;
-        let mut g_sum_z = 0.0_f64;
-        let mut g_sum_xz = 0.0_f64;
-
         let mut prev_key = (i32::MIN, i32::MIN, i32::MIN);
         let mut prev_run: u16 = 0;
         let data = frame.data.as_slice();
         let step = frame.step;
 
-        let mut push_pixel = |d: f64, xn: f64, by0: f64, by1: f64, by2: f64| {
-            let pb0 = t_cb[0] + d * (r_cb[0][0] * xn + by0);
-            let pb1 = t_cb[1] + d * (r_cb[1][0] * xn + by1);
-            let pb2 = t_cb[2] + d * (r_cb[2][0] * xn + by2);
-            if chassis_self_filtered([pb0, pb1, pb2]) {
-                return;
-            }
-            if (0.60..=2.00).contains(&pb0)
-                && pb1.abs() <= 0.40
-                && (pb2 - expected_ground_z).abs() <= 0.10
-            {
-                g_n += 1;
-                g_sum_dz += pb2 - expected_ground_z;
-                g_sum_x += pb0;
-                g_sum_xx += pb0 * pb0;
-                g_sum_z += pb2;
-                g_sum_xz += pb0 * pb2;
-            }
-            let pm0 = t_mb[0] + r_mb[0][0] * pb0 + r_mb[0][1] * pb1 + r_mb[0][2] * pb2;
-            let pm1 = t_mb[1] + r_mb[1][0] * pb0 + r_mb[1][1] * pb1 + r_mb[1][2] * pb2;
-            let pm2 = t_mb[2] + r_mb[2][0] * pb0 + r_mb[2][1] * pb1 + r_mb[2][2] * pb2;
-            if !pm0.is_finite() || !pm1.is_finite() || !pm2.is_finite() {
-                return;
-            }
-            let key = (
-                (pm0 * inv_res).floor() as i32,
-                (pm1 * inv_res).floor() as i32,
-                (pm2 * inv_res).floor() as i32,
-            );
-            if key == prev_key {
-                prev_run = prev_run.saturating_add(1);
-                return;
-            }
-            if prev_run != 0 {
-                self.frame_counts
-                    .entry(prev_key)
-                    .and_modify(|c| *c = c.saturating_add(prev_run))
-                    .or_insert(prev_run);
-            }
-            prev_key = key;
-            prev_run = 1;
-        };
-
-        match enc {
-            DepthEncoding::U16Le(scale) => {
-                // Conservative integer range bounds reject zero/far pixels before touching neighbors.
-                let min_raw_lo = ((min_r / scale).floor().clamp(1.0, u16::MAX as f64)) as u16;
-                let max_raw_hi = ((max_r / scale).ceil().clamp(0.0, u16::MAX as f64)) as u16;
-                for v in (1..h - 1).step_by(stride) {
-                    let yn = (v as f64 - cy) * inv_fy;
-                    let by0 = r_cb[0][1] * yn + r_cb[0][2];
-                    let by1 = r_cb[1][1] * yn + r_cb[1][2];
-                    let by2 = r_cb[2][1] * yn + r_cb[2][2];
-                    let row = v * step;
-                    let row_up = row - step;
-                    let row_dn = row + step;
-                    for u in (1..w - 1).step_by(stride) {
-                        let u2 = u * 2;
-                        let raw = read_u16_le(data, row + u2);
-                        if raw < min_raw_lo || raw > max_raw_hi {
-                            continue;
-                        }
-                        let l = read_u16_le(data, row + u2 - 2);
-                        let r = read_u16_le(data, row + u2 + 2);
-                        let up = read_u16_le(data, row_up + u2);
-                        let dn = read_u16_le(data, row_dn + u2);
-                        if l == 0 || r == 0 || up == 0 || dn == 0 {
-                            continue;
-                        }
-                        let d = (raw as f64) * scale;
-                        if d < min_r || d > max_r {
-                            continue;
-                        }
-                        let max_diff = raw
-                            .abs_diff(l)
-                            .max(raw.abs_diff(r))
-                            .max(raw.abs_diff(up))
-                            .max(raw.abs_diff(dn));
-                        if (max_diff as f64) * scale > 0.08_f64.max(0.06 * d) {
-                            continue;
-                        }
-                        let xn = (u as f64 - cx) * inv_fx;
-                        push_pixel(d, xn, by0, by1, by2);
-                    }
+        for v in (1..h - 1).step_by(stride) {
+            let yn = (v as f64 - cy) * inv_fy;
+            let by0 = r_cb[0][1] * yn + r_cb[0][2];
+            let by1 = r_cb[1][1] * yn + r_cb[1][2];
+            let by2 = r_cb[2][1] * yn + r_cb[2][2];
+            let row = v * step;
+            let row_up = row - step;
+            let row_dn = row + step;
+            for u in (1..w - 1).step_by(stride) {
+                let Some(d) = enc.read_valid(data, row, row_up, row_dn, u, min_r, max_r) else {
+                    continue;
+                };
+                let xn = (u as f64 - cx) * inv_fx;
+                let pb0 = t_cb[0] + d * (r_cb[0][0] * xn + by0);
+                let pb1 = t_cb[1] + d * (r_cb[1][0] * xn + by1);
+                let pb2 = t_cb[2] + d * (r_cb[2][0] * xn + by2);
+                if chassis_self_filtered([pb0, pb1, pb2]) {
+                    continue;
                 }
-            }
-            DepthEncoding::F32Le => {
-                for v in (1..h - 1).step_by(stride) {
-                    let yn = (v as f64 - cy) * inv_fy;
-                    let by0 = r_cb[0][1] * yn + r_cb[0][2];
-                    let by1 = r_cb[1][1] * yn + r_cb[1][2];
-                    let by2 = r_cb[2][1] * yn + r_cb[2][2];
-                    let row = v * step;
-                    let row_up = row - step;
-                    let row_dn = row + step;
-                    for u in (1..w - 1).step_by(stride) {
-                        let u4 = u * 4;
-                        let d = read_f32_le(data, row + u4);
-                        if !d.is_finite() || d < min_r || d > max_r {
-                            continue;
-                        }
-                        let grad_lim = 0.08_f64.max(0.06 * d);
-                        let l = read_f32_le(data, row + u4 - 4);
-                        let r = read_f32_le(data, row + u4 + 4);
-                        let up = read_f32_le(data, row_up + u4);
-                        let dn = read_f32_le(data, row_dn + u4);
-                        if !(l > 0.0
-                            && (l - d).abs() <= grad_lim
-                            && r > 0.0
-                            && (r - d).abs() <= grad_lim
-                            && up > 0.0
-                            && (up - d).abs() <= grad_lim
-                            && dn > 0.0
-                            && (dn - d).abs() <= grad_lim)
-                        {
-                            continue;
-                        }
-                        let xn = (u as f64 - cx) * inv_fx;
-                        push_pixel(d, xn, by0, by1, by2);
-                    }
+                let pm0 = t_mb[0] + r_mb[0][0] * pb0 + r_mb[0][1] * pb1 + r_mb[0][2] * pb2;
+                let pm1 = t_mb[1] + r_mb[1][0] * pb0 + r_mb[1][1] * pb1 + r_mb[1][2] * pb2;
+                let pm2 = t_mb[2] + r_mb[2][0] * pb0 + r_mb[2][1] * pb1 + r_mb[2][2] * pb2;
+                if !pm0.is_finite() || !pm1.is_finite() || !pm2.is_finite() {
+                    continue;
                 }
+                let key = (
+                    (pm0 * inv_res).floor() as i32,
+                    (pm1 * inv_res).floor() as i32,
+                    (pm2 * inv_res).floor() as i32,
+                );
+                if key == prev_key {
+                    prev_run = prev_run.saturating_add(1);
+                    continue;
+                }
+                if prev_run != 0 {
+                    self.frame_counts
+                        .entry(prev_key)
+                        .and_modify(|c| *c = c.saturating_add(prev_run))
+                        .or_insert(prev_run);
+                }
+                prev_key = key;
+                prev_run = 1;
             }
         }
         if prev_run != 0 {
@@ -496,27 +434,9 @@ impl DepthSupplementFilter {
                 .or_insert(prev_run);
         }
 
-        self.stats.ground_samples = g_n;
-        if g_n >= 15 {
-            let nf = g_n as f64;
-            let mean_x = g_sum_x / nf;
-            let mean_z = g_sum_z / nf;
-            let var_x = g_sum_xx - nf * mean_x * mean_x;
-            self.stats.ground_delta_z_m = Some(g_sum_dz / nf);
-            self.stats.ground_pitch_err_deg = if var_x >= 1e-3 {
-                let slope = (g_sum_xz - nf * mean_x * mean_z) / var_x;
-                Some(slope.atan().to_degrees())
-            } else {
-                None
-            };
-        } else {
-            self.stats.ground_delta_z_m = None;
-            self.stats.ground_pitch_err_deg = None;
-        }
-
-        let ttl_s = self.cfg.ttl_s.clamp(0.10, 2.0);
-        let confirm = self.cfg.confirm_frames.clamp(1, 5);
-        let min_hits = self.cfg.min_frame_hits.max(1);
+        let ttl_s = self.cfg.ttl_s;
+        let confirm = self.cfg.confirm_frames;
+        let min_hits = self.cfg.min_frame_hits;
 
         for (&key, &cnt) in &self.frame_counts {
             if cnt < min_hits {
@@ -556,7 +476,6 @@ impl DepthSupplementFilter {
             }
         }
 
-        self.last_applied_mono_s = Some(mono_s);
         if frame.stamp_s.is_finite() && frame.stamp_s > 0.0 {
             self.last_source_stamp_s = Some(frame.stamp_s);
         }
@@ -569,7 +488,7 @@ impl DepthSupplementFilter {
         if self.voxels.is_empty() || !mono_s.is_finite() {
             return false;
         }
-        let ttl_s = self.cfg.ttl_s.clamp(0.10, 2.0);
+        let ttl_s = self.cfg.ttl_s;
         let prev_len = self.voxels.len();
         self.voxels
             .retain(|_, v| mono_s >= v.last_seen_mono_s && (mono_s - v.last_seen_mono_s) <= ttl_s);
@@ -583,14 +502,10 @@ impl DepthSupplementFilter {
         self.voxels.clear();
         self.confirmed_points.clear();
         self.frame_counts.clear();
-        self.last_applied_mono_s = None;
         self.last_source_stamp_s = None;
         self.stats.active_voxels = 0;
         self.stats.confirmed_voxels = 0;
         self.stats.last_mono_s = None;
-        self.stats.ground_samples = 0;
-        self.stats.ground_delta_z_m = None;
-        self.stats.ground_pitch_err_deg = None;
     }
 
     pub fn live_obstacle_columns(
@@ -598,6 +513,16 @@ impl DepthSupplementFilter {
         ground_z: f64,
         body_height_m: f64,
         col_res_m: f64,
+    ) -> Vec<[f64; 4]> {
+        self.live_obstacle_columns_filtered(ground_z, body_height_m, col_res_m, |_| true)
+    }
+
+    pub fn live_obstacle_columns_filtered(
+        &self,
+        ground_z: f64,
+        body_height_m: f64,
+        col_res_m: f64,
+        mut keep_point: impl FnMut([f64; 3]) -> bool,
     ) -> Vec<[f64; 4]> {
         if self.confirmed_points.is_empty()
             || !ground_z.is_finite()
@@ -613,10 +538,9 @@ impl DepthSupplementFilter {
         if z_lo > z_hi {
             return Vec::new();
         }
-        let mut cols: FastVoxelMap<(i32, i32), (u32, f64, f64)> =
-            FastVoxelMap::with_capacity_and_hasher(64, BuildHasherDefault::default());
-        for p in &self.confirmed_points {
-            if p[2] < z_lo || p[2] > z_hi {
+        let mut cols: HashMap<(i32, i32), (u32, f64, f64)> = HashMap::with_capacity(64);
+        for &p in &self.confirmed_points {
+            if p[2] < z_lo || p[2] > z_hi || !keep_point(p) {
                 continue;
             }
             let gx = (p[0] / col_res_m).floor() as i32;
@@ -839,9 +763,6 @@ mod tests {
             "expected confirmed voxels on blind-cone box at x~1.78, got {:?}",
             filter.confirmed_points()
         );
-        assert!(filter.stats().ground_samples >= 15);
-        assert!(filter.stats().ground_delta_z_m.unwrap().abs() < 0.04);
-        assert!(filter.stats().ground_pitch_err_deg.unwrap().abs() < 2.0);
     }
 
     #[test]

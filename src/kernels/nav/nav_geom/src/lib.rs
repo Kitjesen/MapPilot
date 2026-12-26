@@ -3,4 +3,3 @@
 
 pub mod body;
 pub mod scan_grid;
-pub mod terrain;

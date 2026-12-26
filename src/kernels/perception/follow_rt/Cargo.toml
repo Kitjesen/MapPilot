@@ -3,23 +3,18 @@ name = "lingtu_follow_rt"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Native Rust person-following runtime, TensorRT/HTTP vision backends, and lingtu_followd daemon"
+description = "Native Rust person-following runtime and TensorRT/HTTP vision backends"
 license = "Proprietary"
 
 [lib]
 name = "lingtu_follow_rt"
 path = "src/lib.rs"
 
-[[bin]]
-name = "lingtu_followd"
-path = "src/bin/lingtu_followd.rs"
-
 [dependencies]
 lingtu_follow_core = { path = "../follow_core" }
 lingtu_camera_rt = { path = "../../media/camera_rt" }
 lingtu_cloud_ai = { path = "../../decision/cloud_ai" }
 lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
-lingtu_nav_client = { path = "../../nav/nav_client" }
 base64 = "0.22"
 http = "1"
 http-body-util = "0.1"
@@ -33,7 +28,6 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 webpki-roots = "1"
 
 [target.'cfg(unix)'.dependencies]

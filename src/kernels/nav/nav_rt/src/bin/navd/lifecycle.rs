@@ -1,4 +1,5 @@
 use super::*;
+use lingtu_nav_rt::waypoints::MissionAction;
 
 impl NavdRuntime {
     pub(super) fn has_configured_static_map(&self) -> bool {
@@ -50,10 +51,7 @@ impl NavdRuntime {
         self.cancel_active_waypoint_mission(reason);
         self.mppi_local.reset();
         self.blockage_gate.reset();
-        self.proactive_replan.reset();
         self.recovery.reset();
-        self.lost_recovery.reset();
-        self.pending_relocalize_request_id = None;
         self.smoother.reset();
         true
     }
@@ -95,7 +93,7 @@ impl NavdRuntime {
         clear_cols: Option<&[lingtu_mls_core::session::ObservedClearColumn]>,
         allow_footprint_only: bool,
     ) {
-        const BLOCKAGE_TTL_S: f64 = 25.0;
+        const BLOCKAGE_TTL_S: f64 = 120.0;
         let _ = self.nav_fsm.prune_expired_blockages(mono_s, BLOCKAGE_TTL_S);
         if !self.nav_fsm.has_blockages()
             || self.scene.cloud_count() == 0
@@ -119,9 +117,36 @@ impl NavdRuntime {
                     }
                     let center = [r.center_x, r.center_y, r.center_z];
                     let approach_yaw = (r.center_y - pos[1]).atan2(r.center_x - pos[0]);
+                    let support_h = self.cfg.effective_support_height_m();
+                    let pose_ok = |check_yaw: f64| -> bool {
+                        if g.has_surface_layers() {
+                            let est_pitch = g.estimate_forward_pitch(center, check_yaw, support_h);
+                            match g.query_4wheel_support_pitched(
+                                [center[0], center[1]],
+                                check_yaw,
+                                center[2],
+                                est_pitch,
+                            ) {
+                                lingtu_nav_core::scan_grid::SupportQuery::Supported(sp) => {
+                                    g.full_body_occupancy_3d(
+                                        [center[0], center[1], sp.base_z],
+                                        check_yaw,
+                                        sp.pitch,
+                                        sp.roll,
+                                    ) == 0
+                                }
+                                lingtu_nav_core::scan_grid::SupportQuery::Unobserved => {
+                                    g.full_body_occupancy_3d(center, check_yaw, est_pitch, 0.0) == 0
+                                }
+                                lingtu_nav_core::scan_grid::SupportQuery::Blocked => false,
+                            }
+                        } else {
+                            g.pose_clear(center, check_yaw)
+                        }
+                    };
                     // Keep whenever any static/side obstacle or moving prediction still touches
                     // the robot's 3D body footprint at the blocked center.
-                    if !(g.pose_clear(center, approach_yaw) && g.pose_clear(center, yaw)) {
+                    if !(pose_ok(approach_yaw) && pose_ok(yaw)) {
                         return true;
                     }
                     if let Some(cols) = clear_cols {
@@ -184,7 +209,7 @@ impl NavdRuntime {
                 columns,
             });
         }
-        if force || mono_s - self.last_mls_clear_s < 0.50 {
+        if force || mono_s - self.last_mls_clear_s < 5.0 {
             return;
         }
         let Some((pos, _)) = self.pose else {
@@ -252,6 +277,8 @@ impl NavdRuntime {
         (true, loc_reason, require_loc_health)
     }
 
+    // Reserved for explicit mode switches (`CONFIGURE_MODE`) and true teleport jumps
+    // (`>= 2.0 m || >= 0.50 rad`); routine periodic map alignments must not call this.
     pub(super) fn reset_spatial_state(
         &mut self,
         clear_map_odom: bool,
@@ -270,7 +297,8 @@ impl NavdRuntime {
             self.last_map_odom_at_s = 0.0;
         }
         self.map_odom_buf.clear();
-        self.tracker.clear();
+        self.soft_replan_after_align = false;
+        self.route.clear();
         self.mppi_local.reset();
         self.local_esdf.invalidate();
         self.clear_global_path(global_path_pub);
@@ -624,13 +652,12 @@ impl NavdRuntime {
     }
 
     pub(super) fn reset_goal_executors(&mut self) {
-        self.tracker.clear();
+        self.route.clear();
         self.mppi_local.reset();
         self.smoother.reset();
         self.nav_fsm.reset();
         self.recovery.reset_history();
         self.blockage_gate.reset();
-        self.proactive_replan.reset();
     }
 
     pub(super) fn emit_goal_terminal(
@@ -663,6 +690,29 @@ impl NavdRuntime {
                 reason,
             );
         }
+    }
+
+    pub(super) fn goal_reached_in_recovery(&self, pos: [f64; 3], yaw: f64, on_stair: bool) -> bool {
+        self.active_goal.as_ref().is_some_and(|g| {
+            if g.has_unreached_via() {
+                return false;
+            }
+            let d_xy = (g.goal_xyz[0] - pos[0]).hypot(g.goal_xyz[1] - pos[1]);
+            let d_z = (g.goal_xyz[2] - pos[2]).abs();
+            let eff_rad = if on_stair {
+                g.acceptance_radius_m.min(0.18)
+            } else {
+                g.acceptance_radius_m
+            };
+            let eff_h_tol = if on_stair {
+                self.cfg.goal_height_tolerance_m.min(0.25)
+            } else {
+                self.cfg.goal_height_tolerance_m
+            };
+            let yaw_ok =
+                !g.align_terminal_yaw || normalize_angle(g.goal_yaw - yaw).abs() <= 0.15;
+            d_xy <= eff_rad && d_z <= eff_h_tol && yaw_ok
+        })
     }
 
     pub(super) fn finish_goal_reached(
@@ -700,7 +750,7 @@ impl NavdRuntime {
                     .last()
                     .map(|m| m.step.clone())
                     .or_else(|| g.chunk_steps.last().cloned());
-                let mut mission_action = lingtu_nav_rt::waypoints::MissionAction::Finished;
+                let mut mission_action = MissionAction::Finished;
                 let mut still_active = false;
                 if let Some(m) = self.waypoint_mission.as_mut() {
                     if g.via_milestones.len() > 1 {
@@ -713,10 +763,7 @@ impl NavdRuntime {
                     }
                     if let Some(term) = terminal {
                         let act = m.on_terminal_reached(&term, mono_s);
-                        if let lingtu_nav_rt::waypoints::MissionAction::DispatchChunk {
-                            continue_motion,
-                        } = act
-                        {
+                        if let MissionAction::DispatchChunk { continue_motion } = act {
                             self.waypoint_pending_dispatch = Some(continue_motion);
                         }
                         mission_action = act;
@@ -724,12 +771,12 @@ impl NavdRuntime {
                     still_active = m.is_active();
                 }
                 match mission_action {
-                    lingtu_nav_rt::waypoints::MissionAction::Finished => {
+                    MissionAction::Finished => {
                         self.lifecycle_state = enums::NavigationLifecycle::SUCCESS;
                         self.execution_state = enums::NavigationExecutionState::REACHED;
                         self.progress = 1.0;
                     }
-                    lingtu_nav_rt::waypoints::MissionAction::Failed(reason) => {
+                    MissionAction::Failed(reason) => {
                         self.lifecycle_state = enums::NavigationLifecycle::FAILED;
                         self.execution_state = enums::NavigationExecutionState::IDLE;
                         self.failure_code = reason;
@@ -779,8 +826,7 @@ impl NavdRuntime {
         }
         self.reset_goal_executors();
         self.replan_after_jump = false;
-        self.lost_recovery.reset();
-        self.pending_relocalize_request_id = None;
+        self.soft_replan_after_align = false;
         self.clear_global_path(None);
         self.clear_local_path(None);
         self.lifecycle_state = enums::NavigationLifecycle::CANCELLED;
@@ -814,8 +860,7 @@ impl NavdRuntime {
         };
         self.reset_goal_executors();
         self.replan_after_jump = false;
-        self.lost_recovery.reset();
-        self.pending_relocalize_request_id = None;
+        self.soft_replan_after_align = false;
         self.clear_global_path(None);
         self.clear_local_path(None);
         self.lifecycle_state = enums::NavigationLifecycle::FAILED;
@@ -831,9 +876,8 @@ impl NavdRuntime {
         if from_wp {
             let mono_s = self.start_instant.elapsed().as_secs_f64();
             if let Some(m) = self.waypoint_mission.as_mut() {
-                if let lingtu_nav_rt::waypoints::MissionAction::DispatchChunk {
-                    continue_motion,
-                } = m.on_leg_failed(reason, mono_s)
+                if let MissionAction::DispatchChunk { continue_motion } =
+                    m.on_leg_failed(reason, mono_s)
                 {
                     self.waypoint_pending_dispatch = Some(continue_motion);
                 }
@@ -872,7 +916,6 @@ impl NavdRuntime {
                 self.mppi_local.reset();
                 self.recovery.reset();
                 self.blockage_gate.clear_blocked_timer();
-                self.proactive_replan.clear_pending();
                 self.smoother.reset();
                 self.lifecycle_state = enums::NavigationLifecycle::RECOVERING;
                 self.recovery_state = enums::NavigationRecoveryState::ACTIVE;
@@ -892,6 +935,7 @@ impl NavdRuntime {
                 self.counters.plans_failed += 1;
                 self.fail_active_goal(&dec.reason, SEGMENT_STATE_FAILED, goal_pub, seg_status_pub);
             }
+            LT_NAV_ACTION_IGNORE => {}
             _ => {}
         }
     }

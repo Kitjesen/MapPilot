@@ -13,9 +13,8 @@ crate-type = ["rlib"]
 name = "octoplanner3d_headless"
 path = "src/bin/headless.rs"
 
-[[bin]]
-name = "octoplanner3d_verify_path"
-path = "src/bin/verify_path.rs"
+[dependencies]
+lingtu_map_io = { path = "../../maps/map_io" }
 
 [features]
 default = []

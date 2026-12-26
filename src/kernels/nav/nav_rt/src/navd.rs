@@ -4,7 +4,7 @@
 //! - `ObstacleScene3D`: 3D `LocalObstacleMap` + `ScanGrid` + `evaluate_final_safety_with_grid`
 //! - `GlobalPlanWorker`: async background `PlannerSession` (OctoPlanner3D + `.nav/` cache)
 //! - `RollingSegmentPlanner`: A* corridor planner over live `ExplorationExecutionGrid`
-//! - `PathTracker`: lookahead & heading-align path follower with smooth deceleration
+//! - `ActiveRoute`: active waypoint polyline and heading-alignment state
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
@@ -34,9 +34,9 @@ use lingtu_mls_core::session::{
     PlanRequest as MlsPlanRequest, PlanResult as MlsPlanResult, PlannerSession, TemporaryOverlay,
 };
 use lingtu_nav_core::control::{
-    apply_braking_scale, evaluate_final_safety_with_grid_pitched, linear_speed, LtNavAxisLimits,
+    evaluate_final_safety_with_grid_pitched, linear_speed, LtNavAxisLimits,
     LtNavCmdSafetyConfig, LtNavCmdSafetyDecision, LtNavFinalEvalInput, LtNavFinalSafetyParams,
-    LtNavSmootherConfig, LtNavTwist, LT_NAV_FEEDBACK_OPEN_LOOP, LT_SAFETY_REASON_CMD_LIMITED,
+    LtNavSmootherConfig, LtNavTwist,
 };
 use lingtu_nav_core::dyn_astar::{search_pool_size, DynAStar, LT_SCAN_ASTAR_SUCCESS};
 use lingtu_nav_core::local_map::{LocalMapConfig, LocalMapMeta, LocalObstacleMap};
@@ -54,7 +54,7 @@ use lingtu_zenoh_bus::generated::{enums, messages as msg};
 
 use crate::depth_supplement::{DepthConfig, DepthFrame, DepthIntrinsics, DepthStats};
 use crate::geofence::GeofenceStore;
-use crate::traversability::RigidTransform;
+use crate::transform::RigidTransform;
 
 
 mod gates;
@@ -108,8 +108,6 @@ pub struct NavdConfig {
     pub smoother_yaw_decel_rad_s2: Option<f64>,
     pub heading_align_enter_rad: f64,
     pub heading_align_exit_rad: f64,
-    pub lookahead_m: f64,
-    pub waypoint_reached_m: f64,
     pub goal_reached_m: f64,
     pub goal_height_tolerance_m: f64,
     pub recovery_translation_speed_mps: f64,
@@ -127,6 +125,8 @@ pub struct NavdConfig {
     pub live_obstacle_min_hits: u32,
     pub collision_cylinder_radius_m: f64,
     pub collision_cylinder_offset_m: f64,
+    pub vehicle_width_m: f64,
+    pub collision_hard_margin_m: f64,
     /// Half-length and half-width for turns and MPPI, including the platform's XY margin.
     pub turn_half_extents_m: Option<[f64; 2]>,
     pub collision_clearance_below_m: f64,
@@ -159,6 +159,7 @@ pub struct NavdConfig {
     pub control_loop_p95_utilization_limit: f64,
     pub local_map_debug_points: usize,
     pub depth_supplement: DepthConfig,
+    pub glass_depth_enabled: bool,
     pub glass_spec_intensity_min: f32,
     pub octo_options: LtMlsPlannerConfig,
     pub terrain_semantics_enabled: bool,
@@ -201,8 +202,6 @@ impl Default for NavdConfig {
             smoother_yaw_decel_rad_s2: None,
             heading_align_enter_rad: 0.9,
             heading_align_exit_rad: 0.35,
-            lookahead_m: 0.6,
-            waypoint_reached_m: 0.35,
             goal_reached_m: 0.25,
             goal_height_tolerance_m: 0.75,
             recovery_translation_speed_mps: 0.42,
@@ -220,6 +219,8 @@ impl Default for NavdConfig {
             live_obstacle_min_hits: 1,
             collision_cylinder_radius_m: 0.28,
             collision_cylinder_offset_m: 0.15,
+            vehicle_width_m: 0.0,
+            collision_hard_margin_m: 0.0,
             turn_half_extents_m: None,
             collision_clearance_below_m: 0.20,
             collision_clearance_above_m: 0.80,
@@ -254,6 +255,7 @@ impl Default for NavdConfig {
             control_loop_p95_utilization_limit: 0.85,
             local_map_debug_points: 0,
             depth_supplement: DepthConfig::default(),
+            glass_depth_enabled: true,
             glass_spec_intensity_min: crate::glass_barrier::DEFAULT_SPEC_INTENSITY_MIN,
             octo_options: default_planner_config(),
             terrain_semantics_enabled: true,
@@ -407,17 +409,11 @@ impl NavdConfig {
         if let Some(v) = env_f64("LINGTU_NAV_PATH_FOLLOWER_MAX_YAW_ACCEL_RAD_S2")? {
             cfg.max_yaw_accel_rad_s2 = v;
         }
-        if let Some(v) = env_f64("LINGTU_NAV_PATH_FOLLOWER_LOOKAHEAD_M")? {
-            cfg.lookahead_m = v;
-        }
         if let Some(v) = env_f64("LINGTU_NAV_PATH_FOLLOWER_HEADING_ALIGN_ENTER_RAD")? {
             cfg.heading_align_enter_rad = v;
         }
         if let Some(v) = env_f64("LINGTU_NAV_PATH_FOLLOWER_HEADING_ALIGN_EXIT_RAD")? {
             cfg.heading_align_exit_rad = v;
-        }
-        if let Some(v) = env_f64("LINGTU_NAV_WAYPOINT_REACHED_M")? {
-            cfg.waypoint_reached_m = v;
         }
         if let Some(v) = env_f64("LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M")? {
             cfg.goal_height_tolerance_m = v;
@@ -454,9 +450,7 @@ impl NavdConfig {
                 cfg.smoother_yaw_decel_rad_s2 = Some(v.clamp(0.5, 15.0));
             }
         }
-        if let Some(v) = env_f64("LINGTU_NAV_GOAL_REACHED_M")?
-            .or(env_f64("LINGTU_NAV_PATH_FOLLOWER_GOAL_TOLERANCE_M")?)
-        {
+        if let Some(v) = env_f64("LINGTU_NAV_GOAL_REACHED_M")? {
             cfg.goal_reached_m = v;
         }
         if let Some(v) = env_f64("LINGTU_NAV_SENSOR_OFFSET_X_M")? {
@@ -500,8 +494,10 @@ impl NavdConfig {
         if let Some(v) = env_f64("LINGTU_NAV_COLLISION_CLEARANCE_ABOVE_M")? {
             cfg.collision_clearance_above_m = v;
         }
+        let mut max_step_height_explicit = false;
         if let Some(v) = env_f64("LINGTU_NAV_MAX_STEP_HEIGHT_M")? {
             cfg.max_step_height_m = v;
+            max_step_height_explicit = true;
         }
         if let Some(v) = env_f64("LINGTU_NAV_MIN_TREAD_DEPTH_M")? {
             cfg.min_tread_depth_m = v;
@@ -521,9 +517,7 @@ impl NavdConfig {
         if let Some(v) = env_f64("LINGTU_NAV_TRACK_HALF_WIDTH_M")? {
             cfg.track_half_width_m = v;
         }
-        if let Some(v) = env_f64("LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M")?
-            .or(env_f64("LINGTU_NAV_SCAN_VOXEL_RESOLUTION_M")?)
-        {
+        if let Some(v) = env_f64("LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M")? {
             cfg.obstacle_voxel_size_m = v;
         }
         if let Some(v) = env_f64("LINGTU_NAV_SEGMENT_MAX_DISTANCE_M")? {
@@ -593,6 +587,9 @@ impl NavdConfig {
             cfg.depth_supplement.camera_to_body =
                 parse_csv_pose6(&v, "LINGTU_NAV_CAMERA_TO_BODY")?;
             cfg.depth_supplement.extrinsic_set = true;
+        }
+        if let Some(v) = env_opt("LINGTU_NAV_GLASS_DEPTH_ENABLED") {
+            cfg.glass_depth_enabled = parse_bool(&v, "LINGTU_NAV_GLASS_DEPTH_ENABLED")?;
         }
         if let Some(v) = env_f64("LINGTU_NAV_GLASS_SPEC_INTENSITY_MIN")? {
             if !v.is_finite() || v < 0.0 {
@@ -702,44 +699,6 @@ impl NavdConfig {
             cfg.octo_options.direct_support_only =
                 u8::from(parse_bool(&v, "LINGTU_NAV_OCTO_DIRECT_SUPPORT_ONLY")?);
         }
-        if let Some(v) = env_opt("LINGTU_NAV_OCTO_ENABLE_PREBLOCKED_COSTMAP") {
-            cfg.octo_options.enable_preblocked_costmap =
-                u8::from(parse_bool(&v, "LINGTU_NAV_OCTO_ENABLE_PREBLOCKED_COSTMAP")?);
-        }
-        if let Some(v) = env_opt("LINGTU_NAV_OCTO_LOWEST_TRAVERSABLE_ONLY") {
-            cfg.octo_options.lowest_traversable_only =
-                u8::from(parse_bool(&v, "LINGTU_NAV_OCTO_LOWEST_TRAVERSABLE_ONLY")?);
-        }
-        if let Some(v) = env_opt("LINGTU_NAV_OCTO_SAME_FLOOR_PREFERENCE") {
-            cfg.octo_options.same_floor_preference =
-                u8::from(parse_bool(&v, "LINGTU_NAV_OCTO_SAME_FLOOR_PREFERENCE")?);
-        }
-        if let Some(v) = env_f64("LINGTU_NAV_OCTO_SAME_FLOOR_Z_TOLERANCE_M")? {
-            cfg.octo_options.same_floor_z_tolerance = v;
-        }
-        if let Some(v) = env_opt("LINGTU_NAV_OCTO_SUPPORT_DEPTH_CELLS") {
-            cfg.octo_options.support_depth_cells = v
-                .parse()
-                .map_err(|_| "invalid LINGTU_NAV_OCTO_SUPPORT_DEPTH_CELLS")?;
-        }
-        if let Some(v) = env_opt("LINGTU_NAV_OCTO_SUPPORT_PATCH_RADIUS_CELLS") {
-            cfg.octo_options.support_patch_radius_cells = v
-                .parse()
-                .map_err(|_| "invalid LINGTU_NAV_OCTO_SUPPORT_PATCH_RADIUS_CELLS")?;
-        }
-        if let Some(v) = env_opt("LINGTU_NAV_OCTO_SUPPORT_PATCH_MIN_SAMPLES") {
-            cfg.octo_options.support_patch_min_samples = v
-                .parse()
-                .map_err(|_| "invalid LINGTU_NAV_OCTO_SUPPORT_PATCH_MIN_SAMPLES")?;
-        }
-        if let Some(v) = env_opt("LINGTU_NAV_OCTO_PREBLOCKED_RADIUS_CELLS") {
-            cfg.octo_options.preblocked_costmap_radius_cells = v
-                .parse()
-                .map_err(|_| "invalid LINGTU_NAV_OCTO_PREBLOCKED_RADIUS_CELLS")?;
-        }
-        if let Some(v) = env_f64("LINGTU_NAV_OCTO_PREBLOCKED_WEIGHT")? {
-            cfg.octo_options.preblocked_costmap_weight = v;
-        }
         if let Some(v) = env_opt("LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_RADIUS_CELLS") {
             cfg.octo_options.obstacle_clearance_radius_cells = v
                 .parse()
@@ -747,6 +706,31 @@ impl NavdConfig {
         }
         if let Some(v) = env_f64("LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_WEIGHT")? {
             cfg.octo_options.obstacle_clearance_weight = v;
+        }
+        if let Some(v) = env_opt("LINGTU_TERRAIN_SEMANTICS_ENABLED") {
+            cfg.terrain_semantics_enabled = parse_bool(&v, "LINGTU_TERRAIN_SEMANTICS_ENABLED")?;
+        }
+        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_RISK_WEIGHT")? {
+            cfg.terrain_cost_params.risk_weight = v.max(0.0);
+        }
+        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_NON_PREF_WEIGHT")? {
+            cfg.terrain_cost_params.non_pref_weight = v.max(0.0);
+        }
+        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_UNSTEPPABLE_BONUS")? {
+            cfg.terrain_cost_params.unsteppable_bonus = v.max(0.0);
+        }
+        if let Some(v) = env_opt("LINGTU_TERRAIN_SEMANTICS_MIN_OBS") {
+            let parsed = v
+                .parse::<i64>()
+                .map_err(|_| "invalid LINGTU_TERRAIN_SEMANTICS_MIN_OBS".to_owned())?;
+            cfg.terrain_cost_params.min_observed = parsed.clamp(1, 255) as u8;
+        } else {
+            cfg.terrain_cost_params.min_observed = DEFAULT_MIN_OBSERVED;
+        }
+        let mut terrain_support_explicit = false;
+        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_SUPPORT_HEIGHT_M")? {
+            cfg.terrain_cost_params.support_height_m = v.max(0.0);
+            terrain_support_explicit = true;
         }
 
         let mut i = 0usize;
@@ -839,8 +823,6 @@ impl NavdConfig {
                 "--path-follower-max-yaw-accel-rad-s2" => {
                     cfg.max_yaw_accel_rad_s2 = parse_f64(&mut i, a)?;
                 }
-                "--path-follower-lookahead-m" => cfg.lookahead_m = parse_f64(&mut i, a)?,
-                "--waypoint-reached-m" => cfg.waypoint_reached_m = parse_f64(&mut i, a)?,
                 "--goal-reached-m" | "--path-follower-goal-tolerance-m" => {
                     cfg.goal_reached_m = parse_f64(&mut i, a)?;
                 }
@@ -947,23 +929,8 @@ impl NavdConfig {
                     cfg.octo_options.direct_support_only =
                         u8::from(parse_bool(&next(&mut i)?, a)?);
                 }
-                "--octo-enable-preblocked-costmap" => {
-                    cfg.octo_options.enable_preblocked_costmap =
-                        u8::from(parse_bool(&next(&mut i)?, a)?);
-                }
-                "--octo-lowest-traversable-only" => {
-                    cfg.octo_options.lowest_traversable_only =
-                        u8::from(parse_bool(&next(&mut i)?, a)?);
-                }
-                "--octo-same-floor-preference" => {
-                    cfg.octo_options.same_floor_preference =
-                        u8::from(parse_bool(&next(&mut i)?, a)?);
-                }
                 "--octo-snap-radius-cells" => {
                     cfg.octo_options.snap_search_radius_cells = parse_i32(&mut i, a)?;
-                }
-                "--octo-support-depth-cells" => {
-                    cfg.octo_options.support_depth_cells = parse_i32(&mut i, a)?;
                 }
                 "--octo-support-height-m" => {
                     cfg.octo_options.support_height_m = parse_f64(&mut i, a)?;
@@ -971,23 +938,8 @@ impl NavdConfig {
                 "--octo-support-height-tolerance-m" => {
                     cfg.octo_options.support_height_tolerance_m = parse_f64(&mut i, a)?;
                 }
-                "--octo-support-patch-radius-cells" => {
-                    cfg.octo_options.support_patch_radius_cells = parse_i32(&mut i, a)?;
-                }
-                "--octo-support-patch-min-samples" => {
-                    cfg.octo_options.support_patch_min_samples = parse_i32(&mut i, a)?;
-                }
-                "--octo-preblocked-radius-cells" => {
-                    cfg.octo_options.preblocked_costmap_radius_cells = parse_i32(&mut i, a)?;
-                }
-                "--octo-preblocked-weight" => {
-                    cfg.octo_options.preblocked_costmap_weight = parse_f64(&mut i, a)?;
-                }
                 "--octo-floor-change-penalty" => {
                     cfg.octo_options.floor_change_penalty = parse_f64(&mut i, a)?;
-                }
-                "--octo-same-floor-z-tolerance-m" => {
-                    cfg.octo_options.same_floor_z_tolerance = parse_f64(&mut i, a)?;
                 }
                 "--octo-obstacle-clearance-radius-cells" => {
                     cfg.octo_options.obstacle_clearance_radius_cells = parse_i32(&mut i, a)?;
@@ -1004,40 +956,32 @@ impl NavdConfig {
                 "--octo-terminal-goal-z-tolerance-m" => {
                     cfg.octo_options.terminal_goal_z_tolerance_m = parse_f64(&mut i, a)?;
                 }
-                // Accept additional legacy tuning flags cleanly so existing launch units work unchanged.
-                "--use-traversability-cost" | "--live-obstacle-ray-clearing" => {
-                    let _ = parse_bool(&next(&mut i)?, a)?;
-                }
                 "--control-loop-deadline-miss-ratio-limit" => {
                     cfg.control_loop_deadline_miss_ratio_limit = parse_f64(&mut i, a)?;
                 }
                 "--control-loop-p95-utilization-limit" => {
                     cfg.control_loop_p95_utilization_limit = parse_f64(&mut i, a)?;
                 }
-                "--corridor-lookahead-m"
-                | "--segment-max-grid-cells"
-                | "--stop-confirmation-timeout-s"
+                // Compatibility no-ops still passed by sim/scripts/mujoco/ runners.
+                "--use-traversability-cost"
+                | "--corridor-lookahead-m"
                 | "--max-obstacle-points"
-                | "--local-planner-threads"
-                | "--live-obstacle-decay-s"
-                | "--live-obstacle-ray-clearing-interval-s"
-                | "--live-obstacle-max-clearing-rays"
-                | "--dynamic-min-cells"
-                | "--dynamic-min-speed-mps"
-                | "--dynamic-confirm-frames"
+                | "--local-planner-obstacle-height-max-m"
                 | "--traversability-max-age-s"
                 | "--terrain-map-max-age-s"
                 | "--cloud-pose-max-gap-s"
                 | "--input-future-tolerance-s"
-                | "--traversability-hard-cost"
-                | "--traversability-soft-cost"
-                | "--traversability-weight"
-                | "--local-planner-obstacle-height-min-m"
-                | "--local-planner-obstacle-height-max-m"
-                | "--teleop-traversability-soft-cost"
-                | "--teleop-traversability-hard-cost"
-                | "--teleop-planner-horizon-m"
-                | "--teleop-planner-max-deviation-deg" => {
+                | "--waypoint-reached-m"
+                | "--path-follower-lookahead-m"
+                | "--octo-support-depth-cells"
+                | "--octo-support-patch-radius-cells"
+                | "--octo-support-patch-min-samples"
+                | "--octo-enable-preblocked-costmap"
+                | "--octo-preblocked-radius-cells"
+                | "--octo-preblocked-weight"
+                | "--octo-lowest-traversable-only"
+                | "--octo-same-floor-preference"
+                | "--octo-same-floor-z-tolerance-m" => {
                     let _ = next(&mut i)?;
                 }
                 other => return Err(format!("unknown argument: {other}")),
@@ -1045,16 +989,20 @@ impl NavdConfig {
             i += 1;
         }
 
+        // RunPlan exports RobotConfig.collision_hard_margin under this existing name.
+        let margin = env_f64("LINGTU_TELEOP_OBSTACLE_MARGIN_M")?.unwrap_or(0.0);
+        if !margin.is_finite() || margin < 0.0 {
+            return Err("invalid vehicle dimensions or collision margin".into());
+        }
+        cfg.collision_hard_margin_m = margin;
+        if let Some(w) = width {
+            if !w.is_finite() || w <= 0.0 {
+                return Err("invalid vehicle dimensions or collision margin".into());
+            }
+            cfg.vehicle_width_m = w;
+        }
         if let (Some(l), Some(w)) = (length, width) {
-            // RunPlan exports RobotConfig.collision_hard_margin under this existing name.
-            let margin = env_f64("LINGTU_TELEOP_OBSTACLE_MARGIN_M")?.unwrap_or(0.0);
-            if !l.is_finite()
-                || l <= 0.0
-                || !w.is_finite()
-                || w <= 0.0
-                || !margin.is_finite()
-                || margin < 0.0
-            {
+            if !l.is_finite() || l <= 0.0 {
                 return Err("invalid vehicle dimensions or collision margin".into());
             }
             cfg.turn_half_extents_m = Some([0.5 * l + margin, 0.5 * w + margin]);
@@ -1096,30 +1044,16 @@ impl NavdConfig {
         cfg.octo_options.body_offset_m = cfg.collision_cylinder_offset_m.max(0.0);
         cfg.octo_options.body_clearance_below_m = cfg.collision_clearance_below_m.max(0.0);
         cfg.octo_options.body_clearance_above_m = cfg.collision_clearance_above_m.max(0.0);
-
-        if let Some(v) = env_opt("LINGTU_TERRAIN_SEMANTICS_ENABLED") {
-            cfg.terrain_semantics_enabled = parse_bool(&v, "LINGTU_TERRAIN_SEMANTICS_ENABLED")?;
+        if !(cfg.octo_options.support_height_m.is_finite() && cfg.octo_options.support_height_m > 0.05) {
+            cfg.octo_options.support_height_m = cfg.effective_support_height_m();
         }
-        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_RISK_WEIGHT")? {
-            cfg.terrain_cost_params.risk_weight = v.max(0.0);
+        if !max_step_height_explicit
+            && cfg.octo_options.max_step_height.is_finite()
+            && cfg.octo_options.max_step_height > 0.0
+        {
+            cfg.max_step_height_m = cfg.octo_options.max_step_height;
         }
-        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_NON_PREF_WEIGHT")? {
-            cfg.terrain_cost_params.non_pref_weight = v.max(0.0);
-        }
-        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_UNSTEPPABLE_BONUS")? {
-            cfg.terrain_cost_params.unsteppable_bonus = v.max(0.0);
-        }
-        if let Some(v) = env_opt("LINGTU_TERRAIN_SEMANTICS_MIN_OBS") {
-            let parsed = v
-                .parse::<i64>()
-                .map_err(|_| "invalid LINGTU_TERRAIN_SEMANTICS_MIN_OBS".to_owned())?;
-            cfg.terrain_cost_params.min_observed = parsed.clamp(1, 255) as u8;
-        } else {
-            cfg.terrain_cost_params.min_observed = DEFAULT_MIN_OBSERVED;
-        }
-        if let Some(v) = env_f64("LINGTU_TERRAIN_SEMANTICS_SUPPORT_HEIGHT_M")? {
-            cfg.terrain_cost_params.support_height_m = v.max(0.0);
-        } else if cfg.octo_options.support_height_m > 0.0 {
+        if !terrain_support_explicit && cfg.octo_options.support_height_m > 0.0 {
             cfg.terrain_cost_params.support_height_m = cfg.octo_options.support_height_m;
         }
 
@@ -1151,26 +1085,20 @@ impl NavdConfig {
                 maximum: vmax,
                 acceleration: self.max_accel_mps2,
                 deceleration: x_decel,
-                deadband: 0.0,
             },
             y: LtNavAxisLimits {
                 minimum: -vmax,
                 maximum: vmax,
                 acceleration: self.max_accel_mps2,
                 deceleration: y_decel,
-                deadband: 0.0,
             },
             yaw: LtNavAxisLimits {
                 minimum: -wmax,
                 maximum: wmax,
                 acceleration: self.max_yaw_accel_rad_s2,
                 deceleration: yaw_decel,
-                deadband: 0.0,
             },
-            feedback_mode: LT_NAV_FEEDBACK_OPEN_LOOP,
-            scale_velocities: 0,
             target_timeout_s: 0.5,
-            feedback_timeout_s: 0.2,
             max_step_s: 0.25,
             future_tolerance_s: 0.1,
         }
@@ -1214,7 +1142,6 @@ impl NavdConfig {
         let mut cfg = LtNavRecoveryConfig::default();
         cfg.rotate_speed = self.recovery_rotate_speed.min(self.max_yaw_rate_rad_s).max(0.15);
         cfg.translation_speed = self.recovery_translation_speed_mps.max(0.15);
-        cfg.min_translation_speed = cfg.min_translation_speed.min(cfg.translation_speed);
         cfg.min_rotate_speed = cfg.min_rotate_speed.min(cfg.rotate_speed);
         cfg.escape_distance_m = self.recovery_escape_distance_m.clamp(0.15, 0.48);
         cfg.timeout_s = self.recovery_timeout_s.max(1.0);
@@ -1230,20 +1157,18 @@ impl NavdConfig {
     }
 
     pub fn effective_lower_half_length_m(&self) -> f64 {
-        let base = if self.lower_body_half_length_m.is_finite() && self.lower_body_half_length_m > 0.0 {
-            self.lower_body_half_length_m
-        } else {
-            (self.collision_cylinder_offset_m + self.collision_cylinder_radius_m).max(0.25)
-        };
+        if self.lower_body_half_length_m.is_finite() && self.lower_body_half_length_m > 0.0 {
+            return self.lower_body_half_length_m;
+        }
+        let base = (self.collision_cylinder_offset_m + self.collision_cylinder_radius_m).max(0.25);
         self.turn_half_extents_m.map_or(base, |e| base.max(e[0]))
     }
 
     pub fn effective_lower_half_width_m(&self) -> f64 {
-        let base = if self.lower_body_half_width_m.is_finite() && self.lower_body_half_width_m > 0.0 {
-            self.lower_body_half_width_m
-        } else {
-            self.collision_cylinder_radius_m.max(0.18)
-        };
+        if self.lower_body_half_width_m.is_finite() && self.lower_body_half_width_m > 0.0 {
+            return self.lower_body_half_width_m;
+        }
+        let base = self.collision_cylinder_radius_m.max(0.18);
         self.turn_half_extents_m.map_or(base, |e| base.max(e[1]))
     }
 
@@ -1272,16 +1197,31 @@ impl NavdConfig {
         };
         let support_h = self.effective_support_height_m();
         let upper_hl = (self.collision_cylinder_offset_m + self.collision_cylinder_radius_m).max(0.30);
-        let upper_hw = self.collision_cylinder_radius_m.max(0.20);
-        let (upper_half_length_m, upper_half_width_m) = self
+        let upper_half_length_m = self
             .turn_half_extents_m
-            .map_or((upper_hl, upper_hw), |e| (upper_hl.max(e[0]), upper_hw.max(e[1])));
+            .map_or(upper_hl, |e| upper_hl.max(e[0]));
+        let upper_half_width_m = if self.vehicle_width_m.is_finite()
+            && self.vehicle_width_m > 0.0
+            && self.lower_body_half_width_m.is_finite()
+            && self.lower_body_half_width_m > 0.0
+        {
+            let margin = if self.collision_hard_margin_m.is_finite() {
+                self.collision_hard_margin_m.clamp(0.0, 0.04)
+            } else {
+                0.0
+            };
+            (0.5 * self.vehicle_width_m + margin).max(lower_hw)
+        } else {
+            let upper_hw = self.collision_cylinder_radius_m.max(0.20);
+            self.turn_half_extents_m
+                .map_or(upper_hw, |e| upper_hw.max(e[1]))
+        };
         BodyProfile3d {
             support_height_m: support_h,
             upper_half_length_m,
             upper_half_width_m,
             upper_clearance_below_m: self.collision_clearance_below_m.max(0.05),
-            upper_clearance_above_m: self.collision_clearance_above_m.max(0.25),
+            upper_clearance_above_m: self.collision_clearance_above_m.max(0.18),
             lower_half_length_m: lower_hl,
             lower_half_width_m: lower_hw,
             wheel_ground_margin_m: 0.06,
@@ -1300,7 +1240,7 @@ impl NavdConfig {
             max_step_height_m: self.max_step_height_m.clamp(0.12, 0.35),
             min_tread_depth_m: self.min_tread_depth_m.clamp(0.12, 0.40),
             max_climb_pitch_rad: self.max_climb_pitch_rad.clamp(0.35, 0.90),
-            max_occluded_bridge_m: (self.min_tread_depth_m * 2.0).clamp(0.32, 0.50),
+            max_occluded_bridge_m: (self.min_tread_depth_m * 2.8).clamp(0.48, 0.64),
         }
     }
 
@@ -2083,71 +2023,27 @@ pub fn plan_execution_segment_3d(
 }
 
 // ============================================================================
-// Pure-Pursuit + Heading-Align Path Tracker
+// Active Route State
 // ============================================================================
 
-#[derive(Clone, Debug)]
-pub enum TrackOutcome {
-    Follow { twist: LtNavTwist, progress: f32 },
-    Reached,
-}
-
 #[derive(Clone, Debug, Default)]
-pub struct PathTracker {
+pub struct ActiveRoute {
     pub waypoints: Vec<[f64; 3]>,
-    pub cursor: usize,
-    pub acceptance_radius_m: f64,
-    pub height_tolerance_m: f64,
-    pub goal_yaw: Option<f64>,
-    pub align_terminal_yaw: bool,
-    pub yaw_tolerance_rad: f64,
     pub aligning_heading: bool,
     pub last_heading_error_rad: f64,
-    pub total_length_m: f64,
 }
 
-impl PathTracker {
-    pub fn set_path(
-        &mut self,
-        waypoints: Vec<[f64; 3]>,
-        acceptance_radius_m: f64,
-        height_tolerance_m: f64,
-    ) {
-        self.set_path_with_yaw(waypoints, acceptance_radius_m, height_tolerance_m, None, false);
-    }
-
-    pub fn set_path_with_yaw(
-        &mut self,
-        waypoints: Vec<[f64; 3]>,
-        acceptance_radius_m: f64,
-        height_tolerance_m: f64,
-        goal_yaw: Option<f64>,
-        align_terminal_yaw: bool,
-    ) {
-        let mut total = 0.0;
-        for w in waypoints.windows(2) {
-            total += (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
-        }
+impl ActiveRoute {
+    pub fn set_path(&mut self, waypoints: Vec<[f64; 3]>) {
         self.waypoints = waypoints;
-        self.cursor = 0;
-        self.acceptance_radius_m = acceptance_radius_m.max(0.05);
-        self.height_tolerance_m = height_tolerance_m.max(0.2);
-        self.goal_yaw = goal_yaw.filter(|y| y.is_finite());
-        self.align_terminal_yaw = align_terminal_yaw && self.goal_yaw.is_some();
-        self.yaw_tolerance_rad = 0.15;
         self.aligning_heading = false;
         self.last_heading_error_rad = 0.0;
-        self.total_length_m = total;
     }
 
     pub fn clear(&mut self) {
         self.waypoints.clear();
-        self.cursor = 0;
-        self.goal_yaw = None;
-        self.align_terminal_yaw = false;
         self.aligning_heading = false;
         self.last_heading_error_rad = 0.0;
-        self.total_length_m = 0.0;
     }
 
     pub fn has_path(&self) -> bool {
@@ -2162,158 +2058,6 @@ impl PathTracker {
             flat.push(p[2]);
         }
         flat
-    }
-
-    /// Monotonically advance `cursor` to the closest upcoming polyline segment in 3D.
-    pub fn project_cursor(&mut self, pose_pos: [f64; 3], waypoint_reached_m: f64) -> [f64; 3] {
-        if self.waypoints.len() <= 1 {
-            return pose_pos;
-        }
-        let start_seg = self.cursor.saturating_sub(1);
-        let mut best_seg = start_seg.min(self.waypoints.len() - 2);
-        let mut best_proj = pose_pos;
-        let mut best_d_sq = f64::INFINITY;
-        for i in start_seg..(self.waypoints.len() - 1) {
-            let a = self.waypoints[i];
-            let b = self.waypoints[i + 1];
-            let abx = b[0] - a[0];
-            let aby = b[1] - a[1];
-            let abz = b[2] - a[2];
-            let len_sq = abx * abx + aby * aby + abz * abz;
-            let t = if len_sq > 1e-12 {
-                (((pose_pos[0] - a[0]) * abx
-                    + (pose_pos[1] - a[1]) * aby
-                    + (pose_pos[2] - a[2]) * abz)
-                    / len_sq)
-                    .clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let cand = [a[0] + t * abx, a[1] + t * aby, a[2] + t * abz];
-            let dz = cand[2] - pose_pos[2];
-            let d_sq =
-                (cand[0] - pose_pos[0]).powi(2) + (cand[1] - pose_pos[1]).powi(2) + 4.0 * dz * dz;
-            if d_sq < best_d_sq - 1e-9 {
-                best_d_sq = d_sq;
-                best_seg = i;
-                best_proj = cand;
-            }
-        }
-        self.cursor = self.cursor.max((best_seg + 1).min(self.waypoints.len() - 1));
-        while self.cursor + 1 < self.waypoints.len() {
-            let wp = self.waypoints[self.cursor];
-            let d = (wp[0] - pose_pos[0]).hypot(wp[1] - pose_pos[1]);
-            let dz = (wp[2] - pose_pos[2]).abs();
-            if d <= waypoint_reached_m.max(0.2) && dz <= 0.45 {
-                self.cursor += 1;
-            } else {
-                break;
-            }
-        }
-        best_proj
-    }
-
-    pub fn step(
-        &mut self,
-        pose_pos: [f64; 3],
-        pose_yaw: f64,
-        cfg: &NavdConfig,
-        speed_limit: Option<f64>,
-    ) -> TrackOutcome {
-        let Some(&goal) = self.waypoints.last() else {
-            return TrackOutcome::Reached;
-        };
-        let d_goal_xy = (goal[0] - pose_pos[0]).hypot(goal[1] - pose_pos[1]);
-        let d_goal_z = (goal[2] - pose_pos[2]).abs();
-        let wmax = cfg.max_yaw_rate_rad_s;
-        if d_goal_xy <= self.acceptance_radius_m && d_goal_z <= self.height_tolerance_m {
-            if self.align_terminal_yaw {
-                if let Some(target_yaw) = self.goal_yaw {
-                    let err = normalize_angle(target_yaw - pose_yaw);
-                    self.last_heading_error_rad = err;
-                    if err.abs() > self.yaw_tolerance_rad {
-                        self.aligning_heading = true;
-                        let floor = 0.25_f64.min(wmax);
-                        let mag = (1.8 * err.abs()).clamp(floor, wmax);
-                        let wz = mag.copysign(err);
-                        return TrackOutcome::Follow {
-                            twist: LtNavTwist {
-                                vx: 0.0,
-                                vy: 0.0,
-                                wz,
-                            },
-                            progress: 0.99,
-                        };
-                    }
-                }
-            }
-            self.aligning_heading = false;
-            self.last_heading_error_rad = 0.0;
-            return TrackOutcome::Reached;
-        }
-
-        let proj = self.project_cursor(pose_pos, cfg.waypoint_reached_m);
-
-        // Select lookahead target along remaining polyline.
-        let mut target = goal;
-        let mut accum = 0.0;
-        let mut prev = proj;
-        for &wp in &self.waypoints[self.cursor..] {
-            let seg = (wp[0] - prev[0]).hypot(wp[1] - prev[1]);
-            if accum + seg >= cfg.lookahead_m && seg > 1e-6 {
-                let frac = ((cfg.lookahead_m - accum) / seg).clamp(0.0, 1.0);
-                target = [
-                    prev[0] + frac * (wp[0] - prev[0]),
-                    prev[1] + frac * (wp[1] - prev[1]),
-                    prev[2] + frac * (wp[2] - prev[2]),
-                ];
-                break;
-            }
-            accum += seg;
-            prev = wp;
-            target = wp;
-        }
-
-        let dx = target[0] - pose_pos[0];
-        let dy = target[1] - pose_pos[1];
-        let desired_yaw = dy.atan2(dx);
-        let err = normalize_angle(desired_yaw - pose_yaw);
-        self.last_heading_error_rad = err;
-
-        if err.abs() > cfg.heading_align_enter_rad {
-            self.aligning_heading = true;
-        } else if err.abs() < cfg.heading_align_exit_rad {
-            self.aligning_heading = false;
-        }
-
-        let vmax = speed_limit
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map(|v| v.min(cfg.max_speed_mps))
-            .unwrap_or(cfg.max_speed_mps);
-
-        let twist = if self.aligning_heading {
-            LtNavTwist {
-                vx: 0.0,
-                vy: 0.0,
-                wz: (2.0 * err).clamp(-wmax, wmax),
-            }
-        } else {
-            let decel_speed = (2.0 * cfg.max_accel_mps2 * d_goal_xy).sqrt();
-            let heading_scale = err.cos().clamp(0.15, 1.0);
-            let mut vx = (vmax * heading_scale).min(decel_speed);
-            if d_goal_xy > self.acceptance_radius_m {
-                vx = vx.max(cfg.min_speed_mps.min(vmax));
-            }
-            let wz = (1.8 * err).clamp(-wmax, wmax);
-            LtNavTwist { vx, vy: 0.0, wz }
-        };
-
-        let progress = if self.total_length_m > 1e-3 {
-            (1.0 - d_goal_xy / self.total_length_m).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        };
-        TrackOutcome::Follow { twist, progress }
     }
 }
 
@@ -2466,6 +2210,7 @@ pub fn build_final_eval_input(
             has_no_go_regions: u8::from(has_no_go),
             manual_mode: u8::from(manual_mode),
             teleop_local_planner: u8::from(cfg.teleop_local_planner),
+            enforce_autonomy_braking: 0,
         },
         base_safety,
         command: cmd,
@@ -2532,6 +2277,17 @@ pub fn is_tf_jump_at_body(
     next: &RigidTransform,
     odom_body: Option<&RigidTransform>,
 ) -> bool {
+    is_tf_jump_thresh(prev, next, odom_body, 0.25, 0.15)
+}
+
+/// Body-frame TF discontinuity check with explicit translation (m) and rotation (rad) limits.
+pub fn is_tf_jump_thresh(
+    prev: &RigidTransform,
+    next: &RigidTransform,
+    odom_body: Option<&RigidTransform>,
+    trans_thresh_m: f64,
+    rot_thresh_rad: f64,
+) -> bool {
     let (dx, dy, dz) = if let Some(ob) = odom_body {
         let p0 = prev.compose(ob);
         let p1 = next.compose(ob);
@@ -2544,6 +2300,6 @@ pub fn is_tf_jump_at_body(
         .abs()
         .clamp(0.0, 1.0);
     let rot = 2.0 * dot.acos();
-    !trans.is_finite() || !rot.is_finite() || trans >= 0.25 || rot >= 0.15
+    !trans.is_finite() || !rot.is_finite() || trans >= trans_thresh_m || rot >= rot_thresh_rad
 }
 

@@ -6,6 +6,11 @@ use crate::surface3d::{LtExplorePose3D, SAME_FLOOR_DZ_M};
 
 // Tighter than TARE's 1.0 m vertical gate so stacked 1.5-1.8 m floors never short-circuit.
 pub const KEYPOSE_FLOOR_DZ_M: f64 = 0.60;
+// Allow gentle continuous outdoor slopes (~8.5 deg across a 6 m span -> <= 1.5 m) while
+// blocking stacked-floor vertical jumps directly above or below the robot.
+const KEYPOSE_SLOPE_GRADE_MAX: f64 = 0.15;
+const KEYPOSE_STACKED_FLOOR_XY_M: f64 = 1.5;
+const KEYPOSE_STACKED_FLOOR_DZ_M: f64 = 1.2;
 const VERTICAL_COST_WEIGHT: f64 = 1.5;
 const CROSS_FLOOR_ELEV_BAND_M: f64 = 0.15;
 const CROSS_FLOOR_DZ_WEIGHT: f64 = 6.0;
@@ -258,37 +263,47 @@ impl KeyposeGraph {
         }
 
         let previous = self.nodes.len() - 1;
-        let connect_sq = self.config.connect_distance_m * self.config.connect_distance_m;
-        let mut nearby =
-            Vec::with_capacity(self.nodes.len().min(self.config.max_neighbor_links.saturating_mul(4)));
-        for index in 0..self.nodes.len() {
-            if index == previous {
-                continue;
-            }
-            let dx = self.nodes[index].pose.x - robot.x;
-            let dy = self.nodes[index].pose.y - robot.y;
-            let dist_sq = dx * dx + dy * dy;
-            if dist_sq <= 1e-12 || dist_sq > connect_sq {
-                continue;
-            }
-            let distance = dx.hypot(dy);
-            if distance <= 1e-6 || distance > self.config.connect_distance_m {
-                continue;
-            }
-            if has_free_line_of_sight(grid, self.nodes[index].pose, robot) {
-                nearby.push((distance, index));
-            }
-            if (index & 255) == 0 && cancel() {
-                return Err("cancelled");
-            }
-        }
-        nearby.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        // Reserve 1 backbone edge per remaining node slot (including this node) so optional
+        // proximity cross-links never exhaust `max_edges` and prematurely abort long runs.
+        let remaining_edges = self.config.max_edges - self.edge_count;
+        let backbone_reserve = self.config.max_nodes.saturating_sub(self.nodes.len());
+        let optional_limit = self
+            .config
+            .max_neighbor_links
+            .min(remaining_edges.saturating_sub(backbone_reserve));
 
-        let available_optional = self.config.max_edges - self.edge_count - 1;
-        let optional_count = nearby
-            .len()
-            .min(self.config.max_neighbor_links)
-            .min(available_optional);
+        let mut nearby = Vec::new();
+        if optional_limit > 0 {
+            let connect_sq = self.config.connect_distance_m * self.config.connect_distance_m;
+            nearby.reserve(
+                self.nodes
+                    .len()
+                    .min(self.config.max_neighbor_links.saturating_mul(4)),
+            );
+            for index in 0..self.nodes.len() {
+                if index == previous {
+                    continue;
+                }
+                let dx = self.nodes[index].pose.x - robot.x;
+                let dy = self.nodes[index].pose.y - robot.y;
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq <= 1e-12 || dist_sq > connect_sq {
+                    continue;
+                }
+                let distance = dx.hypot(dy);
+                if distance <= 1e-6 || distance > self.config.connect_distance_m {
+                    continue;
+                }
+                if has_free_line_of_sight(grid, self.nodes[index].pose, robot) {
+                    nearby.push((distance, index));
+                }
+                if (index & 255) == 0 && cancel() {
+                    return Err("cancelled");
+                }
+            }
+            nearby.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        }
+        let optional_count = nearby.len().min(optional_limit);
 
         let id = self.next_node_id;
         self.next_node_id += 1;
@@ -305,13 +320,16 @@ impl KeyposeGraph {
         let prev_dist = pose_distance(self.nodes[previous].pose, robot);
         self.add_edge(previous, current, prev_dist)?;
         for &(dist, neighbor) in nearby.iter().take(optional_count) {
+            if self.edge_count >= self.config.max_edges {
+                break;
+            }
             self.add_edge(neighbor, current, dist)?;
         }
         Ok(())
     }
 
     /// 3D elevation-aware IRG update: always retains sequential stairwell edges and
-    /// restricts loop-closure shortcuts to same-floor nodes (`|dz| <= 0.60 m`).
+    /// allows gentle continuous-slope loop closures while blocking stacked-floor jumps.
     pub fn update_3d<F>(
         &mut self,
         robot: LtExplorePose3D,
@@ -370,45 +388,55 @@ impl KeyposeGraph {
             return Err("resource_limit_keypose_edges");
         }
 
-        let connect_sq = self.config.connect_distance_m * self.config.connect_distance_m;
-        let mut nearby = Vec::with_capacity(
-            self.nodes
-                .len()
-                .min(self.config.max_neighbor_links.saturating_mul(4)),
-        );
-        for index in 0..self.nodes.len() {
-            if index == previous {
-                continue;
-            }
-            let node = &self.nodes[index];
-            let dz = (node.ground_z - ground_z).abs();
-            if dz > KEYPOSE_FLOOR_DZ_M {
-                continue;
-            }
-            let dx = node.pose.x - robot.x;
-            let dy = node.pose.y - robot.y;
-            let dist_sq = dx * dx + dy * dy;
-            if dist_sq <= 1e-12 || dist_sq > connect_sq {
-                continue;
-            }
-            let dist_xy = dx.hypot(dy);
-            if dist_xy <= 1e-6 || dist_xy > self.config.connect_distance_m {
-                continue;
-            }
-            if has_free_line_of_sight(grid, node.pose, pose2d) {
-                nearby.push((edge_cost_3d(node.pose_3d(), robot), index));
-            }
-            if (index & 255) == 0 && cancel() {
-                return Err("cancelled");
-            }
-        }
-        nearby.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        // Reserve 1 backbone edge per remaining node slot (including this node) so optional
+        // proximity cross-links never exhaust `max_edges` and prematurely abort long runs.
+        let remaining_edges = self.config.max_edges - self.edge_count;
+        let backbone_reserve = self.config.max_nodes.saturating_sub(self.nodes.len());
+        let optional_limit = self
+            .config
+            .max_neighbor_links
+            .min(remaining_edges.saturating_sub(backbone_reserve));
 
-        let available_optional = self.config.max_edges - self.edge_count - 1;
-        let optional_count = nearby
-            .len()
-            .min(self.config.max_neighbor_links)
-            .min(available_optional);
+        let mut nearby = Vec::new();
+        if optional_limit > 0 {
+            let connect_sq = self.config.connect_distance_m * self.config.connect_distance_m;
+            nearby.reserve(
+                self.nodes
+                    .len()
+                    .min(self.config.max_neighbor_links.saturating_mul(4)),
+            );
+            for index in 0..self.nodes.len() {
+                if index == previous {
+                    continue;
+                }
+                let node = &self.nodes[index];
+                let dx = node.pose.x - robot.x;
+                let dy = node.pose.y - robot.y;
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq <= 1e-12 || dist_sq > connect_sq {
+                    continue;
+                }
+                let dist_xy = dx.hypot(dy);
+                if dist_xy <= 1e-6 || dist_xy > self.config.connect_distance_m {
+                    continue;
+                }
+                let dz = (node.ground_z - ground_z).abs();
+                let max_dz = KEYPOSE_FLOOR_DZ_M + KEYPOSE_SLOPE_GRADE_MAX * dist_xy;
+                if dz > max_dz
+                    || (dist_xy < KEYPOSE_STACKED_FLOOR_XY_M && dz > KEYPOSE_STACKED_FLOOR_DZ_M)
+                {
+                    continue;
+                }
+                if has_free_line_of_sight(grid, node.pose, pose2d) {
+                    nearby.push((edge_cost_3d(node.pose_3d(), robot), index));
+                }
+                if (index & 255) == 0 && cancel() {
+                    return Err("cancelled");
+                }
+            }
+            nearby.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        }
+        let optional_count = nearby.len().min(optional_limit);
 
         let id = self.next_node_id;
         self.next_node_id += 1;
@@ -424,6 +452,9 @@ impl KeyposeGraph {
 
         self.add_edge(previous, current, edge_cost_3d(prev_3d, robot))?;
         for &(cost, neighbor) in nearby.iter().take(optional_count) {
+            if self.edge_count >= self.config.max_edges {
+                break;
+            }
             self.add_edge(neighbor, current, cost)?;
         }
         Ok(())
@@ -677,5 +708,173 @@ impl KeyposeGraph {
             nodes: self.nodes.len(),
             edges: self.edge_count,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontier::CELL_FREE;
+
+    fn free_grid(w: i32, h: i32) -> Vec<i8> {
+        vec![CELL_FREE; (w as usize) * (h as usize)]
+    }
+
+    // Optional proximity cross-links must stop gracefully once only the backbone edge
+    // budget remains, while a cap smaller than max_nodes-1 still errors when backbone fills.
+    #[test]
+    fn optional_edge_cap_keeps_backbone() {
+        let cells = free_grid(30, 12);
+        let grid = GridView {
+            width: 30,
+            height: 12,
+            resolution: 1.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            cells: &cells,
+        };
+        let cfg = LtExploreKeyposeConfig {
+            min_node_distance_m: 1.0,
+            connect_distance_m: 6.0,
+            max_nodes: 12,
+            max_edges: 15, // 11 backbone + 4 optional
+            max_neighbor_links: 6,
+        };
+        let mut g2d = KeyposeGraph::new(cfg).unwrap();
+        let mut g3d = KeyposeGraph::new(cfg).unwrap();
+        let mut never = || false;
+        for i in 0..12 {
+            let x = 1.5 + (i as f64) * 1.2;
+            g2d.update(
+                LtExplorePose2D { x, y: 5.5, yaw: 0.0 },
+                &grid,
+                (i + 1) as u64,
+                &mut never,
+            )
+            .unwrap();
+            g3d.update_3d_with_ground(
+                LtExplorePose3D { x, y: 5.5, z: 0.44, yaw: 0.0 },
+                0.0,
+                &grid,
+                (i + 1) as u64,
+                &mut never,
+            )
+            .unwrap();
+        }
+        assert_eq!(g2d.stats(), LtExploreKeyposeStats { nodes: 12, edges: 15 });
+        assert_eq!(g3d.stats(), LtExploreKeyposeStats { nodes: 12, edges: 15 });
+        assert_eq!(
+            g2d.update(
+                LtExplorePose2D { x: 18.0, y: 5.5, yaw: 0.0 },
+                &grid,
+                13,
+                &mut never,
+            )
+            .unwrap_err(),
+            "resource_limit_keypose_nodes"
+        );
+
+        // When max_edges cannot even fit the backbone, the backbone edge fails cleanly.
+        let tight = LtExploreKeyposeConfig {
+            max_nodes: 10,
+            max_edges: 3,
+            ..cfg
+        };
+        let mut gt = KeyposeGraph::new(tight).unwrap();
+        for i in 0..4 {
+            let x = 1.5 + (i as f64) * 1.2;
+            gt.update(
+                LtExplorePose2D { x, y: 5.5, yaw: 0.0 },
+                &grid,
+                (i + 1) as u64,
+                &mut never,
+            )
+            .unwrap();
+        }
+        assert_eq!(gt.stats(), LtExploreKeyposeStats { nodes: 4, edges: 3 });
+        assert_eq!(
+            gt.update(
+                LtExplorePose2D { x: 6.5, y: 5.5, yaw: 0.0 },
+                &grid,
+                5,
+                &mut never,
+            )
+            .unwrap_err(),
+            "resource_limit_keypose_edges"
+        );
+    }
+
+    // Gentle 7 deg outdoor hill allows proximity loop closure across ~5.5 m (dz ~ 0.68 m),
+    // while a stacked multi-floor jump (d_xy = 0.5 m, dz = 2.5 m) stays blocked.
+    #[test]
+    fn slope_link_and_floor_block() {
+        let cells = free_grid(24, 24);
+        let grid = GridView {
+            width: 24,
+            height: 24,
+            resolution: 1.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            cells: &cells,
+        };
+        let cfg = LtExploreKeyposeConfig {
+            min_node_distance_m: 1.0,
+            connect_distance_m: 6.0,
+            max_nodes: 64,
+            max_edges: 256,
+            max_neighbor_links: 6,
+        };
+        let mut never = || false;
+
+        // 7 deg hill: loop around via a wide detour, then finish 5.5 m away from node 0
+        // at dz = 5.5 * tan(7 deg) ~= 0.675 m (> 0.60 m, <= 0.60 + 0.15 * 5.5 = 1.425 m).
+        let mut hill = KeyposeGraph::new(cfg).unwrap();
+        let grade = 7.0_f64.to_radians().tan();
+        let hill_pts = [
+            (2.0, 4.0, 0.0),
+            (5.0, 12.0, 3.0 * grade),
+            (10.0, 12.0, 8.0 * grade),
+            (7.5, 4.0, 5.5 * grade), // d_xy = 5.5 m from node 0, dz ~= 0.675 m
+        ];
+        for (i, &(x, y, gz)) in hill_pts.iter().enumerate() {
+            hill.update_3d_with_ground(
+                LtExplorePose3D { x, y, z: gz + 0.44, yaw: 0.0 },
+                gz,
+                &grid,
+                (i + 1) as u64,
+                &mut never,
+            )
+            .unwrap();
+        }
+        assert!(
+            hill.has_edge(0, 3),
+            "7 deg outdoor hill proximity link across 5.5 m must connect"
+        );
+        assert_eq!(hill.route_home_3d().len(), 2);
+
+        // Stacked multi-floor: walk away and climb to floor 2 directly above node 0
+        // (d_xy = 0.5 m < 1.5 m, dz = 2.5 m > 1.2 m) -> must NOT shortcut directly to node 0.
+        let mut bldg = KeyposeGraph::new(cfg).unwrap();
+        let bldg_pts = [
+            (4.0, 4.0, 0.0),
+            (12.0, 4.0, 0.0),
+            (12.0, 12.0, 1.25),
+            (4.5, 4.0, 2.5), // d_xy = 0.5 m from node 0, dz = 2.5 m
+        ];
+        for (i, &(x, y, gz)) in bldg_pts.iter().enumerate() {
+            bldg.update_3d_with_ground(
+                LtExplorePose3D { x, y, z: gz + 0.44, yaw: 0.0 },
+                gz,
+                &grid,
+                (i + 1) as u64,
+                &mut never,
+            )
+            .unwrap();
+        }
+        assert!(
+            !bldg.has_edge(0, 3),
+            "stacked multi-floor vertical jump (d_xy=0.5m, dz=2.5m) must stay blocked"
+        );
+        assert_eq!(bldg.route_home_3d().len(), 4);
     }
 }

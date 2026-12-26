@@ -8,6 +8,8 @@ pub const SETTLED_HOLD_DURATION_S: f64 = 0.40;
 // Maximum allowed gap between consecutive quiet odometry samples before
 // resetting the settling timer; must stay below `SETTLED_HOLD_DURATION_S`.
 pub const SETTLED_ODOM_MAX_GAP_S: f64 = 0.35;
+// Transient non-map-ICP DEGRADED grace window after prior TRACKING before failing closed.
+const TRANSIENT_DEGRADED_GRACE_S: f64 = 10.0;
 
 /// Freshness- and sequence-correlated motion stop confirmation evidence.
 /// Defaults fail-closed (`driver_zero_output = false`) until a fresh driver
@@ -272,16 +274,25 @@ pub struct LocalizationGate {
     pub reason: String,
     pub mode: Option<String>,
     pub map_loaded: Option<bool>,
+    pub map_id: Option<String>,
+    pub expected_map_id: Option<String>,
     pub received_at_s: f64,
     pub source_epoch: u64,
     pub jump_seq: u64,
     pub quality: Option<f32>,
     pub quality_at_s: f64,
+    pub map_track_present: bool,
     pub map_track_age_s: Option<f64>,
     pub map_track_stale_after_s: Option<f64>,
+    pub last_tracking_at_s: Option<f64>,
 }
 
 impl LocalizationGate {
+    pub fn set_expected_map_id(&mut self, map_id: &str) {
+        let trimmed = map_id.trim();
+        self.expected_map_id = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+
     /// Parse one `/slam/localization_health` JSON payload.
     /// Returns `true` when `source_epoch` or `map_frame_jump_sequence` jumps.
     pub fn on_health_json(&mut self, raw: &str, mono_s: f64) -> bool {
@@ -306,6 +317,12 @@ impl LocalizationGate {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
         let map_loaded = val.get("map_loaded").and_then(|v| v.as_bool());
+        let map_id = val
+            .get("map_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let epoch = val
             .get("source_epoch")
             .and_then(|v| v.as_u64())
@@ -315,6 +332,7 @@ impl LocalizationGate {
             .and_then(|v| v.as_u64())
             .unwrap_or(self.jump_seq);
         let track = val.get("track_against_map");
+        let map_track_present = track.is_some();
         let map_track_age_s = track
             .and_then(|t| t.get("last_success_age_s"))
             .and_then(|v| v.as_f64())
@@ -327,14 +345,21 @@ impl LocalizationGate {
         let jumped = self.received_at_s > 0.0
             && ((epoch != 0 && self.source_epoch != 0 && epoch != self.source_epoch)
                 || jump_seq > self.jump_seq);
+        if state == "TRACKING" {
+            self.last_tracking_at_s = Some(mono_s);
+        } else if jumped || matches!(state.as_str(), "LOCALIZING" | "LOST" | "FAILED") {
+            self.last_tracking_at_s = None;
+        }
         self.seen = true;
         self.state = state;
         self.reason = reason;
         self.mode = mode;
         self.map_loaded = map_loaded;
+        self.map_id = map_id;
         self.received_at_s = mono_s;
         self.source_epoch = epoch;
         self.jump_seq = jump_seq;
+        self.map_track_present = map_track_present;
         self.map_track_age_s = map_track_age_s;
         self.map_track_stale_after_s = map_track_stale_after_s;
         jumped
@@ -354,11 +379,14 @@ impl LocalizationGate {
         self.reason.clear();
         self.mode = None;
         self.map_loaded = None;
+        self.map_id = None;
         self.received_at_s = 0.0;
         self.quality = None;
         self.quality_at_s = 0.0;
+        self.map_track_present = false;
         self.map_track_age_s = None;
         self.map_track_stale_after_s = None;
+        self.last_tracking_at_s = None;
     }
 
     pub fn health_fresh(&self, mono_s: f64, max_age_s: f64) -> bool {
@@ -441,9 +469,20 @@ impl LocalizationGate {
             {
                 return (false, "localization_not_tracking", true);
             }
+            if let (Some(expected), Some(actual)) = (
+                self.expected_map_id.as_deref().filter(|s| !s.is_empty()),
+                self.map_id.as_deref().filter(|s| !s.is_empty()),
+            ) {
+                if expected != actual {
+                    return (false, "map_id_mismatch", true);
+                }
+            }
             match self.state.as_str() {
                 "TRACKING" => {}
                 "MAPPING" if !has_static_map => {}
+                "DEGRADED" if self.reason == "map_tracking_initial_alignment_failed" => {
+                    return (false, "localization_not_tracking", true);
+                }
                 // Periodic static-map ICP lag after initial alignment stays operable while
                 // LIO odometry and map->odom TF are healthy, up to a hard drift ceiling.
                 "DEGRADED"
@@ -454,13 +493,35 @@ impl LocalizationGate {
                 {
                     let hard_stale_s = self
                         .map_track_stale_after_s
-                        .map_or(60.0, |s| (s * 4.0).max(60.0));
-                    if self.map_track_age_s.is_some_and(|age| age > hard_stale_s) {
+                        .map_or(30.0, |s| (s * 2.0).min(60.0));
+                    let effective_age_s = if self.map_track_present {
+                        // Missing/negative last_success_age_s inside track_against_map fails closed.
+                        self.map_track_age_s
+                    } else {
+                        // Legacy payloads without track_against_map still require prior TRACKING
+                        // within the hard drift ceiling.
+                        self.last_tracking_at_s
+                            .map(|t| (mono_s - t).max(0.0))
+                    };
+                    if effective_age_s.is_none_or(|age| age > hard_stale_s) {
                         return (false, "localization_unhealthy", true);
                     }
                 }
-                "DEGRADED" if self.reason == "map_tracking_initial_alignment_failed" => {
-                    return (false, "localization_not_tracking", true);
+                // Once in TRACKING, tolerate transient DEGRADED (e.g. brief LIO scan rejection)
+                // without slamming an emergency stop mid-stride; fail closed once the grace
+                // window expires or if never tracked.
+                "DEGRADED" => {
+                    let hard_stale_s = self
+                        .map_track_stale_after_s
+                        .map_or(30.0, |s| (s * 2.0).min(60.0));
+                    let map_track_ok = !self.map_track_present
+                        || self.map_track_age_s.is_some_and(|age| age <= hard_stale_s);
+                    let tracking_recent = self
+                        .last_tracking_at_s
+                        .is_some_and(|t| (mono_s - t).max(0.0) <= TRANSIENT_DEGRADED_GRACE_S);
+                    if !tracking_recent || !map_track_ok {
+                        return (false, "localization_unhealthy", true);
+                    }
                 }
                 "LOCALIZING" | "INITIALIZING" | "UNCONFIGURED" | "MAPPING" => {
                     return (false, "localization_not_tracking", true);
@@ -469,6 +530,149 @@ impl LocalizationGate {
             }
         }
         (true, "ready", require_health)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eval_autonomy(gate: &LocalizationGate, mono_s: f64) -> (bool, &'static str, bool) {
+        gate.evaluate(
+            enums::NavigationControlMode::AUTONOMY,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            None,
+            mono_s,
+            2.0,
+        )
+    }
+
+    // DEGRADED with negative/missing track age must fail closed, and hard_stale_s caps at 60 s.
+    #[test]
+    fn degraded_age_fail_closed() {
+        let mut gate = LocalizationGate::default();
+        // Never tracked + DEGRADED without track_against_map fails closed.
+        gate.on_health_json(
+            r#"{"state":"DEGRADED","reason":"map_tracking_stale","mode":"localization","map_loaded":true,"source_epoch":1}"#,
+            5.0,
+        );
+        assert_eq!(eval_autonomy(&gate, 5.1), (false, "localization_unhealthy", true));
+
+        // After TRACKING, explicit track_against_map with negative age (-1.0) still fails closed.
+        gate.on_health_json(
+            r#"{"state":"TRACKING","reason":"tracking","mode":"localization","map_loaded":true,"source_epoch":1}"#,
+            6.0,
+        );
+        gate.on_health_json(
+            r#"{"state":"DEGRADED","reason":"map_tracking_stale","mode":"localization","map_loaded":true,"source_epoch":1,"track_against_map":{"last_success_age_s":-1.0,"stale_after_s":30.0}}"#,
+            6.5,
+        );
+        assert_eq!(eval_autonomy(&gate, 6.6), (false, "localization_unhealthy", true));
+
+        // stale_after_s=30.0 -> hard_stale_s=(30*2).min(60)=60.0 (not 120.0).
+        gate.on_health_json(
+            r#"{"state":"DEGRADED","reason":"map_tracking_stale","mode":"localization","map_loaded":true,"source_epoch":1,"track_against_map":{"last_success_age_s":55.0,"stale_after_s":30.0}}"#,
+            7.0,
+        );
+        assert_eq!(eval_autonomy(&gate, 7.1), (true, "ready", true));
+        gate.on_health_json(
+            r#"{"state":"DEGRADED","reason":"map_tracking_stale","mode":"localization","map_loaded":true,"source_epoch":1,"track_against_map":{"last_success_age_s":65.0,"stale_after_s":30.0}}"#,
+            7.5,
+        );
+        assert_eq!(eval_autonomy(&gate, 7.6), (false, "localization_unhealthy", true));
+    }
+
+    // Mismatched expected_map_id vs health map_id rejects with map_id_mismatch; omitted map_id stays compatible.
+    #[test]
+    fn map_id_mismatch_blocks() {
+        let mut gate = LocalizationGate::default();
+        gate.set_expected_map_id("building_a");
+        gate.on_health_json(
+            r#"{"state":"TRACKING","reason":"tracking","mode":"localization","map_loaded":true,"map_id":"building_b","source_epoch":1}"#,
+            5.0,
+        );
+        assert_eq!(eval_autonomy(&gate, 5.1), (false, "map_id_mismatch", true));
+
+        gate.on_health_json(
+            r#"{"state":"TRACKING","reason":"tracking","mode":"localization","map_loaded":true,"map_id":"building_a","source_epoch":1}"#,
+            5.5,
+        );
+        assert_eq!(eval_autonomy(&gate, 5.6), (true, "ready", true));
+
+        gate.on_health_json(
+            r#"{"state":"TRACKING","reason":"tracking","mode":"localization","map_loaded":true,"source_epoch":1}"#,
+            6.0,
+        );
+        assert_eq!(eval_autonomy(&gate, 6.1), (true, "ready", true));
+    }
+
+    // Transient DEGRADED after TRACKING stays ready within grace; LOCALIZING/LOST/FAILED and
+    // untracked DEGRADED remain strictly fail-closed.
+    #[test]
+    fn transient_degraded_after_tracking() {
+        let mut gate = LocalizationGate::default();
+        gate.on_health_json(
+            r#"{"state":"DEGRADED","reason":"low_effective_ratio","mode":"localization","map_loaded":true,"source_epoch":1}"#,
+            1.0,
+        );
+        assert_eq!(eval_autonomy(&gate, 1.1), (false, "localization_unhealthy", true));
+
+        gate.on_health_json(
+            r#"{"state":"TRACKING","reason":"tracking","mode":"localization","map_loaded":true,"source_epoch":1}"#,
+            2.0,
+        );
+        assert_eq!(eval_autonomy(&gate, 2.1), (true, "ready", true));
+
+        gate.on_health_json(
+            r#"{"state":"DEGRADED","reason":"translation_jump_rejected","mode":"localization","map_loaded":true,"source_epoch":1}"#,
+            4.0,
+        );
+        assert_eq!(eval_autonomy(&gate, 4.1), (true, "ready", true));
+
+        // Sustained DEGRADED past TRANSIENT_DEGRADED_GRACE_S fails closed.
+        gate.on_health_json(
+            r#"{"state":"DEGRADED","reason":"translation_jump_rejected","mode":"localization","map_loaded":true,"source_epoch":1}"#,
+            12.5,
+        );
+        assert_eq!(eval_autonomy(&gate, 12.6), (false, "localization_unhealthy", true));
+
+        // LOST clears prior TRACKING so subsequent DEGRADED fails closed until re-locked.
+        gate.on_health_json(
+            r#"{"state":"TRACKING","reason":"tracking","mode":"localization","map_loaded":true,"source_epoch":1}"#,
+            13.0,
+        );
+        gate.on_health_json(
+            r#"{"state":"LOST","reason":"lio_lost","mode":"localization","map_loaded":true,"source_epoch":1}"#,
+            13.5,
+        );
+        assert_eq!(eval_autonomy(&gate, 13.6), (false, "localization_unhealthy", true));
+        gate.on_health_json(
+            r#"{"state":"DEGRADED","reason":"low_effective_ratio","mode":"localization","map_loaded":true,"source_epoch":1}"#,
+            14.0,
+        );
+        assert_eq!(eval_autonomy(&gate, 14.1), (false, "localization_unhealthy", true));
+
+        // LOCALIZING and FAILED remain fail-closed even after TRACKING.
+        gate.on_health_json(
+            r#"{"state":"TRACKING","reason":"tracking","mode":"localization","map_loaded":true,"source_epoch":1}"#,
+            15.0,
+        );
+        gate.on_health_json(
+            r#"{"state":"LOCALIZING","reason":"aligning","mode":"localization","map_loaded":true,"source_epoch":1}"#,
+            15.2,
+        );
+        assert_eq!(eval_autonomy(&gate, 15.3), (false, "localization_not_tracking", true));
+        gate.on_health_json(
+            r#"{"state":"FAILED","reason":"backend_failed","mode":"localization","map_loaded":true,"source_epoch":1}"#,
+            15.4,
+        );
+        assert_eq!(eval_autonomy(&gate, 15.5), (false, "localization_unhealthy", true));
     }
 }
 

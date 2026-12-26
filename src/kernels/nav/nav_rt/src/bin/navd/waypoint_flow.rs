@@ -1,6 +1,7 @@
 //! Multi-point waypoint mission orchestration, stitched 3D chain planning,
 //! mapless multi-leg fallback, smooth via-point progression, and multi-leg preview.
 
+use super::goal_flow::{make_active_goal, PlannedRoute, StaticPlanTarget};
 use super::*;
 use lingtu_nav_rt::navd::ChainPlanOutcome;
 use lingtu_nav_rt::waypoints::{
@@ -17,7 +18,83 @@ pub(super) struct ViaMilestone {
     pub(super) reached: bool,
 }
 
+fn append_stitched_leg(stitched: &mut Vec<[f64; 3]>, leg_pts: &[[f64; 3]]) -> (u32, u32) {
+    let skip_first = stitched.last().is_some_and(|prev| {
+        let first = leg_pts[0];
+        (prev[0] - first[0]).hypot(prev[1] - first[1]) < 0.03
+            && (prev[2] - first[2]).abs() < 0.03
+    });
+    let slice = if skip_first && leg_pts.len() > 1 {
+        &leg_pts[1..]
+    } else {
+        leg_pts
+    };
+    let start_i = stitched.len() as u32;
+    stitched.extend_from_slice(slice);
+    (start_i, slice.len() as u32)
+}
+
 impl NavdRuntime {
+    fn check_waypoints_geofence(&self, waypoints: &[msg::WaypointItem]) -> Result<(), String> {
+        for (i, item) in waypoints.iter().enumerate() {
+            let p = &item.pose.position;
+            if let Some(zone) = self.geofence.violated_zone_3d(p.x, p.y, p.z) {
+                return Err(format!("waypoint_{i}_in_geofence:{zone}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_mapless_leg(&self, cur: [f64; 3], tgt: [f64; 3]) -> Result<(), String> {
+        if let Some(z) = self.geofence.violated_zone_3d(tgt[0], tgt[1], tgt[2]) {
+            return Err(format!("goal_in_geofence:{z}"));
+        }
+        if let Some(z) = self.geofence.segment_violates_3d(cur, tgt) {
+            return Err(format!("path_crosses_geofence:{z}"));
+        }
+        if !mapless_vertical_walkable(cur, tgt) {
+            return Err("goal_vertical_unreachable".to_owned());
+        }
+        Ok(())
+    }
+
+    fn plan_mapless_chain_leg(
+        &mut self,
+        cur: [f64; 3],
+        cur_yaw: f64,
+        tgt: [f64; 3],
+        max_expansions: i32,
+        budget_s: f64,
+    ) -> Vec<[f64; 3]> {
+        let dist_xy = (tgt[0] - cur[0]).hypot(tgt[1] - cur[1]);
+        if dist_xy <= 5.5 {
+            self.scene
+                .plan_local_detour_with_budget(
+                    cur,
+                    cur_yaw,
+                    tgt,
+                    &self.geofence,
+                    max_expansions,
+                    budget_s,
+                )
+                .unwrap_or_else(|| sample_straight_line(cur, tgt, 0.35))
+        } else {
+            sample_straight_line(cur, tgt, 0.35)
+        }
+    }
+
+    fn finish_waypoint_action(
+        &mut self,
+        action: MissionAction,
+        mono_s: f64,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
+    ) {
+        self.waypoint_status_dirty = true;
+        self.apply_waypoint_action(action, mono_s, goal_pub, path_pub, seg_status_pub);
+        self.persist_waypoint_checkpoint();
+    }
     pub(super) fn persist_waypoint_checkpoint(&self) {
         let Some(ref dir) = self.cfg.inspection_dir else {
             return;
@@ -80,149 +157,90 @@ impl NavdRuntime {
 
         let (accepted, reason, effective_task_id) = match req.kind {
             enums::WaypointCommandKind::START => {
-                if self.estop {
-                    (false, "estop_active".to_owned(), req.task_id.clone())
-                } else if self.geofence.corrupt_on_load() {
-                    (false, "geofence_corrupt".to_owned(), req.task_id.clone())
-                } else if self.control_mode != enums::NavigationControlMode::AUTONOMY {
-                    (
-                        false,
-                        format!(
-                            "control_mode_not_autonomy:{}",
-                            control_mode_name(self.control_mode)
-                        ),
-                        req.task_id.clone(),
-                    )
-                } else if let Err(driver_reason) = self.check_driver_motion_ready(mono_s) {
-                    (false, driver_reason.to_owned(), req.task_id.clone())
-                } else {
-                    let (gate_ready, gate_reason, _) = self.evaluate_gate(mono_s);
-                    if !gate_ready {
-                        (false, gate_reason.to_owned(), req.task_id.clone())
-                    } else if let Some(pose) = self.pose {
-                        let mut gf_err = None;
-                        for (i, item) in req.waypoints.iter().enumerate() {
-                            if let Some(zone) = self
-                                .geofence
-                                .violated_zone_3d(
-                                    item.pose.position.x,
-                                    item.pose.position.y,
-                                    item.pose.position.z,
-                                )
+                if let Err(reason) = self
+                    .check_autonomy_admission(mono_s, true, true)
+                    .and_then(|()| self.check_waypoints_geofence(&req.waypoints))
+                {
+                    (false, reason, req.task_id.clone())
+                } else if let Some(pose) = self.pose {
+                    match WaypointMission::start_from_request(req, pose, self.cfg.goal_reached_m) {
+                        Ok(mut mission) => {
+                            // Fallback: restore home_xyz/reverse_leg/returning_home from local
+                            // checkpoint when resuming without inline |cp= metadata.
+                            if req.target_index > 0
+                                && parse_resume_checkpoint_reason(&req.reason).1.is_none()
                             {
-                                gf_err = Some(format!("waypoint_{i}_in_geofence:{zone}"));
-                                break;
-                            }
-                        }
-                        if let Some(err) = gf_err {
-                            (false, err, req.task_id.clone())
-                        } else {
-                            match WaypointMission::start_from_request(
-                                req,
-                                pose,
-                                self.cfg.goal_reached_m,
-                            ) {
-                                Ok(mut mission) => {
-                                    // Fallback: restore home_xyz/reverse_leg/returning_home from local
-                                    // checkpoint when resuming without inline |cp= metadata.
-                                    if req.target_index > 0
-                                        && parse_resume_checkpoint_reason(&req.reason).1.is_none()
-                                    {
-                                        if let Some(ref dir) = self.cfg.inspection_dir {
-                                            let cp_path = waypoint_checkpoint_path(dir);
-                                            if let Ok(Some(cp)) = load_waypoint_checkpoint(&cp_path)
-                                            {
-                                                if cp.resumable && cp.task_id == mission.task_id {
-                                                    mission.restore_checkpoint_nav_state(
-                                                        cp.home_xyz,
-                                                        cp.home_yaw,
-                                                        cp.reverse_leg,
-                                                        cp.returning_home,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                    let tid = mission.task_id.clone();
-                                    self.cancel_active_goal(
-                                        "preempted_by_waypoints",
-                                        goal_pub,
-                                        seg_status_pub,
-                                    );
-                                    self.cancel_active_inspection("preempted_by_waypoints", now_s);
-                                    self.lost_recovery.reset();
-                                    self.waypoint_mission = Some(mission);
-                                    self.waypoint_pending_dispatch = None;
-                                    self.waypoint_status_dirty = true;
-                                    match self.dispatch_waypoint_chunk(
-                                        false,
-                                        mono_s,
-                                        goal_pub,
-                                        path_pub,
-                                        seg_status_pub,
-                                    ) {
-                                        Ok(()) => {
-                                            self.persist_waypoint_checkpoint();
-                                            (true, "started".to_owned(), tid)
-                                        }
-                                        Err(e) => {
-                                            if let Some(m) = self.waypoint_mission.as_mut() {
-                                                m.state = enums::WaypointMissionState::FAILED;
-                                                m.reason = e.clone();
-                                            }
-                                            self.persist_waypoint_checkpoint();
-                                            (false, e, tid)
+                                if let Some(ref dir) = self.cfg.inspection_dir {
+                                    let cp_path = waypoint_checkpoint_path(dir);
+                                    if let Ok(Some(cp)) = load_waypoint_checkpoint(&cp_path) {
+                                        if cp.resumable && cp.task_id == mission.task_id {
+                                            mission.restore_checkpoint_nav_state(
+                                                cp.home_xyz,
+                                                cp.home_yaw,
+                                                cp.reverse_leg,
+                                                cp.returning_home,
+                                            );
                                         }
                                     }
                                 }
-                                Err(e) => (false, e, req.task_id.clone()),
+                            }
+                            let tid = mission.task_id.clone();
+                            self.cancel_active_goal(
+                                "preempted_by_waypoints",
+                                goal_pub,
+                                seg_status_pub,
+                            );
+                            self.cancel_active_inspection("preempted_by_waypoints", now_s);
+                            self.waypoint_mission = Some(mission);
+                            self.waypoint_pending_dispatch = None;
+                            self.waypoint_status_dirty = true;
+                            match self.dispatch_waypoint_chunk(
+                                false,
+                                mono_s,
+                                goal_pub,
+                                path_pub,
+                                seg_status_pub,
+                            ) {
+                                Ok(()) => {
+                                    self.persist_waypoint_checkpoint();
+                                    (true, "started".to_owned(), tid)
+                                }
+                                Err(e) => {
+                                    if let Some(m) = self.waypoint_mission.as_mut() {
+                                        m.state = enums::WaypointMissionState::FAILED;
+                                        m.reason = e.clone();
+                                    }
+                                    self.persist_waypoint_checkpoint();
+                                    (false, e, tid)
+                                }
                             }
                         }
-                    } else {
-                        (false, "odometry_unavailable".to_owned(), req.task_id.clone())
+                        Err(e) => (false, e, req.task_id.clone()),
                     }
+                } else {
+                    (false, "odometry_unavailable".to_owned(), req.task_id.clone())
                 }
             }
             enums::WaypointCommandKind::APPEND => {
-                let mut gf_err = None;
-                for (i, item) in req.waypoints.iter().enumerate() {
-                    if let Some(zone) = self
-                        .geofence
-                        .violated_zone_3d(
-                            item.pose.position.x,
-                            item.pose.position.y,
-                            item.pose.position.z,
-                        )
-                    {
-                        gf_err = Some(format!("waypoint_{i}_in_geofence:{zone}"));
-                        break;
-                    }
-                }
-                if let Some(err) = gf_err {
+                if let Err(err) = self.check_waypoints_geofence(&req.waypoints) {
                     (false, err, req.task_id.clone())
                 } else if let Some(m) = self.waypoint_mission.as_mut() {
                     let tid = m.task_id.clone();
                     match m.append_waypoints(&req.waypoints) {
                         Ok(action) => {
-                            self.waypoint_status_dirty = true;
-                            self.apply_waypoint_action(
+                            self.finish_waypoint_action(
                                 action,
                                 mono_s,
                                 goal_pub,
                                 path_pub,
                                 seg_status_pub,
                             );
-                            self.persist_waypoint_checkpoint();
                             (true, "appended".to_owned(), tid)
                         }
                         Err(e) => (false, e, tid),
                     }
                 } else {
-                    (
-                        false,
-                        "waypoint_mission_not_active".to_owned(),
-                        req.task_id.clone(),
-                    )
+                    (false, "waypoint_mission_not_active".to_owned(), req.task_id.clone())
                 }
             }
             enums::WaypointCommandKind::SKIP_CURRENT => {
@@ -230,7 +248,6 @@ impl NavdRuntime {
                     let tid = m.task_id.clone();
                     match m.skip_current(&req.reason, mono_s) {
                         Ok(action) => {
-                            self.waypoint_status_dirty = true;
                             if matches!(action, MissionAction::Finished | MissionAction::Failed(_))
                             {
                                 self.cancel_active_goal(
@@ -240,24 +257,19 @@ impl NavdRuntime {
                                 );
                                 self.smoother.reset();
                             }
-                            self.apply_waypoint_action(
+                            self.finish_waypoint_action(
                                 action,
                                 mono_s,
                                 goal_pub,
                                 path_pub,
                                 seg_status_pub,
                             );
-                            self.persist_waypoint_checkpoint();
                             (true, "skipped".to_owned(), tid)
                         }
                         Err(e) => (false, e, tid),
                     }
                 } else {
-                    (
-                        false,
-                        "waypoint_mission_not_active".to_owned(),
-                        req.task_id.clone(),
-                    )
+                    (false, "waypoint_mission_not_active".to_owned(), req.task_id.clone())
                 }
             }
             enums::WaypointCommandKind::JUMP_TO => {
@@ -265,25 +277,19 @@ impl NavdRuntime {
                     let tid = m.task_id.clone();
                     match m.jump_to(req.target_index as usize, &req.reason) {
                         Ok(action) => {
-                            self.waypoint_status_dirty = true;
-                            self.apply_waypoint_action(
+                            self.finish_waypoint_action(
                                 action,
                                 mono_s,
                                 goal_pub,
                                 path_pub,
                                 seg_status_pub,
                             );
-                            self.persist_waypoint_checkpoint();
                             (true, "jumped".to_owned(), tid)
                         }
                         Err(e) => (false, e, tid),
                     }
                 } else {
-                    (
-                        false,
-                        "waypoint_mission_not_active".to_owned(),
-                        req.task_id.clone(),
-                    )
+                    (false, "waypoint_mission_not_active".to_owned(), req.task_id.clone())
                 }
             }
             enums::WaypointCommandKind::PAUSE => {
@@ -302,53 +308,29 @@ impl NavdRuntime {
                         Err(e) => (false, e, tid),
                     }
                 } else {
-                    (
-                        false,
-                        "waypoint_mission_not_active".to_owned(),
-                        req.task_id.clone(),
-                    )
+                    (false, "waypoint_mission_not_active".to_owned(), req.task_id.clone())
                 }
             }
             enums::WaypointCommandKind::RESUME => {
-                if self.estop {
-                    (false, "estop_active".to_owned(), req.task_id.clone())
-                } else if self.geofence.corrupt_on_load() {
-                    (false, "geofence_corrupt".to_owned(), req.task_id.clone())
-                } else if self.control_mode != enums::NavigationControlMode::AUTONOMY {
-                    (
-                        false,
-                        format!(
-                            "control_mode_not_autonomy:{}",
-                            control_mode_name(self.control_mode)
-                        ),
-                        req.task_id.clone(),
-                    )
-                } else if let Err(driver_reason) = self.check_driver_motion_ready(mono_s) {
-                    (false, driver_reason.to_owned(), req.task_id.clone())
+                if let Err(reason) = self.check_autonomy_admission(mono_s, false, true) {
+                    (false, reason, req.task_id.clone())
                 } else if let Some(m) = self.waypoint_mission.as_mut() {
                     let tid = m.task_id.clone();
                     match m.resume(&req.reason) {
                         Ok(action) => {
-                            self.lost_recovery.reset();
-                            self.waypoint_status_dirty = true;
-                            self.apply_waypoint_action(
+                            self.finish_waypoint_action(
                                 action,
                                 mono_s,
                                 goal_pub,
                                 path_pub,
                                 seg_status_pub,
                             );
-                            self.persist_waypoint_checkpoint();
                             (true, "resumed".to_owned(), tid)
                         }
                         Err(e) => (false, e, tid),
                     }
                 } else {
-                    (
-                        false,
-                        "waypoint_mission_not_active".to_owned(),
-                        req.task_id.clone(),
-                    )
+                    (false, "waypoint_mission_not_active".to_owned(), req.task_id.clone())
                 }
             }
             enums::WaypointCommandKind::CANCEL => {
@@ -366,11 +348,7 @@ impl NavdRuntime {
                         (false, "waypoint_mission_not_active".to_owned(), tid)
                     }
                 } else {
-                    (
-                        false,
-                        "waypoint_mission_not_active".to_owned(),
-                        req.task_id.clone(),
-                    )
+                    (false, "waypoint_mission_not_active".to_owned(), req.task_id.clone())
                 }
             }
             _ => (
@@ -598,7 +576,8 @@ impl NavdRuntime {
                 }
             }
             self.waypoint_status_dirty = true;
-            self.persist_waypoint_checkpoint();
+            // Avoid synchronous disk fsync on the 50 Hz control loop; discrete mission
+            // transitions and leg completions persist the checkpoint.
         }
     }
 
@@ -622,7 +601,6 @@ impl NavdRuntime {
                 mission.on_via_passed(&step, next_step.as_ref());
             }
             self.waypoint_status_dirty = true;
-            self.persist_waypoint_checkpoint();
         }
     }
 
@@ -657,22 +635,7 @@ impl NavdRuntime {
         path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
         seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
     ) -> Result<(), String> {
-        if self.estop {
-            return Err("estop_active".to_owned());
-        }
-        if self.geofence.corrupt_on_load() {
-            return Err("geofence_corrupt".to_owned());
-        }
-        if self.control_mode != enums::NavigationControlMode::AUTONOMY {
-            return Err(format!(
-                "control_mode_not_autonomy:{}",
-                control_mode_name(self.control_mode)
-            ));
-        }
-        let (gate_ready, gate_reason, _) = self.evaluate_gate(mono_s);
-        if !gate_ready {
-            return Err(gate_reason.to_owned());
-        }
+        self.check_autonomy_admission(mono_s, true, false)?;
         let Some((start_pos, start_yaw)) = self.pose else {
             return Err("odometry_unavailable".to_owned());
         };
@@ -695,35 +658,17 @@ impl NavdRuntime {
             chunk[0].waypoint_index,
             self.plan_job_seq + 1
         );
-        let keep_running = continue_motion
-            && self
-                .active_goal
-                .as_ref()
-                .is_some_and(|g| !g.paused && g.segment.is_none())
-            && !self.nav_fsm.recovering()
-            && self.tracker.has_path();
+        let keep_running = self.can_continue_motion(continue_motion);
 
         if self.has_valid_static_map() {
-            if keep_running {
-                self.cancel_pending_goal("superseded_by_waypoint_chunk", goal_pub);
-            } else {
-                self.cancel_pending_goal("superseded_by_waypoint_chunk", goal_pub);
-                if let Some(prev) = self.active_goal.take() {
-                    prev.cancel_flag.store(true, Ordering::SeqCst);
-                    let reason = if prev.segment.is_some() {
-                        "preempted_by_waypoints"
-                    } else {
-                        "superseded_by_waypoint_chunk"
-                    };
-                    self.emit_goal_terminal(
-                        &prev,
-                        enums::NavigationGoalState::CANCELLED,
-                        SEGMENT_STATE_CANCELLED,
-                        reason,
-                        goal_pub,
-                        seg_status_pub,
-                    );
-                }
+            self.cancel_pending_goal("superseded_by_waypoint_chunk", goal_pub);
+            if !keep_running {
+                self.preempt_active_goal(
+                    "preempted_by_waypoints",
+                    "superseded_by_waypoint_chunk",
+                    goal_pub,
+                    seg_status_pub,
+                );
                 self.reset_goal_executors();
                 self.clear_global_path(Some(path_pub));
                 self.recovery_state = enums::NavigationRecoveryState::IDLE;
@@ -731,29 +676,18 @@ impl NavdRuntime {
 
             self.goal_epoch_seq += 1;
             let goal_epoch = self.goal_epoch_seq;
-            self.plan_job_seq += 1;
-            let plan_job_id = self.plan_job_seq;
-            let cancel_flag = Arc::new(AtomicBool::new(false));
-            self.submit_live_map_clear(mono_s, true);
-            self.counters.plans_started += 1;
-
-            let job = PlanWorkerJob::PlanWaypointChain {
-                goal_epoch: plan_job_id,
-                task_id: task_id.clone(),
-                request_id: req_id.clone(),
-                map_path: PathBuf::from(&self.map_path),
-                identity: self.map_identity(),
-                start: mls_pose(start_pos, start_yaw),
-                chunk: chunk.clone(),
-                failure_policy,
-                base_options: self.octo_options_for_radius(terminal.acceptance_radius_m),
-                no_go: self.geofence.mls_no_go_regions(),
-                temporary_overlay: TemporaryOverlay::default(),
-                live_obstacles: self.live_obstacle_columns_for_plan(),
-                terrain_semantics: self.current_terrain_for_plan(),
-                cancel: Arc::clone(&cancel_flag),
-            };
-            self.planner.submit(job)?;
+            let (plan_job_id, cancel_flag) = self.submit_static_plan_job(
+                task_id.clone(),
+                req_id.clone(),
+                (start_pos, start_yaw),
+                StaticPlanTarget::WaypointChain {
+                    chunk: chunk.clone(),
+                    failure_policy,
+                    radius_m: terminal.acceptance_radius_m,
+                },
+                false,
+                mono_s,
+            )?;
             self.emit_goal_status(
                 goal_pub,
                 &task_id,
@@ -762,45 +696,25 @@ impl NavdRuntime {
                 enums::NavigationGoalState::PLANNING,
                 "planning_waypoint_chain",
             );
-            let new_goal = ActiveGoal {
+            let mut new_goal = make_active_goal(
                 task_id,
-                request_id: req_id,
+                req_id,
                 goal_epoch,
                 plan_job_id,
-                goal_xyz: terminal.xyz,
-                requested_goal_xyz: terminal.xyz,
-                goal_yaw: terminal.yaw.unwrap_or(0.0),
-                align_terminal_yaw: terminal.yaw.is_some(),
-                acceptance_radius_m: terminal.acceptance_radius_m,
-                requested_acceptance_radius_m: terminal.acceptance_radius_m,
-                max_speed_mps: first_speed,
-                paused: false,
-                planning: true,
-                replan_in_flight: false,
-                semantic_replan_in_flight: false,
-                spline_dirty: true,
-                from_inspection: false,
-                from_waypoints: true,
-                chunk_steps: chunk,
-                via_milestones: Vec::new(),
-                via_cursor_idx: 0,
-                execution_map: None,
-                segment: None,
-                reference_path: Vec::new(),
-                reference_path_flat: Vec::new(),
+                terminal.xyz,
+                terminal.xyz,
+                terminal.yaw.unwrap_or(0.0),
+                terminal.yaw.is_some(),
+                terminal.acceptance_radius_m,
+                first_speed,
+                true,
                 cancel_flag,
-            };
-            if keep_running {
-                self.pending_goal = Some(new_goal);
-            } else {
-                self.active_goal = Some(new_goal);
-                self.lifecycle_state = enums::NavigationLifecycle::PLANNING;
-                self.planning_state = enums::NavigationPlanningState::PLANNING;
-                self.execution_state = enums::NavigationExecutionState::IDLE;
-                self.failure_code.clear();
-            }
-            if let Some(m) = self.waypoint_mission.as_mut() {
-                if !keep_running {
+            );
+            new_goal.from_waypoints = true;
+            new_goal.chunk_steps = chunk;
+            self.install_planning_goal(new_goal, keep_running);
+            if !keep_running {
+                if let Some(m) = self.waypoint_mission.as_mut() {
                     m.state = enums::WaypointMissionState::PLANNING;
                 }
             }
@@ -815,96 +729,53 @@ impl NavdRuntime {
         // Mapless / live-odom stitched multi-point path (geofence + 3D local detour per leg).
         let (stitched, milestones, skipped) =
             self.plan_mapless_chain(start_pos, start_yaw, &chunk, failure_policy)?;
-        if !skipped.is_empty() {
-            if let Some(m) = self.waypoint_mission.as_mut() {
-                m.record_inline_skips(&skipped, milestones.first().map(|m| &m.step));
-            }
-            self.waypoint_status_dirty = true;
-        }
+        self.record_waypoint_inline_skips(&skipped, milestones.first().map(|m| &m.step));
         let actual_terminal = milestones.last().cloned().ok_or("empty_chain_path")?;
 
         self.cancel_pending_goal("superseded_by_waypoint_chunk", goal_pub);
-        if let Some(prev) = self.active_goal.take() {
-            prev.cancel_flag.store(true, Ordering::SeqCst);
-            let reason = if prev.segment.is_some() {
-                "preempted_by_waypoints"
-            } else {
-                "superseded_by_waypoint_chunk"
-            };
-            self.emit_goal_terminal(
-                &prev,
-                enums::NavigationGoalState::CANCELLED,
-                SEGMENT_STATE_CANCELLED,
-                reason,
-                goal_pub,
-                seg_status_pub,
-            );
-        }
+        self.preempt_active_goal(
+            "preempted_by_waypoints",
+            "superseded_by_waypoint_chunk",
+            goal_pub,
+            seg_status_pub,
+        );
         if !keep_running {
             self.reset_goal_executors();
         } else {
-            self.mppi_local.on_new_path();
             self.recovery.reset_history();
             self.blockage_gate.reset();
-            self.proactive_replan.reset();
         }
         self.goal_epoch_seq += 1;
         let goal_epoch = self.goal_epoch_seq;
         self.plan_job_seq += 1;
         let plan_job_id = self.plan_job_seq;
 
-        let mut new_goal = ActiveGoal {
-            task_id: task_id.clone(),
-            request_id: req_id.clone(),
+        let mut new_goal = make_active_goal(
+            task_id.clone(),
+            req_id.clone(),
             goal_epoch,
             plan_job_id,
-            goal_xyz: actual_terminal.snapped_xyz,
-            requested_goal_xyz: actual_terminal.step.xyz,
-            goal_yaw: actual_terminal.step.yaw.unwrap_or(0.0),
-            align_terminal_yaw: actual_terminal.step.yaw.is_some(),
-            acceptance_radius_m: actual_terminal.step.acceptance_radius_m,
-            requested_acceptance_radius_m: actual_terminal.step.acceptance_radius_m,
-            max_speed_mps: milestones[0].step.max_speed_mps,
-            paused: false,
-            planning: false,
-            replan_in_flight: false,
-            semantic_replan_in_flight: false,
-            spline_dirty: true,
-            from_inspection: false,
-            from_waypoints: true,
-            chunk_steps: milestones.iter().map(|m| m.step.clone()).collect(),
-            via_milestones: milestones,
-            via_cursor_idx: 0,
-            execution_map: None,
-            segment: None,
-            reference_path: Vec::new(),
-            reference_path_flat: Vec::new(),
-            cancel_flag: Arc::new(AtomicBool::new(false)),
-        };
-        new_goal.set_reference_path(stitched.clone());
-        self.last_plan_accepted = true;
-        self.last_global_path_points = stitched.len();
-        self.last_global_path = stitched.clone();
-        let _ = path_pub.publish(&build_path_msg(&stitched, &self.map_frame));
-        self.last_global_path_published = true;
-        self.tracker.set_path_with_yaw(
-            stitched,
-            new_goal.acceptance_radius_m,
-            self.cfg.goal_height_tolerance_m,
-            Some(new_goal.goal_yaw),
-            new_goal.align_terminal_yaw,
+            actual_terminal.snapped_xyz,
+            actual_terminal.step.xyz,
+            actual_terminal.step.yaw.unwrap_or(0.0),
+            actual_terminal.step.yaw.is_some(),
+            actual_terminal.step.acceptance_radius_m,
+            milestones[0].step.max_speed_mps,
+            false,
+            Arc::new(AtomicBool::new(false)),
         );
+        new_goal.from_waypoints = true;
+        new_goal.chunk_steps = milestones.iter().map(|m| m.step.clone()).collect();
+        new_goal.via_milestones = milestones;
+        new_goal.set_reference_path(stitched.clone());
+        self.commit_global_path(stitched, path_pub);
         self.nav_fsm.reset();
         let fsm_goal = self.fsm_goal_for(&new_goal);
         let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
         self.active_goal = Some(new_goal);
         self.counters.plans_started += 1;
         self.counters.plans_succeeded += 1;
-        self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
-        self.planning_state = enums::NavigationPlanningState::READY;
-        self.execution_state = enums::NavigationExecutionState::FOLLOWING;
-        self.recovery_state = enums::NavigationRecoveryState::IDLE;
-        self.failure_code.clear();
+        self.set_executing_states();
         if let Some(m) = self.waypoint_mission.as_mut() {
             m.state = enums::WaypointMissionState::EXECUTING;
         }
@@ -934,18 +805,7 @@ impl NavdRuntime {
         let can_skip = failure_policy == enums::WaypointFailurePolicy::SKIP;
 
         for (idx, step) in chunk.iter().enumerate() {
-            let mut leg_err: Option<String> = None;
-            if let Some(zone) = self.geofence.violated_zone_3d(step.xyz[0], step.xyz[1], step.xyz[2]) {
-                leg_err = Some(format!("goal_in_geofence:{zone}"));
-            } else if let Some(zone) = self
-                .geofence
-                .segment_violates_3d(cur_pos, step.xyz)
-            {
-                leg_err = Some(format!("path_crosses_geofence:{zone}"));
-            } else if !mapless_vertical_walkable(cur_pos, step.xyz) {
-                leg_err = Some("goal_vertical_unreachable".to_owned());
-            }
-            if let Some(err) = leg_err {
+            if let Err(err) = self.validate_mapless_leg(cur_pos, step.xyz) {
                 if can_skip && !step.is_home && idx + 1 < chunk.len() {
                     skipped.push(step.clone());
                     continue;
@@ -955,32 +815,8 @@ impl NavdRuntime {
                 }
                 break;
             }
-            let dist_xy = (step.xyz[0] - cur_pos[0]).hypot(step.xyz[1] - cur_pos[1]);
-            let leg_pts = if dist_xy <= 5.5 {
-                self.scene
-                    .plan_local_detour_with_budget(
-                        cur_pos,
-                        cur_yaw,
-                        step.xyz,
-                        &self.geofence,
-                        900,
-                        0.015,
-                    )
-                    .unwrap_or_else(|| sample_straight_line(cur_pos, step.xyz, 0.35))
-            } else {
-                sample_straight_line(cur_pos, step.xyz, 0.35)
-            };
-            let skip_first = stitched.last().is_some_and(|prev| {
-                let first = leg_pts[0];
-                (prev[0] - first[0]).hypot(prev[1] - first[1]) < 0.03
-                    && (prev[2] - first[2]).abs() < 0.03
-            });
-            let slice = if skip_first && leg_pts.len() > 1 {
-                &leg_pts[1..]
-            } else {
-                &leg_pts[..]
-            };
-            stitched.extend_from_slice(slice);
+            let leg_pts = self.plan_mapless_chain_leg(cur_pos, cur_yaw, step.xyz, 900, 0.015);
+            append_stitched_leg(&mut stitched, &leg_pts);
             let snapped = *stitched.last().unwrap_or(&step.xyz);
             milestones.push(ViaMilestone {
                 step: step.clone(),
@@ -1010,27 +846,11 @@ impl NavdRuntime {
         local_path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
         seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
     ) {
-        // 1. Background `continue_motion` replacement chunk.
-        if self
-            .pending_goal
-            .as_ref()
-            .is_some_and(|p| p.plan_job_id == plan_job_id)
-        {
-            let mut pending = self.pending_goal.take().unwrap();
-            let goal_epoch = pending.goal_epoch;
-            match result {
-                Ok(outcome) if !outcome.path.is_empty() && !outcome.milestones.is_empty() => {
-                    self.counters.plans_succeeded += 1;
-                    if !outcome.skipped.is_empty() {
-                        if let Some(m) = self.waypoint_mission.as_mut() {
-                            m.record_inline_skips(
-                                &outcome.skipped,
-                                outcome.milestones.first().map(|cm| &cm.step),
-                            );
-                        }
-                        self.waypoint_status_dirty = true;
-                    }
-                    let milestones: Vec<ViaMilestone> = outcome
+        let planned = match result {
+            Ok(outcome) if !outcome.path.is_empty() && !outcome.milestones.is_empty() => {
+                Ok(PlannedRoute {
+                    pts: outcome.path,
+                    milestones: outcome
                         .milestones
                         .into_iter()
                         .map(|cm| ViaMilestone {
@@ -1039,271 +859,28 @@ impl NavdRuntime {
                             snapped_xyz: cm.snapped_xyz,
                             reached: false,
                         })
-                        .collect();
-                    let term = milestones.last().unwrap().clone();
-                    let snap_xy = (term.snapped_xyz[0] - term.step.xyz[0])
-                        .hypot(term.snapped_xyz[1] - term.step.xyz[1]);
-                    let floor_rad = 0.05_f64.min(term.step.acceptance_radius_m);
-                    pending.goal_xyz = term.snapped_xyz;
-                    pending.requested_goal_xyz = term.step.xyz;
-                    pending.goal_yaw = term.step.yaw.unwrap_or(0.0);
-                    pending.align_terminal_yaw = term.step.yaw.is_some();
-                    pending.acceptance_radius_m =
-                        (term.step.acceptance_radius_m - snap_xy).max(floor_rad);
-                    pending.requested_acceptance_radius_m = term.step.acceptance_radius_m;
-                    pending.max_speed_mps = milestones[0].step.max_speed_mps;
-                    pending.chunk_steps = milestones.iter().map(|m| m.step.clone()).collect();
-                    pending.via_milestones = milestones;
-
-                    if let Some(prev) = self.active_goal.take() {
-                        prev.cancel_flag.store(true, Ordering::SeqCst);
-                        self.emit_goal_terminal(
-                            &prev,
-                            enums::NavigationGoalState::CANCELLED,
-                            SEGMENT_STATE_CANCELLED,
-                            "superseded_by_waypoint_chunk",
-                            goal_pub,
-                            seg_status_pub,
-                        );
-                    }
-                    let pts = outcome.path;
-                    self.last_plan_accepted = true;
-                    self.mppi_local.on_new_path();
-                    self.recovery.reset_history();
-                    self.blockage_gate.reset();
-                    self.proactive_replan.reset();
-                    self.last_global_path_points = pts.len();
-                    self.last_global_path = pts.clone();
-                    let _ = path_pub.publish(&build_path_msg(&pts, &self.map_frame));
-                    self.last_global_path_published = true;
-                    self.tracker.set_path_with_yaw(
-                        pts.clone(),
-                        pending.acceptance_radius_m,
-                        self.cfg.goal_height_tolerance_m,
-                        Some(pending.goal_yaw),
-                        pending.align_terminal_yaw,
-                    );
-                    pending.planning = false;
-                    pending.spline_dirty = true;
-                    pending.set_reference_path(pts);
-                    self.nav_fsm.reset();
-                    let fsm_goal = self.fsm_goal_for(&pending);
-                    let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
-                    self.active_goal = Some(pending);
-                    self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
-                    self.planning_state = enums::NavigationPlanningState::READY;
-                    self.execution_state = enums::NavigationExecutionState::FOLLOWING;
-                    self.recovery_state = enums::NavigationRecoveryState::IDLE;
-                    self.failure_code.clear();
-                    if let Some(m) = self.waypoint_mission.as_mut() {
-                        m.state = enums::WaypointMissionState::EXECUTING;
-                    }
-                    self.waypoint_status_dirty = true;
-                    self.emit_goal_status(
-                        goal_pub,
-                        &task_id,
-                        &request_id,
-                        goal_epoch,
-                        enums::NavigationGoalState::PATH_ACTIVE,
-                        "waypoint_chain_active",
-                    );
-                }
-                Ok(_) | Err(_) => {
-                    let reason = match result {
-                        Err(e) => e,
-                        Ok(_) => "empty_chain_path".to_owned(),
-                    };
-                    self.counters.plans_failed += 1;
-                    self.emit_goal_status(
-                        goal_pub,
-                        &task_id,
-                        &request_id,
-                        goal_epoch,
-                        enums::NavigationGoalState::FAILED,
-                        &reason,
-                    );
-                    if let Some(action) = self
-                        .waypoint_mission
-                        .as_mut()
-                        .map(|m| m.on_leg_failed(&reason, mono_s))
-                    {
-                        self.waypoint_status_dirty = true;
-                        match action {
-                            MissionAction::DispatchChunk { .. } => {
-                                self.waypoint_pending_dispatch = Some(false);
-                            }
-                            MissionAction::Finished | MissionAction::Failed(_) => {
-                                if let Some(prev) = self.active_goal.take() {
-                                    prev.cancel_flag.store(true, Ordering::SeqCst);
-                                    self.emit_goal_terminal(
-                                        &prev,
-                                        enums::NavigationGoalState::CANCELLED,
-                                        SEGMENT_STATE_CANCELLED,
-                                        "waypoint_mission_terminated",
-                                        goal_pub,
-                                        seg_status_pub,
-                                    );
-                                }
-                                self.reset_goal_executors();
-                                self.clear_global_path(Some(path_pub));
-                                self.clear_local_path(Some(local_path_pub));
-                            }
-                            MissionAction::None => {}
-                        }
-                    }
-                }
+                        .collect(),
+                    skipped: outcome.skipped,
+                    active_reason: "waypoint_chain_active",
+                    replan_reason: "waypoint_chain_replanned",
+                    supersede_reason: "superseded_by_waypoint_chunk",
+                    is_chain: true,
+                })
             }
-            return;
-        }
-
-        // 2. Active waypoint chunk (initial plan or dynamic obstacle replan).
-        if !self
-            .active_goal
-            .as_ref()
-            .is_some_and(|g| g.plan_job_id == plan_job_id)
-        {
-            return;
-        }
-        let (goal_epoch, was_replan, was_paused) = {
-            let g = self.active_goal.as_ref().unwrap();
-            (g.goal_epoch, g.replan_in_flight, g.paused)
+            Ok(_) => Err("empty_chain_path".to_owned()),
+            Err(reason) => Err(reason),
         };
-        match result {
-            Ok(outcome) if !outcome.path.is_empty() && !outcome.milestones.is_empty() => {
-                self.counters.plans_succeeded += 1;
-                if !outcome.skipped.is_empty() {
-                    if let Some(m) = self.waypoint_mission.as_mut() {
-                        m.record_inline_skips(
-                            &outcome.skipped,
-                            outcome.milestones.first().map(|cm| &cm.step),
-                        );
-                    }
-                    self.waypoint_status_dirty = true;
-                }
-                let milestones: Vec<ViaMilestone> = outcome
-                    .milestones
-                    .into_iter()
-                    .map(|cm| ViaMilestone {
-                        step: cm.step,
-                        path_index: cm.path_index,
-                        snapped_xyz: cm.snapped_xyz,
-                        reached: false,
-                    })
-                    .collect();
-                let term = milestones.last().unwrap().clone();
-                let pts = outcome.path;
-                let (radius, goal_yaw, align_yaw, fsm_goal) = {
-                    let g = self.active_goal.as_mut().unwrap();
-                    g.planning = false;
-                    g.replan_in_flight = false;
-                    g.semantic_replan_in_flight = false;
-                    g.spline_dirty = true;
-                    let snap_xy = (term.snapped_xyz[0] - term.step.xyz[0])
-                        .hypot(term.snapped_xyz[1] - term.step.xyz[1]);
-                    let floor_rad = 0.05_f64.min(term.step.acceptance_radius_m);
-                    g.goal_xyz = term.snapped_xyz;
-                    g.requested_goal_xyz = term.step.xyz;
-                    g.goal_yaw = term.step.yaw.unwrap_or(0.0);
-                    g.align_terminal_yaw = term.step.yaw.is_some();
-                    g.acceptance_radius_m =
-                        (term.step.acceptance_radius_m - snap_xy).max(floor_rad);
-                    g.requested_acceptance_radius_m = term.step.acceptance_radius_m;
-                    g.max_speed_mps = milestones[0].step.max_speed_mps;
-                    g.chunk_steps = milestones.iter().map(|m| m.step.clone()).collect();
-                    g.via_milestones = milestones;
-                    g.set_reference_path(pts.clone());
-                    (
-                        g.acceptance_radius_m,
-                        g.goal_yaw,
-                        g.align_terminal_yaw,
-                        FsmGoal {
-                            task_id: g.task_id.clone(),
-                            request_id: g.task_id.clone(),
-                            active_goal_epoch: g.goal_epoch,
-                            map_identity: self.fsm_map_identity(),
-                        },
-                    )
-                };
-                self.last_plan_accepted = true;
-                self.mppi_local.on_new_path();
-                self.proactive_replan.clear_pending();
-                self.last_global_path_points = pts.len();
-                self.last_global_path = pts.clone();
-                let _ = path_pub.publish(&build_path_msg(&pts, &self.map_frame));
-                self.last_global_path_published = true;
-                self.tracker.set_path_with_yaw(
-                    pts,
-                    radius,
-                    self.cfg.goal_height_tolerance_m,
-                    Some(goal_yaw),
-                    align_yaw,
-                );
-                if was_paused {
-                    let _ = self.nav_fsm.sync_paused(true, mono_s, false);
-                    self.lifecycle_state = enums::NavigationLifecycle::PAUSED;
-                    self.planning_state = enums::NavigationPlanningState::READY;
-                    self.execution_state = enums::NavigationExecutionState::IDLE;
-                } else {
-                    if was_replan {
-                        let _ = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, true);
-                    } else {
-                        let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
-                    }
-                    self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
-                    self.planning_state = enums::NavigationPlanningState::READY;
-                    self.execution_state = enums::NavigationExecutionState::FOLLOWING;
-                    self.recovery_state = enums::NavigationRecoveryState::IDLE;
-                    self.failure_code.clear();
-                    if let Some(m) = self.waypoint_mission.as_mut() {
-                        m.state = enums::WaypointMissionState::EXECUTING;
-                    }
-                    self.waypoint_status_dirty = true;
-                    self.emit_goal_status(
-                        goal_pub,
-                        &task_id,
-                        &request_id,
-                        goal_epoch,
-                        enums::NavigationGoalState::PATH_ACTIVE,
-                        if was_replan {
-                            "waypoint_chain_replanned"
-                        } else {
-                            "waypoint_chain_active"
-                        },
-                    );
-                }
-            }
-            Ok(_) | Err(_) => {
-                let reason = match result {
-                    Err(e) => e,
-                    Ok(_) => "empty_chain_path".to_owned(),
-                };
-                self.counters.plans_failed += 1;
-                if was_replan {
-                    if let Some(g) = self.active_goal.as_mut() {
-                        g.replan_in_flight = false;
-                        g.semantic_replan_in_flight = false;
-                    }
-                    if let Some((pos, yaw)) = self.pose {
-                        if let Some(fsm_goal) =
-                            self.active_goal.as_ref().map(|g| self.fsm_goal_for(g))
-                        {
-                            let dec = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, false);
-                            self.apply_fsm_decision(
-                                &dec,
-                                pos,
-                                yaw,
-                                mono_s,
-                                goal_pub,
-                                local_path_pub,
-                                seg_status_pub,
-                            );
-                        }
-                    }
-                } else {
-                    self.fail_active_goal(&reason, SEGMENT_STATE_FAILED, goal_pub, seg_status_pub);
-                }
-            }
-        }
+        self.apply_plan_reply(
+            plan_job_id,
+            task_id,
+            request_id,
+            planned,
+            mono_s,
+            goal_pub,
+            path_pub,
+            local_path_pub,
+            seg_status_pub,
+        );
     }
 
     pub(super) fn handle_multi_plan_request(
@@ -1312,64 +889,43 @@ impl NavdRuntime {
         mono_s: f64,
         res_pub: &lingtu_zenoh_bus::TypedPublisher<msg::MultiPlanResult>,
     ) {
-        let Some((start_pos, start_yaw)) = self.pose else {
+        if !req.request_id.is_empty() {
+            if let Some(cached) = self.multi_plan_cache.get(&req.request_id, mono_s).cloned() {
+                let _ = res_pub.publish(&cached);
+                return;
+            }
+            prune_inflight_map(&mut self.multi_plan_inflight, mono_s, 60.0);
+            if self.multi_plan_inflight.contains_key(&req.request_id) {
+                return;
+            }
+        }
+        let map_frame = self.map_frame.clone();
+        let publish_err = |request_id: String, reason: &str, start_valid: bool, start: [f64; 3]| {
             let _ = res_pub.publish(&msg::MultiPlanResult {
-                header: now_header(&self.map_frame),
-                request_id: req.request_id,
+                header: now_header(&map_frame),
+                request_id,
                 feasible: false,
-                start_valid: false,
-                reason: "odometry_unavailable".to_owned(),
-                elapsed_ms: 0.0,
-                total_distance_m: 0.0,
+                start_valid,
+                reason: reason.to_owned(),
                 planner: "octoplanner3d_rs".to_owned(),
+                start: msg::Point { x: start[0], y: start[1], z: start[2] },
                 ..Default::default()
             });
+        };
+        let Some((start_pos, start_yaw)) = self.pose else {
+            publish_err(req.request_id, "odometry_unavailable", false, [0.0; 3]);
             return;
         };
         if req.waypoints.is_empty() {
-            let _ = res_pub.publish(&msg::MultiPlanResult {
-                header: now_header(&self.map_frame),
-                request_id: req.request_id,
-                feasible: false,
-                start_valid: true,
-                reason: "waypoints_empty".to_owned(),
-                elapsed_ms: 0.0,
-                total_distance_m: 0.0,
-                planner: "octoplanner3d_rs".to_owned(),
-                start: msg::Point {
-                    x: start_pos[0],
-                    y: start_pos[1],
-                    z: start_pos[2],
-                },
-                ..Default::default()
-            });
+            publish_err(req.request_id, "waypoints_empty", true, start_pos);
             return;
         }
-        let waypoints: Vec<[f64; 3]> = req
-            .waypoints
-            .iter()
-            .map(|p| [p.x, p.y, p.z])
-            .collect();
+        let waypoints: Vec<[f64; 3]> = req.waypoints.iter().map(|p| [p.x, p.y, p.z]).collect();
         if waypoints
             .iter()
             .any(|p| !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()))
         {
-            let _ = res_pub.publish(&msg::MultiPlanResult {
-                header: now_header(&self.map_frame),
-                request_id: req.request_id,
-                feasible: false,
-                start_valid: true,
-                reason: "invalid_waypoint_coordinates".to_owned(),
-                elapsed_ms: 0.0,
-                total_distance_m: 0.0,
-                planner: "octoplanner3d_rs".to_owned(),
-                start: msg::Point {
-                    x: start_pos[0],
-                    y: start_pos[1],
-                    z: start_pos[2],
-                },
-                ..Default::default()
-            });
+            publish_err(req.request_id, "invalid_waypoint_coordinates", true, start_pos);
             return;
         }
 
@@ -1380,39 +936,35 @@ impl NavdRuntime {
         };
 
         if self.has_valid_static_map() {
+            let req_id = req.request_id.clone();
+            if !req_id.is_empty() {
+                track_inflight_request(&mut self.multi_plan_inflight, req_id.clone(), mono_s, 64);
+            }
             self.submit_live_map_clear(mono_s, true);
-            let _ = self.planner.submit(PlanWorkerJob::PlanMultiQuery {
-                request_id: req.request_id,
-                map_path: PathBuf::from(&self.map_path),
-                identity: self.map_identity(),
-                start: mls_pose(start_pos, start_yaw),
-                waypoints,
-                optimize_order: req.optimize_order,
-                closed_loop: req.closed_loop,
-                options: self.octo_options_for_radius(radius),
-                no_go: self.geofence.mls_no_go_regions(),
-                live_obstacles: self.live_obstacle_columns_for_plan(),
-                terrain_semantics: self.current_terrain_for_plan(),
-            });
+            if self
+                .planner
+                .submit(PlanWorkerJob::PlanMultiQuery {
+                    request_id: req.request_id,
+                    map_path: PathBuf::from(&self.map_path),
+                    identity: self.map_identity(),
+                    start: mls_pose(start_pos, start_yaw),
+                    waypoints,
+                    optimize_order: req.optimize_order,
+                    closed_loop: req.closed_loop,
+                    options: self.octo_options_for_radius(radius),
+                    no_go: self.geofence.mls_no_go_regions(),
+                    live_obstacles: self.live_obstacle_columns_for_plan(),
+                    terrain_semantics: self.current_terrain_for_plan(),
+                })
+                .is_err()
+                && !req_id.is_empty()
+            {
+                self.multi_plan_inflight.remove(&req_id);
+            }
             return;
         }
         if self.has_configured_static_map() {
-            let _ = res_pub.publish(&msg::MultiPlanResult {
-                header: now_header(&self.map_frame),
-                request_id: req.request_id,
-                feasible: false,
-                start_valid: false,
-                reason: "static_map_missing".to_owned(),
-                elapsed_ms: 0.0,
-                total_distance_m: 0.0,
-                planner: "octoplanner3d_rs".to_owned(),
-                start: msg::Point {
-                    x: start_pos[0],
-                    y: start_pos[1],
-                    z: start_pos[2],
-                },
-                ..Default::default()
-            });
+            publish_err(req.request_id, "static_map_missing", false, start_pos);
             return;
         }
 
@@ -1435,20 +987,8 @@ impl NavdRuntime {
         let mut first_fail = String::new();
         let mut total_dist = 0.0;
 
-        for (leg_idx, tgt) in targets.iter().enumerate() {
-            let fail = if let Some(z) = self.geofence.violated_zone_3d(tgt[0], tgt[1], tgt[2]) {
-                Some(format!("goal_in_geofence:{z}"))
-            } else if let Some(z) = self
-                .geofence
-                .segment_violates_3d(cur, *tgt)
-            {
-                Some(format!("path_crosses_geofence:{z}"))
-            } else if !mapless_vertical_walkable(cur, *tgt) {
-                Some("goal_vertical_unreachable".to_owned())
-            } else {
-                None
-            };
-            if let Some(reason) = fail {
+        for (leg_idx, &tgt) in targets.iter().enumerate() {
+            if let Err(reason) = self.validate_mapless_leg(cur, tgt) {
                 all_feasible = false;
                 if first_fail.is_empty() {
                     first_fail = format!("leg_{leg_idx}:{reason}");
@@ -1461,38 +1001,19 @@ impl NavdRuntime {
                     path_start_index: stitched.len() as u32,
                     path_count: 0,
                 });
-                cur = *tgt;
+                cur = tgt;
                 continue;
             }
-            let dist_xy = (tgt[0] - cur[0]).hypot(tgt[1] - cur[1]);
-            let leg_pts = if dist_xy <= 5.5 {
-                self.scene
-                    .plan_local_detour_with_budget(cur, cur_yaw, *tgt, &self.geofence, 600, 0.012)
-                    .unwrap_or_else(|| sample_straight_line(cur, *tgt, 0.35))
-            } else {
-                sample_straight_line(cur, *tgt, 0.35)
-            };
+            let leg_pts = self.plan_mapless_chain_leg(cur, cur_yaw, tgt, 600, 0.012);
             let leg_dist: f64 = leg_pts
                 .windows(2)
                 .map(|w| {
-                    let dx = w[1][0] - w[0][0];
-                    let dy = w[1][1] - w[0][1];
-                    let dz = w[1][2] - w[0][2];
-                    (dx * dx + dy * dy + dz * dz).sqrt()
+                    (w[1][0] - w[0][0])
+                        .hypot(w[1][1] - w[0][1])
+                        .hypot(w[1][2] - w[0][2])
                 })
                 .sum();
-            let skip_first = stitched.last().is_some_and(|prev| {
-                let first = leg_pts[0];
-                (prev[0] - first[0]).hypot(prev[1] - first[1]) < 0.03
-                    && (prev[2] - first[2]).abs() < 0.03
-            });
-            let slice = if skip_first && leg_pts.len() > 1 {
-                &leg_pts[1..]
-            } else {
-                &leg_pts[..]
-            };
-            let start_i = stitched.len() as u32;
-            stitched.extend_from_slice(slice);
+            let (start_i, path_count) = append_stitched_leg(&mut stitched, &leg_pts);
             total_dist += leg_dist;
             legs.push(msg::MultiPlanLeg {
                 leg_index: leg_idx as u32,
@@ -1500,15 +1021,15 @@ impl NavdRuntime {
                 reason: "ok".to_owned(),
                 distance_m: leg_dist,
                 path_start_index: start_i,
-                path_count: slice.len() as u32,
+                path_count,
             });
             cur_yaw = (tgt[1] - cur[1]).atan2(tgt[0] - cur[0]);
-            cur = *tgt;
+            cur = tgt;
         }
 
-        let _ = res_pub.publish(&msg::MultiPlanResult {
+        let msg_out = msg::MultiPlanResult {
             header: now_header(&self.map_frame),
-            request_id: req.request_id,
+            request_id: req.request_id.clone(),
             feasible: all_feasible,
             start_valid: true,
             reason: if all_feasible {
@@ -1528,12 +1049,13 @@ impl NavdRuntime {
             legs,
             path: stitched
                 .into_iter()
-                .map(|p| msg::Point {
-                    x: p[0],
-                    y: p[1],
-                    z: p[2],
-                })
+                .map(|p| msg::Point { x: p[0], y: p[1], z: p[2] })
                 .collect(),
-        });
+        };
+        if !req.request_id.is_empty() {
+            self.multi_plan_cache
+                .insert(req.request_id, msg_out.clone(), mono_s);
+        }
+        let _ = res_pub.publish(&msg_out);
     }
 }

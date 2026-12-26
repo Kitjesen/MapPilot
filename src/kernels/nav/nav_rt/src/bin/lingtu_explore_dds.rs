@@ -18,7 +18,7 @@ use lingtu_explore_core_rs::{
     SurfaceNode3D, TarePolicy, CELL_FREE, CELL_UNKNOWN,
 };
 use lingtu_nav_rt::navd::now_boottime_ns;
-use lingtu_nav_rt::traversability::RigidTransform;
+use lingtu_nav_rt::transform::RigidTransform;
 use lingtu_nav_rt::explore::{
     canonical_snapshot_binding, goal_state_name, is_known_goal_state, is_terminal_segment_state,
     load_saved_coverage_grid, parse_exploration_snapshot, same_map_epoch, stamp_fresh,
@@ -249,6 +249,7 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
         input_gate: InputGateConfig::default(),
         policy: LtExploreTareConfig::default(),
     };
+    cfg.input_gate.max_grid_cells = cfg.policy.max_grid_cells;
 
     let route_env = env_str("LINGTU_EXPLORE_ROUTE");
     if !route_env.is_empty() {
@@ -510,68 +511,127 @@ fn is_over_length_segment_failure(reason: &str) -> bool {
         || reason.contains("exceeds_max_waypoints")
 }
 
-// Permanent failures blacklist immediately; transient runtime blocks/no_path/over-length
-// require 3 strikes near the same 3D target so a single turn-in stall at a stair entry does
-// not abandon an upper floor. When a stepped-short intermediate target reaches 3 strikes,
-// blacklist both the intermediate node and its original far target to break retry loops.
-fn record_segment_failure(
-    failed_targets: &mut Vec<(LtExplorePose3D, u8)>,
+// Only blacklist `far_target` immediately when the failed segment target is within
+// `novelty_radius_m` of `far_target`; otherwise require >= 3 relocation failures toward `far`
+// so a single intermediate hop failure never abandons a distant building wing.
+fn record_far_failure(
+    failed_far: &mut Vec<(LtExplorePose3D, u8)>,
     failed_blacklisted: &mut Vec<LtExplorePose3D>,
     target: LtExplorePose3D,
     far_target: Option<LtExplorePose3D>,
+    novelty_radius_m: f64,
+    target_blacklisted: bool,
+) -> bool {
+    let Some(far) = far_target else {
+        return false;
+    };
+    let dist_xy = (far.x - target.x).hypot(far.y - target.y);
+    let dist_z = (far.z - target.z).abs();
+    if dist_xy <= 0.25 && dist_z <= 0.25 {
+        return false;
+    }
+    if dist_xy.hypot(dist_z) <= novelty_radius_m.max(0.0) {
+        if target_blacklisted {
+            failed_blacklisted.push(far);
+            return true;
+        }
+        return false;
+    }
+    if let Some(pos) = failed_far.iter().position(|(p, _)| {
+        (p.x - far.x).hypot(p.y - far.y) <= 0.8 && (p.z - far.z).abs() <= 0.5
+    }) {
+        failed_far[pos].1 = failed_far[pos].1.saturating_add(1);
+        if failed_far[pos].1 >= 3 {
+            failed_far.remove(pos);
+            failed_blacklisted.push(far);
+            return true;
+        }
+        return false;
+    }
+    if failed_far.len() >= 64 {
+        failed_far.remove(0);
+    }
+    failed_far.push((far, 1));
+    false
+}
+
+// Permanent failures blacklist immediately; transient runtime blocks/no_path/over-length
+// require 3 strikes near the same 3D target so a single turn-in stall at a stair entry does
+// not abandon an upper floor. Distant `far_target` requires proximity (<= novelty_radius_m)
+// or >= 3 relocation failures toward that `far_target`.
+fn record_segment_failure(
+    failed_targets: &mut Vec<(LtExplorePose3D, u8)>,
+    failed_far: &mut Vec<(LtExplorePose3D, u8)>,
+    failed_blacklisted: &mut Vec<LtExplorePose3D>,
+    target: LtExplorePose3D,
+    far_target: Option<LtExplorePose3D>,
+    novelty_radius_m: f64,
     reason: &str,
 ) -> bool {
-    let mut blacklist = || {
-        failed_blacklisted.push(target);
-        if let Some(far) = far_target {
-            if (far.x - target.x).hypot(far.y - target.y) > 0.25
-                || (far.z - target.z).abs() > 0.25
-            {
-                failed_blacklisted.push(far);
-            }
-        }
-    };
     if is_permanent_segment_failure(reason) {
-        blacklist();
+        failed_blacklisted.push(target);
+        record_far_failure(
+            failed_far,
+            failed_blacklisted,
+            target,
+            far_target,
+            novelty_radius_m,
+            true,
+        );
         return true;
     }
     if !(reason.contains("blocked")
+        || reason.contains("blockage")
         || reason.contains("no_path")
+        || reason.contains("retries_exhausted")
         || is_over_length_segment_failure(reason))
     {
         return false;
     }
+    let mut target_blacklisted = false;
     if let Some(pos) = failed_targets.iter().position(|(p, _)| {
         (p.x - target.x).hypot(p.y - target.y) <= 0.8 && (p.z - target.z).abs() <= 0.5
     }) {
         failed_targets[pos].1 = failed_targets[pos].1.saturating_add(1);
         if failed_targets[pos].1 >= 3 {
             failed_targets.remove(pos);
-            blacklist();
-            return true;
+            failed_blacklisted.push(target);
+            target_blacklisted = true;
         }
-        return false;
+    } else {
+        if failed_targets.len() >= 64 {
+            failed_targets.remove(0);
+        }
+        failed_targets.push((target, 1));
     }
-    if failed_targets.len() >= 64 {
-        failed_targets.remove(0);
-    }
-    failed_targets.push((target, 1));
-    false
+    let far_blacklisted = record_far_failure(
+        failed_far,
+        failed_blacklisted,
+        target,
+        far_target,
+        novelty_radius_m,
+        target_blacklisted,
+    );
+    target_blacklisted || far_blacklisted
 }
 
 fn handle_segment_failure(
     policy: &mut TarePolicy,
     failed_targets: &mut Vec<(LtExplorePose3D, u8)>,
+    failed_far: &mut Vec<(LtExplorePose3D, u8)>,
     failed_blacklisted: &mut Vec<LtExplorePose3D>,
     seg: &PendingSegment,
+    novelty_radius_m: f64,
     reason: &str,
 ) -> bool {
     let target = pose3d(seg.target, seg.target_z);
     let blacklisted = record_segment_failure(
         failed_targets,
+        failed_far,
         failed_blacklisted,
         target,
         seg.far_target,
+        novelty_radius_m,
         reason,
     );
     if !blacklisted {
@@ -666,7 +726,15 @@ fn clamp_segment_target(
         }
         d -= step;
     }
-    (target, target_z)
+    let frac = (max_dist_m * (1.0 - 1e-9) / dist).clamp(0.0, 1.0);
+    (
+        LtExplorePose2D {
+            x: robot.x + dx * frac,
+            y: robot.y + dy * frac,
+            yaw: dy.atan2(dx),
+        },
+        robot_z + dz * frac,
+    )
 }
 
 fn terminate_on_estop(
@@ -700,8 +768,11 @@ fn terminate_on_estop(
 fn apply_segment_timeout(
     seg: &mut PendingSegment,
     snapshot_id: Option<&ExploreMapIdentity>,
+    failed_far: &mut Vec<(LtExplorePose3D, u8)>,
     failed_blacklisted: &mut Vec<LtExplorePose3D>,
+    novelty_radius_m: f64,
     counters: &mut Counters,
+    consecutive_segment_timeouts: &mut u32,
     lifecycle: &mut RunLifecycle,
     outbox: &mut RunEventOutbox,
     control: &mut ExploreControl,
@@ -710,30 +781,43 @@ fn apply_segment_timeout(
 ) -> Option<&'static str> {
     if seg.phase != SegmentPhase::CancelRequested {
         let is_exec_timeout = seg.phase == SegmentPhase::Executing;
-        let reason = if is_exec_timeout {
-            "exploration_segment_execution_timeout"
-        } else {
-            "exploration_segment_execute_ack_timeout"
-        };
         if is_exec_timeout {
             // Execution timeout abandons only this frontier segment so exploration
             // advances after navd confirms cancel, matching Route::Map goal timeouts.
             if snapshot_id.is_some_and(|id| same_map_epoch(&seg.map, id)) {
-                failed_blacklisted.push(pose3d(seg.target, seg.target_z));
-                if let Some(far) = seg.far_target {
-                    failed_blacklisted.push(far);
-                }
+                let target = pose3d(seg.target, seg.target_z);
+                failed_blacklisted.push(target);
+                record_far_failure(
+                    failed_far,
+                    failed_blacklisted,
+                    target,
+                    seg.far_target,
+                    novelty_radius_m,
+                    true,
+                );
                 if failed_blacklisted.len() > 4096 {
                     failed_blacklisted.drain(0..2048);
                 }
             }
             counters.goals_timed_out += 1;
-        } else {
-            if lifecycle.active() && !lifecycle.stop_confirmation_pending() {
-                let _ = lifecycle.fail(outbox, now_s, reason, true);
-            }
-            control.complete();
+            seg.phase = SegmentPhase::CancelRequested;
+            seg.phase_started_s = cmd_s;
+            seg.deadline_reported = false;
+            seg.cancel_acked = false;
+            return Some("exploration_segment_execution_timeout");
         }
+        // Retry once on a transient execute-ACK timeout before aborting a long run.
+        *consecutive_segment_timeouts = consecutive_segment_timeouts.saturating_add(1);
+        if *consecutive_segment_timeouts < 2 {
+            seg.phase_started_s = cmd_s;
+            seg.deadline_reported = false;
+            return Some("exploration_segment_execute_ack_retry");
+        }
+        let reason = "exploration_segment_execute_ack_timeout";
+        if lifecycle.active() && !lifecycle.stop_confirmation_pending() {
+            let _ = lifecycle.fail(outbox, now_s, reason, true);
+        }
+        control.complete();
         seg.phase = SegmentPhase::CancelRequested;
         seg.phase_started_s = cmd_s;
         seg.deadline_reported = false;
@@ -948,6 +1032,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
     let mut visited: Vec<LtExplorePose3D> = Vec::new();
     let mut failed_blacklisted: Vec<LtExplorePose3D> = Vec::new();
     let mut failed_targets: Vec<(LtExplorePose3D, u8)> = Vec::new();
+    let mut failed_far: Vec<(LtExplorePose3D, u8)> = Vec::new();
     let mut last_decision = ExploreDecision::default();
     let mut counters = Counters::default();
     let mut last_reason = String::from("waiting_for_start");
@@ -957,6 +1042,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
     let req_prefix = format!("explore-{}", (now_unix_s() * 1e6) as u64);
     let mut goal_seq = 0u64;
     let mut seg_seq = 0u64;
+    let mut consecutive_segment_timeouts = 0u32;
     let mut last_seg_attempt_s = -1.0_f64;
     let mut last_replan_check_s = -1.0_f64;
     let mut next_goal_dispatch_s = 0.0_f64;
@@ -1140,7 +1226,9 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     visited.clear();
                     failed_blacklisted.clear();
                     failed_targets.clear();
+                    failed_far.clear();
                     policy.reset();
+                    consecutive_segment_timeouts = 0;
                     directed.reset();
                     last_decision = ExploreDecision::default();
                     if let Some(ref mut seg) = pending_seg {
@@ -1282,7 +1370,9 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 visited.clear();
                 failed_blacklisted.clear();
                 failed_targets.clear();
+                failed_far.clear();
                 policy.reset();
+                consecutive_segment_timeouts = 0;
                 directed.reset();
                 handoff_seg = None;
                 alt_cancel_req_id = None;
@@ -1423,9 +1513,11 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 visited.clear();
                 failed_blacklisted.clear();
                 failed_targets.clear();
+                failed_far.clear();
             }
             if outcome.reset_planner {
                 policy.reset();
+                consecutive_segment_timeouts = 0;
                 last_decision = ExploreDecision::default();
             }
             if outcome.request_cancel {
@@ -1595,6 +1687,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     && (ack.generation == 0 || ack.generation >= h.binding.minimum_generation);
                 if h_match {
                     if ack.accepted {
+                        consecutive_segment_timeouts = 0;
                         let _ = pending_seg.take();
                         h.exec_gen = ack.generation;
                         h.phase_started_s = cmd_s;
@@ -1634,8 +1727,10 @@ fn run(mut cfg: Config) -> Result<(), String> {
                             handle_segment_failure(
                                 &mut policy,
                                 &mut failed_targets,
+                                &mut failed_far,
                                 &mut failed_blacklisted,
                                 &h,
+                                cfg.policy.novelty_radius_m,
                                 &ack.reason,
                             );
                         }
@@ -1680,6 +1775,9 @@ fn run(mut cfg: Config) -> Result<(), String> {
                             let term_gen = if ack.generation == 0 { seg.binding.minimum_generation } else { ack.generation };
                             finish_term = Some((term_gen, ack.reason.clone()));
                         } else {
+                            if ack.accepted {
+                                consecutive_segment_timeouts = 0;
+                            }
                             if seg.phase == SegmentPhase::CancelRequested && ack.kind == SEGMENT_CMD_CANCEL && ack.accepted {
                                 seg.cancel_acked = true;
                             } else if seg.phase == SegmentPhase::AwaitingExecuteAck && ack.accepted {
@@ -1710,8 +1808,10 @@ fn run(mut cfg: Config) -> Result<(), String> {
                             handle_segment_failure(
                                 &mut policy,
                                 &mut failed_targets,
+                                &mut failed_far,
                                 &mut failed_blacklisted,
                                 &seg,
+                                cfg.policy.novelty_radius_m,
                                 &reason,
                             );
                             last_decision = ExploreDecision::default();
@@ -1779,8 +1879,10 @@ fn run(mut cfg: Config) -> Result<(), String> {
                                 handle_segment_failure(
                                     &mut policy,
                                     &mut failed_targets,
+                                    &mut failed_far,
                                     &mut failed_blacklisted,
                                     &h,
+                                    cfg.policy.novelty_radius_m,
                                     &st.reason,
                                 );
                             } else if st.state == SEGMENT_STATE_CANCELLED
@@ -1791,6 +1893,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                             }
                         }
                     } else {
+                        consecutive_segment_timeouts = 0;
                         let _ = pending_seg.take();
                         h.exec_gen = st.generation;
                         h.phase_started_s = cmd_s;
@@ -1838,6 +1941,7 @@ fn run(mut cfg: Config) -> Result<(), String> {
                     if is_terminal_segment_state(st.state) {
                         finish_term = Some((st.generation, st.state, st.reason.clone()));
                     } else if seg.phase == SegmentPhase::AwaitingExecuteAck {
+                        consecutive_segment_timeouts = 0;
                         seg.phase = SegmentPhase::Executing;
                         seg.phase_started_s = cmd_s;
                         seg.deadline_reported = false;
@@ -1861,8 +1965,10 @@ fn run(mut cfg: Config) -> Result<(), String> {
                             handle_segment_failure(
                                 &mut policy,
                                 &mut failed_targets,
+                                &mut failed_far,
                                 &mut failed_blacklisted,
                                 &seg,
+                                cfg.policy.novelty_radius_m,
                                 &reason,
                             );
                             counters.goal_failures += 1;
@@ -1932,15 +2038,23 @@ fn run(mut cfg: Config) -> Result<(), String> {
                 if let Some(reason) = apply_segment_timeout(
                     seg,
                     snapshot.as_ref().map(|s| &s.identity),
+                    &mut failed_far,
                     &mut failed_blacklisted,
+                    cfg.policy.novelty_radius_m,
                     &mut counters,
+                    &mut consecutive_segment_timeouts,
                     &mut lifecycle,
                     &mut outbox,
                     &mut control,
                     cmd_s,
                     now_s,
                 ) {
-                    send_seg_req(seg, SEGMENT_CMD_CANCEL, reason);
+                    let cmd_kind = if seg.phase == SegmentPhase::AwaitingExecuteAck {
+                        SEGMENT_CMD_EXECUTE
+                    } else {
+                        SEGMENT_CMD_CANCEL
+                    };
+                    send_seg_req(seg, cmd_kind, reason);
                     counters.segment_requests += 1;
                     last_seg_attempt_s = cmd_s;
                     last_reason = reason.into();
@@ -3004,13 +3118,18 @@ mod tests {
             cancel_acked: false,
         };
         let mut visited = Vec::new();
+        let mut failed_far = Vec::new();
         let mut counters = Counters::default();
+        let mut consecutive_segment_timeouts = 0u32;
 
         let reason = apply_segment_timeout(
             &mut seg,
             Some(&snap_id),
+            &mut failed_far,
             &mut visited,
+            1.0,
             &mut counters,
+            &mut consecutive_segment_timeouts,
             &mut lifecycle,
             &mut outbox,
             &mut control,
@@ -3021,25 +3140,74 @@ mod tests {
         assert_eq!(seg.phase, SegmentPhase::CancelRequested);
         assert_eq!(visited.len(), 1);
         assert_eq!(counters.goals_timed_out, 1);
+        assert_eq!(consecutive_segment_timeouts, 0);
         assert!(control.running(), "execution timeout must not kill live exploration run");
         assert!(lifecycle.active());
 
+        // First transient execute-ACK timeout retries once without aborting the run.
         let mut seg_ack = PendingSegment {
             phase: SegmentPhase::AwaitingExecuteAck,
             ..seg
         };
-        let ack_reason = apply_segment_timeout(
+        let retry_reason = apply_segment_timeout(
             &mut seg_ack,
             Some(&snap_id),
+            &mut failed_far,
             &mut visited,
+            1.0,
             &mut counters,
+            &mut consecutive_segment_timeouts,
             &mut lifecycle,
             &mut outbox,
             &mut control,
             45.0,
             545.0,
         );
+        assert_eq!(retry_reason, Some("exploration_segment_execute_ack_retry"));
+        assert_eq!(seg_ack.phase, SegmentPhase::AwaitingExecuteAck);
+        assert!((seg_ack.phase_started_s - 45.0).abs() < 1e-9);
+        assert_eq!(consecutive_segment_timeouts, 1);
+        assert!(control.running(), "single transient ACK timeout must retry instead of failing");
+        assert!(lifecycle.active());
+
+        // Resetting counter after a successful ACK restores the single-retry budget.
+        consecutive_segment_timeouts = 0;
+        let retry_again = apply_segment_timeout(
+            &mut seg_ack,
+            Some(&snap_id),
+            &mut failed_far,
+            &mut visited,
+            1.0,
+            &mut counters,
+            &mut consecutive_segment_timeouts,
+            &mut lifecycle,
+            &mut outbox,
+            &mut control,
+            55.0,
+            555.0,
+        );
+        assert_eq!(retry_again, Some("exploration_segment_execute_ack_retry"));
+        assert_eq!(consecutive_segment_timeouts, 1);
+        assert!(control.running());
+
+        // Second consecutive execute-ACK timeout fails the run cleanly.
+        let ack_reason = apply_segment_timeout(
+            &mut seg_ack,
+            Some(&snap_id),
+            &mut failed_far,
+            &mut visited,
+            1.0,
+            &mut counters,
+            &mut consecutive_segment_timeouts,
+            &mut lifecycle,
+            &mut outbox,
+            &mut control,
+            65.0,
+            565.0,
+        );
         assert_eq!(ack_reason, Some("exploration_segment_execute_ack_timeout"));
+        assert_eq!(seg_ack.phase, SegmentPhase::CancelRequested);
+        assert_eq!(consecutive_segment_timeouts, 2);
         assert!(!control.running());
     }
 
@@ -3116,15 +3284,16 @@ mod tests {
         assert!(is_permanent_segment_failure("target_not_traversable"));
 
         let mut failed_targets = Vec::new();
+        let mut failed_far = Vec::new();
         let mut failed_blacklisted = Vec::new();
         let stair_t = LtExplorePose3D { x: 3.3, y: 5.1, z: 1.05, yaw: 0.0 };
-        assert!(!record_segment_failure(&mut failed_targets, &mut failed_blacklisted, stair_t, None, "segment_blocked"));
-        assert!(!record_segment_failure(&mut failed_targets, &mut failed_blacklisted, stair_t, None, "segment_no_path"));
+        assert!(!record_segment_failure(&mut failed_targets, &mut failed_far, &mut failed_blacklisted, stair_t, None, 1.0, "segment_blocked"));
+        assert!(!record_segment_failure(&mut failed_targets, &mut failed_far, &mut failed_blacklisted, stair_t, None, 1.0, "segment_no_path"));
         assert!(failed_blacklisted.is_empty());
-        assert!(record_segment_failure(&mut failed_targets, &mut failed_blacklisted, stair_t, None, "segment_blocked"));
+        assert!(record_segment_failure(&mut failed_targets, &mut failed_far, &mut failed_blacklisted, stair_t, None, 1.0, "segment_blocked"));
         assert_eq!(failed_blacklisted.len(), 1);
         let perm_t = LtExplorePose3D { x: 6.0, y: 1.0, z: 0.0, yaw: 0.0 };
-        assert!(record_segment_failure(&mut failed_targets, &mut failed_blacklisted, perm_t, None, "target_not_traversable"));
+        assert!(record_segment_failure(&mut failed_targets, &mut failed_far, &mut failed_blacklisted, perm_t, None, 1.0, "target_not_traversable"));
         assert_eq!(failed_blacklisted.len(), 2);
 
         assert!((segment_clamp_m(12.0) - 11.5).abs() < 1e-9);
@@ -3221,14 +3390,17 @@ mod tests {
             cancel_acked: false,
         };
         let mut failed_targets = Vec::new();
+        let mut failed_far = Vec::new();
         let mut failed_blacklisted = Vec::new();
 
         // Strike 1 over-length shrinks budget and does not blacklist yet.
         assert!(!handle_segment_failure(
             &mut policy,
             &mut failed_targets,
+            &mut failed_far,
             &mut failed_blacklisted,
             &seg,
+            1.0,
             "segment_exceeds_max_distance",
         ));
         assert!(failed_blacklisted.is_empty());
@@ -3239,8 +3411,10 @@ mod tests {
         assert!(!handle_segment_failure(
             &mut policy,
             &mut failed_targets,
+            &mut failed_far,
             &mut failed_blacklisted,
             &seg,
+            1.0,
             "segment_blocked",
         ));
         assert!(failed_blacklisted.is_empty());
@@ -3249,13 +3423,100 @@ mod tests {
         assert!(handle_segment_failure(
             &mut policy,
             &mut failed_targets,
+            &mut failed_far,
             &mut failed_blacklisted,
             &seg,
+            1.0,
             "segment_blocked",
         ));
         assert_eq!(failed_blacklisted.len(), 2);
         assert!((failed_blacklisted[0].x - 4.0).abs() < 1e-9);
         assert!((failed_blacklisted[1].z - 2.4).abs() < 1e-9);
+    }
+
+    // Distant far_target survives 1-2 intermediate permanent failures and blacklists on strike 3;
+    // a failure within novelty_radius_m blacklists far_target immediately; clamp never exceeds max.
+    #[test]
+    fn far_target_and_clamp_fallback() {
+        let mut failed_targets = Vec::new();
+        let mut failed_far = Vec::new();
+        let mut blacklisted = Vec::new();
+        let far = LtExplorePose3D { x: 80.0, y: 0.0, z: 0.0, yaw: 0.0 };
+        let mid1 = LtExplorePose3D { x: 8.0, y: 0.0, z: 0.0, yaw: 0.0 };
+        let mid2 = LtExplorePose3D { x: 10.0, y: 0.0, z: 0.0, yaw: 0.0 };
+        let mid3 = LtExplorePose3D { x: 12.0, y: 0.0, z: 0.0, yaw: 0.0 };
+
+        assert!(record_segment_failure(
+            &mut failed_targets,
+            &mut failed_far,
+            &mut blacklisted,
+            mid1,
+            Some(far),
+            1.0,
+            "target_not_traversable",
+        ));
+        assert_eq!(blacklisted.len(), 1, "strike 1 must blacklist only intermediate hop");
+        assert!((blacklisted[0].x - 8.0).abs() < 1e-9);
+
+        assert!(record_segment_failure(
+            &mut failed_targets,
+            &mut failed_far,
+            &mut blacklisted,
+            mid2,
+            Some(far),
+            1.0,
+            "target_not_traversable",
+        ));
+        assert_eq!(blacklisted.len(), 2, "strike 2 must not blacklist distant far_target yet");
+
+        assert!(record_segment_failure(
+            &mut failed_targets,
+            &mut failed_far,
+            &mut blacklisted,
+            mid3,
+            Some(far),
+            1.0,
+            "target_not_traversable",
+        ));
+        assert_eq!(blacklisted.len(), 4, "strike 3 toward far_target blacklists far_target too");
+        assert!((blacklisted[3].x - 80.0).abs() < 1e-9);
+
+        // Near failure (within novelty_radius_m = 1.0) blacklists far_target on 1st permanent hit.
+        let near_far = LtExplorePose3D { x: 50.0, y: 0.0, z: 0.0, yaw: 0.0 };
+        let near_hop = LtExplorePose3D { x: 49.4, y: 0.0, z: 0.0, yaw: 0.0 };
+        let before = blacklisted.len();
+        assert!(record_segment_failure(
+            &mut failed_targets,
+            &mut failed_far,
+            &mut blacklisted,
+            near_hop,
+            Some(near_far),
+            1.0,
+            "target_not_traversable",
+        ));
+        assert_eq!(blacklisted.len(), before + 2);
+
+        // Even with an all-occupied 2D grid and no surfaces, clamp_segment_target stays <= max_dist.
+        let blocked_grid = OwnedGrid2D {
+            width: 10,
+            height: 10,
+            resolution: 1.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            cells: vec![100i8; 100],
+        };
+        let (clamped, _) = clamp_segment_target(
+            &blocked_grid,
+            &[],
+            LtExplorePose2D { x: 1.0, y: 1.0, yaw: 0.0 },
+            0.0,
+            LtExplorePose2D { x: 50.0, y: 1.0, yaw: 0.0 },
+            0.0,
+            6.0,
+            68,
+        );
+        let d = (clamped.x - 1.0).hypot(clamped.y - 1.0);
+        assert!(d <= 6.0 && d >= 5.9, "fallback clamp must stay <= 6.0 m, got {d}");
     }
 
     // Verify the 6 known-map/sensor env vars and 3D surface env vars populate policy,
@@ -3319,5 +3580,27 @@ mod tests {
         assert_eq!(parsed.policy.max_known_map_gain_checks_per_candidate, 256);
         assert_eq!(parsed.policy.max_known_map_visibility_checks, 2048);
         assert_eq!(parsed.policy.known_map_require_line_of_sight, 0);
+    }
+
+    // Glass-blocked and FSM recovery-exhausted segment failures must accumulate
+    // strikes and blacklist the frontier on strike 3 instead of looping forever.
+    #[test]
+    fn glass_and_recovery_failures_blacklist() {
+        for reason in ["glass_blocked", "recovery_retries_exhausted", "unlocated_blockage"] {
+            let mut failed_targets = Vec::new();
+            let mut failed_far = Vec::new();
+            let mut blacklisted = Vec::new();
+            let tgt = LtExplorePose3D { x: 4.0, y: 0.0, z: 0.0, yaw: 0.0 };
+            assert!(!record_segment_failure(
+                &mut failed_targets, &mut failed_far, &mut blacklisted, tgt, None, 1.0, reason,
+            ));
+            assert!(!record_segment_failure(
+                &mut failed_targets, &mut failed_far, &mut blacklisted, tgt, None, 1.0, reason,
+            ));
+            assert!(record_segment_failure(
+                &mut failed_targets, &mut failed_far, &mut blacklisted, tgt, None, 1.0, reason,
+            ));
+            assert_eq!(blacklisted.len(), 1, "reason={reason} must blacklist on strike 3");
+        }
     }
 }

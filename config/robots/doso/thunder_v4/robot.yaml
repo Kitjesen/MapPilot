@@ -18,18 +18,21 @@ geometry:
   # Field-measured standing body-origin-to-floor height on THUNDER-DEV-003 (floor median -0.39 m, std 0.012 m).
   support_height: 0.39
   support_height_tolerance: 0.10
+  # All-terrain 3D body profile and climbing limits (m / rad).
+  lower_body_half_length: 0.50
+  lower_body_half_width: 0.31
+  wheelbase_half_length: 0.35
+  track_half_width: 0.23
+  max_step_height: 0.25
+  max_climb_pitch_rad: 0.65
+  min_tread_depth: 0.22
 
 speed:
   max_linear: 1.0
   max_angular: 1.0
 
 safety:
-  obstacle_height_thre: 0.2
-  ground_height_thre: 0.1
-  stop_distance: 0.8
-  slow_distance: 2.0
-  deadman_timeout_ms: 300.0
-  cmd_vel_timeout_ms: 200.0
+  cmd_vel_timeout_ms: 450.0
   tilt_limit_deg: 30.0
 
 driver:

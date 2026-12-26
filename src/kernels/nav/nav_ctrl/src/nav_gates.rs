@@ -169,12 +169,6 @@ impl GoalChecker {
         }
     }
 
-    pub fn set_yaw_tol(&mut self, yaw_tol_rad: f64) {
-        if yaw_tol_rad.is_finite() && yaw_tol_rad > 0.0 {
-            self.yaw_tol_rad = yaw_tol_rad;
-        }
-    }
-
     pub fn reset(&mut self) {
         self.terminal_aligning = false;
         self.terminal_turn_dir = 0;
@@ -324,6 +318,7 @@ pub struct ProgressCheckerConfig {
     pub dead_end_timeout_s: f64,
     pub dead_end_speed_mps: f64,
     pub clear_hold_s: f64,
+    pub max_dynamic_pause_s: f64,
 }
 
 impl Default for ProgressCheckerConfig {
@@ -336,6 +331,7 @@ impl Default for ProgressCheckerConfig {
             dead_end_timeout_s: 1.50,
             dead_end_speed_mps: 0.15,
             clear_hold_s: 0.30,
+            max_dynamic_pause_s: 4.0,
         }
     }
 }
@@ -367,6 +363,7 @@ pub struct ProgressChecker {
     stalled_since_s: Option<f64>,
     clear_since_s: Option<f64>,
     resume_since_s: Option<f64>,
+    dynamic_pause_since_s: Option<f64>,
 }
 
 impl Default for ProgressChecker {
@@ -386,6 +383,7 @@ impl ProgressChecker {
         cfg.dead_end_timeout_s = positive_or(cfg.dead_end_timeout_s, d.dead_end_timeout_s);
         cfg.dead_end_speed_mps = nonneg_or(cfg.dead_end_speed_mps, d.dead_end_speed_mps);
         cfg.clear_hold_s = nonneg_or(cfg.clear_hold_s, d.clear_hold_s);
+        cfg.max_dynamic_pause_s = nonneg_or(cfg.max_dynamic_pause_s, d.max_dynamic_pause_s);
         Self {
             cfg,
             anchor_pos: None,
@@ -396,6 +394,7 @@ impl ProgressChecker {
             stalled_since_s: None,
             clear_since_s: None,
             resume_since_s: None,
+            dynamic_pause_since_s: None,
         }
     }
 
@@ -408,6 +407,7 @@ impl ProgressChecker {
         self.stalled_since_s = None;
         self.clear_since_s = None;
         self.resume_since_s = None;
+        self.dynamic_pause_since_s = None;
     }
 
     pub fn reset(&mut self) {
@@ -422,14 +422,6 @@ impl ProgressChecker {
     #[inline]
     pub fn is_stalled(&self) -> bool {
         self.stalled_since_s.is_some()
-    }
-
-    #[inline]
-    pub fn elapsed_s(&self, now_s: f64) -> f64 {
-        if self.anchor_pos.is_none() || !now_s.is_finite() {
-            return 0.0;
-        }
-        (now_s - self.anchor_t).max(0.0)
     }
 
     /// Debounced recovery from an active stall once a genuine clear opening holds continuously
@@ -516,6 +508,9 @@ impl ProgressChecker {
         let clock_regressed = self.last_t.is_some_and(|prev| now_s < prev);
         if self.anchor_pos.is_none() || clock_regressed {
             self.reanchor(Some(pos), yaw, abs_yaw_err, now_s);
+            if corridor_dynamic_blocking {
+                self.dynamic_pause_since_s = Some(now_s);
+            }
             self.last_t = Some(now_s);
             return active_status;
         }
@@ -532,17 +527,30 @@ impl ProgressChecker {
 
         if moved_physically || yaw_improved {
             self.reanchor(Some(pos), yaw, abs_yaw_err, now_s);
+            if corridor_dynamic_blocking {
+                self.dynamic_pause_since_s = Some(now_s);
+            }
             return active_status;
         }
 
         if corridor_dynamic_blocking {
-            // Freeze accumulated stall time while a corridor dynamic actor blocks travel,
-            // so static escalation resumes cleanly once the actor clears without losing history.
-            self.anchor_t += dt;
-            self.clear_since_s = None;
-            self.stalled_since_s = None;
-            self.resume_since_s = None;
-            return ProgressStatus::PausedDynamic;
+            let since = match self.dynamic_pause_since_s {
+                Some(prev) if now_s >= prev => prev,
+                _ => {
+                    self.dynamic_pause_since_s = Some(now_s);
+                    now_s
+                }
+            };
+            // Cap dynamic pause at max_dynamic_pause_s so stalled pedestrians cannot livelock.
+            if now_s - since < self.cfg.max_dynamic_pause_s {
+                self.anchor_t += dt;
+                self.clear_since_s = None;
+                self.stalled_since_s = None;
+                self.resume_since_s = None;
+                return ProgressStatus::PausedDynamic;
+            }
+        } else {
+            self.dynamic_pause_since_s = None;
         }
 
         let elapsed_s = (now_s - self.anchor_t).max(0.0);
@@ -552,7 +560,7 @@ impl ProgressChecker {
             1.0
         };
         let timeout_s = if wall_to_wall_blocked && speed < self.cfg.dead_end_speed_mps {
-            self.cfg.dead_end_timeout_s
+            self.cfg.dead_end_timeout_s * scale.min(2.0)
         } else {
             self.cfg.stall_timeout_s * scale
         };
@@ -841,22 +849,6 @@ impl CorridorDynamicFilter {
         Self::count_inner(pos, yaw, RouteRef::Points(ref_path), preds, corridor_ahead_m, half_width_m)
     }
 
-    /// Zero-allocation variant accepting a flat `[x0, y0, z0, x1, y1, z1, ...]` route slice.
-    pub fn count_blocking_flat(
-        pos: [f64; 3], yaw: f64, ref_flat: &[f64], preds: &[LtScanPrediction],
-        corridor_ahead_m: f64, half_width_m: f64,
-    ) -> usize {
-        Self::count_inner(pos, yaw, RouteRef::Flat(ref_flat), preds, corridor_ahead_m, half_width_m)
-    }
-
-    /// Convenience variant reading predictions directly from a [`ScanGridView`].
-    pub fn count_blocking_view(
-        pos: [f64; 3], yaw: f64, ref_path: &[[f64; 3]], view: &ScanGridView<'_>,
-        corridor_ahead_m: f64, half_width_m: f64,
-    ) -> usize {
-        Self::count_inner(pos, yaw, RouteRef::Points(ref_path), view.grid.predictions(), corridor_ahead_m, half_width_m)
-    }
-
     /// Zero-allocation variant reading predictions from a [`ScanGridView`] over a flat route slice.
     pub fn count_blocking_view_flat(
         pos: [f64; 3], yaw: f64, ref_flat: &[f64], view: &ScanGridView<'_>,
@@ -1143,6 +1135,13 @@ mod tests {
         assert_eq!(pc_dyn.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, 7.0, false, false), ProgressStatus::Progressing);
         assert_eq!(pc_dyn.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, 7.6, false, false), ProgressStatus::Stalled);
 
+        // Stalled corridor pedestrian past max_dynamic_pause_s (4.0 s) resumes stall timer instead of livelocking.
+        let mut pc_cap = ProgressChecker::default();
+        assert_eq!(pc_cap.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, 0.0, true, false), ProgressStatus::PausedDynamic);
+        assert_eq!(pc_cap.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, 3.5, true, false), ProgressStatus::PausedDynamic);
+        assert_eq!(pc_cap.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, 4.1, true, false), ProgressStatus::Progressing);
+        assert_eq!(pc_cap.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.0, 7.6, true, false), ProgressStatus::Stalled);
+
         // Wall-to-wall dead-end accelerates stall to 1.50 s and debounces 20 ms flicker for 0.30 s.
         let mut pc_dead = ProgressChecker::default();
         assert_eq!(pc_dead.update([0.0, 0.0, 0.4], 0.0, 0.0, 0.05, 1.00, false, true), ProgressStatus::Progressing);
@@ -1239,10 +1238,6 @@ mod tests {
             CorridorDynamicFilter::count_blocking_predictions(pos, yaw, &ref_path, &rear_worker, 3.0, 0.85),
             0
         );
-        assert_eq!(
-            CorridorDynamicFilter::count_blocking_flat(pos, yaw, &ref_flat, &rear_worker, 3.0, 0.85),
-            0
-        );
 
         // 2. Worker in parallel aisle (y = 2.0 m) & worker on upper floor (z = 3.0..4.5 m) -> 0!
         let off_corridor = [
@@ -1322,10 +1317,6 @@ mod tests {
             CorridorDynamicFilter::count_blocking_view_flat(pos, yaw, &ref_flat, &view, 3.0, 0.85),
             1
         );
-        assert_eq!(
-            CorridorDynamicFilter::count_blocking_view(pos, yaw, &ref_path, &view, 3.0, 0.85),
-            1
-        );
     }
 
     // 3D stair Z displacement counts as progress and timeout_scale extends slow/stair patience.
@@ -1349,6 +1340,21 @@ mod tests {
         );
         assert_eq!(
             pc_slow.update_scaled([0.0, 0.0, 0.0], 0.0, 0.0, 0.1, 8.2, false, false, 2.0),
+            ProgressStatus::Stalled
+        );
+
+        // Dead-end timeout scales by scale.min(2.0) on slopes (3.0 s at 2.5x vs 1.50 s on flat).
+        let mut pc_stair_dead = ProgressChecker::default();
+        assert_eq!(
+            pc_stair_dead.update_scaled([0.0, 0.0, 0.0], 0.0, 0.0, 0.05, 0.0, false, true, 2.5),
+            ProgressStatus::Progressing
+        );
+        assert_eq!(
+            pc_stair_dead.update_scaled([0.0, 0.0, 0.0], 0.0, 0.0, 0.05, 2.5, false, true, 2.5),
+            ProgressStatus::Progressing
+        );
+        assert_eq!(
+            pc_stair_dead.update_scaled([0.0, 0.0, 0.0], 0.0, 0.0, 0.05, 3.05, false, true, 2.5),
             ProgressStatus::Stalled
         );
     }

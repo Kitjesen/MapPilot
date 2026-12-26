@@ -483,7 +483,6 @@ where
         timeout_s: 12.0,
         check_step: 0.22,
         translation_speed: 0.34,
-        min_translation_speed: 0.22,
         min_rotate_speed: 0.42,
         escape_distance_m: 0.42,
         early_exit_angle_rad: 0.55,
@@ -717,7 +716,7 @@ where
             esdf.update_if_needed_for_z_range(&gv, pos, z_lo, z_hi, map_gen, 0);
         }
 
-        fsm.observe_progress(pos);
+        fsm.observe_progress_toward(pos, cfg.goal);
         fsm.prune_expired_blockages(now_s, 30.0);
         let fsm_state = fsm.snapshot().state;
 
@@ -934,11 +933,8 @@ where
                 local_plan_failed: u8::from(plan_status != LT_LOCAL_PLAN_STATUS_READY),
                 near_field_stop: 0,
                 has_stair_override: 0,
-                stair_ordinary: 1,
                 execution_frozen: u8::from(exec_frozen),
-                awaiting_trajectory: 0,
-                has_reference_route: u8::from(!route_flat.is_empty()),
-                _pad: [0; 3],
+                _pad: [0; 6],
             };
             let bg_out = {
                 let bits = ScanBitmaps {
@@ -1222,6 +1218,7 @@ fn eval_safety(
             has_no_go_regions: 0,
             manual_mode: 0,
             teleop_local_planner: u8::from(enforce_brake),
+            enforce_autonomy_braking: 0,
         },
         base_safety: LtNavCmdSafetyConfig {
             max_speed_mps: mppi_cfg.max_speed_mps,

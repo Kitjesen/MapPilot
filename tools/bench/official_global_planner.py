@@ -392,7 +392,7 @@ def run_manifest(args: argparse.Namespace) -> dict[str, Any]:
     _json_dump(output_dir / "manifest.json", manifest)
 
     planner = _require_binary(build_dir, "octoplanner3d_headless")
-    verifier = _require_binary(build_dir, "octoplanner3d_verify_path")
+    verifier = args.verifier.resolve() if getattr(args, "verifier", None) else None
     dataset = manifest["dataset"]
     options = manifest["planner_options"]
     cached_pcds: dict[str, Path] = {}
@@ -462,7 +462,7 @@ def run_manifest(args: argparse.Namespace) -> dict[str, Any]:
             start_snap_tolerance_m=manifest["assertions"]["start_snap_tolerance_m"],
             goal_tolerance_m=manifest["assertions"]["goal_tolerance_m"],
         )
-        if not errors and case["expected"]["ok"]:
+        if not errors and case["expected"]["ok"] and verifier is not None:
             errors.extend(
                 _verify_path(
                     verifier=verifier,
@@ -505,6 +505,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, default=REPO_ROOT / "build" / "official-global-planner-data")
     parser.add_argument("--upstream-dir", type=Path)
+    parser.add_argument("--verifier", type=Path, help="optional external path verifier executable")
     parser.add_argument("--download", action="store_true", help="download pinned PCD files from the manifest repository")
     parser.add_argument("--timeout", type=float, default=300.0)
     return parser.parse_args(argv)

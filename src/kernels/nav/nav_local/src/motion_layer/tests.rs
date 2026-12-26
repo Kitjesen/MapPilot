@@ -6,11 +6,9 @@ fn dynamic_cluster_confirmation_and_prediction_roundtrip() {
     let mut cfg = LtMotionLayerConfig::default();
     cfg.voxel_size_m = 0.10;
     cfg.decay_s = 10.0;
-    cfg.inflation_radius_m = 0.0;
     cfg.ray_clear_max_range_m = 4.0;
     cfg.ray_clearing_interval_s = 0.0;
     cfg.max_clearing_rays = 100;
-    cfg.min_hits = 1;
     cfg.static_min_frames = 10;
     cfg.free_min_frames = 1;
     cfg.static_free_min_frames = 3;
@@ -151,8 +149,7 @@ fn sharp_juke_keeps_track_confirmed() {
 
 #[test]
 fn bench_20k_lidar_scan_pipeline() {
-    let mut cfg = LtMotionLayerConfig::default();
-    cfg.inflation_radius_m = 0.12;
+    let cfg = LtMotionLayerConfig::default();
     let mut layer = MotionLayer::new(cfg);
     let origin = LtSensorOrigin {
         x: 0.0,
@@ -198,11 +195,11 @@ fn bench_20k_lidar_scan_pipeline() {
         t_upd / nf,
         t_clu / nf,
         t_vol / nf,
-        layer.stats().cells,
-        layer.stats().obstacle_cells,
-        layer.stats().raycast_rays
+        layer.hit_cells.size() + layer.free_cells.size(),
+        layer.stats.obstacle_cells,
+        layer.stats.raycast_rays
     );
-    assert!(layer.size() > 0);
+    assert!(layer.hit_cells.size() > 0);
 }
 
 #[test]
@@ -320,8 +317,8 @@ fn asymmetric_z_ring_no_overflow_at_high_z() {
         0,
         "upward rays at z=+3.2 m must stay inside asymmetric Z-ring with zero overflow"
     );
-    let q = layer.query(0.90, 0.0, 3.24, 1.0);
-    assert_eq!(q.state, CellState::Free as i32);
+    let free_cell = layer.free_cells.find(layer.make_key(0.90, 0.0, 3.24));
+    assert!(free_cell.is_some());
 
     // Roll upward by +0.50 m and verify asymmetric hysteresis keeps high rays in-ring.
     let origin_up = LtSensorOrigin {
@@ -580,13 +577,17 @@ fn ray_clear_preserves_exact_free_cells() {
     let scan = [1.5_f32, 2.0, 0.0, 1.0];
     layer.update_from_scan(origin, &scan, 1.0, None);
 
-    let q1 = layer.query(0.4375, 0.6875, 0.0625, 1.0); // cell (3,5,0)
-    assert_eq!(q1.state, CellState::Free as i32, "(3,5,0) must be marked free");
-    assert_eq!(q1.free_frames, 1);
+    let f1 = layer
+        .free_cells
+        .find(layer.make_key(0.4375, 0.6875, 0.0625))
+        .expect("(3,5,0) must be marked free");
+    assert_eq!(f1.free_frames, 1);
 
-    let q2 = layer.query(0.8125, 0.9375, 0.0625, 1.0); // cell (6,7,0)
-    assert_eq!(q2.state, CellState::Free as i32, "(6,7,0) must be marked free");
-    assert_eq!(q2.free_frames, 1);
+    let f2 = layer
+        .free_cells
+        .find(layer.make_key(0.8125, 0.9375, 0.0625))
+        .expect("(6,7,0) must be marked free");
+    assert_eq!(f2.free_frames, 1);
 }
 
 // Downward-scanning multi-beam LiDAR adapts its vertical FoV envelope so mid-FoV actors at
@@ -795,10 +796,10 @@ fn split_column_no_double_emit() {
     assert_eq!(cs.len(), 1, "C-shaped moving actor should confirm as 1 cluster");
     assert_eq!(
         cs[0].cells,
-        layer.stats().dynamic_cells,
+        layer.current_dynamic_keys.size(),
         "split-column BFS must not double-emit voxels (cluster.cells={} vs unique dynamic_cells={})",
         cs[0].cells,
-        layer.stats().dynamic_cells
+        layer.current_dynamic_keys.size()
     );
 }
 
@@ -816,22 +817,27 @@ fn cleared_cell_resets_hit_frames() {
     let hit = [2.05_f32, 0.05, 0.55, 0.55];
     let pass_through = [4.05_f32, 0.05, 0.55, 0.55];
 
+    let key = layer.make_key(2.05, 0.05, 0.55);
     for k in 0..3 {
         layer.update_from_scan(origin, &hit, 1.0 + k as f64 * 0.1, None);
     }
-    assert_eq!(layer.query(2.05, 0.05, 0.55, 1.2).state, 3, "3 hits must reach Static");
+    assert_eq!(
+        layer.hit_cells.find(key).unwrap().state,
+        CellState::Static,
+        "3 hits must reach Static"
+    );
 
     for k in 0..2 {
         layer.update_from_scan(origin, &pass_through, 1.4 + k as f64 * 0.1, None);
     }
-    let cleared = layer.query(2.05, 0.05, 0.55, 1.5);
-    assert_eq!(cleared.state, 4, "ray clear must reach Cleared");
+    let cleared = layer.hit_cells.find(key).unwrap();
+    assert_eq!(cleared.state, CellState::Cleared, "ray clear must reach Cleared");
     assert_eq!(cleared.hit_frames, 0, "Cleared cell must reset hit_frames");
 
     layer.update_from_scan(origin, &hit, 1.7, None);
     assert_eq!(
-        layer.query(2.05, 0.05, 0.55, 1.7).state,
-        2,
+        layer.hit_cells.find(key).unwrap().state,
+        CellState::Occupied,
         "first re-hit after Cleared must be Occupied, not immediately Static"
     );
 }

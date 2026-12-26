@@ -29,16 +29,6 @@ fn scurve_seq(vx: f64, w1: f64, w2: f64, w_max: f64) -> [[f64; 3]; HORIZON_STEPS
     seq
 }
 
-#[inline(always)]
-fn clamp_speed2(v: &mut [f64; 2], v_max: f64) {
-    let n = v[0].hypot(v[1]);
-    if n > v_max && n > 1e-9 {
-        let s = v_max / n;
-        v[0] *= s;
-        v[1] *= s;
-    }
-}
-
 impl Mppi3dController {
     #[inline(always)]
     fn push_cand(&mut self, idx: &mut usize, cap: usize, seq: [[f64; 3]; HORIZON_STEPS]) -> bool {
@@ -119,7 +109,7 @@ impl Mppi3dController {
         idx
     }
 
-    /// Append tight-space, dynamic-yield, ORCA, strafe, and in-place turn seeds.
+    /// Append tight-space, dynamic-yield, strafe, and in-place turn seeds.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn append_extra_seeds(
         &mut self,
@@ -127,19 +117,14 @@ impl Mppi3dController {
         pos: [f64; 3],
         start_cy: f64,
         start_sy: f64,
-        init_exec_u: [f64; 3],
-        start_cross: f64,
-        start_tan_cos: f64,
-        start_tan_sin: f64,
         v_max: f64,
         vy_max: f64,
         w_max: f64,
-        in_stair_regime: bool,
-        bypass_lat: f64,
+        on_slope: bool,
+        start_yaw_err: f64,
         start_esdf: f64,
         ref_here_esdf: f64,
         cyl_rad: f64,
-        loc_u: f64,
         threat_hits_pos: bool,
         fwd_shoulder_lat: f64,
     ) -> usize {
@@ -151,7 +136,7 @@ impl Mppi3dController {
             self.push_cand(&mut idx, cap, [[vx_slow, 0.0, (wf * w_max).clamp(-w_max, w_max)]; HORIZON_STEPS]);
         }
 
-        let scurve_specs: &[(f64, f64)] = if in_stair_regime {
+        let scurve_specs: &[(f64, f64)] = if on_slope {
             &[(0.78, -0.52), (-0.78, 0.52)]
         } else {
             &[(0.95, -0.65), (-0.95, 0.65)]
@@ -177,8 +162,12 @@ impl Mppi3dController {
             self.push_cand(&mut idx, cap, [u; HORIZON_STEPS]);
         }
 
-        let rot_wf: &[f64] = if in_stair_regime {
-            &[0.0]
+        let rot_wf: &[f64] = if on_slope {
+            if start_yaw_err.abs() > 0.35 {
+                &[-0.5, 0.0, 0.5]
+            } else {
+                &[0.0]
+            }
         } else if self.align_turn_dir < 0 {
             &[-1.0, 1.0, -0.70, 0.70, 0.0]
         } else {
@@ -188,7 +177,7 @@ impl Mppi3dController {
             self.push_cand(&mut idx, cap, [[0.0, 0.0, (wf * w_max).clamp(-w_max, w_max)]; HORIZON_STEPS]);
         }
 
-        if !in_stair_regime {
+        if !on_slope {
             if self.pred_cache_len == 0 || threat_hits_pos || self.aligning_heading {
                 for &sign in &[1.0_f64, -1.0] {
                     let mut seq = [[0.0; 3]; HORIZON_STEPS];
@@ -210,7 +199,7 @@ impl Mppi3dController {
                 let (mut sx, mut sy, mut cy, mut s_y) = (pos[0], pos[1], start_cy, start_sy);
                 let mut hint = 0usize;
                 for (t, step_u) in seq.iter_mut().enumerate() {
-                    let (_, _, _, tc, ts, _, _, nh) = self.project_local(sx, sy, hint);
+                    let (_, _, _, tc, ts, _, _, _, nh) = self.project_local(sx, sy, hint);
                     hint = nh;
                     let heading_err = yaw_to_dir(cy, s_y, tc, ts);
                     let dev = -sign * heading_err;
@@ -231,18 +220,8 @@ impl Mppi3dController {
             }
         }
 
-        if !in_stair_regime && bypass_lat.abs() > 1e-3 {
-            for &(v_frac, la_cut) in &[(0.92_f64, 0.72_f64), (0.70, 0.32)] {
-                let seq = self.build_shoulder_seed(
-                    pos, start_cy, start_sy, bypass_lat, la_cut,
-                    (v_frac * v_max).clamp(0.0, v_max), vy_max, w_max, HORIZON_STEPS,
-                );
-                self.push_cand(&mut idx, cap, seq);
-            }
-        }
-
         // Open halls / multi-obstacle swarms: threat-aware escape and quick-peel forward S-dodges.
-        if !in_stair_regime && self.pred_cache_len > 0 && (start_esdf >= 1.35 || self.pred_cache_len >= 4) {
+        if !on_slope && self.pred_cache_len > 0 && (start_esdf.max(ref_here_esdf) >= 1.25 || self.pred_cache_len >= 4) {
             if let Some((away, perp)) = self.urgent_threat_escape_axes(pos) {
                 if threat_hits_pos || self.pred_cache_len >= 2 {
                     let dirs = [
@@ -297,7 +276,7 @@ impl Mppi3dController {
             (0.45, 0.85, 0.45), (-0.45, 0.85, 0.45),
             (0.62, 0.65, 0.40), (-0.62, 0.65, 0.40),
         ];
-        let active_shoulders: &[(f64, f64, f64)] = if in_stair_regime { &stair_specs } else { &shoulder_specs };
+        let active_shoulders: &[(f64, f64, f64)] = if on_slope { &stair_specs } else { &shoulder_specs };
         for &(lat_off, v_frac, la_cut) in active_shoulders {
             let seq = self.build_shoulder_seed(
                 pos, start_cy, start_sy, lat_off, la_cut, (v_frac * v_max).clamp(0.0, v_max), vy_max, w_max, HORIZON_STEPS,
@@ -308,7 +287,7 @@ impl Mppi3dController {
         }
 
         // Wall-bounded forward S-pull & shoulder-park seeds under dynamic obstacles.
-        if !in_stair_regime && self.pred_cache_len > 0 {
+        if !on_slope && self.pred_cache_len > 0 {
             for &(v_frac, hold_t) in &[(0.72_f64, 10usize), (0.52, 13)] {
                 for &side in &[1.0_f64, -1.0] {
                     let seq = self.build_fwd_shoulder_park_seed(
@@ -320,13 +299,6 @@ impl Mppi3dController {
                     }
                 }
             }
-        }
-
-        if !in_stair_regime && self.pred_cache_len > 0 && ref_here_esdf >= cyl_rad + 0.72 && idx < cap {
-            idx = self.append_orca_seeds(
-                idx, cap, pos, start_cy, start_sy, init_exec_u, start_cross,
-                start_tan_cos, start_tan_sin, v_max, vy_max, w_max, ref_here_esdf, cyl_rad, loc_u,
-            );
         }
         idx
     }
@@ -379,7 +351,7 @@ impl Mppi3dController {
         let la = (0.45 + 0.35 * v_cap).clamp(0.45, 0.90);
 
         for step_u in &mut seq {
-            let (s_cur, _, _, _, _, _, _, nh) = self.project_local(sx, sy, hint);
+            let (s_cur, _, _, _, _, _, _, _, nh) = self.project_local(sx, sy, hint);
             hint = nh;
             let target = self.sample_ref_at_s((s_cur + la).min(self.ref_total_s));
             let (dx, dy) = (target[0] - sx, target[1] - sy);
@@ -438,7 +410,7 @@ impl Mppi3dController {
         let la_cruise = (0.35 + 0.20 * v_cap).clamp(0.35, 0.55);
 
         for (t, step_u) in seq.iter_mut().enumerate() {
-            let (s_cur, _, signed_cross, tc, ts, _, _, nh) = self.project_local(sx, sy, hint);
+            let (s_cur, _, signed_cross, tc, ts, _, _, _, nh) = self.project_local(sx, sy, hint);
             hint = nh;
             let lat_rem = (lateral_offset_m - signed_cross).abs();
             if t >= hold_after_t && lat_rem < 0.14 {
@@ -487,7 +459,7 @@ impl Mppi3dController {
         let mut hint = 0usize;
 
         for (t, step_u) in seq.iter_mut().enumerate() {
-            let (_, _, signed_cross, tc, ts, _, _, nh) = self.project_local(sx, sy, hint);
+            let (_, _, signed_cross, tc, ts, _, _, _, nh) = self.project_local(sx, sy, hint);
             hint = nh;
             let yaw_err = yaw_to_dir(cy, s_y, tc, ts);
             let lat_err = signed_cross - target_lat;
@@ -507,7 +479,7 @@ impl Mppi3dController {
         seq
     }
 
-    /// Controlled reverse-yield seeds for narrow bottlenecks with oncoming dynamic actors.
+    /// Controlled reverse-yield seeds for bottlenecks, open-hall retreats, and axial stair retreat.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_reverse_yield_seeds(
         &mut self,
@@ -522,7 +494,31 @@ impl Mppi3dController {
         tucked_on_shoulder: bool,
         shoulder_room_m: f64,
         wall_pad: f64,
+        axial_only: bool,
     ) -> usize {
+        let mut idx = start_idx;
+        if axial_only {
+            let vy_lim = vy_max.min(0.05);
+            let w_lim = w_max.min(0.45);
+            for &(v_frac, vy_off) in &[(1.0, 0.0), (0.75, 0.0), (0.50, 0.0), (0.85, 0.04), (0.85, -0.04)] {
+                let vx = -(v_frac * v_rev_max);
+                let mut seq = [[0.0; 3]; HORIZON_STEPS];
+                let (mut sx, mut sy, mut cy, mut s_y) = (pos[0], pos[1], start_cy, start_sy);
+                let mut hint = 0usize;
+                for step_u in &mut seq {
+                    let (_, _, signed_cross, tc, ts, _, _, _, nh) = self.project_local(sx, sy, hint);
+                    hint = nh;
+                    let wz = (1.8 * yaw_to_dir(cy, s_y, tc, ts) + 0.5 * signed_cross).clamp(-w_lim, w_lim);
+                    let vy = (-0.5 * signed_cross + vy_off).clamp(-vy_lim, vy_lim);
+                    *step_u = [vx, vy, wz];
+                    step_se2(&mut sx, &mut sy, &mut cy, &mut s_y, vx, 0.35 * vy, wz);
+                }
+                if !self.push_cand(&mut idx, K_MAX_TOTAL, seq) {
+                    break;
+                }
+            }
+            return idx;
+        }
         let specs = [
             (1.0, 0.0, 0.0, HORIZON_STEPS),
             (0.75, 0.0, 0.0, HORIZON_STEPS),
@@ -532,15 +528,14 @@ impl Mppi3dController {
             (0.0, 0.0, -1.0, 0),
             (0.0, 0.0, 1.0, 0),
         ];
-        let mut idx = start_idx;
         if tucked_on_shoulder && !narrow_bottleneck && shoulder_room_m >= 0.55 {
-            // Stationary shoulder-hold seed: only offered once safely tucked clear of the
-            // oncoming actor's lane so the robot waits cleanly without backing unnecessarily.
+            // Stationary shoulder-hold seed: offered once tucked clear of the oncoming actor's
+            // lane so the robot waits cleanly without backing unnecessarily.
             let mut hold_seq = [[0.0; 3]; HORIZON_STEPS];
             let (mut sx, mut sy, mut cy, mut s_y) = (pos[0], pos[1], start_cy, start_sy);
             let mut hint = 0usize;
             for step_u in &mut hold_seq {
-                let (_, _, _, tc, ts, _, _, nh) = self.project_local(sx, sy, hint);
+                let (_, _, _, tc, ts, _, _, _, nh) = self.project_local(sx, sy, hint);
                 hint = nh;
                 let wz = (2.0 * yaw_to_dir(cy, s_y, tc, ts)).clamp(-0.65_f64.min(w_max), 0.65_f64.min(w_max));
                 *step_u = [0.0, 0.0, wz];
@@ -554,7 +549,7 @@ impl Mppi3dController {
             let (mut sx, mut sy, mut cy, mut s_y) = (pos[0], pos[1], start_cy, start_sy);
             let mut hint = 0usize;
             for (t, step_u) in seq.iter_mut().enumerate() {
-                let (_, _, signed_cross, tc, ts, _, _, nh) = self.project_local(sx, sy, hint);
+                let (_, _, signed_cross, tc, ts, _, _, _, nh) = self.project_local(sx, sy, hint);
                 hint = nh;
                 let (wz, vy) = if t < center_steps {
                     let yaw_err = yaw_to_dir(cy, s_y, tc, ts);
@@ -619,7 +614,7 @@ impl Mppi3dController {
             (0.85, shoulder_max, 0.34, 12),
             (0.45, shoulder_max, 0.34, 6),
         ];
-        let lane_count = if shoulder_room_m >= 0.65 { 4 } else { 3 };
+        let lane_count = if shoulder_room_m >= 0.55 { 4 } else { 3 };
         for &side in &[-1.0_f64, 1.0] {
             for &(v_frac, target_lat, max_ang, stop_t) in &lane_specs[..lane_count] {
                 let mut seq = [[0.0; 3]; HORIZON_STEPS];
@@ -629,7 +624,7 @@ impl Mppi3dController {
                     if t >= stop_t {
                         continue;
                     }
-                    let (_, _, signed_cross, tc, ts, _, _, nh) = self.project_local(sx, sy, hint);
+                    let (_, _, signed_cross, tc, ts, _, _, _, nh) = self.project_local(sx, sy, hint);
                     hint = nh;
                     let yaw_err = yaw_to_dir(cy, s_y, tc, ts);
                     let lat_err = signed_cross - side * target_lat;
@@ -667,7 +662,7 @@ impl Mppi3dController {
                     if t >= 11 {
                         continue;
                     }
-                    let (_, _, _, tc, ts, _, _, nh) = self.project_local(sx, sy, hint);
+                    let (_, _, _, tc, ts, _, _, _, nh) = self.project_local(sx, sy, hint);
                     hint = nh;
                     let wz = (2.2 * yaw_to_dir(cy, s_y, tc, ts)).clamp(-w_max, w_max);
                     let vx = -(0.60 * v_rev_max) * (1.0 - (t as f64) * 0.06);
@@ -811,39 +806,6 @@ impl Mppi3dController {
         seq
     }
 
-    /// Axial reverse-retreat seeds for blocked steep narrow stairs.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn build_stair_retreat_seeds(
-        &mut self,
-        start_idx: usize,
-        pos: [f64; 3],
-        start_cy: f64,
-        start_sy: f64,
-        v_rev_max: f64,
-        vy_max: f64,
-        w_max: f64,
-    ) -> usize {
-        let mut idx = start_idx;
-        for &(v_frac, vy_off) in &[(1.0, 0.0), (0.75, 0.0), (0.50, 0.0), (0.85, 0.04), (0.85, -0.04)] {
-            let vx = -(v_frac * v_rev_max);
-            let mut seq = [[0.0; 3]; HORIZON_STEPS];
-            let (mut sx, mut sy, mut cy, mut s_y) = (pos[0], pos[1], start_cy, start_sy);
-            let mut hint = 0usize;
-            for step_u in &mut seq {
-                let (_, _, signed_cross, tc, ts, _, _, nh) = self.project_local(sx, sy, hint);
-                hint = nh;
-                let wz = (1.8 * yaw_to_dir(cy, s_y, tc, ts) + 0.5 * signed_cross).clamp(-w_max, w_max);
-                let vy = (-0.5 * signed_cross + vy_off).clamp(-vy_max, vy_max);
-                *step_u = [vx, vy, wz];
-                step_se2(&mut sx, &mut sy, &mut cy, &mut s_y, vx, 0.35 * vy, wz);
-            }
-            if !self.push_cand(&mut idx, K_MAX_TOTAL, seq) {
-                break;
-            }
-        }
-        idx
-    }
-
     /// Reverse-arc / 3-point-turn seeds for narrow static dead-end bays or misaligned doorways.
     pub(super) fn build_static_backout_seeds(
         &mut self,
@@ -900,7 +862,7 @@ impl Mppi3dController {
         let (mut sx, mut sy, mut cy, mut s_y) = (pos[0], pos[1], start_cy, start_sy);
         let mut hint = 0usize;
         for (t, step_u) in seq.iter_mut().enumerate() {
-            let (_, _, _, tc, ts, _, _, nh) = self.project_local(sx, sy, hint);
+            let (_, _, _, tc, ts, _, _, _, nh) = self.project_local(sx, sy, hint);
             hint = nh;
             let wz = (2.2 * yaw_to_dir(cy, s_y, tc, ts)).clamp(-w_max, w_max);
             let vy = if t < 6 { vy_bias } else { 0.0 };
@@ -909,276 +871,6 @@ impl Mppi3dController {
         }
         seq
     }
-
-    /// MPPI-ORCA probabilistic reciprocal avoidance seeds constrained by corridor wall clearance.
-    #[allow(clippy::too_many_arguments)]
-    fn append_orca_seeds(
-        &mut self,
-        start_idx: usize,
-        max_seeds: usize,
-        pos: [f64; 3],
-        start_cy: f64,
-        start_sy: f64,
-        init_exec_u: [f64; 3],
-        start_cross: f64,
-        start_tan_cos: f64,
-        start_tan_sin: f64,
-        v_max: f64,
-        vy_max: f64,
-        w_max: f64,
-        ref_here_esdf: f64,
-        cyl_rad: f64,
-        loc_u: f64,
-    ) -> usize {
-        let v_cur = [
-            init_exec_u[0] * start_cy - init_exec_u[1] * start_sy,
-            init_exec_u[0] * start_sy + init_exec_u[1] * start_cy,
-        ];
-        let wall_half = (ref_here_esdf - cyl_rad - 0.08).max(0.18);
-        let extra_r = (0.14 + loc_u).clamp(0.10, 0.28);
-
-        let mut idx = start_idx;
-        for &(tau, resp, v_scale, hold_steps) in &[(1.50, 1.0, 0.92, 8usize), (0.95, 1.0, 0.95, 6)] {
-            if idx >= max_seeds {
-                break;
-            }
-            let v_pref_mag = (v_scale * v_max).max(0.15).min(v_max);
-            let lat_pull = (-0.45 * start_cross).clamp(-0.35 * v_pref_mag, 0.35 * v_pref_mag);
-            let mut v_pref = [
-                v_pref_mag * start_tan_cos - lat_pull * start_tan_sin,
-                v_pref_mag * start_tan_sin + lat_pull * start_tan_cos,
-            ];
-            clamp_speed2(&mut v_pref, v_max);
-            if let Some(v_orca) = self.solve_orca_velocity(
-                pos, v_cur, v_pref, v_max, tau, resp, extra_r, start_cross, start_tan_cos, start_tan_sin, wall_half,
-            ) {
-                let seq = self.build_orca_seed(pos, start_cy, start_sy, v_orca, hold_steps, v_max, vy_max, w_max);
-                self.push_cand(&mut idx, max_seeds, seq);
-            }
-        }
-        idx
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn solve_orca_velocity(
-        &self,
-        pos: [f64; 3],
-        v_cur: [f64; 2],
-        v_pref: [f64; 2],
-        v_max: f64,
-        tau: f64,
-        resp: f64,
-        extra_r: f64,
-        start_cross: f64,
-        tan_cos: f64,
-        tan_sin: f64,
-        wall_half: f64,
-    ) -> Option<[f64; 2]> {
-        let mut lines = [OrcaLine::default(); MAX_FAST_PREDS + 2];
-        let mut n_lines = 0usize;
-        let inv_tau = 1.0 / tau.max(0.25);
-
-        for p in &self.pred_cache[..self.pred_cache_len] {
-            if pos[2] < p.min_z || pos[2] > p.max_z {
-                continue;
-            }
-            let (rx, ry) = (p.curr_xy[0] - pos[0], p.curr_xy[1] - pos[1]);
-            let dist_sq = rx * rx + ry * ry;
-            let comb_r = p.hard_r + extra_r;
-            let max_range = comb_r + 3.6;
-            if dist_sq > max_range * max_range {
-                continue;
-            }
-            let obs_vx = (p.end_xy[3][0] - p.end_xy[0][0]) / (3.0 * HORIZON_DT_S);
-            let obs_vy = (p.end_xy[3][1] - p.end_xy[0][1]) / (3.0 * HORIZON_DT_S);
-            let (rel_vx, rel_vy) = (v_cur[0] - obs_vx, v_cur[1] - obs_vy);
-            let comb_r_sq = comb_r * comb_r;
-
-            let (u, normal) = if dist_sq > comb_r_sq {
-                let (wx, wy) = (rel_vx - rx * inv_tau, rel_vy - ry * inv_tau);
-                let w_sq = wx * wx + wy * wy;
-                let dot = wx * rx + wy * ry;
-                if dot < 0.0 && dot * dot > comb_r_sq * w_sq {
-                    let w_len = w_sq.sqrt();
-                    let (nx, ny) = if w_len > 1e-6 {
-                        (wx / w_len, wy / w_len)
-                    } else {
-                        let d = dist_sq.sqrt().max(1e-6);
-                        (-rx / d, -ry / d)
-                    };
-                    let mag = comb_r * inv_tau - w_len;
-                    ([mag * nx, mag * ny], [nx, ny])
-                } else {
-                    let leg = (dist_sq - comb_r_sq).sqrt();
-                    let inv_d2 = 1.0 / dist_sq;
-                    let (dx, dy, nx, ny) = if rx * wy - ry * wx > 0.0 {
-                        let (lx, ly) = ((rx * leg - ry * comb_r) * inv_d2, (ry * leg + rx * comb_r) * inv_d2);
-                        (lx, ly, -ly, lx)
-                    } else {
-                        let (lx, ly) = ((rx * leg + ry * comb_r) * inv_d2, (ry * leg - rx * comb_r) * inv_d2);
-                        (lx, ly, ly, -lx)
-                    };
-                    let proj = rel_vx * dx + rel_vy * dy;
-                    ([proj * dx - rel_vx, proj * dy - rel_vy], [nx, ny])
-                }
-            } else {
-                // Inside padded safety disk: separate smoothly over 0.25 s.
-                let inv_em = 4.0;
-                let (wx, wy) = (rel_vx - rx * inv_em, rel_vy - ry * inv_em);
-                let w_len = wx.hypot(wy);
-                let (nx, ny) = if w_len > 1e-6 {
-                    (wx / w_len, wy / w_len)
-                } else {
-                    let d = dist_sq.sqrt();
-                    if d > 1e-6 { (-rx / d, -ry / d) } else { (-tan_cos, -tan_sin) }
-                };
-                let mag = comb_r * inv_em - w_len;
-                ([mag * nx, mag * ny], [nx, ny])
-            };
-
-            lines[n_lines] = OrcaLine {
-                point: [v_cur[0] + resp * u[0], v_cur[1] + resp * u[1]],
-                normal,
-            };
-            n_lines += 1;
-        }
-        if n_lines == 0 {
-            return None;
-        }
-
-        let wall_tau = 0.85_f64;
-        let left_cap = (wall_half - start_cross).max(-0.15) / wall_tau;
-        let right_cap = (wall_half + start_cross).max(-0.15) / wall_tau;
-        lines[n_lines] = OrcaLine { point: [-left_cap * tan_sin, left_cap * tan_cos], normal: [tan_sin, -tan_cos] };
-        lines[n_lines + 1] = OrcaLine { point: [right_cap * tan_sin, -right_cap * tan_cos], normal: [-tan_sin, tan_cos] };
-        Some(solve_orca_lp(&lines[..n_lines + 2], v_pref, v_max))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_orca_seed(
-        &self,
-        pos: [f64; 3],
-        start_cy: f64,
-        start_sy: f64,
-        v_orca: [f64; 2],
-        hold_steps: usize,
-        v_max: f64,
-        vy_max: f64,
-        w_max: f64,
-    ) -> [[f64; 3]; HORIZON_STEPS] {
-        let mut seq = [[0.0; 3]; HORIZON_STEPS];
-        let (mut sx, mut sy, mut cy, mut s_y) = (pos[0], pos[1], start_cy, start_sy);
-        let mut hint = 0usize;
-        let v_orca_mag = v_orca[0].hypot(v_orca[1]);
-        let mut target_lat = 0.0_f64;
-
-        for (t, step_u) in seq.iter_mut().enumerate() {
-            let (s_cur, _, signed_cross, tc, ts, _, _, nh) = self.project_local(sx, sy, hint);
-            hint = nh;
-            let (vx, vy, wz) = if t < hold_steps {
-                target_lat = signed_cross;
-                if v_orca_mag < 0.04 {
-                    (0.0, 0.0, (2.0 * yaw_to_dir(cy, s_y, tc, ts)).clamp(-w_max, w_max))
-                } else {
-                    let body_vx = cy * v_orca[0] + s_y * v_orca[1];
-                    let body_vy = -s_y * v_orca[0] + cy * v_orca[1];
-                    let wz = (2.2 * body_vy.atan2(body_vx.max(0.05))).clamp(-w_max, w_max);
-                    (body_vx.clamp(0.0, v_max), (body_vy * 1.6).clamp(-vy_max, vy_max), wz)
-                }
-            } else {
-                let base = self.sample_ref_at_s((s_cur + 0.45).min(self.ref_total_s));
-                let (dx, dy) = (base[0] - target_lat * ts - sx, base[1] + target_lat * tc - sy);
-                let (err_fwd, err_lat) = (cy * dx + s_y * dy, -s_y * dx + cy * dy);
-                let yaw_err = err_lat.atan2(err_fwd.max(0.05));
-                let wz = (2.4 * yaw_err).clamp(-w_max, w_max);
-                let align_scale = (1.0 - (yaw_err.abs() - 0.35).max(0.0) * 0.9).clamp(0.25, 1.0);
-                ((v_max * 0.85 * align_scale).clamp(0.0, v_max), (0.75 * err_lat).clamp(-vy_max, vy_max), wz)
-            };
-            *step_u = [vx, vy, wz];
-            step_se2(&mut sx, &mut sy, &mut cy, &mut s_y, vx, 0.35 * vy, wz);
-        }
-        seq
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct OrcaLine {
-    pub(super) point: [f64; 2],
-    pub(super) normal: [f64; 2],
-}
-
-fn orca_lp1(lines: &[OrcaLine], line_no: usize, v_pref: [f64; 2], v_max: f64, out: &mut [f64; 2]) -> bool {
-    let q = lines[line_no].point;
-    let n = lines[line_no].normal;
-    let t = [-n[1], n[0]];
-    let qt = q[0] * t[0] + q[1] * t[1];
-    let disc = qt * qt - (q[0] * q[0] + q[1] * q[1] - v_max * v_max);
-    if disc < 0.0 {
-        return false;
-    }
-    let sqrt_d = disc.sqrt();
-    let (mut t_left, mut t_right) = (-qt - sqrt_d, -qt + sqrt_d);
-
-    for prev in &lines[..line_no] {
-        let a = t[0] * prev.normal[0] + t[1] * prev.normal[1];
-        let b = (prev.point[0] - q[0]) * prev.normal[0] + (prev.point[1] - q[1]) * prev.normal[1];
-        if a.abs() <= 1e-8 {
-            if b > 1e-8 {
-                return false;
-            }
-            continue;
-        }
-        let s = b / a;
-        if a > 0.0 {
-            t_left = t_left.max(s);
-        } else {
-            t_right = t_right.min(s);
-        }
-        if t_left > t_right + 1e-9 {
-            return false;
-        }
-    }
-    let s_opt = ((v_pref[0] - q[0]) * t[0] + (v_pref[1] - q[1]) * t[1]).clamp(t_left, t_right);
-    *out = [q[0] + s_opt * t[0], q[1] + s_opt * t[1]];
-    true
-}
-
-/// Exact 2D half-plane linear program inside `||v|| <= v_max` with bounded infeasibility relaxation.
-pub(super) fn solve_orca_lp(lines: &[OrcaLine], v_pref: [f64; 2], v_max: f64) -> [f64; 2] {
-    let mut res = v_pref;
-    clamp_speed2(&mut res, v_max);
-    let mut feasible = true;
-    for i in 0..lines.len() {
-        let l = lines[i];
-        if (res[0] - l.point[0]) * l.normal[0] + (res[1] - l.point[1]) * l.normal[1] < -1e-9 {
-            let saved = res;
-            if !orca_lp1(lines, i, v_pref, v_max, &mut res) {
-                res = saved;
-                feasible = false;
-                break;
-            }
-        }
-    }
-    if !feasible {
-        for _ in 0..10 {
-            let mut worst_pen = 0.0_f64;
-            let mut worst_n = [0.0_f64; 2];
-            for l in lines {
-                let pen = (l.point[0] - res[0]) * l.normal[0] + (l.point[1] - res[1]) * l.normal[1];
-                if pen > worst_pen {
-                    worst_pen = pen;
-                    worst_n = l.normal;
-                }
-            }
-            if worst_pen <= 1e-4 {
-                break;
-            }
-            res[0] += 0.65 * worst_pen * worst_n[0];
-            res[1] += 0.65 * worst_pen * worst_n[1];
-            clamp_speed2(&mut res, v_max);
-        }
-    }
-    res
 }
 
 /// Pre-compute fixed AR(1) temporally-correlated Gaussian noise bank.

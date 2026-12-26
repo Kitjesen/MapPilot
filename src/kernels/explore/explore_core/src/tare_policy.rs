@@ -130,7 +130,7 @@ impl Default for LtExploreTareConfig {
             revisit_weight: 3.0,
             max_plan_time_ms: 100.0,
             route_2opt_iterations: 4,
-            max_grid_cells: 1_000_000,
+            max_grid_cells: 16_777_216,
             max_frontier_cells: 200_000,
             max_frontier_clusters: 512,
             max_coverage_cells: 500_000,
@@ -1238,6 +1238,7 @@ pub struct TarePolicy {
     segment_path_override_m: Option<f64>,
     seen_3d: bool,
     returning_home: bool,
+    resource_exhausted: bool,
     accepted_generation: u64,
     accepted_intent_revision: u64,
     reset_count: usize,
@@ -1303,6 +1304,7 @@ impl TarePolicy {
             segment_path_override_m: None,
             seen_3d: false,
             returning_home: false,
+            resource_exhausted: false,
             accepted_generation: 0,
             accepted_intent_revision: 0,
             reset_count: 0,
@@ -1332,6 +1334,7 @@ impl TarePolicy {
         self.segment_path_override_m = None;
         self.seen_3d = false;
         self.returning_home = false;
+        self.resource_exhausted = false;
         self.keyposes.reset();
         self.frontier_cache.clear();
         self.reset_count += 1;
@@ -1482,6 +1485,7 @@ impl TarePolicy {
 
         let has_surfaces_3d = input.map.live && !input.surfaces_3d.is_empty();
         let use_3d = has_surfaces_3d || (input.map.live && !reset && self.seen_3d);
+        let mut next_resource_exhausted = !reset && self.resource_exhausted;
         let robot_3d = LtExplorePose3D {
             x: input.robot_pose.x,
             y: input.robot_pose.y,
@@ -1492,8 +1496,9 @@ impl TarePolicy {
             KeyposeWork::Owned(
                 KeyposeGraph::new(self.keyposes.config()).expect("validated keypose config"),
             )
-        } else if (use_3d && self.keyposes.would_add_node_3d(robot_3d))
-            || (!use_3d && self.keyposes.would_add_node(input.robot_pose))
+        } else if !next_resource_exhausted
+            && ((use_3d && self.keyposes.would_add_node_3d(robot_3d))
+                || (!use_3d && self.keyposes.would_add_node(input.robot_pose)))
         {
             KeyposeWork::Owned(self.keyposes.clone())
         } else {
@@ -1597,12 +1602,19 @@ impl TarePolicy {
                 )
             };
             if let Err(keypose_reason) = kp_res {
-                let reason = if keypose_reason.is_empty() {
-                    "keypose_update_failed"
+                if matches!(
+                    keypose_reason,
+                    "resource_limit_keypose_nodes" | "resource_limit_keypose_edges"
+                ) {
+                    next_resource_exhausted = true;
                 } else {
-                    keypose_reason
-                };
-                return finish_without_commit(decision, reason);
+                    let reason = if keypose_reason.is_empty() {
+                        "keypose_update_failed"
+                    } else {
+                        keypose_reason
+                    };
+                    return finish_without_commit(decision, reason);
+                }
             }
         } else if cancelled() {
             return finish_without_commit(decision, "cancelled");
@@ -1611,76 +1623,82 @@ impl TarePolicy {
         let grid = &input.exploration_grid;
         let mut known_coverage_complete = false;
         if !input.map.live {
-            if let Some(observation) = &input.live_observation_grid {
-                for row in 0..grid.height {
-                    for col in 0..grid.width {
+            if !next_resource_exhausted {
+                if let Some(observation) = &input.live_observation_grid {
+                    'obs_cov: for row in 0..grid.height {
+                        for col in 0..grid.width {
+                            let position = grid.index(row, col);
+                            if analysis.reachable[position] == 0 {
+                                continue;
+                            }
+                            let (x, y) = cell_to_world(grid, row, col);
+                            let Some(obs_cell) = world_to_cell(observation, x, y) else {
+                                continue;
+                            };
+                            if observation.at(obs_cell.row, obs_cell.col) == CELL_UNKNOWN {
+                                continue;
+                            }
+                            if !coverage.record(
+                                known_coverage_key(row, col),
+                                self.config.max_coverage_cells,
+                            ) {
+                                next_resource_exhausted = true;
+                                break 'obs_cov;
+                            }
+                        }
+                        if (row & 31) == 0 && cancelled() {
+                            return finish_without_commit(decision, "cancelled");
+                        }
+                    }
+                } else {
+                    if !coverage.record(
+                        known_coverage_key(analysis.robot_cell.row, analysis.robot_cell.col),
+                        self.config.max_coverage_cells,
+                    ) {
+                        next_resource_exhausted = true;
+                    }
+                    let max_span = grid.width.max(grid.height) as f64;
+                    let sensor_radius_cells = (self.config.sensor_range_m / grid.resolution)
+                        .ceil()
+                        .min(max_span)
+                        .max(1.0) as i32;
+                    let min_row = (analysis.robot_cell.row - sensor_radius_cells).max(0);
+                    let max_row =
+                        (analysis.robot_cell.row + sensor_radius_cells).min(grid.height - 1);
+                    let min_col = (analysis.robot_cell.col - sensor_radius_cells).max(0);
+                    let max_col =
+                        (analysis.robot_cell.col + sensor_radius_cells).min(grid.width - 1);
+                    let sensor_rows = (max_row - min_row + 1) as usize;
+                    let sensor_cols = (max_col - min_col + 1) as usize;
+                    let sensor_area = sensor_rows * sensor_cols;
+                    let visibility_stride = sensor_area
+                        .div_ceil(self.config.max_known_map_visibility_checks)
+                        .max(1);
+                    let visibility_offset =
+                        (mix64(input.map.generation) as usize) % visibility_stride;
+                    let robot_fov = ObserverFovContext::new(input.robot_pose, &self.config);
+                    let mut visibility_iterations: usize = 0;
+                    let mut flat = visibility_offset;
+                    while flat < sensor_area && !next_resource_exhausted {
+                        let row = min_row + (flat / sensor_cols) as i32;
+                        let col = min_col + (flat % sensor_cols) as i32;
                         let position = grid.index(row, col);
-                        if analysis.reachable[position] == 0 {
-                            continue;
+                        if analysis.reachable[position] != 0
+                            && robot_fov.cell_visible(grid, row, col)
+                            && !coverage.record(
+                                known_coverage_key(row, col),
+                                self.config.max_coverage_cells,
+                            )
+                        {
+                            next_resource_exhausted = true;
+                            break;
                         }
-                        let (x, y) = cell_to_world(grid, row, col);
-                        let Some(obs_cell) = world_to_cell(observation, x, y) else {
-                            continue;
-                        };
-                        if observation.at(obs_cell.row, obs_cell.col) == CELL_UNKNOWN {
-                            continue;
+                        visibility_iterations += 1;
+                        if (visibility_iterations & 1023) == 0 && cancelled() {
+                            return finish_without_commit(decision, "cancelled");
                         }
-                        if !coverage.record(
-                            known_coverage_key(row, col),
-                            self.config.max_coverage_cells,
-                        ) {
-                            return finish_without_commit(decision, "resource_limit_coverage_cells");
-                        }
+                        flat += visibility_stride;
                     }
-                    if (row & 31) == 0 && cancelled() {
-                        return finish_without_commit(decision, "cancelled");
-                    }
-                }
-            } else {
-                if !coverage.record(
-                    known_coverage_key(analysis.robot_cell.row, analysis.robot_cell.col),
-                    self.config.max_coverage_cells,
-                ) {
-                    return finish_without_commit(decision, "resource_limit_coverage_cells");
-                }
-                let max_span = grid.width.max(grid.height) as f64;
-                let sensor_radius_cells = (self.config.sensor_range_m / grid.resolution)
-                    .ceil()
-                    .min(max_span)
-                    .max(1.0) as i32;
-                let min_row = (analysis.robot_cell.row - sensor_radius_cells).max(0);
-                let max_row = (analysis.robot_cell.row + sensor_radius_cells).min(grid.height - 1);
-                let min_col = (analysis.robot_cell.col - sensor_radius_cells).max(0);
-                let max_col = (analysis.robot_cell.col + sensor_radius_cells).min(grid.width - 1);
-                let sensor_rows = (max_row - min_row + 1) as usize;
-                let sensor_cols = (max_col - min_col + 1) as usize;
-                let sensor_area = sensor_rows * sensor_cols;
-                let visibility_stride = sensor_area
-                    .div_ceil(self.config.max_known_map_visibility_checks)
-                    .max(1);
-                let visibility_offset =
-                    (mix64(input.map.generation) as usize) % visibility_stride;
-                let robot_fov = ObserverFovContext::new(input.robot_pose, &self.config);
-                let mut visibility_iterations: usize = 0;
-                let mut flat = visibility_offset;
-                while flat < sensor_area {
-                    let row = min_row + (flat / sensor_cols) as i32;
-                    let col = min_col + (flat % sensor_cols) as i32;
-                    let position = grid.index(row, col);
-                    if analysis.reachable[position] != 0
-                        && robot_fov.cell_visible(grid, row, col)
-                        && !coverage.record(
-                            known_coverage_key(row, col),
-                            self.config.max_coverage_cells,
-                        )
-                    {
-                        return finish_without_commit(decision, "resource_limit_coverage_cells");
-                    }
-                    visibility_iterations += 1;
-                    if (visibility_iterations & 1023) == 0 && cancelled() {
-                        return finish_without_commit(decision, "cancelled");
-                    }
-                    flat += visibility_stride;
                 }
             }
 
@@ -2599,7 +2617,9 @@ impl TarePolicy {
         } else {
             false
         };
-        let mut next_returning_home = if reset
+        let mut next_returning_home = if next_resource_exhausted {
+            true
+        } else if reset
             || input.directed_target.is_some()
             || has_new_uncovered_frontier
             || uncovered_active_3d_clusters > 0
@@ -2790,44 +2810,54 @@ impl TarePolicy {
             }
         }
 
-        let exploration_complete = if next_returning_home {
-            true
-        } else if use_3d && surface_3d.valid {
-            !relocated_global && active_3d_clusters == 0 && work_frontiers.is_empty()
-        } else if input.map.live {
-            analysis.clusters.is_empty() && !relocated_global
-        } else {
-            known_coverage_complete
-        };
-        if relocated_global {
-            // Decision already populated with KeyposeGraph relocation route above.
-        } else if exploration_complete {
-            let at_home = if use_3d {
-                keyposes
-                    .as_ref()
-                    .home_3d()
-                    .is_none_or(|h| pose_dist_3d(robot_3d, h) <= self.config.return_home_distance_m)
-            } else {
-                keyposes.as_ref().home().is_none_or(|h| {
-                    pose_distance(input.robot_pose, h) <= self.config.return_home_distance_m
-                })
-            };
-            if self.config.return_home_when_done == 0 || at_home {
-                next_returning_home = false;
-                decision.done = true;
-                decision.reason = "exploration_complete";
-                decision.diagnostics.phase = "complete";
-            } else {
-                next_returning_home = true;
+        let apply_complete_or_return =
+            |decision: &mut ExploreDecision,
+             next_returning_home: &mut bool,
+             resource_exhausted: bool|
+             -> Result<(), &'static str> {
+                let kp_ref = keyposes.as_ref();
+                let at_home = if use_3d {
+                    kp_ref
+                        .home_3d()
+                        .is_none_or(|h| pose_dist_3d(robot_3d, h) <= self.config.return_home_distance_m)
+                } else {
+                    kp_ref.home().is_none_or(|h| {
+                        pose_distance(input.robot_pose, h) <= self.config.return_home_distance_m
+                    })
+                };
+                decision.has_goal = false;
+                decision.done = false;
+                decision.far_goal = None;
+                decision.route.clear();
+                if self.config.return_home_when_done == 0 || at_home {
+                    *next_returning_home = false;
+                    decision.done = true;
+                    decision.reason = "exploration_complete";
+                    decision.diagnostics.phase = "complete";
+                    return Ok(());
+                }
+                *next_returning_home = true;
                 let skip_r = 0.35_f64.max(
                     self.config
                         .return_home_distance_m
                         .min(self.config.min_goal_distance_m),
                 );
+                let kp_nodes = kp_ref.stats().nodes;
                 if use_3d {
-                    let route_3d = keyposes.as_ref().route_home_3d();
+                    let mut route_3d = if resource_exhausted && kp_nodes > 0 {
+                        let start_node = kp_ref
+                            .nearest_node_3d(robot_ground_3d, grid)
+                            .map(|(i, _)| i)
+                            .unwrap_or(kp_nodes - 1);
+                        kp_ref.shortest_path_3d(start_node, 0)
+                    } else {
+                        kp_ref.route_home_3d()
+                    };
+                    if route_3d.len() == 1 {
+                        route_3d.insert(0, robot_3d);
+                    }
                     if route_3d.len() < 2 {
-                        return finish_without_commit(decision, "return_route_unavailable");
+                        return Err("return_route_unavailable");
                     }
                     let target_wp = if surface_3d.valid {
                         pick_route_target_3d(
@@ -2872,10 +2902,33 @@ impl TarePolicy {
                         decision.diagnostics.phase = "blocked";
                     }
                 } else {
-                    decision.route = keyposes.as_ref().route_home();
-                    if decision.route.len() < 2 {
-                        return finish_without_commit(decision, "return_route_unavailable");
+                    let mut route = if resource_exhausted && kp_nodes > 0 {
+                        let start_node = kp_ref
+                            .nearest_visible_node(input.robot_pose, grid)
+                            .or_else(|| {
+                                kp_ref.nearest_node_3d(
+                                    LtExplorePose3D {
+                                        x: input.robot_pose.x,
+                                        y: input.robot_pose.y,
+                                        z: 0.0,
+                                        yaw: input.robot_pose.yaw,
+                                    },
+                                    grid,
+                                )
+                            })
+                            .map(|(i, _)| i)
+                            .unwrap_or(kp_nodes - 1);
+                        kp_ref.shortest_path(start_node, 0)
+                    } else {
+                        kp_ref.route_home()
+                    };
+                    if route.len() == 1 {
+                        route.insert(0, input.robot_pose);
                     }
+                    if route.len() < 2 {
+                        return Err("return_route_unavailable");
+                    }
+                    decision.route = route;
                     let target_wp = decision
                         .route
                         .iter()
@@ -2904,6 +2957,27 @@ impl TarePolicy {
                         decision.diagnostics.phase = "blocked";
                     }
                 }
+                Ok(())
+            };
+
+        let exploration_complete = if next_returning_home || next_resource_exhausted {
+            true
+        } else if use_3d && surface_3d.valid {
+            !relocated_global && active_3d_clusters == 0 && work_frontiers.is_empty()
+        } else if input.map.live {
+            analysis.clusters.is_empty() && !relocated_global
+        } else {
+            known_coverage_complete
+        };
+        if relocated_global {
+            // Decision already populated with KeyposeGraph relocation route above.
+        } else if exploration_complete {
+            if let Err(err) = apply_complete_or_return(
+                &mut decision,
+                &mut next_returning_home,
+                next_resource_exhausted,
+            ) {
+                return finish_without_commit(decision, err);
             }
         } else if candidates.is_empty() {
             decision.reason = "no_reachable_viewpoint";
@@ -2997,7 +3071,8 @@ impl TarePolicy {
             }
         }
 
-        if use_3d && surface_3d.valid {
+        let mut live_coverage_exhausted = false;
+        if !next_resource_exhausted && use_3d && surface_3d.valid {
             let robot_fov = ObserverFovContext::new(input.robot_pose, &self.config);
             let range_sq_hi = sensor_range_squared * (1.0 + 1e-12);
             for (idx, n) in input.surfaces_3d.iter().enumerate() {
@@ -3031,10 +3106,12 @@ impl TarePolicy {
                     continue;
                 }
                 if !coverage.record(key, self.config.max_coverage_cells) {
-                    return finish_without_commit(decision, "resource_limit_coverage_cells");
+                    next_resource_exhausted = true;
+                    live_coverage_exhausted = true;
+                    break;
                 }
             }
-        } else if input.map.live {
+        } else if !next_resource_exhausted && input.map.live {
             let cover_radius_cells = (self.config.sensor_range_m / grid.resolution)
                 .ceil()
                 .min(max_span)
@@ -3059,7 +3136,7 @@ impl TarePolicy {
                 }
             };
             let robot_fov = ObserverFovContext::new(los_origin, &self.config);
-            for row in min_row..=max_row {
+            'live_cov: for row in min_row..=max_row {
                 for col in min_col..=max_col {
                     let position = grid.index(row, col);
                     if analysis.reachable[position] == 0 {
@@ -3088,12 +3165,24 @@ impl TarePolicy {
                         continue;
                     }
                     if !coverage.record(key, self.config.max_coverage_cells) {
-                        return finish_without_commit(decision, "resource_limit_coverage_cells");
+                        next_resource_exhausted = true;
+                        live_coverage_exhausted = true;
+                        break 'live_cov;
                     }
                 }
                 if (row & 31) == 0 && cancelled() {
                     return finish_without_commit(decision, "cancelled");
                 }
+            }
+        }
+        if live_coverage_exhausted && !decision.done && !next_returning_home {
+            pushed_goal = None;
+            if let Err(err) = apply_complete_or_return(
+                &mut decision,
+                &mut next_returning_home,
+                next_resource_exhausted,
+            ) {
+                return finish_without_commit(decision, err);
             }
         }
 
@@ -3127,6 +3216,7 @@ impl TarePolicy {
             self.seen_3d || has_surfaces_3d
         };
         self.returning_home = next_returning_home;
+        self.resource_exhausted = next_resource_exhausted;
         self.global_frontiers = work_frontiers;
         if reset {
             self.selected_goals.clear();
@@ -3145,5 +3235,162 @@ impl TarePolicy {
         self.reset_count = reset_count;
         self.last = decision.diagnostics.clone();
         decision
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontier::CELL_FREE;
+
+    fn make_frontier_grid(width: i32, height: i32) -> Vec<i8> {
+        let mut cells = vec![CELL_FREE; (width as usize) * (height as usize)];
+        for r in 0..height {
+            cells[(r * width + (width - 1)) as usize] = CELL_UNKNOWN;
+        }
+        cells
+    }
+
+    fn live_id(generation: u64) -> ExploreMapIdentity {
+        ExploreMapIdentity {
+            frame_id: "map".into(),
+            session_id: "test".into(),
+            map_id: String::new(),
+            map_content_epoch: 0,
+            reset_epoch: 1,
+            generation,
+            live: true,
+        }
+    }
+
+    // Hitting max_keyposes keeps the existing graph intact and cleanly transitions into
+    // returning_home all the way back to home (or completes immediately if return_home=0).
+    #[test]
+    fn max_keyposes_returns_home() {
+        let cells = make_frontier_grid(20, 10);
+        let grid = GridView {
+            width: 20,
+            height: 10,
+            resolution: 1.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            cells: &cells,
+        };
+        let mut cfg = LtExploreTareConfig::default();
+        cfg.max_keyposes = 3;
+        cfg.keypose_min_distance_m = 1.0;
+        cfg.keypose_connect_distance_m = 2.5;
+        cfg.return_home_when_done = 1;
+        cfg.return_home_distance_m = 0.75;
+        let mut policy = TarePolicy::new(cfg).unwrap();
+
+        let mk_in = |x: f64, gen: u64| ExploreInput {
+            exploration_grid: grid,
+            live_observation_grid: None,
+            robot_pose: LtExplorePose2D { x, y: 4.5, yaw: 0.0 },
+            robot_z: 0.0,
+            surfaces_3d: &[],
+            visited_goals: &[],
+            failed_goals: &[],
+            stamp_s: gen as f64,
+            map_frame: "map",
+            directed_target: None,
+            directed_intent_revision: 0,
+            map: live_id(gen),
+        };
+
+        // Add 3 keyposes: (1.5, 4.5), (3.5, 4.5), (5.5, 4.5).
+        assert!(policy.plan(&mk_in(1.5, 1), || false).diagnostics.state_committed);
+        assert!(policy.plan(&mk_in(3.5, 2), || false).diagnostics.state_committed);
+        let d3 = policy.plan(&mk_in(5.5, 3), || false);
+        assert!(d3.diagnostics.state_committed);
+        assert_eq!(d3.diagnostics.keypose_nodes, 3);
+
+        // 4th move hits max_keyposes -> transitions cleanly to returning_home without deadlock.
+        let d4 = policy.plan(&mk_in(7.5, 4), || false);
+        assert!(d4.diagnostics.state_committed);
+        assert_eq!(d4.reason, "returning_home");
+        assert_eq!(d4.diagnostics.phase, "return_home");
+        assert_eq!(d4.diagnostics.keypose_nodes, 3);
+        assert!(d4.has_goal && d4.goal_x < 7.5, "expected return waypoint < 7.5, got {}", d4.goal_x);
+
+        // Walking back toward home stays latched in returning_home and progresses to node 1/0.
+        let d5 = policy.plan(&mk_in(5.5, 5), || false);
+        assert!(d5.diagnostics.state_committed);
+        assert_eq!(d5.reason, "returning_home");
+        assert!(d5.has_goal && d5.goal_x < 5.5, "expected progress home < 5.5, got {}", d5.goal_x);
+
+        // Reaching home completes cleanly.
+        let d6 = policy.plan(&mk_in(1.6, 6), || false);
+        assert!(d6.diagnostics.state_committed);
+        assert!(d6.done);
+        assert_eq!(d6.reason, "exploration_complete");
+
+        // With return_home_when_done == 0, hitting max_keyposes finishes immediately.
+        cfg.return_home_when_done = 0;
+        let mut p2 = TarePolicy::new(cfg).unwrap();
+        let _ = p2.plan(&mk_in(1.5, 1), || false);
+        let _ = p2.plan(&mk_in(3.5, 2), || false);
+        let _ = p2.plan(&mk_in(5.5, 3), || false);
+        let done_dec = p2.plan(&mk_in(7.5, 4), || false);
+        assert!(done_dec.diagnostics.state_committed);
+        assert!(done_dec.done);
+        assert_eq!(done_dec.reason, "exploration_complete");
+    }
+
+    // Default max_grid_cells matches 4096x4096 saved occupancy maps, and saturating
+    // optional keypose neighbor links never latches returning_home prematurely.
+    #[test]
+    fn outdoor_grid_and_edge_cap() {
+        assert_eq!(LtExploreTareConfig::default().max_grid_cells, 16_777_216);
+
+        let cells = make_frontier_grid(30, 12);
+        let grid = GridView {
+            width: 30,
+            height: 12,
+            resolution: 1.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            cells: &cells,
+        };
+        let mut cfg = LtExploreTareConfig::default();
+        cfg.max_keyposes = 10;
+        cfg.max_keypose_edges = 13; // 9 backbone + only 4 optional cross-links
+        cfg.max_keypose_neighbor_links = 6;
+        cfg.keypose_min_distance_m = 1.0;
+        cfg.keypose_connect_distance_m = 6.0;
+        cfg.return_home_when_done = 1;
+        let mut policy = TarePolicy::new(cfg).unwrap();
+
+        for i in 0..10 {
+            let x = 1.5 + (i as f64) * 1.2;
+            let gen = (i + 1) as u64;
+            let dec = policy.plan(
+                &ExploreInput {
+                    exploration_grid: grid,
+                    live_observation_grid: None,
+                    robot_pose: LtExplorePose2D { x, y: 5.5, yaw: 0.0 },
+                    robot_z: 0.0,
+                    surfaces_3d: &[],
+                    visited_goals: &[],
+                    failed_goals: &[],
+                    stamp_s: gen as f64,
+                    map_frame: "map",
+                    directed_target: None,
+                    directed_intent_revision: 0,
+                    map: live_id(gen),
+                },
+                || false,
+            );
+            assert!(dec.diagnostics.state_committed);
+            assert_eq!(dec.diagnostics.keypose_nodes, i + 1);
+            assert_ne!(
+                dec.reason, "returning_home",
+                "optional link cap must not abort to RTH at node {}",
+                i + 1
+            );
+            assert!(dec.has_goal);
+        }
+        assert_eq!(policy.diagnostics().keypose_edges, 13);
     }
 }

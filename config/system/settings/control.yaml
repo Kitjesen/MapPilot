@@ -9,31 +9,19 @@ native_nav:
   tick_hz: 50.0  # Aligned with hardware driver control_rate (50 Hz); doubles per-tick CPU budget vs 100 Hz.
   publish_cmd_vel: true
   status_s: 0.2  # Keep native snapshots fresh within Gateway's 1 s status window.
-  stop_confirmation_timeout_s: 4.0
   control_loop_deadline_miss_ratio_limit: 0.05
   control_loop_p95_utilization_limit: 0.90
 
   # Freshness for the native input gate: stream-driven, "a recent pose and a
-  # recent collision map". 1 s detects a dead stream; the driver keeps its own
-  # 200 ms command watchdog. Future stamps are clock skew, not a stop.
-  localization_health_max_age_s: 1.0
+  # recent collision map". Outdoor tolerances survive brief SLAM/LiDAR jitter
+  # without phantom stops; the driver keeps its own command watchdog.
+  localization_health_max_age_s: 5.0
   driver_control_max_age_s: 1.0
-  odom_max_age_s: 1.0
-  tf_max_age_s: 1.0
-  cloud_max_age_s: 0.65
-  cloud_pose_max_gap_s: 0.10
-  input_future_tolerance_s: 0.05
+  odom_max_age_s: 1.5
+  tf_max_age_s: 5.0
+  cloud_max_age_s: 2.0
 
   smoothing: false  # Planned trajectories use the selected follower's command shaping.
-  smoother_feedback_mode: open
-  smoother_target_timeout_s: 0.5
-  smoother_feedback_timeout_s: 0.25
-  smoother_max_step_s: 0.2
-  smoother_future_tolerance_s: 0.05
-  smoother_scale_velocities: false
-  smoother_x_deadband_mps: 0.0
-  smoother_y_deadband_mps: 0.0
-  smoother_yaw_deadband_rad_s: 0.0
 
 # Fallbacks for fields a Product or RobotConfig normally supplies. Both the
 # RunPlan compiler and the generated native defaults read them; they are not

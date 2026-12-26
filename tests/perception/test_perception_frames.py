@@ -602,7 +602,8 @@ def test_closest_odometry_is_selected_and_aged_against_color() -> None:
 
     assert isinstance(result, SynchronizedFrame)
     assert result.odometry is closer
-    np.testing.assert_allclose(result.map_from_body[:3, 3], [2.0, 0.0, 0.0])
+    # Linearly interpolated at t=10.0 between older (9.94, x=1.0) and closer (10.03, x=2.0).
+    np.testing.assert_allclose(result.map_from_body[:3, 3], [1.0 + 0.06 / 0.09, 0.0, 0.0])
 
 
 def test_stale_odometry_is_dropped() -> None:

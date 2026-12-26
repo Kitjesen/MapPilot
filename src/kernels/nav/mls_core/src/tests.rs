@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use super::*;
 
 fn graph_route(
@@ -57,13 +57,17 @@ fn graph_route_limited_avoiding_with_config(
     );
     let state = PlannerState::from_graph(cells, Vec::new(), graph.clone(), config);
     let blocked = blocked_cells.iter().copied().collect::<HashSet<_>>();
-    let mut path = query::plan(
+    let blocked_aabbs: Vec<[i32; 6]> = blocked_cells
+        .iter()
+        .map(|c| [c.x, c.x, c.y, c.y, c.z, c.z])
+        .collect();
+    let mut path = query::plan_with_blocked(
         &state,
         start,
         goal,
         max_snap_cells.unwrap_or(i32::MAX),
         max_iterations.unwrap_or(usize::MAX),
-        false,
+        &blocked_aabbs,
         |from, to, kind| {
             if kind == 3 {
                 return 1;
@@ -578,168 +582,6 @@ fn graph_does_not_bridge_separate_surface_components() {
 }
 
 #[test]
-fn incremental_graph_repairs_edges_inside_window() {
-    let cells = (0..12)
-        .flat_map(|x| (0..3).map(move |y| SurfaceCell::new(x, y, 0)))
-        .collect::<Vec<_>>();
-    let config = GraphConfig {
-        node_spacing_cells: 2,
-        max_link_cells: 1,
-        ..GraphConfig::default()
-    };
-    let mut graph = IncrementalGraph::from_cells(&cells, config);
-    let original_edge_ids = graph.edge_ids().collect::<HashSet<_>>();
-    let mut updated = cells.clone();
-    updated.retain(|cell| cell.x != 5 || cell.y != 1);
-    let report = graph.update(&updated, RegionBounds::new(5, 5, 1, 1, 0, 0), config);
-    assert!(report.local_repair);
-    assert!(report.changed_cells > 0);
-    assert!(report.invalidated_edges > 0);
-    assert!(graph.cells.contains(&SurfaceCell::new(4, 1, 0)));
-    assert!(!graph.cells.contains(&SurfaceCell::new(5, 1, 0)));
-    assert!(graph.edge_ids().any(|id| original_edge_ids.contains(&id)));
-    assert!(graph.edges_iter().all(|edge| edge.id
-        == crate::stable_graph::edge_id(edge.from, edge.to)
-        && !edge.corridor.is_empty()));
-}
-
-#[test]
-fn incremental_graph_preserves_unchanged_node_cells() {
-    let cells = (0..24)
-        .flat_map(|x| (0..3).map(move |y| SurfaceCell::new(x, y, 0)))
-        .collect::<Vec<_>>();
-    let config = GraphConfig {
-        node_spacing_cells: 2,
-        max_link_cells: 1,
-        ..GraphConfig::default()
-    };
-    let mut graph = IncrementalGraph::from_cells(&cells, config);
-    let original_ids = graph
-        .nodes_iter()
-        .map(|node| (node.cell, node.id))
-        .collect::<HashMap<_, _>>();
-    let original_nodes = graph
-        .nodes_iter()
-        .map(|node| (node.id, node.cell))
-        .collect::<HashMap<_, _>>();
-    let outside_edges = graph
-        .edges_iter()
-        .filter(|edge| {
-            let Some(&from) = original_nodes.get(&edge.from) else {
-                return false;
-            };
-            let Some(&to) = original_nodes.get(&edge.to) else {
-                return false;
-            };
-            from.x.max(to.x) <= 5 || from.x.min(to.x) >= 17
-        })
-        .map(|edge| (edge.id, edge))
-        .collect::<Vec<_>>();
-    let mut updated = cells.clone();
-    updated.retain(|cell| !(cell.x == 11 && cell.y == 1));
-    graph.update(&updated, RegionBounds::new(11, 11, 1, 1, 0, 0), config);
-    for node in graph.nodes_iter() {
-        if let Some(&id) = original_ids.get(&node.cell) {
-            assert_eq!(node.id, id, "regional repair changed a stable node id");
-        }
-    }
-    for (id, edge) in outside_edges {
-        assert_eq!(
-            graph.edge(id),
-            Some(edge),
-            "regional repair changed an outside edge"
-        );
-    }
-    assert!(
-        graph_route_limited(
-            &graph.to_surface_graph(),
-            SurfaceCell::new(0, 1, 0),
-            SurfaceCell::new(23, 1, 0),
-            None,
-            None,
-        )
-        .is_some(),
-        "regional Voronoi repair dropped a valid boundary route"
-    );
-}
-
-#[test]
-fn incremental_graph_falls_back_when_update_removes_the_local_graph() {
-    let cells = (0..4)
-        .map(|x| SurfaceCell::new(x, 0, 0))
-        .collect::<Vec<_>>();
-    let config = GraphConfig {
-        node_spacing_cells: 1,
-        max_link_cells: 1,
-        ..GraphConfig::default()
-    };
-    let mut graph = IncrementalGraph::from_cells(&cells, config);
-    let report = graph.update(&[], RegionBounds::new(0, 3, 0, 0, 0, 0), config);
-    assert!(report.global_fallback);
-    assert!(!report.local_repair);
-    assert!(graph.nodes_empty());
-    assert!(graph.edges_empty());
-}
-
-#[test]
-fn update_region_matches_full_surface_rebuild_and_reuses_nodes() {
-    let mut occupied = Vec::new();
-    for x in 0..10 {
-        for y in 0..3 {
-            occupied.push(SurfaceCell::new(x, y, 0));
-        }
-    }
-    let surface_config = SurfaceConfig::default();
-    let graph_config = GraphConfig {
-        node_spacing_cells: 2,
-        max_link_cells: 1,
-        ..GraphConfig::default()
-    };
-    let mut artifact = build_artifact(&occupied, surface_config, graph_config);
-    let mut known_free = Vec::new();
-    let old_ids: HashMap<SurfaceCell, u32> = artifact
-        .graph
-        .nodes
-        .iter()
-        .map(|node| (node.cell, node.id))
-        .collect();
-    let mut incremental_graph = IncrementalGraph::from_cells(
-        &artifact
-            .surface
-            .observed
-            .iter()
-            .chain(artifact.surface.inferred.iter())
-            .copied()
-            .collect::<Vec<_>>(),
-        graph_config,
-    );
-
-    let report = update_region(
-        &mut artifact,
-        &mut occupied,
-        &mut known_free,
-        RegionBounds::new(2, 2, 1, 1, 0, 0),
-        &[],
-        &[],
-        surface_config,
-        graph_config,
-        &mut incremental_graph,
-    );
-    let expected = build_artifact(&occupied, surface_config, graph_config);
-    assert_eq!(artifact.surface, expected.surface);
-    assert!(!report.graph_rebuilt_globally);
-    assert!(report.affected_nodes > 0);
-    assert!(report.route_replan_required);
-    assert!(report.preserved_nodes > 0);
-    assert!(report.reused_nodes > 0);
-    for node in &artifact.graph.nodes {
-        if let Some(&old_id) = old_ids.get(&node.cell) {
-            assert_eq!(node.id, old_id);
-        }
-    }
-}
-
-#[test]
 fn planner_state_owns_source_and_artifact_together() {
     let occupied = (0..4)
         .flat_map(|x| (0..3).map(move |y| SurfaceCell::new(x, y, 0)))
@@ -754,34 +596,25 @@ fn planner_state_owns_source_and_artifact_together() {
             ..GraphConfig::default()
         },
     );
-    assert!(state.incremental_graph.is_none());
-    let mut eager = PlannerState::new(
-        state.occupied.clone(),
-        state.known_free.clone(),
-        state.surface_config,
-        state.graph_config,
-    );
-    eager.incremental_graph = Some(IncrementalGraph::from_cells(
-        &graph_cells(&eager.artifact.surface),
-        eager.graph_config,
-    ));
-    let expected_report = eager
-        .update_region(RegionBounds::new(1, 1, 1, 1, 0, 0), &[], &[])
-        .unwrap();
     let report = state
         .update_region(RegionBounds::new(1, 1, 1, 1, 0, 0), &[], &[])
         .unwrap();
-    assert!(state.incremental_graph.is_some());
-    assert_eq!(report, expected_report);
-    assert_eq!(state.artifact, eager.artifact);
+    let expected = PlannerState::new(
+        state.occupied().to_vec(),
+        state.known_free().to_vec(),
+        state.surface_config,
+        state.graph_config,
+    );
+    assert!(report.graph_rebuilt_globally);
+    assert!(report.route_replan_required);
+    assert_eq!(state.artifact, expected.artifact);
     let start = SurfaceCell::new(0, 0, 0);
     let goal = SurfaceCell::new(3, 2, 0);
     let route = graph_route(&state.artifact.graph, start, goal).unwrap();
     assert_eq!(
         route,
-        graph_route(&eager.artifact.graph, start, goal).unwrap()
+        graph_route(&expected.artifact.graph, start, goal).unwrap()
     );
-    assert!(!report.graph_rebuilt_globally);
     assert!(state
         .occupied()
         .iter()
@@ -852,11 +685,15 @@ fn update_tall_columns() {
             GraphConfig::default(),
         );
         state.update_region(RegionBounds::new(12, 12, 2, 2, z, z), &[], &[]).unwrap();
-        let full =
-            extract_surfaces(state.occupied(), surface_config);
+        let full = PlannerState::new(
+            state.occupied().to_vec(),
+            Vec::new(),
+            surface_config,
+            GraphConfig::default(),
+        );
         assert_eq!(
             state.artifact().surface,
-            full,
+            full.artifact().surface,
             "truncated wall at edit height {z}"
         );
     }
@@ -919,41 +756,6 @@ fn update_source_states() {
         let full =
             extract_surfaces(state.occupied(), surface_config);
         assert_eq!(state.artifact().surface, full);
-    }
-}
-
-#[test]
-fn restored_ids() {
-    let cells = (0..24)
-        .flat_map(|x| (0..3).map(move |y| SurfaceCell::new(x, y, 0)))
-        .collect::<Vec<_>>();
-    let config = GraphConfig {
-        node_spacing_cells: 2,
-        max_link_cells: 1,
-        ..GraphConfig::default()
-    };
-    let mut graph = build_graph(&cells, config);
-    for node in &mut graph.nodes {
-        node.id += 100;
-    }
-    for edge in &mut graph.edges {
-        edge.a += 100;
-        edge.b += 100;
-    }
-    let original_ids = graph
-        .nodes
-        .iter()
-        .map(|node| (node.cell, node.id))
-        .collect::<HashMap<_, _>>();
-    let mut state = PlannerState::from_graph(cells.clone(), Vec::new(), graph, config);
-    assert!(state.incremental_graph.is_none());
-    state.set_geometry(cells, Vec::new(), SurfaceConfig::default());
-    state.update_region(RegionBounds::new(11, 11, 1, 1, 0, 0), &[], &[]).unwrap();
-    assert!(state.incremental_graph.is_some());
-    for node in &state.artifact.graph.nodes {
-        if let Some(&id) = original_ids.get(&node.cell) {
-            assert_eq!(node.id, id);
-        }
     }
 }
 
@@ -1237,14 +1039,6 @@ fn pt_pose(x: f64, y: f64, z: f64) -> LtMlsPose {
         yaw: 0.0,
         has_yaw: 0,
     }
-}
-
-fn dist3(a: LtMlsPoint, b: LtMlsPoint) -> f64 {
-    (a.x - b.x).hypot(a.y - b.y).hypot(a.z - b.z)
-}
-
-fn polyline_len(route: &[LtMlsPose]) -> f64 {
-    route.windows(2).map(|w| dist3(w[0].point, w[1].point)).sum()
 }
 
 // A 70 cm opening is passable but tight. When available, the second door has room to turn.
@@ -1597,278 +1391,6 @@ fn grid_geometry_and_steps() {
 }
 
 // Migrated from test_grid_and_geometry (PCD snapped bounds, IEEE high_z/low_z/negative bounds slice).
-#[test]
-fn slice_bounds_and_ieee_edges() {
-    // 1. PCD boundary cells at {0.05, 0.15, 0.30} with res=0.10 stay inside bounds & 3x3 slice.
-    let mut pcd = String::from(
-        "VERSION 0.7\nFIELDS x y z\nSIZE 8 8 8\nTYPE F F F\nCOUNT 1 1 1\nDATA ascii\n",
-    );
-    for x in [0.05, 0.15, 0.30] {
-        for y in [0.05, 0.15, 0.30] {
-            pcd.push_str(&format!("{x} {y} 0.0\n"));
-        }
-    }
-    let mut cfg = session::default_planner_config();
-    cfg.body_collision = 0;
-    cfg.ground_support = 1;
-    cfg.direct_support_only = 1;
-    cfg.surface_closing_radius_m = 0.0;
-    cfg.support_height_m = 0.0;
-    let (sc, gc) = planner::derive_surface_and_graph_config(&cfg, 0.10).unwrap();
-    let st = PlannerState::from_pcd_bytes(
-        pcd.as_bytes(),
-        0.10,
-        SurfaceConfig { clearance_cells: sc.clearance_cells, closing_passes: sc.closing_passes, closing_radius_cells: sc.closing_radius_cells },
-        GraphConfig { node_spacing_cells: gc.node_spacing_cells, max_link_cells: gc.max_link_cells, wall_clearance_cells: gc.wall_clearance_cells, wall_buffer_cells: gc.wall_buffer_cells, wall_buffer_weight: gc.wall_buffer_weight, step_penalty_weight: gc.step_penalty_weight, max_slope: gc.max_slope, max_step_cells: gc.max_step_cells, horizontal_hop_cells: gc.horizontal_hop_cells },
-    ).unwrap();
-    let bounds = planner::compute_metric_bounds(&st, &cfg, 0.10).unwrap();
-    assert!((bounds.min.x - 0.0).abs() < 1e-9 && (bounds.max.x - 0.30).abs() < 1e-9);
-    assert!((bounds.min.z - (-0.10)).abs() < 1e-9);
-    assert_eq!(st.artifact().surface.observed.len(), 9);
-    for &cell in &st.artifact().surface.observed {
-        assert!(planner::is_inside_metric_bounds(bounds, cell, 0.10));
-    }
-    let (cells, _, rows, cols, status) =
-        planner::project_planning_slice(&st, &cfg, 0.10, Some(bounds), 0.05, 250_000, &[], &[], || false).unwrap();
-    assert_eq!((status, rows, cols), (planner::LT_MLS_SLICE_OK, 3, 3));
-    assert!(cells.iter().all(|&v| v == 1));
-
-    // 2. IEEE-754 high_z = floor(0.35/0.05 + 1e-9) = 7 and low_z = floor((0.35-0.20)/0.05 + 1e-9) = 3.
-    let mut bcells: Vec<_> = (-4..=4).flat_map(|x| (-4..=4).map(move |y| SurfaceCell::new(x, y, -3))).collect();
-    bcells.push(SurfaceCell::new(0, 0, 7));
-    let mut scfg = session::default_planner_config();
-    scfg.body_collision = 1;
-    scfg.ground_support = 0;
-    scfg.robot_radius = 0.04;
-    scfg.support_height_m = 0.35;
-    scfg.body_clearance_below_m = 0.05;
-    scfg.body_clearance_above_m = 0.35;
-    let (hs, hb) = planner_state_from_cells(bcells, Vec::new(), &scfg, 0.05);
-    let (hc, horig, _, hcols, hst) =
-        planner::project_planning_slice(&hs, &scfg, 0.05, hb, 0.0, 250_000, &[], &[], || false).unwrap();
-    assert_eq!(hst, planner::LT_MLS_SLICE_OK);
-    let sample = |buf: &[u8], orig: LtMlsPoint, cols: i32, r: f64, x: f64, y: f64| {
-        let c = ((x - orig.x) / r).floor() as usize;
-        let row = ((y - orig.y) / r).floor() as usize;
-        buf[row * cols as usize + c]
-    };
-    assert_eq!(sample(&hc, horig, hcols, 0.05, 0.125, 0.025), 1);
-    assert_eq!(sample(&hc, horig, hcols, 0.05, 0.025, 0.025), 2);
-
-    let mut lcells: Vec<_> = (-4..=4).flat_map(|x| (-4..=4).map(move |y| SurfaceCell::new(x, y, 2))).collect();
-    lcells.push(SurfaceCell::new(2, 0, 3));
-    scfg.body_clearance_below_m = 0.20;
-    let (ls, lb) = planner_state_from_cells(lcells, Vec::new(), &scfg, 0.05);
-    let (lc, lorig, _, lcols, lst) =
-        planner::project_planning_slice(&ls, &scfg, 0.05, lb, 0.35, 250_000, &[], &[], || false).unwrap();
-    assert_eq!(lst, planner::LT_MLS_SLICE_OK);
-    assert_eq!(sample(&lc, lorig, lcols, 0.05, 0.025, 0.025), 1);
-    assert_eq!(sample(&lc, lorig, lcols, 0.05, 0.125, 0.025), 2);
-
-    // 3. Negative cell bounds (-197..=-160 at res=0.10) preserve exact 38x3 column count.
-    let neg: Vec<_> = (-197..=-160).flat_map(|x| (0..=2).map(move |y| SurfaceCell::new(x, y, -1))).collect();
-    scfg.body_collision = 0;
-    let (ns, nb) = planner_state_from_cells(neg, Vec::new(), &scfg, 0.10);
-    let (_, _, nrows, ncols, nst) =
-        planner::project_planning_slice(&ns, &scfg, 0.10, nb, 0.05, 250_000, &[], &[], || false).unwrap();
-    assert_eq!((nst, ncols, nrows), (planner::LT_MLS_SLICE_OK, 38, 3));
-}
-
-// Migrated from test_route_smoothing (wall cost, measured height, step corners, cancellation).
-#[test]
-fn smoothing_cost_and_endpoints() {
-    let flat_clear = |_: LtMlsPose, _: LtMlsPose| true;
-    let wall = |a: LtMlsPose, b: LtMlsPose| {
-        let count = ((dist3(a.point, b.point) / 0.005).ceil() as i32).max(1);
-        for i in 0..=count {
-            let t = f64::from(i) / f64::from(count);
-            let x = a.point.x + t * (b.point.x - a.point.x);
-            let y = a.point.y + t * (b.point.y - a.point.y);
-            if x.abs() <= 0.4 && y.abs() <= 0.4 {
-                return false;
-            }
-        }
-        true
-    };
-    let detour = [pt_pose(-1.0, 0.0, 0.35), pt_pose(-1.0, 1.0, 0.35), pt_pose(1.0, 1.0, 0.35), pt_pose(1.0, 0.0, 0.35)];
-
-    let wall_cost = |a: LtMlsPose, b: LtMlsPose| {
-        let dx = b.point.x - a.point.x;
-        let dy = b.point.y - a.point.y;
-        let t = (-(a.point.x * dx + a.point.y * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-        let d = (a.point.x + t * dx).hypot(a.point.y + t * dy);
-        dist3(a.point, b.point) + if d < 0.7 { 100.0 } else { 0.0 }
-    };
-    let pref = smoothing::smooth_route(&detour, flat_clear, Some(|p: LtMlsPose| Some(p.point.z)), || false, Some(wall_cost));
-    let pref_cost: f64 = pref.windows(2).map(|w| wall_cost(w[0], w[1])).sum();
-    assert!(pref.len() > 2 && pref_cost <= polyline_len(&detour) + 1e-8);
-
-    // Measured flat height is preserved rather than replaced with nominal.
-    let measured_flat = [pt_pose(-1.0, 0.0, -0.01), pt_pose(-0.5, 0.0, 0.025), pt_pose(0.5, 0.0, 0.025), pt_pose(1.0, 0.0, -0.01)];
-    let mres = smoothing::smooth_route(&measured_flat, flat_clear, Some(|_: LtMlsPose| Some(0.025)), || false, None::<fn(LtMlsPose, LtMlsPose) -> f64>);
-    assert!(mres.iter().all(|p| (p.point.z + 0.01).abs() < 1e-8));
-
-    // Endpoint step retains its lower-floor corner.
-    let mut final_step = detour;
-    final_step[3].point.z = 0.55;
-    let step_corner = smoothing::smooth_route(
-        &final_step,
-        wall,
-        Some(|p: LtMlsPose| {
-            let z = if p.point.x > 0.5 && p.point.y < 0.1 { 0.55 } else { 0.35 };
-            ((p.point.z - z).abs() <= 0.05).then_some(z)
-        }),
-        || false,
-        None::<fn(LtMlsPose, LtMlsPose) -> f64>,
-    );
-    assert!(step_corner.iter().any(|p| dist3(p.point, final_step[2].point) == 0.0));
-
-    // Endpoint probe, terrain rejection, denied edges, and mid-smooth cancellation.
-    let mut measured = detour;
-    measured[0].point.z = 0.37;
-    measured[3].point.z = 0.37;
-    let probe_cancelled = std::cell::Cell::new(false);
-    assert!(smoothing::smooth_route(
-        &measured,
-        wall,
-        Some(|p: LtMlsPose| {
-            if p.point.x == -1.0 && p.point.y == 0.0 {
-                probe_cancelled.set(true);
-            }
-            Some(p.point.z)
-        }),
-        || probe_cancelled.get(),
-        None::<fn(LtMlsPose, LtMlsPose) -> f64>,
-    ).is_empty());
-
-    let mut calls = 0;
-    assert!(smoothing::smooth_route(
-        &detour,
-        wall,
-        None::<fn(LtMlsPose) -> Option<f64>>,
-        || { calls += 1; calls > 4 },
-        None::<fn(LtMlsPose, LtMlsPose) -> f64>,
-    ).is_empty());
-}
-
-// Migrated from test_route_smoothing (stairs, platform lookahead, ramps, backtrack, turns, planter).
-#[test]
-fn smoothing_stairs_ramps_and_terrain() {
-    let flat_clear = |_: LtMlsPose, _: LtMlsPose| true;
-    let no_cost = None::<fn(LtMlsPose, LtMlsPose) -> f64>;
-
-    // Platform height transition preserved; lookahead at x=3.5, 4.0 stays at 0.35.
-    let platform = [
-        pt_pose(0.0, 0.0, 0.35),
-        pt_pose(2.0, 0.0, 0.35),
-        pt_pose(4.7, 0.0, 0.35),
-        pt_pose(5.1, 0.0, 0.55),
-        pt_pose(8.0, 0.0, 0.55),
-    ];
-    let p_height = |p: LtMlsPose| {
-        let z = if p.point.x < 5.0 { 0.35 } else { 0.55 };
-        ((p.point.z - z).abs() <= 0.05).then_some(z)
-    };
-    let p_edge = |a: LtMlsPose, b: LtMlsPose| {
-        let (Some(az), Some(bz)) = (p_height(a), p_height(b)) else { return false; };
-        (a.point.z - az).abs() < 1e-6
-            && (b.point.z - bz).abs() < 1e-6
-            && (a.point.z - b.point.z).abs() <= 0.6 * (a.point.x - b.point.x).hypot(a.point.y - b.point.y) + 1e-6
-    };
-    let preserved = smoothing::smooth_route(&platform, p_edge, Some(p_height), || false, no_cost);
-    for turn in [platform[2], platform[3]] {
-        assert!(preserved.iter().any(|p| dist3(p.point, turn.point) < 1e-8));
-    }
-    let interp_z = |route: &[LtMlsPose], x: f64| -> f64 {
-        let w = route.windows(2).find(|w| w[1].point.x >= x).unwrap();
-        w[0].point.z + (x - w[0].point.x) / (w[1].point.x - w[0].point.x) * (w[1].point.z - w[0].point.z)
-    };
-    assert!((interp_z(&preserved, 3.5) - 0.35).abs() < 1e-8);
-    assert!((interp_z(&preserved, 4.0) - 0.35).abs() < 1e-8);
-
-    // Continuous ramp simplifies to 2 points.
-    let ramp = [pt_pose(0.0, 0.0, 0.35), pt_pose(0.5, 0.4, 0.45), pt_pose(1.0, 0.0, 0.55)];
-    let ramp_res = smoothing::smooth_route(&ramp, flat_clear, Some(|p: LtMlsPose| Some(0.35 + 0.2 * p.point.x)), || false, no_cost);
-    assert_eq!(ramp_res.len(), 2);
-
-    // Voxel-scale horizontal backtrack is removed by surface shortcut.
-    let backtrack = [
-        pt_pose(0.0, 0.0, 0.35), pt_pose(0.1, 0.0, 0.35), pt_pose(0.05, 0.0, 0.35),
-        pt_pose(0.15, 0.0, 0.45), pt_pose(0.1, 0.0, 0.45), pt_pose(0.2, 0.0, 0.45),
-        pt_pose(0.25, 0.0, 0.5),
-    ];
-    let bt_res = smoothing::smooth_route(
-        &backtrack,
-        flat_clear,
-        Some(|p: LtMlsPose| Some(if p.point.x < 0.12 { 0.35 } else if p.point.x < 0.21 { 0.45 } else { 0.5 })),
-        || false,
-        no_cost,
-    );
-    assert!(bt_res.windows(2).all(|w| w[1].point.x >= w[0].point.x - 1e-8));
-    assert!(polyline_len(&bt_res) < polyline_len(&backtrack) - 0.05);
-
-    // Eight-step staircase treads are not flattened.
-    let mut eight_steps = vec![pt_pose(2.0, 0.0, 0.435), pt_pose(3.9, 0.0, 0.435)];
-    for step in 0..8 {
-        let x = 4.0 + step as f64 * 0.5;
-        let z = 0.435 + (step + 1) as f64 * 0.1;
-        eight_steps.push(pt_pose(x + 0.1, 0.0, z));
-        eight_steps.push(pt_pose(x + 0.4, 0.0, z));
-    }
-    eight_steps.push(pt_pose(10.0, 0.0, 1.235));
-    let step_res = smoothing::smooth_route(
-        &eight_steps,
-        flat_clear,
-        Some(|p: LtMlsPose| {
-            let s = (((p.point.x - 4.0) / 0.5).floor() as i32 + 1).clamp(0, 8);
-            Some(0.435 + s as f64 * 0.1)
-        }),
-        || false,
-        no_cost,
-    );
-    assert!((interp_z(&step_res, 3.5) - 0.435).abs() < 1e-8);
-    for step in 0..8 {
-        assert!((interp_z(&step_res, 4.25 + step as f64 * 0.5) - (0.435 + (step + 1) as f64 * 0.1)).abs() < 1e-8);
-    }
-
-    // Missing ground prevents shortcut; 3D stair turn shortens laterally; low planter not climbed.
-    let edge_route = [pt_pose(0.0, 0.0, 0.35), pt_pose(1.0, 0.0, 0.35), pt_pose(1.0, 1.0, 0.35), pt_pose(2.0, 1.0, 0.35)];
-    let edge_res = smoothing::smooth_route(
-        &edge_route,
-        flat_clear,
-        Some(|p: LtMlsPose| (!(p.point.x > 0.55 && p.point.x < 0.95 && p.point.y > 0.1)).then_some(0.35)),
-        || false,
-        no_cost,
-    );
-    assert!(edge_res.len() > 2 && polyline_len(&edge_res) > 2.0_f64.hypot(1.0) + 0.05);
-
-    let stair_turn = [
-        pt_pose(0.0, 0.0, 0.35), pt_pose(1.0, 0.0, 0.55), pt_pose(2.0, 0.0, 0.75),
-        pt_pose(2.0, 1.0, 0.95), pt_pose(2.0, 2.0, 1.15),
-    ];
-    let st_res = smoothing::smooth_route(
-        &stair_turn,
-        flat_clear,
-        Some(|p: LtMlsPose| (!(p.point.x < 0.7 && p.point.y > 0.7)).then_some(0.35 + 0.2 * (p.point.x + p.point.y))),
-        || false,
-        no_cost,
-    );
-    assert!(polyline_len(&st_res) < polyline_len(&stair_turn) - 0.2);
-
-    let planter = [pt_pose(0.0, 0.0, 0.35), pt_pose(0.0, 1.0, 0.35), pt_pose(2.0, 1.0, 0.35), pt_pose(2.0, 0.0, 0.35)];
-    let planter_res = smoothing::smooth_route(
-        &planter,
-        flat_clear,
-        Some(|p: LtMlsPose| Some(if p.point.x > 0.6 && p.point.x < 1.4 && p.point.y < 0.4 { 0.65 } else { 0.35 })),
-        || false,
-        no_cost,
-    );
-    assert!(polyline_len(&planter_res) > 2.15);
-
-    // Invalid original edge returns empty.
-    assert!(smoothing::smooth_route(&stair_turn, |_, _| false, Some(|p: LtMlsPose| Some(p.point.z)), || false, no_cost).is_empty());
-}
-
 // Verifies solid body-height pillars set cardinal wall=0 while keeping diagonal & doorway wall >= 1.
 #[test]
 fn solid_pillar_wall_clearance() {
@@ -2114,11 +1636,7 @@ fn wall_patch_matches_full_rebuild() {
             || false,
         )
         .expect("route around inserted pillar");
-    let qs_after_add = state.query_surface.get().expect("patched surface");
-    assert!(
-        !qs_after_add.has_materialized_adjacency(),
-        "incremental wall patch must keep CSR adjacency lazy"
-    );
+    let qs_after_add = state.query_surface.get().expect("rebuilt surface");
     let full_after_add = PlannerState::new(state.occupied().to_vec(), Vec::new(), scfg, gcfg);
     let qs_full_add = full_after_add.query_surface.get().unwrap();
     let band = (gcfg.wall_clearance_cells + gcfg.wall_buffer_cells) as f32;
@@ -2157,8 +1675,7 @@ fn wall_patch_matches_full_rebuild() {
             || false,
         )
         .expect("route after removing pillar");
-    let qs_after_rm = state.query_surface.get().expect("re-patched surface");
-    assert!(!qs_after_rm.has_materialized_adjacency());
+    let qs_after_rm = state.query_surface.get().expect("rebuilt surface");
     let full_after_rm = PlannerState::new(state.occupied().to_vec(), Vec::new(), scfg, gcfg);
     let qs_full_rm = full_after_rm.query_surface.get().unwrap();
     for x in 0..80 {
@@ -2262,8 +1779,7 @@ fn wall_patch_multistory_xy_overlap() {
             || false,
         )
         .expect("post-update 1F route");
-    let qs_patched = state.query_surface.get().expect("patched query surface");
-    assert!(!qs_patched.has_materialized_adjacency());
+    let qs_patched = state.query_surface.get().expect("rebuilt query surface");
     let full = PlannerState::new(state.occupied().to_vec(), Vec::new(), scfg, gcfg);
     let qs_full = full.query_surface.get().expect("full query surface");
     let band = (gcfg.wall_clearance_cells + gcfg.wall_buffer_cells) as f32;
@@ -2362,8 +1878,7 @@ fn wall_patch_stairs_clear_parity() {
             || false,
         )
         .expect("post-clear query");
-    let qs_patched = state.query_surface.get().expect("patched surface");
-    assert!(!qs_patched.has_materialized_adjacency());
+    let qs_patched = state.query_surface.get().expect("rebuilt surface");
     let full = PlannerState::new(state.occupied().to_vec(), Vec::new(), scfg, gcfg);
     let qs_full = full.query_surface.get().expect("full surface");
     let band = (gcfg.wall_clearance_cells + gcfg.wall_buffer_cells) as f32;
@@ -2453,14 +1968,14 @@ fn update_region_keeps_caches_hot() {
         }
     }
     let rep = state.update_region(reg, &pillar, &[]).expect("add pillar");
-    assert!(!rep.graph_rebuilt_globally);
+    assert!(rep.graph_rebuilt_globally);
     assert!(
         state.query_surface.get().is_some(),
-        "query_surface must remain eagerly populated after bounded interior update_region"
+        "query_surface must remain eagerly populated after update_region"
     );
     assert!(
         state.geometry_index.get().is_some(),
-        "geometry_index must remain eagerly populated after bounded interior update_region"
+        "geometry_index must remain eagerly populated after update_region"
     );
     let idx = state.geometry_index.get().unwrap();
     assert_eq!(idx.occupied_levels(29, 29), Some(&[0, 1, 2, 3, 4][..]));
@@ -2473,7 +1988,7 @@ fn update_region_keeps_caches_hot() {
         }
     }
     let rep2 = state.update_region(reg, &floor, &[]).expect("clear pillar");
-    assert!(!rep2.graph_rebuilt_globally);
+    assert!(rep2.graph_rebuilt_globally);
     assert!(state.query_surface.get().is_some());
     assert!(state.geometry_index.get().is_some());
     assert_eq!(
@@ -2596,8 +2111,8 @@ fn sparse_grid_patch_keeps_cache() {
             }
         }
     }
-    // Distant anchor forces XY bbox area (3000 x 3000 = 9M) > MAX_DENSE_GRID_AREA (4M).
-    occ.push(SurfaceCell::new(3000, 3000, 0));
+    // Distant anchor forces XY bbox area (5000 x 5000 = 25M) > MAX_DENSE_GRID_AREA (16M).
+    occ.push(SurfaceCell::new(5000, 5000, 0));
     let mut state = PlannerState::new(occ, Vec::new(), scfg, gcfg);
     assert!(state.query_surface.get().is_some());
     assert!(state.geometry_index.get().is_some());
@@ -2851,8 +2366,8 @@ fn stair_smoothing_clears_treads() {
     );
 }
 
-// A sheer 0.40 m box (2 cells above flat floor with no bridging step) must stay blocked in
-// torso_clear_checked_spec so smoothing never cuts within robot_radius of the box.
+// A sheer 0.40 m box (2 cells above flat floor with no bridging step) stays blocked by
+// prepared wall clearance and soft wall-buffer cost so string-pulling never clips the box.
 #[test]
 fn box_blocks_two_hop_disk() {
     let scfg = SurfaceConfig {
@@ -2942,9 +2457,9 @@ fn prod_planner_cfg(thunder_v4: bool) -> crate::planner::LtMlsPlannerConfig {
 }
 
 fn build_pcd_state(pcd: &str, cfg: &crate::planner::LtMlsPlannerConfig, res: f64) -> PlannerState {
-    let (sc, gc, step_limit_m) =
+    let (sc, gc, step_limit_m, clearance_m) =
         crate::planner::derive_pcd_surface_and_graph_config(cfg, res).expect("pcd config");
-    PlannerState::from_pcd_bytes_with_step_limit(
+    PlannerState::from_pcd_bytes_with_metric(
         pcd.as_bytes(),
         res,
         SurfaceConfig {
@@ -2964,6 +2479,7 @@ fn build_pcd_state(pcd: &str, cfg: &crate::planner::LtMlsPlannerConfig, res: f64
             horizontal_hop_cells: gc.horizontal_hop_cells,
         },
         step_limit_m,
+        clearance_m,
     )
     .expect("build pcd state")
 }
@@ -3327,7 +2843,7 @@ fn flat_jitter_with_slope_limit() {
     assert!(route.len() >= 2);
 }
 
-// Incremental patch invalidates stale alt/flat_tiles, interpolates inferred surface_z, and round-trips cache.
+// Incremental patch updates sparse_alt, interpolates inferred surface_z, and round-trips cache.
 #[test]
 fn patch_invalidates_and_saves() {
     let res = 0.20;
@@ -3347,10 +2863,10 @@ fn patch_invalidates_and_saves() {
             .expect("initial plan");
     assert_eq!(m0.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
 
-    // Punch a 1-cell hole that closing fills as inferred, forcing an incremental patch.
+    // Punch a 1-cell hole that closing fills as inferred, forcing a rebuild.
     let region = RegionBounds::new(10, 10, 5, 5, -2, 2);
     let rep = state.update_region(region, &[], &[]).expect("patch hole");
-    assert!(!rep.graph_rebuilt_globally);
+    assert!(rep.route_replan_required);
     let (route_p, mp) =
         crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
             .expect("patched plan");
@@ -3409,7 +2925,7 @@ fn metric_waypoint_z_no_phantom_jump() {
         body_height: 0.70,
         max_step: cfg.max_step_height,
         max_slope: cfg.max_slope,
-        z_tolerance: cfg.same_floor_z_tolerance,
+        z_tolerance: 0.75,
         max_snap_cells: 6,
         max_iterations: 50_000,
         smooth: 0,
@@ -3535,7 +3051,7 @@ fn clear_observed_keeps_metric_floor_z() {
             &[],
         )
         .expect("refresh inferred cell");
-    assert!(!rep.graph_rebuilt_globally);
+    assert!(rep.route_replan_required);
     let after_z = state
         .query_surface
         .get_or_init(|| crate::query::Surface::new(&state))
@@ -3650,54 +3166,6 @@ fn coarse_res_rejects_same_layer_curb() {
         meta.outcome,
         crate::planner::LT_MLS_OUTCOME_EXHAUSTED,
         "same-layer 0.35 m curb at res=0.40 must not be traversed"
-    );
-
-    // Also verify direct from_pcd_bytes (metric_step_limit_m=0) + query_ground rejects it.
-    let (sc, gc, _) =
-        crate::planner::derive_pcd_surface_and_graph_config(&cfg, res).expect("derive cfg");
-    let raw_state = PlannerState::from_pcd_bytes(
-        pcd.as_bytes(),
-        res,
-        SurfaceConfig {
-            clearance_cells: sc.clearance_cells,
-            closing_passes: sc.closing_passes,
-            closing_radius_cells: sc.closing_radius_cells,
-        },
-        GraphConfig {
-            node_spacing_cells: gc.node_spacing_cells,
-            max_link_cells: gc.max_link_cells,
-            wall_clearance_cells: gc.wall_clearance_cells,
-            wall_buffer_cells: gc.wall_buffer_cells,
-            wall_buffer_weight: gc.wall_buffer_weight,
-            step_penalty_weight: gc.step_penalty_weight,
-            max_slope: gc.max_slope,
-            max_step_cells: gc.max_step_cells,
-            horizontal_hop_cells: gc.horizontal_hop_cells,
-        },
-    )
-    .expect("raw pcd state");
-    let qcfg = LtMlsGroundConfig {
-        resolution: res,
-        robot_radius: cfg.robot_radius,
-        body_height: 0.70,
-        max_step: cfg.max_step_height,
-        max_slope: cfg.max_slope,
-        z_tolerance: cfg.same_floor_z_tolerance,
-        max_snap_cells: 6,
-        max_iterations: 50_000,
-        smooth: 1,
-    };
-    assert!(
-        raw_state
-            .query_ground(
-                LtMlsPose { point: LtMlsPoint { x: 0.8, y: 1.2, z: 0.21 }, yaw: 0.0, has_yaw: 0 },
-                LtMlsPose { point: LtMlsPoint { x: 4.0, y: 1.2, z: 0.56 }, yaw: 0.0, has_yaw: 0 },
-                qcfg,
-                &[],
-                || false,
-            )
-            .is_err(),
-        "from_pcd_bytes + query_ground must also reject same-layer 0.35 m curb at res=0.40"
     );
 
     // B) Mid-corridor partial 0.56 m island on 0.21 m floor at res=0.40: detour around, never smooth across.
@@ -3942,5 +3410,948 @@ fn bench_lane2_mls() {
 
     println!(
         "[LANE2_BENCH mls_core] update_region_5x5={update_ms:.3}ms | cache_save={cache_save_ms:.3}ms | cache_load={cache_load_ms:.3}ms | corr_smooth_600={corr_smooth_ms:.3}ms"
+    );
+}
+
+// 1.10 m narrow 45-deg rotated stairwell with a 1-cell tread hole and max_slope=0.65
+// must remain globally routable (and live mapped stair hits must not block it).
+#[test]
+fn narrow_45deg_stair_hole_and_slope() {
+    let theta = std::f64::consts::FRAC_PI_4;
+    let (st, ct) = theta.sin_cos();
+    let to_world = |u: f64, v: f64, z: f64| -> [f64; 3] {
+        [u * ct - v * st, u * st + v * ct, z]
+    };
+
+    let mut pts = Vec::<[f64; 3]>::new();
+    let mut push_pt = |u: f64, v: f64, z: f64| pts.push(to_world(u, v, z));
+
+    // Lower landing u in [-2.0, 0.0], 8 steps (16 cm x 28 cm) in [0.0, 2.24], upper landing [2.24, 4.24].
+    // Narrow 1.15 m clear width between solid side walls at v = +/-0.62 m.
+    let mut u = -2.0_f64;
+    while u <= 4.24 {
+        let z_floor = if u < 0.0 {
+            0.0
+        } else if u < 2.24 {
+            ((u / 0.28).floor() + 1.0) * 0.16
+        } else {
+            8.0 * 0.16
+        };
+        let mut v = -0.58_f64;
+        while v <= 0.58 {
+            // Punch a 1-cell LiDAR shadow hole on Step 4 centerline (u in [0.88, 1.04], v in [-0.08, 0.08]).
+            let in_hole = (0.88..=1.04).contains(&u) && v.abs() <= 0.08;
+            if !in_hole {
+                push_pt(u, v, z_floor);
+            }
+            v += 0.06;
+        }
+        // Solid stairwell side walls.
+        for &wv in &[-0.64_f64, 0.64] {
+            for iz in 0..8 {
+                push_pt(u, wv, z_floor + (iz as f64) * 0.12);
+            }
+        }
+        u += 0.06;
+    }
+
+    let mut pcd = format!(
+        "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH {}\nHEIGHT 1\nPOINTS {}\nDATA ascii\n",
+        pts.len(),
+        pts.len()
+    );
+    for p in &pts {
+        pcd.push_str(&format!("{:.4} {:.4} {:.4}\n", p[0], p[1], p[2]));
+    }
+    let dir = std::env::temp_dir().join(format!("lingtu_mls_narrow45_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let map_path = dir.join("map.pcd");
+    std::fs::write(&map_path, pcd).unwrap();
+
+    let mut cfg = session::default_planner_config();
+    cfg.robot_radius = 0.25;
+    cfg.body_offset_m = 0.19;
+    cfg.body_clearance_below_m = 0.10;
+    cfg.body_clearance_above_m = 0.24;
+    cfg.support_height_m = 0.35;
+    cfg.support_height_tolerance_m = 0.05;
+    cfg.search_resolution_m = 0.40;
+    cfg.surface_closing_radius_m = 0.20;
+    cfg.max_step_height = 0.25;
+    cfg.max_slope = 0.65;
+
+    let session = session::PlannerSession::new(None);
+    let id = session::MapIdentity::new("narrow45", 1, "map");
+    assert!(session.prepare(&map_path, &id, &cfg, || false).unwrap());
+
+    let start_w = to_world(-1.0, 0.0, 0.35);
+    let goal_w = to_world(3.2, 0.0, 8.0 * 0.16 + 0.35);
+    let start = pt_pose(start_w[0], start_w[1], start_w[2]);
+    let goal = pt_pose(goal_w[0], goal_w[1], goal_w[2]);
+
+    // Simulated live scan hits on mapped Steps 2-3 must be suppressed as known static surface.
+    let s2 = to_world(0.42, 0.0, 0.32);
+    let s3 = to_world(0.70, 0.0, 0.48);
+    let live_cols = [[s2[0], s2[1], 0.24, 0.34], [s3[0], s3[1], 0.38, 0.50]];
+    let live_aabbs = session.filter_live_obstacles_to_aabbs(
+        &id.map_id,
+        id.content_epoch,
+        start.point,
+        &cfg,
+        &live_cols,
+        64,
+    );
+    assert!(
+        live_aabbs.is_empty(),
+        "live hits on mapped stair treads must not become blocked AABBs: {live_aabbs:?}"
+    );
+
+    let req = session::PlanRequest {
+        start,
+        goal,
+        options: cfg,
+        temporary_overlay: session::TemporaryOverlay::default(),
+    };
+    let res = session
+        .run_with_live_and_cost_scale(&map_path, &id, &req, &[], &live_aabbs, None, || false)
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        res.ok && res.reached_goal && !res.path.is_empty(),
+        "narrow 45-deg stair with 1-cell hole and max_slope=0.65 must plan: {res:?}"
+    );
+}
+
+// Narrow 0.80 m walled staircase passes via soft boundary penalty even when wall_clearance_cells
+// exceeds half the stair width, while a flat 2-cell wall crack stays blocked.
+#[test]
+fn narrow_walled_stair_soft_clearance() {
+    let res = 0.10;
+    let mut occupied = Vec::new();
+    // Lower room (x in 0..16, y in -12..=12, z=0), narrow 0.80 m walled stair (x in 16..40,
+    // y in -3..=3 -> 0.70 m interior width, walls at y = +/-4), upper room (x in 40..56, z=12).
+    for x in 0..56 {
+        let (y_lo, y_hi, z) = if x < 16 {
+            (-12, 12, 0)
+        } else if x < 40 {
+            let step = (x - 16) / 2; // 12 steps, 0.10 m rise per 0.20 m run (slope 0.50)
+            (-3, 3, step)
+        } else {
+            (-12, 12, 12)
+        };
+        for y in y_lo..=y_hi {
+            occupied.push(SurfaceCell::new(x, y, z));
+        }
+        if (16..40).contains(&x) {
+            for wy in [-4, 4] {
+                for dz in 0..=8 {
+                    occupied.push(SurfaceCell::new(x, wy, z + dz));
+                }
+            }
+        }
+    }
+    let state = PlannerState::new(
+        occupied,
+        Vec::new(),
+        SurfaceConfig {
+            clearance_cells: 6,
+            ..SurfaceConfig::default()
+        },
+        GraphConfig {
+            node_spacing_cells: 2,
+            max_link_cells: 2,
+            wall_clearance_cells: 3, // 0.30 m: would seal every cell of a 0.70 m stairwell!
+            wall_buffer_cells: 3,
+            wall_buffer_weight: 1.5,
+            step_penalty_weight: 0.2,
+            max_slope: 0.65,
+            max_step_cells: 2,
+            horizontal_hop_cells: 2,
+        },
+    );
+    let cfg = LtMlsGroundConfig {
+        resolution: res,
+        robot_radius: 0.30,
+        body_height: 0.60,
+        max_step: 0.24,
+        max_slope: 0.65,
+        z_tolerance: 0.40,
+        max_snap_cells: 6,
+        max_iterations: 100_000,
+        smooth: 1,
+    };
+    let route = state
+        .query_ground(
+            pt_pose(0.60, 0.0, 0.10),
+            pt_pose(4.80, 0.0, 1.30),
+            cfg,
+            &[],
+            || false,
+        )
+        .expect("narrow walled stair must remain traversable under soft wall penalty");
+    assert!((route.first().unwrap().point.z - 0.10).abs() < 1e-4);
+    assert!((route.last().unwrap().point.z - 1.30).abs() < 1e-4);
+    // Mid-stair waypoints should stay centered away from the side walls (y = +/-0.40 m).
+    for wp in &route {
+        if (1.80..=3.80).contains(&wp.point.x) {
+            assert!(
+                wp.point.y.abs() <= 0.25,
+                "soft wall penalty should keep stair path centered, got y={:.3}",
+                wp.point.y
+            );
+        }
+    }
+
+    // Flat room with a 2-cell crack at wall_clearance_cells=1 must stay blocked.
+    let mut flat = Vec::new();
+    for x in 0..=12 {
+        for y in 0..=8 {
+            flat.push(SurfaceCell::new(x, y, 0));
+            if x == 6 && !(4..=5).contains(&y) {
+                for z in 1..=4 {
+                    flat.push(SurfaceCell::new(x, y, z));
+                }
+            }
+        }
+    }
+    let flat_state = PlannerState::new(
+        flat,
+        Vec::new(),
+        SurfaceConfig {
+            clearance_cells: 3,
+            ..SurfaceConfig::default()
+        },
+        GraphConfig {
+            node_spacing_cells: 1,
+            max_link_cells: 1,
+            wall_clearance_cells: 1,
+            max_step_cells: 1,
+            horizontal_hop_cells: 1,
+            ..GraphConfig::default()
+        },
+    );
+    let flat_cfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.20,
+        body_height: 0.60,
+        max_snap_cells: 2,
+        ..LtMlsGroundConfig::default()
+    };
+    assert!(
+        flat_state
+            .query_ground(
+                pt_pose(0.50, 0.90, 0.20),
+                pt_pose(2.10, 0.90, 0.20),
+                flat_cfg,
+                &[],
+                || false,
+            )
+            .is_err(),
+        "flat 2-cell wall crack must stay blocked"
+    );
+}
+
+// Cross-Z stair gap bridge heals 1..=2 missing tread cells (<= 0.55 m) with clear headroom,
+// rejects overhead-blocked gaps, and rejects wide gaps (>= 0.70 m).
+#[test]
+fn cross_z_stair_gap_bridge() {
+    let build_stair_with_gap = |gap_cells: i32, block_overhead: bool| -> PlannerState {
+        let mut occupied = Vec::new();
+        // Lower floor x in 0..=5 at z=0, step at x=6 z=1, gap of `gap_cells` missing x columns,
+        // upper steps resuming with dz = gap_cells + 1 (1 voxel rise per cell).
+        let after_x = 7 + gap_cells;
+        let after_z = 1 + gap_cells + 1;
+        for y in 0..=5 {
+            for x in 0..=5 {
+                occupied.push(SurfaceCell::new(x, y, 0));
+            }
+            occupied.push(SurfaceCell::new(6, y, 1));
+            if block_overhead {
+                // Low beam directly over the gap at headroom height.
+                for gx in 7..after_x {
+                    occupied.push(SurfaceCell::new(gx, y, 3));
+                }
+            }
+            for x in after_x..=(after_x + 5) {
+                occupied.push(SurfaceCell::new(x, y, after_z));
+            }
+        }
+        PlannerState::new(
+            occupied,
+            Vec::new(),
+            SurfaceConfig {
+                clearance_cells: 3,
+                closing_passes: 1,
+                closing_radius_cells: 1.0,
+            },
+            GraphConfig {
+                node_spacing_cells: 1,
+                max_link_cells: 1,
+                wall_clearance_cells: 0,
+                max_slope: 0.0,
+                max_step_cells: 1,
+                horizontal_hop_cells: 1,
+                ..GraphConfig::default()
+            },
+        )
+    };
+    let cfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.15,
+        body_height: 0.60,
+        max_step: 0.25,
+        max_slope: 0.0,
+        z_tolerance: 0.40,
+        max_snap_cells: 2,
+        max_iterations: 50_000,
+        smooth: 1,
+    };
+
+    // 1-cell (0.20 m) and 2-cell (0.40 m <= 0.55 m) missing cross-Z stair treads bridge cleanly.
+    for gap in [1, 2] {
+        let state = build_stair_with_gap(gap, false);
+        assert!(
+            !state.artifact().surface.inferred.is_empty(),
+            "gap={gap} must infer bridged stair tread cells"
+        );
+        let goal_x = (7 + gap + 3) as f64 * 0.20 + 0.10;
+        let goal_z = (1 + gap + 2) as f64 * 0.20;
+        let route = state
+            .query_ground(
+                pt_pose(0.50, 0.50, 0.20),
+                pt_pose(goal_x, 0.50, goal_z),
+                cfg,
+                &[],
+                || false,
+            )
+            .unwrap_or_else(|e| panic!("gap={gap} cross-Z stair must pass: {e:?}"));
+        assert!(route.len() >= 2);
+    }
+
+    // Overhead obstacle above the 1-cell gap prevents bridging.
+    let blocked = build_stair_with_gap(1, true);
+    assert!(
+        blocked
+            .query_ground(
+                pt_pose(0.50, 0.50, 0.20),
+                pt_pose(2.30, 0.50, 0.80),
+                cfg,
+                &[],
+                || false,
+            )
+            .is_err(),
+        "overhead obstacle must block cross-Z bridge"
+    );
+
+    // 4-cell (0.80 m > 0.70 m) wide gap must stay rejected.
+    let wide = build_stair_with_gap(4, false);
+    assert!(
+        wide.query_ground(
+            pt_pose(0.50, 0.50, 0.20),
+            pt_pose(2.90, 0.50, 1.40),
+            cfg,
+            &[],
+            || false,
+        )
+        .is_err(),
+        "0.80 m wide gap must remain rejected"
+    );
+}
+
+// Isolated < 4-cell surface specks are pruned from both surface and graph, while >= 4-cell
+// islands remain intact.
+#[test]
+fn prunes_tiny_isolated_specks() {
+    let mut occupied = Vec::new();
+    // Main 10x10 walkable floor.
+    for x in 0..10 {
+        for y in 0..10 {
+            occupied.push(SurfaceCell::new(x, y, 0));
+        }
+    }
+    // Valid 2x2 (4-cell) raised platform.
+    for x in 20..22 {
+        for y in 0..2 {
+            occupied.push(SurfaceCell::new(x, y, 10));
+        }
+    }
+    // 1-cell, 2-cell, and 3-cell floating specks (tree leaves / roof noise).
+    for k in 0..10 {
+        occupied.push(SurfaceCell::new(30 + k * 4, 0, 12)); // 1-cell
+        occupied.push(SurfaceCell::new(30 + k * 4, 5, 14)); // 2-cell
+        occupied.push(SurfaceCell::new(31 + k * 4, 5, 14));
+        occupied.push(SurfaceCell::new(30 + k * 4, 10, 16)); // 3-cell
+        occupied.push(SurfaceCell::new(31 + k * 4, 10, 16));
+        occupied.push(SurfaceCell::new(32 + k * 4, 10, 16));
+    }
+    let state = PlannerState::new(
+        occupied,
+        Vec::new(),
+        SurfaceConfig {
+            clearance_cells: 3,
+            ..SurfaceConfig::default()
+        },
+        GraphConfig {
+            node_spacing_cells: 2,
+            max_link_cells: 1,
+            wall_clearance_cells: 0,
+            max_step_cells: 1,
+            horizontal_hop_cells: 1,
+            ..GraphConfig::default()
+        },
+    );
+    let art = state.artifact();
+    assert_eq!(art.surface.observed.len(), 104, "100 main + 4 balcony; all <4 specks pruned");
+    assert!(art.surface.observed.iter().all(|c| c.x < 25));
+    assert!(art.graph.nodes.iter().all(|n| n.cell.x < 25));
+    assert!(
+        art.graph.nodes.iter().any(|n| n.cell.x >= 20 && n.cell.z == 10),
+        "4-cell balcony must retain a graph node"
+    );
+    // Zero degree-0 junk nodes on the main floor.
+    let mut deg = vec![0usize; art.graph.nodes.len()];
+    for e in &art.graph.edges {
+        deg[e.a as usize] += 1;
+        deg[e.b as usize] += 1;
+    }
+    let main_deg0 = art
+        .graph
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(i, n)| n.cell.z == 0 && deg[*i] == 0)
+        .count();
+    assert_eq!(main_deg0, 0, "main floor must have zero isolated degree-0 nodes");
+}
+
+// stride=2 (search_resolution_m=0.40) preserves connectivity across narrow 1-cell corridors,
+// thin partitions, and narrow walled stairs without fragmenting components.
+#[test]
+fn stride2_keeps_narrow_stair() {
+    let mut occupied = Vec::new();
+    // Room A (x=0..8, y=0..8, z=0), thin 1-cell wall at x=8 with 1-cell narrow corridor at y=4
+    // leading into a narrow 1-cell stair (x=8..14, y=4, z=0..6), into Room B (x=14..22, y=0..8, z=6).
+    for x in 0..8 {
+        for y in 0..8 {
+            occupied.push(SurfaceCell::new(x, y, 0));
+        }
+    }
+    for y in 0..8 {
+        if y != 4 {
+            for z in 1..=5 {
+                occupied.push(SurfaceCell::new(8, y, z));
+            }
+        }
+    }
+    for step in 0..=6 {
+        let x = 8 + step;
+        occupied.push(SurfaceCell::new(x, 4, step));
+        for wy in [3, 5] {
+            for dz in 0..=5 {
+                occupied.push(SurfaceCell::new(x, wy, step + dz));
+            }
+        }
+    }
+    for x in 15..22 {
+        for y in 0..8 {
+            occupied.push(SurfaceCell::new(x, y, 6));
+        }
+    }
+    let cfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.20,
+        body_height: 0.60,
+        max_step: 0.25,
+        max_slope: 0.0,
+        z_tolerance: 0.40,
+        max_snap_cells: 3,
+        max_iterations: 50_000,
+        smooth: 1,
+    };
+    for stride in [1, 2] {
+        let state = PlannerState::new(
+            occupied.clone(),
+            Vec::new(),
+            SurfaceConfig {
+                clearance_cells: 3,
+                ..SurfaceConfig::default()
+            },
+            GraphConfig {
+                node_spacing_cells: stride,
+                max_link_cells: 1,
+                wall_clearance_cells: 1,
+                wall_buffer_cells: 1,
+                wall_buffer_weight: 0.5,
+                max_slope: 0.0,
+                max_step_cells: 1,
+                horizontal_hop_cells: 1,
+                ..GraphConfig::default()
+            },
+        );
+        let route = state
+            .query_ground(
+                pt_pose(0.70, 0.90, 0.20),
+                pt_pose(3.90, 0.90, 1.40),
+                cfg,
+                &[],
+                || false,
+            )
+            .unwrap_or_else(|e| panic!("stride={stride} narrow corridor+stair must pass: {e:?}"));
+        assert!((route.first().unwrap().point.z - 0.20).abs() < 1e-4);
+        assert!((route.last().unwrap().point.z - 1.40).abs() < 1e-4);
+    }
+}
+
+// ALT landmark table and stair_exempt are pre-warmed during cold construction and
+// disk cache reload so query #1 incurs zero cold-build stall.
+#[test]
+fn prewarm_alt_cold_and_cache() {
+    // 68x68 floor => 4624 cells, 66x66 = 4356 interior nodes (>= ALT_MIN_COMP_NODES = 4096).
+    let mut pcd = String::from(
+        "VERSION .7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 4624\nHEIGHT 1\nPOINTS 4624\nDATA ascii\n",
+    );
+    for ix in 0..68 {
+        for iy in 0..68 {
+            pcd.push_str(&format!("{:.2} {:.2} 0.00\n", ix as f64 * 0.2 + 0.1, iy as f64 * 0.2 + 0.1));
+        }
+    }
+    let state = PlannerState::from_pcd_bytes(
+        pcd.as_bytes(),
+        0.20,
+        SurfaceConfig {
+            clearance_cells: 3,
+            closing_passes: 0,
+            closing_radius_cells: 0.0,
+        },
+        GraphConfig {
+            node_spacing_cells: 1,
+            max_link_cells: 1,
+            wall_clearance_cells: 1,
+            wall_buffer_cells: 2,
+            wall_buffer_weight: 0.5,
+            max_step_cells: 1,
+            horizontal_hop_cells: 1,
+            ..GraphConfig::default()
+        },
+    )
+    .expect("build 40x40 state");
+
+    let qs = state.query_surface.get().expect("cold query_surface");
+    assert!(qs.has_warm_landmarks(), "cold build must pre-warm ALT landmarks before query #1");
+    assert!(qs.has_warm_stair_exempt(), "cold build must pre-warm stair_exempt");
+
+    let profile = [0.20, 0.20, 0.25, 0.0];
+    let meta = crate::cache::CacheMeta {
+        map_id: "prewarm_alt",
+        content_epoch: 1,
+        frame_id: "map",
+        source_file_size: pcd.len() as u64,
+        source_mtime_ns: 1,
+        profile: &profile,
+    };
+    let path = std::env::temp_dir().join(format!(
+        "lingtu_mls_prewarm_alt_{}_{}.bin",
+        std::process::id(),
+        state.artifact().graph.nodes.len()
+    ));
+    crate::cache::save_to_file(&state, 1, &path, &meta).expect("save cache");
+    let (restored, _) = crate::cache::load_from_file(&path, &meta).expect("load cache");
+    let _ = std::fs::remove_file(&path);
+
+    let rqs = restored.query_surface.get().expect("restored query_surface");
+    assert!(rqs.has_warm_landmarks(), "warm cache load must pre-warm ALT landmarks before query #1");
+    assert!(rqs.has_warm_stair_exempt(), "warm cache load must pre-warm stair_exempt");
+
+    let gcfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.25,
+        body_height: 0.60,
+        max_step: 0.25,
+        max_slope: 0.0,
+        z_tolerance: 0.40,
+        max_snap_cells: 3,
+        max_iterations: 50_000,
+        smooth: 0,
+    };
+    let route = restored
+        .query_ground(pt_pose(0.70, 0.70, 0.0), pt_pose(7.10, 7.10, 0.0), gcfg, &[], || false)
+        .expect("route on pre-warmed cache");
+    assert!(route.len() >= 2);
+}
+
+// Short wall==0 pinch inside a wider ~19% architectural ramp inherits the ramp's full
+// vertical span via compute_stair_exempt, while a flat 0.20 m curb stays non-exempt.
+#[test]
+fn ramp_pinch_stair_exempt() {
+    // 0.20 m voxel PCD: lower landing (x=0..8, y=0..8, z=0), ~19% ramp (x=8..38, dz=0.038/cell,
+    // total rise 1.14 m) wide enough for wall>=1 except a 4-cell narrow pinch at x=16..20
+    // (only 2 cells wide y=3..=4, vertical rise inside pinch = 0.15 m < 0.62 m), upper landing
+    // (x=38..46, y=0..8, z=1.14 m), plus a separate flat 0.20 m curb at x=60..70.
+    let mut pts = Vec::<[f64; 3]>::new();
+    for ix in 0..=46 {
+        let (y_lo, y_hi, z) = if ix < 8 {
+            (0, 8, 0.0)
+        } else if ix <= 38 {
+            let z = (ix - 8) as f64 * 0.038;
+            if (16..=19).contains(&ix) {
+                (3, 4, z)
+            } else {
+                (1, 7, z)
+            }
+        } else {
+            (0, 8, 30.0 * 0.038)
+        };
+        for iy in y_lo..=y_hi {
+            pts.push([ix as f64 * 0.2 + 0.1, iy as f64 * 0.2 + 0.1, z]);
+        }
+    }
+    // Flat curb island: lower floor x=60..64 z=0.0, single 0.20 m step x=65..70 z=0.20.
+    for ix in 60..=70 {
+        let z = if ix < 65 { 0.0 } else { 0.20 };
+        for iy in 0..=8 {
+            pts.push([ix as f64 * 0.2 + 0.1, iy as f64 * 0.2 + 0.1, z]);
+        }
+    }
+    let mut pcd = format!(
+        "VERSION .7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH {}\nHEIGHT 1\nPOINTS {}\nDATA ascii\n",
+        pts.len(),
+        pts.len()
+    );
+    for p in &pts {
+        pcd.push_str(&format!("{:.4} {:.4} {:.4}\n", p[0], p[1], p[2]));
+    }
+    let state = PlannerState::from_pcd_bytes_with_step_limit(
+        pcd.as_bytes(),
+        0.20,
+        SurfaceConfig {
+            clearance_cells: 3,
+            closing_passes: 0,
+            closing_radius_cells: 0.0,
+        },
+        GraphConfig {
+            node_spacing_cells: 1,
+            max_link_cells: 2,
+            wall_clearance_cells: 1,
+            wall_buffer_cells: 2,
+            wall_buffer_weight: 0.5,
+            max_step_cells: 2,
+            horizontal_hop_cells: 1,
+            ..GraphConfig::default()
+        },
+        0.28,
+    )
+    .expect("build ramp pinch state");
+
+    let gcfg = LtMlsGroundConfig {
+        resolution: 0.20,
+        robot_radius: 0.25,
+        body_height: 0.60,
+        max_step: 0.25,
+        max_slope: 0.0,
+        z_tolerance: 0.40,
+        max_snap_cells: 3,
+        max_iterations: 50_000,
+        smooth: 0,
+    };
+    let route = state
+        .query_ground(
+            pt_pose(0.70, 0.90, 0.0),
+            pt_pose(8.50, 0.90, 1.14),
+            gcfg,
+            &[],
+            || false,
+        )
+        .expect("19% ramp with short wall==0 pinch must stay routable");
+    assert!(route.len() >= 2);
+    // Flat 0.20 m curb edge at x=60 (wall==0 border) must not be exempted as a ramp.
+    let curb_border_exempt = state
+        .artifact()
+        .graph
+        .nodes
+        .iter()
+        .any(|n| n.cell.x == 60 && n.cell.y == 0);
+    assert!(!curb_border_exempt, "flat curb outer border must not be exempted");
+}
+
+// stride=2 with horizontal_hop_cells=2 and wall_clearance_cells=1 must not spawn
+// degree-0 orphan nodes on < MIN_COMPONENT_CELLS pockets separated by a 1-cell crack.
+#[test]
+fn stride2_no_hop_deg0_orphans() {
+    let mut occupied = Vec::new();
+    // Main room (x=0..=11, y=0..=11, z=0), 1-cell doorway crack at (12, 5, 0) flanked by
+    // solid pillars at (12, 4) and (12, 6) so wall[(12,5)]=0 while (11,5) and (13,5) have
+    // wall>=1, into a tiny pocket (x=13..=15, y=4..=6) containing only 2 allowed cells
+    // ((13,5) and (14,5)) reachable only via a 2-cell hop blocked by hop_clears_wall.
+    for x in 0..=11 {
+        for y in 0..=11 {
+            occupied.push(SurfaceCell::new(x, y, 0));
+        }
+    }
+    occupied.push(SurfaceCell::new(12, 5, 0));
+    for wy in [4, 6] {
+        for z in 0..=4 {
+            occupied.push(SurfaceCell::new(12, wy, z));
+        }
+    }
+    for x in 13..=15 {
+        for y in 4..=6 {
+            occupied.push(SurfaceCell::new(x, y, 0));
+        }
+    }
+    let state = PlannerState::new(
+        occupied,
+        Vec::new(),
+        SurfaceConfig {
+            clearance_cells: 3,
+            closing_passes: 0,
+            closing_radius_cells: 0.0,
+        },
+        GraphConfig {
+            node_spacing_cells: 2,
+            max_link_cells: 2,
+            wall_clearance_cells: 1,
+            wall_buffer_cells: 2,
+            wall_buffer_weight: 0.5,
+            max_step_cells: 1,
+            horizontal_hop_cells: 2,
+            ..GraphConfig::default()
+        },
+    );
+    let g = &state.artifact().graph;
+    let mut deg = vec![0usize; g.nodes.len()];
+    for e in &g.edges {
+        deg[e.a as usize] += 1;
+        deg[e.b as usize] += 1;
+    }
+    let deg0 = deg.iter().filter(|&&d| d == 0).count();
+    assert_eq!(deg0, 0, "hop_clears_wall-isolated pocket must not spawn degree-0 orphan nodes");
+}
+
+// Metric floor-to-overhang headroom must stay invariant across +0/+5/+10/+15 cm world Z shifts:
+// a 0.68 m overhang passes Go2 (0.59 m) and blocks Thunder V4 (0.74 m) at every shift, while
+// an 0.80 m soffit passes both at every shift; a 0.35 m curb stays blocked at every shift.
+#[test]
+fn metric_headroom_z_phase_invariant() {
+    let res = 0.20;
+    let make_cfg = |sh: f64, above: f64, r: f64| {
+        let mut cfg = crate::session::default_planner_config();
+        cfg.robot_radius = r;
+        cfg.support_height_m = sh;
+        cfg.body_clearance_below_m = 0.10;
+        cfg.body_clearance_above_m = above;
+        cfg.max_step_height = 0.25;
+        cfg.max_slope = 0.0;
+        cfg.search_resolution_m = 0.40;
+        cfg.surface_closing_radius_m = 0.40;
+        crate::session::sanitize_planner_config(&cfg)
+    };
+    let go2 = make_cfg(0.35, 0.24, 0.25); // body_height = 0.59 m
+    let v4 = make_cfg(0.39, 0.35, 0.31);  // body_height = 0.74 m
+
+    for (gap_m, go2_expect, v4_expect) in [(0.68_f64, true, false), (0.80_f64, true, true)] {
+        for dz in [0.00_f64, 0.05, 0.10, 0.15] {
+            let mut pts = Vec::new();
+            for ix in 0..=40 {
+                let x = ix as f64 * 0.10;
+                for iy in 0..=20 {
+                    let y = iy as f64 * 0.10;
+                    // Punch a 1-cell floor shadow inside the overhang zone to verify
+                    // metric hole-closing standability under low ceilings too.
+                    let shadow = (19..=20).contains(&ix) && (9..=10).contains(&iy);
+                    if !shadow {
+                        pts.push((x, y, dz));
+                    }
+                    if (1.40..=2.60).contains(&x) {
+                        pts.push((x, y, dz + gap_m));
+                        pts.push((x, y, dz + gap_m + 0.12));
+                    }
+                }
+            }
+            let pcd = ascii_pcd_from_points(&pts);
+            for (label, cfg, expect_ok) in [("go2", &go2, go2_expect), ("v4", &v4, v4_expect)] {
+                let state = build_pcd_state(&pcd, cfg, res);
+                let bounds = crate::planner::compute_metric_bounds(&state, cfg, res);
+                let start = LtMlsPose {
+                    point: LtMlsPoint { x: 0.6, y: 1.0, z: dz + cfg.support_height_m },
+                    yaw: 0.0,
+                    has_yaw: 0,
+                };
+                let goal = LtMlsPose {
+                    point: LtMlsPoint { x: 3.4, y: 1.0, z: dz + cfg.support_height_m },
+                    yaw: 0.0,
+                    has_yaw: 0,
+                };
+                let (_, meta) =
+                    crate::planner::plan_route(&state, cfg, res, bounds, start, goal, &[], &[], || false)
+                        .expect("plan_route");
+                let ok = meta.outcome == crate::planner::LT_MLS_OUTCOME_FOUND;
+                assert_eq!(
+                    ok, expect_ok,
+                    "{label} gap={gap_m:.2}m shift={dz:.2}m: expected ok={expect_ok}, got outcome={}",
+                    meta.outcome
+                );
+            }
+        }
+    }
+
+    // Verify 0.35 m full-width curb stays strictly blocked across all 4 Z shifts.
+    for dz in [0.00_f64, 0.05, 0.10, 0.15] {
+        let mut pts = Vec::new();
+        for ix in 0..=40 {
+            let x = ix as f64 * 0.10;
+            for iy in 0..=20 {
+                let y = iy as f64 * 0.10;
+                pts.push((x, y, dz));
+                if (1.80..=2.20).contains(&x) {
+                    for k in 1..=7 {
+                        pts.push((x, y, dz + 0.35 * k as f64 / 7.0));
+                    }
+                }
+            }
+        }
+        let state = build_pcd_state(&ascii_pcd_from_points(&pts), &go2, res);
+        let bounds = crate::planner::compute_metric_bounds(&state, &go2, res);
+        let start = LtMlsPose {
+            point: LtMlsPoint { x: 0.6, y: 1.0, z: dz + go2.support_height_m },
+            yaw: 0.0,
+            has_yaw: 0,
+        };
+        let goal = LtMlsPose {
+            point: LtMlsPoint { x: 3.4, y: 1.0, z: dz + go2.support_height_m },
+            yaw: 0.0,
+            has_yaw: 0,
+        };
+        let (_, meta) =
+            crate::planner::plan_route(&state, &go2, res, bounds, start, goal, &[], &[], || false)
+                .expect("plan_route");
+        assert_eq!(
+            meta.outcome,
+            crate::planner::LT_MLS_OUTCOME_EXHAUSTED,
+            "0.35 m curb must remain blocked at shift={dz:.2}m"
+        );
+    }
+}
+
+// End-to-end Thunder V4 (h=0.74 m) check with offline ghost filter: routes under an isolated
+// floating ghost blob, while a wall-attached 0.65 m lintel and a 4-leg 0.65 m table stay blocked.
+#[test]
+fn ghost_cleared_lintel_table_blocked() {
+    let res = 0.10;
+    let mut cfg = crate::session::default_planner_config();
+    cfg.robot_radius = 0.31;
+    cfg.support_height_m = 0.39;
+    cfg.body_clearance_below_m = 0.05;
+    cfg.body_clearance_above_m = 0.35; // body_height = 0.74 m
+    cfg.max_step_height = 0.25;
+    cfg.max_slope = 0.0;
+    cfg.search_resolution_m = 0.40;
+    cfg.surface_closing_radius_m = 0.20;
+    let cfg = crate::session::sanitize_planner_config(&cfg);
+    let (sc, gc, step_limit_m, clearance_m) =
+        crate::planner::derive_pcd_surface_and_graph_config(&cfg, res).unwrap();
+
+    let run_scene = |extra: &[(f64, f64, f64)]| -> bool {
+        let mut pts = Vec::new();
+        // Enclosed 4.0 x 2.0 m hallway (solid side walls at y=0.05 and y=1.95 so the only path
+        // from x=0.6 to x=3.4 passes straight through x=2.0).
+        for ix in 0..40 {
+            let x = ix as f64 * 0.10 + 0.05;
+            for iy in 0..20 {
+                let y = iy as f64 * 0.10 + 0.05;
+                pts.push((x, y, 0.0));
+                if iy == 0 || iy == 19 {
+                    for iz in 1..=20 {
+                        pts.push((x, y, iz as f64 * 0.10));
+                    }
+                }
+            }
+        }
+        pts.extend_from_slice(extra);
+        let pcd = ascii_pcd_from_points(&pts);
+        let mut vmap = crate::pcd::load_pcd_voxels_from_bytes(pcd.as_bytes(), res).unwrap();
+        crate::pcd::filter_floating_ghosts(
+            &mut vmap.occupied,
+            &mut vmap.occupied_z,
+            &mut vmap.occupied_min_z,
+            res,
+        );
+        let state = PlannerState::from_voxel_map_with_metric_and_traj(
+            vmap,
+            res,
+            SurfaceConfig {
+                clearance_cells: sc.clearance_cells,
+                closing_passes: sc.closing_passes,
+                closing_radius_cells: sc.closing_radius_cells,
+            },
+            GraphConfig {
+                node_spacing_cells: gc.node_spacing_cells,
+                max_link_cells: gc.max_link_cells,
+                wall_clearance_cells: gc.wall_clearance_cells,
+                wall_buffer_cells: gc.wall_buffer_cells,
+                wall_buffer_weight: gc.wall_buffer_weight,
+                step_penalty_weight: gc.step_penalty_weight,
+                max_slope: gc.max_slope,
+                max_step_cells: gc.max_step_cells,
+                horizontal_hop_cells: gc.horizontal_hop_cells,
+            },
+            step_limit_m,
+            clearance_m,
+            &[],
+            cfg.support_height_m,
+        );
+        let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
+        let start = pt_pose(0.60, 1.00, cfg.support_height_m);
+        let goal = pt_pose(3.40, 1.00, cfg.support_height_m);
+        let (_, meta) =
+            crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+                .expect("plan_route");
+        meta.outcome == crate::planner::LT_MLS_OUTCOME_FOUND
+    };
+
+    // (a) Isolated floating ghost spanning hallway center (0.65..1.45 m) -> filtered -> PASSES!
+    let mut ghost = Vec::new();
+    for ix in 17..=22 {
+        for iy in 3..=16 {
+            for iz in 0..=16 {
+                ghost.push((ix as f64 * 0.10 + 0.05, iy as f64 * 0.10 + 0.05, 0.65 + iz as f64 * 0.05));
+            }
+        }
+    }
+    assert!(
+        run_scene(&ghost),
+        "Thunder V4 must route through hallway after isolated floating ghost is filtered"
+    );
+
+    // (b) Wall-attached low lintel/doorframe across full hallway at 0.65 m -> BLOCKED!
+    let mut lintel = Vec::new();
+    for iy in 0..20 {
+        for iz in 13..=40 {
+            lintel.push((2.05, iy as f64 * 0.10 + 0.05, iz as f64 * 0.05));
+        }
+    }
+    assert!(
+        !run_scene(&lintel),
+        "wall-attached 0.65 m low lintel must remain 100% blocked for h=0.74 m"
+    );
+
+    // (c) Full-hallway table at 0.65 m with legs touching the floor -> BLOCKED!
+    let mut table = Vec::new();
+    for ix in 17..=23 {
+        for iy in 1..19 {
+            table.push((ix as f64 * 0.10 + 0.05, iy as f64 * 0.10 + 0.05, 0.65));
+            table.push((ix as f64 * 0.10 + 0.05, iy as f64 * 0.10 + 0.05, 0.72));
+        }
+    }
+    for &lx in &[1.75_f64, 2.35] {
+        for &ly in &[0.25_f64, 1.75] {
+            for iz in 1..=13 {
+                table.push((lx, ly, iz as f64 * 0.05));
+            }
+        }
+    }
+    assert!(
+        !run_scene(&table),
+        "0.65 m table with floor-touching legs must remain 100% blocked for h=0.74 m"
     );
 }

@@ -2,8 +2,384 @@
 //! handling, and asynchronous planner reply draining for `NavdRuntime`.
 
 use super::*;
+use lingtu_nav_rt::waypoints::{ChunkStep, MissionAction};
+
+// Require continuous grid blockage before aborting an active segment/grid goal
+// (matches DimOS `blocked_timeout_s = 2.0`), preventing single-tick flicker aborts.
+const GRID_GOAL_BLOCKED_TIMEOUT_S: f64 = 2.0;
+
+pub(super) fn snapped_acceptance_radius(
+    requested_radius_m: f64,
+    requested_xyz: [f64; 3],
+    snapped_xyz: [f64; 3],
+) -> f64 {
+    let snap_xy = (snapped_xyz[0] - requested_xyz[0]).hypot(snapped_xyz[1] - requested_xyz[1]);
+    let floor_rad = 0.05_f64.min(requested_radius_m);
+    (requested_radius_m - snap_xy).max(floor_rad)
+}
+
+pub(super) fn apply_chain_milestones(goal: &mut ActiveGoal, milestones: Vec<ViaMilestone>) {
+    if let Some(term) = milestones.last() {
+        goal.goal_xyz = term.snapped_xyz;
+        goal.requested_goal_xyz = term.step.xyz;
+        goal.goal_yaw = term.step.yaw.unwrap_or(0.0);
+        goal.align_terminal_yaw = term.step.yaw.is_some();
+        goal.acceptance_radius_m =
+            snapped_acceptance_radius(term.step.acceptance_radius_m, term.step.xyz, term.snapped_xyz);
+        goal.requested_acceptance_radius_m = term.step.acceptance_radius_m;
+    }
+    if let Some(first) = milestones.first() {
+        goal.max_speed_mps = first.step.max_speed_mps;
+    }
+    goal.chunk_steps = milestones.iter().map(|m| m.step.clone()).collect();
+    goal.via_milestones = milestones;
+}
+
+pub(super) struct PlannedRoute {
+    pub(super) pts: Vec<[f64; 3]>,
+    pub(super) milestones: Vec<ViaMilestone>,
+    pub(super) skipped: Vec<ChunkStep>,
+    pub(super) active_reason: &'static str,
+    pub(super) replan_reason: &'static str,
+    pub(super) supersede_reason: &'static str,
+    pub(super) is_chain: bool,
+}
+
+pub(super) enum StaticPlanTarget {
+    Goal {
+        goal_xyz: [f64; 3],
+        goal_yaw: f64,
+        radius_m: f64,
+    },
+    WaypointChain {
+        chunk: Vec<ChunkStep>,
+        failure_policy: i32,
+        radius_m: f64,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn make_active_goal(
+    task_id: String,
+    request_id: String,
+    goal_epoch: u64,
+    plan_job_id: u64,
+    goal_xyz: [f64; 3],
+    requested_goal_xyz: [f64; 3],
+    goal_yaw: f64,
+    align_terminal_yaw: bool,
+    acceptance_radius_m: f64,
+    max_speed_mps: Option<f64>,
+    planning: bool,
+    cancel_flag: Arc<AtomicBool>,
+) -> ActiveGoal {
+    ActiveGoal {
+        task_id,
+        request_id,
+        goal_epoch,
+        plan_job_id,
+        goal_xyz,
+        requested_goal_xyz,
+        goal_yaw,
+        align_terminal_yaw,
+        acceptance_radius_m,
+        requested_acceptance_radius_m: acceptance_radius_m,
+        max_speed_mps,
+        paused: false,
+        planning,
+        replan_in_flight: false,
+        semantic_replan_in_flight: false,
+        spline_dirty: true,
+        from_inspection: false,
+        from_waypoints: false,
+        chunk_steps: Vec::new(),
+        via_milestones: Vec::new(),
+        via_cursor_idx: 0,
+        execution_map: None,
+        segment: None,
+        grid_blocked_since_s: None,
+        reference_path: Vec::new(),
+        reference_path_flat: Vec::new(),
+        cancel_flag,
+    }
+}
+
+fn apply_route_to_goal(goal: &mut ActiveGoal, route: PlannedRoute) -> Vec<[f64; 3]> {
+    if route.is_chain {
+        apply_chain_milestones(goal, route.milestones);
+    } else if let Some(&last) = route.pts.last() {
+        goal.acceptance_radius_m = snapped_acceptance_radius(
+            goal.requested_acceptance_radius_m,
+            goal.requested_goal_xyz,
+            last,
+        );
+        goal.goal_xyz = last;
+    }
+    goal.set_reference_path(route.pts.clone());
+    route.pts
+}
 
 impl NavdRuntime {
+    pub(super) fn can_continue_motion(&self, continue_motion: bool) -> bool {
+        continue_motion
+            && self
+                .active_goal
+                .as_ref()
+                .is_some_and(|g| !g.paused && g.segment.is_none())
+            && !self.nav_fsm.recovering()
+            && self.route.has_path()
+    }
+
+    pub(super) fn set_executing_states(&mut self) {
+        self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
+        self.planning_state = enums::NavigationPlanningState::READY;
+        self.execution_state = enums::NavigationExecutionState::FOLLOWING;
+        self.recovery_state = enums::NavigationRecoveryState::IDLE;
+        self.failure_code.clear();
+    }
+
+    pub(super) fn record_waypoint_inline_skips(
+        &mut self,
+        skipped: &[ChunkStep],
+        next: Option<&ChunkStep>,
+    ) {
+        if skipped.is_empty() {
+            return;
+        }
+        if let Some(m) = self.waypoint_mission.as_mut() {
+            m.record_inline_skips(skipped, next);
+        }
+        self.waypoint_status_dirty = true;
+    }
+
+    pub(super) fn commit_global_path(
+        &mut self,
+        pts: Vec<[f64; 3]>,
+        path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+    ) {
+        self.last_plan_accepted = true;
+        self.mppi_local.on_new_path();
+        self.last_global_path_points = pts.len();
+        self.last_global_path = pts.clone();
+        let _ = path_pub.publish(&build_path_msg(&pts, &self.map_frame));
+        self.last_global_path_published = true;
+        self.route.set_path(pts);
+    }
+
+    pub(super) fn preempt_active_goal(
+        &mut self,
+        seg_reason: &str,
+        goal_reason: &str,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
+    ) {
+        if let Some(prev) = self.active_goal.take() {
+            prev.cancel_flag.store(true, Ordering::SeqCst);
+            if prev.from_inspection {
+                self.inspection_goal_dispatched = false;
+            }
+            let reason = if prev.segment.is_some() {
+                seg_reason
+            } else {
+                goal_reason
+            };
+            self.emit_goal_terminal(
+                &prev,
+                enums::NavigationGoalState::CANCELLED,
+                SEGMENT_STATE_CANCELLED,
+                reason,
+                goal_pub,
+                seg_status_pub,
+            );
+        }
+    }
+
+    pub(super) fn install_planning_goal(&mut self, new_goal: ActiveGoal, keep_running: bool) {
+        if keep_running {
+            self.pending_goal = Some(new_goal);
+        } else {
+            self.active_goal = Some(new_goal);
+            self.lifecycle_state = enums::NavigationLifecycle::PLANNING;
+            self.planning_state = enums::NavigationPlanningState::PLANNING;
+            self.execution_state = enums::NavigationExecutionState::IDLE;
+            self.failure_code.clear();
+        }
+    }
+
+    pub(super) fn submit_static_plan_job(
+        &mut self,
+        task_id: String,
+        request_id: String,
+        start: ([f64; 3], f64),
+        target: StaticPlanTarget,
+        use_fsm_overlay: bool,
+        mono_s: f64,
+    ) -> Result<(u64, Arc<AtomicBool>), String> {
+        self.submit_live_map_clear(mono_s, true);
+        let temporary_overlay = if use_fsm_overlay {
+            self.prune_cleared_fsm_blockages(mono_s, None, true);
+            fsm_overlay_to_mls(
+                &self
+                    .nav_fsm
+                    .build_overlay(self.counters.ticks, self.scene.generation()),
+            )
+        } else {
+            TemporaryOverlay::default()
+        };
+        self.plan_job_seq += 1;
+        let plan_job_id = self.plan_job_seq;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let map_path = PathBuf::from(&self.map_path);
+        let identity = self.map_identity();
+        let start_pose = mls_pose(start.0, start.1);
+        let no_go = self.geofence.mls_no_go_regions();
+        let live_obstacles = self.live_obstacle_columns_for_plan();
+        let terrain_semantics = self.current_terrain_for_plan();
+        let job = match target {
+            StaticPlanTarget::Goal {
+                goal_xyz,
+                goal_yaw,
+                radius_m,
+            } => PlanWorkerJob::PlanGoal {
+                goal_epoch: plan_job_id,
+                task_id,
+                request_id,
+                map_path,
+                identity,
+                start: start_pose,
+                goal: mls_pose(goal_xyz, goal_yaw),
+                options: self.octo_options_for_radius(radius_m),
+                no_go,
+                temporary_overlay,
+                live_obstacles,
+                terrain_semantics,
+                cancel: Arc::clone(&cancel_flag),
+            },
+            StaticPlanTarget::WaypointChain {
+                chunk,
+                failure_policy,
+                radius_m,
+            } => PlanWorkerJob::PlanWaypointChain {
+                goal_epoch: plan_job_id,
+                task_id,
+                request_id,
+                map_path,
+                identity,
+                start: start_pose,
+                chunk,
+                failure_policy,
+                base_options: self.octo_options_for_radius(radius_m),
+                no_go,
+                temporary_overlay,
+                live_obstacles,
+                terrain_semantics,
+                cancel: Arc::clone(&cancel_flag),
+            },
+        };
+        self.planner.submit(job)?;
+        self.counters.plans_started += 1;
+        Ok((plan_job_id, cancel_flag))
+    }
+
+    pub(super) fn plan_mapless_detour_leg(
+        &mut self,
+        start: [f64; 3],
+        yaw: f64,
+        goal: [f64; 3],
+        horizon_m: f64,
+        max_expansions: i32,
+        budget_s: f64,
+    ) -> Option<Vec<[f64; 3]>> {
+        let straight = sample_straight_line(start, goal, 0.35);
+        let dist_xy = (goal[0] - start[0]).hypot(goal[1] - start[1]);
+        let (detour_target, tail_idx) = if dist_xy <= horizon_m {
+            (goal, None)
+        } else {
+            let idx = straight
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let da = ((a[0] - start[0]).hypot(a[1] - start[1]) - horizon_m).abs();
+                    let db = ((b[0] - start[0]).hypot(b[1] - start[1]) - horizon_m).abs();
+                    da.total_cmp(&db)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(straight.len() - 1);
+            (straight[idx], Some(idx + 1))
+        };
+        self.scene
+            .plan_local_detour_with_budget(
+                start,
+                yaw,
+                detour_target,
+                &self.geofence,
+                max_expansions,
+                budget_s,
+            )
+            .map(|mut detour| {
+                if let Some(idx) = tail_idx {
+                    if idx < straight.len() {
+                        detour.extend_from_slice(&straight[idx..]);
+                    }
+                }
+                detour
+            })
+    }
+
+    fn reject_new_goal(
+        &mut self,
+        task_id: &str,
+        request_id: &str,
+        reason: String,
+        count_plan_fail: bool,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+    ) -> Result<(), String> {
+        if count_plan_fail {
+            self.counters.plans_failed += 1;
+        }
+        self.goal_epoch_seq += 1;
+        let goal_epoch = self.goal_epoch_seq;
+        self.emit_goal_status(
+            goal_pub,
+            task_id,
+            request_id,
+            goal_epoch,
+            enums::NavigationGoalState::FAILED,
+            &reason,
+        );
+        Err(reason)
+    }
+
+    pub(super) fn check_autonomy_admission(
+        &self,
+        mono_s: f64,
+        require_gate: bool,
+        require_driver: bool,
+    ) -> Result<(), String> {
+        if self.estop {
+            return Err("estop_active".to_owned());
+        }
+        if self.geofence.corrupt_on_load() {
+            return Err("geofence_corrupt".to_owned());
+        }
+        if self.control_mode != enums::NavigationControlMode::AUTONOMY {
+            return Err(format!(
+                "control_mode_not_autonomy:{}",
+                control_mode_name(self.control_mode)
+            ));
+        }
+        if require_gate {
+            let (gate_ready, gate_reason, _) = self.evaluate_gate(mono_s);
+            if !gate_ready {
+                return Err(gate_reason.to_owned());
+            }
+        }
+        if require_driver {
+            self.check_driver_motion_ready(mono_s)
+                .map_err(str::to_owned)?;
+        }
+        Ok(())
+    }
     pub(super) fn receive_execution_grid(
         &mut self,
         grid: msg::ExplorationExecutionGrid,
@@ -44,6 +420,46 @@ impl NavdRuntime {
         }
     }
 
+    fn snap_grid_start(
+        &mut self,
+        pos: [f64; 3],
+        yaw: f64,
+        limit: f64,
+        max_cells: isize,
+    ) -> [f64; 3] {
+        let snapped = self
+            .exec_grid
+            .as_ref()
+            .and_then(|(grid, _)| ExecutionGrid::new(grid, limit).ok())
+            .and_then(|view| view.snap_free_near(pos, max_cells));
+        self.resolve_snapped_grid_start(pos, yaw, snapped)
+    }
+
+    fn path_hits_confirmed_glass(&self, start: [f64; 3], path: &[[f64; 3]]) -> bool {
+        let segs = self.scene.glass_confirmed_segments();
+        if segs.is_empty() || path.is_empty() {
+            return false;
+        }
+        let mut prev = start;
+        for &pt in path {
+            let dx = pt[0] - prev[0];
+            let dy = pt[1] - prev[1];
+            let dz = pt[2] - prev[2];
+            let steps = (dx.hypot(dy) / 0.20).ceil().max(1.0) as usize;
+            for k in 1..=steps {
+                let t = (k as f64) / (steps as f64);
+                let p = [prev[0] + t * dx, prev[1] + t * dy, prev[2] + t * dz];
+                if segs.iter().any(|&(a, b, gz)| {
+                    (p[2] - gz).abs() <= 0.65 && super::glass_pt_seg_dist(p, a, b) <= 0.35
+                }) {
+                    return true;
+                }
+            }
+            prev = pt;
+        }
+        false
+    }
+
     // The direct 3D mode has no execution-grid producer. A rejected grid plan
     // must not silently switch either a preview or an actual goal to that mode.
     pub(super) fn live_grid_path(
@@ -52,25 +468,20 @@ impl NavdRuntime {
         start: [f64; 3],
         target: [f64; 3],
     ) -> Option<Result<Vec<[f64; 3]>, String>> {
-        let (target_in_grid, snapped) = {
+        let target_in_grid = {
             let (grid, at) = self.exec_grid.as_ref()?;
             if mono_s - at > self.cfg.segment_map_max_age_s {
                 return Some(Err("execution_grid_stale".into()));
             }
             // Let long-range mapless goals outside the rolling 12 m window fall through to 3D local detour.
-            match ExecutionGrid::new(grid, self.cfg.segment_risk_resume) {
-                Ok(view) => (
-                    view.contains(target[0], target[1]),
-                    view.snap_free_near(start, 4),
-                ),
-                Err(_) => (true, None),
-            }
+            ExecutionGrid::new(grid, self.cfg.segment_risk_resume)
+                .map_or(true, |view| view.contains(target[0], target[1]))
         };
         if !target_in_grid {
             return None;
         }
         let yaw = self.pose.map(|(_, y)| y).unwrap_or(0.0);
-        let eff_start = self.resolve_snapped_grid_start(start, yaw, snapped);
+        let eff_start = self.snap_grid_start(start, yaw, self.cfg.segment_risk_resume, 4);
         let (grid, _) = self.exec_grid.as_ref()?;
         let mut res = plan_execution_segment_3d(
             grid,
@@ -84,6 +495,11 @@ impl NavdRuntime {
                 if (first[0] - start[0]).hypot(first[1] - start[1]) > 0.05 {
                     pts.insert(0, start);
                 }
+            }
+            // Traversability exec_grid cannot see transparent glass; fall through
+            // to the 3D scene detour path instead of dispatching through glass.
+            if self.path_hits_confirmed_glass(start, pts) {
+                return None;
             }
         }
         Some(res)
@@ -116,19 +532,112 @@ impl NavdRuntime {
         ExecutionGrid::new(grid, limit).map(Some)
     }
 
+    pub(super) fn submit_background_replan(
+        &mut self,
+        pos: [f64; 3],
+        yaw: f64,
+        mono_s: f64,
+    ) -> bool {
+        if !self.has_valid_static_map() {
+            return false;
+        }
+        let Some((task_id, request_id, goal_xyz, goal_yaw, radius)) = self
+            .active_goal
+            .as_ref()
+            .filter(|g| {
+                !g.paused && !g.planning && !g.replan_in_flight && !g.semantic_replan_in_flight
+            })
+            .map(|g| {
+                (
+                    g.task_id.clone(),
+                    g.request_id.clone(),
+                    g.requested_goal_xyz,
+                    g.goal_yaw,
+                    g.requested_acceptance_radius_m,
+                )
+            })
+        else {
+            return false;
+        };
+        let target = match self.remaining_waypoint_chunk() {
+            Some((chunk, failure_policy)) => StaticPlanTarget::WaypointChain {
+                chunk,
+                failure_policy,
+                radius_m: radius,
+            },
+            None => StaticPlanTarget::Goal {
+                goal_xyz,
+                goal_yaw,
+                radius_m: radius,
+            },
+        };
+        let Ok((plan_job_id, cancel_flag)) =
+            self.submit_static_plan_job(task_id, request_id, (pos, yaw), target, true, mono_s)
+        else {
+            return false;
+        };
+        if let Some(g) = self.active_goal.as_mut() {
+            g.cancel_flag.store(true, Ordering::SeqCst);
+            g.plan_job_id = plan_job_id;
+            g.semantic_replan_in_flight = true;
+            g.cancel_flag = cancel_flag;
+        }
+        self.counters.replans += 1;
+        true
+    }
+
+    fn apply_grid_block_patience(
+        &mut self,
+        mono_s: f64,
+        reason: String,
+    ) -> Result<Option<Vec<[f64; 3]>>, (i32, String)> {
+        if reason == "glass_blocked" {
+            if let Some(g) = self.active_goal.as_mut() {
+                g.grid_blocked_since_s = None;
+            }
+            return Err((SEGMENT_STATE_FAILED, reason));
+        }
+        let elapsed = self.active_goal.as_mut().map_or(0.0, |g| {
+            let since = *g.grid_blocked_since_s.get_or_insert(mono_s);
+            (mono_s - since).max(0.0)
+        });
+        if elapsed >= GRID_GOAL_BLOCKED_TIMEOUT_S {
+            if let Some(g) = self.active_goal.as_mut() {
+                g.grid_blocked_since_s = None;
+            }
+            Err((SEGMENT_STATE_FAILED, reason))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub(super) fn check_grid_goal(
         &mut self,
         mono_s: f64,
         updated: bool,
     ) -> Result<Option<Vec<[f64; 3]>>, (i32, String)> {
-        let Some(goal) = self.active_goal.as_ref() else {
+        let Some((paused, has_exec_map, is_seg, goal_xyz, already_blocked)) =
+            self.active_goal.as_ref().map(|g| {
+                (
+                    g.paused,
+                    g.execution_map.is_some(),
+                    g.segment.is_some(),
+                    g.goal_xyz,
+                    g.grid_blocked_since_s.is_some(),
+                )
+            })
+        else {
             return Ok(None);
         };
-        if goal.paused || goal.execution_map.is_none() {
+        if paused {
+            if let Some(g) = self.active_goal.as_mut() {
+                g.grid_blocked_since_s = None;
+            }
             return Ok(None);
         }
-        let is_seg = goal.segment.is_some();
-        let goal_xyz = goal.goal_xyz;
+        if !has_exec_map {
+            return Ok(None);
+        }
         let stale = |reason: &str| (SEGMENT_STATE_STALE_BINDING, reason.to_owned());
         let Some((pos, yaw)) = self.pose else {
             let _ = self
@@ -140,17 +649,14 @@ impl NavdRuntime {
                 Ok(None)
             };
         };
-        let (need_reroute, target, snapped, snapped_ok) = {
+        let (need_reroute, glass_blocked, target, snapped, snapped_ok) = {
             let Some(view) = self
                 .goal_grid(mono_s, self.cfg.segment_risk_stop)
                 .map_err(stale)?
             else {
                 return Ok(None);
             };
-            if !updated {
-                return Ok(None);
-            }
-            let path = &self.tracker.waypoints;
+            let path = &self.route.waypoints;
             // MPPI does not advance the pure-pursuit cursor. Trim the consumed
             // prefix geometrically when the rolling window shifts.
             let next = if path.len() > 1 {
@@ -159,8 +665,12 @@ impl NavdRuntime {
                 0
             };
             let remaining = &path[next.min(path.len())..];
-            if !remaining.is_empty() && view.path_clear(pos, remaining) {
-                (false, goal_xyz, None, false)
+            let glass_hit = !remaining.is_empty() && self.path_hits_confirmed_glass(pos, remaining);
+            if !updated && !glass_hit && !already_blocked {
+                return Ok(None);
+            }
+            if !remaining.is_empty() && view.path_clear(pos, remaining) && !glass_hit {
+                (false, false, goal_xyz, None, false)
             } else {
                 let target = if is_seg {
                     remaining
@@ -174,47 +684,74 @@ impl NavdRuntime {
                 // Snap across near-body LiDAR blind spots (<= 1.2 m on segments, 0.8 m on grid goals).
                 let snapped = view.snap_free_near(pos, if is_seg { 6 } else { 4 });
                 let snapped_ok = is_seg
+                    && !glass_hit
                     && snapped.is_some_and(|s| {
-                        s != pos && !remaining.is_empty() && view.path_clear(s, remaining)
+                        s != pos
+                            && !remaining.is_empty()
+                            && view.path_clear(s, remaining)
+                            && !self.path_hits_confirmed_glass(s, remaining)
                     });
-                (true, target, snapped, snapped_ok)
+                (true, glass_hit, target, snapped, snapped_ok)
             }
         };
         if !need_reroute {
+            if let Some(g) = self.active_goal.as_mut() {
+                g.grid_blocked_since_s = None;
+            }
             return Ok(None);
         }
         let eff_start = self.resolve_snapped_grid_start(pos, yaw, snapped);
         if eff_start != pos && snapped_ok {
+            if let Some(g) = self.active_goal.as_mut() {
+                g.grid_blocked_since_s = None;
+            }
             return Ok(None);
         }
         if is_seg {
-            let Some((grid, _)) = self.exec_grid.as_ref() else {
-                return Err(stale("execution_grid_missing"));
+            let plan_res = {
+                let Some((grid, _)) = self.exec_grid.as_ref() else {
+                    return Err(stale("execution_grid_missing"));
+                };
+                self.plan_rolling_segment(grid, eff_start, target)
             };
-            return self
-                .plan_rolling_segment(grid, eff_start, target)
-                .map(Some)
-                .map_err(|reason| (SEGMENT_STATE_FAILED, reason));
-        }
-        if let Some((grid, _)) = self.exec_grid.as_ref() {
-            for limit in [self.cfg.segment_risk_resume, self.cfg.segment_risk_stop] {
-                if let Ok(rerouted) = plan_execution_segment_3d(
-                    grid,
-                    eff_start,
-                    target,
-                    limit,
-                    45.0,
-                ) {
-                    return Ok(Some(rerouted));
+            return match plan_res {
+                Ok(path) => {
+                    if let Some(g) = self.active_goal.as_mut() {
+                        g.grid_blocked_since_s = None;
+                    }
+                    Ok(Some(path))
                 }
-            }
+                Err(reason) => self.apply_grid_block_patience(mono_s, reason),
+            };
         }
-        Err((SEGMENT_STATE_FAILED, "execution_grid_path_blocked".to_owned()))
+        let rerouted = self.exec_grid.as_ref().and_then(|(grid, _)| {
+            [self.cfg.segment_risk_resume, self.cfg.segment_risk_stop]
+                .into_iter()
+                .find_map(|limit| {
+                    plan_execution_segment_3d(grid, eff_start, target, limit, 45.0)
+                        .ok()
+                        .filter(|pts| !self.path_hits_confirmed_glass(eff_start, pts))
+                })
+        });
+        if let Some(pts) = rerouted {
+            if let Some(g) = self.active_goal.as_mut() {
+                g.grid_blocked_since_s = None;
+            }
+            return Ok(Some(pts));
+        }
+        let reason = if glass_blocked {
+            "glass_blocked"
+        } else {
+            "execution_grid_path_blocked"
+        };
+        self.apply_grid_block_patience(mono_s, reason.to_owned())
     }
 
     pub(super) fn detour_allowed(&self, mono_s: f64, pos: [f64; 3], path: &[[f64; 3]]) -> bool {
-        self.goal_grid(mono_s, self.cfg.segment_risk_resume)
-            .is_ok_and(|view| view.is_none_or(|grid| grid.path_clear(pos, path)))
+        !self.path_hits_confirmed_glass(pos, path)
+            && self
+                .goal_grid(mono_s, self.cfg.segment_risk_resume)
+                .is_ok_and(|view| view.is_none_or(|grid| grid.path_clear(pos, path)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -227,56 +764,53 @@ impl NavdRuntime {
         local_path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
         seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
     ) {
-        let Some(g_info) = self.active_goal.as_ref().map(|g| {
-            (
-                g.task_id.clone(),
-                g.request_id.clone(),
-                g.requested_goal_xyz,
-                g.goal_yaw,
-                g.align_terminal_yaw,
-                g.requested_acceptance_radius_m,
-                g.segment.is_some(),
-            )
-        }) else {
+        let Some((task_id, request_id, goal_epoch, goal_xyz, goal_yaw, radius, is_seg)) =
+            self.active_goal.as_ref().map(|g| {
+                (
+                    g.task_id.clone(),
+                    g.request_id.clone(),
+                    g.goal_epoch,
+                    g.requested_goal_xyz,
+                    g.goal_yaw,
+                    g.requested_acceptance_radius_m,
+                    g.segment.is_some(),
+                )
+            })
+        else {
             return;
         };
-        let (task_id, request_id, goal_xyz, goal_yaw, align_yaw, radius, is_seg) = g_info;
         self.counters.replans += 1;
 
         // Multi-point mission replans preserve every remaining unreached waypoint in the chunk.
-        if let Some((remaining_chunk, failure_policy)) = self.remaining_waypoint_chunk() {
-            if self.has_valid_static_map() {
-                self.submit_live_map_clear(mono_s, true);
-                self.prune_cleared_fsm_blockages(mono_s, None, true);
-                let overlay = fsm_overlay_to_mls(
-                    &self
-                        .nav_fsm
-                        .build_overlay(self.counters.ticks, self.scene.generation()),
-                );
-                let goal_epoch = match self.active_goal.as_ref() {
-                    Some(g) => g.goal_epoch,
-                    None => return,
-                };
-                self.plan_job_seq += 1;
-                let plan_job_id = self.plan_job_seq;
-                let cancel_flag = Arc::new(AtomicBool::new(false));
-                let job = PlanWorkerJob::PlanWaypointChain {
-                    goal_epoch: plan_job_id,
-                    task_id: task_id.clone(),
-                    request_id: request_id.clone(),
-                    map_path: PathBuf::from(&self.map_path),
-                    identity: self.map_identity(),
-                    start: mls_pose(pos, yaw),
-                    chunk: remaining_chunk,
-                    failure_policy,
-                    base_options: self.octo_options_for_radius(radius),
-                    no_go: self.geofence.mls_no_go_regions(),
-                    temporary_overlay: overlay,
-                    live_obstacles: self.live_obstacle_columns_for_plan(),
-                    terrain_semantics: self.current_terrain_for_plan(),
-                    cancel: Arc::clone(&cancel_flag),
-                };
-                if self.planner.submit(job).is_ok() {
+        let remaining_chain = self.remaining_waypoint_chunk();
+        if self.has_valid_static_map() {
+            let (target, status_reason) = match remaining_chain {
+                Some((chunk, failure_policy)) => (
+                    StaticPlanTarget::WaypointChain {
+                        chunk,
+                        failure_policy,
+                        radius_m: radius,
+                    },
+                    "replanning_waypoint_chain",
+                ),
+                None => (
+                    StaticPlanTarget::Goal {
+                        goal_xyz,
+                        goal_yaw,
+                        radius_m: radius,
+                    },
+                    "replanning_after_blockage",
+                ),
+            };
+            match self.submit_static_plan_job(
+                task_id.clone(),
+                request_id.clone(),
+                (pos, yaw),
+                target,
+                true,
+                mono_s,
+            ) {
+                Ok((plan_job_id, cancel_flag)) => {
                     if let Some(g) = self.active_goal.as_mut() {
                         g.cancel_flag.store(true, Ordering::SeqCst);
                         g.plan_job_id = plan_job_id;
@@ -284,7 +818,6 @@ impl NavdRuntime {
                         g.semantic_replan_in_flight = false;
                         g.cancel_flag = cancel_flag;
                     }
-                    self.counters.plans_started += 1;
                     self.planning_state = enums::NavigationPlanningState::PLANNING;
                     self.emit_goal_status(
                         goal_pub,
@@ -292,11 +825,11 @@ impl NavdRuntime {
                         &request_id,
                         goal_epoch,
                         enums::NavigationGoalState::PLANNING,
-                        "replanning_waypoint_chain",
+                        status_reason,
                     );
-                } else if let Some(fsm_goal) =
-                    self.active_goal.as_ref().map(|g| self.fsm_goal_for(g))
-                {
+                }
+                Err(_) => {
+                    let fsm_goal = self.fsm_goal_for(self.active_goal.as_ref().unwrap());
                     let dec = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, false);
                     self.apply_fsm_decision(
                         &dec,
@@ -308,153 +841,10 @@ impl NavdRuntime {
                         seg_status_pub,
                     );
                 }
-            } else if self.has_configured_static_map() {
-                self.counters.plans_failed += 1;
-                self.fail_active_goal(
-                    "static_map_missing",
-                    SEGMENT_STATE_FAILED,
-                    goal_pub,
-                    seg_status_pub,
-                );
-            } else {
-                match self.plan_mapless_chain(pos, yaw, &remaining_chunk, failure_policy) {
-                    Ok((stitched, milestones, skipped)) => {
-                        if !skipped.is_empty() {
-                            if let Some(m) = self.waypoint_mission.as_mut() {
-                                m.record_inline_skips(
-                                    &skipped,
-                                    milestones.first().map(|m| &m.step),
-                                );
-                            }
-                            self.waypoint_status_dirty = true;
-                        }
-                        let (eff_radius, eff_yaw, eff_align) = if let Some(g) =
-                            self.active_goal.as_mut()
-                        {
-                            if let Some(term) = milestones.last() {
-                                let snap_xy = (term.snapped_xyz[0] - term.step.xyz[0])
-                                    .hypot(term.snapped_xyz[1] - term.step.xyz[1]);
-                                let floor_rad = 0.05_f64.min(term.step.acceptance_radius_m);
-                                g.goal_xyz = term.snapped_xyz;
-                                g.requested_goal_xyz = term.step.xyz;
-                                g.goal_yaw = term.step.yaw.unwrap_or(0.0);
-                                g.align_terminal_yaw = term.step.yaw.is_some();
-                                g.acceptance_radius_m =
-                                    (term.step.acceptance_radius_m - snap_xy).max(floor_rad);
-                                g.requested_acceptance_radius_m = term.step.acceptance_radius_m;
-                            }
-                            if let Some(first) = milestones.first() {
-                                g.max_speed_mps = first.step.max_speed_mps;
-                            }
-                            g.chunk_steps = milestones.iter().map(|m| m.step.clone()).collect();
-                            g.via_milestones = milestones;
-                            g.set_reference_path(stitched.clone());
-                            g.spline_dirty = true;
-                            (g.acceptance_radius_m, g.goal_yaw, g.align_terminal_yaw)
-                        } else {
-                            (radius, goal_yaw, align_yaw)
-                        };
-                        self.last_global_path_points = stitched.len();
-                        self.last_global_path = stitched.clone();
-                        let _ = local_path_pub.publish(&build_path_msg(&stitched, &self.map_frame));
-                        self.last_local_path_pub_s = mono_s;
-                        self.mppi_local.on_new_path();
-                        self.tracker.set_path_with_yaw(
-                            stitched,
-                            eff_radius,
-                            self.cfg.goal_height_tolerance_m,
-                            Some(eff_yaw),
-                            eff_align,
-                        );
-                        if let Some(fsm_goal) =
-                            self.active_goal.as_ref().map(|g| self.fsm_goal_for(g))
-                        {
-                            let _ = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, true);
-                        }
-                    }
-                    Err(_) => {
-                        if let Some(fsm_goal) =
-                            self.active_goal.as_ref().map(|g| self.fsm_goal_for(g))
-                        {
-                            let dec = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, false);
-                            self.apply_fsm_decision(
-                                &dec,
-                                pos,
-                                yaw,
-                                mono_s,
-                                goal_pub,
-                                local_path_pub,
-                                seg_status_pub,
-                            );
-                        }
-                    }
-                }
             }
             return;
         }
-
-        if self.has_valid_static_map() {
-            // Refresh ray-cleared columns and drop vacated blockages BEFORE snapshotting overlay.
-            self.submit_live_map_clear(mono_s, true);
-            self.prune_cleared_fsm_blockages(mono_s, None, true);
-            let overlay = fsm_overlay_to_mls(
-                &self
-                    .nav_fsm
-                    .build_overlay(self.counters.ticks, self.scene.generation()),
-            );
-            let goal_epoch = match self.active_goal.as_ref() {
-                Some(g) => g.goal_epoch,
-                None => return,
-            };
-            self.plan_job_seq += 1;
-            let plan_job_id = self.plan_job_seq;
-            let cancel_flag = Arc::new(AtomicBool::new(false));
-            let job = PlanWorkerJob::PlanGoal {
-                goal_epoch: plan_job_id,
-                task_id: task_id.clone(),
-                request_id: request_id.clone(),
-                map_path: PathBuf::from(&self.map_path),
-                identity: self.map_identity(),
-                start: mls_pose(pos, yaw),
-                goal: mls_pose(goal_xyz, goal_yaw),
-                options: self.octo_options_for_radius(radius),
-                no_go: self.geofence.mls_no_go_regions(),
-                temporary_overlay: overlay,
-                live_obstacles: self.live_obstacle_columns_for_plan(),
-                terrain_semantics: self.current_terrain_for_plan(),
-                cancel: Arc::clone(&cancel_flag),
-            };
-            if self.planner.submit(job).is_ok() {
-                if let Some(g) = self.active_goal.as_mut() {
-                    g.cancel_flag.store(true, Ordering::SeqCst);
-                    g.plan_job_id = plan_job_id;
-                    g.replan_in_flight = true;
-                    g.semantic_replan_in_flight = false;
-                    g.cancel_flag = cancel_flag;
-                }
-                self.counters.plans_started += 1;
-                self.planning_state = enums::NavigationPlanningState::PLANNING;
-                self.emit_goal_status(
-                    goal_pub,
-                    &task_id,
-                    &request_id,
-                    goal_epoch,
-                    enums::NavigationGoalState::PLANNING,
-                    "replanning_after_blockage",
-                );
-            } else if let Some(fsm_goal) = self.active_goal.as_ref().map(|g| self.fsm_goal_for(g)) {
-                let dec = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, false);
-                self.apply_fsm_decision(
-                    &dec,
-                    pos,
-                    yaw,
-                    mono_s,
-                    goal_pub,
-                    local_path_pub,
-                    seg_status_pub,
-                );
-            }
-        } else if self.has_configured_static_map() {
+        if self.has_configured_static_map() {
             self.counters.plans_failed += 1;
             self.fail_active_goal(
                 "static_map_missing",
@@ -462,102 +852,99 @@ impl NavdRuntime {
                 goal_pub,
                 seg_status_pub,
             );
-        } else {
-            let mut replanned = if is_seg {
-                let snapped = self
-                    .exec_grid
-                    .as_ref()
-                    .filter(|(_, at)| mono_s - *at <= self.cfg.segment_map_max_age_s)
-                    .and_then(|(grid, _)| {
-                        ExecutionGrid::new(grid, self.cfg.segment_risk_resume)
-                            .ok()
-                            .and_then(|v| v.snap_free_near(pos, 6))
-                    });
-                let eff_start = self.resolve_snapped_grid_start(pos, yaw, snapped);
-                self.exec_grid
-                    .as_ref()
-                    .filter(|(_, at)| mono_s - *at <= self.cfg.segment_map_max_age_s)
-                    .and_then(|(grid, _)| self.plan_rolling_segment(grid, eff_start, goal_xyz).ok())
-            } else {
-                None
-            };
-            if replanned.is_none() {
-                let straight = sample_straight_line(pos, goal_xyz, 0.35);
-                let dist_xy = (goal_xyz[0] - pos[0]).hypot(goal_xyz[1] - pos[1]);
-                let (detour_target, tail_idx) = if dist_xy <= 4.5 {
-                    (goal_xyz, None)
-                } else {
-                    let idx = straight
-                        .iter()
-                        .enumerate()
-                        .min_by(|(_, a), (_, b)| {
-                            let da = ((a[0] - pos[0]).hypot(a[1] - pos[1]) - 4.5).abs();
-                            let db = ((b[0] - pos[0]).hypot(b[1] - pos[1]) - 4.5).abs();
-                            da.total_cmp(&db)
-                        })
-                        .map(|(i, _)| i)
-                        .unwrap_or(straight.len() - 1);
-                    (straight[idx], Some(idx + 1))
-                };
-                replanned = self
-                    .scene
-                    .plan_local_detour_with_budget(pos, yaw, detour_target, &self.geofence, 1200, 0.015)
-                    .map(|mut detour| {
-                        if let Some(idx) = tail_idx {
-                            if idx < straight.len() {
-                                detour.extend_from_slice(&straight[idx..]);
-                            }
-                        }
-                        detour
-                    })
-                    .filter(|pts| self.detour_allowed(mono_s, pos, pts));
-            }
-            let fsm_goal = match self.active_goal.as_ref() {
-                Some(g) => self.fsm_goal_for(g),
-                None => return,
-            };
-            if let Some(pts) = replanned {
-                self.last_local_path_points = pts.len();
-                self.last_local_path = pts.clone();
-                let _ = local_path_pub.publish(&build_path_msg(&pts, &self.map_frame));
-                self.last_local_path_pub_s = mono_s;
-                if let Some(g) = self.active_goal.as_mut() {
-                    if g.segment.is_some() {
-                        if let Some(&last) = pts.last() {
-                            g.goal_xyz = last;
-                        }
+            return;
+        }
+
+        if let Some((remaining_chunk, failure_policy)) = remaining_chain {
+            match self.plan_mapless_chain(pos, yaw, &remaining_chunk, failure_policy) {
+                Ok((stitched, milestones, skipped)) => {
+                    self.record_waypoint_inline_skips(
+                        &skipped,
+                        milestones.first().map(|m| &m.step),
+                    );
+                    if let Some(g) = self.active_goal.as_mut() {
+                        apply_chain_milestones(g, milestones);
+                        g.set_reference_path(stitched.clone());
+                        g.spline_dirty = true;
                     }
-                    g.set_reference_path(pts.clone());
-                    g.spline_dirty = true;
+                    self.last_global_path_points = stitched.len();
+                    self.last_global_path = stitched.clone();
+                    let _ = local_path_pub.publish(&build_path_msg(&stitched, &self.map_frame));
+                    self.last_local_path_pub_s = mono_s;
+                    self.mppi_local.on_new_path();
+                    self.route.set_path(stitched);
+                    let fsm_goal = self.fsm_goal_for(self.active_goal.as_ref().unwrap());
+                    let _ = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, true);
                 }
-                self.mppi_local.on_new_path();
-                self.proactive_replan.clear_pending();
-                self.tracker.set_path_with_yaw(
-                    pts,
-                    radius,
-                    self.cfg.goal_height_tolerance_m,
-                    (!is_seg).then_some(goal_yaw),
-                    align_yaw,
-                );
-                let _ = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, true);
-                self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
-                self.planning_state = enums::NavigationPlanningState::READY;
-                self.execution_state = enums::NavigationExecutionState::FOLLOWING;
-            } else {
-                let dec = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, false);
-                self.apply_fsm_decision(
-                    &dec,
-                    pos,
-                    yaw,
-                    mono_s,
-                    goal_pub,
-                    local_path_pub,
-                    seg_status_pub,
-                );
+                Err(_) => {
+                    let fsm_goal = self.fsm_goal_for(self.active_goal.as_ref().unwrap());
+                    let dec = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, false);
+                    self.apply_fsm_decision(
+                        &dec,
+                        pos,
+                        yaw,
+                        mono_s,
+                        goal_pub,
+                        local_path_pub,
+                        seg_status_pub,
+                    );
+                }
             }
+            return;
+        }
+
+        let mut replanned = if is_seg
+            && self
+                .exec_grid
+                .as_ref()
+                .is_some_and(|(_, at)| mono_s - *at <= self.cfg.segment_map_max_age_s)
+        {
+            let eff_start = self.snap_grid_start(pos, yaw, self.cfg.segment_risk_resume, 6);
+            self.exec_grid
+                .as_ref()
+                .and_then(|(grid, _)| self.plan_rolling_segment(grid, eff_start, goal_xyz).ok())
+        } else {
+            None
+        };
+        if replanned.is_none() {
+            replanned = self
+                .plan_mapless_detour_leg(pos, yaw, goal_xyz, 4.5, 1200, 0.015)
+                .filter(|pts| self.detour_allowed(mono_s, pos, pts));
+        }
+        let fsm_goal = self.fsm_goal_for(self.active_goal.as_ref().unwrap());
+        if let Some(pts) = replanned {
+            self.last_local_path_points = pts.len();
+            self.last_local_path = pts.clone();
+            let _ = local_path_pub.publish(&build_path_msg(&pts, &self.map_frame));
+            self.last_local_path_pub_s = mono_s;
+            if let Some(g) = self.active_goal.as_mut() {
+                if g.segment.is_some() {
+                    if let Some(&last) = pts.last() {
+                        g.goal_xyz = last;
+                    }
+                }
+                g.set_reference_path(pts.clone());
+                g.spline_dirty = true;
+            }
+            self.mppi_local.on_new_path();
+            self.route.set_path(pts);
+            let _ = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, true);
+            self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
+            self.planning_state = enums::NavigationPlanningState::READY;
+            self.execution_state = enums::NavigationExecutionState::FOLLOWING;
+        } else {
+            let dec = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, false);
+            self.apply_fsm_decision(
+                &dec,
+                pos,
+                yaw,
+                mono_s,
+                goal_pub,
+                local_path_pub,
+                seg_status_pub,
+            );
         }
     }
-
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn start_goal(
@@ -575,31 +962,16 @@ impl NavdRuntime {
         path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
         seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
     ) -> Result<(), String> {
-        if self.estop {
-            return Err("estop_active".to_owned());
-        }
-        if self.geofence.corrupt_on_load() {
-            return Err("geofence_corrupt".to_owned());
-        }
-        if self.control_mode != enums::NavigationControlMode::AUTONOMY {
-            return Err(format!(
-                "control_mode_not_autonomy:{}",
-                control_mode_name(self.control_mode)
-            ));
-        }
         let now_s = now_seconds();
         let mono_s = self.start_instant.elapsed().as_secs_f64();
-        let (gate_ready, gate_reason, _) = self.evaluate_gate(mono_s);
-        if !gate_ready {
-            return Err(gate_reason.to_owned());
-        }
-        if let Err(driver_reason) = self.check_driver_motion_ready(mono_s) {
-            return Err(driver_reason.to_owned());
-        }
+        self.check_autonomy_admission(mono_s, true, true)?;
         let Some((start_pos, start_yaw)) = self.pose else {
             return Err("odometry_unavailable".to_owned());
         };
-        if let Some(zone) = self.geofence.violated_zone(goal_xyz[0], goal_xyz[1]) {
+        if let Some(zone) = self
+            .geofence
+            .violated_zone_3d(goal_xyz[0], goal_xyz[1], goal_xyz[2])
+        {
             return Err(format!("goal_in_geofence:{zone}"));
         }
 
@@ -608,40 +980,21 @@ impl NavdRuntime {
         } else {
             self.cfg.goal_reached_m
         };
-        let start_to_goal_xy = (goal_xyz[0] - start_pos[0]).hypot(goal_xyz[1] - start_pos[1]);
-        let keep_running = continue_motion
-            && self
-                .active_goal
-                .as_ref()
-                .is_some_and(|g| !g.paused && g.segment.is_none())
-            && !self.nav_fsm.recovering()
-            && self.tracker.has_path();
+        let keep_running = self.can_continue_motion(continue_motion);
 
         if self.has_valid_static_map() {
             if !from_inspection && self.inspection_exec.active() {
                 self.cancel_active_inspection("superseded_by_new_goal", now_s);
             }
             self.cancel_active_waypoint_mission("superseded_by_new_goal");
-            if keep_running {
-                self.cancel_pending_goal("superseded_by_new_goal", goal_pub);
-            } else {
-                self.cancel_pending_goal("superseded_by_new_goal", goal_pub);
-                if let Some(prev) = self.active_goal.take() {
-                    prev.cancel_flag.store(true, Ordering::SeqCst);
-                    let reason = if prev.segment.is_some() {
-                        "preempted_by_goal"
-                    } else {
-                        "superseded_by_new_goal"
-                    };
-                    self.emit_goal_terminal(
-                        &prev,
-                        enums::NavigationGoalState::CANCELLED,
-                        SEGMENT_STATE_CANCELLED,
-                        reason,
-                        goal_pub,
-                        seg_status_pub,
-                    );
-                }
+            self.cancel_pending_goal("superseded_by_new_goal", goal_pub);
+            if !keep_running {
+                self.preempt_active_goal(
+                    "preempted_by_goal",
+                    "superseded_by_new_goal",
+                    goal_pub,
+                    seg_status_pub,
+                );
                 self.reset_goal_executors();
                 self.clear_global_path(Some(path_pub));
                 self.recovery_state = enums::NavigationRecoveryState::IDLE;
@@ -649,10 +1002,6 @@ impl NavdRuntime {
 
             self.goal_epoch_seq += 1;
             let goal_epoch = self.goal_epoch_seq;
-            self.plan_job_seq += 1;
-            let plan_job_id = self.plan_job_seq;
-            let cancel_flag = Arc::new(AtomicBool::new(false));
-
             self.emit_goal_status(
                 goal_pub,
                 &task_id,
@@ -661,323 +1010,201 @@ impl NavdRuntime {
                 enums::NavigationGoalState::PLANNING,
                 "planning",
             );
-
             let clear_mono_s = self.start_instant.elapsed().as_secs_f64();
-            self.submit_live_map_clear(clear_mono_s, true);
-            self.counters.plans_started += 1;
-            let job = PlanWorkerJob::PlanGoal {
-                goal_epoch: plan_job_id,
-                task_id: task_id.clone(),
-                request_id: request_id.clone(),
-                map_path: PathBuf::from(&self.map_path),
-                identity: self.map_identity(),
-                start: mls_pose(start_pos, start_yaw),
-                goal: mls_pose(goal_xyz, goal_yaw),
-                options: self.octo_options_for_radius(radius),
-                no_go: self.geofence.mls_no_go_regions(),
-                temporary_overlay: TemporaryOverlay::default(),
-                live_obstacles: self.live_obstacle_columns_for_plan(),
-                terrain_semantics: self.current_terrain_for_plan(),
-                cancel: Arc::clone(&cancel_flag),
-            };
-            if let Err(err) = self.planner.submit(job) {
-                if !keep_running {
-                    self.lifecycle_state = enums::NavigationLifecycle::FAILED;
-                    self.planning_state = enums::NavigationPlanningState::FAILED;
-                    self.execution_state = enums::NavigationExecutionState::IDLE;
-                    self.failure_code = err.clone();
+            let (plan_job_id, cancel_flag) = match self.submit_static_plan_job(
+                task_id.clone(),
+                request_id.clone(),
+                (start_pos, start_yaw),
+                StaticPlanTarget::Goal {
+                    goal_xyz,
+                    goal_yaw,
+                    radius_m: radius,
+                },
+                false,
+                clear_mono_s,
+            ) {
+                Ok(job) => job,
+                Err(err) => {
+                    if !keep_running {
+                        self.lifecycle_state = enums::NavigationLifecycle::FAILED;
+                        self.planning_state = enums::NavigationPlanningState::FAILED;
+                        self.execution_state = enums::NavigationExecutionState::IDLE;
+                        self.failure_code = err.clone();
+                    }
+                    self.emit_goal_status(
+                        goal_pub,
+                        &task_id,
+                        &request_id,
+                        goal_epoch,
+                        enums::NavigationGoalState::FAILED,
+                        &err,
+                    );
+                    return Err(err);
                 }
-                self.emit_goal_status(
-                    goal_pub,
-                    &task_id,
-                    &request_id,
-                    goal_epoch,
-                    enums::NavigationGoalState::FAILED,
-                    &err,
-                );
-                return Err(err);
-            }
-            let new_goal = ActiveGoal {
+            };
+            let mut new_goal = make_active_goal(
                 task_id,
                 request_id,
                 goal_epoch,
                 plan_job_id,
                 goal_xyz,
-                requested_goal_xyz: goal_xyz,
-                goal_yaw,
-                align_terminal_yaw,
-                acceptance_radius_m: radius,
-                requested_acceptance_radius_m: radius,
-                max_speed_mps: goal_speed_limit,
-                paused: false,
-                planning: true,
-                replan_in_flight: false,
-                semantic_replan_in_flight: false,
-                spline_dirty: true,
-                from_inspection,
-                from_waypoints: false,
-                chunk_steps: Vec::new(),
-                via_milestones: Vec::new(),
-                via_cursor_idx: 0,
-                execution_map: None,
-                segment: None,
-                reference_path: Vec::new(),
-                reference_path_flat: Vec::new(),
-                cancel_flag,
-            };
-            if keep_running {
-                self.pending_goal = Some(new_goal);
-            } else {
-                self.active_goal = Some(new_goal);
-                self.lifecycle_state = enums::NavigationLifecycle::PLANNING;
-                self.planning_state = enums::NavigationPlanningState::PLANNING;
-                self.execution_state = enums::NavigationExecutionState::IDLE;
-                self.failure_code.clear();
-            }
-        } else if self.has_configured_static_map() {
-            // Validate static map presence before cancelling any active goal.
-            let reason = "static_map_missing".to_owned();
-            self.counters.plans_failed += 1;
-            self.goal_epoch_seq += 1;
-            let goal_epoch = self.goal_epoch_seq;
-            self.emit_goal_status(
-                goal_pub,
-                &task_id,
-                &request_id,
-                goal_epoch,
-                enums::NavigationGoalState::FAILED,
-                &reason,
-            );
-            return Err(reason);
-        } else {
-            // Open-space / mapless 3D path checked against geofence & live 3D LocalObstacleMap
-            // before cancelling any currently executing goal.
-            if let Some(zone) = self
-                .geofence
-                .segment_violates([start_pos[0], start_pos[1]], [goal_xyz[0], goal_xyz[1]])
-                .map(str::to_owned)
-            {
-                let reason = format!("path_in_geofence:{zone}");
-                self.goal_epoch_seq += 1;
-                let goal_epoch = self.goal_epoch_seq;
-                self.emit_goal_status(
-                    goal_pub,
-                    &task_id,
-                    &request_id,
-                    goal_epoch,
-                    enums::NavigationGoalState::FAILED,
-                    &reason,
-                );
-                return Err(reason);
-            }
-            if let Err(reason) =
-                super::validate_mapless_goal_3d(self, start_pos, start_yaw, goal_xyz, false)
-            {
-                self.counters.plans_failed += 1;
-                self.goal_epoch_seq += 1;
-                let goal_epoch = self.goal_epoch_seq;
-                self.emit_goal_status(
-                    goal_pub,
-                    &task_id,
-                    &request_id,
-                    goal_epoch,
-                    enums::NavigationGoalState::FAILED,
-                    &reason,
-                );
-                return Err(reason);
-            }
-            let (waypoints, used_exec_grid) =
-                if let Some(plan) = self.live_grid_path(mono_s, start_pos, goal_xyz) {
-                    match plan {
-                        Ok(points) => (points, true),
-                        Err(reason) => {
-                            self.counters.plans_failed += 1;
-                            self.goal_epoch_seq += 1;
-                            self.emit_goal_status(
-                                goal_pub,
-                                &task_id,
-                                &request_id,
-                                self.goal_epoch_seq,
-                                enums::NavigationGoalState::FAILED,
-                                &reason,
-                            );
-                            return Err(reason);
-                        }
-                    }
-                } else {
-                    let straight = sample_straight_line(start_pos, goal_xyz, 0.35);
-                    let start_to_goal_3d = start_to_goal_xy.hypot(goal_xyz[2] - start_pos[2]);
-                    if start_to_goal_3d > radius
-                        && self.scene.path_segment_blocked(
-                            start_pos,
-                            start_yaw,
-                            &straight,
-                            0,
-                            start_to_goal_3d.min(4.5),
-                            &self.geofence,
-                        )
-                    {
-                        let (detour_target, tail_idx) = if start_to_goal_xy <= 4.5 {
-                            (goal_xyz, None)
-                        } else {
-                            let idx = straight
-                                .iter()
-                                .enumerate()
-                                .min_by(|(_, a), (_, b)| {
-                                    let da = ((a[0] - start_pos[0]).hypot(a[1] - start_pos[1]) - 4.5).abs();
-                                    let db = ((b[0] - start_pos[0]).hypot(b[1] - start_pos[1]) - 4.5).abs();
-                                    da.total_cmp(&db)
-                                })
-                                .map(|(i, _)| i)
-                                .unwrap_or(straight.len() - 1);
-                            (straight[idx], Some(idx + 1))
-                        };
-                        let Some(mut detour) = self.scene.plan_local_detour_with_budget(
-                            start_pos,
-                            start_yaw,
-                            detour_target,
-                            &self.geofence,
-                            1200,
-                            0.015,
-                        ) else {
-                            let reason = "path_blocked_by_obstacle".to_owned();
-                            self.goal_epoch_seq += 1;
-                            let goal_epoch = self.goal_epoch_seq;
-                            self.emit_goal_status(
-                                goal_pub,
-                                &task_id,
-                                &request_id,
-                                goal_epoch,
-                                enums::NavigationGoalState::FAILED,
-                                &reason,
-                            );
-                            return Err(reason);
-                        };
-                        if let Some(idx) = tail_idx {
-                            if idx < straight.len() {
-                                detour.extend_from_slice(&straight[idx..]);
-                            }
-                        }
-                        (detour, false)
-                    } else {
-                        (straight, false)
-                    }
-                };
-            if !from_inspection && self.inspection_exec.active() {
-                self.cancel_active_inspection("superseded_by_new_goal", now_s);
-            }
-            self.cancel_active_waypoint_mission("superseded_by_new_goal");
-            self.cancel_pending_goal("superseded_by_new_goal", goal_pub);
-            if let Some(prev) = self.active_goal.take() {
-                prev.cancel_flag.store(true, Ordering::SeqCst);
-                let reason = if prev.segment.is_some() {
-                    "preempted_by_goal"
-                } else {
-                    "superseded_by_new_goal"
-                };
-                self.emit_goal_terminal(
-                    &prev,
-                    enums::NavigationGoalState::CANCELLED,
-                    SEGMENT_STATE_CANCELLED,
-                    reason,
-                    goal_pub,
-                    seg_status_pub,
-                );
-            }
-            if !keep_running {
-                self.reset_goal_executors();
-                self.clear_global_path(Some(path_pub));
-                self.recovery_state = enums::NavigationRecoveryState::IDLE;
-            }
-            self.goal_epoch_seq += 1;
-            let goal_epoch = self.goal_epoch_seq;
-            self.plan_job_seq += 1;
-            let plan_job_id = self.plan_job_seq;
-            let cancel_flag = Arc::new(AtomicBool::new(false));
-            self.emit_goal_status(
-                goal_pub,
-                &task_id,
-                &request_id,
-                goal_epoch,
-                enums::NavigationGoalState::PLANNING,
-                "planning",
-            );
-            self.last_plan_accepted = true;
-            self.mppi_local.on_new_path();
-            self.recovery.reset_history();
-            self.blockage_gate.reset();
-            self.proactive_replan.reset();
-            self.last_global_path_points = waypoints.len();
-            self.last_global_path = waypoints.clone();
-            self.last_local_path_points = self.last_local_path_points.max(waypoints.len());
-            if self.last_local_path.is_empty() {
-                self.last_local_path = waypoints.clone();
-            }
-            let _ = path_pub.publish(&build_path_msg(&waypoints, &self.map_frame));
-            self.last_global_path_published = true;
-            self.tracker.set_path_with_yaw(
-                waypoints.clone(),
-                radius,
-                self.cfg.goal_height_tolerance_m,
-                Some(goal_yaw),
-                align_terminal_yaw,
-            );
-            let goal = ActiveGoal {
-                task_id: task_id.clone(),
-                request_id: request_id.clone(),
-                goal_epoch,
-                plan_job_id,
                 goal_xyz,
-                requested_goal_xyz: goal_xyz,
                 goal_yaw,
                 align_terminal_yaw,
-                acceptance_radius_m: radius,
-                requested_acceptance_radius_m: radius,
-                max_speed_mps: goal_speed_limit,
-                paused: false,
-                planning: false,
-                replan_in_flight: false,
-                semantic_replan_in_flight: false,
-                spline_dirty: true,
-                from_inspection,
-                from_waypoints: false,
-                chunk_steps: Vec::new(),
-                via_milestones: Vec::new(),
-                via_cursor_idx: 0,
-                execution_map: if used_exec_grid {
-                    self.exec_grid
-                        .as_ref()
-                        .map(|(grid, _)| (grid.session_id.clone(), grid.reset_epoch))
-                } else {
-                    None
-                },
-                segment: None,
-                reference_path_flat: flatten_path_xyz(&waypoints),
-                reference_path: waypoints,
+                radius,
+                goal_speed_limit,
+                true,
                 cancel_flag,
-            };
-            // Reset FSM before installing a replacement goal so keep_running same-task_id
-            // preemption during replan/backoff cannot latch LT_NAV_STATE_CANCELLED on the new epoch.
-            if keep_running {
-                self.nav_fsm.reset();
-            }
-            let fsm_goal = self.fsm_goal_for(&goal);
-            let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
-            self.active_goal = Some(goal);
-            self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
-            self.planning_state = enums::NavigationPlanningState::READY;
-            self.execution_state = enums::NavigationExecutionState::FOLLOWING;
-            self.recovery_state = enums::NavigationRecoveryState::IDLE;
-            self.failure_code.clear();
-            self.emit_goal_status(
-                goal_pub,
+            );
+            new_goal.from_inspection = from_inspection;
+            self.install_planning_goal(new_goal, keep_running);
+            return Ok(());
+        }
+        if self.has_configured_static_map() {
+            // Validate static map presence before cancelling any active goal.
+            return self.reject_new_goal(
                 &task_id,
                 &request_id,
-                goal_epoch,
-                enums::NavigationGoalState::PATH_ACTIVE,
-                "path_active",
+                "static_map_missing".to_owned(),
+                true,
+                goal_pub,
             );
         }
+
+        // Open-space / mapless 3D path checked against geofence & live 3D LocalObstacleMap
+        // before cancelling any currently executing goal.
+        if let Some(zone) = self
+            .geofence
+            .segment_violates_3d(start_pos, goal_xyz)
+            .map(str::to_owned)
+        {
+            return self.reject_new_goal(
+                &task_id,
+                &request_id,
+                format!("path_in_geofence:{zone}"),
+                false,
+                goal_pub,
+            );
+        }
+        if let Err(reason) =
+            super::validate_mapless_goal_3d(self, start_pos, start_yaw, goal_xyz, false)
+        {
+            return self.reject_new_goal(&task_id, &request_id, reason, true, goal_pub);
+        }
+        let (waypoints, used_exec_grid) =
+            if let Some(plan) = self.live_grid_path(mono_s, start_pos, goal_xyz) {
+                match plan {
+                    Ok(points) => (points, true),
+                    Err(reason) => {
+                        return self.reject_new_goal(&task_id, &request_id, reason, true, goal_pub);
+                    }
+                }
+            } else {
+                let straight = sample_straight_line(start_pos, goal_xyz, 0.35);
+                let start_to_goal_3d = (goal_xyz[0] - start_pos[0])
+                    .hypot(goal_xyz[1] - start_pos[1])
+                    .hypot(goal_xyz[2] - start_pos[2]);
+                if start_to_goal_3d > radius
+                    && self.scene.path_segment_blocked(
+                        start_pos,
+                        start_yaw,
+                        &straight,
+                        0,
+                        start_to_goal_3d.min(4.5),
+                        &self.geofence,
+                    )
+                {
+                    let Some(detour) =
+                        self.plan_mapless_detour_leg(start_pos, start_yaw, goal_xyz, 4.5, 1200, 0.015)
+                    else {
+                        return self.reject_new_goal(
+                            &task_id,
+                            &request_id,
+                            "path_blocked_by_obstacle".to_owned(),
+                            false,
+                            goal_pub,
+                        );
+                    };
+                    (detour, false)
+                } else {
+                    (straight, false)
+                }
+            };
+        if !from_inspection && self.inspection_exec.active() {
+            self.cancel_active_inspection("superseded_by_new_goal", now_s);
+        }
+        self.cancel_active_waypoint_mission("superseded_by_new_goal");
+        self.cancel_pending_goal("superseded_by_new_goal", goal_pub);
+        self.preempt_active_goal(
+            "preempted_by_goal",
+            "superseded_by_new_goal",
+            goal_pub,
+            seg_status_pub,
+        );
+        if !keep_running {
+            self.reset_goal_executors();
+            self.clear_global_path(Some(path_pub));
+            self.recovery_state = enums::NavigationRecoveryState::IDLE;
+        }
+        self.goal_epoch_seq += 1;
+        let goal_epoch = self.goal_epoch_seq;
+        self.plan_job_seq += 1;
+        let plan_job_id = self.plan_job_seq;
+        self.emit_goal_status(
+            goal_pub,
+            &task_id,
+            &request_id,
+            goal_epoch,
+            enums::NavigationGoalState::PLANNING,
+            "planning",
+        );
+        self.recovery.reset_history();
+        self.blockage_gate.reset();
+        self.last_local_path_points = self.last_local_path_points.max(waypoints.len());
+        if self.last_local_path.is_empty() {
+            self.last_local_path = waypoints.clone();
+        }
+        self.commit_global_path(waypoints.clone(), path_pub);
+        let mut goal = make_active_goal(
+            task_id.clone(),
+            request_id.clone(),
+            goal_epoch,
+            plan_job_id,
+            goal_xyz,
+            goal_xyz,
+            goal_yaw,
+            align_terminal_yaw,
+            radius,
+            goal_speed_limit,
+            false,
+            Arc::new(AtomicBool::new(false)),
+        );
+        goal.from_inspection = from_inspection;
+        goal.execution_map = used_exec_grid
+            .then(|| {
+                self.exec_grid
+                    .as_ref()
+                    .map(|(grid, _)| (grid.session_id.clone(), grid.reset_epoch))
+            })
+            .flatten();
+        goal.set_reference_path(waypoints);
+        // Reset FSM before installing a replacement goal so keep_running same-task_id
+        // preemption during replan/backoff cannot latch LT_NAV_STATE_CANCELLED on the new epoch.
+        if keep_running {
+            self.nav_fsm.reset();
+        }
+        let fsm_goal = self.fsm_goal_for(&goal);
+        let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
+        self.active_goal = Some(goal);
+        self.set_executing_states();
+        self.emit_goal_status(
+            goal_pub,
+            &task_id,
+            &request_id,
+            goal_epoch,
+            enums::NavigationGoalState::PATH_ACTIVE,
+            "path_active",
+        );
         Ok(())
     }
 
@@ -998,6 +1225,9 @@ impl NavdRuntime {
         if path.len() > self.cfg.segment_max_waypoints {
             return Err("segment_exceeds_max_waypoints".into());
         }
+        if self.path_hits_confirmed_glass(start, &path) {
+            return Err("glass_blocked".into());
+        }
         Ok(path)
     }
 
@@ -1007,26 +1237,18 @@ impl NavdRuntime {
         global_path_pub: Option<&lingtu_zenoh_bus::TypedPublisher<msg::Path>>,
         local_path_pub: Option<&lingtu_zenoh_bus::TypedPublisher<msg::Path>>,
     ) {
-        let (radius, goal_yaw, align_yaw) = match self.active_goal.as_mut() {
-            Some(goal) => {
-                if goal.segment.is_some() {
-                    if let Some(&last) = waypoints.last() {
-                        goal.goal_xyz = last;
-                    }
+        if let Some(goal) = self.active_goal.as_mut() {
+            if goal.segment.is_some() {
+                if let Some(&last) = waypoints.last() {
+                    goal.goal_xyz = last;
                 }
-                goal.set_reference_path(waypoints.clone());
-                goal.spline_dirty = true;
-                (
-                    goal.acceptance_radius_m,
-                    goal.segment.is_none().then_some(goal.goal_yaw),
-                    goal.align_terminal_yaw,
-                )
             }
-            None => (self.cfg.goal_reached_m, None, false),
-        };
+            goal.set_reference_path(waypoints.clone());
+            goal.grid_blocked_since_s = None;
+            goal.spline_dirty = true;
+        }
         self.last_plan_accepted = true;
         self.mppi_local.on_new_path();
-        self.proactive_replan.clear_pending();
         self.last_global_path_points = waypoints.len();
         self.last_global_path = waypoints.clone();
         self.last_local_path_points = waypoints.len();
@@ -1039,13 +1261,7 @@ impl NavdRuntime {
         if let Some(p) = local_path_pub {
             let _ = p.publish(&path_msg);
         }
-        self.tracker.set_path_with_yaw(
-            waypoints,
-            radius,
-            self.cfg.goal_height_tolerance_m,
-            goal_yaw,
-            align_yaw,
-        );
+        self.route.set_path(waypoints);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1060,6 +1276,42 @@ impl NavdRuntime {
         local_path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
     ) {
         self.counters.segment_rx += 1;
+        let pub_ack = |accepted: bool,
+                       session_id: &str,
+                       reset_epoch: u64,
+                       generation: u64,
+                       live: bool,
+                       reason: &str| {
+            let _ = ack_pub.publish(&msg::ExplorationSegmentAck {
+                header: now_header("map"),
+                request_id: req.request_id.clone(),
+                kind: req.kind,
+                accepted,
+                session_id: session_id.to_owned(),
+                reset_epoch,
+                generation,
+                live,
+                reason: reason.to_owned(),
+            });
+        };
+        let pub_status = |state: i32,
+                          session_id: &str,
+                          reset_epoch: u64,
+                          generation: u64,
+                          live: bool,
+                          reason: &str| {
+            let _ = status_pub.publish(&msg::ExplorationSegmentStatus {
+                header: now_header("map"),
+                request_id: req.request_id.clone(),
+                state,
+                session_id: session_id.to_owned(),
+                reset_epoch,
+                generation,
+                live,
+                reason: reason.to_owned(),
+            });
+        };
+
         if req.kind == SEGMENT_CMD_CANCEL {
             let active_seg = self.active_goal.as_ref().and_then(|g| g.segment.as_ref());
             let (gen, live) = active_seg
@@ -1068,76 +1320,31 @@ impl NavdRuntime {
             if active_seg.is_some() {
                 self.cancel_active_goal("cancelled", goal_pub, status_pub);
             }
-            let _ = ack_pub.publish(&msg::ExplorationSegmentAck {
-                header: now_header("map"),
-                request_id: req.request_id.clone(),
-                kind: req.kind,
-                accepted: true,
-                session_id: req.session_id.clone(),
-                reset_epoch: req.reset_epoch,
-                generation: gen,
-                live,
-                reason: "cancelled".to_owned(),
-            });
+            pub_ack(true, &req.session_id, req.reset_epoch, gen, live, "cancelled");
             return;
         }
         if req.kind != SEGMENT_CMD_EXECUTE {
-            let _ = ack_pub.publish(&msg::ExplorationSegmentAck {
-                header: now_header("map"),
-                request_id: req.request_id.clone(),
-                kind: req.kind,
-                accepted: false,
-                session_id: req.session_id.clone(),
-                reset_epoch: req.reset_epoch,
-                generation: 0,
-                live: false,
-                reason: "unknown_segment_kind".to_owned(),
-            });
+            pub_ack(false, &req.session_id, req.reset_epoch, 0, false, "unknown_segment_kind");
             return;
         }
 
         let reject = |reason: &str, gen: u64, live: bool, stale: bool| {
-            let _ = ack_pub.publish(&msg::ExplorationSegmentAck {
-                header: now_header("map"),
-                request_id: req.request_id.clone(),
-                kind: req.kind,
-                accepted: false,
-                session_id: req.session_id.clone(),
-                reset_epoch: req.reset_epoch,
-                generation: gen,
-                live,
-                reason: reason.to_owned(),
-            });
+            pub_ack(false, &req.session_id, req.reset_epoch, gen, live, reason);
             if stale {
-                let _ = status_pub.publish(&msg::ExplorationSegmentStatus {
-                    header: now_header("map"),
-                    request_id: req.request_id.clone(),
-                    state: SEGMENT_STATE_STALE_BINDING,
-                    session_id: req.session_id.clone(),
-                    reset_epoch: req.reset_epoch,
-                    generation: gen,
+                pub_status(
+                    SEGMENT_STATE_STALE_BINDING,
+                    &req.session_id,
+                    req.reset_epoch,
+                    gen,
                     live,
-                    reason: reason.to_owned(),
-                });
+                    reason,
+                );
             }
         };
 
-        if self.estop {
-            reject("estop_active", 0, false, false);
-            return;
-        }
-        if self.geofence.corrupt_on_load() {
-            reject("geofence_corrupt", 0, false, false);
-            return;
-        }
-        if self.control_mode != enums::NavigationControlMode::AUTONOMY {
-            reject("control_mode_not_autonomy", 0, false, false);
-            return;
-        }
         let mono_s = self.start_instant.elapsed().as_secs_f64();
-        let (gate_ready, gate_reason, _) = self.evaluate_gate(mono_s);
-        if !gate_ready {
-            reject(gate_reason, 0, false, false);
+        if let Err(reason) = self.check_autonomy_admission(mono_s, true, false) {
+            reject(&reason, 0, false, false);
             return;
         }
         let Some((pose_pos, pose_yaw)) = self.pose else {
@@ -1149,7 +1356,10 @@ impl NavdRuntime {
             req.target.position.y,
             req.target.position.z,
         ];
-        if let Some(zone) = self.geofence.violated_zone(target_xyz[0], target_xyz[1]) {
+        if let Some(zone) = self
+            .geofence
+            .violated_zone_3d(target_xyz[0], target_xyz[1], target_xyz[2])
+        {
             reject(&format!("goal_in_geofence:{zone}"), 0, false, false);
             return;
         }
@@ -1174,51 +1384,39 @@ impl NavdRuntime {
         // Mirror check_grid_goal: if the robot sits inside a near-body LiDAR blind spot
         // (up to 1.2 m on Dual MID-360) or doorway inflation margin while its 3D twin-cylinder
         // footprint is clear, snap start to the nearest traversable surface cell.
-        let snapped_start = ExecutionGrid::new(grid, self.cfg.segment_risk_resume)
-            .ok()
-            .and_then(|v| v.snap_free_near(pose_pos, 6));
-        let eff_start = self.resolve_snapped_grid_start(pose_pos, pose_yaw, snapped_start);
+        let eff_start = self.snap_grid_start(pose_pos, pose_yaw, self.cfg.segment_risk_resume, 6);
         let Some((grid, _)) = self.exec_grid.as_ref() else {
             reject("execution_grid_missing", 0, false, false);
             return;
         };
+        let (gen, live, session_id, reset_epoch) = (
+            grid.generation,
+            grid.live,
+            grid.session_id.clone(),
+            grid.reset_epoch,
+        );
         match self.plan_rolling_segment(grid, eff_start, target_xyz) {
             Ok(waypoints) => {
-                let gen = grid.generation;
-                let live = grid.live;
-                let session_id = grid.session_id.clone();
-                let reset_epoch = grid.reset_epoch;
                 let goal_xyz = waypoints.last().copied().unwrap_or(target_xyz);
                 let replacing_segment = self
                     .active_goal
                     .as_ref()
                     .is_some_and(|g| g.segment.is_some());
                 self.cancel_pending_goal("preempted_by_segment", goal_pub);
-                if let Some(prev) = self.active_goal.take() {
-                    prev.cancel_flag.store(true, Ordering::SeqCst);
-                    if prev.from_inspection {
-                        self.inspection_goal_dispatched = false;
-                    }
-                    self.emit_goal_terminal(
-                        &prev,
-                        enums::NavigationGoalState::CANCELLED,
-                        SEGMENT_STATE_CANCELLED,
-                        "preempted_by_segment",
-                        goal_pub,
-                        status_pub,
-                    );
-                }
+                self.preempt_active_goal(
+                    "preempted_by_segment",
+                    "preempted_by_segment",
+                    goal_pub,
+                    status_pub,
+                );
                 self.cancel_active_inspection("preempted_by_segment", now_s);
                 self.cancel_active_waypoint_mission("preempted_by_segment");
-                self.lost_recovery.reset();
-                self.pending_relocalize_request_id = None;
                 // Keep MPPI/smoother warm when rolling-replacing an active segment; reset FSM
                 // and recovery gates so the new segment starts with clean counters.
                 if replacing_segment {
                     self.nav_fsm.reset();
                     self.recovery.reset_history();
                     self.blockage_gate.reset();
-                    self.proactive_replan.reset();
                 } else {
                     self.reset_goal_executors();
                 }
@@ -1226,105 +1424,41 @@ impl NavdRuntime {
                 let goal_epoch = self.goal_epoch_seq;
                 self.plan_job_seq += 1;
                 let plan_job_id = self.plan_job_seq;
-                let goal = ActiveGoal {
-                    task_id: req.request_id.clone(),
-                    request_id: req.request_id.clone(),
+                let mut goal = make_active_goal(
+                    req.request_id.clone(),
+                    req.request_id.clone(),
                     goal_epoch,
                     plan_job_id,
                     goal_xyz,
-                    requested_goal_xyz: target_xyz,
-                    goal_yaw: 0.0,
-                    align_terminal_yaw: false,
-                    acceptance_radius_m: self.cfg.goal_reached_m,
-                    requested_acceptance_radius_m: self.cfg.goal_reached_m,
-                    max_speed_mps: None,
-                    paused: false,
-                    planning: false,
-                    replan_in_flight: false,
-                    semantic_replan_in_flight: false,
-                    spline_dirty: true,
-                    from_inspection: false,
-                    from_waypoints: false,
-                    chunk_steps: Vec::new(),
-                    via_milestones: Vec::new(),
-                    via_cursor_idx: 0,
-                    execution_map: Some((session_id.clone(), reset_epoch)),
-                    segment: Some(SegmentMeta {
-                        request_id: req.request_id.clone(),
-                        session_id: session_id.clone(),
-                        reset_epoch,
-                        generation: gen,
-                        live,
-                    }),
-                    reference_path_flat: flatten_path_xyz(&waypoints),
-                    reference_path: waypoints.clone(),
-                    cancel_flag: Arc::new(AtomicBool::new(false)),
-                };
+                    target_xyz,
+                    0.0,
+                    false,
+                    self.cfg.goal_reached_m,
+                    None,
+                    false,
+                    Arc::new(AtomicBool::new(false)),
+                );
+                goal.execution_map = Some((session_id.clone(), reset_epoch));
+                goal.segment = Some(SegmentMeta {
+                    request_id: req.request_id.clone(),
+                    session_id: session_id.clone(),
+                    reset_epoch,
+                    generation: gen,
+                    live,
+                });
+                goal.set_reference_path(waypoints.clone());
                 let fsm_goal = self.fsm_goal_for(&goal);
                 let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
                 self.active_goal = Some(goal);
                 self.install_grid_goal_path(waypoints, Some(global_path_pub), Some(local_path_pub));
-                self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
-                self.planning_state = enums::NavigationPlanningState::READY;
-                self.execution_state = enums::NavigationExecutionState::FOLLOWING;
-                self.recovery_state = enums::NavigationRecoveryState::IDLE;
-                self.failure_code.clear();
-                let _ = ack_pub.publish(&msg::ExplorationSegmentAck {
-                    header: now_header("map"),
-                    request_id: req.request_id.clone(),
-                    kind: req.kind,
-                    accepted: true,
-                    session_id: session_id.clone(),
-                    reset_epoch,
-                    generation: gen,
-                    live,
-                    reason: "accepted".to_owned(),
-                });
-                let _ = status_pub.publish(&msg::ExplorationSegmentStatus {
-                    header: now_header("map"),
-                    request_id: req.request_id.clone(),
-                    state: SEGMENT_STATE_ACCEPTED,
-                    session_id: session_id.clone(),
-                    reset_epoch,
-                    generation: gen,
-                    live,
-                    reason: "accepted".to_owned(),
-                });
-                let _ = status_pub.publish(&msg::ExplorationSegmentStatus {
-                    header: now_header("map"),
-                    request_id: req.request_id.clone(),
-                    state: SEGMENT_STATE_EXECUTING,
-                    session_id,
-                    reset_epoch,
-                    generation: gen,
-                    live,
-                    reason: "executing".to_owned(),
-                });
+                self.set_executing_states();
+                pub_ack(true, &session_id, reset_epoch, gen, live, "accepted");
+                pub_status(SEGMENT_STATE_ACCEPTED, &session_id, reset_epoch, gen, live, "accepted");
+                pub_status(SEGMENT_STATE_EXECUTING, &session_id, reset_epoch, gen, live, "executing");
             }
             Err(reason) => {
-                let gen = grid.generation;
-                let live = grid.live;
-                let _ = ack_pub.publish(&msg::ExplorationSegmentAck {
-                    header: now_header("map"),
-                    request_id: req.request_id.clone(),
-                    kind: req.kind,
-                    accepted: false,
-                    session_id: req.session_id.clone(),
-                    reset_epoch: req.reset_epoch,
-                    generation: gen,
-                    live,
-                    reason: reason.clone(),
-                });
-                let _ = status_pub.publish(&msg::ExplorationSegmentStatus {
-                    header: now_header("map"),
-                    request_id: req.request_id.clone(),
-                    state: SEGMENT_STATE_FAILED,
-                    session_id: req.session_id.clone(),
-                    reset_epoch: req.reset_epoch,
-                    generation: gen,
-                    live,
-                    reason,
-                });
+                pub_ack(false, &req.session_id, req.reset_epoch, gen, live, &reason);
+                pub_status(SEGMENT_STATE_FAILED, &req.session_id, req.reset_epoch, gen, live, &reason);
             }
         }
     }
@@ -1365,52 +1499,34 @@ impl NavdRuntime {
                     start,
                     result,
                 } => {
-                    let msg_out = match result {
-                        Ok(o) => msg::MultiPlanResult {
-                            header: now_header(&self.map_frame),
-                            request_id,
-                            feasible: o.feasible,
-                            start_valid: o.start_valid,
-                            reason: o.reason,
-                            elapsed_ms: o.elapsed_ms,
-                            total_distance_m: o.total_distance_m,
-                            planner: "octoplanner3d_rs".to_owned(),
-                            start: msg::Point {
-                                x: start[0],
-                                y: start[1],
-                                z: start[2],
-                            },
-                            ordered_indices: o.ordered_indices,
-                            legs: o.legs,
-                            path: o
+                    self.multi_plan_inflight.remove(&request_id);
+                    let mut msg_out = msg::MultiPlanResult {
+                        header: now_header(&self.map_frame),
+                        request_id: request_id.clone(),
+                        planner: "octoplanner3d_rs".to_owned(),
+                        start: msg::Point { x: start[0], y: start[1], z: start[2] },
+                        ..Default::default()
+                    };
+                    match result {
+                        Ok(o) => {
+                            msg_out.feasible = o.feasible;
+                            msg_out.start_valid = o.start_valid;
+                            msg_out.reason = o.reason;
+                            msg_out.elapsed_ms = o.elapsed_ms;
+                            msg_out.total_distance_m = o.total_distance_m;
+                            msg_out.ordered_indices = o.ordered_indices;
+                            msg_out.legs = o.legs;
+                            msg_out.path = o
                                 .path
                                 .into_iter()
-                                .map(|p| msg::Point {
-                                    x: p[0],
-                                    y: p[1],
-                                    z: p[2],
-                                })
-                                .collect(),
-                        },
-                        Err(e) => msg::MultiPlanResult {
-                            header: now_header(&self.map_frame),
-                            request_id,
-                            feasible: false,
-                            start_valid: false,
-                            reason: e,
-                            elapsed_ms: 0.0,
-                            total_distance_m: 0.0,
-                            planner: "octoplanner3d_rs".to_owned(),
-                            start: msg::Point {
-                                x: start[0],
-                                y: start[1],
-                                z: start[2],
-                            },
-                            ordered_indices: Vec::new(),
-                            legs: Vec::new(),
-                            path: Vec::new(),
-                        },
-                    };
+                                .map(|p| msg::Point { x: p[0], y: p[1], z: p[2] })
+                                .collect();
+                        }
+                        Err(e) => msg_out.reason = e,
+                    }
+                    if !request_id.is_empty() {
+                        self.multi_plan_cache.insert(request_id, msg_out.clone(), mono_s);
+                    }
                     let _ = multi_plan_res_pub.publish(&msg_out);
                 }
                 PlanWorkerReply::QueryPlanned {
@@ -1419,10 +1535,24 @@ impl NavdRuntime {
                     goal,
                     result,
                 } => {
-                    let msg_out = match result {
+                    self.plan_query_inflight.remove(&request_id);
+                    let mut msg_out = msg::PlanResult {
+                        header: now_header(&self.map_frame),
+                        request_id: request_id.clone(),
+                        planner: "octoplanner3d_rs".to_owned(),
+                        start: msg::Point { x: start[0], y: start[1], z: start[2] },
+                        goal: msg::Point { x: goal[0], y: goal[1], z: goal[2] },
+                        ..Default::default()
+                    };
+                    match result {
                         Ok(pr) => {
                             let ok = pr.ok && pr.reached_goal && !pr.path.is_empty();
-                            let reason = if ok {
+                            msg_out.feasible = ok;
+                            msg_out.start_valid = pr.meta.endpoint_failure
+                                != lingtu_mls_core::planner::LT_MLS_ENDPOINT_FAIL_START_SNAP
+                                && pr.meta.start_raw_outside_bounds == 0;
+                            msg_out.elapsed_ms = pr.elapsed_ms;
+                            msg_out.reason = if ok {
                                 "ok".to_owned()
                             } else if !pr.failure_reason.is_empty() {
                                 pr.failure_reason
@@ -1431,62 +1561,23 @@ impl NavdRuntime {
                             } else {
                                 "empty_path".to_owned()
                             };
-                            let start_valid = pr.meta.endpoint_failure
-                                != lingtu_mls_core::planner::LT_MLS_ENDPOINT_FAIL_START_SNAP
-                                && pr.meta.start_raw_outside_bounds == 0;
-                            msg::PlanResult {
-                                header: now_header(&self.map_frame),
-                                request_id,
-                                feasible: ok,
-                                start_valid,
-                                reason,
-                                elapsed_ms: pr.elapsed_ms,
-                                planner: "octoplanner3d_rs".to_owned(),
-                                start: msg::Point {
-                                    x: start[0],
-                                    y: start[1],
-                                    z: start[2],
-                                },
-                                goal: msg::Point {
-                                    x: goal[0],
-                                    y: goal[1],
-                                    z: goal[2],
-                                },
-                                path: if ok {
-                                    pr.path
-                                        .iter()
-                                        .map(|p| msg::Point {
-                                            x: p.point.x,
-                                            y: p.point.y,
-                                            z: p.point.z,
-                                        })
-                                        .collect()
-                                } else {
-                                    Vec::new()
-                                },
+                            if ok {
+                                msg_out.path = pr
+                                    .path
+                                    .iter()
+                                    .map(|p| msg::Point {
+                                        x: p.point.x,
+                                        y: p.point.y,
+                                        z: p.point.z,
+                                    })
+                                    .collect();
                             }
                         }
-                        Err(e) => msg::PlanResult {
-                            header: now_header(&self.map_frame),
-                            request_id,
-                            feasible: false,
-                            start_valid: false,
-                            reason: e,
-                            elapsed_ms: 0.0,
-                            planner: "octoplanner3d_rs".to_owned(),
-                            start: msg::Point {
-                                x: start[0],
-                                y: start[1],
-                                z: start[2],
-                            },
-                            goal: msg::Point {
-                                x: goal[0],
-                                y: goal[1],
-                                z: goal[2],
-                            },
-                            path: Vec::new(),
-                        },
-                    };
+                        Err(e) => msg_out.reason = e,
+                    }
+                    if !request_id.is_empty() {
+                        self.plan_query_cache.insert(request_id, msg_out.clone(), mono_s);
+                    }
                     let _ = plan_result_pub.publish(&msg_out);
                 }
                 PlanWorkerReply::GoalPlanned {
@@ -1495,406 +1586,277 @@ impl NavdRuntime {
                     request_id,
                     result,
                 } => {
-                    // Check background `continue_motion` replacement goal first.
-                    if self
-                        .pending_goal
-                        .as_ref()
-                        .is_some_and(|p| p.plan_job_id == plan_job_id)
-                    {
-                        let mut pending = self.pending_goal.take().unwrap();
-                        let goal_epoch = pending.goal_epoch;
-                        match result {
-                            Ok(pr) if pr.ok && pr.reached_goal && !pr.path.is_empty() => {
-                                self.counters.plans_succeeded += 1;
-                                let pts: Vec<[f64; 3]> = pr
+                    let planned = match result {
+                        Ok(pr) if pr.ok && pr.reached_goal && !pr.path.is_empty() => {
+                            Ok(PlannedRoute {
+                                pts: pr
                                     .path
                                     .iter()
                                     .map(|p| [p.point.x, p.point.y, p.point.z])
-                                    .collect();
-                                if let Some(&last) = pts.last() {
-                                    let snap_xy = (last[0] - pending.requested_goal_xyz[0])
-                                        .hypot(last[1] - pending.requested_goal_xyz[1]);
-                                    let floor_rad =
-                                        0.05_f64.min(pending.requested_acceptance_radius_m);
-                                    pending.acceptance_radius_m =
-                                        (pending.requested_acceptance_radius_m - snap_xy)
-                                            .max(floor_rad);
-                                    pending.goal_xyz = last;
-                                }
-                                if let Some(prev) = self.active_goal.take() {
-                                    prev.cancel_flag.store(true, Ordering::SeqCst);
-                                    self.emit_goal_terminal(
-                                        &prev,
-                                        enums::NavigationGoalState::CANCELLED,
-                                        SEGMENT_STATE_CANCELLED,
-                                        "superseded_by_new_goal",
-                                        goal_pub,
-                                        seg_status_pub,
-                                    );
-                                }
-                                self.last_plan_accepted = true;
-                                self.mppi_local.on_new_path();
-                                self.recovery.reset_history();
-                                self.blockage_gate.reset();
-                                self.proactive_replan.reset();
-                                self.last_global_path_points = pts.len();
-                                self.last_global_path = pts.clone();
-                                let _ = path_pub.publish(&build_path_msg(&pts, &self.map_frame));
-                                self.last_global_path_published = true;
-                                self.tracker.set_path_with_yaw(
-                                    pts.clone(),
-                                    pending.acceptance_radius_m,
-                                    self.cfg.goal_height_tolerance_m,
-                                    Some(pending.goal_yaw),
-                                    pending.align_terminal_yaw,
-                                );
-                                pending.planning = false;
-                                pending.spline_dirty = true;
-                                pending.set_reference_path(pts);
-                                // Reset FSM before installing the replacement goal so same-task_id
-                                // preemption during replan/backoff cannot latch CANCELLED on the new epoch.
-                                self.nav_fsm.reset();
-                                let fsm_goal = self.fsm_goal_for(&pending);
-                                let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
-                                self.active_goal = Some(pending);
-                                self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
-                                self.planning_state = enums::NavigationPlanningState::READY;
-                                self.execution_state = enums::NavigationExecutionState::FOLLOWING;
-                                self.recovery_state = enums::NavigationRecoveryState::IDLE;
-                                self.failure_code.clear();
-                                self.emit_goal_status(
-                                    goal_pub,
-                                    &task_id,
-                                    &request_id,
-                                    goal_epoch,
-                                    enums::NavigationGoalState::PATH_ACTIVE,
-                                    "path_active",
-                                );
-                            }
-                            Ok(pr) => {
-                                self.counters.plans_failed += 1;
-                                let reason = if !pr.failure_reason.is_empty() {
-                                    pr.failure_reason
-                                } else if pr.ok && !pr.reached_goal {
-                                    "goal_unreachable".to_owned()
-                                } else {
-                                    "plan_failed".to_owned()
-                                };
-                                self.emit_goal_status(
-                                    goal_pub,
-                                    &task_id,
-                                    &request_id,
-                                    goal_epoch,
-                                    enums::NavigationGoalState::FAILED,
-                                    &reason,
-                                );
-                            }
-                            Err(reason) => {
-                                self.counters.plans_failed += 1;
-                                self.emit_goal_status(
-                                    goal_pub,
-                                    &task_id,
-                                    &request_id,
-                                    goal_epoch,
-                                    enums::NavigationGoalState::FAILED,
-                                    &reason,
-                                );
-                            }
+                                    .collect(),
+                                milestones: Vec::new(),
+                                skipped: Vec::new(),
+                                active_reason: "path_active",
+                                replan_reason: "path_replanned",
+                                supersede_reason: "superseded_by_new_goal",
+                                is_chain: false,
+                            })
                         }
-                        continue;
-                    }
-
-                    let matches = self
-                        .active_goal
-                        .as_ref()
-                        .is_some_and(|g| g.plan_job_id == plan_job_id);
-                    if !matches {
-                        continue;
-                    }
-                    let (goal_epoch, was_replan, was_semantic_replan, was_paused) = {
-                        let g = self.active_goal.as_ref().unwrap();
-                        (
-                            g.goal_epoch,
-                            g.replan_in_flight,
-                            g.semantic_replan_in_flight,
-                            g.paused,
-                        )
+                        Ok(pr) if !pr.failure_reason.is_empty() => Err(pr.failure_reason),
+                        Ok(pr) if pr.ok && !pr.reached_goal => Err("goal_unreachable".to_owned()),
+                        Ok(_) => Err("plan_failed".to_owned()),
+                        Err(reason) => Err(reason),
                     };
-                    match result {
-                        Ok(pr) if pr.ok && pr.reached_goal && !pr.path.is_empty() => {
-                            self.counters.plans_succeeded += 1;
-                            let pts: Vec<[f64; 3]> = pr
-                                .path
-                                .iter()
-                                .map(|p| [p.point.x, p.point.y, p.point.z])
-                                .collect();
-                            let (radius, goal_yaw, align_yaw, fsm_goal) = {
-                                let g = self.active_goal.as_mut().unwrap();
-                                g.planning = false;
-                                g.replan_in_flight = false;
-                                g.semantic_replan_in_flight = false;
-                                g.spline_dirty = true;
-                                if let Some(&last) = pts.last() {
-                                    let snap_xy = (last[0] - g.requested_goal_xyz[0])
-                                        .hypot(last[1] - g.requested_goal_xyz[1]);
-                                    let floor_rad = 0.05_f64.min(g.requested_acceptance_radius_m);
-                                    g.acceptance_radius_m =
-                                        (g.requested_acceptance_radius_m - snap_xy).max(floor_rad);
-                                    g.goal_xyz = last;
-                                }
-                                g.set_reference_path(pts.clone());
-                                (
-                                    g.acceptance_radius_m,
-                                    g.goal_yaw,
-                                    g.align_terminal_yaw,
-                                    FsmGoal {
-                                        task_id: g.task_id.clone(),
-                                        request_id: g.task_id.clone(),
-                                        active_goal_epoch: g.goal_epoch,
-                                        map_identity: self.fsm_map_identity(),
-                                    },
-                                )
-                            };
-                            self.last_plan_accepted = true;
-                            self.mppi_local.on_new_path();
-                            self.proactive_replan.clear_pending();
-                            self.last_global_path_points = pts.len();
-                            self.last_global_path = pts.clone();
-                            let _ = path_pub.publish(&build_path_msg(&pts, &self.map_frame));
-                            self.last_global_path_published = true;
-                            self.tracker.set_path_with_yaw(
-                                pts,
-                                radius,
-                                self.cfg.goal_height_tolerance_m,
-                                Some(goal_yaw),
-                                align_yaw,
-                            );
-                            if was_paused {
-                                // Keep the goal paused while storing the planned path for RESUME.
-                                let _ = self.nav_fsm.sync_paused(true, mono_s, false);
-                                self.lifecycle_state = enums::NavigationLifecycle::PAUSED;
-                                self.planning_state = enums::NavigationPlanningState::READY;
-                                self.execution_state = enums::NavigationExecutionState::IDLE;
-                                self.recovery_state = enums::NavigationRecoveryState::IDLE;
-                                self.failure_code.clear();
-                            } else {
-                                if was_replan {
-                                    let _ = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, true);
-                                } else if !was_semantic_replan {
-                                    let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
-                                }
-                                self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
-                                self.planning_state = enums::NavigationPlanningState::READY;
-                                self.execution_state = enums::NavigationExecutionState::FOLLOWING;
-                                self.recovery_state = enums::NavigationRecoveryState::IDLE;
-                                self.failure_code.clear();
-                                self.emit_goal_status(
-                                    goal_pub,
-                                    &task_id,
-                                    &request_id,
-                                    goal_epoch,
-                                    enums::NavigationGoalState::PATH_ACTIVE,
-                                    if was_replan || was_semantic_replan {
-                                        "path_replanned"
-                                    } else {
-                                        "path_active"
-                                    },
-                                );
-                            }
-                        }
-                        Ok(pr) => {
-                            let reason = if !pr.failure_reason.is_empty() {
-                                pr.failure_reason
-                            } else if pr.ok && !pr.reached_goal {
-                                "goal_unreachable".to_owned()
-                            } else {
-                                "plan_failed".to_owned()
-                            };
-                            if was_replan && was_paused {
-                                if let Some(g) = self.active_goal.as_mut() {
-                                    g.replan_in_flight = false;
-                                    g.semantic_replan_in_flight = false;
-                                }
-                                let _ = self.nav_fsm.sync_paused(true, mono_s, false);
-                                self.planning_state = enums::NavigationPlanningState::FAILED;
-                                self.lifecycle_state = enums::NavigationLifecycle::PAUSED;
-                                self.recovery_state = enums::NavigationRecoveryState::IDLE;
-                            } else if was_replan {
-                                self.prune_cleared_fsm_blockages(mono_s, None, true);
-                                let on_stair = self
-                                    .pose
-                                    .zip(self.active_goal.as_ref())
-                                    .is_some_and(|((pos, _), g)| {
-                                        ref_route_on_stair(pos, &g.reference_path_flat)
-                                    });
-                                let fsm_goal = {
-                                    let g = self.active_goal.as_mut().unwrap();
-                                    g.replan_in_flight = false;
-                                    g.semantic_replan_in_flight = false;
-                                    FsmGoal {
-                                        task_id: g.task_id.clone(),
-                                        request_id: g.task_id.clone(),
-                                        active_goal_epoch: g.goal_epoch,
-                                        map_identity: self.fsm_map_identity(),
-                                    }
-                                };
-                                let dec = self.nav_fsm.on_plan_done_with_recovery(
-                                    &fsm_goal,
-                                    mono_s,
-                                    false,
-                                    !on_stair,
-                                );
-                                if let Some((pos, yaw)) = self.pose {
-                                    if dec.action == LT_NAV_ACTION_IGNORE {
-                                        // Un-tracked replan (e.g. post-takeover nudge) failed:
-                                        // escalate cleanly through FSM instead of stranding in PLANNING.
-                                        self.planning_state =
-                                            enums::NavigationPlanningState::FAILED;
-                                        let fallback_dec = self.nav_fsm.on_trigger(
-                                            &fsm_goal,
-                                            LT_TRIGGER_UNLOCATED_BLOCKED,
-                                            Some(pos),
-                                            mono_s,
-                                            true,
-                                            &reason,
-                                        );
-                                        self.apply_fsm_decision(
-                                            &fallback_dec,
-                                            pos,
-                                            yaw,
-                                            mono_s,
-                                            goal_pub,
-                                            local_path_pub,
-                                            seg_status_pub,
-                                        );
-                                    } else {
-                                        self.apply_fsm_decision(
-                                            &dec,
-                                            pos,
-                                            yaw,
-                                            mono_s,
-                                            goal_pub,
-                                            local_path_pub,
-                                            seg_status_pub,
-                                        );
-                                    }
-                                } else {
-                                    self.counters.plans_failed += 1;
-                                    self.fail_active_goal(
-                                        &reason,
-                                        SEGMENT_STATE_FAILED,
-                                        goal_pub,
-                                        seg_status_pub,
-                                    );
-                                }
-                            } else if was_semantic_replan {
-                                if let Some(g) = self.active_goal.as_mut() {
-                                    g.semantic_replan_in_flight = false;
-                                }
-                            } else {
-                                self.counters.plans_failed += 1;
-                                self.fail_active_goal(
-                                    &reason,
-                                    SEGMENT_STATE_FAILED,
-                                    goal_pub,
-                                    seg_status_pub,
-                                );
-                            }
-                        }
-                        Err(reason) => {
-                            if was_replan && was_paused {
-                                if let Some(g) = self.active_goal.as_mut() {
-                                    g.replan_in_flight = false;
-                                    g.semantic_replan_in_flight = false;
-                                }
-                                let _ = self.nav_fsm.sync_paused(true, mono_s, false);
-                                self.planning_state = enums::NavigationPlanningState::FAILED;
-                                self.lifecycle_state = enums::NavigationLifecycle::PAUSED;
-                                self.recovery_state = enums::NavigationRecoveryState::IDLE;
-                            } else if was_replan {
-                                self.prune_cleared_fsm_blockages(mono_s, None, true);
-                                let on_stair = self
-                                    .pose
-                                    .zip(self.active_goal.as_ref())
-                                    .is_some_and(|((pos, _), g)| {
-                                        ref_route_on_stair(pos, &g.reference_path_flat)
-                                    });
-                                let fsm_goal = {
-                                    let g = self.active_goal.as_mut().unwrap();
-                                    g.replan_in_flight = false;
-                                    g.semantic_replan_in_flight = false;
-                                    FsmGoal {
-                                        task_id: g.task_id.clone(),
-                                        request_id: g.task_id.clone(),
-                                        active_goal_epoch: g.goal_epoch,
-                                        map_identity: self.fsm_map_identity(),
-                                    }
-                                };
-                                let dec = self.nav_fsm.on_plan_done_with_recovery(
-                                    &fsm_goal,
-                                    mono_s,
-                                    false,
-                                    !on_stair,
-                                );
-                                if let Some((pos, yaw)) = self.pose {
-                                    if dec.action == LT_NAV_ACTION_IGNORE {
-                                        self.planning_state =
-                                            enums::NavigationPlanningState::FAILED;
-                                        let fallback_dec = self.nav_fsm.on_trigger(
-                                            &fsm_goal,
-                                            LT_TRIGGER_UNLOCATED_BLOCKED,
-                                            Some(pos),
-                                            mono_s,
-                                            true,
-                                            &reason,
-                                        );
-                                        self.apply_fsm_decision(
-                                            &fallback_dec,
-                                            pos,
-                                            yaw,
-                                            mono_s,
-                                            goal_pub,
-                                            local_path_pub,
-                                            seg_status_pub,
-                                        );
-                                    } else {
-                                        self.apply_fsm_decision(
-                                            &dec,
-                                            pos,
-                                            yaw,
-                                            mono_s,
-                                            goal_pub,
-                                            local_path_pub,
-                                            seg_status_pub,
-                                        );
-                                    }
-                                } else {
-                                    self.counters.plans_failed += 1;
-                                    self.fail_active_goal(
-                                        &reason,
-                                        SEGMENT_STATE_FAILED,
-                                        goal_pub,
-                                        seg_status_pub,
-                                    );
-                                }
-                            } else if was_semantic_replan {
-                                if let Some(g) = self.active_goal.as_mut() {
-                                    g.semantic_replan_in_flight = false;
-                                }
-                            } else {
-                                self.counters.plans_failed += 1;
-                                self.fail_active_goal(
-                                    &reason,
-                                    SEGMENT_STATE_FAILED,
-                                    goal_pub,
-                                    seg_status_pub,
-                                );
-                            }
-                        }
-                    }
+                    self.apply_plan_reply(
+                        plan_job_id,
+                        task_id,
+                        request_id,
+                        planned,
+                        mono_s,
+                        goal_pub,
+                        path_pub,
+                        local_path_pub,
+                        seg_status_pub,
+                    );
                 }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_plan_reply(
+        &mut self,
+        plan_job_id: u64,
+        task_id: String,
+        request_id: String,
+        planned: Result<PlannedRoute, String>,
+        mono_s: f64,
+        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
+        path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+        local_path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
+        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
+    ) {
+        // 1. Background `continue_motion` replacement goal or waypoint chunk.
+        if self
+            .pending_goal
+            .as_ref()
+            .is_some_and(|p| p.plan_job_id == plan_job_id)
+        {
+            let mut pending = self.pending_goal.take().unwrap();
+            let goal_epoch = pending.goal_epoch;
+            let is_chain = pending.from_waypoints;
+            match planned {
+                Ok(route) => {
+                    self.counters.plans_succeeded += 1;
+                    let (active_reason, supersede_reason, route_is_chain) =
+                        (route.active_reason, route.supersede_reason, route.is_chain);
+                    if route_is_chain {
+                        self.record_waypoint_inline_skips(
+                            &route.skipped,
+                            route.milestones.first().map(|m| &m.step),
+                        );
+                    }
+                    let pts = apply_route_to_goal(&mut pending, route);
+                    pending.planning = false;
+                    pending.spline_dirty = true;
+                    self.preempt_active_goal(
+                        supersede_reason,
+                        supersede_reason,
+                        goal_pub,
+                        seg_status_pub,
+                    );
+                    self.recovery.reset_history();
+                    self.blockage_gate.reset();
+                    self.commit_global_path(pts, path_pub);
+                    // Reset FSM before installing the replacement goal so same-task_id
+                    // preemption during replan/backoff cannot latch CANCELLED on the new epoch.
+                    self.nav_fsm.reset();
+                    let fsm_goal = self.fsm_goal_for(&pending);
+                    let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
+                    self.active_goal = Some(pending);
+                    self.set_executing_states();
+                    if route_is_chain {
+                        if let Some(m) = self.waypoint_mission.as_mut() {
+                            m.state = enums::WaypointMissionState::EXECUTING;
+                        }
+                        self.waypoint_status_dirty = true;
+                    }
+                    self.emit_goal_status(
+                        goal_pub,
+                        &task_id,
+                        &request_id,
+                        goal_epoch,
+                        enums::NavigationGoalState::PATH_ACTIVE,
+                        active_reason,
+                    );
+                }
+                Err(reason) => {
+                    self.counters.plans_failed += 1;
+                    self.emit_goal_status(
+                        goal_pub,
+                        &task_id,
+                        &request_id,
+                        goal_epoch,
+                        enums::NavigationGoalState::FAILED,
+                        &reason,
+                    );
+                    if is_chain {
+                        if let Some(action) = self
+                            .waypoint_mission
+                            .as_mut()
+                            .map(|m| m.on_leg_failed(&reason, mono_s))
+                        {
+                            self.waypoint_status_dirty = true;
+                            match action {
+                                MissionAction::DispatchChunk { .. } => {
+                                    self.waypoint_pending_dispatch = Some(false);
+                                }
+                                MissionAction::Finished | MissionAction::Failed(_) => {
+                                    self.preempt_active_goal(
+                                        "waypoint_mission_terminated",
+                                        "waypoint_mission_terminated",
+                                        goal_pub,
+                                        seg_status_pub,
+                                    );
+                                    self.reset_goal_executors();
+                                    self.clear_global_path(Some(path_pub));
+                                    self.clear_local_path(Some(local_path_pub));
+                                }
+                                MissionAction::None => {}
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // 2. Active goal or waypoint chunk (initial plan or dynamic obstacle replan).
+        if !self
+            .active_goal
+            .as_ref()
+            .is_some_and(|g| g.plan_job_id == plan_job_id)
+        {
+            return;
+        }
+        let (goal_epoch, was_replan, was_semantic_replan, was_paused) = {
+            let g = self.active_goal.as_ref().unwrap();
+            (
+                g.goal_epoch,
+                g.replan_in_flight,
+                g.semantic_replan_in_flight,
+                g.paused,
+            )
+        };
+        match planned {
+            Ok(route) => {
+                self.counters.plans_succeeded += 1;
+                let (active_reason, replan_reason, is_chain) =
+                    (route.active_reason, route.replan_reason, route.is_chain);
+                if is_chain {
+                    self.record_waypoint_inline_skips(
+                        &route.skipped,
+                        route.milestones.first().map(|m| &m.step),
+                    );
+                }
+                let pts = {
+                    let g = self.active_goal.as_mut().unwrap();
+                    g.planning = false;
+                    g.replan_in_flight = false;
+                    g.semantic_replan_in_flight = false;
+                    g.spline_dirty = true;
+                    apply_route_to_goal(g, route)
+                };
+                let fsm_goal = self.fsm_goal_for(self.active_goal.as_ref().unwrap());
+                self.commit_global_path(pts, path_pub);
+                if was_paused {
+                    // Keep the goal paused while storing the planned path for RESUME.
+                    let _ = self.nav_fsm.sync_paused(true, mono_s, false);
+                    self.lifecycle_state = enums::NavigationLifecycle::PAUSED;
+                    self.planning_state = enums::NavigationPlanningState::READY;
+                    self.execution_state = enums::NavigationExecutionState::IDLE;
+                    self.recovery_state = enums::NavigationRecoveryState::IDLE;
+                    self.failure_code.clear();
+                } else {
+                    if was_replan {
+                        let _ = self.nav_fsm.on_plan_done(&fsm_goal, mono_s, true);
+                    } else if !was_semantic_replan {
+                        let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
+                    }
+                    self.set_executing_states();
+                    if is_chain {
+                        if let Some(m) = self.waypoint_mission.as_mut() {
+                            m.state = enums::WaypointMissionState::EXECUTING;
+                        }
+                        self.waypoint_status_dirty = true;
+                    }
+                    self.emit_goal_status(
+                        goal_pub,
+                        &task_id,
+                        &request_id,
+                        goal_epoch,
+                        enums::NavigationGoalState::PATH_ACTIVE,
+                        if was_replan || was_semantic_replan {
+                            replan_reason
+                        } else {
+                            active_reason
+                        },
+                    );
+                }
+            }
+            Err(reason) => {
+                if was_replan && was_paused {
+                    if let Some(g) = self.active_goal.as_mut() {
+                        g.replan_in_flight = false;
+                        g.semantic_replan_in_flight = false;
+                    }
+                    let _ = self.nav_fsm.sync_paused(true, mono_s, false);
+                    self.planning_state = enums::NavigationPlanningState::FAILED;
+                    self.lifecycle_state = enums::NavigationLifecycle::PAUSED;
+                    self.recovery_state = enums::NavigationRecoveryState::IDLE;
+                } else if was_replan {
+                    self.prune_cleared_fsm_blockages(mono_s, None, true);
+                    let on_stair = self.pose.is_some_and(|(pos, _)| self.on_steep_stair(pos));
+                    if let Some(g) = self.active_goal.as_mut() {
+                        g.replan_in_flight = false;
+                        g.semantic_replan_in_flight = false;
+                    }
+                    let fsm_goal = self.fsm_goal_for(self.active_goal.as_ref().unwrap());
+                    self.planning_state = enums::NavigationPlanningState::FAILED;
+                    let dec = self.nav_fsm.on_plan_done_with_recovery(
+                        &fsm_goal,
+                        mono_s,
+                        false,
+                        !on_stair,
+                    );
+                    if let Some((pos, yaw)) = self.pose {
+                        self.apply_fsm_decision(
+                            &dec,
+                            pos,
+                            yaw,
+                            mono_s,
+                            goal_pub,
+                            local_path_pub,
+                            seg_status_pub,
+                        );
+                    } else {
+                        self.counters.plans_failed += 1;
+                        self.fail_active_goal(
+                            &reason,
+                            SEGMENT_STATE_FAILED,
+                            goal_pub,
+                            seg_status_pub,
+                        );
+                    }
+                } else if was_semantic_replan {
+                    if let Some(g) = self.active_goal.as_mut() {
+                        g.semantic_replan_in_flight = false;
+                    }
+                } else {
+                    self.counters.plans_failed += 1;
+                    self.fail_active_goal(&reason, SEGMENT_STATE_FAILED, goal_pub, seg_status_pub);
+                }
+            }
+        }
+    }
 }

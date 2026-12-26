@@ -1,16 +1,18 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::fast_grid::{fast_map_with_capacity, fast_set_with_capacity, ColumnGrid, FastHashMap, FastHashSet};
+use crate::adjacency::{self, CsrAdjacency, MetricStep};
+use crate::fast_grid::{fast_set_with_capacity, ColumnGrid, FastHashSet};
 use crate::ground_query::{self, GroundQueryFailure};
+use crate::nodes::{MetricOccClearance, MIN_COMPONENT_CELLS};
 use crate::pcd::{self, MetricBounds, PcdError};
+use crate::surfaces::MetricOccupied;
 #[cfg(test)]
 use crate::SurfaceGraph;
-use crate::stable_graph::{LocalWallUpdate, SurfaceGraphSlotOps, WallSeedSource};
 use crate::{
-    edges, query, route_check, surfaces, GraphConfig, IncrementalGraph, LtMlsGroundConfig,
-    LtMlsMetricRegion, LtMlsPose, PlannerArtifact, RegionBounds, RegionUpdateReport, SurfaceCell,
-    SurfaceConfig, SurfaceMap,
+    edges, query, route_check, surfaces, GraphConfig, LtMlsGroundConfig, LtMlsMetricRegion,
+    LtMlsPose, PlannerArtifact, RegionBounds, RegionUpdateReport, SurfaceCell, SurfaceConfig,
+    SurfaceMap,
 };
 
 const DEDUP_HASH_THRESHOLD: usize = 4096;
@@ -194,14 +196,6 @@ fn sort_dedup_cells(mut cells: Vec<SurfaceCell>) -> Vec<SurfaceCell> {
     merge_sorted_dedup(&out, &overflow)
 }
 
-pub(crate) struct WallPatchBase {
-    pub(crate) columns: Arc<ColumnGrid<(i32, u32)>>,
-    pub(crate) wall: Vec<f32>,
-    pub(crate) overlay: FastHashMap<SurfaceCell, f32>,
-    pub(crate) has_any_wall: bool,
-    pub(crate) dirty: Vec<RegionBounds>,
-}
-
 /// Persistent Rust-side planner state for map updates.
 ///
 /// Product and mapd adapters can own this value across queries. It keeps the
@@ -211,54 +205,250 @@ pub struct PlannerState {
     pub(crate) occupied: Vec<SurfaceCell>,
     /// Per-voxel top elevation (`max_z`, meters) aligned 1:1 with `occupied` for PCD maps.
     pub(crate) occupied_z: Vec<f32>,
+    /// Per-voxel bottom elevation (`min_z`, meters) aligned 1:1 with `occupied` for PCD maps.
+    pub(crate) occupied_min_z: Vec<f32>,
     /// Metric step limit (meters) used when building the prepared graph (`0.0` = integer-cell mode).
     pub(crate) metric_step_limit_m: f32,
+    /// Metric headroom clearance (meters) used for surface extraction & wall tests (`0.0` = integer-cell mode).
+    pub(crate) metric_clearance_m: f32,
     pub(crate) known_free: Vec<SurfaceCell>,
     pub(crate) surface_config: SurfaceConfig,
     pub(crate) graph_config: GraphConfig,
     pub(crate) artifact: PlannerArtifact,
-    pub(crate) incremental_graph: Option<IncrementalGraph>,
+    // Retained as Option<()> for cache.rs struct-literal compatibility.
+    #[allow(dead_code)]
+    pub(crate) incremental_graph: Option<()>,
     pub(crate) surface_source: bool,
     pub(crate) bounds: Option<MetricBounds>,
     pub(crate) resolution: Option<f64>,
     pub(crate) query_surface: std::sync::OnceLock<query::Surface>,
     pub(crate) geometry_index: std::sync::OnceLock<route_check::Index>,
-    pub(crate) wall_patch_base: Option<WallPatchBase>,
+    // Retained as Option<()> for cache.rs struct-literal compatibility.
+    #[allow(dead_code)]
+    pub(crate) wall_patch_base: Option<()>,
+}
+
+/// Linear sorted-slice intersection retaining only cells present in `keep_sorted`.
+fn retain_in_sorted(cells: &mut Vec<SurfaceCell>, keep_sorted: &[SurfaceCell]) {
+    let mut j = 0usize;
+    cells.retain(|&c| {
+        while j < keep_sorted.len() && keep_sorted[j] < c {
+            j += 1;
+        }
+        j < keep_sorted.len() && keep_sorted[j] == c
+    });
+}
+
+/// Prune tiny isolated surface components with `< MIN_COMPONENT_CELLS` connected
+/// cells (matching DimOS `MIN_COMPONENT_CELLS = 4`) before Voronoi node placement
+/// and `.nav/` cache serialization, remapping CSR adjacency in O(V + E).
+fn prune_small_surface_components(
+    surface: &mut SurfaceMap,
+    all_cells: &mut Vec<SurfaceCell>,
+    surface_z: &mut Option<Vec<f32>>,
+    columns: &mut Arc<ColumnGrid<(i32, u32)>>,
+    adjacency: &mut CsrAdjacency,
+) {
+    let n = all_cells.len();
+    if n < MIN_COMPONENT_CELLS {
+        return;
+    }
+    let mut seen = vec![false; n];
+    let mut keep = vec![false; n];
+    let mut stack = Vec::with_capacity(64);
+    let mut comp = Vec::with_capacity(64);
+    let mut kept_count = 0usize;
+    for seed in 0..n {
+        if seen[seed] {
+            continue;
+        }
+        seen[seed] = true;
+        stack.clear();
+        comp.clear();
+        stack.push(seed);
+        comp.push(seed);
+        while let Some(u) = stack.pop() {
+            for &(v_u32, _) in adjacency.neighbors(u) {
+                let v = v_u32 as usize;
+                if !seen[v] {
+                    seen[v] = true;
+                    stack.push(v);
+                    comp.push(v);
+                }
+            }
+        }
+        if comp.len() >= MIN_COMPONENT_CELLS {
+            kept_count += comp.len();
+            for &idx in &comp {
+                keep[idx] = true;
+            }
+        }
+    }
+    if kept_count == 0 || kept_count == n {
+        return;
+    }
+
+    let mut old_to_new = vec![u32::MAX; n];
+    let mut new_cells = Vec::with_capacity(kept_count);
+    let mut new_z = surface_z.as_ref().map(|_| Vec::with_capacity(kept_count));
+    for i in 0..n {
+        if keep[i] {
+            old_to_new[i] = new_cells.len() as u32;
+            new_cells.push(all_cells[i]);
+            if let (Some(dst), Some(src)) = (new_z.as_mut(), surface_z.as_ref()) {
+                dst.push(src[i]);
+            }
+        }
+    }
+    let mut offsets = Vec::with_capacity(kept_count + 1);
+    let mut edges_out = Vec::with_capacity(adjacency.edge_count().min(kept_count.saturating_mul(16)));
+    offsets.push(0u32);
+    for old_i in 0..n {
+        if !keep[old_i] {
+            continue;
+        }
+        for &(nb_u32, cost) in adjacency.neighbors(old_i) {
+            let new_nb = old_to_new[nb_u32 as usize];
+            if new_nb != u32::MAX {
+                edges_out.push((new_nb, cost));
+            }
+        }
+        offsets.push(edges_out.len() as u32);
+    }
+
+    retain_in_sorted(&mut surface.observed, &new_cells);
+    retain_in_sorted(&mut surface.inferred, &new_cells);
+    *all_cells = new_cells;
+    *surface_z = new_z;
+    *columns = Arc::new(ColumnGrid::from_sorted_indexed(all_cells));
+    *adjacency = CsrAdjacency::from_parts(offsets, edges_out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_prepared(
+    occupied: &[SurfaceCell],
+    occupied_z: &[f32],
+    occupied_min_z: &[f32],
+    metric_step_limit_m: f32,
+    metric_clearance_m: f32,
+    surface_config: SurfaceConfig,
+    graph_config: GraphConfig,
+    resolution: Option<f64>,
+    trajectory: &[[f64; 3]],
+    support_height_hint_m: f64,
+) -> (PlannerArtifact, query::Surface, route_check::Index) {
+    let step_cells = if graph_config.max_step_cells > 0 {
+        graph_config
+            .max_link_cells
+            .max(1)
+            .min(graph_config.max_step_cells)
+    } else {
+        graph_config.max_link_cells.max(1)
+    };
+    let res = resolution.unwrap_or(0.20);
+    let use_metric_occ = metric_clearance_m > 0.0
+        && !occupied_z.is_empty()
+        && occupied_z.len() == occupied.len()
+        && occupied_min_z.len() == occupied.len();
+    let occ_idx_grid = use_metric_occ.then(|| ColumnGrid::from_sorted_indexed(occupied));
+    let metric_occ = occ_idx_grid.as_ref().map(|grid| MetricOccupied {
+        grid,
+        min_z: occupied_min_z,
+        max_z: occupied_z,
+        clearance_m: metric_clearance_m,
+        step_limit_m: metric_step_limit_m,
+        resolution: res as f32,
+    });
+    let (mut surface, occupied_grid, inferred_z) =
+        surfaces::extract_surfaces_from_sorted_metric_with_traj(
+            occupied,
+            &[],
+            surface_config,
+            resolution,
+            step_cells,
+            metric_occ,
+            trajectory,
+            support_height_hint_m,
+        );
+    let mut all_cells = sorted_graph_cells(&surface);
+    let mut precomputed_cols = Arc::new(ColumnGrid::from_sorted_indexed(&all_cells));
+    let mut surface_z = compute_surface_z_with_inferred(
+        &all_cells,
+        occupied,
+        occupied_z,
+        &surface.inferred,
+        inferred_z.as_deref(),
+        &precomputed_cols,
+        res,
+    );
+    let adj_metric = surface_z
+        .as_deref()
+        .and_then(|sz| MetricStep::new(sz, metric_step_limit_m, res));
+    let mut adjacency = adjacency::build_adjacency_with_columns_metric(
+        &all_cells,
+        &precomputed_cols,
+        graph_config,
+        adj_metric,
+    );
+    prune_small_surface_components(
+        &mut surface,
+        &mut all_cells,
+        &mut surface_z,
+        &mut precomputed_cols,
+        &mut adjacency,
+    );
+    let wall_metric_occ = occ_idx_grid.as_ref().map(|grid| MetricOccClearance {
+        grid,
+        min_z: occupied_min_z,
+        max_z: occupied_z,
+        clearance_m: metric_clearance_m,
+    });
+    let (graph, cache) = edges::build_graph_with_cache_occupied_metric_cols(
+        all_cells,
+        surface_z,
+        metric_step_limit_m,
+        res,
+        graph_config,
+        &[],
+        Some((&occupied_grid, surface_config.clearance_cells)),
+        wall_metric_occ,
+        Some(precomputed_cols),
+        Some(adjacency),
+    );
+    let surface_grid = Arc::clone(&cache.columns);
+    let built_index = route_check::Index::from_grids(occupied_grid, surface_grid);
+    let built_query = query::Surface::from_built(cache, &graph, graph_config, true);
+    (PlannerArtifact { surface, graph }, built_query, built_index)
 }
 
 impl PlannerState {
     #[allow(clippy::too_many_arguments)]
-    fn from_sorted_evidence(
+    fn from_sorted_evidence_with_traj(
         occupied: Vec<SurfaceCell>,
         occupied_z: Vec<f32>,
+        occupied_min_z: Vec<f32>,
         metric_step_limit_m: f32,
+        metric_clearance_m: f32,
         known_free: Vec<SurfaceCell>,
         surface_config: SurfaceConfig,
         graph_config: GraphConfig,
         resolution: Option<f64>,
         bounds: Option<MetricBounds>,
+        trajectory: &[[f64; 3]],
+        support_height_hint_m: f64,
     ) -> Self {
-        let (surface, occupied_grid) =
-            surfaces::extract_surfaces_from_sorted(&occupied, &[], surface_config);
-        let all_cells = sorted_graph_cells(&surface);
-        let res = resolution.unwrap_or(0.20);
-        let surface_z = if !occupied_z.is_empty() && occupied_z.len() == occupied.len() {
-            compute_surface_z_for_slice(&all_cells, &occupied, &occupied_z, res)
-        } else {
-            None
-        };
-        let (graph, cache) = edges::build_graph_with_cache_occupied_metric(
-            all_cells,
-            surface_z,
+        let (artifact, built_query, built_index) = build_prepared(
+            &occupied,
+            &occupied_z,
+            &occupied_min_z,
             metric_step_limit_m,
-            res,
+            metric_clearance_m,
+            surface_config,
             graph_config,
-            &[],
-            Some((&occupied_grid, surface_config.clearance_cells)),
+            resolution,
+            trajectory,
+            support_height_hint_m,
         );
-        let surface_grid = std::sync::Arc::clone(&cache.columns);
-        let built_query = query::Surface::from_built(cache, &graph, graph_config, true);
-        let built_index = route_check::Index::from_grids(occupied_grid, surface_grid);
         let query_surface = std::sync::OnceLock::new();
         let _ = query_surface.set(built_query);
         let geometry_index = std::sync::OnceLock::new();
@@ -266,11 +456,13 @@ impl PlannerState {
         Self {
             occupied,
             occupied_z,
+            occupied_min_z,
             metric_step_limit_m,
+            metric_clearance_m,
             known_free,
             surface_config,
             graph_config,
-            artifact: PlannerArtifact { surface, graph },
+            artifact,
             incremental_graph: None,
             surface_source: false,
             bounds,
@@ -279,6 +471,35 @@ impl PlannerState {
             geometry_index,
             wall_patch_base: None,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_sorted_evidence(
+        occupied: Vec<SurfaceCell>,
+        occupied_z: Vec<f32>,
+        occupied_min_z: Vec<f32>,
+        metric_step_limit_m: f32,
+        metric_clearance_m: f32,
+        known_free: Vec<SurfaceCell>,
+        surface_config: SurfaceConfig,
+        graph_config: GraphConfig,
+        resolution: Option<f64>,
+        bounds: Option<MetricBounds>,
+    ) -> Self {
+        Self::from_sorted_evidence_with_traj(
+            occupied,
+            occupied_z,
+            occupied_min_z,
+            metric_step_limit_m,
+            metric_clearance_m,
+            known_free,
+            surface_config,
+            graph_config,
+            resolution,
+            bounds,
+            &[],
+            0.0,
+        )
     }
 
     pub fn new(
@@ -292,6 +513,8 @@ impl PlannerState {
         Self::from_sorted_evidence(
             occupied,
             Vec::new(),
+            Vec::new(),
+            0.0,
             0.0,
             known_free,
             surface_config,
@@ -308,9 +531,10 @@ impl PlannerState {
         surface_config: SurfaceConfig,
         graph_config: GraphConfig,
     ) -> Result<Self, PcdError> {
-        Self::from_pcd_bytes_with_step_limit(bytes, resolution, surface_config, graph_config, 0.0)
+        Self::from_pcd_bytes_with_metric(bytes, resolution, surface_config, graph_config, 0.0, 0.0)
     }
 
+    #[cfg(test)]
     pub(crate) fn from_pcd_bytes_with_step_limit(
         bytes: &[u8],
         resolution: f64,
@@ -318,13 +542,33 @@ impl PlannerState {
         graph_config: GraphConfig,
         metric_step_limit_m: f32,
     ) -> Result<Self, PcdError> {
+        Self::from_pcd_bytes_with_metric(
+            bytes,
+            resolution,
+            surface_config,
+            graph_config,
+            metric_step_limit_m,
+            0.0,
+        )
+    }
+
+    pub(crate) fn from_pcd_bytes_with_metric(
+        bytes: &[u8],
+        resolution: f64,
+        surface_config: SurfaceConfig,
+        graph_config: GraphConfig,
+        metric_step_limit_m: f32,
+        metric_clearance_m: f32,
+    ) -> Result<Self, PcdError> {
         let voxel_map = pcd::load_pcd_voxels_from_bytes(bytes, resolution)?;
         let bounds = (voxel_map.point_count > 0).then_some(voxel_map.bounds);
         // `load_pcd_voxels_from_bytes` returns strictly sorted unique cells.
         Ok(Self::from_sorted_evidence(
             voxel_map.occupied,
             voxel_map.occupied_z,
+            voxel_map.occupied_min_z,
             metric_step_limit_m,
+            metric_clearance_m,
             Vec::new(),
             surface_config,
             graph_config,
@@ -340,25 +584,56 @@ impl PlannerState {
         surface_config: SurfaceConfig,
         graph_config: GraphConfig,
     ) -> Result<Self, PcdError> {
-        Self::from_pcd_path_with_step_limit(path, resolution, surface_config, graph_config, 0.0)
+        Self::from_pcd_path_with_metric(path, resolution, surface_config, graph_config, 0.0, 0.0)
     }
 
-    pub(crate) fn from_pcd_path_with_step_limit(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_voxel_map_with_metric_and_traj(
+        voxel_map: pcd::PcdVoxelMap,
+        resolution: f64,
+        surface_config: SurfaceConfig,
+        graph_config: GraphConfig,
+        metric_step_limit_m: f32,
+        metric_clearance_m: f32,
+        trajectory: &[[f64; 3]],
+        support_height_hint_m: f64,
+    ) -> Self {
+        let bounds = (voxel_map.point_count > 0).then_some(voxel_map.bounds);
+        Self::from_sorted_evidence_with_traj(
+            voxel_map.occupied,
+            voxel_map.occupied_z,
+            voxel_map.occupied_min_z,
+            metric_step_limit_m,
+            metric_clearance_m,
+            Vec::new(),
+            surface_config,
+            graph_config,
+            Some(resolution),
+            bounds,
+            trajectory,
+            support_height_hint_m,
+        )
+    }
+
+    pub(crate) fn from_pcd_path_with_metric(
         path: impl AsRef<std::path::Path>,
         resolution: f64,
         surface_config: SurfaceConfig,
         graph_config: GraphConfig,
         metric_step_limit_m: f32,
+        metric_clearance_m: f32,
     ) -> Result<Self, PcdError> {
-        let bytes = std::fs::read(path.as_ref())
-            .map_err(|e| PcdError(format!("failed to read PCD {:?}: {e}", path.as_ref())))?;
-        Self::from_pcd_bytes_with_step_limit(
-            &bytes,
+        let voxel_map = pcd::load_pcd_voxels_from_path(path.as_ref(), resolution)?;
+        Ok(Self::from_voxel_map_with_metric_and_traj(
+            voxel_map,
             resolution,
             surface_config,
             graph_config,
             metric_step_limit_m,
-        )
+            metric_clearance_m,
+            &[],
+            0.0,
+        ))
     }
 
     /// Metric bounds of the finite points when constructed from a PCD source.
@@ -429,7 +704,9 @@ impl PlannerState {
         Self {
             occupied: Vec::new(),
             occupied_z: Vec::new(),
+            occupied_min_z: Vec::new(),
             metric_step_limit_m: 0.0,
+            metric_clearance_m: 0.0,
             known_free: Vec::new(),
             surface_config: SurfaceConfig::default(),
             graph_config,
@@ -459,7 +736,9 @@ impl PlannerState {
         Self {
             occupied: Vec::new(),
             occupied_z: Vec::new(),
+            occupied_min_z: Vec::new(),
             metric_step_limit_m: 0.0,
+            metric_clearance_m: 0.0,
             known_free: Vec::new(),
             surface_config: SurfaceConfig::default(),
             graph_config,
@@ -496,7 +775,9 @@ impl PlannerState {
         let known_free = sort_dedup_cells(known_free);
         self.occupied = occupied;
         self.occupied_z.clear();
+        self.occupied_min_z.clear();
         self.metric_step_limit_m = 0.0;
+        self.metric_clearance_m = 0.0;
         self.known_free = known_free;
         self.surface_config = surface_config;
         self.surface_source = false;
@@ -515,6 +796,63 @@ impl PlannerState {
         self.update_region_with_z(region, replacement_occupied, None, replacement_known_free)
     }
 
+    fn column_surviving_occupied(&self, x: i32, y: i32) -> &[SurfaceCell] {
+        let start = self.occupied.partition_point(|o| (o.x, o.y) < (x, y));
+        let mut end = start;
+        while end < self.occupied.len() && self.occupied[end].x == x && self.occupied[end].y == y {
+            end += 1;
+        }
+        &self.occupied[start..end]
+    }
+
+    // Returns false when a pure voxel removal leaves observed surfaces, hole-closing
+    // standability, and neighbor wall-clearance bands completely unchanged.
+    fn pure_removal_affects_prepared(&self, removed: &[SurfaceCell]) -> bool {
+        let Some(qs) = self.query_surface.get() else {
+            return true;
+        };
+        let clr = self.surface_config.clearance_cells.max(1);
+        let close_r = if self.surface_config.closing_radius_cells > 0.0 {
+            self.surface_config.closing_radius_cells.ceil() as i32
+        } else {
+            self.surface_config.closing_passes as i32
+        };
+        let scan_r = close_r.max(1);
+        if scan_r > 8 {
+            return true;
+        }
+        let cols = qs.columns_arc();
+        for &c in removed {
+            if qs.wall_dist(c).is_some() {
+                return true;
+            }
+            let surviving = self.column_surviving_occupied(c.x, c.y);
+            let pos = surviving.partition_point(|o| o.z < c.z);
+            if pos > 0 {
+                let oz = surviving[pos - 1].z;
+                if c.z - oz <= clr && surviving.get(pos).is_none_or(|hi| hi.z - oz > clr) {
+                    return true;
+                }
+            }
+            for dx in -scan_r..=scan_r {
+                for dy in -scan_r..=scan_r {
+                    let Some(levels) = cols.get(c.x + dx, c.y + dy) else {
+                        continue;
+                    };
+                    for &(sz, _) in levels {
+                        if c.z > sz && c.z <= sz + clr {
+                            let p = surviving.partition_point(|o| o.z <= sz);
+                            if p >= surviving.len() || surviving[p].z > sz + clr {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn update_region_with_z(
         &mut self,
         region: RegionBounds,
@@ -525,159 +863,129 @@ impl PlannerState {
         if self.surface_source {
             return Err("source updates require an occupied/free artifact");
         }
-        // Take `geometry_index` first to drop its `Arc<ColumnGrid>` clone so `prev_surface`
-        // holds unique ownership (`Arc::strong_count == 1`) for zero-copy in-place patching.
-        let mut prev_geom = self
-            .geometry_index
-            .take()
-            .map(route_check::Index::into_parts);
-        let mut prev_surface = self.query_surface.take();
-
-        let precomputed_aabbs = prev_surface.as_ref().map(|qs| qs.edge_aabbs());
-        let incremental_graph = self.incremental_graph.get_or_insert_with(|| {
-            IncrementalGraph::from_graph_for_state(&self.artifact.graph, precomputed_aabbs)
-        });
-
-        let wall_source = if let Some(ref qs) = prev_surface {
-            let (columns, wall, has_any_wall) = qs.wall_base_parts();
-            Some(WallSeedSource::LiveSurface {
-                columns,
-                wall,
-                has_any_wall,
-            })
-        } else {
-            self.wall_patch_base.as_mut().map(WallSeedSource::PatchBase)
-        };
+        debug_assert!(replacement_occupied
+            .iter()
+            .all(|cell| region.contains(*cell)));
+        debug_assert!(replacement_known_free
+            .iter()
+            .all(|cell| region.contains(*cell)));
 
         let res = self.resolution.unwrap_or(0.20);
-        let (report, patch_info) = update_region_sorted(
-            &mut self.artifact,
+        let occ_dirty = replace_region_cells(
             &mut self.occupied,
-            &mut self.occupied_z,
-            self.metric_step_limit_m,
-            res,
-            &mut self.known_free,
+            Some(&mut self.occupied_z),
+            Some(&mut self.occupied_min_z),
             region,
             replacement_occupied,
             replacement_z,
+            res,
+            true,
+        );
+        let _free_dirty = replace_region_cells(
+            &mut self.known_free,
+            None,
+            None,
+            region,
             replacement_known_free,
-            self.surface_config,
-            self.graph_config,
-            incremental_graph,
-            wall_source,
+            None,
+            res,
+            false,
         );
 
-        if report.graph_rebuilt_globally {
-            self.wall_patch_base = None;
-            return Ok(report);
-        }
+        let Some(occ_dirty) = occ_dirty else {
+            return Ok(RegionUpdateReport {
+                expanded_region: region,
+                replaced_occupied: replacement_occupied.len(),
+                replaced_known_free: replacement_known_free.len(),
+                surface_cells_rebuilt: 0,
+                affected_nodes: 0,
+                affected_edges: 0,
+                preserved_nodes: self.artifact.graph.nodes.len(),
+                preserved_edges: self.artifact.graph.edges.len(),
+                reused_nodes: self.artifact.graph.nodes.len(),
+                new_nodes: 0,
+                removed_nodes: 0,
+                reused_edges: self.artifact.graph.edges.len(),
+                rebuilt_edges: 0,
+                route_replan_required: false,
+                graph_rebuilt_globally: false,
+            });
+        };
 
-        // Fast no-op or in-place cache maintenance: keeps `query_surface` and `geometry_index`
-        // hot across consecutive region updates without full-map rebuilds.
-        if let Some(mut qs) = prev_surface.take() {
-            let nothing_changed = patch_info.occ_dirty.is_none()
-                && patch_info.surface_dirty.is_none()
-                && patch_info.slot_ops.is_none();
-            let surface_ok = if nothing_changed {
-                true
-            } else if patch_info.repair_region.is_none() {
-                // Only `known_free` or interior `occupied` changed without affecting surfaces or graph.
-                true
-            } else if let (Some(ref wall_upd), Some(ref slot_ops)) =
-                (&patch_info.wall_update, &patch_info.slot_ops)
-            {
-                let z_dirty = union_bounds(patch_info.surface_dirty, patch_info.occ_dirty);
-                qs.apply_incremental_patch(
-                    &self.artifact.surface,
-                    &self.artifact.graph,
-                    &self.occupied,
-                    &self.occupied_z,
-                    res,
-                    z_dirty,
-                    wall_upd,
-                    slot_ops,
-                )
-            } else {
-                false
-            };
-
-            if surface_ok {
-                let surface_arc = Arc::clone(qs.columns_arc());
-                let _ = self.query_surface.set(qs);
-                self.wall_patch_base = None;
-                if let Some((mut occ_grid, prev_mask)) = prev_geom.take() {
-                    let occ_ok = match patch_info.occ_dirty {
-                        Some(dirty) => occ_grid.patch_xy_range_from_sorted(
-                            &self.occupied,
-                            dirty.min_x,
-                            dirty.max_x,
-                            dirty.min_y,
-                            dirty.max_y,
-                        ),
-                        None => true,
-                    };
-                    if occ_ok {
-                        let next_mask = match (patch_info.occ_dirty, prev_mask) {
-                            (None, mask) => mask,
-                            (Some(dirty), Some(mut mask)) => {
-                                if mask.update_region(
-                                    &occ_grid,
-                                    dirty.min_x,
-                                    dirty.max_x,
-                                    dirty.min_y,
-                                    dirty.max_y,
-                                ) {
-                                    Some(mask)
-                                } else {
-                                    route_check::OccZMask::from_occupied(&occ_grid)
-                                }
-                            }
-                            _ => route_check::OccZMask::from_occupied(&occ_grid),
-                        };
-                        let _ = self.geometry_index.set(route_check::Index::from_parts(
-                            occ_grid,
-                            surface_arc,
-                            next_mask,
-                        ));
-                    }
-                }
-            } else {
-                // Fallback: preserve `WallPatchBase` for lazy rebuild on next query.
-                let (_, _, has_any_wall) = qs.wall_base_parts();
-                let (columns, mut wall) = qs.into_wall_base();
-                let mut overlay = fast_map_with_capacity(0);
-                let mut has_wall = has_any_wall;
-                let mut dirty = Vec::new();
-                if let Some(wall_upd) = patch_info.wall_update {
-                    for (&cell, &w) in wall_upd.local_cells.iter().zip(wall_upd.local_wall.iter()) {
-                        if w > 0.0 && w.is_finite() {
-                            has_wall = true;
-                        }
-                        if let Some(pi) = columns.find_index(cell) {
-                            wall[pi] = w;
-                        } else {
-                            overlay.insert(cell, w);
-                        }
-                    }
-                    if !wall_upd.own_resolved_in_window {
-                        if let Some(rr) = patch_info.repair_region {
-                            dirty.push(rr);
-                        }
-                    }
-                } else if let Some(rr) = patch_info.repair_region {
-                    dirty.push(rr);
-                }
-                self.wall_patch_base = Some(WallPatchBase {
-                    columns,
-                    wall,
-                    overlay,
-                    has_any_wall: has_wall,
-                    dirty,
-                });
+        if !occ_dirty.has_add_or_z_change
+            && !occ_dirty.removed.is_empty()
+            && !self.pure_removal_affects_prepared(&occ_dirty.removed)
+        {
+            if let Some(qs) = self.query_surface.get() {
+                let surface_cols = Arc::clone(qs.columns_arc());
+                self.geometry_index = std::sync::OnceLock::new();
+                let _ = self.geometry_index.set(route_check::Index::from_grids(
+                    ColumnGrid::from_sorted_z(&self.occupied),
+                    surface_cols,
+                ));
             }
+            return Ok(RegionUpdateReport {
+                expanded_region: occ_dirty.bounds,
+                replaced_occupied: replacement_occupied.len(),
+                replaced_known_free: replacement_known_free.len(),
+                surface_cells_rebuilt: 0,
+                affected_nodes: 0,
+                affected_edges: 0,
+                preserved_nodes: self.artifact.graph.nodes.len(),
+                preserved_edges: self.artifact.graph.edges.len(),
+                reused_nodes: self.artifact.graph.nodes.len(),
+                new_nodes: 0,
+                removed_nodes: 0,
+                reused_edges: self.artifact.graph.edges.len(),
+                rebuilt_edges: 0,
+                route_replan_required: false,
+                graph_rebuilt_globally: false,
+            });
         }
 
-        Ok(report)
+        let old_nodes = self.artifact.graph.nodes.len();
+        let old_edges = self.artifact.graph.edges.len();
+        // Drop stale prepared structures before rebuilding to avoid 2x peak RAM on large maps.
+        self.artifact = PlannerArtifact::default();
+        self.query_surface = std::sync::OnceLock::new();
+        self.geometry_index = std::sync::OnceLock::new();
+        let (artifact, built_query, built_index) = build_prepared(
+            &self.occupied,
+            &self.occupied_z,
+            &self.occupied_min_z,
+            self.metric_step_limit_m,
+            self.metric_clearance_m,
+            self.surface_config,
+            self.graph_config,
+            self.resolution,
+            &[],
+            0.0,
+        );
+        let surface_cells_rebuilt =
+            artifact.surface.observed.len() + artifact.surface.inferred.len();
+        let new_nodes = artifact.graph.nodes.len();
+        let new_edges = artifact.graph.edges.len();
+        self.artifact = artifact;
+        let _ = self.query_surface.set(built_query);
+        let _ = self.geometry_index.set(built_index);
+
+        Ok(RegionUpdateReport {
+            expanded_region: occ_dirty.bounds,
+            replaced_occupied: replacement_occupied.len(),
+            replaced_known_free: replacement_known_free.len(),
+            surface_cells_rebuilt,
+            affected_nodes: old_nodes,
+            affected_edges: old_edges,
+            preserved_nodes: 0,
+            preserved_edges: 0,
+            reused_nodes: 0,
+            new_nodes,
+            removed_nodes: old_nodes,
+            reused_edges: 0,
+            rebuilt_edges: new_edges,
+            route_replan_required: true,
+            graph_rebuilt_globally: true,
+        })
     }
 
     /// Remove confirmed-cleared obstacle voxels above `floor_z` and ensure live
@@ -937,8 +1245,9 @@ pub(crate) fn sorted_graph_cells(surface: &SurfaceMap) -> Vec<SurfaceCell> {
     merge_sorted_dedup(&surface.observed, &surface.inferred)
 }
 
-/// Align per-voxel top elevation (`max_z`) from `occupied`/`occupied_z` onto sorted
-/// surface cells, interpolating inferred hole-closed cells from same-layer neighbors.
+/// Align per-voxel top elevation (`max_z`) from `occupied`/`occupied_z` (and optional
+/// exact `inferred_z`) onto sorted surface cells, falling back to neighbor interpolation
+/// when exact inferred heights are absent.
 pub(crate) fn compute_surface_z(
     all_cells: &[SurfaceCell],
     occupied: &[SurfaceCell],
@@ -946,12 +1255,26 @@ pub(crate) fn compute_surface_z(
     columns: &ColumnGrid<(i32, u32)>,
     res: f64,
 ) -> Option<Vec<f32>> {
+    compute_surface_z_with_inferred(all_cells, occupied, occupied_z, &[], None, columns, res)
+}
+
+fn compute_surface_z_with_inferred(
+    all_cells: &[SurfaceCell],
+    occupied: &[SurfaceCell],
+    occupied_z: &[f32],
+    inferred: &[SurfaceCell],
+    inferred_z: Option<&[f32]>,
+    columns: &ColumnGrid<(i32, u32)>,
+    res: f64,
+) -> Option<Vec<f32>> {
     if occupied_z.is_empty() || occupied_z.len() != occupied.len() {
         return None;
     }
+    let inf_z = inferred_z.filter(|iz| iz.len() == inferred.len());
     let mut sz = vec![f32::NAN; all_cells.len()];
     let mut j = 0usize;
-    let mut has_inferred = false;
+    let mut k = 0usize;
+    let mut has_unresolved = false;
     for (i, &c) in all_cells.iter().enumerate() {
         if j < occupied.len() && occupied[j] < c {
             let skip = occupied[j..].partition_point(|o| *o < c);
@@ -960,11 +1283,23 @@ pub(crate) fn compute_surface_z(
         if j < occupied.len() && occupied[j] == c {
             sz[i] = occupied_z[j];
             j += 1;
-        } else {
-            has_inferred = true;
+            continue;
         }
+        if let Some(iz) = inf_z {
+            if k < inferred.len() && inferred[k] < c {
+                let skip = inferred[k..].partition_point(|o| *o < c);
+                k += skip;
+            }
+            if k < inferred.len() && inferred[k] == c {
+                sz[i] = iz[k];
+                k += 1;
+                continue;
+            }
+        }
+        has_unresolved = true;
     }
-    if has_inferred {
+    if has_unresolved {
+        let mut unresolved = Vec::new();
         for (i, &c) in all_cells.iter().enumerate() {
             if !sz[i].is_nan() {
                 continue;
@@ -1009,31 +1344,75 @@ pub(crate) fn compute_surface_z(
                     }
                 }
             }
-            sz[i] = if cnt > 0 {
-                sum / cnt as f32
+            if cnt > 0 {
+                sz[i] = sum / cnt as f32;
             } else {
-                ((c.z as f64 + 1.0) * res) as f32
-            };
+                unresolved.push(i);
+            }
+        }
+        // Cross-Z bridged stair treads have no same-Z neighbor; linearly interpolate from
+        // cardinal neighbors within |dz| <= 1 across up to 2 passes before falling back.
+        let res_f = res as f32;
+        for _ in 0..2 {
+            if unresolved.is_empty() {
+                break;
+            }
+            let mut updates: Vec<(usize, f32)> = Vec::new();
+            let mut next_unresolved = Vec::new();
+            for &i in &unresolved {
+                let c = all_cells[i];
+                // PCD voxels use half-cell shifted Z: cz = floor(z / res - 0.5),
+                // so cell `c.z` spans [(c.z + 0.5) * res, (c.z + 1.5) * res].
+                let z_lo = (c.z as f32 + 0.5) * res_f;
+                let z_hi = (c.z as f32 + 1.5) * res_f;
+                let mut sum = 0.0_f32;
+                let mut cnt = 0u32;
+                for (nx, ny) in [
+                    (c.x - 1, c.y),
+                    (c.x + 1, c.y),
+                    (c.x, c.y - 1),
+                    (c.x, c.y + 1),
+                ] {
+                    if let Some(levels) = columns.get(nx, ny) {
+                        for &(tz, nb_idx) in levels {
+                            if (tz - c.z).abs() <= 1 {
+                                let v = sz[nb_idx as usize];
+                                if !v.is_nan() {
+                                    // Shift cross-Z neighbor height by voxel delta so 2-cell
+                                    // stair bridges form a smooth ramp instead of a cliff split.
+                                    let est = if tz != c.z {
+                                        (v + (c.z - tz) as f32 * res_f).clamp(z_lo, z_hi)
+                                    } else {
+                                        v
+                                    };
+                                    sum += est;
+                                    cnt += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if cnt > 0 {
+                    updates.push((i, sum / cnt as f32));
+                } else {
+                    next_unresolved.push(i);
+                }
+            }
+            for (i, v) in updates {
+                sz[i] = v;
+            }
+            unresolved = next_unresolved;
+        }
+        for i in unresolved {
+            sz[i] = ((all_cells[i].z as f64 + 1.0) * res) as f32;
         }
     }
     Some(sz)
 }
 
-pub(crate) fn compute_surface_z_for_slice(
-    cells: &[SurfaceCell],
-    occupied: &[SurfaceCell],
-    occupied_z: &[f32],
-    res: f64,
-) -> Option<Vec<f32>> {
-    if occupied_z.is_empty() || occupied_z.len() != occupied.len() {
-        return None;
-    }
-    let columns = ColumnGrid::from_sorted_indexed(cells);
-    compute_surface_z(cells, occupied, occupied_z, &columns, res)
-}
-
 /// Extract cells in `[min_x..=max_x] x [min_y..=max_y]` from a `(x, y, z)`-sorted
 /// slice, using per-X binary search when the X span is narrow to skip unrelated Y rows.
+#[allow(dead_code)]
 pub(crate) fn collect_xy_range(
     sorted: &[SurfaceCell],
     min_x: i32,
@@ -1041,7 +1420,9 @@ pub(crate) fn collect_xy_range(
     min_y: i32,
     max_y: i32,
 ) -> Vec<SurfaceCell> {
-    let band = xy_slice(sorted, min_x, min_y, max_x, max_y);
+    let lo = sorted.partition_point(|c| (c.x, c.y) < (min_x, min_y));
+    let hi = sorted.partition_point(|c| (c.x, c.y) <= (max_x, max_y));
+    let band = &sorted[lo..hi];
     if band.is_empty() {
         return Vec::new();
     }
@@ -1068,93 +1449,6 @@ pub(crate) fn collect_xy_range(
         }
     }
     out
-}
-
-fn collect_region_sorted_vec(sorted: &[SurfaceCell], bounds: RegionBounds) -> Vec<SurfaceCell> {
-    let band = xy_slice(sorted, bounds.min_x, bounds.min_y, bounds.max_x, bounds.max_y);
-    if band.is_empty() {
-        return Vec::new();
-    }
-    let span_x = i64::from(bounds.max_x) - i64::from(bounds.min_x) + 1;
-    if span_x <= 1 || band.len() <= 256 || span_x * 64 >= band.len() as i64 {
-        return band
-            .iter()
-            .copied()
-            .filter(|c| bounds.contains(*c))
-            .collect();
-    }
-    let mut out = Vec::with_capacity(band.len().min(4096));
-    let mut cursor = 0usize;
-    for x in bounds.min_x..=bounds.max_x {
-        let rest = &band[cursor..];
-        let lo = rest.partition_point(|c| (c.x, c.y) < (x, bounds.min_y));
-        cursor += lo;
-        let rest = &band[cursor..];
-        let hi = rest.partition_point(|c| (c.x, c.y) <= (x, bounds.max_y));
-        for &c in &rest[..hi] {
-            if c.z >= bounds.min_z && c.z <= bounds.max_z {
-                out.push(c);
-            }
-        }
-        cursor += hi;
-        if cursor >= band.len() {
-            break;
-        }
-    }
-    out
-}
-
-fn extend_z_bounds_xy(
-    sorted: &[SurfaceCell],
-    min_x: i32,
-    max_x: i32,
-    min_y: i32,
-    max_y: i32,
-    expanded: &mut RegionBounds,
-) {
-    let band = xy_slice(sorted, min_x, min_y, max_x, max_y);
-    if band.is_empty() {
-        return;
-    }
-    let span_x = i64::from(max_x) - i64::from(min_x) + 1;
-    if span_x <= 1 || band.len() <= 256 || span_x * 64 >= band.len() as i64 {
-        for &c in band {
-            if c.y >= min_y && c.y <= max_y {
-                expanded.min_z = expanded.min_z.min(c.z);
-                expanded.max_z = expanded.max_z.max(c.z);
-            }
-        }
-        return;
-    }
-    let mut cursor = 0usize;
-    for x in min_x..=max_x {
-        let rest = &band[cursor..];
-        let lo = rest.partition_point(|c| (c.x, c.y) < (x, min_y));
-        cursor += lo;
-        let rest = &band[cursor..];
-        let hi = rest.partition_point(|c| (c.x, c.y) <= (x, max_y));
-        for &c in &rest[..hi] {
-            expanded.min_z = expanded.min_z.min(c.z);
-            expanded.max_z = expanded.max_z.max(c.z);
-        }
-        cursor += hi;
-        if cursor >= band.len() {
-            break;
-        }
-    }
-}
-
-/// Extract sorted, deduplicated surface cells inside `bounds` via per-X binary search.
-pub(crate) fn collect_sorted_region(surface: &SurfaceMap, bounds: RegionBounds) -> Vec<SurfaceCell> {
-    let obs = collect_region_sorted_vec(&surface.observed, bounds);
-    let inf = collect_region_sorted_vec(&surface.inferred, bounds);
-    if inf.is_empty() {
-        return obs;
-    }
-    if obs.is_empty() {
-        return inf;
-    }
-    merge_sorted_dedup(&obs, &inf)
 }
 
 fn merge_sorted_dedup(a: &[SurfaceCell], b: &[SurfaceCell]) -> Vec<SurfaceCell> {
@@ -1191,26 +1485,6 @@ fn merge_sorted_dedup(a: &[SurfaceCell], b: &[SurfaceCell]) -> Vec<SurfaceCell> 
 }
 
 #[inline]
-fn xy_slice(
-    sorted: &[SurfaceCell],
-    min_x: i32,
-    min_y: i32,
-    max_x: i32,
-    max_y: i32,
-) -> &[SurfaceCell] {
-    let lo = sorted.partition_point(|c| (c.x, c.y) < (min_x, min_y));
-    let hi = sorted.partition_point(|c| (c.x, c.y) <= (max_x, max_y));
-    &sorted[lo..hi]
-}
-
-fn ensure_strictly_sorted(cells: &mut Vec<SurfaceCell>) {
-    if !cells.windows(2).all(|w| w[0] < w[1]) {
-        cells.sort_unstable();
-        cells.dedup();
-    }
-}
-
-#[inline]
 fn extend_bounds(acc: &mut Option<RegionBounds>, cell: SurfaceCell) {
     match acc {
         Some(b) => {
@@ -1229,299 +1503,58 @@ fn extend_bounds(acc: &mut Option<RegionBounds>, cell: SurfaceCell) {
     }
 }
 
-#[inline]
-fn union_bounds(a: Option<RegionBounds>, b: Option<RegionBounds>) -> Option<RegionBounds> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(RegionBounds::new(
-            x.min_x.min(y.min_x),
-            x.max_x.max(y.max_x),
-            x.min_y.min(y.min_y),
-            x.max_y.max(y.max_y),
-            x.min_z.min(y.min_z),
-            x.max_z.max(y.max_z),
-        )),
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
-    }
+struct RegionDiff {
+    bounds: RegionBounds,
+    has_add_or_z_change: bool,
+    removed: Vec<SurfaceCell>,
 }
 
 /// Replaces all cells inside `region` in a strictly sorted `Vec<SurfaceCell>`
-/// using a linear O(band) merge and in-place overwrite when slice length is unchanged.
-/// Returns the tight bounding box of cells actually added or removed, or `None` if unchanged.
-fn splice_region(
-    cells: &mut Vec<SurfaceCell>,
-    region: RegionBounds,
-    replacement: &[SurfaceCell],
-) -> Option<RegionBounds> {
-    let lo = cells.partition_point(|c| (c.x, c.y) < (region.min_x, region.min_y));
-    let hi = cells.partition_point(|c| (c.x, c.y) <= (region.max_x, region.max_y));
-    if lo == hi && replacement.is_empty() {
-        return None;
-    }
-    let mut rep_owned: Vec<SurfaceCell>;
-    let rep: &[SurfaceCell] = if replacement.windows(2).all(|w| w[0] < w[1]) {
-        replacement
-    } else {
-        rep_owned = replacement.to_vec();
-        rep_owned.sort_unstable();
-        rep_owned.dedup();
-        &rep_owned
-    };
-
-    // Fast path: when `(lo..hi)` spans many unrelated Y rows across narrow X,
-    // locate exact differing indices per X column without copying untouched rows.
-    let span_x = i64::from(region.max_x) - i64::from(region.min_x) + 1;
-    if span_x > 1 && (hi - lo) > 256 && span_x * 64 < (hi - lo) as i64 {
-        let mut dirty: Option<RegionBounds> = None;
-        let mut diff_lo = usize::MAX;
-        let mut diff_hi = 0usize;
-        let mut rep_first = usize::MAX;
-        let mut rep_last = 0usize;
-        let mut c_cur = lo;
-        let mut r_cur = 0usize;
-        for x in region.min_x..=region.max_x {
-            let x_lo =
-                c_cur + cells[c_cur..hi].partition_point(|c| (c.x, c.y) < (x, region.min_y));
-            let x_hi =
-                x_lo + cells[x_lo..hi].partition_point(|c| (c.x, c.y) <= (x, region.max_y));
-            c_cur = x_hi;
-            let r_lo = r_cur + rep[r_cur..].partition_point(|c| c.x < x);
-            let r_hi = r_lo + rep[r_lo..].partition_point(|c| c.x <= x);
-            r_cur = r_hi;
-            let (mut i, mut j) = (x_lo, r_lo);
-            while i < x_hi || j < r_hi {
-                match (i < x_hi, j < r_hi) {
-                    (true, true) => {
-                        let a = cells[i];
-                        let b = rep[j];
-                        if a < b {
-                            if region.contains(a) {
-                                extend_bounds(&mut dirty, a);
-                                diff_lo = diff_lo.min(i);
-                                diff_hi = diff_hi.max(i + 1);
-                            }
-                            i += 1;
-                        } else if b < a {
-                            extend_bounds(&mut dirty, b);
-                            diff_lo = diff_lo.min(i);
-                            diff_hi = diff_hi.max(i);
-                            rep_first = rep_first.min(j);
-                            rep_last = rep_last.max(j + 1);
-                            j += 1;
-                        } else {
-                            i += 1;
-                            j += 1;
-                        }
-                    }
-                    (true, false) => {
-                        let a = cells[i];
-                        if region.contains(a) {
-                            extend_bounds(&mut dirty, a);
-                            diff_lo = diff_lo.min(i);
-                            diff_hi = diff_hi.max(i + 1);
-                        }
-                        i += 1;
-                    }
-                    (false, true) => {
-                        let b = rep[j];
-                        extend_bounds(&mut dirty, b);
-                        diff_lo = diff_lo.min(x_hi);
-                        diff_hi = diff_hi.max(x_hi);
-                        rep_first = rep_first.min(j);
-                        rep_last = rep_last.max(j + 1);
-                        j += 1;
-                    }
-                    (false, false) => break,
-                }
-            }
-        }
-        let dirty = dirty?;
-        let r_start = if diff_lo < hi {
-            rep.partition_point(|c| *c < cells[diff_lo]).min(rep_first)
-        } else {
-            rep_first
-        };
-        let r_end = if diff_hi < hi {
-            rep.partition_point(|c| *c < cells[diff_hi]).max(rep_last)
-        } else {
-            rep.len()
-        };
-        let mut band = Vec::with_capacity((diff_hi - diff_lo) + r_end.saturating_sub(r_start));
-        let (mut i, mut j) = (diff_lo, r_start);
-        while i < diff_hi || j < r_end {
-            match (i < diff_hi, j < r_end) {
-                (true, true) => {
-                    let a = cells[i];
-                    let b = rep[j];
-                    if a < b {
-                        if !region.contains(a) && band.last() != Some(&a) {
-                            band.push(a);
-                        }
-                        i += 1;
-                    } else if b < a {
-                        if band.last() != Some(&b) {
-                            band.push(b);
-                        }
-                        j += 1;
-                    } else {
-                        if band.last() != Some(&a) {
-                            band.push(a);
-                        }
-                        i += 1;
-                        j += 1;
-                    }
-                }
-                (true, false) => {
-                    let a = cells[i];
-                    if !region.contains(a) && band.last() != Some(&a) {
-                        band.push(a);
-                    }
-                    i += 1;
-                }
-                (false, true) => {
-                    let b = rep[j];
-                    if band.last() != Some(&b) {
-                        band.push(b);
-                    }
-                    j += 1;
-                }
-                (false, false) => break,
-            }
-        }
-        if diff_hi - diff_lo == band.len() {
-            cells[diff_lo..diff_hi].copy_from_slice(&band);
-        } else {
-            cells.splice(diff_lo..diff_hi, band);
-        }
-        return Some(dirty);
-    }
-
-    if replacement.is_empty() && !cells[lo..hi].iter().any(|c| region.contains(*c)) {
-        return None;
-    }
-
-    let old_slice = &cells[lo..hi];
-    let mut band = Vec::with_capacity(old_slice.len() + rep.len());
-    let mut dirty: Option<RegionBounds> = None;
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < old_slice.len() || j < rep.len() {
-        match (i < old_slice.len(), j < rep.len()) {
-            (true, true) => {
-                let a = old_slice[i];
-                let b = rep[j];
-                if a < b {
-                    if region.contains(a) {
-                        extend_bounds(&mut dirty, a);
-                    } else if band.last() != Some(&a) {
-                        band.push(a);
-                    }
-                    i += 1;
-                } else if b < a {
-                    extend_bounds(&mut dirty, b);
-                    if band.last() != Some(&b) {
-                        band.push(b);
-                    }
-                    j += 1;
-                } else {
-                    if band.last() != Some(&a) {
-                        band.push(a);
-                    }
-                    i += 1;
-                    j += 1;
-                }
-            }
-            (true, false) => {
-                let a = old_slice[i];
-                if region.contains(a) {
-                    extend_bounds(&mut dirty, a);
-                } else if band.last() != Some(&a) {
-                    band.push(a);
-                }
-                i += 1;
-            }
-            (false, true) => {
-                let b = rep[j];
-                extend_bounds(&mut dirty, b);
-                if band.last() != Some(&b) {
-                    band.push(b);
-                }
-                j += 1;
-            }
-            (false, false) => break,
-        }
-    }
-    let dirty = dirty?;
-
-    // Trim unchanged prefix/suffix so only the minimal differing range shifts.
-    let mut prefix = 0usize;
-    let common_min = old_slice.len().min(band.len());
-    while prefix < common_min && old_slice[prefix] == band[prefix] {
-        prefix += 1;
-    }
-    let mut suffix = 0usize;
-    while prefix + suffix < common_min
-        && old_slice[old_slice.len() - 1 - suffix] == band[band.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-    let dst_lo = lo + prefix;
-    let dst_hi = hi - suffix;
-    let src_lo = prefix;
-    let src_hi = band.len() - suffix;
-    if dst_lo == dst_hi && src_lo == src_hi {
-        return Some(dirty);
-    }
-    if dst_hi - dst_lo == src_hi - src_lo {
-        cells[dst_lo..dst_hi].copy_from_slice(&band[src_lo..src_hi]);
-    } else {
-        cells.splice(dst_lo..dst_hi, band[src_lo..src_hi].iter().copied());
-    }
-    Some(dirty)
-}
-
-/// Apply one bounded source-map update and preserve stable node IDs where the
-/// rebuilt graph still contains the same surface cell.
-///
-/// Surface extraction and graph repair are bounded to the changed region plus
-/// the configured closing/clearance halo. The stable graph owns node and edge
-/// identity across the update.
+/// (and optional 1:1 `cell_z` / `cell_min_z` slices). Returns the tight diff of cells
+/// actually added, removed, or whose elevation changed, or `None` if unchanged.
 #[allow(clippy::too_many_arguments)]
-struct RegionPatchInfo {
-    occ_dirty: Option<RegionBounds>,
-    surface_dirty: Option<RegionBounds>,
-    repair_region: Option<RegionBounds>,
-    wall_update: Option<LocalWallUpdate>,
-    slot_ops: Option<SurfaceGraphSlotOps>,
-}
-
-fn splice_region_with_z(
+fn replace_region_cells(
     cells: &mut Vec<SurfaceCell>,
-    cell_z: &mut Vec<f32>,
+    mut cell_z: Option<&mut Vec<f32>>,
+    mut cell_min_z: Option<&mut Vec<f32>>,
     region: RegionBounds,
     replacement: &[SurfaceCell],
     replacement_z: Option<&[f32]>,
     res: f64,
-) -> Option<RegionBounds> {
-    if cell_z.len() != cells.len() || cell_z.is_empty() {
-        return splice_region(cells, region, replacement);
+    track_removed: bool,
+) -> Option<RegionDiff> {
+    let use_z = cell_z
+        .as_deref()
+        .is_some_and(|cz| !cz.is_empty() && cz.len() == cells.len());
+    if !use_z {
+        cell_z = None;
+    }
+    let use_min_z = cell_min_z
+        .as_deref()
+        .is_some_and(|cz| !cz.is_empty() && cz.len() == cells.len());
+    if !use_min_z {
+        cell_min_z = None;
     }
     let lo = cells.partition_point(|c| (c.x, c.y) < (region.min_x, region.min_y));
     let hi = cells.partition_point(|c| (c.x, c.y) <= (region.max_x, region.max_y));
     if lo == hi && replacement.is_empty() {
         return None;
     }
-    let replacement_z = replacement_z.filter(|rz| rz.len() == replacement.len());
+    let replacement_z = if use_z || use_min_z {
+        replacement_z.filter(|rz| rz.len() == replacement.len())
+    } else {
+        None
+    };
     let mut rep_owned: Vec<SurfaceCell>;
     let mut rep_z_owned: Vec<f32>;
     let (rep, rep_z): (&[SurfaceCell], Option<&[f32]>) =
         if replacement.windows(2).all(|w| w[0] < w[1]) {
             (replacement, replacement_z)
-        } else {
+        } else if let Some(rz) = replacement_z {
             let mut pairs: Vec<(SurfaceCell, f32)> = replacement
                 .iter()
                 .enumerate()
-                .map(|(k, &c)| (c, replacement_z.map_or(f32::NAN, |rz| rz[k])))
+                .map(|(k, &c)| (c, rz[k]))
                 .collect();
             pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             rep_owned = Vec::with_capacity(pairs.len());
@@ -1539,19 +1572,33 @@ fn splice_region_with_z(
                     rep_z_owned.push(z_m);
                 }
             }
-            (
-                &rep_owned,
-                replacement_z.map(|_| rep_z_owned.as_slice()),
-            )
+            (&rep_owned, Some(rep_z_owned.as_slice()))
+        } else {
+            rep_owned = replacement.to_vec();
+            rep_owned.sort_unstable();
+            rep_owned.dedup();
+            (&rep_owned, None)
         };
     if rep.is_empty() && !cells[lo..hi].iter().any(|c| region.contains(*c)) {
         return None;
     }
     let old_slice = &cells[lo..hi];
-    let old_z = &cell_z[lo..hi];
+    let old_z = cell_z.as_deref().map(|cz| &cz[lo..hi]);
+    let old_min_z = cell_min_z.as_deref().map(|cz| &cz[lo..hi]);
     let mut band = Vec::with_capacity(old_slice.len() + rep.len());
-    let mut band_z = Vec::with_capacity(old_slice.len() + rep.len());
+    let mut band_z = if use_z {
+        Vec::with_capacity(old_slice.len() + rep.len())
+    } else {
+        Vec::new()
+    };
+    let mut band_min_z = if use_min_z {
+        Vec::with_capacity(old_slice.len() + rep.len())
+    } else {
+        Vec::new()
+    };
     let mut dirty: Option<RegionBounds> = None;
+    let mut has_add_or_z_change = false;
+    let mut removed = Vec::new();
     let rep_z_at = |j: usize, c: SurfaceCell| -> f32 {
         rep_z
             .and_then(|rz| rz[j].is_finite().then_some(rz[j]))
@@ -1566,28 +1613,60 @@ fn splice_region_with_z(
                 if a < b {
                     if region.contains(a) {
                         extend_bounds(&mut dirty, a);
+                        if track_removed {
+                            removed.push(a);
+                        }
                     } else if band.last() != Some(&a) {
                         band.push(a);
-                        band_z.push(old_z[i]);
+                        if let Some(oz) = old_z {
+                            band_z.push(oz[i]);
+                        }
+                        if let Some(omz) = old_min_z {
+                            band_min_z.push(omz[i]);
+                        }
                     }
                     i += 1;
                 } else if b < a {
                     extend_bounds(&mut dirty, b);
+                    has_add_or_z_change = true;
                     if band.last() != Some(&b) {
                         band.push(b);
-                        band_z.push(rep_z_at(j, b));
+                        let zv = rep_z_at(j, b);
+                        if use_z {
+                            band_z.push(zv);
+                        }
+                        if use_min_z {
+                            band_min_z.push(zv);
+                        }
                     }
                     j += 1;
                 } else {
-                    let new_z = rep_z
-                        .and_then(|rz| rz[j].is_finite().then_some(rz[j]))
-                        .unwrap_or(old_z[i]);
-                    if (new_z - old_z[i]).abs() > 1e-6 {
-                        extend_bounds(&mut dirty, a);
-                    }
-                    if band.last() != Some(&a) {
+                    if let Some(oz) = old_z {
+                        let new_z = rep_z
+                            .and_then(|rz| rz[j].is_finite().then_some(rz[j]))
+                            .unwrap_or(oz[i]);
+                        if (new_z - oz[i]).abs() > 1e-6 {
+                            extend_bounds(&mut dirty, a);
+                            has_add_or_z_change = true;
+                        }
+                        if band.last() != Some(&a) {
+                            band.push(a);
+                            band_z.push(new_z);
+                            if let Some(omz) = old_min_z {
+                                let new_min = rep_z
+                                    .and_then(|rz| rz[j].is_finite().then_some(rz[j]))
+                                    .unwrap_or(omz[i]);
+                                band_min_z.push(new_min);
+                            }
+                        }
+                    } else if band.last() != Some(&a) {
                         band.push(a);
-                        band_z.push(new_z);
+                        if let Some(omz) = old_min_z {
+                            let new_min = rep_z
+                                .and_then(|rz| rz[j].is_finite().then_some(rz[j]))
+                                .unwrap_or(omz[i]);
+                            band_min_z.push(new_min);
+                        }
                     }
                     i += 1;
                     j += 1;
@@ -1597,37 +1676,59 @@ fn splice_region_with_z(
                 let a = old_slice[i];
                 if region.contains(a) {
                     extend_bounds(&mut dirty, a);
+                    if track_removed {
+                        removed.push(a);
+                    }
                 } else if band.last() != Some(&a) {
                     band.push(a);
-                    band_z.push(old_z[i]);
+                    if let Some(oz) = old_z {
+                        band_z.push(oz[i]);
+                    }
+                    if let Some(omz) = old_min_z {
+                        band_min_z.push(omz[i]);
+                    }
                 }
                 i += 1;
             }
             (false, true) => {
                 let b = rep[j];
                 extend_bounds(&mut dirty, b);
+                has_add_or_z_change = true;
                 if band.last() != Some(&b) {
                     band.push(b);
-                    band_z.push(rep_z_at(j, b));
+                    let zv = rep_z_at(j, b);
+                    if use_z {
+                        band_z.push(zv);
+                    }
+                    if use_min_z {
+                        band_min_z.push(zv);
+                    }
                 }
                 j += 1;
             }
             (false, false) => break,
         }
     }
-    let dirty = dirty?;
-    let mut prefix = 0usize;
+    let bounds = dirty?;
     let common_min = old_slice.len().min(band.len());
+    let mut prefix = 0usize;
     while prefix < common_min
         && old_slice[prefix] == band[prefix]
-        && old_z[prefix].to_bits() == band_z[prefix].to_bits()
+        && old_z.map_or(true, |oz| oz[prefix].to_bits() == band_z[prefix].to_bits())
+        && old_min_z.map_or(true, |omz| omz[prefix].to_bits() == band_min_z[prefix].to_bits())
     {
         prefix += 1;
     }
     let mut suffix = 0usize;
     while prefix + suffix < common_min
         && old_slice[old_slice.len() - 1 - suffix] == band[band.len() - 1 - suffix]
-        && old_z[old_z.len() - 1 - suffix].to_bits() == band_z[band_z.len() - 1 - suffix].to_bits()
+        && old_z.map_or(true, |oz| {
+            oz[oz.len() - 1 - suffix].to_bits() == band_z[band_z.len() - 1 - suffix].to_bits()
+        })
+        && old_min_z.map_or(true, |omz| {
+            omz[omz.len() - 1 - suffix].to_bits()
+                == band_min_z[band_min_z.len() - 1 - suffix].to_bits()
+        })
     {
         suffix += 1;
     }
@@ -1635,242 +1736,91 @@ fn splice_region_with_z(
     let dst_hi = hi - suffix;
     let src_lo = prefix;
     let src_hi = band.len() - suffix;
+    let diff = RegionDiff {
+        bounds,
+        has_add_or_z_change,
+        removed,
+    };
     if dst_lo == dst_hi && src_lo == src_hi {
-        return Some(dirty);
+        return Some(diff);
     }
     if dst_hi - dst_lo == src_hi - src_lo {
         cells[dst_lo..dst_hi].copy_from_slice(&band[src_lo..src_hi]);
-        cell_z[dst_lo..dst_hi].copy_from_slice(&band_z[src_lo..src_hi]);
+        if let Some(cz) = cell_z {
+            cz[dst_lo..dst_hi].copy_from_slice(&band_z[src_lo..src_hi]);
+        }
+        if let Some(cmz) = cell_min_z {
+            cmz[dst_lo..dst_hi].copy_from_slice(&band_min_z[src_lo..src_hi]);
+        }
     } else {
         cells.splice(dst_lo..dst_hi, band[src_lo..src_hi].iter().copied());
-        cell_z.splice(dst_lo..dst_hi, band_z[src_lo..src_hi].iter().copied());
+        if let Some(cz) = cell_z {
+            cz.splice(dst_lo..dst_hi, band_z[src_lo..src_hi].iter().copied());
+        }
+        if let Some(cmz) = cell_min_z {
+            cmz.splice(dst_lo..dst_hi, band_min_z[src_lo..src_hi].iter().copied());
+        }
     }
-    Some(dirty)
+    Some(diff)
 }
 
-pub fn update_region(
-    artifact: &mut PlannerArtifact,
-    occupied: &mut Vec<SurfaceCell>,
-    known_free: &mut Vec<SurfaceCell>,
-    region: RegionBounds,
-    replacement_occupied: &[SurfaceCell],
-    replacement_known_free: &[SurfaceCell],
-    surface_config: SurfaceConfig,
-    graph_config: GraphConfig,
-    incremental_graph: &mut IncrementalGraph,
-) -> RegionUpdateReport {
-    ensure_strictly_sorted(occupied);
-    ensure_strictly_sorted(known_free);
-    ensure_strictly_sorted(&mut artifact.surface.observed);
-    ensure_strictly_sorted(&mut artifact.surface.inferred);
-    let mut empty_z = Vec::new();
-    update_region_sorted(
-        artifact,
-        occupied,
-        &mut empty_z,
-        0.0,
-        0.20,
-        known_free,
-        region,
-        replacement_occupied,
-        None,
-        replacement_known_free,
-        surface_config,
-        graph_config,
-        incremental_graph,
-        None,
-    )
-    .0
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[allow(clippy::too_many_arguments)]
-fn update_region_sorted(
-    artifact: &mut PlannerArtifact,
-    occupied: &mut Vec<SurfaceCell>,
-    occupied_z: &mut Vec<f32>,
-    metric_step_limit_m: f32,
-    resolution: f64,
-    known_free: &mut Vec<SurfaceCell>,
-    region: RegionBounds,
-    replacement_occupied: &[SurfaceCell],
-    replacement_z: Option<&[f32]>,
-    replacement_known_free: &[SurfaceCell],
-    surface_config: SurfaceConfig,
-    graph_config: GraphConfig,
-    incremental_graph: &mut IncrementalGraph,
-    wall_source: Option<WallSeedSource<'_>>,
-) -> (RegionUpdateReport, RegionPatchInfo) {
-    debug_assert!(replacement_occupied
-        .iter()
-        .all(|cell| region.contains(*cell)));
-    debug_assert!(replacement_known_free
-        .iter()
-        .all(|cell| region.contains(*cell)));
-
-    let occ_dirty = splice_region_with_z(
-        occupied,
-        occupied_z,
-        region,
-        replacement_occupied,
-        replacement_z,
-        resolution,
-    );
-    let free_dirty = splice_region(known_free, region, replacement_known_free);
-
-    let Some(src_dirty) = union_bounds(occ_dirty, free_dirty) else {
-        return (
-            RegionUpdateReport {
-                expanded_region: region,
-                replaced_occupied: replacement_occupied.len(),
-                replaced_known_free: replacement_known_free.len(),
-                surface_cells_rebuilt: 0,
-                affected_nodes: 0,
-                affected_edges: 0,
-                preserved_nodes: artifact.graph.nodes.len(),
-                preserved_edges: artifact.graph.edges.len(),
-                reused_nodes: artifact.graph.nodes.len(),
-                new_nodes: 0,
-                removed_nodes: 0,
-                reused_edges: artifact.graph.edges.len(),
-                rebuilt_edges: 0,
-                route_replan_required: false,
-                graph_rebuilt_globally: false,
+    // Clearing grazing lower wall voxels that leave clearance blocked skips full graph rebuild.
+    #[test]
+    fn clear_skips_inert_rebuild() {
+        let mut occupied = Vec::new();
+        for x in 0..=10 {
+            for y in 0..=6 {
+                occupied.push(SurfaceCell::new(x, y, 0));
+                if x == 5 {
+                    for z in 1..=8 {
+                        occupied.push(SurfaceCell::new(x, y, z));
+                    }
+                }
+            }
+        }
+        let mut state = PlannerState::new(
+            occupied,
+            Vec::new(),
+            SurfaceConfig {
+                clearance_cells: 4,
+                closing_passes: 0,
+                closing_radius_cells: 0.0,
             },
-            RegionPatchInfo {
-                occ_dirty,
-                surface_dirty: None,
-                repair_region: None,
-                wall_update: None,
-                slot_ops: None,
+            GraphConfig {
+                node_spacing_cells: 2,
+                max_link_cells: 2,
+                wall_clearance_cells: 1,
+                max_step_cells: 1,
+                horizontal_hop_cells: 1,
+                ..GraphConfig::default()
             },
         );
-    };
 
-    let closing = if surface_config.closing_radius_cells > 0.0 {
-        surface_config.closing_radius_cells.ceil() as i32
-    } else {
-        surface_config.closing_passes as i32
-    };
-    // Closing reads through dilation and erosion; support reads a three-cell neighbourhood.
-    let halo = if closing > 0 {
-        closing.saturating_mul(2).max(3)
-    } else {
-        0
-    };
-    let mut expanded = src_dirty.expand(halo.saturating_add(1), 0);
-    let context_xy = expanded.expand(halo, 0);
-    // Keep complete columns inside the extraction context so a cropped wall
-    // cannot acquire an artificial top surface.
-    for slice in [
-        occupied.as_slice(),
-        known_free.as_slice(),
-        artifact.surface.observed.as_slice(),
-        artifact.surface.inferred.as_slice(),
-    ] {
-        extend_z_bounds_xy(
-            slice,
-            context_xy.min_x,
-            context_xy.max_x,
-            context_xy.min_y,
-            context_xy.max_y,
-            &mut expanded,
-        );
+        // Grazing bottom 2 voxels (z=1..=2) of an 8-cell wall leaves z=3..=8 blocking clearance.
+        let (cleared, rep) = state
+            .clear_observed_columns(&[(5, 3, 0, 1, 2)])
+            .expect("grazing clear");
+        assert_eq!(cleared, 2);
+        let rep = rep.expect("report returned");
+        assert!(!rep.graph_rebuilt_globally, "inert clear must skip global rebuild");
+        assert!(!rep.route_replan_required);
+
+        // Removing an irrelevant interior wall voxel (z=4) via update_region also skips rebuild.
+        let rep2 = state
+            .update_region(RegionBounds::new(5, 5, 3, 3, 4, 4), &[], &[])
+            .expect("interior wall clear");
+        assert!(!rep2.graph_rebuilt_globally);
+        assert!(!rep2.route_replan_required);
+
+        // Removing the whole wall column (z=1..=8) uncovers floor & clears wall -> rebuilds.
+        let rep3 = state
+            .update_region(RegionBounds::new(5, 5, 3, 3, 1, 8), &[], &[])
+            .expect("full column clear");
+        assert!(rep3.graph_rebuilt_globally);
+        assert!(rep3.route_replan_required);
     }
-    let context = expanded.expand(halo, 0);
-    let local_occupied = collect_region_sorted_vec(occupied, context);
-    let local_surface =
-        surfaces::extract_surfaces_from_sorted(&local_occupied, &[], surface_config).0;
-    let local_surface_cells = local_surface.observed.len() + local_surface.inferred.len();
-
-    let local_observed: Vec<_> = local_surface
-        .observed
-        .into_iter()
-        .filter(|cell| expanded.contains(*cell))
-        .collect();
-    let local_inferred: Vec<_> = local_surface
-        .inferred
-        .into_iter()
-        .filter(|cell| expanded.contains(*cell))
-        .collect();
-    let obs_dirty = splice_region(&mut artifact.surface.observed, expanded, &local_observed);
-    let inf_dirty = splice_region(&mut artifact.surface.inferred, expanded, &local_inferred);
-
-    let surface_dirty = union_bounds(obs_dirty, inf_dirty);
-
-    // Tighten graph repair to the exact cells whose surface or wall-adjacent
-    // occupied evidence changed, avoiding rebuilding unchanged outer halo bands.
-    let graph_dirty = union_bounds(surface_dirty, occ_dirty.map(|b| b.expand(1, 0)));
-    let Some(repair_region) = graph_dirty else {
-        return (
-            RegionUpdateReport {
-                expanded_region: expanded,
-                replaced_occupied: replacement_occupied.len(),
-                replaced_known_free: replacement_known_free.len(),
-                surface_cells_rebuilt: local_surface_cells,
-                affected_nodes: 0,
-                affected_edges: 0,
-                preserved_nodes: artifact.graph.nodes.len(),
-                preserved_edges: artifact.graph.edges.len(),
-                reused_nodes: artifact.graph.nodes.len(),
-                new_nodes: 0,
-                removed_nodes: 0,
-                reused_edges: artifact.graph.edges.len(),
-                rebuilt_edges: 0,
-                route_replan_required: false,
-                graph_rebuilt_globally: false,
-            },
-            RegionPatchInfo {
-                occ_dirty,
-                surface_dirty,
-                repair_region: None,
-                wall_update: None,
-                slot_ops: None,
-            },
-        );
-    };
-
-    let (affected_nodes, affected_edges) = incremental_graph.count_affected(repair_region);
-    let preserved_nodes = artifact.graph.nodes.len().saturating_sub(affected_nodes);
-    let preserved_edges = artifact.graph.edges.len().saturating_sub(affected_edges);
-
-    let old_node_count = artifact.graph.nodes.len();
-    let (graph_report, patch_delta, wall_update) = incremental_graph.update_local_surface(
-        &artifact.surface,
-        repair_region,
-        graph_config,
-        occupied,
-        occupied_z,
-        metric_step_limit_m,
-        resolution,
-        surface_config.clearance_cells,
-        wall_source,
-    );
-    let slot_ops =
-        incremental_graph.apply_patch_to_surface_graph(&mut artifact.graph, &patch_delta);
-    (
-        RegionUpdateReport {
-            expanded_region: repair_region,
-            replaced_occupied: replacement_occupied.len(),
-            replaced_known_free: replacement_known_free.len(),
-            surface_cells_rebuilt: local_surface_cells,
-            affected_nodes,
-            affected_edges,
-            preserved_nodes,
-            preserved_edges,
-            reused_nodes: old_node_count.saturating_sub(graph_report.removed_nodes),
-            new_nodes: graph_report.added_nodes,
-            removed_nodes: graph_report.removed_nodes,
-            reused_edges: graph_report.reused_edges,
-            rebuilt_edges: graph_report.rebuilt_edges,
-            route_replan_required: affected_nodes > 0 || affected_edges > 0,
-            graph_rebuilt_globally: graph_report.global_fallback,
-        },
-        RegionPatchInfo {
-            occ_dirty,
-            surface_dirty,
-            repair_region: Some(repair_region),
-            wall_update,
-            slot_ops: Some(slot_ops),
-        },
-    )
 }

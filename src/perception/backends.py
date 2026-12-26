@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol, cast, overload
 
 import numpy as np
 
-from perception.glass_observation import GlassInstance2D, extract_glass_instances
+from perception.glass_observation import (
+    MAX_GLASS_INSTANCES,
+    GlassInstance2D,
+    extract_glass_instances,
+)
+from perception.glass_recon import GlassReconExtractor
 from perception.tracking.projection import (
     Detection3D,
     bbox_center_depth,
@@ -54,6 +59,7 @@ class ObservationBatch(Sequence[Detection3D]):
     observed_count: int
     unprojected_people: tuple[Any, ...] = ()
     glass_observations: tuple[GlassInstance2D, ...] = ()
+    glass_throttled: bool = False
 
     def __iter__(self) -> Iterator[Detection3D]:
         return iter(self.detections)
@@ -100,10 +106,12 @@ class RgbdObservationSource:
         max_depth: float,
         u16_depth_scale: float,
         detector_tracker: Any | None = None,
+        glass_recon: Any | None = None,
         name: str = "rgbd",
     ) -> None:
         self._detector = detector
         self._detector_tracker = detector_tracker
+        self._glass_recon = GlassReconExtractor() if glass_recon is None else glass_recon
         self._min_depth = float(min_depth)
         self._max_depth = float(max_depth)
         self._u16_depth_scale = float(u16_depth_scale)
@@ -111,6 +119,11 @@ class RgbdObservationSource:
         self._loaded = False
         self._closed = False
         self._tracker_fallbacks = 0
+        self._defer_glass_recon = False
+
+    def set_defer_glass_recon(self, defer: bool) -> None:
+        """Let PerceptionModule run GlassReconExtractor on its own background worker."""
+        self._defer_glass_recon = bool(defer)
 
     @property
     def name(self) -> str:
@@ -120,6 +133,9 @@ class RgbdObservationSource:
         load_model = getattr(self._detector, "load_model", None)
         if callable(load_model):
             load_model()
+        warmup = getattr(self._glass_recon, "start_warmup", None)
+        if callable(warmup):
+            warmup()
         self._loaded = True
 
     def observe(self, frame: Any, text_prompt: str) -> ObservationBatch:
@@ -186,10 +202,21 @@ class RgbdObservationSource:
         else:
             detections_2d = list(self._detector.detect(det_input, text_prompt))
 
+        if self._defer_glass_recon:
+            recon_obs: tuple[GlassInstance2D, ...] = ()
+            glass_throttled = False
+        else:
+            recon_obs = self._extract_recon_glass(frame, depth_scale, det_input)
+            glass_throttled = bool(getattr(self._glass_recon, "last_was_throttled", False))
         if not detections_2d:
-            return ObservationBatch((), observed_count=0)
+            return ObservationBatch(
+                (),
+                observed_count=0,
+                glass_observations=recon_obs,
+                glass_throttled=glass_throttled,
+            )
 
-        glass_observations = (
+        det_glass = (
             ()
             if from_stale_cache
             else extract_glass_instances(
@@ -198,6 +225,7 @@ class RgbdObservationSource:
                 height=int(color.height),
             )
         )
+        glass_observations = _merge_glass_obs(det_glass, recon_obs)
         transform = np.asarray(frame.map_from_camera, dtype=np.float64)
         K = intrinsics.K_matrix
         D = intrinsics.D_vector
@@ -227,6 +255,56 @@ class RgbdObservationSource:
             observed_count=len(detections_2d),
             unprojected_people=tuple(unprojected_people),
             glass_observations=glass_observations,
+            glass_throttled=glass_throttled,
+        )
+
+    def observe_glass_only(self, frame: Any) -> tuple[tuple[GlassInstance2D, ...], bool]:
+        """Run glass recon/mask extraction alone (keeps low-texture glass on blurry frames)."""
+        if not self._glass_recon:
+            return (), False
+        depth = frame.depth
+        intrinsics = frame.intrinsics
+        depth_scale = depth_scale_for_image(
+            depth,
+            intrinsics,
+            u16_fallback=self._u16_depth_scale,
+        )
+        obs = self._extract_recon_glass(frame, depth_scale, None)
+        return obs, bool(getattr(self._glass_recon, "last_was_throttled", False))
+
+    def _extract_recon_glass(
+        self,
+        frame: Any,
+        depth_scale: float,
+        det_input: Any,
+    ) -> tuple[GlassInstance2D, ...]:
+        if not self._glass_recon:
+            return ()
+        is_throttled = getattr(self._glass_recon, "is_throttled", None)
+        if callable(is_throttled) and is_throttled():
+            self._glass_recon.last_was_throttled = True
+            return ()
+        depth = getattr(frame, "depth", None)
+        depth_data = getattr(depth, "data", None)
+        intrinsics = getattr(frame, "intrinsics", None)
+        tf = getattr(frame, "map_from_camera", None)
+        if not isinstance(depth_data, np.ndarray) or depth_data.ndim != 2 or intrinsics is None or tf is None:
+            return ()
+        if isinstance(det_input, np.ndarray) and det_input.ndim == 3:
+            color_bgr = det_input
+        elif (
+            getattr(self._glass_recon, "has_depth_prior", False)
+            or getattr(self._glass_recon, "has_mask_model", False)
+        ) and callable(getattr(frame.color, "to_bgr", None)):
+            color_bgr = frame.color.to_bgr().data
+        else:
+            color_bgr = np.empty((0, 0, 3), dtype=np.uint8)
+        return self._glass_recon.extract(
+            color_bgr,
+            depth_data,
+            intrinsics,
+            tf,
+            depth_scale=depth_scale,
         )
 
     def _project_detection(
@@ -345,6 +423,8 @@ class RgbdObservationSource:
         info: dict[str, Any] = {
             "backend": self._name,
             "loaded": self._loaded and not self._closed,
+            "glass_depth_prior_ready": bool(getattr(self._glass_recon, "has_depth_prior", False)),
+            "glass_mask_model_ready": bool(getattr(self._glass_recon, "has_mask_model", False)),
             "detector_tracker_ready": bool(self._detector_tracker is not None or internal_tracker),
             "detector_tracker_fallbacks": self._tracker_fallbacks,
         }
@@ -371,7 +451,7 @@ class RgbdObservationSource:
         if self._closed:
             return
         self._closed = True
-        _close_resources(self._detector_tracker, self._detector)
+        _close_resources(self._detector_tracker, self._detector, self._glass_recon)
 
 
 class SimSceneObservationSource:
@@ -418,6 +498,28 @@ class SimSceneObservationSource:
             return
         self._closed = True
         _close_resources(self._observer)
+
+
+class _GlassOnlyDetector:
+    """Zero-dependency 2D detector stub for lightweight glass-only RGB-D perception."""
+
+    def load_model(self) -> None:
+        pass
+
+    def detect(self, _image: Any, _prompt: str) -> list[Any]:
+        return []
+
+    def shutdown(self) -> None:
+        pass
+
+
+@register("detector", "glass_only", description="Glass-only RGB-D observer without heavy 2D detector")
+class GlassOnlyDetectorProvider:
+    label = "GlassOnlyDetector"
+
+    @staticmethod
+    def create(_spec: DetectorSpec) -> Any:
+        return _GlassOnlyDetector()
 
 
 @register("detector", "yoloe", description="YOLO-E open-vocabulary instance detector")
@@ -611,6 +713,63 @@ def create_observation_source(
         detector_tracker=detector_tracker,
         name=spec.name,
     )
+
+
+def _bbox_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ix0 = max(a[0], b[0])
+    iy0 = max(a[1], b[1])
+    ix1 = min(a[2], b[2])
+    iy1 = min(a[3], b[3])
+    iw = max(0.0, ix1 - ix0)
+    ih = max(0.0, iy1 - iy0)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    denom = area_a + area_b - inter
+    return inter / denom if denom > 1e-6 else 0.0
+
+
+def _merge_glass_obs(
+    det_obs: tuple[GlassInstance2D, ...],
+    recon_obs: tuple[GlassInstance2D, ...],
+) -> tuple[GlassInstance2D, ...]:
+    if not det_obs:
+        return recon_obs[:MAX_GLASS_INSTANCES]
+    if not recon_obs:
+        return det_obs[:MAX_GLASS_INSTANCES]
+    merged: list[GlassInstance2D] = list(det_obs)
+    used_recon: set[int] = set()
+    for i, det in enumerate(merged):
+        best_j = -1
+        best_iou = 0.40
+        for j, rec in enumerate(recon_obs):
+            if j in used_recon or rec.plane_3d is None:
+                continue
+            iou = _bbox_iou(det.bbox, rec.bbox)
+            if iou >= best_iou:
+                best_iou = iou
+                best_j = j
+        if best_j >= 0:
+            rec = recon_obs[best_j]
+            used_recon.add(best_j)
+            # Keep crisp 2D detector mask when present while attaching depth-prior plane_3d.
+            merged[i] = replace(
+                det,
+                confidence=max(det.confidence, rec.confidence),
+                mask_w=det.mask_w if det.mask_rle else rec.mask_w,
+                mask_h=det.mask_h if det.mask_rle else rec.mask_h,
+                mask_rle=det.mask_rle if det.mask_rle else rec.mask_rle,
+                plane_3d=rec.plane_3d,
+            )
+    next_id = max(item.instance_id for item in merged) + 1
+    for j, rec in enumerate(recon_obs):
+        if j in used_recon:
+            continue
+        merged.append(replace(rec, instance_id=next_id))
+        next_id += 1
+    return tuple(merged[:MAX_GLASS_INSTANCES])
 
 
 def _close_resources(*resources: Any | None) -> None:

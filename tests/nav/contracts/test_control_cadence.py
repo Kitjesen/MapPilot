@@ -37,7 +37,7 @@ def test_driver_status_does_not_interrupt_navigation() -> None:
     assert "rt.handle_driver_control_state(" in driver_drain
     assert "self.stop_evidence.on_driver_state(ds, mono_s);" in driver_handler
     assert (
-        "if !(hw_estop || fault_entered || overtemp || yunzhuo_takeover || motors_dropped || posture_grounded || body_height_active) { return false; }"
+        "if !(hw_estop_entered || fault_entered || motors_dropped || posture_grounded) { return false; }"
         in " ".join(driver_handler.split())
     )
     assert "cancel_active_goal" not in driver_drain
@@ -65,4 +65,5 @@ def test_idle_does_not_refresh_zero_from_navigation() -> None:
     assert "keep_zero_fresh" not in navd_bin + navd_lib
     assert "keepZeroFresh" not in navd_bin + navd_lib
     assert "idle_zero_publish_failed" not in navd_bin + navd_lib
-    assert "200 ms command watchdog" in control_settings
+    assert "driver keeps its own" in control_settings
+    assert "command watchdog" in control_settings

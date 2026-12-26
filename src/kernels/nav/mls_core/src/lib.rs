@@ -5,48 +5,33 @@
 //! Metric route checks consume explicit robot geometry and raw map evidence.
 
 mod adjacency;
-mod alt;
 mod cache;
-mod corridor;
-mod edge_repair;
 mod edges;
 mod fast_grid;
 mod ground_query;
-mod node_relocation;
 mod nodes;
 mod pcd;
 pub mod planner;
 mod query;
 mod route_check;
 pub mod session;
-pub mod smoothing;
-mod stable_graph;
 mod state;
 mod surfaces;
-pub mod verify;
-mod voronoi_repair;
 
 #[cfg(test)]
 mod tests;
 
 pub use cache::CacheMeta;
-#[cfg(test)]
-pub(crate) use edges::build_graph;
 pub use ground_query::{GroundQueryFailure, LtMlsGroundConfig};
 pub use pcd::{
     load_pcd_voxels_from_bytes, load_pcd_voxels_from_path, MetricBounds, PcdError, PcdVoxelMap,
 };
 pub use query::{QueryError, QueryStage};
-pub use route_check::{LtMlsMetricConfig, LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
-pub use stable_graph::{
-    GraphRepairReport, IncrementalGraph, StableEdge, StableEdgeId, StableNode, StableNodeId,
-};
-#[cfg(test)]
-pub(crate) use state::graph_cells;
-pub use state::{build_artifact, update_region, PlannerState};
+pub use route_check::{LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
+pub use state::{build_artifact, PlannerState};
 pub use surfaces::{extract_surfaces, extract_surfaces_with_free};
 
-pub const LT_MLS_ABI_VERSION: u32 = 14;
+pub const LT_MLS_ABI_VERSION: u32 = 15;
 
 pub const LT_MLS_QUERY_NONE: u32 = 0;
 pub const LT_MLS_QUERY_GOAL_ATTACH: u32 = 1;
@@ -85,24 +70,6 @@ pub struct LtMlsGraphConfig {
     pub max_slope: f32,
     pub max_step_cells: i32,
     pub horizontal_hop_cells: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct LtMlsSliceConfig {
-    pub min_x: i32,
-    pub min_y: i32,
-    pub ref_z_cell: i32,
-    pub low_z: i32,
-    pub high_z: i32,
-    pub rows: i32,
-    pub cols: i32,
-    pub resolution: f64,
-    pub robot_radius: f64,
-    pub expected_ground: f64,
-    pub support_tolerance: f64,
-    pub ground_support: u8,
-    pub body_collision: u8,
 }
 
 /// An occupied or standable voxel expressed in integer map coordinates.
@@ -268,6 +235,7 @@ impl RegionBounds {
             && cell.z <= self.max_z
     }
 
+    #[allow(dead_code)]
     pub(crate) fn expand(self, xy: i32, z: i32) -> Self {
         Self {
             min_x: self.min_x.saturating_sub(xy),

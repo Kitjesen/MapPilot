@@ -167,42 +167,6 @@ impl<'a> EsdfFlatPlane<'a> {
             df[3].min(db[3]),
         ]
     }
-
-    /// Single-load bilinear distance and analytical 2D outward gradient `(d, gx, gy)`.
-    /// Reuses the exact 4 grid corners already fetched for interpolation (zero extra loads).
-    #[inline(always)]
-    pub fn distance_and_grad_local(&self, rx: f32, ry: f32) -> (f32, f32, f32) {
-        let fx = self.orig_x + rx * self.inv_res;
-        let fy = self.orig_y + ry * self.inv_res;
-        if fx < -1.0 || fy < -1.0 || fx > self.max_x_f32 + 1.0 || fy > self.max_y_f32 + 1.0 {
-            return (self.max_dist_m, 0.0, 0.0);
-        }
-        let cx = fx.clamp(0.0, self.max_x_f32);
-        let cy = fy.clamp(0.0, self.max_y_f32);
-        let x0 = (cx as usize).min(self.max_x_idx);
-        let y0 = (cy as usize).min(self.max_y_idx);
-        let tx = cx - x0 as f32;
-        let ty = cy - y0 as f32;
-        let nx = self.nx;
-        let r00 = y0 * nx + x0;
-        let s = &self.plane[r00..r00 + nx + 2];
-        let s00 = s[0];
-        let s10 = s[1];
-        let s01 = s[nx];
-        let s11 = s[nx + 1];
-        let a0 = s00 + tx * (s10 - s00);
-        let a1 = s01 + tx * (s11 - s01);
-        let d = (a0 + ty * (a1 - a0)).max(0.0);
-        let gx = ((s10 - s00) + ty * ((s11 - s01) - (s10 - s00))) * self.inv_res;
-        let gy = (a1 - a0) * self.inv_res;
-        (d, gx, gy)
-    }
-}
-
-#[inline(always)]
-fn load_u64_exact(bytes: &[u8], byte_off: usize) -> u64 {
-    let arr: [u8; 8] = bytes[byte_off..byte_off + 8].try_into().unwrap();
-    u64::from_le_bytes(arr)
 }
 
 #[inline]
@@ -232,34 +196,6 @@ fn build_inv_2d() -> [f32; 129] {
         d += 1;
     }
     lut
-}
-
-#[inline(always)]
-fn load_u64_le(bytes: &[u8], byte_off: usize) -> u64 {
-    if let Some(chunk) = bytes.get(byte_off..byte_off + 8) {
-        let arr: [u8; 8] = chunk.try_into().unwrap();
-        u64::from_le_bytes(arr)
-    } else {
-        let mut buf = [0u8; 8];
-        if byte_off < bytes.len() {
-            let n = (bytes.len() - byte_off).min(8);
-            buf[..n].copy_from_slice(&bytes[byte_off..byte_off + n]);
-        }
-        u64::from_le_bytes(buf)
-    }
-}
-
-#[inline(always)]
-fn load_bits_u64(bytes: &[u8], bit_off: usize) -> u64 {
-    let byte_idx = bit_off >> 3;
-    let shift = bit_off & 7;
-    let lo = load_u64_le(bytes, byte_idx) >> shift;
-    if shift == 0 {
-        lo
-    } else {
-        let hi = bytes.get(byte_idx + 8).copied().unwrap_or(0) as u64;
-        lo | (hi << (64 - shift))
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -325,20 +261,14 @@ pub struct LocalEsdf3d {
     sqrt_lut: Vec<f32>,
     sqrt_lut_offset: f32,
     z_impact_masks: Vec<u32>,
-    gz_runs: Vec<(usize, usize, u32)>,
-    gy_runs: Vec<(usize, usize, u16)>,
     gx_to_ix: Vec<u16>,
     gy_to_iy: Vec<u16>,
-    chunk_buf: Vec<u64>,
-    row_lo: Vec<u64>,
-    row_hi: Vec<u64>,
     xy_cache_key: [u64; 7],
     xy_cache_valid: bool,
     cached_gx0: usize,
     cached_gx1: usize,
     cached_gy0: usize,
     cached_gy1: usize,
-    cached_pair_2to1: bool,
     solved_mask: u32,
     solved_z_lo: usize,
     solved_z_hi: usize,
@@ -408,20 +338,14 @@ impl LocalEsdf3d {
             sqrt_lut,
             sqrt_lut_offset: 0.0,
             z_impact_masks: Vec::with_capacity(128),
-            gz_runs: Vec::with_capacity(48),
-            gy_runs: Vec::with_capacity(128),
             gx_to_ix: Vec::with_capacity(256),
             gy_to_iy: Vec::with_capacity(256),
-            chunk_buf: Vec::with_capacity(ny * 4),
-            row_lo: Vec::with_capacity(ny),
-            row_hi: Vec::with_capacity(ny),
             xy_cache_key: [0; 7],
             xy_cache_valid: false,
             cached_gx0: 0,
             cached_gx1: 0,
             cached_gy0: 0,
             cached_gy1: 0,
-            cached_pair_2to1: false,
             solved_mask: 0,
             solved_z_lo: 0,
             solved_z_hi: nz - 1,
@@ -779,16 +703,24 @@ impl LocalEsdf3d {
                 view.bits.measured
             };
             let has_source = !source_bits.is_empty() && source_bits.len() * 8 >= cell_count;
+            let source_z_cols = if has_layers && sz <= 128 && view.obstacle_z_cols.len() >= sx * sy
+            {
+                Some(view.obstacle_z_cols)
+            } else {
+                None
+            };
 
             let mut measured_hits = 0usize;
-            if has_source && !self.used_inflated_fallback {
+            if (has_source || source_z_cols.is_some()) && !self.used_inflated_fallback {
                 measured_hits = self.stamp_measured_voxels(
                     source_bits,
+                    source_z_cols,
                     sx,
                     sy,
                     sz,
                     aabb_min,
                     scan_res,
+                    if has_layers { 0.0 } else { half_scan },
                     half_scan,
                     clearance_below,
                     clearance_above,
@@ -872,10 +804,19 @@ impl LocalEsdf3d {
         let grid = view.grid;
         if view.has_surface_layers() {
             let p = grid.body_profile().unwrap_or_default();
+            // Align bottom obstacle band with `full_body_occupancy_3d` ankle clearance
+            // (`0.10 m` at 8 cm voxels, `0.07 m` at 5 cm) so 1-voxel floor skirting noise
+            // never collapses `start_esdf` while curbs/boxes >= 0.10 m stay fully stamped.
+            let scan_res = grid.resolution().max(0.01);
+            let ankle = p.wheel_ground_margin_m.max((scan_res + 0.02).min(0.10));
+            let body_below = (p.support_height_m - ankle).max(0.08);
+            let below = if grid.body_profile().is_some() {
+                body_below
+            } else {
+                body_below.max(grid.clearance_below())
+            };
             (
-                (p.support_height_m - p.wheel_ground_margin_m)
-                    .max(grid.clearance_below())
-                    .max(0.0),
+                below.max(0.0),
                 p.upper_clearance_above_m
                     .max(grid.clearance_above())
                     .max(0.0),
@@ -892,12 +833,14 @@ impl LocalEsdf3d {
     fn stamp_measured_voxels(
         &mut self,
         measured: &[u8],
+        z_cols: Option<&[u128]>,
         sx: usize,
         sy: usize,
         sz: usize,
         aabb_min: [f64; 3],
         scan_res: f64,
-        half_scan: f64,
+        half_scan_below: f64,
+        half_scan_above: f64,
         clearance_below: f64,
         clearance_above: f64,
         active_z_mask: u32,
@@ -931,8 +874,6 @@ impl LocalEsdf3d {
             self.cached_gy1 = gy1_i as usize;
             self.gx_to_ix.clear();
             self.gy_to_iy.clear();
-            self.gy_runs.clear();
-            self.cached_pair_2to1 = false;
             if self.cached_gx0 < self.cached_gx1 && self.cached_gy0 < self.cached_gy1 {
                 let inv_esdf = 1.0 / res_f64;
                 let nx_f = self.nx as f64;
@@ -953,41 +894,25 @@ impl LocalEsdf3d {
                     let mapped = if d >= 0.0 && d < ny_f { d as u16 } else { u16::MAX };
                     self.gy_to_iy.push(mapped);
                 }
-                let mut gy = gy0;
-                while gy < gy1 {
-                    let iy = self.gy_to_iy[gy - gy0];
-                    if iy == u16::MAX {
-                        gy += 1;
-                        continue;
-                    }
-                    let start = gy;
-                    gy += 1;
-                    while gy < gy1 && self.gy_to_iy[gy - gy0] == iy {
-                        gy += 1;
-                    }
-                    self.gy_runs.push((start, gy, iy));
-                }
-                let width = gx1 - gx0;
-                self.cached_pair_2to1 = width >= 2
-                    && (width & 1) == 0
-                    && (0..(width >> 1))
-                        .all(|k| self.gx_to_ix[k << 1] == self.gx_to_ix[(k << 1) + 1]);
             }
             self.xy_cache_key = xy_key;
             self.xy_cache_valid = true;
         }
         let gx0 = self.cached_gx0;
         let gx1 = self.cached_gx1;
+        let gy0 = self.cached_gy0;
         let gy1 = self.cached_gy1;
-        if gx0 >= gx1 || self.gy_runs.is_empty() {
+        if gx0 >= gx1 || gy0 >= gy1 {
             return 0;
         }
 
         // O(1) scan Z-slice bounds for `active_z_mask` (skips floor and inactive elevations).
         let iz_min = active_z_mask.trailing_zeros() as usize;
         let iz_max = (31 - active_z_mask.leading_zeros()) as usize;
-        let z_band_lo = self.origin_grid[2] + (iz_min as f64 + 0.5) * res_f64 - clearance_below - half_scan;
-        let z_band_hi = self.origin_grid[2] + (iz_max as f64 + 0.5) * res_f64 + clearance_above + half_scan;
+        let z_band_lo =
+            self.origin_grid[2] + (iz_min as f64 + 0.5) * res_f64 - clearance_below - half_scan_below;
+        let z_band_hi =
+            self.origin_grid[2] + (iz_max as f64 + 0.5) * res_f64 + clearance_above + half_scan_above;
         let inv_scan = 1.0 / scan_res;
         let gz_scan_lo = (((z_band_lo - aabb_min[2]) * inv_scan).floor() as isize).clamp(0, sz as isize) as usize;
         let gz_scan_hi = ((((z_band_hi - aabb_min[2]) * inv_scan).ceil() as isize) + 1).clamp(0, sz as isize) as usize;
@@ -999,6 +924,7 @@ impl LocalEsdf3d {
         self.z_impact_masks.resize(gz_scan_hi - gz_scan_lo, 0u32);
         let mut gz_min = gz_scan_hi;
         let mut gz_max = gz_scan_lo;
+        let mut z_band_mask = 0u128;
         for gz in gz_scan_lo..gz_scan_hi {
             let z_obs = aabb_min[2] + (gz as f64 + 0.5) * scan_res;
             let mut mask = 0u32;
@@ -1007,8 +933,8 @@ impl LocalEsdf3d {
                 let iz = m.trailing_zeros() as usize;
                 m &= m - 1;
                 let z_esdf = self.origin_grid[2] + (iz as f64 + 0.5) * res_f64;
-                if z_obs + half_scan >= z_esdf - clearance_below
-                    && z_obs - half_scan <= z_esdf + clearance_above
+                if z_obs + half_scan_below >= z_esdf - clearance_below
+                    && z_obs - half_scan_above <= z_esdf + clearance_above
                 {
                     mask |= 1u32 << iz;
                 }
@@ -1017,211 +943,82 @@ impl LocalEsdf3d {
                 self.z_impact_masks[gz - gz_scan_lo] = mask;
                 gz_min = gz_min.min(gz);
                 gz_max = gz_max.max(gz + 1);
+                if gz < 128 {
+                    z_band_mask |= 1u128 << gz;
+                }
             }
         }
         if gz_min >= gz_max {
             return 0;
         }
 
-        // Collapse consecutive Z slices sharing the same ESDF layer mask.
-        self.gz_runs.clear();
-        let mut gz = gz_min;
-        while gz < gz_max {
-            let z_mask = self.z_impact_masks[gz - gz_scan_lo];
-            if z_mask == 0 {
-                gz += 1;
-                continue;
-            }
-            let start = gz;
-            gz += 1;
-            while gz < gz_max && self.z_impact_masks[gz - gz_scan_lo] == z_mask {
-                gz += 1;
-            }
-            self.gz_runs.push((start, gz, z_mask));
-        }
-        if self.gz_runs.is_empty() {
-            return 0;
-        }
-
-        let plane_scan = sx * sy;
-        let width = gx1 - gx0;
-        let pair_2to1 = self.cached_pair_2to1;
         let nx = self.nx;
         let mut hits = 0usize;
 
-        // Fast path for any grid whose ESDF width <= 120 bits: uses two 64-bit registers
-        // (`row_lo`, `row_hi`) and single-instruction 64-bit `trailing_zeros` / `blsr` extraction.
-        // Byte-stride grids (`sx % 8 == 0`, e.g. 200) shift once outside the Z/Y OR loop;
-        // half-byte/general grids (e.g. production `sx = 220`) shift inline per row (`rsh <= 7`,
-        // `rsh + width <= 127 < 128`, so two 64-bit loads always cover every bit).
-        let shift = (gx0 & 7) as u32;
-        let last_byte_needed =
-            (((gz_max - 1) * plane_scan + (gy1 - 1) * sx + gx0) >> 3) + 16;
-        if width <= 120 && last_byte_needed <= measured.len() {
-            let hi_bits = width.saturating_sub(64);
-            let lo_mask: u64 = if width >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << width) - 1
-            };
-            let hi_mask: u64 = if hi_bits == 0 {
-                0
-            } else if hi_bits >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << hi_bits) - 1
-            };
-            let n_gy = self.gy_runs.len();
-            self.row_lo.resize(n_gy, 0u64);
-            self.row_hi.resize(n_gy, 0u64);
-            const PAIR_MASK_64: u64 = 0x5555_5555_5555_5555;
-            let byte_stride_rows = (sx & 7) == 0 && shift + (width as u32) <= 128;
-
-            for r_idx in 0..self.gz_runs.len() {
-                let (gz_lo, gz_hi, z_mask) = self.gz_runs[r_idx];
-                self.row_lo[..n_gy].fill(0);
-                self.row_hi[..n_gy].fill(0);
-                if byte_stride_rows {
-                    let row_stride_bytes = sx >> 3;
-                    let plane_stride_bytes = plane_scan >> 3;
-                    let x_byte_off = gx0 >> 3;
-                    for z_i in gz_lo..gz_hi {
-                        let z_byte = z_i * plane_stride_bytes + x_byte_off;
-                        for (ry, &(gy_lo, gy_hi, _)) in self.gy_runs.iter().enumerate() {
-                            let mut acc_lo = self.row_lo[ry];
-                            let mut acc_hi = self.row_hi[ry];
-                            for y_i in gy_lo..gy_hi {
-                                let off = z_byte + y_i * row_stride_bytes;
-                                acc_lo |= load_u64_exact(measured, off);
-                                acc_hi |= load_u64_exact(measured, off + 8);
-                            }
-                            self.row_lo[ry] = acc_lo;
-                            self.row_hi[ry] = acc_hi;
-                        }
-                    }
-                } else {
-                    for z_i in gz_lo..gz_hi {
-                        let z_bit = z_i * plane_scan + gx0;
-                        for (ry, &(gy_lo, gy_hi, _)) in self.gy_runs.iter().enumerate() {
-                            let mut acc_lo = self.row_lo[ry];
-                            let mut acc_hi = self.row_hi[ry];
-                            for y_i in gy_lo..gy_hi {
-                                let bit = z_bit + y_i * sx;
-                                let off = bit >> 3;
-                                let rsh = (bit & 7) as u32;
-                                let r0 = load_u64_exact(measured, off);
-                                let r1 = load_u64_exact(measured, off + 8);
-                                if rsh == 0 {
-                                    acc_lo |= r0;
-                                    acc_hi |= r1;
-                                } else {
-                                    acc_lo |= (r0 >> rsh) | (r1 << (64 - rsh));
-                                    acc_hi |= r1 >> rsh;
-                                }
-                            }
-                            self.row_lo[ry] = acc_lo;
-                            self.row_hi[ry] = acc_hi;
-                        }
-                    }
+        // Production fast path: stamp directly from column-indexed `obstacle_z_cols` (`sz <= 128`).
+        if let Some(cols) = z_cols {
+            for gy in gy0..gy1 {
+                let iy = self.gy_to_iy[gy - gy0];
+                if iy == u16::MAX {
+                    continue;
                 }
-                for (ry, &(_, _, iy)) in self.gy_runs.iter().enumerate() {
-                    let raw_lo = self.row_lo[ry];
-                    let raw_hi = self.row_hi[ry];
-                    if (raw_lo | raw_hi) == 0 {
+                let row_esdf = (iy as usize) * nx;
+                let row_scan = gy * sx;
+                for gx in gx0..gx1 {
+                    let mut bits = cols[row_scan + gx] & z_band_mask;
+                    if bits == 0 {
                         continue;
                     }
-                    let (mut w0, mut w1) = if byte_stride_rows {
-                        let lo = if shift == 0 {
-                            raw_lo
-                        } else {
-                            (raw_lo >> shift) | (raw_hi << (64 - shift))
-                        } & lo_mask;
-                        let hi = (raw_hi >> shift) & hi_mask;
-                        (lo, hi)
-                    } else {
-                        (raw_lo & lo_mask, raw_hi & hi_mask)
-                    };
-                    if pair_2to1 {
-                        w0 = (w0 | (w0 >> 1)) & PAIR_MASK_64;
-                        w1 = (w1 | (w1 >> 1)) & PAIR_MASK_64;
+                    let ix = self.gx_to_ix[gx - gx0];
+                    if ix == u16::MAX {
+                        continue;
                     }
-                    let row_esdf = (iy as usize) * nx;
-                    while w0 != 0 {
-                        let b = w0.trailing_zeros() as usize;
-                        w0 &= w0 - 1;
-                        let ix = self.gx_to_ix[b];
-                        if ix != u16::MAX {
-                            self.col_occ[row_esdf + ix as usize] |= z_mask;
-                            hits += 1;
-                        }
+                    let mut occ = 0u32;
+                    while bits != 0 {
+                        let gz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        occ |= self.z_impact_masks[gz - gz_scan_lo];
                     }
-                    while w1 != 0 {
-                        let b = w1.trailing_zeros() as usize;
-                        w1 &= w1 - 1;
-                        let ix = self.gx_to_ix[64 + b];
-                        if ix != u16::MAX {
-                            self.col_occ[row_esdf + ix as usize] |= z_mask;
-                            hits += 1;
-                        }
+                    if occ != 0 {
+                        self.col_occ[row_esdf + ix as usize] |= occ;
+                        hits += 1;
                     }
                 }
             }
             return hits;
         }
 
-        let full_chunks = width >> 6;
-        let tail_bits = width & 63;
-        let tail_mask = if tail_bits > 0 {
-            (1u64 << tail_bits) - 1
-        } else {
-            0
-        };
-        let total_chunks = full_chunks + usize::from(tail_bits > 0);
-
-        let needed = self.gy_runs.len() * total_chunks;
-        self.chunk_buf.resize(needed, 0u64);
-
-        // General fallback: Z-outer, Y-middle, chunk-inner sequential scan.
-        for r_idx in 0..self.gz_runs.len() {
-            let (gz_lo, gz_hi, z_mask) = self.gz_runs[r_idx];
-            self.chunk_buf[..needed].fill(0);
-            for z_i in gz_lo..gz_hi {
-                let z_base = z_i * plane_scan + gx0;
-                for (ry, &(gy_lo, gy_hi, _)) in self.gy_runs.iter().enumerate() {
-                    let dst_row = ry * total_chunks;
-                    for y_i in gy_lo..gy_hi {
-                        let y_base = z_base + y_i * sx;
-                        for chunk in 0..total_chunks {
-                            self.chunk_buf[dst_row + chunk] |=
-                                load_bits_u64(measured, y_base + (chunk << 6));
-                        }
-                    }
-                }
+        // Raw Z-major bitmap fallback (synthetic grids/tests without pre-packed `obstacle_z_cols`).
+        let plane_scan = sx * sy;
+        for gz in gz_min..gz_max {
+            let z_mask = self.z_impact_masks[gz - gz_scan_lo];
+            if z_mask == 0 {
+                continue;
             }
-            for (ry, &(_, _, iy)) in self.gy_runs.iter().enumerate() {
+            let z_base = gz * plane_scan;
+            for gy in gy0..gy1 {
+                let iy = self.gy_to_iy[gy - gy0];
+                if iy == u16::MAX {
+                    continue;
+                }
                 let row_esdf = (iy as usize) * nx;
-                let src_row = ry * total_chunks;
-                for chunk in 0..total_chunks {
-                    let mut word = self.chunk_buf[src_row + chunk];
-                    if chunk == full_chunks {
-                        word &= tail_mask;
-                    }
-                    if word == 0 {
+                let row_bit_base = z_base + gy * sx;
+                let mut gx = gx0;
+                while gx < gx1 {
+                    let lin = row_bit_base + gx;
+                    let byte = measured[lin >> 3];
+                    if byte == 0 {
+                        gx += 8 - (lin & 7);
                         continue;
                     }
-                    if pair_2to1 {
-                        word = (word | (word >> 1)) & 0x5555_5555_5555_5555;
-                    }
-                    let bit_delta = chunk << 6;
-                    while word != 0 {
-                        let b = word.trailing_zeros() as usize;
-                        word &= word - 1;
-                        let ix = self.gx_to_ix[bit_delta + b];
+                    if (byte & (1u8 << (lin & 7))) != 0 {
+                        let ix = self.gx_to_ix[gx - gx0];
                         if ix != u16::MAX {
                             self.col_occ[row_esdf + ix as usize] |= z_mask;
                             hits += 1;
                         }
                     }
+                    gx += 1;
                 }
             }
         }
@@ -2281,14 +2078,14 @@ mod tests {
 
         // At origin (x = 0, z = 0.45): only the low overhang at x = -1.0 matters (~0.95..1.05 m).
         let fp = esdf.flat_plane([0.0, 0.0, 0.45]).unwrap();
-        let (d_origin, gx, gy) = fp.distance_and_grad_local(0.0, 0.0);
+        let d_origin = fp.distance_local(0.0, 0.0);
         assert!(
             (d_origin - 0.98).abs() <= 0.12,
             "origin distance should reflect overhang ~1.0m, not floor: got {d_origin}"
         );
         assert!(
-            gx > 0.7,
-            "gradient at origin should point +x away from overhang at x=-1: ({gx}, {gy})"
+            fp.distance_local(0.10, 0.0) > d_origin + 0.07,
+            "distance at origin should increase +x away from overhang at x=-1"
         );
 
         // Directly under the high lintel (x = 1.0, z = 0.45): distance to overhang is ~2.0 m.
@@ -2880,9 +2677,12 @@ mod tests {
         );
         let d_inside = fp.distance_local(0.525, 0.0);
         assert_eq!(d_inside, 0.0, "inside occupied voxel must clamp to 0.0");
-        let (d_out, gx, _) = fp.distance_and_grad_local(0.30, 0.0);
+        let d_out = fp.distance_local(0.30, 0.0);
         assert!((d_out - 0.20).abs() < 0.015, "distance 0.20 m from face, got {d_out}");
-        assert!(gx < -0.95, "outward gradient must point -x, got {gx}");
+        assert!(
+            fp.distance_local(0.20, 0.0) > d_out + 0.08,
+            "distance must increase moving -x away from wall"
+        );
         assert!(fp.inside_safe_xy(0.5, 0.0, 0.30));
         assert!(!fp.inside_safe_xy(1.5, 0.0, 0.30));
         assert!(esdf.inside_safe_xy([0.5, 0.0, 0.45], 0.30));
@@ -2986,6 +2786,128 @@ mod tests {
             fp_box.distance_local(0.80, 0.0) < 0.05,
             "15 cm floor box must appear in ESDF at torso height 0.44 m, got {}",
             fp_box.distance_local(0.80, 0.0)
+        );
+    }
+
+    // At 8 cm production voxels, ESDF bottom obstacle band matches `full_body_occupancy_3d`
+    // 0.10 m ankle clearance: floor skirting (< 0.10 m) stays clear while 0.35 m curbs and
+    // S7a low overhangs stay stamped.
+    #[test]
+    fn ankle_clearance_matches_body_at_8cm() {
+        use lingtu_nav_geom::scan_grid::BodyProfile3d;
+
+        let (sx, sy, sz, res) = (80usize, 80usize, 32usize, 0.08);
+        let aabb_min = [-3.20, -3.20, -0.32];
+        let aabb_max = [
+            aabb_min[0] + sx as f64 * res,
+            aabb_min[1] + sy as f64 * res,
+            aabb_min[2] + sz as f64 * res,
+        ];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let meas = vec![0u8; bytes];
+        let inf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+
+        // Floor plane at z = 0.04 m (gz = 4).
+        for gy in 0..sy {
+            for gx in 0..sx {
+                set_voxel(&mut sup, sx, sy, gx, gy, 4);
+            }
+        }
+        // 1-voxel floor skirting noise in obstacle_bits right at floor height z_obs = 0.04 m
+        // (< 0.10 m ankle margin) near robot start (x = 0.0, y = 0.0).
+        let gx_start = ((0.0 - aabb_min[0]) / res) as usize;
+        let gy_mid = ((0.0 - aabb_min[1]) / res) as usize;
+        set_voxel(&mut obs, sx, sy, gx_start, gy_mid, 4);
+
+        // 0.35 m curb at x = 1.20 m (z = 0.04..0.36 -> gz = 4..=8).
+        let gx_curb = ((1.20 - aabb_min[0]) / res) as usize;
+        for gz in 4..=8 {
+            set_voxel(&mut obs, sx, sy, gx_curb, gy_mid, gz);
+        }
+        // S7a low overhang at x = -1.20 m, +0.24 m above base (base z=0.35 -> z_obs = 0.56 m -> gz = 11).
+        let gx_ov = ((-1.20 - aabb_min[0]) / res) as usize;
+        set_voxel(&mut obs, sx, sy, gx_ov, gy_mid, 11);
+
+        let bp = BodyProfile3d {
+            support_height_m: 0.35,
+            upper_half_length_m: 0.38,
+            upper_half_width_m: 0.18,
+            upper_clearance_below_m: 0.10,
+            upper_clearance_above_m: 0.24,
+            lower_half_length_m: 0.38,
+            lower_half_width_m: 0.16,
+            wheel_ground_margin_m: 0.06,
+            wheelbase_half_m: 0.25,
+            track_half_m: 0.14,
+            max_step_height_m: 0.25,
+            max_climb_pitch_rad: 0.75,
+        };
+        let cfg = LtScanGridConfig {
+            valid: 1,
+            check_obstacle: 1,
+            collision_valid: 1,
+            allow_boundary_departure: 0,
+            configured_resolution: res,
+            cylinder_offset: 0.19,
+            cylinder_radius: 0.25,
+            clearance_below: 0.10,
+            clearance_above: 0.24,
+            heading_align_threshold_rad: 0.8,
+            max_departure_yaw_rate_rad_s: 1.0,
+            heading_sweep_padding: 0.0,
+            robot_yaw: 0.0,
+            robot_pos: [0.0, 0.0, 0.35],
+            prediction_age_s: 0.0,
+            prediction_horizon_s: 0.0,
+            size_x: sx as i32,
+            size_y: sy as i32,
+            size_z: sz as i32,
+            resolution: res,
+            aabb_min,
+            aabb_max,
+            grid_from_planning_translation: [0.0; 3],
+            grid_from_planning_yaw: 0.0,
+            grid_from_planning_cos: 1.0,
+            grid_from_planning_sin: 0.0,
+            inflated_bits: std::ptr::null(),
+            inflated_bytes: 0,
+            measured_bits: std::ptr::null(),
+            measured_bytes: 0,
+            body_headings: std::ptr::null(),
+            body_headings_count: 0,
+            no_go_boxes: std::ptr::null(),
+            no_go_count: 0,
+            predictions: std::ptr::null(),
+            prediction_count: 0,
+        };
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(bp);
+        let view = grid
+            .view(ScanBitmaps { inflated: &inf, measured: &meas })
+            .with_surface_layers(&sup, &obs, &kf);
+
+        // Parity with full_body_occupancy_3d: start pose over 0.04 m skirting noise is clear.
+        assert_eq!(view.full_body_occupancy_3d([0.0, 0.0, 0.35], 0.0, 0.0, 0.0), 0);
+
+        let mut esdf = LocalEsdf3d::default();
+        esdf.rebuild(&view, [0.0, 0.0, 0.35], 1, 0);
+
+        // Start ESDF reflects the curb/overhang ~1.20 m away, NOT the 0.04 m floor skirting.
+        let d_start = esdf.distance_m([0.0, 0.0, 0.35]);
+        assert!(
+            d_start > 1.00,
+            "1-voxel floor skirting (< 0.10 m ankle) must not collapse start_esdf, got {d_start:.3}"
+        );
+        // 0.35 m curb and S7a low overhang remain strictly stamped.
+        assert!(
+            esdf.distance_m([1.24, 0.04, 0.35]) <= 0.06,
+            "0.35 m curb must remain stamped in ESDF"
+        );
+        assert!(
+            esdf.distance_m([-1.16, 0.04, 0.35]) <= 0.06,
+            "S7a low overhang (+0.24 m above base) must remain stamped in ESDF"
         );
     }
 }

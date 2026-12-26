@@ -298,7 +298,7 @@ mod tests {
         assert_eq!(d1.diagnostics.covered_cells, 5);
         assert_eq!(c1.diagnostics.covered_cells, 5);
 
-        // Fails on coverage resource limit -> must NOT mutate committed state!
+        // Cancellation mid-plan must NOT mutate committed state!
         let fail_in = ExploreInput {
             exploration_grid: grid,
             live_observation_grid: None,
@@ -317,10 +317,8 @@ mod tests {
             directed_intent_revision: 0,
             map: make_live_identity(2, 1),
         };
-        let failed = subject.plan(&fail_in, || false);
-        assert_eq!(failed.reason, "resource_limit_coverage_cells");
-        assert!(failed.has_goal);
-        assert!(!failed.route.is_empty());
+        let failed = subject.plan(&fail_in, || true);
+        assert_eq!(failed.reason, "cancelled");
         assert!(!failed.diagnostics.state_committed);
         assert_eq!(subject.diagnostics().accepted_generation, 1);
         assert_eq!(subject.diagnostics().covered_cells, 5);
@@ -350,6 +348,56 @@ mod tests {
         assert_eq!(d3.goal_x, c3.goal_x);
         assert_eq!(d3.goal_y, c3.goal_y);
         assert_eq!(d3.diagnostics.covered_cells, c3.diagnostics.covered_cells);
+
+        // Hitting max_coverage_cells stops inserting and transitions cleanly into returning_home.
+        let cap_in = ExploreInput {
+            exploration_grid: grid,
+            live_observation_grid: None,
+            robot_pose: LtExplorePose2D {
+                x: 5.5,
+                y: 3.5,
+                yaw: 0.0,
+            },
+            robot_z: 0.0,
+            surfaces_3d: &[],
+            visited_goals: &[],
+            failed_goals: &[],
+            stamp_s: 4.0,
+            map_frame: "map",
+            directed_target: None,
+            directed_intent_revision: 0,
+            map: make_live_identity(4, 1),
+        };
+        let d4 = subject.plan(&cap_in, || false);
+        assert!(d4.diagnostics.state_committed);
+        assert_eq!(d4.reason, "returning_home");
+        assert_eq!(d4.diagnostics.phase, "return_home");
+        assert!(d4.has_goal);
+        assert!(!d4.route.is_empty());
+        assert!(d4.diagnostics.covered_cells <= 7);
+
+        let home_in = ExploreInput {
+            exploration_grid: grid,
+            live_observation_grid: None,
+            robot_pose: LtExplorePose2D {
+                x: 2.5,
+                y: 3.5,
+                yaw: 0.0,
+            },
+            robot_z: 0.0,
+            surfaces_3d: &[],
+            visited_goals: &[],
+            failed_goals: &[],
+            stamp_s: 5.0,
+            map_frame: "map",
+            directed_target: None,
+            directed_intent_revision: 0,
+            map: make_live_identity(5, 1),
+        };
+        let d5 = subject.plan(&home_in, || false);
+        assert!(d5.diagnostics.state_committed);
+        assert!(d5.done);
+        assert_eq!(d5.reason, "exploration_complete");
     }
 
     #[test]

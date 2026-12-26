@@ -253,15 +253,20 @@ where
             id: request_id,
         };
 
+        let mut backoff = retry_interval.max(Duration::from_millis(20));
+        let max_backoff = retry_interval.max(Duration::from_secs(2));
         while Instant::now() < deadline {
             self.pub_.publish(req)?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
-            match rx.recv_timeout(remaining.min(retry_interval)) {
+            match rx.recv_timeout(remaining.min(backoff)) {
                 Ok(ack) => return Ok(ack),
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    backoff = backoff.saturating_mul(2).min(max_backoff);
+                    continue;
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err("rpc ACK reader stopped".to_owned());
                 }

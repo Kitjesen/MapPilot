@@ -1,9 +1,7 @@
-//! LingTu 3D local mapping, 3D A* detour search, motion layer, dynamic clearing, and ESDF (`lingtu_nav_local`).
+//! LingTu 3D local mapping, 3D A* detour search, motion layer, and ESDF (`lingtu_nav_local`).
 
 #[forbid(unsafe_code)]
 pub mod dyn_astar;
-#[forbid(unsafe_code)]
-pub mod dynamic_clear;
 #[forbid(unsafe_code)]
 pub mod esdf_3d;
 #[forbid(unsafe_code)]

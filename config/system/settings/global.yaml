@@ -18,8 +18,9 @@ native_nav:
     # 0.40 m (stride=2 on 0.20 m map, matching DimOS sparse Voronoi graph) keeps 100x100 m
     # outdoor .nav graphs ~4x smaller/faster while preserving exact 0.20 m cell geometry.
     search_resolution_m: 0.40
-    # 0.40 m (2 cells at 0.20 m) bridges outdoor dark-asphalt LiDAR shadow holes without spanning pits/walls.
-    surface_closing_radius_m: 0.40
+    # 0.60 m closes LiDAR floor shadows (aligned with TGS max_gap_span) while trench/headroom
+    # guards in mls_core reject pits, curbs, and occupied obstacles.
+    surface_closing_radius_m: 0.60
 
     # Support, step and slope are encoded once in the prepared surface graph;
     # route queries apply only bounds, no-go and temporary blocks. Exact
@@ -29,23 +30,11 @@ native_nav:
     # Direct-only mode requires observed support in the same column.
     ground_support: true
     direct_support_only: false
-    support_depth_cells: 2  # Fallback when physical support height is unavailable.
-    # Zero disables the support-patch requirement.
-    support_patch_radius_cells: 0
-    support_patch_min_samples: 0
-    lowest_traversable_only: false
-    # Height-change costs bias routes to stay on the floor without blocking stairs.
-    # Upstream DimOS mls_planner uses step_threshold_m=0.16 (0.08 m voxels) and
-    # step_penalty_weight=4.0; 0.25 m fits LingTu's 0.20 m global voxel grid and
-    # stair risers while rejecting >= 0.40 m furniture climbs.
-    floor_change_penalty: 4.0
+    # Height-change costs bias routes gently to stay on the same floor without forcing
+    # multi-meter detours around real staircases.
+    floor_change_penalty: 1.5
     max_step_height_m: 0.25
-    same_floor_preference: false
-    same_floor_z_tolerance_m: 0.75
 
-    preblocked: false  # Disabled by default; explicit occupied geometry remains authoritative.
-    preblocked_radius_cells: 3
-    preblocked_weight: 0.0
     # Soft wall preference, preserved by smoothing; it never forbids a narrow passage.
     # 2 cells = 0.40 m on the 0.20 m global planning voxel grid (aligned with DimOS).
     obstacle_clearance_radius_cells: 2
@@ -61,18 +50,6 @@ native_nav:
     # robot_radius_m, support_height_m, support_height_tolerance_m, max_slope;
     # body_clearance_below_m and body_clearance_above_m use the collision profile.
     # Fixed values here would override the selected platform's geometry.
-
-  # Options for the alternative FAR backend; used only when selected.
-  far_robot_radius_m: 0.35
-  far_obstacle_clearance_m: 0.10
-  far_max_visibility_distance_m: 30.0
-  far_unknown_cost_multiplier: 6.0
-  far_corner_separation_cells: 1
-  far_snap_search_radius_cells: 12
-  far_max_graph_nodes: 4096
-  far_max_visibility_pairs: 500000
-  far_max_search_expansions: 500000
-  far_simplify_path: true
 
 # Fallbacks for fields a Product or RobotConfig normally supplies. Both the
 # RunPlan compiler and the generated native defaults read them; they are not

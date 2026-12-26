@@ -1,14 +1,10 @@
 //! Deterministic navigation control-stack kernels:
-//! - `VelocitySmoother` (axis validation, zero-crossing deceleration guarantee, deadband, timeouts)
-//! - `CommandSafety` & `FinalSafety` decision math (limits, deadband, braking scale, direct yaw clamp)
-//!
-//! Matches C++ `tracking/smoother.cpp`, `endpoint/nav/safety/command.cpp`, and
-//! `endpoint/nav/control/final.cpp` 100%.
+//! - `VelocitySmoother` (open-loop axis validation, zero-crossing deceleration guarantee, timeouts)
+//! - `CommandSafety` & `FinalSafety` decision math (limits, 3D full-body braking scale)
 
 use lingtu_nav_geom::scan_grid::{bisect_braking_scale, ScanGridView, SupportQuery};
 
 const SMOOTHER_EPSILON: f64 = 1e-9;
-const DIRECT_YAW_MAX_GAP_S: f64 = 0.2;
 const SURFACE_MAX_DZ_M: f64 = 0.25;
 
 #[repr(C)]
@@ -33,50 +29,8 @@ pub fn linear_speed(cmd: LtNavTwist) -> f64 {
 // Velocity Smoother
 // ============================================================================
 
-pub const LT_NAV_FEEDBACK_OPEN_LOOP: i32 = 0;
-pub const LT_NAV_FEEDBACK_CLOSED_LOOP: i32 = 1;
-
 pub const LT_SMOOTHER_ERR_OK: i32 = 0;
-pub const LT_SMOOTHER_ERR_NOT_CONFIGURED: i32 = 1;
-pub const LT_SMOOTHER_ERR_X_LIMITS_NONFINITE: i32 = 2;
-pub const LT_SMOOTHER_ERR_X_LIMITS_MUST_CONTAIN_ZERO: i32 = 3;
-pub const LT_SMOOTHER_ERR_X_RATE_LIMIT_NONPOSITIVE: i32 = 4;
-pub const LT_SMOOTHER_ERR_X_DEADBAND_INVALID: i32 = 5;
-pub const LT_SMOOTHER_ERR_Y_LIMITS_NONFINITE: i32 = 6;
-pub const LT_SMOOTHER_ERR_Y_LIMITS_MUST_CONTAIN_ZERO: i32 = 7;
-pub const LT_SMOOTHER_ERR_Y_RATE_LIMIT_NONPOSITIVE: i32 = 8;
-pub const LT_SMOOTHER_ERR_Y_DEADBAND_INVALID: i32 = 9;
-pub const LT_SMOOTHER_ERR_YAW_LIMITS_NONFINITE: i32 = 10;
-pub const LT_SMOOTHER_ERR_YAW_LIMITS_MUST_CONTAIN_ZERO: i32 = 11;
-pub const LT_SMOOTHER_ERR_YAW_RATE_LIMIT_NONPOSITIVE: i32 = 12;
-pub const LT_SMOOTHER_ERR_YAW_DEADBAND_INVALID: i32 = 13;
-pub const LT_SMOOTHER_ERR_TARGET_TIMEOUT_INVALID: i32 = 14;
-pub const LT_SMOOTHER_ERR_FEEDBACK_TIMEOUT_INVALID: i32 = 15;
-pub const LT_SMOOTHER_ERR_MAX_STEP_INVALID: i32 = 16;
-pub const LT_SMOOTHER_ERR_FUTURE_TOLERANCE_INVALID: i32 = 17;
-pub const LT_SMOOTHER_ERR_TARGET_INVALID: i32 = 18;
-pub const LT_SMOOTHER_ERR_TARGET_OUT_OF_ORDER: i32 = 19;
-pub const LT_SMOOTHER_ERR_FEEDBACK_INVALID: i32 = 20;
-pub const LT_SMOOTHER_ERR_FEEDBACK_OUT_OF_ORDER: i32 = 21;
-pub const LT_SMOOTHER_ERR_APPLIED_INVALID: i32 = 22;
-pub const LT_SMOOTHER_ERR_APPLIED_OUT_OF_ORDER: i32 = 23;
-pub const LT_SMOOTHER_ERR_APPLIED_OUT_OF_BOUNDS: i32 = 24;
-
-pub const LT_SMOOTHER_REASON_NOT_STARTED: i32 = 0;
-pub const LT_SMOOTHER_REASON_NOT_CONFIGURED: i32 = 1;
-pub const LT_SMOOTHER_REASON_TIME_INVALID: i32 = 2;
-pub const LT_SMOOTHER_REASON_TARGET_MISSING: i32 = 3;
-pub const LT_SMOOTHER_REASON_TARGET_TIMESTAMP_FUTURE: i32 = 4;
-pub const LT_SMOOTHER_REASON_TARGET_TIMEOUT: i32 = 5;
-pub const LT_SMOOTHER_REASON_FEEDBACK_MISSING: i32 = 6;
-pub const LT_SMOOTHER_REASON_FEEDBACK_TIMESTAMP_FUTURE: i32 = 7;
-pub const LT_SMOOTHER_REASON_FEEDBACK_TIMEOUT: i32 = 8;
-pub const LT_SMOOTHER_REASON_INITIALIZED: i32 = 9;
-pub const LT_SMOOTHER_REASON_TIME_REVERSED: i32 = 10;
-pub const LT_SMOOTHER_REASON_NO_TIME_ADVANCE: i32 = 11;
-pub const LT_SMOOTHER_REASON_LIMITED: i32 = 12;
-pub const LT_SMOOTHER_REASON_TARGET_REACHED: i32 = 13;
-pub const LT_SMOOTHER_REASON_STOPPED: i32 = 14;
+const LT_SMOOTHER_ERR_INVALID: i32 = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -85,7 +39,6 @@ pub struct LtNavAxisLimits {
     pub maximum: f64,
     pub acceleration: f64,
     pub deceleration: f64,
-    pub deadband: f64,
 }
 
 impl Default for LtNavAxisLimits {
@@ -95,7 +48,6 @@ impl Default for LtNavAxisLimits {
             maximum: 1.0,
             acceleration: 2.0,
             deceleration: 2.0,
-            deadband: 0.0,
         }
     }
 }
@@ -106,10 +58,7 @@ pub struct LtNavSmootherConfig {
     pub x: LtNavAxisLimits,
     pub y: LtNavAxisLimits,
     pub yaw: LtNavAxisLimits,
-    pub feedback_mode: i32,
-    pub scale_velocities: u8,
     pub target_timeout_s: f64,
-    pub feedback_timeout_s: f64,
     pub max_step_s: f64,
     pub future_tolerance_s: f64,
 }
@@ -120,10 +69,7 @@ impl Default for LtNavSmootherConfig {
             x: LtNavAxisLimits::default(),
             y: LtNavAxisLimits::default(),
             yaw: LtNavAxisLimits::default(),
-            feedback_mode: LT_NAV_FEEDBACK_OPEN_LOOP,
-            scale_velocities: 0,
             target_timeout_s: 0.5,
-            feedback_timeout_s: 0.2,
             max_step_s: 0.2,
             future_tolerance_s: 0.05,
         }
@@ -136,13 +82,10 @@ pub struct LtNavSmootherState {
     pub config: LtNavSmootherConfig,
     pub target: LtNavTwist,
     pub target_stamp_s: f64,
-    pub feedback: LtNavTwist,
-    pub feedback_stamp_s: f64,
     pub last_output: LtNavTwist,
     pub last_step_s: f64,
     pub configured: u8,
     pub has_target: u8,
-    pub has_feedback: u8,
     pub has_last_step: u8,
 }
 
@@ -150,49 +93,25 @@ pub struct LtNavSmootherState {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LtNavSmootherOutput {
     pub command: LtNavTwist,
-    pub reason_code: i32,
     pub valid: u8,
-    pub limited: u8,
-    pub timed_out: u8,
-    pub feedback_used: u8,
-    pub dt_clamped: u8,
 }
 
 #[inline]
-fn validate_axis(limits: &LtNavAxisLimits, base_err: i32) -> i32 {
-    if !limits.minimum.is_finite()
-        || !limits.maximum.is_finite()
-        || !limits.acceleration.is_finite()
-        || !limits.deceleration.is_finite()
-        || !limits.deadband.is_finite()
-    {
-        return base_err;
-    }
-    if limits.minimum > 0.0 || limits.maximum < 0.0 || limits.minimum > limits.maximum {
-        return base_err + 1;
-    }
-    if limits.acceleration <= 0.0 || limits.deceleration <= 0.0 {
-        return base_err + 2;
-    }
-    let magnitude = limits.minimum.abs().max(limits.maximum.abs());
-    if limits.deadband < 0.0 || limits.deadband > magnitude {
-        return base_err + 3;
-    }
-    LT_SMOOTHER_ERR_OK
+fn valid_axis(limits: &LtNavAxisLimits) -> bool {
+    limits.minimum.is_finite()
+        && limits.maximum.is_finite()
+        && limits.acceleration.is_finite()
+        && limits.deceleration.is_finite()
+        && limits.minimum <= 0.0
+        && limits.maximum >= 0.0
+        && limits.minimum <= limits.maximum
+        && limits.acceleration > 0.0
+        && limits.deceleration > 0.0
 }
 
 #[inline(always)]
 fn clamp_axis(value: f64, limits: &LtNavAxisLimits) -> f64 {
     value.clamp(limits.minimum, limits.maximum)
-}
-
-#[inline(always)]
-fn apply_deadband(value: f64, limits: &LtNavAxisLimits) -> f64 {
-    if value.abs() < limits.deadband {
-        0.0
-    } else {
-        value
-    }
 }
 
 #[inline]
@@ -220,48 +139,28 @@ fn limit_axis(current: f64, target: f64, limits: &LtNavAxisLimits, dt: f64) -> f
     clamp_axis(next, limits)
 }
 
-#[inline(always)]
-fn different(a: f64, b: f64) -> bool {
-    (a - b).abs() > SMOOTHER_EPSILON
-}
-
 impl LtNavSmootherState {
     pub fn reset(&mut self) {
         self.target = LtNavTwist::default();
         self.target_stamp_s = 0.0;
         self.has_target = 0;
-        self.feedback = LtNavTwist::default();
-        self.feedback_stamp_s = 0.0;
-        self.has_feedback = 0;
         self.last_output = LtNavTwist::default();
         self.last_step_s = 0.0;
         self.has_last_step = 0;
     }
 
     pub fn configure(&mut self, config: &LtNavSmootherConfig) -> i32 {
-        let rc = validate_axis(&config.x, LT_SMOOTHER_ERR_X_LIMITS_NONFINITE);
-        if rc != LT_SMOOTHER_ERR_OK {
-            return rc;
-        }
-        let rc = validate_axis(&config.y, LT_SMOOTHER_ERR_Y_LIMITS_NONFINITE);
-        if rc != LT_SMOOTHER_ERR_OK {
-            return rc;
-        }
-        let rc = validate_axis(&config.yaw, LT_SMOOTHER_ERR_YAW_LIMITS_NONFINITE);
-        if rc != LT_SMOOTHER_ERR_OK {
-            return rc;
-        }
-        if !config.target_timeout_s.is_finite() || config.target_timeout_s <= 0.0 {
-            return LT_SMOOTHER_ERR_TARGET_TIMEOUT_INVALID;
-        }
-        if !config.feedback_timeout_s.is_finite() || config.feedback_timeout_s <= 0.0 {
-            return LT_SMOOTHER_ERR_FEEDBACK_TIMEOUT_INVALID;
-        }
-        if !config.max_step_s.is_finite() || config.max_step_s <= 0.0 {
-            return LT_SMOOTHER_ERR_MAX_STEP_INVALID;
-        }
-        if !config.future_tolerance_s.is_finite() || config.future_tolerance_s < 0.0 {
-            return LT_SMOOTHER_ERR_FUTURE_TOLERANCE_INVALID;
+        if !valid_axis(&config.x)
+            || !valid_axis(&config.y)
+            || !valid_axis(&config.yaw)
+            || !config.target_timeout_s.is_finite()
+            || config.target_timeout_s <= 0.0
+            || !config.max_step_s.is_finite()
+            || config.max_step_s <= 0.0
+            || !config.future_tolerance_s.is_finite()
+            || config.future_tolerance_s < 0.0
+        {
+            return LT_SMOOTHER_ERR_INVALID;
         }
         self.config = *config;
         self.configured = 1;
@@ -270,14 +169,13 @@ impl LtNavSmootherState {
     }
 
     pub fn set_target(&mut self, target: LtNavTwist, timestamp_s: f64) -> i32 {
-        if self.configured == 0 {
-            return LT_SMOOTHER_ERR_NOT_CONFIGURED;
-        }
-        if !finite_twist(target) || !timestamp_s.is_finite() || timestamp_s < 0.0 {
-            return LT_SMOOTHER_ERR_TARGET_INVALID;
-        }
-        if self.has_target != 0 && timestamp_s < self.target_stamp_s {
-            return LT_SMOOTHER_ERR_TARGET_OUT_OF_ORDER;
+        if self.configured == 0
+            || !finite_twist(target)
+            || !timestamp_s.is_finite()
+            || timestamp_s < 0.0
+            || (self.has_target != 0 && timestamp_s < self.target_stamp_s)
+        {
+            return LT_SMOOTHER_ERR_INVALID;
         }
         self.target = target;
         self.target_stamp_s = timestamp_s;
@@ -285,40 +183,20 @@ impl LtNavSmootherState {
         LT_SMOOTHER_ERR_OK
     }
 
-    pub fn set_feedback(&mut self, velocity: LtNavTwist, timestamp_s: f64) -> i32 {
-        if self.configured == 0 {
-            return LT_SMOOTHER_ERR_NOT_CONFIGURED;
-        }
-        if !finite_twist(velocity) || !timestamp_s.is_finite() || timestamp_s < 0.0 {
-            return LT_SMOOTHER_ERR_FEEDBACK_INVALID;
-        }
-        if self.has_feedback != 0 && timestamp_s < self.feedback_stamp_s {
-            return LT_SMOOTHER_ERR_FEEDBACK_OUT_OF_ORDER;
-        }
-        self.feedback = velocity;
-        self.feedback_stamp_s = timestamp_s;
-        self.has_feedback = 1;
-        LT_SMOOTHER_ERR_OK
-    }
-
     pub fn commit_applied(&mut self, applied: LtNavTwist, timestamp_s: f64) -> i32 {
-        if self.configured == 0 {
-            return LT_SMOOTHER_ERR_NOT_CONFIGURED;
-        }
-        if !finite_twist(applied) || !timestamp_s.is_finite() || timestamp_s < 0.0 {
-            return LT_SMOOTHER_ERR_APPLIED_INVALID;
-        }
-        if self.has_last_step != 0 && timestamp_s < self.last_step_s {
-            return LT_SMOOTHER_ERR_APPLIED_OUT_OF_ORDER;
-        }
-        if applied.vx < self.config.x.minimum
+        if self.configured == 0
+            || !finite_twist(applied)
+            || !timestamp_s.is_finite()
+            || timestamp_s < 0.0
+            || (self.has_last_step != 0 && timestamp_s < self.last_step_s)
+            || applied.vx < self.config.x.minimum
             || applied.vx > self.config.x.maximum
             || applied.vy < self.config.y.minimum
             || applied.vy > self.config.y.maximum
             || applied.wz < self.config.yaw.minimum
             || applied.wz > self.config.yaw.maximum
         {
-            return LT_SMOOTHER_ERR_APPLIED_OUT_OF_BOUNDS;
+            return LT_SMOOTHER_ERR_INVALID;
         }
         self.last_output = applied;
         self.last_step_s = timestamp_s;
@@ -329,12 +207,10 @@ impl LtNavSmootherState {
     pub fn step(&mut self, now_s: f64) -> LtNavSmootherOutput {
         let mut out = LtNavSmootherOutput::default();
         if self.configured == 0 {
-            out.reason_code = LT_SMOOTHER_REASON_NOT_CONFIGURED;
             return out;
         }
         if !now_s.is_finite() || now_s < 0.0 {
             self.reset();
-            out.reason_code = LT_SMOOTHER_REASON_TIME_INVALID;
             return out;
         }
         if self.has_target == 0 {
@@ -342,15 +218,12 @@ impl LtNavSmootherState {
             self.last_step_s = now_s;
             self.has_last_step = 1;
             out.valid = 1;
-            out.timed_out = 1;
-            out.reason_code = LT_SMOOTHER_REASON_TARGET_MISSING;
             return out;
         }
 
         let target_age_s = now_s - self.target_stamp_s;
         if target_age_s < -self.config.future_tolerance_s {
             self.reset();
-            out.reason_code = LT_SMOOTHER_REASON_TARGET_TIMESTAMP_FUTURE;
             return out;
         }
         if target_age_s >= self.config.target_timeout_s {
@@ -358,153 +231,50 @@ impl LtNavSmootherState {
             self.last_step_s = now_s;
             self.has_last_step = 1;
             out.valid = 1;
-            out.timed_out = 1;
-            out.reason_code = LT_SMOOTHER_REASON_TARGET_TIMEOUT;
             return out;
         }
 
-        let mut base = self.last_output;
-        if self.config.feedback_mode == LT_NAV_FEEDBACK_CLOSED_LOOP {
-            if self.has_feedback == 0 {
-                self.last_output = LtNavTwist::default();
-                self.last_step_s = now_s;
-                self.has_last_step = 1;
-                out.timed_out = 1;
-                out.reason_code = LT_SMOOTHER_REASON_FEEDBACK_MISSING;
-                return out;
-            }
-            let feedback_age_s = now_s - self.feedback_stamp_s;
-            if feedback_age_s < -self.config.future_tolerance_s {
-                self.last_output = LtNavTwist::default();
-                self.last_step_s = now_s;
-                self.has_last_step = 1;
-                out.timed_out = 1;
-                out.reason_code = LT_SMOOTHER_REASON_FEEDBACK_TIMESTAMP_FUTURE;
-                return out;
-            }
-            if feedback_age_s >= self.config.feedback_timeout_s {
-                self.last_output = LtNavTwist::default();
-                self.last_step_s = now_s;
-                self.has_last_step = 1;
-                out.timed_out = 1;
-                out.reason_code = LT_SMOOTHER_REASON_FEEDBACK_TIMEOUT;
-                return out;
-            }
-            base = self.feedback;
-            out.feedback_used = 1;
-        }
-
-        base.vx = clamp_axis(base.vx, &self.config.x);
-        base.vy = clamp_axis(base.vy, &self.config.y);
-        base.wz = clamp_axis(base.wz, &self.config.yaw);
+        let base = LtNavTwist {
+            vx: clamp_axis(self.last_output.vx, &self.config.x),
+            vy: clamp_axis(self.last_output.vy, &self.config.y),
+            wz: clamp_axis(self.last_output.wz, &self.config.yaw),
+        };
 
         if self.has_last_step == 0 {
             self.last_output = base;
             self.last_step_s = now_s;
             self.has_last_step = 1;
-            out.command = LtNavTwist {
-                vx: apply_deadband(base.vx, &self.config.x),
-                vy: apply_deadband(base.vy, &self.config.y),
-                wz: apply_deadband(base.wz, &self.config.yaw),
-            };
+            out.command = base;
             out.valid = 1;
-            out.reason_code = LT_SMOOTHER_REASON_INITIALIZED;
             return out;
         }
         if now_s < self.last_step_s {
             self.reset();
-            out.reason_code = LT_SMOOTHER_REASON_TIME_REVERSED;
             return out;
         }
         if now_s == self.last_step_s {
-            out.command = LtNavTwist {
-                vx: apply_deadband(self.last_output.vx, &self.config.x),
-                vy: apply_deadband(self.last_output.vy, &self.config.y),
-                wz: apply_deadband(self.last_output.wz, &self.config.yaw),
-            };
+            out.command = self.last_output;
             out.valid = 1;
-            out.feedback_used = 0;
-            out.reason_code = LT_SMOOTHER_REASON_NO_TIME_ADVANCE;
             return out;
         }
 
-        let elapsed_s = now_s - self.last_step_s;
-        out.dt_clamped = u8::from(elapsed_s > self.config.max_step_s);
-        let dt = elapsed_s.min(self.config.max_step_s);
+        let dt = (now_s - self.last_step_s).min(self.config.max_step_s);
         let bounded_target = LtNavTwist {
             vx: clamp_axis(self.target.vx, &self.config.x),
             vy: clamp_axis(self.target.vy, &self.config.y),
             wz: clamp_axis(self.target.wz, &self.config.yaw),
         };
-        let mut candidate = LtNavTwist {
+        let candidate = LtNavTwist {
             vx: limit_axis(base.vx, bounded_target.vx, &self.config.x, dt),
             vy: limit_axis(base.vy, bounded_target.vy, &self.config.y, dt),
             wz: limit_axis(base.wz, bounded_target.wz, &self.config.yaw, dt),
         };
 
-        if self.config.scale_velocities != 0 {
-            let current = [base.vx, base.vy, base.wz];
-            let desired = [bounded_target.vx, bounded_target.vy, bounded_target.wz];
-            let limited = [candidate.vx, candidate.vy, candidate.wz];
-            let mut common_fraction = 1.0_f64;
-            let mut has_motion = false;
-            for i in 0..3 {
-                let req_delta = desired[i] - current[i];
-                if req_delta.abs() <= SMOOTHER_EPSILON {
-                    continue;
-                }
-                has_motion = true;
-                let frac = ((limited[i] - current[i]) / req_delta).abs();
-                common_fraction = common_fraction.min(frac.clamp(0.0, 1.0));
-            }
-            if has_motion {
-                candidate.vx = base.vx + common_fraction * (bounded_target.vx - base.vx);
-                candidate.vy = base.vy + common_fraction * (bounded_target.vy - base.vy);
-                candidate.wz = base.wz + common_fraction * (bounded_target.wz - base.wz);
-            }
-        }
-
-        candidate.vx = clamp_axis(candidate.vx, &self.config.x);
-        candidate.vy = clamp_axis(candidate.vy, &self.config.y);
-        candidate.wz = clamp_axis(candidate.wz, &self.config.yaw);
-
-        out.command = LtNavTwist {
-            vx: apply_deadband(candidate.vx, &self.config.x),
-            vy: apply_deadband(candidate.vy, &self.config.y),
-            wz: apply_deadband(candidate.wz, &self.config.yaw),
-        };
+        out.command = candidate;
         out.valid = 1;
-        let is_limited = different(out.command.vx, self.target.vx)
-            || different(out.command.vy, self.target.vy)
-            || different(out.command.wz, self.target.wz);
-        out.limited = u8::from(is_limited);
-        out.reason_code = if is_limited {
-            LT_SMOOTHER_REASON_LIMITED
-        } else {
-            LT_SMOOTHER_REASON_TARGET_REACHED
-        };
-
         self.last_output = candidate;
         self.last_step_s = now_s;
         out
-    }
-
-    pub fn stop(&mut self, now_s: f64) -> LtNavSmootherOutput {
-        self.reset();
-        let valid_time = now_s.is_finite() && now_s >= 0.0;
-        if valid_time {
-            self.last_step_s = now_s;
-            self.has_last_step = 1;
-        }
-        LtNavSmootherOutput {
-            command: LtNavTwist::default(),
-            reason_code: LT_SMOOTHER_REASON_STOPPED,
-            valid: u8::from(valid_time),
-            limited: 0,
-            timed_out: 0,
-            feedback_used: 0,
-            dt_clamped: 0,
-        }
     }
 }
 
@@ -519,7 +289,6 @@ pub const LT_SAFETY_REASON_BELOW_MIN_MOTION: i32 = 3;
 pub const LT_SAFETY_REASON_BRAKE_BLOCKED: i32 = 4;
 pub const LT_SAFETY_REASON_CMD_BLOCKED: i32 = 5;
 pub const LT_SAFETY_REASON_CMD_LIMITED: i32 = 6;
-pub const LT_SAFETY_REASON_ZERO: i32 = 7;
 pub const LT_SAFETY_REASON_RECOVERY_MARGIN_ESCAPE: i32 = 8;
 
 pub fn cmd_safety_reason_cstr(code: i32) -> &'static [u8] {
@@ -531,7 +300,6 @@ pub fn cmd_safety_reason_cstr(code: i32) -> &'static [u8] {
         LT_SAFETY_REASON_BRAKE_BLOCKED => b"brake_blocked\0",
         LT_SAFETY_REASON_CMD_BLOCKED => b"cmd_blocked\0",
         LT_SAFETY_REASON_CMD_LIMITED => b"cmd_limited\0",
-        LT_SAFETY_REASON_ZERO => b"zero\0",
         LT_SAFETY_REASON_RECOVERY_MARGIN_ESCAPE => b"recovery_margin_escape\0",
         _ => b"unknown\0",
     }
@@ -563,10 +331,7 @@ impl Default for LtNavCmdSafetyConfig {
 #[derive(Clone, Copy, Debug)]
 pub struct LtNavCmdSafetyDecision {
     pub cmd: LtNavTwist,
-    pub obstacle_distance_m: f64,
-    pub traversability_cost: f64,
     pub reason_code: i32,
-    pub should_publish: u8,
     pub stopped: u8,
     pub slowed: u8,
     pub limited: u8,
@@ -576,10 +341,7 @@ impl Default for LtNavCmdSafetyDecision {
     fn default() -> Self {
         Self {
             cmd: LtNavTwist::default(),
-            obstacle_distance_m: -1.0,
-            traversability_cost: -1.0,
             reason_code: LT_SAFETY_REASON_IDLE,
-            should_publish: 0,
             stopped: 0,
             slowed: 0,
             limited: 0,
@@ -603,6 +365,7 @@ pub struct LtNavFinalSafetyParams {
     pub has_no_go_regions: u8,
     pub manual_mode: u8,
     pub teleop_local_planner: u8,
+    pub enforce_autonomy_braking: u8,
 }
 
 #[inline(always)]
@@ -624,12 +387,8 @@ pub fn evaluate_command_safety(
     cfg: &LtNavCmdSafetyConfig,
     raw_request: LtNavTwist,
 ) -> LtNavCmdSafetyDecision {
-    if !raw_request.vx.is_finite()
-        || !raw_request.vy.is_finite()
-        || !raw_request.wz.is_finite()
-    {
+    if !finite_twist(raw_request) {
         return LtNavCmdSafetyDecision {
-            should_publish: 1,
             limited: 1,
             stopped: 1,
             reason_code: LT_SAFETY_REASON_CMD_BLOCKED,
@@ -638,7 +397,6 @@ pub fn evaluate_command_safety(
         };
     }
     let mut decision = LtNavCmdSafetyDecision {
-        should_publish: 1,
         cmd: raw_request,
         ..LtNavCmdSafetyDecision::default()
     };
@@ -698,7 +456,9 @@ pub fn prepare_final_safety(
     }
     let decision = evaluate_command_safety(&safety, command);
     let skip_braking = decision.stopped != 0
-        || (params.is_autonomy != 0 && params.operator_takeover == 0)
+        || (params.is_autonomy != 0
+            && params.operator_takeover == 0
+            && params.enforce_autonomy_braking == 0)
         || params.is_scan_backend == 0
         || (params.check_obstacle == 0 && params.has_no_go_regions == 0)
         || params.manual_mode != 0
@@ -820,59 +580,69 @@ fn try_recovery_margin_escape(
     let s = input.pose_yaw.sin();
     let world_vx = c * escape_cmd.vx - s * escape_cmd.vy;
     let world_vy = s * escape_cmd.vx + c * escape_cmd.vy;
-    let step_scale = proj_dist / escape_speed;
-    let end_x = input.pose_pos[0] + world_vx * step_scale;
-    let end_y = input.pose_pos[1] + world_vy * step_scale;
     let has_layers = grid.has_surface_layers() && grid.grid.body_profile().is_some();
     let departure_ok = if has_layers {
-        match grid.query_4wheel_support_pitched(
-            [end_x, end_y],
-            input.pose_yaw,
-            input.pose_pos[2],
-            pose_pitch,
-        ) {
-            SupportQuery::Supported(sp_end) => {
-                let projected_end = [end_x, end_y, sp_end.base_z];
-                let mid_x = input.pose_pos[0] + 0.70 * (end_x - input.pose_pos[0]);
-                let mid_y = input.pose_pos[1] + 0.70 * (end_y - input.pose_pos[1]);
-                let mid_ref_z = input.pose_pos[2] + 0.70 * (sp_end.base_z - input.pose_pos[2]);
-                match grid.query_4wheel_support_pitched(
-                    [mid_x, mid_y],
+        let safe_pitch = if pose_pitch.is_finite() { pose_pitch } else { 0.0 };
+        let pitch_tan = safe_pitch.clamp(-0.92, 0.92).tan();
+        let check_layers_exit = |dist_m: f64| -> bool {
+            let scale = dist_m / escape_speed;
+            let end_x = input.pose_pos[0] + world_vx * scale;
+            let end_y = input.pose_pos[1] + world_vy * scale;
+            let fwd_dist = escape_cmd.vx * scale;
+            let end_ref_z = input.pose_pos[2] + (fwd_dist * pitch_tan).clamp(-0.35, 0.35);
+            let (end_z, end_pitch, end_roll) = match grid.query_4wheel_support_pitched(
+                [end_x, end_y],
+                input.pose_yaw,
+                end_ref_z,
+                safe_pitch,
+            ) {
+                SupportQuery::Supported(sp) => (sp.base_z, sp.pitch, sp.roll),
+                SupportQuery::Unobserved => (end_ref_z, safe_pitch, 0.0),
+                SupportQuery::Blocked => return false,
+            };
+            let projected_end = [end_x, end_y, end_z];
+            let mid_x = input.pose_pos[0] + 0.70 * (end_x - input.pose_pos[0]);
+            let mid_y = input.pose_pos[1] + 0.70 * (end_y - input.pose_pos[1]);
+            let mid_ref_z = input.pose_pos[2] + 0.70 * (end_z - input.pose_pos[2]);
+            let (mid_z, mid_pitch, mid_roll) = match grid.query_4wheel_support_pitched(
+                [mid_x, mid_y],
+                input.pose_yaw,
+                mid_ref_z,
+                safe_pitch,
+            ) {
+                SupportQuery::Supported(sp) => (sp.base_z, sp.pitch, sp.roll),
+                SupportQuery::Unobserved => (mid_ref_z, safe_pitch, 0.0),
+                SupportQuery::Blocked => return false,
+            };
+            grid.full_body_occupancy_3d(
+                [mid_x, mid_y, mid_z],
+                input.pose_yaw,
+                mid_pitch,
+                mid_roll,
+            ) == 0
+                && grid.full_body_occupancy_3d(
+                    projected_end,
                     input.pose_yaw,
-                    mid_ref_z,
-                    pose_pitch,
-                ) {
-                    SupportQuery::Supported(sp_mid) => {
-                        grid.full_body_occupancy_3d(
-                            [mid_x, mid_y, sp_mid.base_z],
-                            input.pose_yaw,
-                            sp_mid.pitch,
-                            sp_mid.roll,
-                        ) == 0
-                            && grid.full_body_occupancy_3d(
-                                projected_end,
-                                input.pose_yaw,
-                                sp_end.pitch,
-                                sp_end.roll,
-                            ) == 0
-                            && !grid.prediction_intersects(
-                                input.pose_pos,
-                                input.pose_yaw,
-                                projected_end,
-                                input.pose_yaw,
-                            )
-                            && grid.translation_supported(
-                                input.pose_pos,
-                                projected_end,
-                                support_height_m,
-                            )
-                    }
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
+                    end_pitch,
+                    end_roll,
+                ) == 0
+                && !grid.prediction_intersects(
+                    input.pose_pos,
+                    input.pose_yaw,
+                    projected_end,
+                    input.pose_yaw,
+                )
+                && (grid.translation_supported(input.pose_pos, projected_end, support_height_m)
+                    || grid.escape_ground_supported(input.pose_pos, projected_end, support_height_m))
+        };
+        // Slow recovery speeds yield a short stopping projection (`0.20 m`) that can still
+        // overlap an initial graze (`start_in_collision`); mirror `escape_clear_supported`
+        // by also checking clearance out to `0.48 m` along the same supported escape ray.
+        check_layers_exit(proj_dist) || (proj_dist < 0.47 && check_layers_exit(0.48))
     } else {
+        let step_scale = proj_dist / escape_speed;
+        let end_x = input.pose_pos[0] + world_vx * step_scale;
+        let end_y = input.pose_pos[1] + world_vy * step_scale;
         let terrain_aware = support_height_m.is_finite() && support_height_m > 0.05;
         let use_pitched = terrain_aware || pose_pitch.abs() > 0.08;
         let end_z = if terrain_aware {
@@ -1000,13 +770,26 @@ pub fn evaluate_final_safety_with_grid_pitched(
     } else {
         0.05
     };
-    // Current physical momentum only needs one control step of reaction margin (not the 0.35 s
-    // teleop packet-loss timeout), letting `braking_scale` decelerate smoothly without sawtooth stops.
-    let measured_reaction = tick_dt.clamp(0.02, 0.08).min(reaction);
-    let measured_non_finite = input.measured_velocity_valid != 0
-        && (!input.measured.vx.is_finite()
-            || !input.measured.vy.is_finite()
-            || !input.measured.wz.is_finite());
+    // Static autonomy braking uses 0.15 s reaction (decoupled from RC deadman timeout);
+    // keep full lookahead for teleop or when dynamic predictions are active.
+    let reaction = if input.params.is_autonomy != 0
+        && input.params.operator_takeover == 0
+        && input.params.enforce_autonomy_braking != 0
+        && g.grid.predictions().is_empty()
+    {
+        (2.0 * tick_dt).max(0.15)
+    } else {
+        reaction
+    };
+    // Enforced braking (autonomy / depth / explicit safety gate) applies full reaction horizon
+    // to measured momentum; open-loop teleop uses one step to avoid sawtooth stops.
+    let measured_reaction = if input.params.enforce_autonomy_braking != 0 {
+        reaction
+    } else {
+        tick_dt.clamp(0.02, 0.08).min(reaction)
+    };
+    let measured_non_finite =
+        input.measured_velocity_valid != 0 && !finite_twist(input.measured);
     let measured_moving = linear_speed(input.measured) > MEASURED_SWAY_LINEAR_MPS
         || input.measured.wz.abs() > MEASURED_SWAY_YAW_RPS;
     let mut init_support_pitch = 0.0_f64;
@@ -1038,20 +821,18 @@ pub fn evaluate_final_safety_with_grid_pitched(
     };
     let cmd_scale_eval = |cmd: LtNavTwist| -> f64 {
         if has_layers {
-            bisect_braking_scale(|s| {
-                g.braking_occupancy_full_body(
-                    input.pose_pos,
-                    input.pose_yaw,
-                    eff_pitch,
-                    support_height_m,
-                    cmd.vx * s,
-                    cmd.vy * s,
-                    cmd.wz * s,
-                    reaction,
-                    deceleration,
-                    input.yaw_decel,
-                )
-            })
+            g.braking_scale_full_body(
+                input.pose_pos,
+                input.pose_yaw,
+                eff_pitch,
+                support_height_m,
+                cmd.vx,
+                cmd.vy,
+                cmd.wz,
+                reaction,
+                deceleration,
+                input.yaw_decel,
+            )
         } else if use_direct_obb {
             bisect_braking_scale(|s| {
                 g.direct_braking_occupancy(
@@ -1174,12 +955,16 @@ pub fn evaluate_final_safety_with_grid_pitched(
             } else if dyn_occ == 0 {
                 false
             } else {
-                // Allow a verified collision-free evasive dodge instead of freezing on stale straight-line momentum.
+                // Allow a verified collision-free evasive dodge instead of freezing on stale straight-line momentum;
+                // slowing a pure-yaw spin in the same direction into a prediction is braking, not a dodge.
                 let cs = cmd_scale_eval(decision.cmd);
                 cached_cmd_scale = Some(cs);
-                let cmd_is_dodge =
-                    (linear_speed(decision.cmd) > 0.05 || decision.cmd.wz.abs() > 0.10)
-                        && cs >= 0.999;
+                let same_dir_yaw = linear_speed(decision.cmd) <= 0.05
+                    && linear_speed(input.measured) <= 0.05
+                    && decision.cmd.wz * input.measured.wz > 0.0;
+                let cmd_is_dodge = !same_dir_yaw
+                    && (linear_speed(decision.cmd) > 0.05 || decision.cmd.wz.abs() > 0.10)
+                    && cs >= 0.999;
                 !cmd_is_dodge
             }
         }
@@ -1251,35 +1036,6 @@ pub fn evaluate_final_safety_with_grid_pitched(
     decision
 }
 
-pub fn clamp_direct_yaw(
-    shaped_wz: f64,
-    candidate_raw: LtNavTwist,
-    direct_yaw_accel_rad_s2: f64,
-    applied_yaw_rate: f64,
-    has_applied_stamp: bool,
-    applied_yaw_stamp_s: f64,
-    now_s: f64,
-    nominal_dt_s: f64,
-) -> (f64, bool) {
-    if direct_yaw_accel_rad_s2 <= 0.0
-        || linear_speed(candidate_raw) > 1e-6
-        || candidate_raw.wz.abs() <= 1e-6
-    {
-        return (shaped_wz, false);
-    }
-    let mut dt = if has_applied_stamp {
-        now_s - applied_yaw_stamp_s
-    } else {
-        nominal_dt_s
-    };
-    if !dt.is_finite() || !(0.0..=DIRECT_YAW_MAX_GAP_S).contains(&dt) {
-        dt = 0.0;
-    }
-    let step = direct_yaw_accel_rad_s2 * dt;
-    let clamped = shaped_wz.clamp(applied_yaw_rate - step, applied_yaw_rate + step);
-    (clamped, clamped != shaped_wz)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1291,26 +1047,20 @@ mod tests {
                 maximum: 1.0,
                 acceleration: 1.0,
                 deceleration: 2.0,
-                deadband: 0.0,
             },
             y: LtNavAxisLimits {
                 minimum: -0.5,
                 maximum: 0.5,
                 acceleration: 2.0,
                 deceleration: 2.0,
-                deadband: 0.0,
             },
             yaw: LtNavAxisLimits {
                 minimum: -1.5,
                 maximum: 1.5,
                 acceleration: 2.0,
                 deceleration: 3.0,
-                deadband: 0.0,
             },
-            feedback_mode: LT_NAV_FEEDBACK_OPEN_LOOP,
-            scale_velocities: 0,
             target_timeout_s: 0.5,
-            feedback_timeout_s: 0.2,
             max_step_s: 0.2,
             future_tolerance_s: 0.05,
         }
@@ -1398,191 +1148,192 @@ mod tests {
         );
         assert_eq!(d_nan.stopped, 1);
         assert_eq!(d_nan.limited, 1);
-        assert_eq!(d_nan.should_publish, 1);
         assert_eq!(d_nan.reason_code, LT_SAFETY_REASON_CMD_BLOCKED);
         assert_eq!(d_nan.cmd.vx, 0.0);
         assert_eq!(d_nan.cmd.vy, 0.0);
         assert_eq!(d_nan.cmd.wz, 0.0);
     }
 
-    // Pure-yaw recovery commands brake against dynamic obstacle predictions.
-    #[test]
-    fn recovery_yaw_brakes_prediction() {
-        use lingtu_nav_geom::scan_grid::{LtScanGridConfig, LtScanPrediction, ScanBitmaps, ScanGrid};
+    use lingtu_nav_geom::scan_grid::{
+        BodyProfile3d, LtScanGridConfig, LtScanPrediction, ScanBitmaps, ScanGrid,
+    };
 
-        let (sx, sy, sz, res) = (40, 40, 20, 0.05);
-        let bytes = ((sx * sy * sz) as usize).div_ceil(8);
-        let inf = vec![0u8; bytes];
-        let meas = vec![0u8; bytes];
-        let bits = ScanBitmaps {
-            inflated: &inf,
-            measured: &meas,
-        };
-        let pred = LtScanPrediction {
-            start_x: 0.05,
-            start_y: 0.55,
-            end_x: 0.05,
-            end_y: 0.45,
-            radius: 0.45,
-            min_z: 0.1,
-            max_z: 1.0,
-        };
-        let cfg = LtScanGridConfig {
-            valid: 1,
-            check_obstacle: 1,
-            collision_valid: 1,
-            allow_boundary_departure: 0,
-            configured_resolution: res,
-            cylinder_offset: 0.23,
-            cylinder_radius: 0.32,
-            clearance_below: 0.25,
-            clearance_above: 0.35,
-            heading_align_threshold_rad: 0.8,
-            max_departure_yaw_rate_rad_s: 1.0,
-            heading_sweep_padding: 0.0,
-            robot_yaw: 0.0,
-            robot_pos: [0.0, 0.0, 0.5],
-            prediction_age_s: 0.0,
-            prediction_horizon_s: 1.0,
-            size_x: sx,
-            size_y: sy,
-            size_z: sz,
-            resolution: res,
-            aabb_min: [-1.0, -1.0, 0.0],
-            aabb_max: [1.0, 1.0, 1.0],
-            grid_from_planning_translation: [0.0; 3],
-            grid_from_planning_yaw: 0.0,
-            grid_from_planning_cos: 1.0,
-            grid_from_planning_sin: 0.0,
-            inflated_bits: inf.as_ptr(),
-            inflated_bytes: inf.len(),
-            measured_bits: meas.as_ptr(),
-            measured_bytes: meas.len(),
-            body_headings: std::ptr::null(),
-            body_headings_count: 0,
-            no_go_boxes: std::ptr::null(),
-            no_go_count: 0,
-            predictions: std::ptr::null(),
-            prediction_count: 0,
-        };
-        let grid = ScanGrid::from_parts(&cfg, Vec::new(), vec![pred]);
-        let view = grid.view(bits);
-
-        let inp = LtNavFinalEvalInput {
-            params: LtNavFinalSafetyParams {
-                active_max_speed_mps: 0.8,
-                teleop_cmd_max_age_s: 0.25,
-                tick_hz: 20.0,
-                smoother_x_decel: 2.0,
-                smoother_y_decel: 2.0,
-                is_autonomy: 1,
-                has_route: 1,
-                is_scan_backend: 1,
-                check_obstacle: 1,
-                teleop_local_planner: 1,
-                ..LtNavFinalSafetyParams::default()
-            },
-            base_safety: LtNavCmdSafetyConfig {
-                max_speed_mps: 0.8,
-                max_yaw_rate: 0.8,
-                min_motion_speed_mps: 0.03,
-                max_vx_mps: 0.8,
-                max_vy_mps: 0.4,
-            },
-            command: LtNavTwist {
-                vx: 0.0,
-                vy: 0.0,
-                wz: 0.8,
-            },
-            pose_pos: [0.0, 0.0, 0.5],
-            pose_yaw: 0.0,
-            yaw_decel: 2.0,
-            has_pose: 1,
-            recovery_escaping: 1,
-            ..LtNavFinalEvalInput::default()
-        };
-        let dec = evaluate_final_safety_with_grid(&inp, Some(&view));
-        assert!(
-            dec.stopped != 0 || dec.cmd.wz.abs() < 0.8,
-            "pure-yaw recovery must brake for dynamic prediction: {dec:?}"
-        );
+    struct TestGrid {
+        sx: usize,
+        sy: usize,
+        sz: usize,
+        res: f64,
+        origin: [f64; 3],
+        inf: Vec<u8>,
+        meas: Vec<u8>,
     }
 
-    // Tiny quadruped gait sway does not block turning away, while real forward momentum
-    // stops and blocked linear+yaw commands safely fall back to pure in-place rotation.
-    #[test]
-    fn sway_deadband_and_turn_fallback() {
-        use lingtu_nav_geom::scan_grid::{LtScanGridConfig, ScanBitmaps, ScanGrid};
+    impl TestGrid {
+        fn new(sx: usize, sy: usize, sz: usize, res: f64, origin: [f64; 3]) -> Self {
+            let bytes = (sx * sy * sz).div_ceil(8);
+            Self {
+                sx,
+                sy,
+                sz,
+                res,
+                origin,
+                inf: vec![0u8; bytes],
+                meas: vec![0u8; bytes],
+            }
+        }
 
-        let (sx, sy, sz, res) = (40, 40, 20, 0.05);
-        let bytes = ((sx * sy * sz) as usize).div_ceil(8);
-        let mut inf = vec![0u8; bytes];
-        let mut meas = vec![0u8; bytes];
-        for iz in 2..16 {
-            for iy in 12..28 {
-                for ix in 25..34 {
-                    let lin = ((iz * sy + iy) * sx + ix) as usize;
-                    inf[lin >> 3] |= 1u8 << (lin & 7);
-                }
-                for ix in 31..34 {
-                    // Measured wall starts at x = 0.55 m; robot at x = 0.075 has 0.005 m front clearance to x = 0.25 m inflated boundary.
-                    let lin = ((iz * sy + iy) * sx + ix) as usize;
-                    meas[lin >> 3] |= 1u8 << (lin & 7);
+        fn set_buf(&self, buf: &mut [u8], ix: usize, iy: usize, iz: usize) {
+            let lin = (iz * self.sy + iy) * self.sx + ix;
+            buf[lin >> 3] |= 1u8 << (lin & 7);
+        }
+
+        fn set_inf(&mut self, ix: usize, iy: usize, iz: usize) {
+            let lin = (iz * self.sy + iy) * self.sx + ix;
+            self.inf[lin >> 3] |= 1u8 << (lin & 7);
+        }
+
+        fn set_meas(&mut self, ix: usize, iy: usize, iz: usize) {
+            let lin = (iz * self.sy + iy) * self.sx + ix;
+            self.meas[lin >> 3] |= 1u8 << (lin & 7);
+        }
+
+        fn inflate_cell(
+            &mut self,
+            ix: isize,
+            iy: isize,
+            iz: isize,
+            r_m: f64,
+            dz_dn: isize,
+            dz_up: isize,
+        ) {
+            let r_cells = (r_m / self.res).ceil() as isize;
+            for dx in -r_cells..=r_cells {
+                for dy in -r_cells..=r_cells {
+                    if (dx as f64 * self.res).hypot(dy as f64 * self.res) > r_m + 1e-6 {
+                        continue;
+                    }
+                    let (nx, ny) = (ix + dx, iy + dy);
+                    if nx < 0 || nx >= self.sx as isize || ny < 0 || ny >= self.sy as isize {
+                        continue;
+                    }
+                    for dz in -dz_dn..=dz_up {
+                        let nz = iz + dz;
+                        if nz >= 0 && nz < self.sz as isize {
+                            self.set_inf(nx as usize, ny as usize, nz as usize);
+                        }
+                    }
                 }
             }
         }
-        let bits = ScanBitmaps {
-            inflated: &inf,
-            measured: &meas,
-        };
-        let cfg = LtScanGridConfig {
-            valid: 1,
-            check_obstacle: 1,
-            collision_valid: 1,
-            allow_boundary_departure: 0,
-            configured_resolution: res,
-            cylinder_offset: 0.17,
-            cylinder_radius: 0.31,
-            clearance_below: 0.25,
-            clearance_above: 0.35,
-            heading_align_threshold_rad: 0.8,
-            max_departure_yaw_rate_rad_s: 1.0,
-            heading_sweep_padding: 0.0,
-            robot_yaw: 0.0,
-            robot_pos: [0.075, 0.0, 0.5],
-            prediction_age_s: 0.0,
-            prediction_horizon_s: 0.0,
-            size_x: sx,
-            size_y: sy,
-            size_z: sz,
-            resolution: res,
-            aabb_min: [-1.0, -1.0, 0.0],
-            aabb_max: [1.0, 1.0, 1.0],
-            grid_from_planning_translation: [0.0; 3],
-            grid_from_planning_yaw: 0.0,
-            grid_from_planning_cos: 1.0,
-            grid_from_planning_sin: 0.0,
-            inflated_bits: inf.as_ptr(),
-            inflated_bytes: inf.len(),
-            measured_bits: meas.as_ptr(),
-            measured_bytes: meas.len(),
-            body_headings: std::ptr::null(),
-            body_headings_count: 0,
-            no_go_boxes: std::ptr::null(),
-            no_go_count: 0,
-            predictions: std::ptr::null(),
-            prediction_count: 0,
-        };
-        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new());
-        let view = grid.view(bits);
 
-        let mk_input = |command: LtNavTwist, measured: LtNavTwist| LtNavFinalEvalInput {
+        fn stamp_pt(&mut self, x: f64, y: f64, z: f64, r_m: f64, dz_dn_m: f64, dz_up_m: f64) {
+            let ix = ((x - self.origin[0]) / self.res).floor() as isize;
+            let iy = ((y - self.origin[1]) / self.res).floor() as isize;
+            let iz = ((z - self.origin[2]) / self.res).floor() as isize;
+            if (0..self.sx as isize).contains(&ix)
+                && (0..self.sy as isize).contains(&iy)
+                && (0..self.sz as isize).contains(&iz)
+            {
+                self.set_meas(ix as usize, iy as usize, iz as usize);
+            }
+            let dz_dn = (dz_dn_m / self.res).ceil() as isize;
+            let dz_up = (dz_up_m / self.res).ceil() as isize;
+            self.inflate_cell(ix, iy, iz, r_m, dz_dn, dz_up);
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn stamp_box(
+            &mut self,
+            xr: (f64, f64),
+            yr: (f64, f64),
+            zr: (f64, f64),
+            inflate: Option<(f64, isize, isize)>,
+        ) {
+            let ix0 = ((xr.0 - self.origin[0]) / self.res).floor().max(0.0) as isize;
+            let ix1 = ((xr.1 - self.origin[0]) / self.res)
+                .floor()
+                .min(self.sx as f64 - 1.0) as isize;
+            let iy0 = ((yr.0 - self.origin[1]) / self.res).floor().max(0.0) as isize;
+            let iy1 = ((yr.1 - self.origin[1]) / self.res)
+                .floor()
+                .min(self.sy as f64 - 1.0) as isize;
+            let iz0 = ((zr.0 - self.origin[2]) / self.res).floor().max(0.0) as isize;
+            let iz1 = ((zr.1 - self.origin[2]) / self.res)
+                .floor()
+                .min(self.sz as f64 - 1.0) as isize;
+            for ix in ix0..=ix1 {
+                for iy in iy0..=iy1 {
+                    for iz in iz0..=iz1 {
+                        self.set_meas(ix as usize, iy as usize, iz as usize);
+                        if let Some((r_m, dz_dn, dz_up)) = inflate {
+                            self.inflate_cell(ix, iy, iz, r_m, dz_dn, dz_up);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn bits(&self) -> ScanBitmaps<'_> {
+            ScanBitmaps {
+                inflated: &self.inf,
+                measured: &self.meas,
+            }
+        }
+
+        fn cfg(&self, pos: [f64; 3]) -> LtScanGridConfig {
+            LtScanGridConfig {
+                valid: 1,
+                check_obstacle: 1,
+                collision_valid: 1,
+                allow_boundary_departure: 0,
+                configured_resolution: self.res,
+                cylinder_offset: 0.17,
+                cylinder_radius: 0.31,
+                clearance_below: 0.25,
+                clearance_above: 0.35,
+                heading_align_threshold_rad: 0.8,
+                max_departure_yaw_rate_rad_s: 1.0,
+                heading_sweep_padding: 0.0,
+                robot_yaw: 0.0,
+                robot_pos: pos,
+                prediction_age_s: 0.0,
+                prediction_horizon_s: 0.0,
+                size_x: self.sx as i32,
+                size_y: self.sy as i32,
+                size_z: self.sz as i32,
+                resolution: self.res,
+                aabb_min: self.origin,
+                aabb_max: [
+                    self.origin[0] + self.sx as f64 * self.res,
+                    self.origin[1] + self.sy as f64 * self.res,
+                    self.origin[2] + self.sz as f64 * self.res,
+                ],
+                grid_from_planning_translation: [0.0; 3],
+                grid_from_planning_yaw: 0.0,
+                grid_from_planning_cos: 1.0,
+                grid_from_planning_sin: 0.0,
+                inflated_bits: self.inf.as_ptr(),
+                inflated_bytes: self.inf.len(),
+                measured_bits: self.meas.as_ptr(),
+                measured_bytes: self.meas.len(),
+                body_headings: std::ptr::null(),
+                body_headings_count: 0,
+                no_go_boxes: std::ptr::null(),
+                no_go_count: 0,
+                predictions: std::ptr::null(),
+                prediction_count: 0,
+            }
+        }
+    }
+
+    fn base_eval(pos: [f64; 3], command: LtNavTwist) -> LtNavFinalEvalInput {
+        LtNavFinalEvalInput {
             params: LtNavFinalSafetyParams {
                 active_max_speed_mps: 0.8,
-                teleop_cmd_max_age_s: 0.25,
+                teleop_cmd_max_age_s: 0.20,
                 tick_hz: 20.0,
-                smoother_x_decel: 2.0,
-                smoother_y_decel: 2.0,
+                smoother_x_decel: 1.5,
+                smoother_y_decel: 1.5,
                 is_scan_backend: 1,
                 check_obstacle: 1,
                 teleop_local_planner: 1,
@@ -1596,13 +1347,77 @@ mod tests {
                 max_vy_mps: 0.4,
             },
             command,
-            measured,
-            measured_velocity_valid: 1,
-            pose_pos: [0.075, 0.0, 0.5],
+            pose_pos: pos,
             pose_yaw: 0.0,
             yaw_decel: 2.0,
             has_pose: 1,
             ..LtNavFinalEvalInput::default()
+        }
+    }
+
+    // Pure-yaw recovery commands brake against dynamic obstacle predictions.
+    #[test]
+    fn recovery_yaw_brakes_prediction() {
+        let tg = TestGrid::new(40, 40, 20, 0.05, [-1.0, -1.0, 0.0]);
+        let pred = LtScanPrediction {
+            start_x: 0.05,
+            start_y: 0.55,
+            end_x: 0.05,
+            end_y: 0.45,
+            radius: 0.45,
+            min_z: 0.1,
+            max_z: 1.0,
+        };
+        let mut cfg = tg.cfg([0.0, 0.0, 0.5]);
+        cfg.cylinder_offset = 0.23;
+        cfg.cylinder_radius = 0.32;
+        cfg.prediction_horizon_s = 1.0;
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), vec![pred]);
+        let view = grid.view(tg.bits());
+
+        let mut inp = base_eval([0.0, 0.0, 0.5], LtNavTwist { vx: 0.0, vy: 0.0, wz: 0.8 });
+        inp.params.teleop_cmd_max_age_s = 0.25;
+        inp.params.smoother_x_decel = 2.0;
+        inp.params.smoother_y_decel = 2.0;
+        inp.params.is_autonomy = 1;
+        inp.params.has_route = 1;
+        inp.base_safety.max_yaw_rate = 0.8;
+        inp.recovery_escaping = 1;
+        let dec = evaluate_final_safety_with_grid(&inp, Some(&view));
+        assert!(
+            dec.stopped != 0 || dec.cmd.wz.abs() < 0.8,
+            "pure-yaw recovery must brake for dynamic prediction: {dec:?}"
+        );
+    }
+
+    // Tiny quadruped gait sway does not block turning away, while real forward momentum
+    // stops and blocked linear+yaw commands safely fall back to pure in-place rotation.
+    #[test]
+    fn sway_deadband_and_turn_fallback() {
+        let mut tg = TestGrid::new(40, 40, 20, 0.05, [-1.0, -1.0, 0.0]);
+        for iz in 2..16 {
+            for iy in 12..28 {
+                for ix in 25..34 {
+                    tg.set_inf(ix, iy, iz);
+                }
+                for ix in 31..34 {
+                    // Measured wall starts at x = 0.55 m; robot at x = 0.075 has 0.005 m front clearance to x = 0.25 m inflated boundary.
+                    tg.set_meas(ix, iy, iz);
+                }
+            }
+        }
+        let cfg = tg.cfg([0.075, 0.0, 0.5]);
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new());
+        let view = grid.view(tg.bits());
+
+        let mk_input = |command: LtNavTwist, measured: LtNavTwist| {
+            let mut inp = base_eval([0.075, 0.0, 0.5], command);
+            inp.params.teleop_cmd_max_age_s = 0.25;
+            inp.params.smoother_x_decel = 2.0;
+            inp.params.smoother_y_decel = 2.0;
+            inp.measured = measured;
+            inp.measured_velocity_valid = 1;
+            inp
         };
 
         // 0.04 m/s sway near obstacle allows pure turn-away instead of locking in brake_blocked.
@@ -1653,12 +1468,8 @@ mod tests {
     // Pitched final safety climbs rising stair treads without false braking yet stops for walls.
     #[test]
     fn pitched_stair_final_safety() {
-        use lingtu_nav_geom::scan_grid::{LtScanGridConfig, ScanBitmaps, ScanGrid};
-
-        let (sx, sy, sz, res) = (80usize, 40usize, 40usize, 0.05);
-        let bytes = (sx * sy * sz).div_ceil(8);
-        let mut inf = vec![0u8; bytes];
-        let mut meas = vec![0u8; bytes];
+        let res = 0.05;
+        let mut tg = TestGrid::new(80, 40, 40, res, [-2.0, -2.0, 0.0]);
         let slope = 0.50_f64;
         let pitch = slope.atan();
         for ix in 20..76 {
@@ -1667,89 +1478,18 @@ mod tests {
             let iz_floor = (z_floor / res).floor() as usize;
             let iz_inf_top = ((z_floor + 0.20) / res).floor() as usize;
             for iy in 12..28 {
-                if iz_floor < sz {
-                    let lin = (iz_floor * sy + iy) * sx + ix;
-                    meas[lin >> 3] |= 1u8 << (lin & 7);
+                if iz_floor < tg.sz {
+                    tg.set_meas(ix, iy, iz_floor);
                 }
-                for iz in 0..=iz_inf_top.min(sz - 1) {
-                    let lin = (iz * sy + iy) * sx + ix;
-                    inf[lin >> 3] |= 1u8 << (lin & 7);
+                for iz in 0..=iz_inf_top.min(tg.sz - 1) {
+                    tg.set_inf(ix, iy, iz);
                 }
             }
         }
-        let cfg = LtScanGridConfig {
-            valid: 1,
-            check_obstacle: 1,
-            collision_valid: 1,
-            allow_boundary_departure: 0,
-            configured_resolution: res,
-            cylinder_offset: 0.17,
-            cylinder_radius: 0.31,
-            clearance_below: 0.25,
-            clearance_above: 0.35,
-            heading_align_threshold_rad: 0.8,
-            max_departure_yaw_rate_rad_s: 1.0,
-            heading_sweep_padding: 0.0,
-            robot_yaw: 0.0,
-            robot_pos: [0.0, -1.0, 0.83],
-            prediction_age_s: 0.0,
-            prediction_horizon_s: 0.0,
-            size_x: sx as i32,
-            size_y: sy as i32,
-            size_z: sz as i32,
-            resolution: res,
-            aabb_min: [-2.0, -2.0, 0.0],
-            aabb_max: [2.0, 0.0, 2.0],
-            grid_from_planning_translation: [0.0; 3],
-            grid_from_planning_yaw: 0.0,
-            grid_from_planning_cos: 1.0,
-            grid_from_planning_sin: 0.0,
-            inflated_bits: inf.as_ptr(),
-            inflated_bytes: inf.len(),
-            measured_bits: meas.as_ptr(),
-            measured_bytes: meas.len(),
-            body_headings: std::ptr::null(),
-            body_headings_count: 0,
-            no_go_boxes: std::ptr::null(),
-            no_go_count: 0,
-            predictions: std::ptr::null(),
-            prediction_count: 0,
-        };
+        let cfg = tg.cfg([0.0, -1.0, 0.83]);
         let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new());
-        let view = grid.view(ScanBitmaps {
-            inflated: &inf,
-            measured: &meas,
-        });
-        let inp = LtNavFinalEvalInput {
-            params: LtNavFinalSafetyParams {
-                active_max_speed_mps: 0.8,
-                teleop_cmd_max_age_s: 0.20,
-                tick_hz: 20.0,
-                smoother_x_decel: 1.5,
-                smoother_y_decel: 1.5,
-                is_scan_backend: 1,
-                check_obstacle: 1,
-                teleop_local_planner: 1,
-                ..LtNavFinalSafetyParams::default()
-            },
-            base_safety: LtNavCmdSafetyConfig {
-                max_speed_mps: 0.8,
-                max_yaw_rate: 1.0,
-                min_motion_speed_mps: 0.03,
-                max_vx_mps: 0.8,
-                max_vy_mps: 0.4,
-            },
-            command: LtNavTwist {
-                vx: 0.6,
-                vy: 0.0,
-                wz: 0.0,
-            },
-            pose_pos: [0.0, -1.0, 0.83],
-            pose_yaw: 0.0,
-            yaw_decel: 2.0,
-            has_pose: 1,
-            ..LtNavFinalEvalInput::default()
-        };
+        let view = grid.view(tg.bits());
+        let inp = base_eval([0.0, -1.0, 0.83], LtNavTwist { vx: 0.6, vy: 0.0, wz: 0.0 });
 
         let flat = evaluate_final_safety_with_grid(&inp, Some(&view));
         assert!(flat.cmd.vx < 0.6 || flat.stopped != 0);
@@ -1772,15 +1512,11 @@ mod tests {
         let wall_ix = ((0.35 - (-2.0)) / res) as usize;
         for iy in 14..26 {
             for iz in 10..34 {
-                let lin = (iz * sy + iy) * sx + wall_ix;
-                meas[lin >> 3] |= 1u8 << (lin & 7);
-                inf[lin >> 3] |= 1u8 << (lin & 7);
+                tg.set_meas(wall_ix, iy, iz);
+                tg.set_inf(wall_ix, iy, iz);
             }
         }
-        let view_wall = grid.view(ScanBitmaps {
-            inflated: &inf,
-            measured: &meas,
-        });
+        let view_wall = grid.view(tg.bits());
         let blocked = evaluate_final_safety_with_grid_pitched(&inp, Some(&view_wall), pitch, 0.38);
         assert!(blocked.stopped != 0 || blocked.cmd.vx < 0.6);
         let blocked_level =
@@ -1792,98 +1528,31 @@ mod tests {
     // zero via measured_blocked under a 0.35 s teleop reaction window.
     #[test]
     fn wall_approach_tapers_without_sawtooth() {
-        use lingtu_nav_geom::scan_grid::{LtScanGridConfig, ScanBitmaps, ScanGrid};
-
-        let (sx, sy, sz, res) = (80usize, 40usize, 20usize, 0.05);
-        let bytes = (sx * sy * sz).div_ceil(8);
-        let mut inf = vec![0u8; bytes];
-        let mut meas = vec![0u8; bytes];
+        let mut tg = TestGrid::new(80, 40, 20, 0.05, [-2.0, -1.0, 0.0]);
         // Inflated wall starts at x = 0.65 m (front cylinder at x = 0.17 m -> 0.48 m gap).
         for iz in 2..16 {
             for iy in 10..30 {
                 for ix in 53..62 {
-                    let lin = (iz * sy + iy) * sx + ix;
-                    inf[lin >> 3] |= 1u8 << (lin & 7);
+                    tg.set_inf(ix, iy, iz);
                 }
                 for ix in 59..62 {
-                    let lin = (iz * sy + iy) * sx + ix;
-                    meas[lin >> 3] |= 1u8 << (lin & 7);
+                    tg.set_meas(ix, iy, iz);
                 }
             }
         }
-        let cfg = LtScanGridConfig {
-            valid: 1,
-            check_obstacle: 1,
-            collision_valid: 1,
-            allow_boundary_departure: 0,
-            configured_resolution: res,
-            cylinder_offset: 0.17,
-            cylinder_radius: 0.31,
-            clearance_below: 0.25,
-            clearance_above: 0.35,
-            heading_align_threshold_rad: 0.8,
-            max_departure_yaw_rate_rad_s: 1.0,
-            heading_sweep_padding: 0.0,
-            robot_yaw: 0.0,
-            robot_pos: [0.0, 0.0, 0.5],
-            prediction_age_s: 0.0,
-            prediction_horizon_s: 0.0,
-            size_x: sx as i32,
-            size_y: sy as i32,
-            size_z: sz as i32,
-            resolution: res,
-            aabb_min: [-2.0, -1.0, 0.0],
-            aabb_max: [2.0, 1.0, 1.0],
-            grid_from_planning_translation: [0.0; 3],
-            grid_from_planning_yaw: 0.0,
-            grid_from_planning_cos: 1.0,
-            grid_from_planning_sin: 0.0,
-            inflated_bits: inf.as_ptr(),
-            inflated_bytes: inf.len(),
-            measured_bits: meas.as_ptr(),
-            measured_bytes: meas.len(),
-            body_headings: std::ptr::null(),
-            body_headings_count: 0,
-            no_go_boxes: std::ptr::null(),
-            no_go_count: 0,
-            predictions: std::ptr::null(),
-            prediction_count: 0,
-        };
+        let cfg = tg.cfg([0.0, 0.0, 0.5]);
         let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new());
-        let view = grid.view(ScanBitmaps {
-            inflated: &inf,
-            measured: &meas,
-        });
-        let inp = LtNavFinalEvalInput {
-            params: LtNavFinalSafetyParams {
-                active_max_speed_mps: 1.0,
-                teleop_cmd_max_age_s: 0.35,
-                tick_hz: 20.0,
-                smoother_x_decel: 1.5,
-                smoother_y_decel: 1.5,
-                is_scan_backend: 1,
-                check_obstacle: 1,
-                teleop_local_planner: 1,
-                ..LtNavFinalSafetyParams::default()
-            },
-            base_safety: LtNavCmdSafetyConfig {
-                max_speed_mps: 1.0,
-                max_yaw_rate: 1.0,
-                min_motion_speed_mps: 0.03,
-                max_vx_mps: 1.0,
-                max_vy_mps: 0.4,
-            },
-            command: LtNavTwist { vx: 1.0, vy: 0.0, wz: 0.0 },
-            // Robot cruising at 0.85 m/s with 0.48 m gap: stopping dist = 0.24 m < 0.48 m (safe),
-            // whereas old 0.35 s reaction on measured predicted 0.54 m > 0.48 m and slammed 0.00!
-            measured: LtNavTwist { vx: 0.85, vy: 0.0, wz: 0.0 },
-            measured_velocity_valid: 1,
-            pose_pos: [0.0, 0.0, 0.5],
-            pose_yaw: 0.0,
-            yaw_decel: 2.0,
-            has_pose: 1,
-            ..LtNavFinalEvalInput::default()
-        };
+        let view = grid.view(tg.bits());
+
+        let mut inp = base_eval([0.0, 0.0, 0.5], LtNavTwist { vx: 1.0, vy: 0.0, wz: 0.0 });
+        inp.params.active_max_speed_mps = 1.0;
+        inp.params.teleop_cmd_max_age_s = 0.35;
+        inp.base_safety.max_speed_mps = 1.0;
+        inp.base_safety.max_vx_mps = 1.0;
+        // Robot cruising at 0.85 m/s with 0.48 m gap: stopping dist = 0.24 m < 0.48 m (safe),
+        // whereas old 0.35 s reaction on measured predicted 0.54 m > 0.48 m and slammed 0.00!
+        inp.measured = LtNavTwist { vx: 0.85, vy: 0.0, wz: 0.0 };
+        inp.measured_velocity_valid = 1;
         let dec = evaluate_final_safety_with_grid(&inp, Some(&view));
         assert_eq!(dec.stopped, 0, "must smoothly throttle instead of hard-zero sawtooth: {dec:?}");
         assert!(dec.cmd.vx > 0.30 && dec.cmd.vx < 1.0, "expected tapered speed, got {:.3}", dec.cmd.vx);
@@ -1892,187 +1561,85 @@ mod tests {
     // Deceleration lag scales smoothly when outside emergency measured horizon, and hard-stops inside it.
     #[test]
     fn measured_lag_scales_without_sawtooth() {
-        use lingtu_nav_geom::scan_grid::{LtScanGridConfig, ScanBitmaps, ScanGrid};
-
-        let (sx, sy, sz, res) = (40usize, 40usize, 20usize, 0.05);
-        let bytes = (sx * sy * sz + 7) / 8;
-        let mut inf = vec![0u8; bytes];
-        let mut meas = vec![0u8; bytes];
+        let res = 0.05;
+        let mut tg = TestGrid::new(40, 40, 20, res, [-1.0, -1.0, 0.0]);
         let wall_ix = ((0.62 - (-1.0)) / res) as usize; // x = 0.60..0.65 -> ~0.43 m front-center clearance
         for iy in 10..30 {
             for iz in 2..=12 {
-                let lin = (iz * sy + iy) * sx + wall_ix;
-                inf[lin >> 3] |= 1u8 << (lin & 7);
-                meas[lin >> 3] |= 1u8 << (lin & 7);
+                tg.set_inf(wall_ix, iy, iz);
+                tg.set_meas(wall_ix, iy, iz);
             }
         }
-        let cfg = LtScanGridConfig {
-            valid: 1,
-            check_obstacle: 1,
-            collision_valid: 1,
-            allow_boundary_departure: 0,
-            configured_resolution: res,
-            cylinder_offset: 0.17,
-            cylinder_radius: 0.31,
-            clearance_below: 0.05,
-            clearance_above: 0.35,
-            heading_align_threshold_rad: 0.9,
-            max_departure_yaw_rate_rad_s: 1.0,
-            heading_sweep_padding: 0.0,
-            robot_yaw: 0.0,
-            robot_pos: [0.0, 0.0, 0.42],
-            prediction_age_s: 0.0,
-            prediction_horizon_s: 1.0,
-            size_x: sx as i32,
-            size_y: sy as i32,
-            size_z: sz as i32,
-            resolution: res,
-            aabb_min: [-1.0, -1.0, 0.0],
-            aabb_max: [1.0, 1.0, 1.0],
-            grid_from_planning_translation: [0.0; 3],
-            grid_from_planning_yaw: 0.0,
-            grid_from_planning_cos: 1.0,
-            grid_from_planning_sin: 0.0,
-            inflated_bits: std::ptr::null(),
-            inflated_bytes: 0,
-            measured_bits: std::ptr::null(),
-            measured_bytes: 0,
-            body_headings: std::ptr::null(),
-            body_headings_count: 0,
-            no_go_boxes: std::ptr::null(),
-            no_go_count: 0,
-            predictions: std::ptr::null(),
-            prediction_count: 0,
-        };
+        let mut cfg = tg.cfg([0.0, 0.0, 0.42]);
+        cfg.clearance_below = 0.05;
+        cfg.heading_align_threshold_rad = 0.9;
+        cfg.prediction_horizon_s = 1.0;
         let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new());
-        let view = grid.view(ScanBitmaps {
-            inflated: &inf,
-            measured: &meas,
-        });
-        let base_inp = LtNavFinalEvalInput {
-            params: LtNavFinalSafetyParams {
-                active_max_speed_mps: 1.0,
-                teleop_cmd_max_age_s: 0.35,
-                tick_hz: 100.0,
-                smoother_x_decel: 2.5,
-                smoother_y_decel: 2.5,
-                is_scan_backend: 1,
-                check_obstacle: 1,
-                teleop_local_planner: 1,
-                ..LtNavFinalSafetyParams::default()
-            },
-            base_safety: LtNavCmdSafetyConfig {
-                max_speed_mps: 1.0,
-                max_yaw_rate: 1.0,
-                min_motion_speed_mps: 0.03,
-                max_vx_mps: 1.0,
-                max_vy_mps: 0.5,
-            },
-            command: LtNavTwist { vx: 1.0, vy: 0.0, wz: 0.0 },
-            measured: LtNavTwist { vx: 0.90, vy: 0.0, wz: 0.0 },
-            measured_velocity_valid: 1,
-            pose_pos: [0.0, 0.0, 0.42],
-            pose_yaw: 0.0,
-            yaw_decel: 3.0,
-            has_pose: 1,
-            ..LtNavFinalEvalInput::default()
-        };
-        let scaled = evaluate_final_safety_with_grid(&base_inp, Some(&view));
+
+        let mut base_inp = base_eval([0.0, 0.0, 0.42], LtNavTwist { vx: 1.0, vy: 0.0, wz: 0.0 });
+        base_inp.params.active_max_speed_mps = 1.0;
+        base_inp.params.teleop_cmd_max_age_s = 0.35;
+        base_inp.params.tick_hz = 100.0;
+        base_inp.params.smoother_x_decel = 2.5;
+        base_inp.params.smoother_y_decel = 2.5;
+        base_inp.base_safety.max_speed_mps = 1.0;
+        base_inp.base_safety.max_vx_mps = 1.0;
+        base_inp.base_safety.max_vy_mps = 0.5;
+        base_inp.measured = LtNavTwist { vx: 0.90, vy: 0.0, wz: 0.0 };
+        base_inp.measured_velocity_valid = 1;
+        base_inp.yaw_decel = 3.0;
+
+        let scaled = evaluate_final_safety_with_grid(&base_inp, Some(&grid.view(tg.bits())));
         assert_eq!(scaled.stopped, 0, "lag outside emergency horizon should scale smoothly: {scaled:?}");
         assert_eq!(scaled.slowed, 1);
         assert!(scaled.cmd.vx > 0.0 && scaled.cmd.vx < 1.0);
 
         // Inside emergency measured horizon (~0.13 m clearance at x=0.30) must hard-stop.
-        inf.fill(0);
-        meas.fill(0);
+        tg.inf.fill(0);
+        tg.meas.fill(0);
         let near_ix = ((0.30 - (-1.0)) / res) as usize;
         for iy in 10..30 {
             for iz in 2..=12 {
-                let lin = (iz * sy + iy) * sx + near_ix;
-                inf[lin >> 3] |= 1u8 << (lin & 7);
-                meas[lin >> 3] |= 1u8 << (lin & 7);
+                tg.set_inf(near_ix, iy, iz);
+                tg.set_meas(near_ix, iy, iz);
             }
         }
-        let near_view = grid.view(ScanBitmaps {
-            inflated: &inf,
-            measured: &meas,
-        });
-        let stopped = evaluate_final_safety_with_grid(&base_inp, Some(&near_view));
+        let stopped = evaluate_final_safety_with_grid(&base_inp, Some(&grid.view(tg.bits())));
         assert_eq!(stopped.stopped, 1);
         assert_eq!(stopped.reason_code, LT_SAFETY_REASON_BRAKE_BLOCKED);
     }
 
     #[test]
     fn recovery_margin_escape_uses_surface_layers_on_stairs() {
-        use lingtu_nav_geom::scan_grid::{BodyProfile3d, LtScanGridConfig, ScanBitmaps, ScanGrid};
-
-        let (sx, sy, sz, res) = (80usize, 40usize, 50usize, 0.05);
-        let bytes = (sx * sy * sz + 7) / 8;
-        let mut inf = vec![0u8; bytes];
-        let mut meas = vec![0u8; bytes];
+        let res = 0.05;
+        let mut tg = TestGrid::new(80, 40, 50, res, [-1.5, -1.0, 0.0]);
+        let bytes = tg.inf.len();
         let mut sup = vec![0u8; bytes];
         let mut obs = vec![0u8; bytes];
         let kf = vec![0u8; bytes];
 
         let profile = BodyProfile3d::default();
-        let cfg = LtScanGridConfig {
-            valid: 1,
-            check_obstacle: 1,
-            collision_valid: 1,
-            allow_boundary_departure: 1,
-            configured_resolution: res,
-            cylinder_offset: 0.17,
-            cylinder_radius: 0.31,
-            clearance_below: 0.05,
-            clearance_above: 0.35,
-            heading_align_threshold_rad: 0.9,
-            max_departure_yaw_rate_rad_s: 1.0,
-            heading_sweep_padding: 0.0,
-            robot_yaw: 0.0,
-            robot_pos: [0.0, 0.0, 0.92],
-            prediction_age_s: 0.0,
-            prediction_horizon_s: 0.0,
-            size_x: sx as i32,
-            size_y: sy as i32,
-            size_z: sz as i32,
-            resolution: res,
-            aabb_min: [-1.5, -1.0, 0.0],
-            aabb_max: [2.5, 1.0, 2.5],
-            grid_from_planning_translation: [0.0; 3],
-            grid_from_planning_yaw: 0.0,
-            grid_from_planning_cos: 1.0,
-            grid_from_planning_sin: 0.0,
-            inflated_bits: std::ptr::null(),
-            inflated_bytes: 0,
-            measured_bits: std::ptr::null(),
-            measured_bytes: 0,
-            body_headings: std::ptr::null(),
-            body_headings_count: 0,
-            no_go_boxes: std::ptr::null(),
-            no_go_count: 0,
-            predictions: std::ptr::null(),
-            prediction_count: 0,
-        };
-        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new())
-            .with_body_profile(profile);
+        let mut cfg = tg.cfg([0.0, 0.0, 0.92]);
+        cfg.allow_boundary_departure = 1;
+        cfg.clearance_below = 0.05;
+        cfg.heading_align_threshold_rad = 0.9;
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
 
         // Build 24x32 stair support surface rising at tan(24/32)=0.75 while filling legacy `inf` ahead.
-        for ix in 0..sx {
+        for ix in 0..tg.sx {
             let x = cfg.aabb_min[0] + (ix as f64 + 0.5) * res;
             let z_floor = if x < -0.50 {
                 0.0
             } else {
                 (((x + 0.50) / 0.32).floor() + 1.0) * 0.24
             };
-            let iz_sup = ((z_floor / res + 1e-6).floor() as i64).clamp(0, sz as i64 - 1) as usize;
+            let iz_sup = ((z_floor / res + 1e-6).floor() as i64).clamp(0, tg.sz as i64 - 1) as usize;
             for iy in 6..34 {
-                let lin = (iz_sup * sy + iy) * sx + ix;
-                sup[lin >> 3] |= 1u8 << (lin & 7);
-                meas[lin >> 3] |= 1u8 << (lin & 7);
+                tg.set_buf(&mut sup, ix, iy, iz_sup);
+                tg.set_meas(ix, iy, iz_sup);
                 if x > -0.20 {
-                    for iz in 0..=(iz_sup + 6).min(sz - 1) {
-                        let ilin = (iz * sy + iy) * sx + ix;
-                        inf[ilin >> 3] |= 1u8 << (ilin & 7);
+                    for iz in 0..=(iz_sup + 6).min(tg.sz - 1) {
+                        tg.set_inf(ix, iy, iz);
                     }
                 }
             }
@@ -2081,43 +1648,20 @@ mod tests {
         let rear_obs_ix = ((-0.50 - cfg.aabb_min[0]) / res + 1e-6).floor() as usize;
         let center_iy = ((0.0 - cfg.aabb_min[1]) / res + 1e-6).floor() as usize;
         let rear_obs_iz = ((0.95 - cfg.aabb_min[2]) / res + 1e-6).floor() as usize;
-        let rear_lin = (rear_obs_iz * sy + center_iy) * sx + rear_obs_ix;
-        obs[rear_lin >> 3] |= 1u8 << (rear_lin & 7);
+        tg.set_buf(&mut obs, rear_obs_ix, center_iy, rear_obs_iz);
 
         let pitch = 0.64_f64;
         let pose_z = 0.48 + profile.support_height_m;
-        let inp = LtNavFinalEvalInput {
-            params: LtNavFinalSafetyParams {
-                active_max_speed_mps: 0.8,
-                teleop_cmd_max_age_s: 0.35,
-                tick_hz: 100.0,
-                smoother_x_decel: 2.5,
-                smoother_y_decel: 2.5,
-                is_scan_backend: 1,
-                check_obstacle: 1,
-                teleop_local_planner: 1,
-                ..LtNavFinalSafetyParams::default()
-            },
-            base_safety: LtNavCmdSafetyConfig {
-                max_speed_mps: 0.8,
-                max_yaw_rate: 1.0,
-                min_motion_speed_mps: 0.03,
-                max_vx_mps: 0.8,
-                max_vy_mps: 0.4,
-            },
-            command: LtNavTwist { vx: 0.25, vy: 0.0, wz: 0.0 },
-            pose_pos: [0.0, 0.0, pose_z],
-            pose_yaw: 0.0,
-            yaw_decel: 3.0,
-            has_pose: 1,
-            recovery_escaping: 1,
-            recovery_translation_speed_mps: 0.30,
-            ..LtNavFinalEvalInput::default()
-        };
+        let mut inp = base_eval([0.0, 0.0, pose_z], LtNavTwist { vx: 0.25, vy: 0.0, wz: 0.0 });
+        inp.params.teleop_cmd_max_age_s = 0.35;
+        inp.params.tick_hz = 100.0;
+        inp.params.smoother_x_decel = 2.5;
+        inp.params.smoother_y_decel = 2.5;
+        inp.yaw_decel = 3.0;
+        inp.recovery_escaping = 1;
+        inp.recovery_translation_speed_mps = 0.30;
 
-        let view = grid
-            .view(ScanBitmaps { inflated: &inf, measured: &meas })
-            .with_surface_layers(&sup, &obs, &kf);
+        let view = grid.view(tg.bits()).with_surface_layers(&sup, &obs, &kf);
         let escaped = evaluate_final_safety_with_grid_pitched(
             &inp,
             Some(&view),
@@ -2130,11 +1674,8 @@ mod tests {
         // Placing an obstacle voxel at projected_end (~0.25 m ahead) must block the escape.
         let end_obs_ix = ((0.55 - cfg.aabb_min[0]) / res + 1e-6).floor() as usize;
         let end_obs_iz = ((1.15 - cfg.aabb_min[2]) / res + 1e-6).floor() as usize;
-        let end_lin = (end_obs_iz * sy + center_iy) * sx + end_obs_ix;
-        obs[end_lin >> 3] |= 1u8 << (end_lin & 7);
-        let view_blocked = grid
-            .view(ScanBitmaps { inflated: &inf, measured: &meas })
-            .with_surface_layers(&sup, &obs, &kf);
+        tg.set_buf(&mut obs, end_obs_ix, center_iy, end_obs_iz);
+        let view_blocked = grid.view(tg.bits()).with_surface_layers(&sup, &obs, &kf);
         let blocked = evaluate_final_safety_with_grid_pitched(
             &inp,
             Some(&view_blocked),
@@ -2145,56 +1686,75 @@ mod tests {
         assert_eq!(blocked.reason_code, LT_SAFETY_REASON_BRAKE_BLOCKED);
     }
 
+    // Slow diagonal recovery out of a grazing obstacle (`start_in_collision`) must succeed
+    // when clear by 0.48 m even if the 0.20 m stopping projection still touches the graze,
+    // while moving toward the obstacle stays blocked.
+    #[test]
+    fn recovery_margin_escape_slow_exit() {
+        let res = 0.05;
+        let mut tg = TestGrid::new(60, 60, 24, res, [-1.5, -1.5, 0.0]);
+        let bytes = tg.inf.len();
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let profile = BodyProfile3d::default();
+        let pos = [0.0, 0.0, 0.20 + profile.support_height_m];
+        let mut cfg = tg.cfg(pos);
+        cfg.allow_boundary_departure = 1;
+        cfg.clearance_below = 0.05;
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
+
+        let floor_iz = (0.20 / res) as usize;
+        for ix in 0..tg.sx {
+            for iy in 0..tg.sy {
+                tg.set_buf(&mut sup, ix, iy, floor_iz);
+                tg.set_meas(ix, iy, floor_iz);
+            }
+        }
+        // Obstacle overlapping front-left of lower OBB at (+0.18, +0.20).
+        let oix = ((0.18 - cfg.aabb_min[0]) / res) as usize;
+        let oiy = ((0.20 - cfg.aabb_min[1]) / res) as usize;
+        for iz in (floor_iz + 2)..(floor_iz + 12) {
+            tg.set_buf(&mut obs, oix, oiy, iz);
+        }
+        let view = grid.view(tg.bits()).with_surface_layers(&sup, &obs, &kf);
+
+        // Diagonal escape away (-0.15, -0.20) clears by 0.48 m -> approved.
+        let mut inp = base_eval(pos, LtNavTwist { vx: -0.15, vy: -0.20, wz: 0.0 });
+        inp.params.tick_hz = 50.0;
+        inp.params.smoother_x_decel = 4.0;
+        inp.params.smoother_y_decel = 4.0;
+        inp.recovery_escaping = 1;
+        inp.recovery_translation_speed_mps = 0.50;
+        let away = evaluate_final_safety_with_grid_pitched(
+            &inp,
+            Some(&view),
+            0.0,
+            profile.support_height_m,
+        );
+        assert_eq!(away.stopped, 0, "slow escape away from graze must pass: {away:?}");
+        assert_eq!(away.reason_code, LT_SAFETY_REASON_RECOVERY_MARGIN_ESCAPE);
+
+        // Moving toward the obstacle (+0.15, +0.20) must stay blocked.
+        inp.command = LtNavTwist { vx: 0.15, vy: 0.20, wz: 0.0 };
+        let toward = evaluate_final_safety_with_grid_pitched(
+            &inp,
+            Some(&view),
+            0.0,
+            profile.support_height_m,
+        );
+        assert_eq!(toward.stopped, 1, "moving into graze obstacle must stay blocked: {toward:?}");
+    }
+
     // Final safety passes flat approach to discrete 0.16/0.28 stairs and stops on walls, 0.28 m boxes,
     // stair-tread obstacles, and +0.45 m overhangs.
     #[test]
     fn final_safety_discrete_stair_gates() {
-        use lingtu_nav_geom::scan_grid::{LtScanGridConfig, ScanBitmaps, ScanGrid};
         let (sx, sy, sz, res) = (100usize, 40usize, 40usize, 0.05);
         let (ox, oy) = (-1.0_f64, -1.0_f64);
         let h = 0.35_f64;
-        let bytes = (sx * sy * sz).div_ceil(8);
-        let set_bit = |buf: &mut [u8], ix: usize, iy: usize, iz: usize| {
-            let lin = (iz * sy + iy) * sx + ix;
-            buf[lin >> 3] |= 1u8 << (lin & 7);
-        };
-        let stamp_pt = |inf: &mut [u8], meas: &mut [u8], x: f64, y: f64, z: f64| {
-            let ix = ((x - ox) / res).floor() as isize;
-            let iy = ((y - oy) / res).floor() as isize;
-            let iz = (z / res).floor() as isize;
-            if ix >= 0
-                && ix < sx as isize
-                && iy >= 0
-                && iy < sy as isize
-                && iz >= 0
-                && iz < sz as isize
-            {
-                set_bit(meas, ix as usize, iy as usize, iz as usize);
-            }
-            let r_cells = (0.25_f64 / res).ceil() as isize;
-            let dz_dn = (0.24_f64 / res).ceil() as isize;
-            let dz_up = (0.10_f64 / res).ceil() as isize;
-            for dx in -r_cells..=r_cells {
-                for dy in -r_cells..=r_cells {
-                    if (dx as f64 * res).hypot(dy as f64 * res) > 0.25 + 1e-6 {
-                        continue;
-                    }
-                    let (nx, ny) = (ix + dx, iy + dy);
-                    if nx < 0 || nx >= sx as isize || ny < 0 || ny >= sy as isize {
-                        continue;
-                    }
-                    for dz in -dz_dn..=dz_up {
-                        let nz = iz + dz;
-                        if nz >= 0 && nz < sz as isize {
-                            set_bit(inf, nx as usize, ny as usize, nz as usize);
-                        }
-                    }
-                }
-            }
-        };
-        let build_world = |with_stairs: bool| -> (ScanGrid, Vec<u8>, Vec<u8>) {
-            let mut inf = vec![0u8; bytes];
-            let mut meas = vec![0u8; bytes];
+        let build_world = |with_stairs: bool| -> (ScanGrid, TestGrid) {
+            let mut tg = TestGrid::new(sx, sy, sz, res, [ox, oy, 0.0]);
             let floor_z = |x: f64| {
                 if !with_stairs || x < 0.0 {
                     0.025
@@ -2210,256 +1770,126 @@ mod tests {
                 let prev_z = if ix > 0 { floor_z(x - res) } else { z };
                 for iy in 4..36 {
                     let y = oy + (iy as f64 + 0.5) * res;
-                    stamp_pt(&mut inf, &mut meas, x, y, z);
+                    tg.stamp_pt(x, y, z, 0.25, 0.24, 0.10);
                     if z > prev_z + 0.01 {
                         let mut rz = prev_z;
                         while rz < z {
-                            stamp_pt(&mut inf, &mut meas, x, y, rz);
+                            tg.stamp_pt(x, y, rz, 0.25, 0.24, 0.10);
                             rz += res;
                         }
                     }
                 }
             }
-            let cfg = LtScanGridConfig {
-                valid: 1,
-                check_obstacle: 1,
-                collision_valid: 1,
-                allow_boundary_departure: 1,
-                configured_resolution: res,
-                cylinder_offset: 0.19,
-                cylinder_radius: 0.25,
-                clearance_below: 0.10,
-                clearance_above: 0.24,
-                heading_align_threshold_rad: 0.8,
-                max_departure_yaw_rate_rad_s: 1.0,
-                heading_sweep_padding: 0.0,
-                robot_yaw: 0.0,
-                robot_pos: [-0.20, 0.0, 0.025 + h],
-                prediction_age_s: 0.0,
-                prediction_horizon_s: 1.0,
-                size_x: sx as i32,
-                size_y: sy as i32,
-                size_z: sz as i32,
-                resolution: res,
-                aabb_min: [ox, oy, 0.0],
-                aabb_max: [
-                    ox + sx as f64 * res,
-                    oy + sy as f64 * res,
-                    sz as f64 * res,
-                ],
-                grid_from_planning_translation: [0.0; 3],
-                grid_from_planning_yaw: 0.0,
-                grid_from_planning_cos: 1.0,
-                grid_from_planning_sin: 0.0,
-                inflated_bits: inf.as_ptr(),
-                inflated_bytes: inf.len(),
-                measured_bits: meas.as_ptr(),
-                measured_bytes: meas.len(),
-                body_headings: std::ptr::null(),
-                body_headings_count: 0,
-                no_go_boxes: std::ptr::null(),
-                no_go_count: 0,
-                predictions: std::ptr::null(),
-                prediction_count: 0,
-            };
-            (ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()), inf, meas)
+            let mut cfg = tg.cfg([-0.20, 0.0, 0.025 + h]);
+            cfg.allow_boundary_departure = 1;
+            cfg.cylinder_offset = 0.19;
+            cfg.cylinder_radius = 0.25;
+            cfg.clearance_below = 0.10;
+            cfg.clearance_above = 0.24;
+            cfg.prediction_horizon_s = 1.0;
+            (ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()), tg)
         };
-        let make_input = |pos: [f64; 3]| LtNavFinalEvalInput {
-            params: LtNavFinalSafetyParams {
-                active_max_speed_mps: 0.8,
-                teleop_cmd_max_age_s: 0.20,
-                tick_hz: 20.0,
-                smoother_x_decel: 1.5,
-                smoother_y_decel: 1.5,
-                is_scan_backend: 1,
-                check_obstacle: 1,
-                teleop_local_planner: 1,
-                ..LtNavFinalSafetyParams::default()
-            },
-            base_safety: LtNavCmdSafetyConfig {
-                max_speed_mps: 0.8,
-                max_yaw_rate: 1.0,
-                min_motion_speed_mps: 0.03,
-                max_vx_mps: 0.8,
-                max_vy_mps: 0.4,
-            },
-            command: LtNavTwist {
-                vx: 0.6,
-                vy: 0.0,
-                wz: 0.0,
-            },
-            pose_pos: pos,
-            pose_yaw: 0.0,
-            yaw_decel: 2.0,
-            has_pose: 1,
-            ..LtNavFinalEvalInput::default()
-        };
+        let make_input = |pos: [f64; 3]| base_eval(pos, LtNavTwist { vx: 0.6, vy: 0.0, wz: 0.0 });
 
         // Positive: flat approach to discrete 0.16 / 0.28 staircase passes at full command.
-        let (grid, inf, meas) = build_world(true);
-        let view = grid.view(ScanBitmaps {
-            inflated: &inf,
-            measured: &meas,
-        });
-        let inp = make_input([-0.20, 0.0, 0.025 + h]);
-        let pass = evaluate_final_safety_with_grid_pitched(&inp, Some(&view), 0.0, h);
+        let (grid, tg) = build_world(true);
+        let pass = evaluate_final_safety_with_grid_pitched(
+            &make_input([-0.20, 0.0, 0.025 + h]),
+            Some(&grid.view(tg.bits())),
+            0.0,
+            h,
+        );
         assert_eq!(pass.stopped, 0);
         assert!((pass.cmd.vx - 0.6).abs() < 1e-9);
 
         // Negative 1: vertical wall on flat floor must brake/stop.
-        let (grid, mut inf, mut meas) = build_world(false);
+        let (grid, mut tg) = build_world(false);
         for iy in 8..32 {
             let y = oy + (iy as f64 + 0.5) * res;
             for iz in 0..28 {
-                stamp_pt(&mut inf, &mut meas, 0.25, y, iz as f64 * res + 0.025);
+                tg.stamp_pt(0.25, y, iz as f64 * res + 0.025, 0.25, 0.24, 0.10);
             }
         }
-        let view = grid.view(ScanBitmaps {
-            inflated: &inf,
-            measured: &meas,
-        });
         let wall_stop = evaluate_final_safety_with_grid_pitched(
             &make_input([-0.15, 0.0, 0.025 + h]),
-            Some(&view),
+            Some(&grid.view(tg.bits())),
             0.0,
             h,
         );
-        assert!(
-            wall_stop.stopped != 0,
-            "vertical wall must stop: {wall_stop:?}"
-        );
+        assert!(wall_stop.stopped != 0, "vertical wall must stop: {wall_stop:?}");
 
         // Negative 2: 0.28 m solid curb/box on flat floor must stop.
-        let (grid, mut inf, mut meas) = build_world(false);
+        let (grid, mut tg) = build_world(false);
         for ix in 25..34 {
             let x = ox + (ix as f64 + 0.5) * res;
             for iy in 8..32 {
                 let y = oy + (iy as f64 + 0.5) * res;
                 for iz in 0..=6 {
-                    stamp_pt(&mut inf, &mut meas, x, y, iz as f64 * res + 0.025);
+                    tg.stamp_pt(x, y, iz as f64 * res + 0.025, 0.25, 0.24, 0.10);
                 }
             }
         }
-        let view = grid.view(ScanBitmaps {
-            inflated: &inf,
-            measured: &meas,
-        });
         let box_stop = evaluate_final_safety_with_grid_pitched(
             &make_input([-0.15, 0.0, 0.025 + h]),
-            Some(&view),
+            Some(&grid.view(tg.bits())),
             0.0,
             h,
         );
-        assert!(
-            box_stop.stopped != 0,
-            "0.28 m curb/box must stop: {box_stop:?}"
-        );
+        assert!(box_stop.stopped != 0, "0.28 m curb/box must stop: {box_stop:?}");
 
         // Negative 3: obstacle on Step 2 tread must stop.
-        let (grid, mut inf, mut meas) = build_world(true);
+        let (grid, mut tg) = build_world(true);
         for ix in 26..31 {
             let x = ox + (ix as f64 + 0.5) * res;
             for iy in 12..28 {
                 let y = oy + (iy as f64 + 0.5) * res;
                 for iz in 0..8 {
-                    stamp_pt(
-                        &mut inf,
-                        &mut meas,
-                        x,
-                        y,
-                        0.025 + 2.0 * 0.16 + iz as f64 * res,
-                    );
+                    tg.stamp_pt(x, y, 0.025 + 2.0 * 0.16 + iz as f64 * res, 0.25, 0.24, 0.10);
                 }
             }
         }
-        let view = grid.view(ScanBitmaps {
-            inflated: &inf,
-            measured: &meas,
-        });
         let stair_obs = evaluate_final_safety_with_grid_pitched(
             &make_input([0.05, 0.0, 0.025 + 0.16 + h]),
-            Some(&view),
+            Some(&grid.view(tg.bits())),
             0.50,
             h,
         );
-        assert!(
-            stair_obs.stopped != 0,
-            "stair-tread obstacle must stop: {stair_obs:?}"
-        );
+        assert!(stair_obs.stopped != 0, "stair-tread obstacle must stop: {stair_obs:?}");
 
         // Negative 4: +0.45 m low overhang above stairs must stop.
-        let (grid, mut inf, mut meas) = build_world(true);
+        let (grid, mut tg) = build_world(true);
         for ix in 25..38 {
             let x = ox + (ix as f64 + 0.5) * res;
             let k = (x / 0.28).floor().max(0.0) + 1.0;
             let z_over = 0.025 + k * 0.16 + 0.45;
             for iy in 8..32 {
                 let y = oy + (iy as f64 + 0.5) * res;
-                stamp_pt(&mut inf, &mut meas, x, y, z_over);
-                stamp_pt(&mut inf, &mut meas, x, y, z_over + 0.05);
+                tg.stamp_pt(x, y, z_over, 0.25, 0.24, 0.10);
+                tg.stamp_pt(x, y, z_over + 0.05, 0.25, 0.24, 0.10);
             }
         }
-        let view = grid.view(ScanBitmaps {
-            inflated: &inf,
-            measured: &meas,
-        });
         let over_stop = evaluate_final_safety_with_grid_pitched(
             &make_input([0.05, 0.0, 0.025 + 0.16 + h]),
-            Some(&view),
+            Some(&grid.view(tg.bits())),
             0.50,
             h,
         );
-        assert!(
-            over_stop.stopped != 0,
-            "+0.45 m low overhang must stop: {over_stop:?}"
-        );
+        assert!(over_stop.stopped != 0, "+0.45 m low overhang must stop: {over_stop:?}");
     }
 
     // Verified lateral dodge passes final safety when only dynamic prediction blocks straight-line momentum.
     #[test]
     fn dodge_passes_dynamic_brake() {
-        use lingtu_nav_geom::scan_grid::{
-            LtScanGridConfig, LtScanPrediction, ScanBitmaps, ScanGrid,
-        };
-
-        let cfg = LtScanGridConfig {
-            valid: 1,
-            check_obstacle: 1,
-            collision_valid: 1,
-            allow_boundary_departure: 1,
-            configured_resolution: 0.05,
-            cylinder_offset: 0.15,
-            cylinder_radius: 0.25,
-            clearance_below: 0.20,
-            clearance_above: 0.60,
-            heading_align_threshold_rad: 1.0,
-            max_departure_yaw_rate_rad_s: 0.8,
-            heading_sweep_padding: 0.0,
-            robot_yaw: 0.0,
-            robot_pos: [0.0, 0.0, 0.45],
-            prediction_age_s: 0.0,
-            prediction_horizon_s: 1.0,
-            size_x: 60,
-            size_y: 60,
-            size_z: 24,
-            resolution: 0.05,
-            aabb_min: [-1.5, -1.5, 0.0],
-            aabb_max: [1.5, 1.5, 1.2],
-            grid_from_planning_translation: [0.0; 3],
-            grid_from_planning_yaw: 0.0,
-            grid_from_planning_cos: 1.0,
-            grid_from_planning_sin: 0.0,
-            inflated_bits: std::ptr::null(),
-            inflated_bytes: 0,
-            measured_bits: std::ptr::null(),
-            measured_bytes: 0,
-            body_headings: std::ptr::null(),
-            body_headings_count: 0,
-            no_go_boxes: std::ptr::null(),
-            no_go_count: 0,
-            predictions: std::ptr::null(),
-            prediction_count: 0,
-        };
+        let tg = TestGrid::new(60, 60, 24, 0.05, [-1.5, -1.5, 0.0]);
+        let mut cfg = tg.cfg([0.0, 0.0, 0.45]);
+        cfg.allow_boundary_departure = 1;
+        cfg.cylinder_offset = 0.15;
+        cfg.cylinder_radius = 0.25;
+        cfg.clearance_below = 0.20;
+        cfg.clearance_above = 0.60;
+        cfg.heading_align_threshold_rad = 1.0;
+        cfg.max_departure_yaw_rate_rad_s = 0.8;
+        cfg.prediction_horizon_s = 1.0;
         let pred = LtScanPrediction {
             start_x: 1.05,
             start_y: -0.15,
@@ -2470,286 +1900,81 @@ mod tests {
             max_z: 1.2,
         };
         let grid = ScanGrid::from_parts(&cfg, Vec::new(), vec![pred]);
-        let bytes = (60usize * 60 * 24).div_ceil(8);
-        let inf = vec![0u8; bytes];
-        let meas = vec![0u8; bytes];
-        let view = grid.view(ScanBitmaps {
-            inflated: &inf,
-            measured: &meas,
-        });
+        let view = grid.view(tg.bits());
 
-        let mut base = LtNavFinalEvalInput {
-            params: LtNavFinalSafetyParams {
-                active_max_speed_mps: 1.0,
-                teleop_cmd_max_age_s: 0.20,
-                tick_hz: 20.0,
-                smoother_x_decel: 1.8,
-                smoother_y_decel: 1.8,
-                is_scan_backend: 1,
-                check_obstacle: 1,
-                teleop_local_planner: 1,
-                ..LtNavFinalSafetyParams::default()
-            },
-            base_safety: LtNavCmdSafetyConfig {
-                max_speed_mps: 1.0,
-                max_yaw_rate: 1.2,
-                min_motion_speed_mps: 0.05,
-                max_vx_mps: 1.0,
-                max_vy_mps: 0.6,
-            },
-            measured: LtNavTwist {
-                vx: 0.70,
-                vy: 0.0,
-                wz: 0.0,
-            },
-            pose_pos: [0.0, 0.0, 0.45],
-            pose_yaw: 0.0,
-            yaw_decel: 3.0,
-            has_pose: 1,
-            measured_velocity_valid: 1,
-            ..LtNavFinalEvalInput::default()
+        let mut base = base_eval([0.0, 0.0, 0.45], LtNavTwist::default());
+        base.params.active_max_speed_mps = 1.0;
+        base.params.smoother_x_decel = 1.8;
+        base.params.smoother_y_decel = 1.8;
+        base.base_safety = LtNavCmdSafetyConfig {
+            max_speed_mps: 1.0,
+            max_yaw_rate: 1.2,
+            min_motion_speed_mps: 0.05,
+            max_vx_mps: 1.0,
+            max_vy_mps: 0.6,
         };
+        base.measured = LtNavTwist { vx: 0.70, vy: 0.0, wz: 0.0 };
+        base.yaw_decel = 3.0;
+        base.measured_velocity_valid = 1;
 
         // Straight-ahead command into prediction must still stop.
-        base.command = LtNavTwist {
-            vx: 0.50,
-            vy: 0.0,
-            wz: 0.0,
-        };
+        base.command = LtNavTwist { vx: 0.50, vy: 0.0, wz: 0.0 };
         let straight = evaluate_final_safety_with_grid_pitched(&base, Some(&view), 0.0, 0.0);
-        assert_eq!(
-            straight.stopped, 1,
-            "straight command into prediction must brake"
-        );
+        assert_eq!(straight.stopped, 1, "straight command into prediction must brake");
 
         // Verified lateral dodge clear of the prediction must be allowed through.
-        base.command = LtNavTwist {
-            vx: 0.0,
-            vy: 0.50,
-            wz: 0.0,
-        };
+        base.command = LtNavTwist { vx: 0.0, vy: 0.50, wz: 0.0 };
         let dodge = evaluate_final_safety_with_grid_pitched(&base, Some(&view), 0.0, 0.0);
-        assert_eq!(
-            dodge.stopped, 0,
-            "clear lateral dodge must not freeze on stale momentum: {dodge:?}"
-        );
+        assert_eq!(dodge.stopped, 0, "clear lateral dodge must not freeze on stale momentum: {dodge:?}");
     }
 
     // Thunder V4 + 0.28 m box and Go2 + 0.15 m step under 0.675 m overhead beam must both stop cleanly.
     #[test]
     fn final_safety_tv4_box_and_beam() {
-        use lingtu_nav_geom::scan_grid::{LtScanGridConfig, ScanBitmaps, ScanGrid};
-
-        let (sx, sy, sz, res) = (100usize, 40usize, 40usize, 0.05);
-        let (ox, oy) = (-1.0_f64, -1.0_f64);
-        let bytes = (sx * sy * sz).div_ceil(8);
-        let set_bit = |buf: &mut [u8], ix: usize, iy: usize, iz: usize| {
-            let lin = (iz * sy + iy) * sx + ix;
-            buf[lin >> 3] |= 1u8 << (lin & 7);
+        let mk_grid = |tg: &TestGrid, cyl: (f64, f64), cb: f64, ca: f64, pos: [f64; 3]| {
+            let mut cfg = tg.cfg(pos);
+            cfg.allow_boundary_departure = 1;
+            cfg.cylinder_offset = cyl.0;
+            cfg.cylinder_radius = cyl.1;
+            cfg.clearance_below = cb;
+            cfg.clearance_above = ca;
+            cfg.prediction_horizon_s = 1.0;
+            ScanGrid::from_parts(&cfg, Vec::new(), Vec::new())
         };
-        let stamp_box = |inf: &mut [u8],
-                         meas: &mut [u8],
-                         r_m: f64,
-                         dz_dn_m: f64,
-                         dz_up_m: f64,
-                         xr: (f64, f64),
-                         yr: (f64, f64),
-                         zr: (f64, f64)| {
-            let ix0 = ((xr.0 - ox) / res).floor().max(0.0) as isize;
-            let ix1 = ((xr.1 - ox) / res).floor().min(sx as f64 - 1.0) as isize;
-            let iy0 = ((yr.0 - oy) / res).floor().max(0.0) as isize;
-            let iy1 = ((yr.1 - oy) / res).floor().min(sy as f64 - 1.0) as isize;
-            let iz0 = (zr.0 / res).floor().max(0.0) as isize;
-            let iz1 = (zr.1 / res).floor().min(sz as f64 - 1.0) as isize;
-            let r_cells = (r_m / res).ceil() as isize;
-            let dz_dn = (dz_dn_m / res).ceil() as isize;
-            let dz_up = (dz_up_m / res).ceil() as isize;
-            for ix in ix0..=ix1 {
-                for iy in iy0..=iy1 {
-                    for iz in iz0..=iz1 {
-                        set_bit(meas, ix as usize, iy as usize, iz as usize);
-                        for dx in -r_cells..=r_cells {
-                            for dy in -r_cells..=r_cells {
-                                if (dx as f64 * res).hypot(dy as f64 * res) > r_m + 1e-6 {
-                                    continue;
-                                }
-                                let (nx, ny) = (ix + dx, iy + dy);
-                                if nx < 0 || nx >= sx as isize || ny < 0 || ny >= sy as isize {
-                                    continue;
-                                }
-                                for dz in -dz_dn..=dz_up {
-                                    let nz = iz + dz;
-                                    if nz >= 0 && nz < sz as isize {
-                                        set_bit(inf, nx as usize, ny as usize, nz as usize);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        let mk_grid =
-            |cyl_off: f64, cyl_rad: f64, cb: f64, ca: f64, pos: [f64; 3], inf: &[u8], meas: &[u8]| {
-                let cfg = LtScanGridConfig {
-                    valid: 1,
-                    check_obstacle: 1,
-                    collision_valid: 1,
-                    allow_boundary_departure: 1,
-                    configured_resolution: res,
-                    cylinder_offset: cyl_off,
-                    cylinder_radius: cyl_rad,
-                    clearance_below: cb,
-                    clearance_above: ca,
-                    heading_align_threshold_rad: 0.8,
-                    max_departure_yaw_rate_rad_s: 1.0,
-                    heading_sweep_padding: 0.0,
-                    robot_yaw: 0.0,
-                    robot_pos: pos,
-                    prediction_age_s: 0.0,
-                    prediction_horizon_s: 1.0,
-                    size_x: sx as i32,
-                    size_y: sy as i32,
-                    size_z: sz as i32,
-                    resolution: res,
-                    aabb_min: [ox, oy, 0.0],
-                    aabb_max: [
-                        ox + sx as f64 * res,
-                        oy + sy as f64 * res,
-                        sz as f64 * res,
-                    ],
-                    grid_from_planning_translation: [0.0; 3],
-                    grid_from_planning_yaw: 0.0,
-                    grid_from_planning_cos: 1.0,
-                    grid_from_planning_sin: 0.0,
-                    inflated_bits: inf.as_ptr(),
-                    inflated_bytes: inf.len(),
-                    measured_bits: meas.as_ptr(),
-                    measured_bytes: meas.len(),
-                    body_headings: std::ptr::null(),
-                    body_headings_count: 0,
-                    no_go_boxes: std::ptr::null(),
-                    no_go_count: 0,
-                    predictions: std::ptr::null(),
-                    prediction_count: 0,
-                };
-                ScanGrid::from_parts(&cfg, Vec::new(), Vec::new())
-            };
-        let mk_eval = |pos: [f64; 3]| LtNavFinalEvalInput {
-            params: LtNavFinalSafetyParams {
-                active_max_speed_mps: 0.8,
-                teleop_cmd_max_age_s: 0.20,
-                tick_hz: 20.0,
-                smoother_x_decel: 1.5,
-                smoother_y_decel: 1.5,
-                is_scan_backend: 1,
-                check_obstacle: 1,
-                teleop_local_planner: 1,
-                ..LtNavFinalSafetyParams::default()
-            },
-            base_safety: LtNavCmdSafetyConfig {
-                max_speed_mps: 0.8,
-                max_yaw_rate: 1.0,
-                min_motion_speed_mps: 0.03,
-                max_vx_mps: 0.8,
-                max_vy_mps: 0.4,
-            },
-            command: LtNavTwist {
-                vx: 0.6,
-                vy: 0.0,
-                wz: 0.0,
-            },
-            pose_pos: pos,
-            pose_yaw: 0.0,
-            yaw_decel: 2.0,
-            has_pose: 1,
-            ..LtNavFinalEvalInput::default()
-        };
+        let mk_eval = |pos: [f64; 3]| base_eval(pos, LtNavTwist { vx: 0.6, vy: 0.0, wz: 0.0 });
 
         // (a) Thunder V4 (h=0.39, clearance_below=0.05) approaching 0.28 m solid box -> STOP.
-        let mut inf_tv4 = vec![0u8; bytes];
-        let mut meas_tv4 = vec![0u8; bytes];
-        stamp_box(
-            &mut inf_tv4,
-            &mut meas_tv4,
-            0.31,
-            0.35,
-            0.05,
-            (-1.0, 3.9),
-            (-0.8, 0.8),
-            (0.025, 0.025),
-        );
-        stamp_box(
-            &mut inf_tv4,
-            &mut meas_tv4,
-            0.31,
-            0.35,
-            0.05,
-            (0.30, 0.70),
-            (-0.6, 0.6),
-            (0.025, 0.305),
-        );
+        let mut tv4 = TestGrid::new(100, 40, 40, 0.05, [-1.0, -1.0, 0.0]);
+        let tv4_inf = Some((0.31, 7, 1));
+        tv4.stamp_box((-1.0, 3.9), (-0.8, 0.8), (0.025, 0.025), tv4_inf);
+        tv4.stamp_box((0.30, 0.70), (-0.6, 0.6), (0.025, 0.305), tv4_inf);
         let tv4_pos = [-0.15, 0.0, 0.025 + 0.39];
-        let tv4_grid = mk_grid(0.17, 0.31, 0.05, 0.35, tv4_pos, &inf_tv4, &meas_tv4);
-        let tv4_view = tv4_grid.view(ScanBitmaps {
-            inflated: &inf_tv4,
-            measured: &meas_tv4,
-        });
-        let tv4_dec =
-            evaluate_final_safety_with_grid_pitched(&mk_eval(tv4_pos), Some(&tv4_view), 0.0, 0.39);
-        assert!(
-            tv4_dec.stopped != 0,
-            "Thunder V4 final safety must stop before 0.28 m box: {tv4_dec:?}"
+        let tv4_grid = mk_grid(&tv4, (0.17, 0.31), 0.05, 0.35, tv4_pos);
+        let tv4_dec = evaluate_final_safety_with_grid_pitched(
+            &mk_eval(tv4_pos),
+            Some(&tv4_grid.view(tv4.bits())),
+            0.0,
+            0.39,
         );
+        assert!(tv4_dec.stopped != 0, "Thunder V4 final safety must stop before 0.28 m box: {tv4_dec:?}");
 
         // (b) Go2 (h=0.35, floor 0.025 m) approaching 0.15 m step (0.175 m) under 0.675 m beam -> brake/STOP.
-        let mut inf_go2 = vec![0u8; bytes];
-        let mut meas_go2 = vec![0u8; bytes];
-        stamp_box(
-            &mut inf_go2,
-            &mut meas_go2,
-            0.25,
-            0.24,
-            0.10,
-            (-1.0, -0.01),
-            (-0.8, 0.8),
-            (0.025, 0.025),
-        );
-        stamp_box(
-            &mut inf_go2,
-            &mut meas_go2,
-            0.25,
-            0.24,
-            0.10,
-            (0.0, 2.0),
-            (-0.8, 0.8),
-            (0.025, 0.175),
-        );
-        stamp_box(
-            &mut inf_go2,
-            &mut meas_go2,
-            0.25,
-            0.24,
-            0.10,
-            (0.05, 0.65),
-            (-0.8, 0.8),
-            (0.675, 0.725),
-        );
+        let mut go2 = TestGrid::new(100, 40, 40, 0.05, [-1.0, -1.0, 0.0]);
+        let go2_inf = Some((0.25, 5, 2));
+        go2.stamp_box((-1.0, -0.01), (-0.8, 0.8), (0.025, 0.025), go2_inf);
+        go2.stamp_box((0.0, 2.0), (-0.8, 0.8), (0.025, 0.175), go2_inf);
+        go2.stamp_box((0.05, 0.65), (-0.8, 0.8), (0.675, 0.725), go2_inf);
         let go2_pos = [-0.20, 0.0, 0.025 + 0.35];
-        let go2_grid = mk_grid(0.19, 0.25, 0.10, 0.24, go2_pos, &inf_go2, &meas_go2);
-        let go2_view = go2_grid.view(ScanBitmaps {
-            inflated: &inf_go2,
-            measured: &meas_go2,
-        });
+        let go2_grid = mk_grid(&go2, (0.19, 0.25), 0.10, 0.24, go2_pos);
+        let go2_view = go2_grid.view(go2.bits());
         let go2_brake =
             evaluate_final_safety_with_grid_pitched(&mk_eval(go2_pos), Some(&go2_view), 0.0, 0.35);
         assert!(
             go2_brake.stopped != 0 || (go2_brake.slowed != 0 && go2_brake.cmd.vx < 0.10),
             "Go2 final safety must brake sharply before 0.15 m step + 0.675 m beam: {go2_brake:?}"
         );
-        let go2_step_pos = [-0.15, 0.0, 0.025 + 0.35];
         let go2_stop = evaluate_final_safety_with_grid_pitched(
-            &mk_eval(go2_step_pos),
+            &mk_eval([-0.15, 0.0, 0.025 + 0.35]),
             Some(&go2_view),
             0.0,
             0.35,
@@ -2760,163 +1985,41 @@ mod tests {
         );
     }
 
+    fn make_rear_escape_grid(
+        pos: [f64; 3],
+        floor_strips: &[(f64, f64)],
+    ) -> (ScanGrid, TestGrid) {
+        let mut tg = TestGrid::new(80, 60, 30, 0.05, [-2.0, -1.5, 0.0]);
+        for &xr in floor_strips {
+            tg.stamp_box(xr, (-0.6, 0.6), (0.0, 0.04), None);
+        }
+        tg.stamp_box((0.425, 0.625), (-0.6, 0.6), (0.0, 0.80), Some((0.25, 4, 2)));
+        let mut cfg = tg.cfg(pos);
+        cfg.allow_boundary_departure = 1;
+        cfg.cylinder_offset = 0.19;
+        cfg.cylinder_radius = 0.25;
+        cfg.clearance_below = 0.10;
+        cfg.clearance_above = 0.24;
+        cfg.prediction_horizon_s = 1.0;
+        (ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()), tg)
+    }
+
     // Allows backing out when `projected_end` lands in a single rear LiDAR ring gap (mid-point
     // supported), while still blocking an unoccluded open drop-off behind the robot.
     #[test]
     fn margin_escape_allows_rear_ring_gap() {
-        use lingtu_nav_geom::scan_grid::{LtScanGridConfig, ScanBitmaps, ScanGrid};
-
-        let res = 0.05;
-        let (sx, sy, sz) = (80usize, 60usize, 30usize);
-        let (ox, oy, oz) = (-2.0, -1.5, 0.0);
-        let bytes = (sx * sy * sz).div_ceil(8);
-        let set_bit = |buf: &mut [u8], ix: usize, iy: usize, iz: usize| {
-            let lin = iz * sx * sy + iy * sx + ix;
-            buf[lin >> 3] |= 1u8 << (lin & 7);
-        };
-        let stamp = |inf: &mut [u8],
-                     meas: &mut [u8],
-                     xr: (f64, f64),
-                     yr: (f64, f64),
-                     zr: (f64, f64),
-                     inflate: bool| {
-            let ix0 = ((xr.0 - ox) / res).floor().max(0.0) as isize;
-            let ix1 = ((xr.1 - ox) / res).floor().min(sx as f64 - 1.0) as isize;
-            let iy0 = ((yr.0 - oy) / res).floor().max(0.0) as isize;
-            let iy1 = ((yr.1 - oy) / res).floor().min(sy as f64 - 1.0) as isize;
-            let iz0 = ((zr.0 - oz) / res).floor().max(0.0) as isize;
-            let iz1 = ((zr.1 - oz) / res).floor().min(sz as f64 - 1.0) as isize;
-            for ix in ix0..=ix1 {
-                for iy in iy0..=iy1 {
-                    for iz in iz0..=iz1 {
-                        set_bit(meas, ix as usize, iy as usize, iz as usize);
-                        if inflate {
-                            for dx in -5isize..=5 {
-                                for dy in -5isize..=5 {
-                                    if (dx as f64 * res).hypot(dy as f64 * res) > 0.25 + 1e-6 {
-                                        continue;
-                                    }
-                                    let (nx, ny) = (ix + dx, iy + dy);
-                                    if nx >= 0 && nx < sx as isize && ny >= 0 && ny < sy as isize {
-                                        for dz in -4isize..=2 {
-                                            let nz = iz + dz;
-                                            if nz >= 0 && nz < sz as isize {
-                                                set_bit(inf, nx as usize, ny as usize, nz as usize);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        let make_grid = |pos: [f64; 3], inf: &[u8], meas: &[u8]| {
-            let cfg = LtScanGridConfig {
-                valid: 1,
-                check_obstacle: 1,
-                collision_valid: 1,
-                allow_boundary_departure: 1,
-                configured_resolution: res,
-                cylinder_offset: 0.19,
-                cylinder_radius: 0.25,
-                clearance_below: 0.10,
-                clearance_above: 0.24,
-                heading_align_threshold_rad: 0.8,
-                max_departure_yaw_rate_rad_s: 1.0,
-                heading_sweep_padding: 0.0,
-                robot_yaw: 0.0,
-                robot_pos: pos,
-                prediction_age_s: 0.0,
-                prediction_horizon_s: 1.0,
-                size_x: sx as i32,
-                size_y: sy as i32,
-                size_z: sz as i32,
-                resolution: res,
-                aabb_min: [ox, oy, oz],
-                aabb_max: [
-                    ox + sx as f64 * res,
-                    oy + sy as f64 * res,
-                    oz + sz as f64 * res,
-                ],
-                grid_from_planning_translation: [0.0; 3],
-                grid_from_planning_yaw: 0.0,
-                grid_from_planning_cos: 1.0,
-                grid_from_planning_sin: 0.0,
-                inflated_bits: inf.as_ptr(),
-                inflated_bytes: inf.len(),
-                measured_bits: meas.as_ptr(),
-                measured_bytes: meas.len(),
-                body_headings: std::ptr::null(),
-                body_headings_count: 0,
-                no_go_boxes: std::ptr::null(),
-                no_go_count: 0,
-                predictions: std::ptr::null(),
-                prediction_count: 0,
-            };
-            ScanGrid::from_parts(&cfg, Vec::new(), Vec::new())
-        };
-
         let pos = [0.0, 0.0, 0.35];
-        let input = LtNavFinalEvalInput {
-            params: LtNavFinalSafetyParams {
-                active_max_speed_mps: 0.8,
-                teleop_cmd_max_age_s: 0.50,
-                tick_hz: 20.0,
-                smoother_x_decel: 0.50,
-                smoother_y_decel: 0.50,
-                is_scan_backend: 1,
-                check_obstacle: 1,
-                teleop_local_planner: 1,
-                ..LtNavFinalSafetyParams::default()
-            },
-            base_safety: LtNavCmdSafetyConfig {
-                max_speed_mps: 0.8,
-                max_yaw_rate: 1.0,
-                min_motion_speed_mps: 0.03,
-                max_vx_mps: 0.8,
-                max_vy_mps: 0.4,
-            },
-            command: LtNavTwist {
-                vx: -0.35,
-                vy: 0.0,
-                wz: 0.0,
-            },
-            pose_pos: pos,
-            pose_yaw: 0.0,
-            yaw_decel: 2.0,
-            recovery_translation_speed_mps: 0.35,
-            has_pose: 1,
-            recovery_escaping: 1,
-            ..LtNavFinalEvalInput::default()
-        };
+        let mut input = base_eval(pos, LtNavTwist { vx: -0.35, vy: 0.0, wz: 0.0 });
+        input.params.teleop_cmd_max_age_s = 0.50;
+        input.params.smoother_x_decel = 0.50;
+        input.params.smoother_y_decel = 0.50;
+        input.recovery_translation_speed_mps = 0.35;
+        input.recovery_escaping = 1;
 
         // Case 1: Front cylinder touches outermost inflated wall voxel; projected_end (-0.42)
         // falls in a rear ring gap while mid_pos (-0.21) is supported.
-        let mut inf_gap = vec![0u8; bytes];
-        let mut meas_gap = vec![0u8; bytes];
-        stamp(
-            &mut inf_gap,
-            &mut meas_gap,
-            (-0.20, 0.35),
-            (-0.6, 0.6),
-            (0.0, 0.04),
-            false,
-        );
-        stamp(
-            &mut inf_gap,
-            &mut meas_gap,
-            (0.425, 0.625),
-            (-0.6, 0.6),
-            (0.0, 0.80),
-            true,
-        );
-        let g_gap = make_grid(pos, &inf_gap, &meas_gap);
-        let v_gap = g_gap.view(ScanBitmaps {
-            inflated: &inf_gap,
-            measured: &meas_gap,
-        });
+        let (g_gap, tg_gap) = make_rear_escape_grid(pos, &[(-0.20, 0.35)]);
+        let v_gap = g_gap.view(tg_gap.bits());
         assert!(v_gap.has_ground_support([-0.21, 0.0, 0.35], 0.35));
         assert!(!v_gap.has_ground_support([-0.42, 0.0, 0.35], 0.35));
         let dec_gap = evaluate_final_safety_with_grid_pitched(&input, Some(&v_gap), 0.0, 0.35);
@@ -2924,35 +2027,11 @@ mod tests {
             dec_gap.stopped, 0,
             "rear ring gap with supported mid-point must allow margin escape: {dec_gap:?}"
         );
-        assert!(
-            dec_gap.cmd.vx < -0.10,
-            "expected backward escape cmd: {dec_gap:?}"
-        );
+        assert!(dec_gap.cmd.vx < -0.10, "expected backward escape cmd: {dec_gap:?}");
 
         // Case 2: Open drop-off directly behind robot (no floor for x < -0.02) -> must remain stopped.
-        let mut inf_drop = vec![0u8; bytes];
-        let mut meas_drop = vec![0u8; bytes];
-        stamp(
-            &mut inf_drop,
-            &mut meas_drop,
-            (-0.02, 0.35),
-            (-0.6, 0.6),
-            (0.0, 0.04),
-            false,
-        );
-        stamp(
-            &mut inf_drop,
-            &mut meas_drop,
-            (0.425, 0.625),
-            (-0.6, 0.6),
-            (0.0, 0.80),
-            true,
-        );
-        let g_drop = make_grid(pos, &inf_drop, &meas_drop);
-        let v_drop = g_drop.view(ScanBitmaps {
-            inflated: &inf_drop,
-            measured: &meas_drop,
-        });
+        let (g_drop, tg_drop) = make_rear_escape_grid(pos, &[(-0.02, 0.35)]);
+        let v_drop = g_drop.view(tg_drop.bits());
         assert!(!v_drop.has_ground_support([-0.21, 0.0, 0.35], 0.35));
         let dec_drop = evaluate_final_safety_with_grid_pitched(&input, Some(&v_drop), 0.0, 0.35);
         assert_ne!(
@@ -2965,197 +2044,27 @@ mod tests {
     // shadow backed by floor while still blocking an unobserved open rear cliff.
     #[test]
     fn margin_escape_short_shadow() {
-        use lingtu_nav_geom::scan_grid::{LtScanGridConfig, ScanBitmaps, ScanGrid};
-
-        let res = 0.05;
-        let (sx, sy, sz) = (80usize, 60usize, 30usize);
-        let (ox, oy, oz) = (-2.0, -1.5, 0.0);
-        let bytes = (sx * sy * sz).div_ceil(8);
-        let set_bit = |buf: &mut [u8], ix: usize, iy: usize, iz: usize| {
-            let lin = iz * sx * sy + iy * sx + ix;
-            buf[lin >> 3] |= 1u8 << (lin & 7);
-        };
-        let stamp = |inf: &mut [u8],
-                     meas: &mut [u8],
-                     xr: (f64, f64),
-                     yr: (f64, f64),
-                     zr: (f64, f64),
-                     inflate: bool| {
-            let ix0 = ((xr.0 - ox) / res).floor().max(0.0) as isize;
-            let ix1 = ((xr.1 - ox) / res).floor().min(sx as f64 - 1.0) as isize;
-            let iy0 = ((yr.0 - oy) / res).floor().max(0.0) as isize;
-            let iy1 = ((yr.1 - oy) / res).floor().min(sy as f64 - 1.0) as isize;
-            let iz0 = ((zr.0 - oz) / res).floor().max(0.0) as isize;
-            let iz1 = ((zr.1 - oz) / res).floor().min(sz as f64 - 1.0) as isize;
-            for ix in ix0..=ix1 {
-                for iy in iy0..=iy1 {
-                    for iz in iz0..=iz1 {
-                        set_bit(meas, ix as usize, iy as usize, iz as usize);
-                        if inflate {
-                            for dx in -5isize..=5 {
-                                for dy in -5isize..=5 {
-                                    if (dx as f64 * res).hypot(dy as f64 * res) > 0.25 + 1e-6 {
-                                        continue;
-                                    }
-                                    let (nx, ny) = (ix + dx, iy + dy);
-                                    if nx >= 0 && nx < sx as isize && ny >= 0 && ny < sy as isize {
-                                        for dz in -4isize..=2 {
-                                            let nz = iz + dz;
-                                            if nz >= 0 && nz < sz as isize {
-                                                set_bit(inf, nx as usize, ny as usize, nz as usize);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        let make_grid = |pos: [f64; 3], inf: &[u8], meas: &[u8]| {
-            let cfg = LtScanGridConfig {
-                valid: 1,
-                check_obstacle: 1,
-                collision_valid: 1,
-                allow_boundary_departure: 1,
-                configured_resolution: res,
-                cylinder_offset: 0.19,
-                cylinder_radius: 0.25,
-                clearance_below: 0.10,
-                clearance_above: 0.24,
-                heading_align_threshold_rad: 0.8,
-                max_departure_yaw_rate_rad_s: 1.0,
-                heading_sweep_padding: 0.0,
-                robot_yaw: 0.0,
-                robot_pos: pos,
-                prediction_age_s: 0.0,
-                prediction_horizon_s: 1.0,
-                size_x: sx as i32,
-                size_y: sy as i32,
-                size_z: sz as i32,
-                resolution: res,
-                aabb_min: [ox, oy, oz],
-                aabb_max: [
-                    ox + sx as f64 * res,
-                    oy + sy as f64 * res,
-                    oz + sz as f64 * res,
-                ],
-                grid_from_planning_translation: [0.0; 3],
-                grid_from_planning_yaw: 0.0,
-                grid_from_planning_cos: 1.0,
-                grid_from_planning_sin: 0.0,
-                inflated_bits: inf.as_ptr(),
-                inflated_bytes: inf.len(),
-                measured_bits: meas.as_ptr(),
-                measured_bytes: meas.len(),
-                body_headings: std::ptr::null(),
-                body_headings_count: 0,
-                no_go_boxes: std::ptr::null(),
-                no_go_count: 0,
-                predictions: std::ptr::null(),
-                prediction_count: 0,
-            };
-            ScanGrid::from_parts(&cfg, Vec::new(), Vec::new())
-        };
         let pos = [0.0, 0.0, 0.35];
-        let input = LtNavFinalEvalInput {
-            params: LtNavFinalSafetyParams {
-                active_max_speed_mps: 0.8,
-                teleop_cmd_max_age_s: 0.35,
-                tick_hz: 50.0,
-                smoother_x_decel: 4.0,
-                smoother_y_decel: 4.0,
-                is_scan_backend: 1,
-                check_obstacle: 1,
-                teleop_local_planner: 1,
-                ..LtNavFinalSafetyParams::default()
-            },
-            base_safety: LtNavCmdSafetyConfig {
-                max_speed_mps: 0.8,
-                max_yaw_rate: 1.0,
-                min_motion_speed_mps: 0.03,
-                max_vx_mps: 0.8,
-                max_vy_mps: 0.4,
-            },
-            command: LtNavTwist {
-                vx: -0.35,
-                vy: 0.0,
-                wz: 0.0,
-            },
-            pose_pos: pos,
-            pose_yaw: 0.0,
-            yaw_decel: 4.0,
-            recovery_translation_speed_mps: 0.35,
-            has_pose: 1,
-            recovery_escaping: 1,
-            ..LtNavFinalEvalInput::default()
-        };
+        let mut input = base_eval(pos, LtNavTwist { vx: -0.35, vy: 0.0, wz: 0.0 });
+        input.params.teleop_cmd_max_age_s = 0.35;
+        input.params.tick_hz = 50.0;
+        input.params.smoother_x_decel = 4.0;
+        input.params.smoother_y_decel = 4.0;
+        input.yaw_decel = 4.0;
+        input.recovery_translation_speed_mps = 0.35;
+        input.recovery_escaping = 1;
 
         // Case 1: Mid-360 rear body shadow ([-0.38, -0.05] missing, floor present at [-0.90, -0.45]).
-        let mut inf_sh = vec![0u8; bytes];
-        let mut meas_sh = vec![0u8; bytes];
-        stamp(
-            &mut inf_sh,
-            &mut meas_sh,
-            (-0.04, 0.35),
-            (-0.6, 0.6),
-            (0.0, 0.04),
-            false,
-        );
-        stamp(
-            &mut inf_sh,
-            &mut meas_sh,
-            (-0.90, -0.45),
-            (-0.6, 0.6),
-            (0.0, 0.04),
-            false,
-        );
-        stamp(
-            &mut inf_sh,
-            &mut meas_sh,
-            (0.425, 0.625),
-            (-0.6, 0.6),
-            (0.0, 0.80),
-            true,
-        );
-        let g_sh = make_grid(pos, &inf_sh, &meas_sh);
-        let v_sh = g_sh.view(ScanBitmaps {
-            inflated: &inf_sh,
-            measured: &meas_sh,
-        });
-        let dec_sh = evaluate_final_safety_with_grid_pitched(&input, Some(&v_sh), 0.0, 0.35);
-        assert_eq!(
-            dec_sh.stopped, 0,
-            "short rear shadow with far floor must allow escape: {dec_sh:?}"
-        );
+        let (g_sh, tg_sh) = make_rear_escape_grid(pos, &[(-0.04, 0.35), (-0.90, -0.45)]);
+        let dec_sh =
+            evaluate_final_safety_with_grid_pitched(&input, Some(&g_sh.view(tg_sh.bits())), 0.0, 0.35);
+        assert_eq!(dec_sh.stopped, 0, "short rear shadow with far floor must allow escape: {dec_sh:?}");
         assert!(dec_sh.cmd.vx < -0.10);
 
         // Case 2: Open unobserved cliff behind robot (no floor anywhere in x < -0.02).
-        let mut inf_cl = vec![0u8; bytes];
-        let mut meas_cl = vec![0u8; bytes];
-        stamp(
-            &mut inf_cl,
-            &mut meas_cl,
-            (-0.02, 0.35),
-            (-0.6, 0.6),
-            (0.0, 0.04),
-            false,
-        );
-        stamp(
-            &mut inf_cl,
-            &mut meas_cl,
-            (0.425, 0.625),
-            (-0.6, 0.6),
-            (0.0, 0.80),
-            true,
-        );
-        let g_cl = make_grid(pos, &inf_cl, &meas_cl);
-        let v_cl = g_cl.view(ScanBitmaps {
-            inflated: &inf_cl,
-            measured: &meas_cl,
-        });
-        let dec_cl = evaluate_final_safety_with_grid_pitched(&input, Some(&v_cl), 0.0, 0.35);
+        let (g_cl, tg_cl) = make_rear_escape_grid(pos, &[(-0.02, 0.35)]);
+        let dec_cl =
+            evaluate_final_safety_with_grid_pitched(&input, Some(&g_cl.view(tg_cl.bits())), 0.0, 0.35);
         assert_ne!(
             dec_cl.stopped, 0,
             "open cliff at short proj_dist must stay blocked: {dec_cl:?}"
@@ -3165,105 +2074,141 @@ mod tests {
     // Blocked forward+yaw command on or approaching stairs stops cleanly instead of spinning in place.
     #[test]
     fn stair_block_stops_without_spin() {
-        use lingtu_nav_geom::scan_grid::{BodyProfile3d, LtScanGridConfig, ScanBitmaps, ScanGrid};
-
-        let (sx, sy, sz, res) = (80usize, 40usize, 40usize, 0.05_f64);
-        let bytes = (sx * sy * sz).div_ceil(8);
-        let inf = vec![0u8; bytes];
-        let meas = vec![0u8; bytes];
+        let res = 0.05_f64;
+        let (ox, oy, oz) = (-1.0_f64, -1.0_f64, -0.20_f64);
+        let tg = TestGrid::new(80, 40, 40, res, [ox, oy, oz]);
+        let bytes = tg.inf.len();
         let mut sup = vec![0u8; bytes];
         let mut obs = vec![0u8; bytes];
         let kf = vec![0u8; bytes];
-        let set_bit = |buf: &mut [u8], ix: usize, iy: usize, iz: usize| {
-            let lin = (iz * sy + iy) * sx + ix;
-            buf[lin >> 3] |= 1u8 << (lin & 7);
-        };
-        let (ox, oy, oz) = (-1.0_f64, -1.0_f64, -0.20_f64);
         let f0 = ((0.025 - oz) / res).floor() as usize;
         let s1 = ((0.225 - oz) / res).floor() as usize;
         let wx = ((0.50 - ox) / res).floor() as usize;
         for iy in 8..32 {
             for ix in 0..=26 {
-                set_bit(&mut sup, ix, iy, f0);
+                tg.set_buf(&mut sup, ix, iy, f0);
             }
             for ix in 27..60 {
-                set_bit(&mut sup, ix, iy, s1);
+                tg.set_buf(&mut sup, ix, iy, s1);
             }
             for iz in s1..(s1 + 14) {
-                set_bit(&mut obs, wx, iy, iz);
+                tg.set_buf(&mut obs, wx, iy, iz);
             }
         }
-        let cfg = LtScanGridConfig {
-            valid: 1,
-            check_obstacle: 1,
-            collision_valid: 1,
-            allow_boundary_departure: 0,
-            configured_resolution: res,
-            cylinder_offset: 0.17,
-            cylinder_radius: 0.31,
-            clearance_below: 0.05,
-            clearance_above: 0.35,
-            heading_align_threshold_rad: 0.8,
-            max_departure_yaw_rate_rad_s: 1.0,
-            heading_sweep_padding: 0.0,
-            robot_yaw: 0.0,
-            robot_pos: [-0.02, 0.0, 0.025 + 0.437],
-            prediction_age_s: 0.0,
-            prediction_horizon_s: 0.0,
-            size_x: sx as i32,
-            size_y: sy as i32,
-            size_z: sz as i32,
-            resolution: res,
-            aabb_min: [ox, oy, oz],
-            aabb_max: [ox + sx as f64 * res, oy + sy as f64 * res, oz + sz as f64 * res],
-            grid_from_planning_translation: [0.0; 3],
-            grid_from_planning_yaw: 0.0,
-            grid_from_planning_cos: 1.0,
-            grid_from_planning_sin: 0.0,
-            inflated_bits: inf.as_ptr(),
-            inflated_bytes: inf.len(),
-            measured_bits: meas.as_ptr(),
-            measured_bytes: meas.len(),
-            body_headings: std::ptr::null(),
-            body_headings_count: 0,
-            no_go_boxes: std::ptr::null(),
-            no_go_count: 0,
-            predictions: std::ptr::null(),
-            prediction_count: 0,
-        };
+        let pos = [-0.02, 0.0, 0.025 + 0.437];
+        let mut cfg = tg.cfg(pos);
+        cfg.clearance_below = 0.05;
         let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new())
             .with_body_profile(BodyProfile3d::default());
-        let view = grid
-            .view(ScanBitmaps { inflated: &inf, measured: &meas })
-            .with_surface_layers(&sup, &obs, &kf);
-        let inp = LtNavFinalEvalInput {
-            params: LtNavFinalSafetyParams {
-                active_max_speed_mps: 0.8,
-                teleop_cmd_max_age_s: 0.50,
-                tick_hz: 20.0,
-                smoother_x_decel: 1.0,
-                smoother_y_decel: 1.0,
-                is_scan_backend: 1,
-                check_obstacle: 1,
-                teleop_local_planner: 1,
-                ..LtNavFinalSafetyParams::default()
-            },
-            base_safety: LtNavCmdSafetyConfig {
-                max_speed_mps: 0.8,
-                max_yaw_rate: 1.0,
-                min_motion_speed_mps: 0.03,
-                max_vx_mps: 0.8,
-                max_vy_mps: 0.4,
-            },
-            command: LtNavTwist { vx: 0.4, vy: 0.0, wz: 0.6 },
-            pose_pos: [-0.02, 0.0, 0.025 + 0.437],
-            pose_yaw: 0.0,
-            yaw_decel: 2.0,
-            has_pose: 1,
-            ..LtNavFinalEvalInput::default()
-        };
+        let view = grid.view(tg.bits()).with_surface_layers(&sup, &obs, &kf);
+
+        let mut inp = base_eval(pos, LtNavTwist { vx: 0.4, vy: 0.0, wz: 0.6 });
+        inp.params.teleop_cmd_max_age_s = 0.50;
+        inp.params.smoother_x_decel = 1.0;
+        inp.params.smoother_y_decel = 1.0;
         let dec = evaluate_final_safety_with_grid_pitched(&inp, Some(&view), 0.0, 0.437);
         assert_eq!(dec.stopped, 1, "stair block must stop cleanly: {dec:?}");
         assert_eq!(dec.cmd, LtNavTwist::default(), "stair block must not spin in place");
+
+        // Unified autonomy braking honors enforce_autonomy_braking through the same 3D kernel.
+        let mut auto_inp = inp;
+        auto_inp.params.is_autonomy = 1;
+        auto_inp.params.teleop_local_planner = 0;
+        let auto_skip = evaluate_final_safety_with_grid_pitched(&auto_inp, Some(&view), 0.0, 0.437);
+        assert_eq!(auto_skip.stopped, 0);
+        auto_inp.params.enforce_autonomy_braking = 1;
+        let auto_stop = evaluate_final_safety_with_grid_pitched(&auto_inp, Some(&view), 0.0, 0.437);
+        assert_eq!(auto_stop.stopped, 1, "enforced autonomy braking must stop cleanly: {auto_stop:?}");
+        assert_eq!(auto_stop.cmd, LtNavTwist::default());
+    }
+
+    // Surface-layered margin escape matches RotateRecovery over Mid-360 rear shadows while
+    // rejecting an open rear cliff on both RotateRecovery and FinalSafety.
+    #[test]
+    fn layers_rear_shadow_escape() {
+        let res = 0.05;
+        let profile = BodyProfile3d {
+            support_height_m: 0.35,
+            upper_half_length_m: 0.38,
+            upper_half_width_m: 0.25,
+            lower_half_length_m: 0.38,
+            lower_half_width_m: 0.25,
+            wheelbase_half_m: 0.25,
+            track_half_m: 0.14,
+            ..BodyProfile3d::default()
+        };
+        let pos = [0.0, 0.0, 0.025 + profile.support_height_m];
+        let build = |floor_strips: &[(f64, f64)]| {
+            let mut tg = TestGrid::new(80, 60, 30, res, [-2.0, -1.5, 0.0]);
+            let bytes = tg.inf.len();
+            let mut sup = vec![0u8; bytes];
+            let mut obs = vec![0u8; bytes];
+            let kf = vec![0u8; bytes];
+            for &(x0, x1) in floor_strips {
+                let ix0 = ((x0 + 2.0) / res).floor().max(0.0) as usize;
+                let ix1 = ((x1 + 2.0) / res).ceil().min((tg.sx - 1) as f64) as usize;
+                for ix in ix0..=ix1 {
+                    for iy in 12..48 {
+                        tg.set_buf(&mut sup, ix, iy, 0);
+                        tg.set_meas(ix, iy, 0);
+                    }
+                }
+            }
+            // Front wall grazing the nose at x = +0.35 m (inside upper/lower half-length 0.38 m).
+            let wx0 = ((0.35 + 2.0) / res).floor() as usize;
+            let wx1 = ((0.55 + 2.0) / res).ceil() as usize;
+            for ix in wx0..=wx1 {
+                for iy in 12..48 {
+                    for iz in 2..16 {
+                        tg.set_buf(&mut obs, ix, iy, iz);
+                    }
+                }
+            }
+            let mut cfg = tg.cfg(pos);
+            cfg.allow_boundary_departure = 1;
+            cfg.clearance_below = 0.05;
+            let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
+            (grid, tg, sup, obs, kf)
+        };
+
+        let mut inp = base_eval(pos, LtNavTwist { vx: -0.35, vy: 0.0, wz: 0.0 });
+        inp.params.teleop_cmd_max_age_s = 0.35;
+        inp.params.tick_hz = 50.0;
+        inp.params.smoother_x_decel = 4.0;
+        inp.params.smoother_y_decel = 4.0;
+        inp.yaw_decel = 4.0;
+        inp.recovery_translation_speed_mps = 0.35;
+        inp.recovery_escaping = 1;
+
+        // Case 1: Mid-360 rear body shadow ([-0.38, -0.05] missing, floor present at [-0.95, -0.45]).
+        let (g_sh, tg_sh, sup_sh, obs_sh, kf_sh) = build(&[(-0.04, 0.35), (-0.95, -0.45)]);
+        let v_sh = g_sh.view(tg_sh.bits()).with_surface_layers(&sup_sh, &obs_sh, &kf_sh);
+        assert!(
+            v_sh.escape_clear_supported(pos, 0.0, [-0.25, 0.0, pos[2]], profile.support_height_m),
+            "RotateRecovery must approve backing over short rear shadow with far floor"
+        );
+        let dec_sh = evaluate_final_safety_with_grid_pitched(
+            &inp,
+            Some(&v_sh),
+            0.0,
+            profile.support_height_m,
+        );
+        assert_eq!(dec_sh.stopped, 0, "FinalSafety must allow rear-shadow margin escape: {dec_sh:?}");
+        assert_eq!(dec_sh.reason_code, LT_SAFETY_REASON_RECOVERY_MARGIN_ESCAPE);
+
+        // Case 2: Open unobserved rear cliff (no floor anywhere behind x < -0.02).
+        let (g_cl, tg_cl, sup_cl, obs_cl, kf_cl) = build(&[(-0.02, 0.35)]);
+        let v_cl = g_cl.view(tg_cl.bits()).with_surface_layers(&sup_cl, &obs_cl, &kf_cl);
+        assert!(
+            !v_cl.escape_clear_supported(pos, 0.0, [-0.25, 0.0, pos[2]], profile.support_height_m),
+            "RotateRecovery must reject backing over an open unobserved rear cliff"
+        );
+        let dec_cl = evaluate_final_safety_with_grid_pitched(
+            &inp,
+            Some(&v_cl),
+            0.0,
+            profile.support_height_m,
+        );
+        assert_eq!(dec_cl.stopped, 1, "FinalSafety must block backing over open rear cliff: {dec_cl:?}");
     }
 }

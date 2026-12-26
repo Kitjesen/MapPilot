@@ -1,29 +1,24 @@
-//! Pure-Rust `lingtu_traversability_dds` daemon replacing
-//! `src/nav/cpp/endpoint/traversability/main.cpp` (2,156 lines C++).
-//!
-//! Directly runs `lingtu_nav_core::{TerrainAnalysisCore, DynamicClearCore}` and
-//! `lingtu_map_core_rs::{RollingOccupancyGrid, project_exploration_grid_into}`
-//! over `lingtu_zenoh_bus`.
+//! Pure-Rust `lingtu_traversability_dds` daemon running the unified 3D
+//! `RollingExplorationMap` (`RollingOccupancyGrid` + multi-level 3D surfaces)
+//! over `lingtu_zenoh_bus` to publish `/nav/traversability`,
+//! `/nav/exploration_grid`, `/nav/exploration_snapshot`, and
+//! `/nav/exploration_execution_snapshot`.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use lingtu_nav_core::dynamic_clear::{DynamicClearCore, DynamicClearParams};
-use lingtu_nav_core::terrain::{TerrainAnalysisCore, TerrainParams};
 use lingtu_nav_rt::navd::is_tf_jump_at_body;
+use lingtu_nav_rt::transform::{RigidTransform, TransformBuffer};
 use lingtu_nav_rt::traversability::{
-    build_fast_occupancy_grid, build_height_risk_grid, build_surface_risk_mask,
-    cloud_to_map_xyz, encode_trinary_exploration, make_header, project_risk_to_odom, to_map_meta,
-    to_occupancy_msg, ObservedFreeCache, Pose6D, RigidTransform, RollingExplorationMap,
-    SafetyGrid2D, TransformBuffer,
+    cloud_to_map_xyz, encode_trinary_exploration, make_header, to_map_meta, to_occupancy_msg,
+    RollingExplorationMap,
 };
-use lingtu_zenoh_bus::generated::{messages as msg, topics};
+use lingtu_zenoh_bus::generated::{enums, messages as msg, topics};
 use lingtu_zenoh_bus::BusSession;
 use serde_json::json;
 
@@ -68,54 +63,25 @@ fn parse_bool(val: &str) -> Result<bool, String> {
 struct CliConfig {
     domain_id: i32,
     publish_hz: f64,
-    slow_hz: f64,
     tick_hz: f64,
     tf_max_age_s: f64,
     cloud_pose_max_gap_s: f64,
     resolution: f64,
     radius: f64,
-    z_min: f64,
     z_max: f64,
     obstacle_min_z: f64,
+    support_height_m: f64,
     max_points: usize,
     self_filter_length_m: f64,
     self_filter_width_m: f64,
     self_filter_padding_m: f64,
-    observed_free_ttl_s: f64,
     terrain_soft_height_m: f64,
     terrain_hard_height_m: f64,
     terrain_soft_slope_deg: f64,
     terrain_hard_slope_deg: f64,
     sensor_offset: [f64; 3],
-    terrain_decay_s: f64,
-    terrain_min_block_points: i32,
-    terrain_cache_max_points: usize,
-    terrain_clear_dy_obs: bool,
-    terrain_min_dy_obs_dis: f64,
-    terrain_min_dy_obs_angle: f64,
-    terrain_min_dy_obs_rel_z: f64,
-    terrain_abs_dy_obs_rel_z_thre: f64,
-    terrain_min_dy_obs_vfov: f64,
-    terrain_max_dy_obs_vfov: f64,
-    terrain_min_dy_obs_point_num: i32,
-    terrain_connectivity: bool,
-    terrain_under_vehicle_m: f64,
-    terrain_connection_height_m: f64,
-    terrain_ceiling_height_m: f64,
-    terrain_no_data_obstacle: bool,
-    terrain_no_data_block_skip_num: i32,
-    vehicle_height: f64,
-    dynamic_clear: bool,
-    dynamic_clear_voxel_size: f64,
-    dynamic_clear_weak_ttl_s: f64,
-    dynamic_clear_static_ttl_s: f64,
-    dynamic_clear_static_min_hits: u32,
-    dynamic_clear_static_min_frames: u32,
-    dynamic_clear_raycast: bool,
-    dynamic_clear_raycast_min_frames: u32,
-    dynamic_clear_raycast_max_range: f64,
-    exploration_enabled: bool,
     exploration_inflation_radius_m: f32,
+    raycast_threads: usize,
     product: String,
     product_session_id: String,
     status_file: Option<PathBuf>,
@@ -130,54 +96,34 @@ fn parse_args(args: &[String]) -> Result<Option<CliConfig>, String> {
             .or_else(|_| env_str("CYCLONEDDS_DOMAIN_ID").parse::<i32>())
             .unwrap_or(0),
         publish_hz: 10.0,
-        slow_hz: 4.0,
         tick_hz: 40.0,
         tf_max_age_s: 1.0,
         cloud_pose_max_gap_s: 0.25,
         resolution: 0.20,
         radius: 6.0,
-        z_min: -1.5,
         z_max: 1.8,
         obstacle_min_z: 0.10,
+        support_height_m: env_str("LINGTU_NAV_SUPPORT_HEIGHT_M")
+            .parse::<f64>()
+            .or_else(|_| env_str("LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M").parse::<f64>())
+            .or_else(|_| env_str("LINGTU_TERRAIN_SEMANTICS_SUPPORT_HEIGHT_M").parse::<f64>())
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.39),
         max_points: 12_000,
         self_filter_length_m: 0.0,
         self_filter_width_m: 0.0,
         self_filter_padding_m: 0.05,
-        observed_free_ttl_s: 3.0,
         terrain_soft_height_m: 0.14,
         terrain_hard_height_m: 0.25,
         terrain_soft_slope_deg: 20.0,
         terrain_hard_slope_deg: 35.0,
         sensor_offset: [0.0, 0.0, 0.0],
-        terrain_decay_s: 2.0,
-        terrain_min_block_points: 5,
-        terrain_cache_max_points: 0,
-        terrain_clear_dy_obs: false,
-        terrain_min_dy_obs_dis: 0.3,
-        terrain_min_dy_obs_angle: 0.0,
-        terrain_min_dy_obs_rel_z: -0.5,
-        terrain_abs_dy_obs_rel_z_thre: 0.2,
-        terrain_min_dy_obs_vfov: -16.0,
-        terrain_max_dy_obs_vfov: 16.0,
-        terrain_min_dy_obs_point_num: 1,
-        terrain_connectivity: false,
-        terrain_under_vehicle_m: -0.45,
-        terrain_connection_height_m: 0.45,
-        terrain_ceiling_height_m: 2.0,
-        terrain_no_data_obstacle: false,
-        terrain_no_data_block_skip_num: 0,
-        vehicle_height: 1.2,
-        dynamic_clear: true,
-        dynamic_clear_voxel_size: 0.20,
-        dynamic_clear_weak_ttl_s: 0.80,
-        dynamic_clear_static_ttl_s: 3.0,
-        dynamic_clear_static_min_hits: 3,
-        dynamic_clear_static_min_frames: 2,
-        dynamic_clear_raycast: true,
-        dynamic_clear_raycast_min_frames: 2,
-        dynamic_clear_raycast_max_range: 6.0,
-        exploration_enabled: true,
         exploration_inflation_radius_m: 0.35,
+        raycast_threads: env_str("LINGTU_TRAVERSABILITY_THREADS")
+            .parse::<usize>()
+            .map(|n| n.clamp(1, 2))
+            .unwrap_or(1),
         product: env_str("LINGTU_PRODUCT"),
         product_session_id: {
             let s = env_str("LINGTU_PRODUCT_SESSION_ID");
@@ -215,13 +161,12 @@ fn parse_args(args: &[String]) -> Result<Option<CliConfig>, String> {
             "-h" | "--help" => {
                 println!(
                     "usage: lingtu_traversability_dds [--domain-id N] [--publish-hz HZ] \
-                     [--slow-hz HZ] [--resolution M] [--radius M] [--status-file PATH] [--stop-file PATH]"
+                     [--resolution M] [--radius M] [--status-file PATH] [--stop-file PATH]"
                 );
                 return Ok(None);
             }
             "--domain-id" | "--domain" => cfg.domain_id = next(&mut i)?.parse().map_err(|_| "invalid --domain-id")?,
             "--publish-hz" => cfg.publish_hz = next(&mut i)?.parse().map_err(|_| "invalid --publish-hz")?,
-            "--slow-hz" => cfg.slow_hz = next(&mut i)?.parse().map_err(|_| "invalid --slow-hz")?,
             "--tick-hz" => cfg.tick_hz = next(&mut i)?.parse().map_err(|_| "invalid --tick-hz")?,
             "--tf-max-age-s" => cfg.tf_max_age_s = next(&mut i)?.parse().map_err(|_| "invalid --tf-max-age-s")?,
             "--cloud-pose-max-gap-s" => cfg.cloud_pose_max_gap_s = next(&mut i)?.parse().map_err(|_| "invalid --cloud-pose-max-gap-s")?,
@@ -232,10 +177,6 @@ fn parse_args(args: &[String]) -> Result<Option<CliConfig>, String> {
             "--self-filter-length-m" => cfg.self_filter_length_m = next(&mut i)?.parse().map_err(|_| "invalid --self-filter-length-m")?,
             "--self-filter-width-m" => cfg.self_filter_width_m = next(&mut i)?.parse().map_err(|_| "invalid --self-filter-width-m")?,
             "--self-filter-padding-m" => cfg.self_filter_padding_m = next(&mut i)?.parse().map_err(|_| "invalid --self-filter-padding-m")?,
-            "--observed-free-ttl-s" => cfg.observed_free_ttl_s = next(&mut i)?.parse().map_err(|_| "invalid --observed-free-ttl-s")?,
-            "--observed-free-inflation-radius-m" => {
-                let _: f64 = next(&mut i)?.parse().map_err(|_| "invalid --observed-free-inflation-radius-m")?;
-            }
             "--terrain-soft-height-m" => cfg.terrain_soft_height_m = next(&mut i)?.parse().map_err(|_| "invalid --terrain-soft-height-m")?,
             "--terrain-hard-height-m" => cfg.terrain_hard_height_m = next(&mut i)?.parse().map_err(|_| "invalid --terrain-hard-height-m")?,
             "--terrain-soft-slope-deg" => cfg.terrain_soft_slope_deg = next(&mut i)?.parse().map_err(|_| "invalid --terrain-soft-slope-deg")?,
@@ -243,36 +184,14 @@ fn parse_args(args: &[String]) -> Result<Option<CliConfig>, String> {
             "--sensor-offset-x-m" => cfg.sensor_offset[0] = next(&mut i)?.parse().map_err(|_| "invalid --sensor-offset-x-m")?,
             "--sensor-offset-y-m" => cfg.sensor_offset[1] = next(&mut i)?.parse().map_err(|_| "invalid --sensor-offset-y-m")?,
             "--sensor-offset-z-m" => cfg.sensor_offset[2] = next(&mut i)?.parse().map_err(|_| "invalid --sensor-offset-z-m")?,
-            "--terrain-decay-s" => cfg.terrain_decay_s = next(&mut i)?.parse().map_err(|_| "invalid --terrain-decay-s")?,
-            "--terrain-min-block-points" => cfg.terrain_min_block_points = next(&mut i)?.parse().map_err(|_| "invalid --terrain-min-block-points")?,
-            "--terrain-cache-max-points" => cfg.terrain_cache_max_points = next(&mut i)?.parse().map_err(|_| "invalid --terrain-cache-max-points")?,
-            "--terrain-clear-dy-obs" => cfg.terrain_clear_dy_obs = parse_bool(&next(&mut i)?)?,
-            "--terrain-min-dy-obs-dis" => cfg.terrain_min_dy_obs_dis = next(&mut i)?.parse().map_err(|_| "invalid --terrain-min-dy-obs-dis")?,
-            "--terrain-min-dy-obs-angle" => cfg.terrain_min_dy_obs_angle = next(&mut i)?.parse().map_err(|_| "invalid --terrain-min-dy-obs-angle")?,
-            "--terrain-min-dy-obs-rel-z" => cfg.terrain_min_dy_obs_rel_z = next(&mut i)?.parse().map_err(|_| "invalid --terrain-min-dy-obs-rel-z")?,
-            "--terrain-abs-dy-obs-rel-z-thre" => cfg.terrain_abs_dy_obs_rel_z_thre = next(&mut i)?.parse().map_err(|_| "invalid --terrain-abs-dy-obs-rel-z-thre")?,
-            "--terrain-min-dy-obs-vfov" => cfg.terrain_min_dy_obs_vfov = next(&mut i)?.parse().map_err(|_| "invalid --terrain-min-dy-obs-vfov")?,
-            "--terrain-max-dy-obs-vfov" => cfg.terrain_max_dy_obs_vfov = next(&mut i)?.parse().map_err(|_| "invalid --terrain-max-dy-obs-vfov")?,
-            "--terrain-min-dy-obs-point-num" => cfg.terrain_min_dy_obs_point_num = next(&mut i)?.parse().map_err(|_| "invalid --terrain-min-dy-obs-point-num")?,
-            "--terrain-connectivity" => cfg.terrain_connectivity = parse_bool(&next(&mut i)?)?,
-            "--terrain-under-vehicle-m" => cfg.terrain_under_vehicle_m = next(&mut i)?.parse().map_err(|_| "invalid --terrain-under-vehicle-m")?,
-            "--terrain-connection-height-m" => cfg.terrain_connection_height_m = next(&mut i)?.parse().map_err(|_| "invalid --terrain-connection-height-m")?,
-            "--terrain-ceiling-height-m" => cfg.terrain_ceiling_height_m = next(&mut i)?.parse().map_err(|_| "invalid --terrain-ceiling-height-m")?,
-            "--terrain-no-data-obstacle" => cfg.terrain_no_data_obstacle = parse_bool(&next(&mut i)?)?,
-            "--terrain-no-data-block-skip-num" => cfg.terrain_no_data_block_skip_num = next(&mut i)?.parse().map_err(|_| "invalid --terrain-no-data-block-skip-num")?,
-            "--vehicle-height" => cfg.vehicle_height = next(&mut i)?.parse().map_err(|_| "invalid --vehicle-height")?,
-            "--dynamic-clear" => cfg.dynamic_clear = parse_bool(&next(&mut i)?)?,
-            "--dynamic-clear-voxel-size" => cfg.dynamic_clear_voxel_size = next(&mut i)?.parse().map_err(|_| "invalid --dynamic-clear-voxel-size")?,
-            "--dynamic-clear-weak-ttl-s" => cfg.dynamic_clear_weak_ttl_s = next(&mut i)?.parse().map_err(|_| "invalid --dynamic-clear-weak-ttl-s")?,
-            "--dynamic-clear-static-ttl-s" => cfg.dynamic_clear_static_ttl_s = next(&mut i)?.parse().map_err(|_| "invalid --dynamic-clear-static-ttl-s")?,
-            "--dynamic-clear-static-min-hits" => cfg.dynamic_clear_static_min_hits = next(&mut i)?.parse().map_err(|_| "invalid --dynamic-clear-static-min-hits")?,
-            "--dynamic-clear-static-min-frames" => cfg.dynamic_clear_static_min_frames = next(&mut i)?.parse().map_err(|_| "invalid --dynamic-clear-static-min-frames")?,
-            "--dynamic-clear-raycast" => cfg.dynamic_clear_raycast = parse_bool(&next(&mut i)?)?,
-            "--dynamic-clear-raycast-min-frames" => cfg.dynamic_clear_raycast_min_frames = next(&mut i)?.parse().map_err(|_| "invalid --dynamic-clear-raycast-min-frames")?,
-            "--dynamic-clear-raycast-max-range" => cfg.dynamic_clear_raycast_max_range = next(&mut i)?.parse().map_err(|_| "invalid --dynamic-clear-raycast-max-range")?,
+            "--support-height-m" => cfg.support_height_m = next(&mut i)?.parse().map_err(|_| "invalid --support-height-m")?,
+            "--raycast-threads" => cfg.raycast_threads = next(&mut i)?.parse().map_err(|_| "invalid --raycast-threads")?,
+            "--terrain-no-data-obstacle" => {
+                let _ = parse_bool(&next(&mut i)?)?;
+            }
             "--status-file" => cfg.status_file = Some(PathBuf::from(next(&mut i)?)),
             "--stop-file" => cfg.stop_file = Some(PathBuf::from(next(&mut i)?)),
-            // Accept extended tuning flags gracefully for CLI parity with C++ binary.
+            // Accept legacy slow-terrain / dynamic-clear flags gracefully for CLI parity.
             flag if flag.starts_with("--") => {
                 let _ = next(&mut i)?;
             }
@@ -282,171 +201,53 @@ fn parse_args(args: &[String]) -> Result<Option<CliConfig>, String> {
     }
 
     cfg.publish_hz = cfg.publish_hz.max(0.2);
-    cfg.slow_hz = cfg.slow_hz.max(0.1);
     cfg.tick_hz = cfg.tick_hz.max(1.0);
     cfg.resolution = cfg.resolution.max(0.05);
     cfg.radius = cfg.radius.max(1.0);
+    cfg.raycast_threads = cfg.raycast_threads.clamp(1, 2);
+    if !cfg.support_height_m.is_finite() || cfg.support_height_m < 0.0 {
+        cfg.support_height_m = 0.39;
+    }
     Ok(Some(cfg))
 }
 
-struct SlowInput {
-    generation: u64,
-    stamp_s: f64,
-    xyz: Vec<f32>,
-    pose: Pose6D,
-    sensor_origin: [f64; 3],
+fn apply_raycast_thread_cap(threads: usize) {
+    // Cap RollingOccupancyGrid's internal worker pool before its OnceLock initializes.
+    // Defaulting to 1 runs raycasting inline with zero hybrid-spin workers fighting navd.
+    if env_str("LINGTU_MAP_THREADS").is_empty() && env_str("LINGTU_OCC_THREADS").is_empty() {
+        env::set_var("LINGTU_OCC_THREADS", threads.clamp(1, 2).to_string());
+    }
 }
 
-struct SlowOutput {
-    generation: u64,
-    stamp_s: f64,
-    terrain_points: usize,
-    terrain_risk_grid: SafetyGrid2D,
-    terrain_support_mask: Vec<u8>,
-    connected_cells: usize,
-    ceiling_cells: usize,
-    dynamic_points: usize,
-    ray_cleared_points: usize,
-    cache_points: usize,
-}
-
-struct WorkerSlot {
-    pending: Option<SlowInput>,
-    reset_requested: bool,
-    stop: bool,
-    latest_output: Option<SlowOutput>,
-}
-
-fn spawn_slow_worker(cfg: CliConfig) -> (Arc<(Mutex<WorkerSlot>, Condvar)>, thread::JoinHandle<()>) {
-    let slot = Arc::new((
-        Mutex::new(WorkerSlot {
-            pending: None,
-            reset_requested: false,
-            stop: false,
-            latest_output: None,
-        }),
-        Condvar::new(),
-    ));
-    let bg = Arc::clone(&slot);
-    let handle = thread::spawn(move || {
-        let mut terrain = TerrainAnalysisCore::new(TerrainParams {
-            decay_time: cfg.terrain_decay_s,
-            terrain_voxel_half_width: (cfg.radius.ceil() as i32).max(1),
-            max_stored_points: cfg.terrain_cache_max_points,
-            planar_voxel_size: cfg.resolution,
-            planar_voxel_half_width: ((cfg.radius / cfg.resolution).ceil() as i32).max(1),
-            check_terrain_connectivity: cfg.terrain_connectivity,
-            terrain_under_vehicle: cfg.terrain_under_vehicle_m,
-            terrain_connection_height: cfg.terrain_connection_height_m,
-            ceiling_filtering_height: cfg.terrain_ceiling_height_m,
-            clear_dy_obs: cfg.terrain_clear_dy_obs,
-            min_dy_obs_dis: cfg.terrain_min_dy_obs_dis,
-            min_dy_obs_angle: cfg.terrain_min_dy_obs_angle,
-            min_dy_obs_rel_z: cfg.terrain_min_dy_obs_rel_z,
-            abs_dy_obs_rel_z_thre: cfg.terrain_abs_dy_obs_rel_z_thre,
-            min_dy_obs_vfov: cfg.terrain_min_dy_obs_vfov,
-            max_dy_obs_vfov: cfg.terrain_max_dy_obs_vfov,
-            min_dy_obs_point_num: cfg.terrain_min_dy_obs_point_num,
-            min_block_point_num: cfg.terrain_min_block_points,
-            vehicle_height: cfg.vehicle_height,
-            min_rel_z: cfg.z_min,
-            max_rel_z: cfg.z_max,
-            no_data_obstacle: cfg.terrain_no_data_obstacle,
-            no_data_block_skip_num: cfg.terrain_no_data_block_skip_num,
-            ..Default::default()
-        });
-        let mut dyn_clear = DynamicClearCore::new(DynamicClearParams {
-            enabled: cfg.dynamic_clear,
-            voxel_size: cfg.dynamic_clear_voxel_size,
-            weak_ttl_s: cfg.dynamic_clear_weak_ttl_s,
-            static_ttl_s: cfg.dynamic_clear_static_ttl_s,
-            static_min_hits: cfg.dynamic_clear_static_min_hits,
-            static_min_frames: cfg.dynamic_clear_static_min_frames,
-            raycast_clearing: cfg.dynamic_clear_raycast,
-            raycast_clear_min_frames: cfg.dynamic_clear_raycast_min_frames,
-            raycast_max_range: cfg.dynamic_clear_raycast_max_range,
-            ..Default::default()
-        });
-
-        loop {
-            let (input, do_reset) = {
-                let (lock, cv) = &*bg;
-                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while !guard.stop && !guard.reset_requested && guard.pending.is_none() {
-                    guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-                }
-                if guard.stop {
-                    break;
-                }
-                let r = guard.reset_requested;
-                guard.reset_requested = false;
-                let inp = guard.pending.take();
-                (inp, r)
-            };
-            if do_reset {
-                terrain.clear();
-                dyn_clear.reset();
-            }
-            let Some(inp) = input else { continue };
-            let mut xyzi = Vec::with_capacity((inp.xyz.len() / 3) * 4);
-            for c in inp.xyz.chunks_exact(3) {
-                xyzi.extend_from_slice(&[c[0], c[1], c[2], 0.0]);
-            }
-            terrain.update_vehicle(
-                inp.pose.x,
-                inp.pose.y,
-                inp.pose.z,
-                inp.pose.roll,
-                inp.pose.pitch,
-                inp.pose.yaw,
-            );
-            let tres = terrain.process(&xyzi, inp.stamp_s);
-            let cres = dyn_clear.filter(&tres.terrain_points, &inp.xyz, Some(inp.sensor_origin), inp.stamp_s);
-
-            let mut risk = build_height_risk_grid(
-                &cres.kept_xyzi,
-                inp.pose,
-                cfg.radius,
-                cfg.resolution,
-                cfg.terrain_soft_height_m,
-                cfg.terrain_hard_height_m,
-            );
-            let canopy_h = (cfg.vehicle_height + 0.15).clamp(0.75, 2.0);
-            let (surf, terrain_support_mask) = build_surface_risk_mask(
-                &cres.kept_xyzi,
-                inp.pose,
-                cfg.radius,
-                cfg.resolution,
-                cfg.z_min,
-                cfg.z_max,
-                cfg.terrain_soft_height_m,
-                cfg.terrain_hard_height_m,
-                cfg.terrain_soft_slope_deg,
-                cfg.terrain_hard_slope_deg,
-                canopy_h,
-            );
-            // Smooth continuous walkable slopes (< 35 deg, thin local cell column) override coarse
-            // 1 m patch height flags while walls, boulders, curbs, and steep slopes keep risk >= 80.
-            risk.apply_terrain_surface(None, &surf, &terrain_support_mask);
-
-            let out = SlowOutput {
-                generation: inp.generation,
-                stamp_s: inp.stamp_s,
-                terrain_points: cres.kept_xyzi.len() / 4,
-                terrain_risk_grid: risk,
-                terrain_support_mask,
-                connected_cells: tres.connected_cells,
-                ceiling_cells: tres.ceiling_cells,
-                dynamic_points: cres.stats.dynamic_points,
-                ray_cleared_points: cres.stats.ray_cleared_points,
-                cache_points: terrain.stored_point_count(),
-            };
-            let (lock, _) = &*bg;
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            guard.latest_output = Some(out);
-        }
-    });
-    (slot, handle)
+#[allow(clippy::too_many_arguments)]
+fn should_process_cloud(
+    dynamic_map_identity: bool,
+    nav_control_mode: Option<i32>,
+    nav_has_static_map: bool,
+    explore_active: bool,
+    want_trav: bool,
+    want_grid: bool,
+    want_exp: bool,
+    warmup_needed: bool,
+) -> bool {
+    if want_trav || want_grid {
+        return true;
+    }
+    if !want_exp {
+        return false;
+    }
+    if warmup_needed || !dynamic_map_identity {
+        return true;
+    }
+    match nav_control_mode {
+        None => true,
+        // Teleop / teleop_avoid / map modes use navd's own 3D LocalObstacleMap directly.
+        Some(m) if m != enums::NavigationControlMode::AUTONOMY => false,
+        // Static-map nav plans on MLS; stay idle unless explore mode is configured/running.
+        Some(_) if nav_has_static_map => explore_active,
+        // Mapless autonomy and live explore consume ExplorationExecutionGrid.
+        Some(_) => true,
+    }
 }
 
 fn resolve_dynamic_exp_identity(
@@ -496,30 +297,31 @@ fn run(cfg: CliConfig) -> Result<(), String> {
     let cloud_clear_sub = session.declare_typed_subscriber::<msg::Bool>(topics::CLOUD_CLEARING.wire_key, topics::CLOUD_CLEARING.qos)?;
     let map_state_sub = session.declare_typed_subscriber::<msg::MapRuntimeState>(topics::MAPS_STATE.wire_key, topics::MAPS_STATE.qos)?;
     let nav_state_sub = session.declare_typed_subscriber::<msg::NavigationState>(topics::NAV_STATE.wire_key, topics::NAV_STATE.qos)?;
+    let exp_cmd_sub = session.declare_typed_subscriber::<msg::ExplorationCommandRequest>(topics::EXPLORATION_COMMAND.wire_key, topics::EXPLORATION_COMMAND.qos)?;
+    let exp_event_sub = session.declare_typed_subscriber::<msg::ExplorationRunEvent>(topics::EXPLORATION_RUN_EVENT.wire_key, topics::EXPLORATION_RUN_EVENT.qos)?;
 
     let trav_pub = session.declare_typed_publisher::<msg::OccupancyGrid>(topics::TRAVERSABILITY.wire_key, topics::TRAVERSABILITY.qos)?;
-    let local_trav_pub = session.declare_typed_publisher::<msg::OccupancyGrid>(topics::LOCAL_TRAVERSABILITY.wire_key, topics::LOCAL_TRAVERSABILITY.qos)?;
     let exp_grid_pub = session.declare_typed_publisher::<msg::OccupancyGrid>(topics::EXPLORATION_GRID.wire_key, topics::EXPLORATION_GRID.qos)?;
     let exp_snap_pub = session.declare_typed_publisher::<msg::ExplorationGrid>(topics::EXPLORATION_SNAPSHOT.wire_key, topics::EXPLORATION_SNAPSHOT.qos)?;
     let exp_exec_pub = session.declare_typed_publisher::<msg::ExplorationExecutionGrid>(topics::EXPLORATION_EXECUTION_SNAPSHOT.wire_key, topics::EXPLORATION_EXECUTION_SNAPSHOT.qos)?;
 
-    let (worker_slot, worker_handle) = spawn_slow_worker(cfg.clone());
-    let mut observed_free = ObservedFreeCache::new(cfg.resolution);
     let exp_size_xy = ((2.0 * cfg.radius) / cfg.resolution).round().max(16.0) as i32;
     let exp_size_z = ((6.4 / cfg.resolution).round() as i32).clamp(32, 96);
-    let mut rolling_exp = if cfg.exploration_enabled {
-        Some(RollingExplorationMap::new(
-            exp_size_xy,
-            exp_size_z,
-            cfg.resolution,
-            cfg.radius * 2.0,
-            cfg.obstacle_min_z as f32,
-            cfg.z_max as f32,
-            cfg.exploration_inflation_radius_m,
-        )?)
-    } else {
-        None
-    };
+    let mut rolling_exp = RollingExplorationMap::new(
+        exp_size_xy,
+        exp_size_z,
+        cfg.resolution,
+        cfg.radius * 2.0,
+        cfg.obstacle_min_z as f32,
+        cfg.z_max as f32,
+        cfg.exploration_inflation_radius_m,
+    )?
+    .with_terrain_thresholds(
+        cfg.terrain_soft_height_m,
+        cfg.terrain_hard_height_m,
+        cfg.terrain_soft_slope_deg,
+        cfg.terrain_hard_slope_deg,
+    );
 
     let mut map_odom: Option<RigidTransform> = None;
     let mut map_odom_rx_at: Option<Instant> = None;
@@ -552,59 +354,28 @@ fn run(cfg: CliConfig) -> Result<(), String> {
     };
     let mut exp_reset_epoch = 1u64;
     let mut nav_state_map: Option<(String, i64)> = None;
+    let mut nav_control_mode: Option<i32> = None;
+    let mut explore_active = !dynamic_map_identity;
+    let mut idled_since_active = false;
     let mut map_state_active: Option<(String, i64)> = None;
-
-    let mut terrain_risk: Option<(SafetyGrid2D, Vec<u8>)> = None;
-    let mut last_terrain_stamp_s = 0.0_f64;
-    let mut slow_gen = 0u64;
-    let mut last_slow_applied = 0u64;
-    let mut slow_reset_gen = 0u64;
 
     let mut odom_count = 0u64;
     let mut tf_count = 0u64;
     let mut cloud_count = 0u64;
     let mut publish_count = 0u64;
-    let mut slow_publish_count = 0u64;
     let mut exp_snap_count = 0u64;
     let mut last_points = 0usize;
-    let mut last_terrain_points = 0usize;
-    let mut last_dynamic_points = 0usize;
-    let mut last_ray_cleared = 0usize;
-    let mut last_connected = 0usize;
-    let mut last_ceiling = 0usize;
-    let mut last_cache_points = 0usize;
     let mut last_exp_free = 0usize;
     let mut last_exp_occ = 0usize;
     let mut last_exp_unk = 0usize;
 
     let mut last_pub_inst: Option<Instant> = None;
-    let mut next_slow_inst = Instant::now();
     let mut next_status_inst = Instant::now();
     let tick_dur = Duration::from_secs_f64((1.0 / cfg.tick_hz).max(0.002));
     let pub_period = Duration::from_secs_f64(1.0 / cfg.publish_hz);
-    let slow_period = Duration::from_secs_f64(1.0 / cfg.slow_hz);
 
-    let clear_maps = |w_slot: &Arc<(Mutex<WorkerSlot>, Condvar)>,
-                          obs_free: &mut ObservedFreeCache,
-                          r_exp: &mut Option<RollingExplorationMap>,
-                          t_risk: &mut Option<(SafetyGrid2D, Vec<u8>)>,
-                          s_gen: u64,
-                          s_reset: &mut u64,
-                          e_epoch: &mut u64| {
-        *s_reset = s_gen;
-        {
-            let (lock, cv) = &**w_slot;
-            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            g.reset_requested = true;
-            g.pending = None;
-            g.latest_output = None;
-            cv.notify_one();
-        }
-        obs_free.clear();
-        if let Some(ref mut re) = r_exp {
-            re.clear();
-        }
-        *t_risk = None;
+    let clear_maps = |re: &mut RollingExplorationMap, e_epoch: &mut u64| {
+        re.clear();
         *e_epoch += 1;
     };
 
@@ -621,15 +392,7 @@ fn run(cfg: CliConfig) -> Result<(), String> {
             if let Some(next_tf) = RigidTransform::from_tf_map_odom(&tf) {
                 if let Some(prev_tf) = map_odom {
                     if is_tf_jump_at_body(&prev_tf, &next_tf, odom_body.as_ref()) {
-                        clear_maps(
-                            &worker_slot,
-                            &mut observed_free,
-                            &mut rolling_exp,
-                            &mut terrain_risk,
-                            slow_gen,
-                            &mut slow_reset_gen,
-                            &mut exp_reset_epoch,
-                        );
+                        clear_maps(&mut rolling_exp, &mut exp_reset_epoch);
                         map_body_buf.clear();
                         map_odom_buf.clear();
                     }
@@ -672,12 +435,12 @@ fn run(cfg: CliConfig) -> Result<(), String> {
         }
         while let Ok(Some((b, _))) = map_clear_sub.take() {
             if b.data {
-                clear_maps(&worker_slot, &mut observed_free, &mut rolling_exp, &mut terrain_risk, slow_gen, &mut slow_reset_gen, &mut exp_reset_epoch);
+                clear_maps(&mut rolling_exp, &mut exp_reset_epoch);
             }
         }
         while let Ok(Some((b, _))) = cloud_clear_sub.take() {
             if b.data {
-                clear_maps(&worker_slot, &mut observed_free, &mut rolling_exp, &mut terrain_risk, slow_gen, &mut slow_reset_gen, &mut exp_reset_epoch);
+                clear_maps(&mut rolling_exp, &mut exp_reset_epoch);
             }
         }
         let mut identity_changed = false;
@@ -699,13 +462,53 @@ fn run(cfg: CliConfig) -> Result<(), String> {
             }
         }
         while let Ok(Some((ns, _))) = nav_state_sub.take() {
+            nav_control_mode = Some(ns.control_mode);
+            if ns.control_mode != enums::NavigationControlMode::AUTONOMY {
+                explore_active = false;
+            }
             if !dynamic_map_identity {
                 continue;
             }
             let next_nav = Some((ns.map_id, ns.map_content_epoch));
             if nav_state_map != next_nav {
+                if nav_state_map.as_ref().map(|(id, _)| id.as_str())
+                    != next_nav.as_ref().map(|(id, _)| id.as_str())
+                {
+                    explore_active = false;
+                }
                 nav_state_map = next_nav;
                 identity_changed = true;
+            }
+        }
+        while let Ok(Some((cmd, _))) = exp_cmd_sub.take() {
+            match cmd.kind {
+                enums::ExplorationCommandKind::CONFIGURE_ROUTE
+                | enums::ExplorationCommandKind::START
+                | enums::ExplorationCommandKind::RESUME
+                | enums::ExplorationCommandKind::SET_DIRECTED_TARGET => {
+                    explore_active = true;
+                }
+                enums::ExplorationCommandKind::STOP => {
+                    explore_active = false;
+                }
+                _ => {}
+            }
+        }
+        while let Ok(Some((ev, _))) = exp_event_sub.take() {
+            match ev.state {
+                enums::ExplorationRunState::ADMITTED
+                | enums::ExplorationRunState::RUNNING
+                | enums::ExplorationRunState::PAUSING
+                | enums::ExplorationRunState::PAUSED
+                | enums::ExplorationRunState::CANCELLING => {
+                    explore_active = true;
+                }
+                enums::ExplorationRunState::COMPLETED
+                | enums::ExplorationRunState::CANCELLED
+                | enums::ExplorationRunState::FAILED => {
+                    explore_active = false;
+                }
+                _ => {}
             }
         }
         if dynamic_map_identity && identity_changed {
@@ -715,55 +518,43 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                 exp_live = next_live;
                 exp_map_id = next_id;
                 exp_map_epoch = next_epoch;
-                clear_maps(
-                    &worker_slot,
-                    &mut observed_free,
-                    &mut rolling_exp,
-                    &mut terrain_risk,
-                    slow_gen,
-                    &mut slow_reset_gen,
-                    &mut exp_reset_epoch,
-                );
+                clear_maps(&mut rolling_exp, &mut exp_reset_epoch);
             }
         }
 
-        // Pull latest completed slow-terrain result regardless of cloud cadence.
-        let slow_ready = {
-            let (lock, _) = &*worker_slot;
-            lock.lock().unwrap_or_else(|e| e.into_inner()).latest_output.take()
-        };
-        if let Some(out) = slow_ready {
-            if out.generation > last_slow_applied.max(slow_reset_gen) {
-                last_slow_applied = out.generation;
-                last_terrain_stamp_s = out.stamp_s;
-                last_terrain_points = out.terrain_points;
-                last_dynamic_points = out.dynamic_points;
-                last_ray_cleared = out.ray_cleared_points;
-                last_connected = out.connected_cells;
-                last_ceiling = out.ceiling_cells;
-                last_cache_points = out.cache_points;
-                terrain_risk = Some((out.terrain_risk_grid, out.terrain_support_mask));
-                slow_publish_count += 1;
-            }
+        // Skip cloud decoding, 3D raycasting, and MLS extraction during non-explore modes
+        // so navd's LocalObstacleMap never suffers multi-pool tail contention.
+        let now_inst = Instant::now();
+        let due = last_pub_inst.is_none_or(|t| now_inst.duration_since(t) >= pub_period.mul_f64(0.75));
+        let want_trav = trav_pub.has_matching_subscribers();
+        let want_grid = exp_grid_pub.has_matching_subscribers();
+        let want_snap = exp_snap_pub.has_matching_subscribers();
+        let want_exec = exp_exec_pub.has_matching_subscribers();
+        let want_exp = want_grid || want_snap || want_exec;
+        let nav_has_static_map = nav_state_map.as_ref().is_some_and(|(id, _)| !id.is_empty());
+        let active = should_process_cloud(
+            dynamic_map_identity,
+            nav_control_mode,
+            nav_has_static_map,
+            explore_active,
+            want_trav,
+            want_grid,
+            want_exp,
+            publish_count == 0,
+        );
+        if !active {
+            idled_since_active = true;
+        } else if idled_since_active {
+            clear_maps(&mut rolling_exp, &mut exp_reset_epoch);
+            idled_since_active = false;
         }
-
-        // Process latest registered cloud (skip decoding intermediate queued frames).
-        if let Ok(Some((cloud_msg, _, drained))) = cloud_sub.take_latest() {
-            cloud_count += drained as u64;
-            cloud_input_frame = match cloud_msg.header.frame_id.as_str() {
-                "body" | "base_link" | "base" => "body".to_owned(),
-                other => other.to_owned(),
-            };
-            let now_inst = Instant::now();
-            let due = last_pub_inst.is_none_or(|t| now_inst.duration_since(t) >= pub_period.mul_f64(0.75));
-            let want_trav = trav_pub.has_matching_subscribers();
-            let want_local = odom_frame == "odom" && local_trav_pub.has_matching_subscribers();
-            let want_grid = exp_grid_pub.has_matching_subscribers();
-            let want_snap = exp_snap_pub.has_matching_subscribers();
-            let want_exec = exp_exec_pub.has_matching_subscribers();
-            let want_exp = rolling_exp.is_some() && (want_grid || want_snap || want_exec);
-            let want_any = want_trav || want_local || want_exp;
-            if due && want_any {
+        if active && due {
+            if let Ok(Some((cloud_msg, _, drained))) = cloud_sub.take_latest() {
+                cloud_count += drained as u64;
+                cloud_input_frame = match cloud_msg.header.frame_id.as_str() {
+                    "body" | "base_link" | "base" => "body".to_owned(),
+                    other => other.to_owned(),
+                };
                 let c_stamp = (cloud_msg.header.stamp.sec as f64) + (cloud_msg.header.stamp.nanosec as f64) * 1e-9;
                 if let Some((mb, _)) = map_body_buf.sample(c_stamp, cfg.cloud_pose_max_gap_s) {
                     let tf_rx_fresh = map_odom_rx_at
@@ -792,87 +583,20 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                             frame_last_error = err.to_owned();
                         }
                         Ok((xyz, _)) => {
-                        frame_last_error = "none".to_owned();
-                        last_points = xyz.len() / 3;
-                        if !xyz.is_empty() {
-                            last_pub_inst = Some(now_inst);
-                            let pose = mb.to_pose6d();
-                            let sensor_origin = mb.transform_point(cfg.sensor_offset);
-
-                            // Submit to slow terrain worker at slow_hz while any consumer is active.
-                            if now_inst >= next_slow_inst {
-                                next_slow_inst = now_inst + slow_period;
-                                slow_gen += 1;
-                                let (lock, cv) = &*worker_slot;
-                                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                                g.pending = Some(SlowInput {
-                                    generation: slow_gen,
-                                    stamp_s: c_stamp,
-                                    xyz: xyz.clone(),
-                                    pose,
-                                    sensor_origin,
-                                });
-                                cv.notify_one();
-                            }
-
-                            let terrain_max_age_s = (2.0 / cfg.slow_hz.max(0.1)).max(1.5);
-                            let terrain_fresh = last_terrain_stamp_s > 0.0
-                                && (c_stamp - last_terrain_stamp_s).abs() <= terrain_max_age_s;
-
-                            // Build fast 2D occupancy and publish /nav/traversability + /nav/local_traversability only when matched.
-                            if want_trav || want_local {
-                                let (mut occ_grid, obs) = build_fast_occupancy_grid(
-                                    &xyz,
-                                    pose,
-                                    sensor_origin,
-                                    c_stamp,
-                                    &mut observed_free,
-                                    cfg.radius,
-                                    cfg.resolution,
-                                    cfg.observed_free_ttl_s,
-                                    cfg.obstacle_min_z,
-                                    cfg.z_max,
-                                );
-                                last_observed_cells = obs.iter().filter(|&&b| b != 0).count();
-                                if terrain_fresh {
-                                    if let Some((ref tr, ref sup)) = terrain_risk {
-                                        occ_grid.apply_terrain_surface(None, tr, sup);
+                            frame_last_error = "none".to_owned();
+                            last_points = xyz.len() / 3;
+                            if !xyz.is_empty() {
+                                last_pub_inst = Some(now_inst);
+                                let sensor_origin = mb.transform_point(cfg.sensor_offset);
+                                let floor_z = mb.tz - cfg.support_height_m;
+                                let stamp_ns = (c_stamp.max(0.0) * 1e9).round() as i64;
+                                if let Ok(snap) = rolling_exp.update(&xyz, sensor_origin, floor_z, stamp_ns) {
+                                    last_observed_cells = snap.observed.iter().filter(|&&b| b != 0).count();
+                                    let occ_grid = snap.traversability;
+                                    if want_trav {
+                                        let _ = trav_pub.publish(&to_occupancy_msg(&occ_grid, c_stamp, "map"));
                                     }
-                                }
-                                if want_trav {
-                                    let _ = trav_pub
-                                        .publish(&to_occupancy_msg(&occ_grid, c_stamp, "map"));
-                                }
-                                if want_local {
-                                    if let (Some(ref ob), Some(ref mo)) = (&odom_body, &mo) {
-                                        let local = project_risk_to_odom(
-                                            &occ_grid,
-                                            mo,
-                                            [ob.tx, ob.ty, ob.tz],
-                                            if cfg.terrain_no_data_obstacle { 100.0 } else { 0.0 },
-                                        );
-                                        let _ = local_trav_pub
-                                            .publish(&to_occupancy_msg(&local, c_stamp, "odom"));
-                                    }
-                                }
-                            }
-
-                            // Update rolling 3D occupancy & publish ExplorationGrid + ExplorationExecutionGrid ONLY when matched.
-                            if want_exp {
-                                if let Some(ref mut re) = rolling_exp {
-                                    let stamp_ns = (c_stamp.max(0.0) * 1e9).round() as i64;
-                                    let terrain_ref = if terrain_fresh {
-                                        terrain_risk.as_ref().map(|(tr, sup)| (tr, sup.as_slice()))
-                                    } else {
-                                        None
-                                    };
-                                    if let Ok(snap) = re.update_with_terrain(
-                                        &xyz,
-                                        sensor_origin,
-                                        pose.z,
-                                        stamp_ns,
-                                        terrain_ref,
-                                    ) {
+                                    if want_exp {
                                         let mut trinary = Some(encode_trinary_exploration(
                                             &snap.grid,
                                             &snap.observed,
@@ -907,17 +631,21 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                                         }
                                         if want_exec {
                                             let trinary_vec = trinary.take().unwrap();
-                                            let (terrain_cost, tr_ready) = if terrain_fresh {
-                                                if let Some((ref tr, _)) = terrain_risk {
-                                                    tr.project_u8(&snap.grid, 100)
-                                                } else {
-                                                    (vec![100u8; trinary_vec.len()], false)
-                                                }
-                                            } else {
-                                                (vec![100u8; trinary_vec.len()], false)
-                                            };
+                                            let header_msg = header.take().unwrap();
+                                            let terrain_cost: Vec<u8> = occ_grid
+                                                .data
+                                                .iter()
+                                                .map(|&v| {
+                                                    if v.is_finite() {
+                                                        v.clamp(0.0, 100.0).round() as u8
+                                                    } else {
+                                                        100
+                                                    }
+                                                })
+                                                .collect();
                                             let _ = exp_exec_pub.publish(&msg::ExplorationExecutionGrid {
-                                                header: header.take().unwrap(),
+                                                terrain_risk_stamp: header_msg.stamp.clone(),
+                                                header: header_msg,
                                                 info: info.take().unwrap(),
                                                 occupancy: trinary_vec,
                                                 terrain_cost,
@@ -925,8 +653,7 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                                                 reset_epoch: exp_reset_epoch,
                                                 generation: snap.generation,
                                                 live: true,
-                                                terrain_risk_stamp: make_header(last_terrain_stamp_s, "map").stamp,
-                                                terrain_risk_ready: tr_ready,
+                                                terrain_risk_ready: true,
                                                 surfaces: surfaces.take().unwrap(),
                                             });
                                         }
@@ -935,10 +662,9 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                                         last_exp_unk = snap.unknown_cells;
                                         exp_snap_count += 1;
                                     }
+                                    publish_count += 1;
                                 }
                             }
-                            publish_count += 1;
-                        }
                         }
                     }
                 }
@@ -950,7 +676,6 @@ fn run(cfg: CliConfig) -> Result<(), String> {
             if let Some(ref path) = cfg.status_file {
                 let shm = lingtu_zenoh_bus::sum_publisher_stats(&[
                     trav_pub.stats(),
-                    local_trav_pub.stats(),
                     exp_grid_pub.stats(),
                     exp_snap_pub.stats(),
                     exp_exec_pub.stats(),
@@ -967,6 +692,8 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                     "domain_id": cfg.domain_id,
                     "resolution": cfg.resolution,
                     "radius": cfg.radius,
+                    "raycast_threads": cfg.raycast_threads,
+                    "idle": !active,
                     "has_odom": odom_body.is_some(),
                     "has_map_odom_tf": map_odom.is_some(),
                     "frame_contract": {
@@ -980,17 +707,8 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                         "observed_before_overlays_cells": last_observed_cells,
                     },
                     "last_points": last_points,
-                    "terrain_points": last_terrain_points,
-                    "dynamic_clear_points": last_dynamic_points,
-                    "dynamic_clear_ray_points": last_ray_cleared,
-                    "cache_points": last_cache_points,
-                    "terrain_connectivity": {
-                        "enabled": cfg.terrain_connectivity,
-                        "connected_cells": last_connected,
-                        "ceiling_cells": last_ceiling,
-                    },
                     "exploration_map": {
-                        "enabled": cfg.exploration_enabled,
+                        "enabled": true,
                         "session_id": cfg.product_session_id,
                         "reset_epoch": exp_reset_epoch,
                         "snapshots": exp_snap_count,
@@ -1003,7 +721,6 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                         "tf": tf_count,
                         "registered_clouds": cloud_count,
                         "published": publish_count,
-                        "slow_published": slow_publish_count,
                     },
                     "rss_bytes": lingtu_zenoh_bus::process_rss_bytes(),
                     "shm": {
@@ -1016,19 +733,17 @@ fn run(cfg: CliConfig) -> Result<(), String> {
             }
         }
 
+        let target_sleep = if active {
+            tick_dur
+        } else {
+            tick_dur.max(Duration::from_millis(50))
+        };
         let elapsed = loop_start.elapsed();
-        if elapsed < tick_dur {
-            thread::sleep(tick_dur - elapsed);
+        if elapsed < target_sleep {
+            thread::sleep(target_sleep - elapsed);
         }
     }
 
-    {
-        let (lock, cv) = &*worker_slot;
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        g.stop = true;
-        cv.notify_one();
-    }
-    let _ = worker_handle.join();
     if let Some(ref path) = cfg.status_file {
         let body = json!({
             "schema_version": "lingtu.traversability.status.v2",
@@ -1036,12 +751,12 @@ fn run(cfg: CliConfig) -> Result<(), String> {
             "runtime": "rust",
             "stamp_s": now_unix_s(),
             "domain_id": cfg.domain_id,
+            "raycast_threads": cfg.raycast_threads,
             "counters": {
                 "odom": odom_count,
                 "tf": tf_count,
                 "registered_clouds": cloud_count,
                 "published": publish_count,
-                "slow_published": slow_publish_count,
             },
         });
         write_status_atomic(path, &body);
@@ -1060,6 +775,7 @@ pub fn run_cli() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    apply_raycast_thread_cap(cfg.raycast_threads);
     if let Err(e) = run(cfg) {
         eprintln!("lingtu_traversability_dds: {e}");
         return ExitCode::from(1);
@@ -1104,5 +820,60 @@ mod tests {
             resolve_dynamic_exp_identity(None, None),
             (true, String::new(), 0)
         );
+    }
+
+    #[test]
+    fn parse_support_height() {
+        let cfg = parse_args(&["--support-height-m".into(), "0.42".into()])
+            .unwrap()
+            .unwrap();
+        assert!((cfg.support_height_m - 0.42).abs() < 1e-9);
+        let fallback = parse_args(&["--support-height-m".into(), "-0.5".into()])
+            .unwrap()
+            .unwrap();
+        assert!((fallback.support_height_m - 0.39).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_raycast_threads_clamps() {
+        let def = parse_args(&[]).unwrap().unwrap();
+        assert_eq!(def.raycast_threads, 1);
+        let lo = parse_args(&["--raycast-threads".into(), "0".into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(lo.raycast_threads, 1);
+        let two = parse_args(&["--raycast-threads".into(), "2".into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(two.raycast_threads, 2);
+        let hi = parse_args(&["--raycast-threads".into(), "16".into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(hi.raycast_threads, 2);
+    }
+
+    // Non-explore modes (teleop, teleop_avoid, static-map nav) stay idle unless UI
+    // subscribes to /nav/traversability or exploration activates.
+    #[test]
+    fn idle_gate_skips_non_explore_modes() {
+        let auto = Some(enums::NavigationControlMode::AUTONOMY);
+        let teleop = Some(enums::NavigationControlMode::TELEOP);
+        let teleop_avoid = Some(enums::NavigationControlMode::TELEOP_AVOID);
+
+        // Teleop / teleop_avoid / static-map nav idle when only navd/explore keep exp subs open.
+        assert!(!should_process_cloud(true, teleop, false, false, false, false, true, false));
+        assert!(!should_process_cloud(true, teleop_avoid, false, false, false, false, true, false));
+        assert!(!should_process_cloud(true, auto, true, false, false, false, true, false));
+
+        // Initial warmup, explicit UI /nav/traversability, explore mode, mapless autonomy,
+        // dedicated LINGTU_EXPLORE_ROUTE, and standalone (no navd) all process immediately.
+        assert!(should_process_cloud(true, teleop_avoid, false, false, false, false, true, true));
+        assert!(should_process_cloud(true, teleop_avoid, false, false, true, false, false, false));
+        assert!(should_process_cloud(true, auto, true, true, false, false, true, false));
+        assert!(should_process_cloud(true, auto, false, false, false, false, true, false));
+        assert!(should_process_cloud(false, auto, true, false, false, false, true, false));
+        assert!(should_process_cloud(true, None, false, false, false, false, true, false));
+        // Zero subscribers always stay idle.
+        assert!(!should_process_cloud(true, None, false, true, false, false, false, true));
     }
 }

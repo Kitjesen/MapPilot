@@ -428,7 +428,12 @@ class FrameSynchronizer:
                 return None
             return self._drop("odom_time_skew", timestamp)
         try:
-            source = _pose_matrix(odometry)
+            source = _interpolated_pose_matrix(
+                self._odometry,
+                odometry,
+                timestamp,
+                max_span_s=2.0 * self._max_odom_age_s,
+            )
         except (TypeError, ValueError, ZeroDivisionError):
             return self._drop("invalid_odometry_pose", timestamp)
         map_odom: Transform | None = None
@@ -534,6 +539,68 @@ def _pose_matrix(odometry: Odometry) -> np.ndarray:
     matrix = np.eye(4, dtype=np.float64)
     matrix[:3, :3] = odometry.pose.orientation.normalize().to_rotation_matrix()
     matrix[:3, 3] = [odometry.pose.x, odometry.pose.y, odometry.pose.z]
+    return cast(np.ndarray, matrix)
+
+
+def _interpolated_pose_matrix(
+    samples: list[Odometry],
+    nearest: Odometry,
+    timestamp: float,
+    *,
+    max_span_s: float,
+) -> np.ndarray:
+    """Linearly interpolate translation and SLERP orientation when bracketing odom exists."""
+    before: Odometry | None = None
+    after: Odometry | None = None
+    for s in samples:
+        if s.frame_id != nearest.frame_id or not _timestamp_is_valid(s.ts):
+            continue
+        ts = float(s.ts)
+        if ts <= timestamp and (before is None or ts > float(before.ts)):
+            before = s
+        if ts >= timestamp and (after is None or ts < float(after.ts)):
+            after = s
+    if (
+        before is None
+        or after is None
+        or before is after
+        or float(after.ts) - float(before.ts) <= 1e-6
+        or float(after.ts) - float(before.ts) > max(max_span_s, 0.25)
+    ):
+        return _pose_matrix(nearest)
+
+    alpha = (timestamp - float(before.ts)) / (float(after.ts) - float(before.ts))
+    alpha = max(0.0, min(1.0, alpha))
+    q0 = before.pose.orientation.normalize()
+    q1 = after.pose.orientation.normalize()
+    v0 = np.array([q0.x, q0.y, q0.z, q0.w], dtype=np.float64)
+    v1 = np.array([q1.x, q1.y, q1.z, q1.w], dtype=np.float64)
+    dot = float(np.dot(v0, v1))
+    if dot < 0.0:
+        v1 = -v1
+        dot = -dot
+    if dot > 0.9995:
+        q = v0 + alpha * (v1 - v0)
+        q /= max(float(np.linalg.norm(q)), 1e-12)
+    else:
+        theta = math.acos(min(1.0, max(-1.0, dot)))
+        sin_t = math.sin(theta)
+        q = (math.sin((1.0 - alpha) * theta) / sin_t) * v0 + (math.sin(alpha * theta) / sin_t) * v1
+    qx, qy, qz, qw = (float(v) for v in q)
+    matrix = np.eye(4, dtype=np.float64)
+    matrix[:3, :3] = np.array(
+        [
+            [1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy - qz * qw), 2.0 * (qx * qz + qy * qw)],
+            [2.0 * (qx * qy + qz * qw), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz - qx * qw)],
+            [2.0 * (qx * qz - qy * qw), 2.0 * (qy * qz + qx * qw), 1.0 - 2.0 * (qx * qx + qy * qy)],
+        ],
+        dtype=np.float64,
+    )
+    matrix[:3, 3] = [
+        before.pose.x + alpha * (after.pose.x - before.pose.x),
+        before.pose.y + alpha * (after.pose.y - before.pose.y),
+        before.pose.z + alpha * (after.pose.z - before.pose.z),
+    ]
     return cast(np.ndarray, matrix)
 
 

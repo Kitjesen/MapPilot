@@ -25,7 +25,6 @@ mod tests;
 use maps::*;
 
 pub const DYNAMIC_PREDICTION_HORIZON_S: f64 = 1.0;
-pub const MAX_DYNAMIC_PREDICTION_POINTS: usize = 800;
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
@@ -61,11 +60,9 @@ const SUPPORT_DIRECTIONS: [[f64; 2]; 16] = [
 pub struct LtMotionLayerConfig {
     pub voxel_size_m: f64,
     pub decay_s: f64,
-    pub inflation_radius_m: f64,
     pub ray_clear_max_range_m: f64,
     pub ray_clearing_interval_s: f64,
     pub max_clearing_rays: usize,
-    pub min_hits: i32,
     pub static_min_frames: u32,
     pub free_min_frames: u32,
     pub static_free_min_frames: u32,
@@ -88,11 +85,9 @@ impl Default for LtMotionLayerConfig {
         Self {
             voxel_size_m: 0.08,
             decay_s: 0.45,
-            inflation_radius_m: 0.12,
             ray_clear_max_range_m: 3.5,
             ray_clearing_interval_s: 0.0,
             max_clearing_rays: 512,
-            min_hits: 1,
             static_min_frames: 3,
             free_min_frames: 2,
             static_free_min_frames: 4,
@@ -139,39 +134,6 @@ pub struct LtSensorOrigin {
     pub y: f64,
     pub z: f64,
     pub valid: u8,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct LtMotionCellQuery {
-    /// 0 = Unknown, 1 = Free, 2 = Occupied, 3 = Static, 4 = Cleared
-    pub state: i32,
-    pub x: f32,
-    pub y: f32,
-    pub z: f32,
-    pub height: f32,
-    pub hits: i32,
-    pub hit_frames: u32,
-    pub free_frames: u32,
-    pub last_hit_s: f64,
-    pub last_free_s: f64,
-}
-
-impl Default for LtMotionCellQuery {
-    fn default() -> Self {
-        Self {
-            state: 0,
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
-            height: 0.0,
-            hits: 0,
-            hit_frames: 0,
-            free_frames: 0,
-            last_hit_s: -1.0,
-            last_free_s: -1.0,
-        }
-    }
 }
 
 #[repr(C)]
@@ -404,8 +366,6 @@ pub struct MotionLayer {
     current_stamp_s: f64,
     current_stamp_repeated: bool,
     current_hit_packed: Vec<u64>,
-    current_hit_indices: Vec<u32>,
-    hit_entries_compacted: bool,
     current_hit_overflow: Vec<VoxelKey>,
     ray_scratch: Vec<[f64; 4]>,
     hit_dilated_grid: LocalBitGrid3D,
@@ -454,8 +414,6 @@ impl MotionLayer {
             current_stamp_s: -1.0,
             current_stamp_repeated: false,
             current_hit_packed: Vec::new(),
-            current_hit_indices: Vec::new(),
-            hit_entries_compacted: false,
             current_hit_overflow: Vec::new(),
             ray_scratch: Vec::new(),
             hit_dilated_grid: LocalBitGrid3D::default(),
@@ -497,11 +455,9 @@ impl MotionLayer {
     pub fn configure(&mut self, mut config: LtMotionLayerConfig) {
         config.voxel_size_m = positive_or(config.voxel_size_m, 0.08);
         config.decay_s = config.decay_s.max(0.0);
-        config.inflation_radius_m = config.inflation_radius_m.max(0.0);
         config.ray_clear_max_range_m = config.ray_clear_max_range_m.max(0.0);
         config.ray_clearing_interval_s = config.ray_clearing_interval_s.max(0.0);
         config.max_clearing_rays = config.max_clearing_rays.max(1);
-        config.min_hits = config.min_hits.max(1);
         config.static_min_frames = config.static_min_frames.max(1);
         config.free_min_frames = config.free_min_frames.max(1);
         config.static_free_min_frames = config.static_free_min_frames.max(config.free_min_frames);
@@ -520,25 +476,11 @@ impl MotionLayer {
         config.dynamic_match_distance_m = positive_or(config.dynamic_match_distance_m, 0.75);
         self.inv_voxel_size = 1.0 / config.voxel_size_m;
         self.config = config;
-        self.refresh_stats();
     }
 
     #[inline(always)]
     fn make_key(&self, x: f32, y: f32, z: f32) -> VoxelKey {
         make_key_for_inv(x, y, z, self.inv_voxel_size)
-    }
-
-    #[inline]
-    fn is_stale(&self, cell: &Cell, now_s: f64) -> bool {
-        if self.config.decay_s <= 0.0 {
-            return false;
-        }
-        let age_source = if matches!(cell.state, CellState::Free | CellState::Cleared) {
-            cell.last_free_s
-        } else {
-            cell.last_hit_s
-        };
-        age_source >= 0.0 && now_s - age_source > self.config.decay_s
     }
 
     #[inline(always)]
@@ -754,19 +696,6 @@ impl MotionLayer {
             }
         }
         false
-    }
-
-    pub fn update(&mut self, xyzh: &[f32], stamp_s: f64) {
-        let count = xyzh.len() / 4;
-        self.current_stamp_repeated = same_frame(self.current_stamp_s, stamp_s);
-        self.current_hit_packed.clear();
-        self.current_hit_indices.clear();
-        self.hit_entries_compacted = false;
-        self.current_hit_overflow.clear();
-        self.current_dynamic_keys.clear();
-        self.current_stamp_s = stamp_s;
-        self.ingest_hits(xyzh, count, None, stamp_s);
-        self.prune(stamp_s);
     }
 
     fn ingest_hits(
@@ -1034,8 +963,6 @@ impl MotionLayer {
         let count = xyzh.len() / 4;
         self.current_stamp_repeated = same_frame(self.current_stamp_s, stamp_s);
         self.current_hit_packed.clear();
-        self.current_hit_indices.clear();
-        self.hit_entries_compacted = false;
         self.current_hit_overflow.clear();
         self.current_dynamic_keys.clear();
         self.current_stamp_s = stamp_s;
@@ -1889,7 +1816,6 @@ impl MotionLayer {
         self.last_prune_s = now_s;
         self.stats.prune_passes += 1;
         if self.config.decay_s <= 0.0 {
-            self.refresh_stats();
             return;
         }
         let decay_s = self.config.decay_s;
@@ -1980,56 +1906,10 @@ impl MotionLayer {
         self.stats = s;
     }
 
-    pub fn query(&self, x: f32, y: f32, z: f32, now_s: f64) -> LtMotionCellQuery {
-        let key = self.make_key(x, y, z);
-        if let Some(cell) = self.hit_cells.find(key) {
-            if self.is_stale(cell, now_s) {
-                return LtMotionCellQuery::default();
-            }
-            return LtMotionCellQuery {
-                state: cell.state as i32,
-                x: cell.x,
-                y: cell.y,
-                z: cell.z,
-                height: cell.height,
-                hits: cell.hits,
-                hit_frames: cell.hit_frames,
-                free_frames: cell.free_frames,
-                last_hit_s: cell.last_hit_s,
-                last_free_s: cell.last_free_s,
-            };
-        }
-        if let Some(free_cell) = self.free_cells.find(key) {
-            let free_decay_s = (self.config.decay_s * 5.0).max(2.5);
-            if self.config.decay_s > 0.0
-                && free_cell.last_free_s >= 0.0
-                && now_s - free_cell.last_free_s > free_decay_s
-            {
-                return LtMotionCellQuery::default();
-            }
-            let voxel = self.config.voxel_size_m as f32;
-            return LtMotionCellQuery {
-                state: CellState::Free as i32,
-                x: ((key.x as f32) + 0.5) * voxel,
-                y: ((key.y as f32) + 0.5) * voxel,
-                z: ((key.z as f32) + 0.5) * voxel,
-                height: 0.0,
-                hits: 0,
-                hit_frames: 0,
-                free_frames: free_cell.free_frames,
-                last_hit_s: -1.0,
-                last_free_s: free_cell.last_free_s,
-            };
-        }
-        LtMotionCellQuery::default()
-    }
-
     pub fn clear(&mut self) {
         self.hit_cells.clear();
         self.free_cells.clear();
         self.current_hit_packed.clear();
-        self.current_hit_indices.clear();
-        self.hit_entries_compacted = false;
         self.current_hit_overflow.clear();
         self.ray_scratch.clear();
         self.hit_dilated_grid.clear();
@@ -2073,16 +1953,6 @@ impl MotionLayer {
     }
 
     #[inline]
-    pub fn size(&self) -> usize {
-        self.stats.obstacle_cells
-    }
-
-    #[inline]
-    pub fn stats(&self) -> LtMotionLayerStats {
-        self.stats
-    }
-
-    #[inline]
     pub fn dynamic_clusters(&self) -> &[LtDynamicCluster] {
         &self.last_clusters_scratch
     }
@@ -2097,44 +1967,6 @@ impl MotionLayer {
     #[inline]
     pub fn predicted_volumes(&self) -> &[LtPredictedVolume] {
         &self.last_volumes_scratch
-    }
-
-    fn refresh_stats(&mut self) {
-        let raycast_rays = self.stats.raycast_rays;
-        let raycast_voxels = self.stats.raycast_voxels;
-        let ray_cleared_cells = self.stats.ray_cleared_cells;
-        let prune_passes = self.stats.prune_passes;
-        let mut s = LtMotionLayerStats {
-            raycast_rays,
-            raycast_voxels,
-            ray_cleared_cells,
-            prune_passes,
-            free_cells: self.free_cells.size(),
-            cells: self.hit_cells.size() + self.free_cells.size(),
-            dynamic_cells: self.current_dynamic_keys.size(),
-            ..LtMotionLayerStats::default()
-        };
-        let mut tally = |cell: &Cell| match cell.state {
-            CellState::Free => s.free_cells += 1,
-            CellState::Occupied => {
-                s.occupied_cells += 1;
-                s.obstacle_cells += 1;
-            }
-            CellState::Static => {
-                s.static_cells += 1;
-                s.obstacle_cells += 1;
-            }
-            CellState::Cleared => s.cleared_cells += 1,
-        };
-        for shard in &self.hit_cells.shards {
-            for entry in &shard.map.entries {
-                tally(&entry.value);
-            }
-        }
-        for cell in self.hit_cells.overflow.values() {
-            tally(cell);
-        }
-        self.stats = s;
     }
 }
 
