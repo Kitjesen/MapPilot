@@ -258,7 +258,6 @@ def test_field_driver_service_is_native_product_entrypoint() -> None:
     loop_rs = _read("src/kernels/drivers/motion_core/src/runtime/runner.rs")
     bus_rs = _read("src/kernels/drivers/motion_core/src/runtime/bus.rs")
     status = _read("src/kernels/drivers/motion_core/src/status.rs")
-    writer_gate = _read("src/kernels/drivers/motion_core/src/writer_gate.rs")
     doso = _read("src/kernels/drivers/motion_core/src/runtime/doso.rs")
     core = _read("src/kernels/drivers/motion_core/src/core.rs")
 
@@ -284,12 +283,11 @@ def test_field_driver_service_is_native_product_entrypoint() -> None:
     assert "best_effort_stop(body, bus, ActionReason::Shutdown)" in loop_rs
     assert "backend_errors" in status
     assert "state.core.take(send_time_ns)" in loop_rs
-    assert "let writer_decision = state.update_writer_gate(bus);" in loop_rs
-    assert "if !writer_decision.ready" in loop_rs
+    assert "state.observe_cmd_writers(bus, now_ns);" in loop_rs
     assert "body.stop()" in loop_rs
     assert "self.cmd_sub.matched_publishers()" in bus_rs
-    assert '"missing_cmd_vel_writer"' in writer_gate
-    assert '"ambiguous_cmd_vel_writers"' in writer_gate
+    assert '"missing_cmd_vel_writer"' in loop_rs
+    assert '"ambiguous_cmd_vel_writers"' in loop_rs
     assert "matched_cmd_vel_writers" in status
     assert "cmd_vel_writer_ready" in status
     assert 'frame == "body" || frame == "base_link"' in core
@@ -871,7 +869,6 @@ def test_real_nav_preflight_and_runner_support_pcd_only_maps_without_octomap(tmp
             "local_planner": "scan",
             "publish_cmd_vel": True,
             "check_obstacle": True,
-            "use_traversability_cost": False,
             "allow_teleop_takeover": True,
             "teleop_local_planner": True,
         },
@@ -950,7 +947,6 @@ def test_thunder_nav_dds_service_diagnoses_missing_endpoint_binary() -> None:
     assert "LINGTU_NAV_CHECK_OBSTACLE" in config_source
     assert "LINGTU_NAV_MAX_SPEED_MPS" in config_source
     assert "LINGTU_NAV_MAX_ACCEL_MPS2" in config_source
-    assert "--traversability-hard-cost" in config_source
     assert "LINGTU_NAV_VEHICLE_LENGTH_M" in config_source
     assert "LINGTU_NAV_VEHICLE_WIDTH_M" in config_source
     assert "LINGTU_NAV_SENSOR_OFFSET_Z_M" in config_source
@@ -1292,14 +1288,13 @@ def test_native_endpoint_uses_and_reports_compiled_product_motion_parameters() -
 
     for key in (
         "LINGTU_NAV_GOAL_REACHED_M",
-        "LINGTU_NAV_PATH_FOLLOWER_GOAL_TOLERANCE_M",
-        "LINGTU_NAV_PATH_FOLLOWER_LOOKAHEAD_M",
         "LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS",
         "LINGTU_NAV_PATH_FOLLOWER_MIN_SPEED_MPS",
         "LINGTU_NAV_PATH_FOLLOWER_MAX_ACCEL_MPS2",
-        "--waypoint-reached-m",
-        "--teleop-planner-horizon-m",
-        "--teleop-planner-max-deviation-deg",
+        "LINGTU_NAV_PATH_FOLLOWER_HEADING_ALIGN_ENTER_RAD",
+        "LINGTU_NAV_PATH_FOLLOWER_HEADING_ALIGN_EXIT_RAD",
+        "LINGTU_TELEOP_MAX_SPEED_MPS",
+        "LINGTU_TELEOP_MAX_YAW_RATE",
     ):
         assert key in config
     assert '"native_product":' in status
@@ -1446,7 +1441,6 @@ def test_sync_stack_target(tmp_path: Path, monkeypatch) -> None:
             "local_planner": "scan",
             "publish_cmd_vel": True,
             "check_obstacle": True,
-            "use_traversability_cost": False,
             "allow_teleop_takeover": True,
             "teleop_local_planner": True,
         },

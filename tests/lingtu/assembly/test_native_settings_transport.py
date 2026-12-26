@@ -16,9 +16,8 @@ from lingtu.assembly.compile_plan import compile_run_plan
 ROOT = Path(__file__).resolve().parents[3]
 NAVD_CONFIG = ROOT / "src/kernels/nav/nav_rt/src/navd.rs"
 
-# Session-bound paths/identities and internal pure-Rust navd overrides not owned
-# by the compiled RunPlan setting tables.
-_NON_RUNPLAN_FIELDS = frozenset(
+# Session-bound paths/identities not owned by the compiled RunPlan setting tables.
+_SESSION_BOUND_FIELDS = frozenset(
     {
         "domain_id",
         "product_session_id",
@@ -31,15 +30,47 @@ _NON_RUNPLAN_FIELDS = frozenset(
         "estop_latch_file",
         "geofence_file",
         "inspection_dir",
-        "obstacle_voxel_size_m",
+    }
+)
+
+# Deliberately internal pure-Rust navd overrides (kinematics, recovery, glass, terrain semantics).
+_INTERNAL_NAVD_FIELDS = frozenset(
+    {
         "live_obstacle_inflation_radius_m",
         "local_block_replan_timeout_s",
         "max_recoveries",
         "recovery_rotate_speed",
         "recovery_timeout_s",
         "require_localization_health",
+        "glass_depth_enabled",
+        "glass_spec_intensity_min",
+        "terrain_semantics_enabled",
+        "terrain_cost_params.risk_weight",
+        "terrain_cost_params.non_pref_weight",
+        "terrain_cost_params.unsteppable_bonus",
+        "terrain_cost_params.min_observed",
+        "terrain_cost_params.support_height_m",
     }
 )
+
+# Camera-profile-only depth supplement settings (not emitted by the standard nav variant).
+_CAMERA_PROFILE_FIELDS = frozenset(
+    {
+        "depth_supplement.enabled",
+        "depth_supplement.camera_to_body",
+        "depth_supplement.extrinsic_set",
+        "depth_supplement.depth_scale",
+        "depth_supplement.min_range_m",
+        "depth_supplement.max_range_m",
+        "depth_supplement.max_hz",
+        "depth_supplement.pixel_stride",
+        "depth_supplement.confirm_frames",
+        "depth_supplement.ttl_s",
+        "depth_supplement.shm_name",
+    }
+)
+
+_NON_RUNPLAN_FIELDS = _SESSION_BOUND_FIELDS | _INTERNAL_NAVD_FIELDS | _CAMERA_PROFILE_FIELDS
 
 _REQUIRED_SETTINGS_FIELDS = frozenset(
     {
@@ -55,7 +86,6 @@ _REQUIRED_SETTINGS_FIELDS = frozenset(
         "max_accel_mps2",
         "max_yaw_rate_rad_s",
         "max_yaw_accel_rad_s2",
-        "lookahead_m",
         "teleop_max_speed_mps",
         "teleop_max_yaw_rate",
         "velocity_smoother_enabled",
@@ -67,6 +97,14 @@ _REQUIRED_SETTINGS_FIELDS = frozenset(
         "collision_cylinder_offset_m",
         "collision_clearance_below_m",
         "collision_clearance_above_m",
+        "max_step_height_m",
+        "min_tread_depth_m",
+        "max_climb_pitch_rad",
+        "lower_body_half_length_m",
+        "lower_body_half_width_m",
+        "wheelbase_half_length_m",
+        "track_half_width_m",
+        "obstacle_voxel_size_m",
         "live_obstacle_ray_clear_max_range_m",
         "odom_max_age_s",
         "cloud_max_age_s",

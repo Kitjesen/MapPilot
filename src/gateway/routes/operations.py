@@ -231,6 +231,12 @@ async def relocalize(gw: Any, body: LocalizationRelocalizationRequest):
                             if isinstance(released, Mapping)
                             else "navd_hold_release_failed"
                         )
+                    elif getattr(released, "relocalization_pending", False):
+                        ok = False
+                        release_error = str(
+                            getattr(released, "last_error", None)
+                            or "navd_hold_release_failed"
+                        )
                 except Exception as exc:
                     ok = False
                     release_error = str(exc) or "navd_hold_release_failed"

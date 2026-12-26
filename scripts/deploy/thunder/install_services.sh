@@ -67,13 +67,17 @@ prepare_shared_runtime_environment() {
     sudo install -d -o lingtu -g lingtu -m 0750 /var/lib/lingtu/task_journal
     sudo install -d -o lingtu -g lingtu -m 0750 /var/lib/lingtu/inspection
     sudo install -d -o lingtu -g lingtu -m 0750 /var/lib/lingtu/inspection_evidence
+    sudo install -d -o lingtu -g lingtu -m 0750 /var/lib/lingtu/models
+    sudo install -d -o lingtu -g lingtu -m 0750 /var/lib/lingtu/trt_cache
     sudo chown lingtu:lingtu /var/lib/lingtu
     sudo chown -R lingtu:lingtu \
         /var/lib/lingtu/maps \
         /var/lib/lingtu/logs \
         /var/lib/lingtu/task_journal \
         /var/lib/lingtu/inspection \
-        /var/lib/lingtu/inspection_evidence
+        /var/lib/lingtu/inspection_evidence \
+        /var/lib/lingtu/models \
+        /var/lib/lingtu/trt_cache
 
     sudo mkdir -p "${config_dir}"
     install_lingtu_python_env "${config_dir}/python.env" "${PYTHON_BIN}"

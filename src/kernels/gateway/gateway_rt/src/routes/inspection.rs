@@ -21,7 +21,7 @@ use crate::http_util::{
     caller_client_id, error_response, is_safe_id, json_response, parse_query_map,
     run_blocking_result, unix_now_s, HttpErr, JsonBody, OptionalJsonBody,
 };
-use crate::routes::navigation::resolve_goal_z;
+use crate::routes::navigation::resolve_goal_z_for_map_async;
 use crate::state::GatewayState;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -649,15 +649,17 @@ async fn upsert_route_inner(
                 format!("Point '{pid}' coordinates must be finite"),
             );
         }
-        let z_m = match resolve_goal_z(&state, pt.z) {
+        let z_m = match resolve_goal_z_for_map_async(
+            &state,
+            req_map_id.as_deref(),
+            pt.x,
+            pt.y,
+            pt.z,
+        )
+        .await
+        {
             Ok(v) => v,
-            Err(code) => {
-                return error_response(
-                    StatusCode::CONFLICT,
-                    code,
-                    "Map localization transform is not ready for 2D inspection waypoint",
-                );
-            }
+            Err(err) => return err.into_response(),
         };
         points.push(Point {
             id: pid.into_bytes(),

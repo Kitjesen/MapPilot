@@ -41,18 +41,42 @@ pub const DEFAULT_TELEOP_DEADMAN_MS: u64 = 500;
 pub const DEFAULT_FRESHNESS_SECS: u64 = 3;
 pub const DEFAULT_TELEOP_MAX_LINEAR_MPS: f64 = 1.0;
 pub const DEFAULT_TELEOP_MAX_YAW_RPS: f64 = 1.0;
+pub const DEFAULT_SUPPORT_HEIGHT_M: f64 = 0.45;
 
-fn env_positive_f64(keys: &[&str], default: f64, min: f64, max: f64) -> f64 {
-    for key in keys {
-        if let Ok(raw) = std::env::var(key) {
-            if let Ok(val) = raw.trim().parse::<f64>() {
-                if val.is_finite() && val > 0.0 {
-                    return val.clamp(min, max);
-                }
-            }
-        }
+pub fn mapd_query_timeout_ms(request: &Value) -> u64 {
+    let action = request.get("action").and_then(Value::as_str).unwrap_or("");
+    match action {
+        "activate_map" | "save_map" => 10_000,
+        "crop_pcd"
+        | "import_pcd"
+        | "set_stair"
+        | "delete_stair"
+        | "save_edited_source"
+        | "preview_source_edits"
+        | "edit_octomap_voxels" => 60_000,
+        a if a.starts_with("build_") => 60_000,
+        _ => 3_000,
     }
-    default
+}
+
+pub(crate) fn env_nonempty(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        std::env::var(key)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    })
+}
+
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    env_nonempty(&["HOME", "USERPROFILE"]).map(PathBuf::from)
+}
+
+pub(crate) fn env_positive_f64(keys: &[&str], default: f64, min: f64, max: f64) -> f64 {
+    env_nonempty(keys)
+        .and_then(|raw| raw.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(default, |v| v.clamp(min, max))
 }
 
 #[derive(Debug, Clone)]
@@ -94,132 +118,58 @@ pub struct GatewayConfig {
 }
 
 fn default_inspection_dir() -> PathBuf {
-    if let Ok(raw) = std::env::var("LINGTU_INSPECTION_DIR") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
+    if let Some(p) = env_nonempty(&["LINGTU_INSPECTION_DIR"]) {
+        return PathBuf::from(p);
     }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    match home {
-        Some(h) => PathBuf::from(h).join("data").join("lingtu").join("inspection"),
+    match home_dir() {
+        Some(h) => h.join("data").join("lingtu").join("inspection"),
         None => PathBuf::from("data/lingtu/inspection"),
     }
 }
 
 impl Default for GatewayConfig {
     fn default() -> Self {
-        let whep_url = std::env::var("LINGTU_WHEP_URL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("LINGTU_WEBRTC_URL")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            })
+        let whep_url = env_nonempty(&["LINGTU_WHEP_URL", "LINGTU_WEBRTC_URL"])
             .unwrap_or_else(|| "http://127.0.0.1:9090".to_owned());
-        let agent_upstream = std::env::var("LINGTU_AGENT_UPSTREAM_URL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let brainstem_admin_url = std::env::var("LINGTU_BRAINSTEM_ADMIN_URL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty() && s != "-");
-        let robot_model = std::env::var("LINGTU_ROBOT_MODEL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default();
-        let slam_status_path = std::env::var("LINGTU_SLAM_STATUS_FILE")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        let agent_upstream = env_nonempty(&["LINGTU_AGENT_UPSTREAM_URL"]);
+        let brainstem_admin_url =
+            env_nonempty(&["LINGTU_BRAINSTEM_ADMIN_URL"]).filter(|s| s != "-");
+        let robot_model = env_nonempty(&["LINGTU_ROBOT_MODEL"]).unwrap_or_default();
+        let slam_status_path = env_nonempty(&["LINGTU_SLAM_STATUS_FILE", "LINGTU_SLAM_STATUS_JSON"])
+            .map(PathBuf::from)
             .or_else(|| {
-                std::env::var("LINGTU_SLAM_STATUS_JSON")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .map(|s| PathBuf::from(s.trim()))
-            .or_else(|| {
-                if std::env::var("LINGTU_ENV").as_deref() == Ok("sim") {
-                    std::env::var("LINGTU_SESSION_ROOT")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|root| PathBuf::from(root.trim()).join("slam.status.json"))
-                } else {
-                    None
-                }
+                (std::env::var("LINGTU_ENV").as_deref() == Ok("sim"))
+                    .then(|| env_nonempty(&["LINGTU_SESSION_ROOT"]))
+                    .flatten()
+                    .map(|root| PathBuf::from(root).join("slam.status.json"))
             });
-        let domain_id = std::env::var("LINGTU_DDS_DOMAIN_ID")
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
+        let domain_id = env_nonempty(&["LINGTU_DDS_DOMAIN_ID"])
+            .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(0);
-        let maps_dir = std::env::var("LINGTU_MAPS_DIR")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        let maps_dir = env_nonempty(&["LINGTU_MAPS_DIR"])
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("data/maps"));
         let modes_dir = PathBuf::from("config/system/modes");
-        let robots_dir = std::env::var("LINGTU_ROBOTS_DIR")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        let robots_dir = env_nonempty(&["LINGTU_ROBOTS_DIR"])
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("config/robots"));
         let recording_root = resolve_recording_root();
         let inspection_dir = default_inspection_dir();
-        let web_dist = {
-            let p = PathBuf::from("web/dist");
-            if p.is_dir() {
-                Some(p)
-            } else {
-                None
-            }
-        };
-        let profile = std::env::var("LINGTU_PROFILE")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "standard".to_owned());
-        let robot_name = std::env::var("LINGTU_ROBOT_NAME")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "lingtu".to_owned());
-        let camera_shm_name = std::env::var("LINGTU_CAMERA_COLOR_SHM")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        let web_dist = PathBuf::from("web/dist");
+        let web_dist = web_dist.is_dir().then_some(web_dist);
+        let profile = env_nonempty(&["LINGTU_PROFILE"]).unwrap_or_else(|| "standard".to_owned());
+        let robot_name =
+            env_nonempty(&["LINGTU_ROBOT_NAME"]).unwrap_or_else(|| "lingtu".to_owned());
+        let camera_shm_name = env_nonempty(&["LINGTU_CAMERA_COLOR_SHM"])
             .unwrap_or_else(|| "/lingtu_camera_color".to_owned());
-        let depth_shm_name = std::env::var("LINGTU_CAMERA_DEPTH_SHM")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        let depth_shm_name = env_nonempty(&["LINGTU_CAMERA_DEPTH_SHM"])
             .unwrap_or_else(|| "/lingtu_camera_depth".to_owned());
-        let vision_service_url = std::env::var("LINGTU_VISION_URL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let yolo_trt_engine = std::env::var("LINGTU_YOLO_TRT_ENGINE")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let dino_trt_engine = std::env::var("LINGTU_DINO_TRT_ENGINE")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let vlm_url = std::env::var("LINGTU_VLM_URL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let vlm_model = std::env::var("LINGTU_VLM_MODEL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default();
-        let vlm_api_key = std::env::var("LINGTU_VLM_API_KEY")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let vision_service_url = env_nonempty(&["LINGTU_VISION_URL"]);
+        let yolo_trt_engine = env_nonempty(&["LINGTU_YOLO_TRT_ENGINE"]).map(PathBuf::from);
+        let dino_trt_engine = env_nonempty(&["LINGTU_DINO_TRT_ENGINE"]).map(PathBuf::from);
+        let vlm_url = env_nonempty(&["LINGTU_VLM_URL"]);
+        let vlm_model = env_nonempty(&["LINGTU_VLM_MODEL"]).unwrap_or_default();
+        let vlm_api_key = env_nonempty(&["LINGTU_VLM_API_KEY"]);
         let teleop_max_linear_mps = env_positive_f64(
             &["LINGTU_TELEOP_MAX_SPEED_MPS", "LINGTU_TELEOP_MAX_LINEAR_MPS"],
             DEFAULT_TELEOP_MAX_LINEAR_MPS,
@@ -238,16 +188,9 @@ impl Default for GatewayConfig {
             0.05,
             5.0,
         );
-
-        let cloud_gateway_url = std::env::var("DOSO_VOICE_GATEWAY_URL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let cloud_gateway_token = std::env::var("DOSO_VOICE_GATEWAY_TOKEN")
-            .or_else(|_| std::env::var("DOSO_DEVICE_TOKEN"))
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let cloud_gateway_url = env_nonempty(&["DOSO_VOICE_GATEWAY_URL"]);
+        let cloud_gateway_token =
+            env_nonempty(&["DOSO_VOICE_GATEWAY_TOKEN", "DOSO_DEVICE_TOKEN"]);
 
         Self {
             host: "0.0.0.0".to_owned(),
@@ -374,7 +317,7 @@ pub struct WaypointDispatchItem {
     pub pass_through: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct WaypointMissionCommand {
     pub client_id: String,
     pub task_id: String,
@@ -716,6 +659,7 @@ pub trait RuntimeBackend: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn configure_nav_mode_with_epoch(
         &self,
+        mode_name: &str,
         control_mode: i32,
         teleop_local_planner: bool,
         map_id: &str,
@@ -723,7 +667,7 @@ pub trait RuntimeBackend: Send + Sync {
         map_content_epoch: i64,
         reason: &str,
     ) -> Result<CommandOutcome, String> {
-        let _ = map_content_epoch;
+        let _ = (mode_name, map_content_epoch);
         self.configure_nav_mode(control_mode, teleop_local_planner, map_id, map_path, reason)
     }
 
@@ -858,6 +802,14 @@ pub trait RuntimeBackend: Send + Sync {
     ) -> Result<SlamRelocOutcome, String>;
 
     fn mapd_query(&self, request: Value) -> Result<Option<Value>, String>;
+
+    fn mapd_query_with_timeout(
+        &self,
+        request: Value,
+        _timeout_ms: u64,
+    ) -> Result<Option<Value>, String> {
+        self.mapd_query(request)
+    }
 
     fn map_activation(
         &self,
@@ -1038,6 +990,71 @@ fn json_str(v: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+const LOC_HEALTH_U64_KEYS: &[&str] = &["source_epoch", "map_frame_jump_sequence"];
+const LOC_HEALTH_STR_KEYS: &[&str] = &["runtime_instance_id"];
+const LOC_HEALTH_F64_KEYS: &[&str] = &["relocalization_quality"];
+const LOC_HEALTH_VAL_KEYS: &[&str] = &["relocalization_progress"];
+
+const LOC_SLAM_RATE_KEYS: &[&str] = &[
+    "imu_input_hz",
+    "lidar_input_hz",
+    "slam_tick_hz",
+    "processed_scan_hz",
+];
+const LOC_SLAM_F64_KEYS: &[&str] = &[
+    "status_target_hz",
+    "imu_input_hz",
+    "lidar_input_hz",
+    "slam_tick_hz",
+    "processed_scan_hz",
+    "scan_start_s",
+    "scan_end_s",
+    "last_imu_s",
+];
+const LOC_SLAM_U64_KEYS: &[&str] = &[
+    "imu_buffer",
+    "lidar_buffer",
+    "imu_batch",
+    "dropped_lidar_frames",
+    "dropped_imu_frames",
+    "sync_wait_count",
+    "imu_rollback_count",
+    "lidar_rollback_count",
+];
+const LOC_SLAM_STR_KEYS: &[&str] = &[
+    "registered_cloud_frame_id",
+    "map_cloud_frame_id",
+    "scene_mode",
+];
+const LOC_SLAM_BOOL_KEYS: &[&str] = &["map_frame_jump"];
+const LOC_SLAM_VAL_KEYS: &[&str] = &["ltlio_velocity", "ltlio_degeneracy", "gnss_fusion_health"];
+const LOC_DIAG_EXPORT_KEYS: &[&str] = &[
+    "status_target_hz",
+    "source_epoch",
+    "imu_buffer",
+    "lidar_buffer",
+    "imu_batch",
+    "dropped_lidar_frames",
+    "dropped_imu_frames",
+    "scan_start_s",
+    "scan_end_s",
+    "last_imu_s",
+    "sync_wait_count",
+    "imu_rollback_count",
+    "lidar_rollback_count",
+    "runtime_instance_id",
+    "registered_cloud_frame_id",
+    "map_cloud_frame_id",
+    "scene_mode",
+    "map_frame_jump",
+    "map_frame_jump_sequence",
+    "relocalization_progress",
+    "relocalization_quality",
+    "ltlio_velocity",
+    "ltlio_degeneracy",
+    "gnss_fusion_health",
+];
+
 #[derive(Debug, Clone)]
 pub struct LocalizationSnapshot {
     pub state: String,
@@ -1051,53 +1068,27 @@ pub struct LocalizationSnapshot {
     pub backend: Option<String>,
     pub algorithm_profile: Option<String>,
     pub native_mode: Option<String>,
+    pub global_map_state: Option<String>,
     pub reason: Option<String>,
     pub alive: Option<bool>,
     pub has_odom: Option<bool>,
     pub confidence: Option<f64>,
-    pub status_target_hz: Option<f64>,
-    pub imu_input_hz: Option<f64>,
-    pub lidar_input_hz: Option<f64>,
-    pub slam_tick_hz: Option<f64>,
-    pub processed_scan_hz: Option<f64>,
     pub registered_points: Option<u64>,
     pub map_points: Option<u64>,
     pub observation_sequence: Option<u64>,
-    pub source_epoch: Option<u64>,
-    pub imu_buffer: Option<u64>,
-    pub lidar_buffer: Option<u64>,
-    pub imu_batch: Option<u64>,
-    pub dropped_lidar_frames: Option<u64>,
-    pub dropped_imu_frames: Option<u64>,
-    pub scan_start_s: Option<f64>,
-    pub scan_end_s: Option<f64>,
-    pub last_imu_s: Option<f64>,
-    pub sync_wait_count: Option<u64>,
-    pub imu_rollback_count: Option<u64>,
-    pub lidar_rollback_count: Option<u64>,
     pub stamp_s: Option<f64>,
     pub snapshot_written_at_s: Option<f64>,
-    pub runtime_instance_id: Option<String>,
-    pub registered_cloud_frame_id: Option<String>,
-    pub map_cloud_frame_id: Option<String>,
-    pub scene_mode: Option<String>,
-    pub map_frame_jump: Option<bool>,
-    pub map_frame_jump_sequence: Option<u64>,
     pub relocalization_supported: Option<bool>,
     pub saved_map_relocalization_supported: Option<bool>,
     pub global_relocalization_supported: Option<bool>,
     pub relocalization_state: Option<String>,
-    pub relocalization_progress: Option<Value>,
-    pub relocalization_quality: Option<f64>,
     pub map_odom_tf: Option<Value>,
     pub map_tracking: Option<Value>,
-    pub ltlio_velocity: Option<Value>,
-    pub ltlio_degeneracy: Option<Value>,
-    pub gnss_fusion_health: Option<Value>,
     pub source_data_age_s: Option<f64>,
     pub map_odom_distance_m: Option<f64>,
     pub map_odom_distance_source: Option<String>,
     pub snapshot_updated_at: Option<Instant>,
+    pub diag_fields: serde_json::Map<String, Value>,
 }
 
 impl Default for LocalizationSnapshot {
@@ -1114,58 +1105,68 @@ impl Default for LocalizationSnapshot {
             backend: None,
             algorithm_profile: None,
             native_mode: None,
+            global_map_state: None,
             reason: None,
             alive: None,
             has_odom: None,
             confidence: None,
-            status_target_hz: None,
-            imu_input_hz: None,
-            lidar_input_hz: None,
-            slam_tick_hz: None,
-            processed_scan_hz: None,
             registered_points: None,
             map_points: None,
             observation_sequence: None,
-            source_epoch: None,
-            imu_buffer: None,
-            lidar_buffer: None,
-            imu_batch: None,
-            dropped_lidar_frames: None,
-            dropped_imu_frames: None,
-            scan_start_s: None,
-            scan_end_s: None,
-            last_imu_s: None,
-            sync_wait_count: None,
-            imu_rollback_count: None,
-            lidar_rollback_count: None,
             stamp_s: None,
             snapshot_written_at_s: None,
-            runtime_instance_id: None,
-            registered_cloud_frame_id: None,
-            map_cloud_frame_id: None,
-            scene_mode: None,
-            map_frame_jump: None,
-            map_frame_jump_sequence: None,
             relocalization_supported: None,
             saved_map_relocalization_supported: None,
             global_relocalization_supported: None,
             relocalization_state: None,
-            relocalization_progress: None,
-            relocalization_quality: None,
             map_odom_tf: None,
             map_tracking: None,
-            ltlio_velocity: None,
-            ltlio_degeneracy: None,
-            gnss_fusion_health: None,
             source_data_age_s: None,
             map_odom_distance_m: None,
             map_odom_distance_source: None,
             snapshot_updated_at: None,
+            diag_fields: serde_json::Map::new(),
         }
     }
 }
 
 impl LocalizationSnapshot {
+    fn copy_diag_keys(
+        &mut self,
+        v: &Value,
+        f64_keys: &[&str],
+        u64_keys: &[&str],
+        str_keys: &[&str],
+        bool_keys: &[&str],
+        val_keys: &[&str],
+    ) {
+        for &k in f64_keys {
+            if let Some(n) = json_f64(v, k) {
+                self.diag_fields.insert(k.to_owned(), json!(n));
+            }
+        }
+        for &k in u64_keys {
+            if let Some(n) = json_u64(v, k) {
+                self.diag_fields.insert(k.to_owned(), json!(n));
+            }
+        }
+        for &k in str_keys {
+            if let Some(s) = json_str(v, k) {
+                self.diag_fields.insert(k.to_owned(), Value::String(s));
+            }
+        }
+        for &k in bool_keys {
+            if let Some(b) = json_bool(v, k) {
+                self.diag_fields.insert(k.to_owned(), Value::Bool(b));
+            }
+        }
+        for &k in val_keys {
+            if let Some(val) = v.get(k).filter(|val| !val.is_null()) {
+                self.diag_fields.insert(k.to_owned(), val.clone());
+            }
+        }
+    }
+
     /// Merge fields from a Zenoh `LOCALIZATION_HEALTH` JSON message or full snapshot.
     pub fn apply_health_json(&mut self, v: &Value) {
         if let Some(s) = json_str(v, "state") {
@@ -1198,15 +1199,6 @@ impl LocalizationSnapshot {
         if let Some(b) = json_str(v, "backend") {
             self.backend = Some(b);
         }
-        if let Some(id) = json_str(v, "runtime_instance_id") {
-            self.runtime_instance_id = Some(id);
-        }
-        if let Some(e) = json_u64(v, "source_epoch") {
-            self.source_epoch = Some(e);
-        }
-        if let Some(seq) = json_u64(v, "map_frame_jump_sequence") {
-            self.map_frame_jump_sequence = Some(seq);
-        }
         if let Some(ts) = json_f64(v, "ts") {
             self.stamp_s = Some(ts);
         }
@@ -1234,14 +1226,14 @@ impl LocalizationSnapshot {
         if let Some(s) = json_str(v, "relocalization_state") {
             self.relocalization_state = Some(s);
         }
-        if let Some(p) = v.get("relocalization_progress") {
-            if !p.is_null() {
-                self.relocalization_progress = Some(p.clone());
-            }
-        }
-        if let Some(q) = json_f64(v, "relocalization_quality") {
-            self.relocalization_quality = Some(q);
-        }
+        self.copy_diag_keys(
+            v,
+            LOC_HEALTH_F64_KEYS,
+            LOC_HEALTH_U64_KEYS,
+            LOC_HEALTH_STR_KEYS,
+            &[],
+            LOC_HEALTH_VAL_KEYS,
+        );
         self.updated_at = Some(Instant::now());
     }
 
@@ -1263,21 +1255,6 @@ impl LocalizationSnapshot {
         if let Some(s) = json_f64(v, "stamp_s") {
             self.stamp_s = Some(s);
         }
-        if let Some(hz) = json_f64(v, "status_target_hz") {
-            self.status_target_hz = Some(hz);
-        }
-        if let Some(hz) = json_f64(v, "imu_input_hz") {
-            self.imu_input_hz = Some(hz);
-        }
-        if let Some(hz) = json_f64(v, "lidar_input_hz") {
-            self.lidar_input_hz = Some(hz);
-        }
-        if let Some(hz) = json_f64(v, "slam_tick_hz") {
-            self.slam_tick_hz = Some(hz);
-        }
-        if let Some(hz) = json_f64(v, "processed_scan_hz") {
-            self.processed_scan_hz = Some(hz);
-        }
         if let Some(n) = json_u64(v, "registered_points") {
             self.registered_points = Some(n);
         }
@@ -1287,65 +1264,11 @@ impl LocalizationSnapshot {
         if let Some(n) = json_u64(v, "observation_sequence") {
             self.observation_sequence = Some(n);
         }
-        if let Some(n) = json_u64(v, "imu_buffer") {
-            self.imu_buffer = Some(n);
-        }
-        if let Some(n) = json_u64(v, "lidar_buffer") {
-            self.lidar_buffer = Some(n);
-        }
-        if let Some(n) = json_u64(v, "imu_batch") {
-            self.imu_batch = Some(n);
-        }
-        if let Some(n) = json_u64(v, "dropped_lidar_frames") {
-            self.dropped_lidar_frames = Some(n);
-        }
-        if let Some(n) = json_u64(v, "dropped_imu_frames") {
-            self.dropped_imu_frames = Some(n);
-        }
-        if let Some(s) = json_f64(v, "scan_start_s") {
-            self.scan_start_s = Some(s);
-        }
-        if let Some(s) = json_f64(v, "scan_end_s") {
-            self.scan_end_s = Some(s);
-        }
-        if let Some(s) = json_f64(v, "last_imu_s") {
-            self.last_imu_s = Some(s);
-        }
-        if let Some(n) = json_u64(v, "sync_wait_count") {
-            self.sync_wait_count = Some(n);
-        }
-        if let Some(n) = json_u64(v, "imu_rollback_count") {
-            self.imu_rollback_count = Some(n);
-        }
-        if let Some(n) = json_u64(v, "lidar_rollback_count") {
-            self.lidar_rollback_count = Some(n);
-        }
-        if let Some(s) = json_str(v, "registered_cloud_frame_id") {
-            self.registered_cloud_frame_id = Some(s);
-        }
-        if let Some(s) = json_str(v, "map_cloud_frame_id") {
-            self.map_cloud_frame_id = Some(s);
-        }
-        if let Some(s) = json_str(v, "scene_mode") {
-            self.scene_mode = Some(s);
-        }
-        if let Some(b) = json_bool(v, "map_frame_jump") {
-            self.map_frame_jump = Some(b);
-        }
-        if let Some(val) = v.get("ltlio_velocity") {
-            if !val.is_null() {
-                self.ltlio_velocity = Some(val.clone());
-            }
-        }
-        if let Some(val) = v.get("ltlio_degeneracy") {
-            if !val.is_null() {
-                self.ltlio_degeneracy = Some(val.clone());
-            }
-        }
-        if let Some(val) = v.get("gnss_fusion_health") {
-            if !val.is_null() {
-                self.gnss_fusion_health = Some(val.clone());
-            }
+        if let Some(gm_state) = v
+            .get("global_mapping")
+            .and_then(|gm| json_str(gm, "state"))
+        {
+            self.global_map_state = Some(gm_state);
         }
         if let Some(age) = json_f64(v, "source_data_age_s") {
             self.source_data_age_s = Some(age);
@@ -1358,6 +1281,14 @@ impl LocalizationSnapshot {
                 self.map_odom_distance_source = Some(src);
             }
         }
+        self.copy_diag_keys(
+            v,
+            LOC_SLAM_F64_KEYS,
+            LOC_SLAM_U64_KEYS,
+            LOC_SLAM_STR_KEYS,
+            LOC_SLAM_BOOL_KEYS,
+            LOC_SLAM_VAL_KEYS,
+        );
         self.snapshot_updated_at = Some(Instant::now());
     }
 }
@@ -1480,26 +1411,30 @@ impl Default for SafetySnapshot {
 }
 
 impl SafetySnapshot {
-    /// True when the driver can accept motion — either actively holding a lease (`driver_ready`)
-    /// or in healthy on-demand idle standby (standing, motors enabled, fault-free, unpreempted).
+    /// True when the driver can accept motion — either actively ready (`driver_ready`)
+    /// or in healthy standby (connected, motors enabled, fault/estop-free, standing/walking,
+    /// unpreempted owner, and no active arbitration/external-control block).
     pub fn driver_motion_available(&self) -> bool {
+        if self.critical_fault || self.hw_estop_active {
+            return false;
+        }
         if self.driver_ready {
             return true;
         }
         let fsm = self.fsm.trim().to_ascii_lowercase();
         let owner = self.driver_owner.trim().to_ascii_lowercase();
         let reason = self.driver_reason.trim().to_ascii_lowercase();
-        let idle_owner = owner.is_empty() || owner == "none";
+        // DOSO Brainstem reports our own active gRPC lease as owner="grpc" with
+        // driver_lease_valid=true; keep external gRPC preemptors (lease_valid=false) blocked.
+        let owner_ok = matches!(owner.as_str(), "" | "none" | "driver")
+            || (owner == "grpc" && self.driver_lease_valid);
         self.driver_connected
             && self.motors_enabled
-            && !self.critical_fault
-            && !self.hw_estop_active
-            && !self.driver_lease_valid
-            && idle_owner
             && matches!(fsm.as_str(), "standing" | "walking" | "stand")
-            && matches!(
+            && owner_ok
+            && !matches!(
                 reason.as_str(),
-                "" | "idle_released" | "stop_confirmed" | "lease_released"
+                "ambiguous_cmd_vel_writers" | "external_control_selected"
             )
     }
 }
@@ -1841,10 +1776,52 @@ pub struct ActiveTeleopSession {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MapPreviewCacheKey {
     pub map_name: String,
+    pub content_epoch: i64,
     pub max_points: usize,
     pub voxel_mm: u32,
     pub file_len: u64,
     pub mtime_ns: u128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WaypointCheckpointKey {
+    task_id: String,
+    state: i32,
+    current_index: u32,
+    completed_count: u32,
+    waypoint_len: usize,
+    skipped_count: u32,
+    current_loop: u32,
+    reverse_leg: bool,
+    returning_home: bool,
+    disconnect_policy: String,
+}
+
+impl WaypointCheckpointKey {
+    fn from_snapshot(snap: &WaypointMissionSnapshot) -> Self {
+        Self {
+            task_id: snap.task_id.clone(),
+            state: snap.state,
+            current_index: snap.current_index,
+            completed_count: snap.completed_waypoints,
+            waypoint_len: snap.waypoints.len(),
+            skipped_count: snap.skipped_waypoints,
+            current_loop: snap.current_loop,
+            reverse_leg: snap.reverse_leg,
+            returning_home: snap.returning_home,
+            disconnect_policy: snap.disconnect_policy.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct WaypointCheckpointSyncState {
+    last_key: Option<WaypointCheckpointKey>,
+    last_record: Option<WaypointCheckpointRecord>,
+    generation: u64,
+    preserved_rth_task_id: Option<String>,
+    pending_write: Option<(PathBuf, WaypointCheckpointRecord, u64)>,
+    worker_running: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1902,14 +1879,6 @@ impl MapPreviewLruCache {
         self.order.push_back((key, entry));
     }
 
-    pub fn len(&self) -> usize {
-        self.order.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.order.is_empty()
-    }
-
     pub fn stats(&self) -> (u64, u64) {
         (self.hits, self.misses)
     }
@@ -1944,10 +1913,14 @@ pub struct GatewayState {
     pub nav_tasks: RwLock<Vec<NavTaskRecord>>,
     pub map_operations: RwLock<Vec<Value>>,
     pub map_preview_cache: Arc<Mutex<MapPreviewLruCache>>,
+    pub(crate) map_ground_cache: Arc<Mutex<crate::routes::navigation::MapGroundCache>>,
+    configured_support_height_m: Option<f64>,
     pub blackbox_local: Mutex<BlackboxLocalState>,
     pub control_lease: RwLock<Option<ControlLease>>,
     pub last_lease_expired_at: Mutex<Option<Instant>>,
     pub waypoint_disconnect: Mutex<Option<WaypointDisconnectGuard>>,
+    waypoint_checkpoint_sync: Arc<Mutex<WaypointCheckpointSyncState>>,
+    waypoint_checkpoint_io: Arc<Mutex<()>>,
     pub active_teleop: Mutex<Option<ActiveTeleopSession>>,
     pub http_motion_epoch: u64,
     pub http_motion_seq: AtomicU64,
@@ -2001,6 +1974,10 @@ impl GatewayState {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "persistent".to_owned());
+        let configured_support_height_m = env_nonempty(&["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M"])
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && (0.0..=3.0).contains(v))
+            .or_else(|| load_robot_support_height_m(&config.robots_dir, &config.robot_model));
 
         Arc::new_cyclic(|weak: &Weak<Self>| {
             let sink: Arc<dyn FollowGoalSink> = Arc::new(GatewayFollowSink {
@@ -2035,10 +2012,16 @@ impl GatewayState {
             nav_tasks: RwLock::new(Vec::new()),
             map_operations: RwLock::new(Vec::new()),
             map_preview_cache: Arc::new(Mutex::new(MapPreviewLruCache::default())),
+            map_ground_cache: Arc::new(Mutex::new(
+                crate::routes::navigation::MapGroundCache::default(),
+            )),
+            configured_support_height_m,
             blackbox_local: Mutex::new(BlackboxLocalState::default()),
             control_lease: RwLock::new(None),
             last_lease_expired_at: Mutex::new(None),
             waypoint_disconnect: Mutex::new(None),
+            waypoint_checkpoint_sync: Arc::new(Mutex::new(WaypointCheckpointSyncState::default())),
+            waypoint_checkpoint_io: Arc::new(Mutex::new(())),
             active_teleop: Mutex::new(None),
             http_motion_epoch: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2090,16 +2073,6 @@ impl GatewayState {
         self.shutdown_flag.load(Ordering::Relaxed)
     }
 
-    pub fn mark_shutting_down(&self) {
-        self.shutdown_flag.store(true, Ordering::SeqCst);
-        if let Some(intake) = self.follow_intake.lock().take() {
-            intake.stop();
-        }
-        self.follow.shutdown();
-        self.yunzhuo.notify_wake();
-        self.backend.shutdown();
-    }
-
     pub async fn shutdown_async(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
         if let Some(intake) = self.follow_intake.lock().take() {
@@ -2114,50 +2087,77 @@ impl GatewayState {
         self.started_at.elapsed().as_secs_f64()
     }
 
+    /// Configured body-center height above ground (env override -> robot.yaml -> default).
+    pub fn support_height_m(&self) -> f64 {
+        if let Some(h) = self.configured_support_height_m {
+            return h;
+        }
+        let model = self.telemetry.read().joints.robot_model.clone();
+        if !model.trim().is_empty() {
+            if let Some(h) = load_robot_support_height_m(&self.config.robots_dir, &model) {
+                return h;
+            }
+        }
+        DEFAULT_SUPPORT_HEIGHT_M
+    }
+
     pub fn is_estop_latched(&self) -> bool {
         self.telemetry.read().safety.estop_latched
     }
 
-    pub fn lease_json(&self) -> Value {
-        let now = Instant::now();
-        let expired = {
+    pub(crate) fn check_estop_clear(&self, action: &str) -> Result<(), axum::response::Response> {
+        if self.is_estop_latched() {
+            return Err(crate::http_util::error_response(
+                http::StatusCode::CONFLICT,
+                "estop_latched",
+                format!("Cannot {action} while E-stop is latched"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_motion_gate(
+        &self,
+        client_id: Option<&str>,
+        action: &str,
+    ) -> Result<(), axum::response::Response> {
+        self.check_control_lease(client_id)?;
+        self.check_estop_clear(action)
+    }
+
+    fn active_control_lease(&self, now: Instant) -> Option<ControlLease> {
+        {
             let guard = self.control_lease.read();
             match guard.as_ref() {
-                Some(lease) if lease.expires_at > now => {
-                    let remaining_s = lease
-                        .expires_at
-                        .saturating_duration_since(now)
-                        .as_secs_f64();
-                    return json!({
-                        "active": true,
-                        "lease_id": lease.lease_id,
-                        "holder": lease.holder,
-                        "remaining_s": remaining_s,
-                        "ttl_ms": lease.ttl_ms,
-                    });
-                }
-                Some(_) => true,
-                None => false,
+                Some(lease) if lease.expires_at > now => return Some(lease.clone()),
+                None => return None,
+                Some(_) => {}
             }
-        };
-        if expired {
-            let mut guard = self.control_lease.write();
-            if guard.as_ref().is_some_and(|l| l.expires_at <= now) {
-                *guard = None;
-                *self.last_lease_expired_at.lock() = Some(now);
-            } else if let Some(lease) = guard.as_ref() {
-                let remaining_s = lease
-                    .expires_at
-                    .saturating_duration_since(now)
-                    .as_secs_f64();
-                return json!({
-                    "active": true,
-                    "lease_id": lease.lease_id,
-                    "holder": lease.holder,
-                    "remaining_s": remaining_s,
-                    "ttl_ms": lease.ttl_ms,
-                });
-            }
+        }
+        let mut guard = self.control_lease.write();
+        if guard.as_ref().is_some_and(|l| l.expires_at <= now) {
+            *guard = None;
+            *self.last_lease_expired_at.lock() = Some(now);
+            None
+        } else {
+            guard.clone()
+        }
+    }
+
+    pub fn lease_json(&self) -> Value {
+        let now = Instant::now();
+        if let Some(lease) = self.active_control_lease(now) {
+            let remaining_s = lease
+                .expires_at
+                .saturating_duration_since(now)
+                .as_secs_f64();
+            return json!({
+                "active": true,
+                "lease_id": lease.lease_id,
+                "holder": lease.holder,
+                "remaining_s": remaining_s,
+                "ttl_ms": lease.ttl_ms,
+            });
         }
         json!({
             "active": false,
@@ -2173,38 +2173,14 @@ impl GatewayState {
         &self,
         client_id: Option<&str>,
     ) -> Result<(), axum::response::Response> {
-        let now = Instant::now();
         let caller = client_id.map(str::trim).filter(|s| !s.is_empty());
-        let expired = {
-            let guard = self.control_lease.read();
-            match guard.as_ref() {
-                Some(lease) if lease.expires_at > now => {
-                    if caller != Some(lease.holder.as_str()) {
-                        return Err(crate::http_util::error_response(
-                            http::StatusCode::FORBIDDEN,
-                            "control_lease",
-                            format!("Control lease is held by {}", lease.holder),
-                        ));
-                    }
-                    return Ok(());
-                }
-                Some(_) => true,
-                None => return Ok(()),
-            }
-        };
-        if expired {
-            let mut guard = self.control_lease.write();
-            if guard.as_ref().is_some_and(|l| l.expires_at <= now) {
-                *guard = None;
-                *self.last_lease_expired_at.lock() = Some(now);
-            } else if let Some(lease) = guard.as_ref() {
-                if caller != Some(lease.holder.as_str()) {
-                    return Err(crate::http_util::error_response(
-                        http::StatusCode::FORBIDDEN,
-                        "control_lease",
-                        format!("Control lease is held by {}", lease.holder),
-                    ));
-                }
+        if let Some(lease) = self.active_control_lease(Instant::now()) {
+            if caller != Some(lease.holder.as_str()) {
+                return Err(crate::http_util::error_response(
+                    http::StatusCode::FORBIDDEN,
+                    "control_lease",
+                    format!("Control lease is held by {}", lease.holder),
+                ));
             }
         }
         Ok(())
@@ -2232,28 +2208,31 @@ impl GatewayState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn persist_waypoint_checkpoint_full(
+    fn build_waypoint_checkpoint(
         &self,
         snap: &WaypointMissionSnapshot,
-        failure_policy: &str,
+        map_name: String,
+        waypoints: Vec<WaypointDispatchItem>,
+        failure_policy: String,
         max_retries: u32,
         loop_interval_s: f64,
         default_speed_mps: Option<f64>,
         default_radius_m: f64,
         home_xyz: [f64; 3],
         home_yaw: Option<f64>,
-    ) {
-        let cp = WaypointCheckpointRecord {
+        disconnect_policy: String,
+    ) -> WaypointCheckpointRecord {
+        WaypointCheckpointRecord {
             schema_version: WAYPOINT_CHECKPOINT_SCHEMA_VERSION.to_owned(),
             task_id: snap.task_id.clone(),
-            map_name: self.active_map_name_for_checkpoint(),
-            waypoints: snap.waypoints.clone(),
+            map_name,
+            waypoints,
             current_index: snap.current_index,
             current_loop: snap.current_loop,
             loop_mode: snap.loop_mode.clone(),
             loop_count: snap.loop_count,
             loop_interval_s,
-            failure_policy: failure_policy.to_owned(),
+            failure_policy,
             max_retries,
             default_speed_mps,
             default_radius_m,
@@ -2266,66 +2245,219 @@ impl GatewayState {
             state: snap.state_name.clone(),
             paused: snap.state == enums::WaypointMissionState::PAUSED,
             resumable: snap.is_active(),
-            disconnect_policy: snap.disconnect_policy.clone(),
+            disconnect_policy,
             reason: snap.reason.clone(),
             updated_at: snap.updated_at_s,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_waypoint_checkpoint_full(
+        &self,
+        snap: &WaypointMissionSnapshot,
+        failure_policy: &str,
+        max_retries: u32,
+        loop_interval_s: f64,
+        default_speed_mps: Option<f64>,
+        default_radius_m: f64,
+        home_xyz: [f64; 3],
+        home_yaw: Option<f64>,
+    ) {
+        let cp = self.build_waypoint_checkpoint(
+            snap,
+            self.active_map_name_for_checkpoint(),
+            snap.waypoints.clone(),
+            failure_policy.to_owned(),
+            max_retries,
+            loop_interval_s,
+            default_speed_mps,
+            default_radius_m,
+            home_xyz,
+            home_yaw,
+            snap.disconnect_policy.clone(),
+        );
+        let key = WaypointCheckpointKey::from_snapshot(snap);
+        let my_gen = {
+            let mut st = self.waypoint_checkpoint_sync.lock();
+            st.generation = st.generation.saturating_add(1);
+            st.last_key = Some(key);
+            st.last_record = Some(cp.clone());
+            st.preserved_rth_task_id = None;
+            st.pending_write = None;
+            st.generation
         };
         let path = self.waypoint_checkpoint_path();
+        let _io = self.waypoint_checkpoint_io.lock();
+        if self.waypoint_checkpoint_sync.lock().generation != my_gen {
+            return;
+        }
         if let Err(err) = save_waypoint_checkpoint_file(&path, &cp) {
             tracing::warn!(error = %err, "failed to persist waypoint checkpoint");
         }
     }
 
-    pub fn sync_waypoint_checkpoint_from_snapshot(&self, snap: &WaypointMissionSnapshot) {
+    pub fn clear_waypoint_checkpoint_file(&self) -> Result<bool, String> {
         let path = self.waypoint_checkpoint_path();
-        let existing = load_waypoint_checkpoint_file(&path).ok().flatten();
-        let same_task = existing
-            .as_ref()
-            .filter(|c| c.task_id == snap.task_id);
-        let cp = WaypointCheckpointRecord {
-            schema_version: WAYPOINT_CHECKPOINT_SCHEMA_VERSION.to_owned(),
-            task_id: snap.task_id.clone(),
-            map_name: same_task
+        {
+            let mut st = self.waypoint_checkpoint_sync.lock();
+            st.generation = st.generation.saturating_add(1);
+            st.last_key = None;
+            st.last_record = None;
+            st.preserved_rth_task_id = None;
+            st.pending_write = None;
+        }
+        let _io = self.waypoint_checkpoint_io.lock();
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("failed to clear waypoint checkpoint: {e}")),
+        }
+    }
+
+    fn prepare_waypoint_checkpoint_sync(
+        &self,
+        snap: &WaypointMissionSnapshot,
+    ) -> Option<(PathBuf, WaypointCheckpointRecord, u64)> {
+        let key = WaypointCheckpointKey::from_snapshot(snap);
+        let cached_same = {
+            let st = self.waypoint_checkpoint_sync.lock();
+            if st.preserved_rth_task_id.as_deref() == Some(snap.task_id.as_str()) {
+                return None;
+            }
+            if st.last_key.as_ref() == Some(&key) {
+                return None;
+            }
+            st.last_record
+                .as_ref()
+                .filter(|c| c.task_id == snap.task_id)
+                .cloned()
+        };
+
+        let path = self.waypoint_checkpoint_path();
+        let existing_same = cached_same.or_else(|| {
+            load_waypoint_checkpoint_file(&path)
+                .ok()
+                .flatten()
+                .filter(|c| c.task_id == snap.task_id)
+        });
+        let same_task = existing_same.as_ref();
+        let cp = self.build_waypoint_checkpoint(
+            snap,
+            same_task
                 .map(|c| c.map_name.clone())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| self.active_map_name_for_checkpoint()),
-            waypoints: if snap.waypoints.is_empty() {
+            if snap.waypoints.is_empty() {
                 same_task.map(|c| c.waypoints.clone()).unwrap_or_default()
             } else {
                 snap.waypoints.clone()
             },
-            current_index: snap.current_index,
-            current_loop: snap.current_loop,
-            loop_mode: snap.loop_mode.clone(),
-            loop_count: snap.loop_count,
-            loop_interval_s: same_task.map(|c| c.loop_interval_s).unwrap_or(0.0),
-            failure_policy: same_task
+            same_task
                 .map(|c| c.failure_policy.clone())
                 .unwrap_or_else(|| "stop".to_owned()),
-            max_retries: same_task.map(|c| c.max_retries).unwrap_or(0),
-            default_speed_mps: same_task.and_then(|c| c.default_speed_mps),
-            default_radius_m: same_task.map(|c| c.default_radius_m).unwrap_or(0.0),
-            reverse_leg: snap.reverse_leg,
-            returning_home: snap.returning_home,
-            home_xyz: same_task.map(|c| c.home_xyz).unwrap_or([0.0; 3]),
-            home_yaw: same_task.and_then(|c| c.home_yaw),
-            completed_waypoints: snap.completed_waypoints,
-            skipped_waypoints: snap.skipped_waypoints,
-            state: snap.state_name.clone(),
-            paused: snap.state == enums::WaypointMissionState::PAUSED,
-            resumable: snap.is_active(),
-            disconnect_policy: if !snap.disconnect_policy.is_empty() {
+            same_task.map(|c| c.max_retries).unwrap_or(0),
+            same_task.map(|c| c.loop_interval_s).unwrap_or(0.0),
+            same_task.and_then(|c| c.default_speed_mps),
+            same_task.map(|c| c.default_radius_m).unwrap_or(0.0),
+            same_task.map(|c| c.home_xyz).unwrap_or([0.0; 3]),
+            same_task.and_then(|c| c.home_yaw),
+            if !snap.disconnect_policy.is_empty() {
                 snap.disconnect_policy.clone()
             } else {
                 same_task
                     .map(|c| c.disconnect_policy.clone())
                     .unwrap_or_else(|| "continue".to_owned())
             },
-            reason: snap.reason.clone(),
-            updated_at: snap.updated_at_s,
+        );
+
+        let mut st = self.waypoint_checkpoint_sync.lock();
+        if st.preserved_rth_task_id.as_deref() == Some(snap.task_id.as_str())
+            || st.last_key.as_ref() == Some(&key)
+        {
+            return None;
+        }
+        st.generation = st.generation.saturating_add(1);
+        let my_gen = st.generation;
+        st.last_key = Some(key);
+        st.last_record = Some(cp.clone());
+        st.pending_write = None;
+        Some((path, cp, my_gen))
+    }
+
+    pub fn sync_waypoint_checkpoint_from_snapshot(&self, snap: &WaypointMissionSnapshot) {
+        let Some((path, cp, my_gen)) = self.prepare_waypoint_checkpoint_sync(snap) else {
+            return;
         };
+        let _io = self.waypoint_checkpoint_io.lock();
+        if self.waypoint_checkpoint_sync.lock().generation != my_gen {
+            return;
+        }
         if let Err(err) = save_waypoint_checkpoint_file(&path, &cp) {
             tracing::warn!(error = %err, "failed to sync waypoint checkpoint");
+        }
+    }
+
+    /// Offloads changed checkpoint writes off the hot Zenoh subscriber loop via a coalesced worker.
+    pub fn sync_waypoint_checkpoint_from_snapshot_async(&self, snap: &WaypointMissionSnapshot) {
+        let Some((path, cp, my_gen)) = self.prepare_waypoint_checkpoint_sync(snap) else {
+            return;
+        };
+        let should_spawn = {
+            let mut st = self.waypoint_checkpoint_sync.lock();
+            if st.generation != my_gen {
+                return;
+            }
+            st.pending_write = Some((path, cp, my_gen));
+            if st.worker_running {
+                false
+            } else {
+                st.worker_running = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let sync_state = Arc::clone(&self.waypoint_checkpoint_sync);
+        let io_lock = Arc::clone(&self.waypoint_checkpoint_io);
+        let drain = move || loop {
+            let next = {
+                let mut st = sync_state.lock();
+                match st.pending_write.take() {
+                    Some(item) => Some(item),
+                    None => {
+                        st.worker_running = false;
+                        None
+                    }
+                }
+            };
+            let Some((p, record, gen)) = next else {
+                break;
+            };
+            let _io = io_lock.lock();
+            if sync_state.lock().generation != gen {
+                continue;
+            }
+            if let Err(err) = save_waypoint_checkpoint_file(&p, &record) {
+                tracing::warn!(error = %err, "failed to async sync waypoint checkpoint");
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(drain);
+        } else if std::thread::Builder::new()
+            .name("wp-checkpoint-io".to_owned())
+            .spawn(drain)
+            .is_err()
+        {
+            let mut st = self.waypoint_checkpoint_sync.lock();
+            st.worker_running = false;
+            if let Some((p, record, gen)) = st.pending_write.take() {
+                drop(st);
+                let _io = self.waypoint_checkpoint_io.lock();
+                if self.waypoint_checkpoint_sync.lock().generation == gen {
+                    let _ = save_waypoint_checkpoint_file(&p, &record);
+                }
+            }
         }
     }
 
@@ -2341,15 +2473,22 @@ impl GatewayState {
             .unwrap_or_else(|| "continue".to_owned())
     }
 
-    pub fn touch_waypoint_heartbeat(&self, caller: Option<&str>) {
+    fn update_waypoint_disconnect_guard(&self, caller: Option<&str>, rearm: bool) {
         let now = Instant::now();
         let mut guard = self.waypoint_disconnect.lock();
         if let Some(ref mut g) = *guard {
-            let matches = match (g.holder.as_deref(), caller.map(str::trim).filter(|s| !s.is_empty())) {
+            let matches = match (
+                g.holder.as_deref(),
+                caller.map(str::trim).filter(|s| !s.is_empty()),
+            ) {
                 (Some(h), Some(c)) => h == c,
                 _ => true,
             };
             if matches {
+                if rearm {
+                    g.triggered = false;
+                    g.started_at = now;
+                }
                 g.last_heartbeat_at = now;
                 if self.control_lease.read().as_ref().is_some_and(|l| l.expires_at > now) {
                     g.lease_was_active = true;
@@ -2358,23 +2497,12 @@ impl GatewayState {
         }
     }
 
+    pub fn touch_waypoint_heartbeat(&self, caller: Option<&str>) {
+        self.update_waypoint_disconnect_guard(caller, false);
+    }
+
     pub fn rearm_waypoint_disconnect_guard(&self, caller: Option<&str>) {
-        let now = Instant::now();
-        let mut guard = self.waypoint_disconnect.lock();
-        if let Some(ref mut g) = *guard {
-            let matches = match (g.holder.as_deref(), caller.map(str::trim).filter(|s| !s.is_empty())) {
-                (Some(h), Some(c)) => h == c,
-                _ => true,
-            };
-            if matches {
-                g.triggered = false;
-                g.started_at = now;
-                g.last_heartbeat_at = now;
-                if self.control_lease.read().as_ref().is_some_and(|l| l.expires_at > now) {
-                    g.lease_was_active = true;
-                }
-            }
-        }
+        self.update_waypoint_disconnect_guard(caller, true);
     }
 
     pub fn note_lease_released(&self, holder: &str) {
@@ -2392,19 +2520,7 @@ impl GatewayState {
         &self,
         now: Instant,
     ) -> Option<WaypointDisconnectAction> {
-        // Expire any stale lease first and record its expiration timestamp.
-        let lease_live = {
-            let mut lease_guard = self.control_lease.write();
-            match lease_guard.as_ref() {
-                Some(l) if l.expires_at > now => true,
-                Some(_) => {
-                    *lease_guard = None;
-                    *self.last_lease_expired_at.lock() = Some(now);
-                    false
-                }
-                None => false,
-            }
-        };
+        let lease_live = self.active_control_lease(now).is_some();
         let lease_expired_at = *self.last_lease_expired_at.lock();
 
         let mission_running = {
@@ -2434,7 +2550,6 @@ impl GatewayState {
         if !(lease_timed_out || heartbeat_timed_out) {
             return None;
         }
-        g.triggered = true;
         match g.policy {
             WaypointDisconnectPolicy::Continue => None,
             WaypointDisconnectPolicy::Pause => Some(WaypointDisconnectAction::Pause {
@@ -2445,6 +2560,15 @@ impl GatewayState {
                 home_xyz: g.home_xyz,
                 home_yaw: g.home_yaw,
             }),
+        }
+    }
+
+    fn latch_waypoint_disconnect_triggered(&self, task_id: &str) {
+        let mut guard = self.waypoint_disconnect.lock();
+        if let Some(ref mut g) = *guard {
+            if g.task_id == task_id {
+                g.triggered = true;
+            }
         }
     }
 
@@ -2459,20 +2583,12 @@ impl GatewayState {
                     task_id: task_id.clone(),
                     request_id: format!("wp-disc-pause-{}", uuid::Uuid::new_v4().simple()),
                     kind: enums::WaypointCommandKind::PAUSE,
-                    loop_mode: 0,
-                    loop_count: 0,
-                    loop_interval_s: 0.0,
-                    failure_policy: 0,
-                    max_retries: 0,
-                    default_speed_mps: 0.0,
-                    default_radius_m: 0.0,
-                    optimize_order: false,
-                    target_index: 0,
                     reason: "client_disconnect_pause".to_owned(),
-                    waypoints: Vec::new(),
+                    ..Default::default()
                 };
                 let outcome = self.backend.send_waypoint_command(&cmd)?;
                 if outcome.accepted {
+                    self.latch_waypoint_disconnect_triggered(&task_id);
                     let updated_snap = {
                         let mut tel = self.telemetry.write();
                         if let Some(m) = tel.nav.waypoint_mission.as_mut() {
@@ -2504,6 +2620,23 @@ impl GatewayState {
                 home_xyz,
                 home_yaw,
             } => {
+                let rtl_task_id = format!("{task_id}-rth");
+                // Flush the original mission checkpoint before dispatching -rth, then block -rth
+                // status ticks from overwriting the preserved multi-waypoint checkpoint.
+                let orig_snap = {
+                    let tel = self.telemetry.read();
+                    tel.nav
+                        .waypoint_mission
+                        .as_ref()
+                        .filter(|m| m.task_id == task_id && !m.returning_home)
+                        .cloned()
+                };
+                if let Some(ref snap) = orig_snap {
+                    self.sync_waypoint_checkpoint_from_snapshot(snap);
+                }
+                self.waypoint_checkpoint_sync.lock().preserved_rth_task_id =
+                    Some(rtl_task_id.clone());
+
                 let home_wp = WaypointDispatchItem {
                     id: "home".to_owned(),
                     label: "断联返航".to_owned(),
@@ -2516,7 +2649,6 @@ impl GatewayState {
                     dwell_s: 0.0,
                     pass_through: false,
                 };
-                let rtl_task_id = format!("{task_id}-rth");
                 let cmd = WaypointMissionCommand {
                     client_id: "gateway_disconnect_watchdog".to_owned(),
                     task_id: rtl_task_id.clone(),
@@ -2524,18 +2656,36 @@ impl GatewayState {
                     kind: enums::WaypointCommandKind::START,
                     loop_mode: enums::WaypointLoopMode::ONCE,
                     loop_count: 1,
-                    loop_interval_s: 0.0,
                     failure_policy: enums::WaypointFailurePolicy::STOP,
                     max_retries: 1,
-                    default_speed_mps: 0.0,
                     default_radius_m: 0.4,
-                    optimize_order: false,
-                    target_index: 0,
                     reason: "client_disconnect_return_home".to_owned(),
                     waypoints: vec![home_wp.clone()],
+                    ..Default::default()
                 };
-                let outcome = self.backend.send_waypoint_command(&cmd)?;
-                if outcome.accepted {
+                let outcome = match self.backend.send_waypoint_command(&cmd) {
+                    Ok(o) => o,
+                    Err(err) => {
+                        let mut st = self.waypoint_checkpoint_sync.lock();
+                        if st.preserved_rth_task_id.as_deref() == Some(rtl_task_id.as_str()) {
+                            st.preserved_rth_task_id = None;
+                        }
+                        return Err(err);
+                    }
+                };
+                if !outcome.accepted {
+                    let mut st = self.waypoint_checkpoint_sync.lock();
+                    if st.preserved_rth_task_id.as_deref() == Some(rtl_task_id.as_str()) {
+                        st.preserved_rth_task_id = None;
+                    }
+                    return Ok(false);
+                }
+                self.latch_waypoint_disconnect_triggered(&task_id);
+                if !outcome.task_id.is_empty() {
+                    self.waypoint_checkpoint_sync.lock().preserved_rth_task_id =
+                        Some(outcome.task_id.clone());
+                }
+                {
                     let snap = WaypointMissionSnapshot {
                         task_id: outcome.task_id.clone(),
                         state: enums::WaypointMissionState::PLANNING,
@@ -2577,7 +2727,7 @@ impl GatewayState {
                         "navigation",
                     );
                 }
-                Ok(outcome.accepted)
+                Ok(true)
             }
         }
     }
@@ -2663,13 +2813,6 @@ impl GatewayState {
         }
     }
 
-    pub fn active_save_map_job(&self) -> Result<Option<String>, String> {
-        if let Some(job) = self.backend.active_save_map_job()? {
-            return Ok(Some(job));
-        }
-        Ok(self.local_active_save_map_job())
-    }
-
     pub async fn active_save_map_job_async(self: &Arc<Self>) -> Result<Option<String>, String> {
         let backend = Arc::clone(&self.backend);
         let backend_job = tokio::task::spawn_blocking(move || backend.active_save_map_job())
@@ -2728,7 +2871,7 @@ impl GatewayState {
         None
     }
 
-    fn local_active_save_map_job(&self) -> Option<String> {
+    pub(crate) fn local_active_save_map_job(&self) -> Option<String> {
         let guard = self.telemetry.read();
         if guard.map_runtime.save_job_active {
             return Some(
@@ -2740,13 +2883,6 @@ impl GatewayState {
             );
         }
         None
-    }
-
-    pub fn active_recording_state(&self) -> Option<String> {
-        if let Some(st) = self.backend.active_recording_state() {
-            return Some(st);
-        }
-        self.local_active_recording_state()
     }
 
     pub async fn active_recording_state_async(self: &Arc<Self>) -> Option<String> {
@@ -2948,27 +3084,14 @@ impl GatewayState {
         if encode_points.is_empty() {
             return None;
         }
-        let fid_bytes = guard.map_frame_id.as_bytes();
-        let fid_len = fid_bytes.len().min(255);
-        let flat_xyz = encode_points.as_flattened();
-        let count = encode_points.len() as u32;
-        let stamp_s = unix_now_s();
-        let plan = plan_v2_encode(flat_xyz, count, 0.002, false, fid_len as u8, stamp_s, 1).ok()?;
-        let mut buf = vec![0u8; plan.total_len];
-        encode_v2_into(
-            &mut buf,
-            flat_xyz,
-            count,
-            None,
-            &fid_bytes[..fid_len],
+        let bytes = encode_pcld_v2_bytes(
+            encode_points,
+            &guard.map_frame_id,
             guard.epoch,
             guard.map_sequence,
-            stamp_s,
+            unix_now_s(),
             1,
-            &plan,
-        )
-        .ok()?;
-        let bytes = Bytes::from(buf);
+        )?;
         guard.latest_map_frame = Some(bytes.clone());
         Some(bytes)
     }
@@ -2981,8 +3104,6 @@ impl GatewayState {
         replace: bool,
         encode: bool,
     ) -> Option<Bytes> {
-        let fid_bytes = frame_id.as_bytes();
-        let fid_len = fid_bytes.len().min(255);
         let stamp_s = unix_now_s();
 
         if stream_code != 1 {
@@ -3001,33 +3122,7 @@ impl GatewayState {
                 guard.updated_at = Some(Instant::now());
                 return None;
             }
-            let flat_xyz = points.as_flattened();
-            let count = points.len() as u32;
-            let plan = plan_v2_encode(
-                flat_xyz,
-                count,
-                0.002,
-                false,
-                fid_len as u8,
-                stamp_s,
-                stream_code,
-            )
-            .ok()?;
-            let mut buf = vec![0u8; plan.total_len];
-            encode_v2_into(
-                &mut buf,
-                flat_xyz,
-                count,
-                None,
-                &fid_bytes[..fid_len],
-                epoch,
-                seq,
-                stamp_s,
-                stream_code,
-                &plan,
-            )
-            .ok()?;
-            let bytes = Bytes::from(buf);
+            let bytes = encode_pcld_v2_bytes(points, frame_id, epoch, seq, stamp_s, stream_code)?;
             {
                 let mut guard = self.cloud.lock();
                 guard.scan_sequence = seq;
@@ -3061,36 +3156,16 @@ impl GatewayState {
             guard.updated_at = Some(Instant::now());
             return None;
         }
-        let encode_points = guard.scene_cache.points_slice();
         let seq = guard.map_sequence;
-        let flat_xyz = encode_points.as_flattened();
-        let count = encode_points.len() as u32;
-        let plan = plan_v2_encode(
-            flat_xyz,
-            count,
-            0.002,
-            false,
-            fid_len as u8,
-            stamp_s,
-            stream_code,
-        )
-        .ok()?;
-        let mut buf = vec![0u8; plan.total_len];
-        encode_v2_into(
-            &mut buf,
-            flat_xyz,
-            count,
-            None,
-            &fid_bytes[..fid_len],
+        let bytes = encode_pcld_v2_bytes(
+            guard.scene_cache.points_slice(),
+            frame_id,
             guard.epoch,
             seq,
             stamp_s,
             stream_code,
-            &plan,
-        )
-        .ok()?;
+        )?;
 
-        let bytes = Bytes::from(buf);
         guard.latest_map_frame = Some(bytes.clone());
         guard.updated_at = Some(Instant::now());
         drop(guard);
@@ -3100,43 +3175,27 @@ impl GatewayState {
     }
 
     pub fn reset_cloud_cache(&self) -> Bytes {
-        let mut guard = self.cloud.lock();
-        guard.scene_cache.clear();
-        guard.epoch = guard.epoch.wrapping_add(1).max(1);
-        guard.map_sequence = 1;
-        guard.scan_sequence = 1;
-        guard.map_point_count = 0;
-        guard.scan_point_count = 0;
-        guard.latest_map_frame = None;
-        guard.latest_scan_frame = None;
-        guard.updated_at = Some(Instant::now());
-        self.cloud_epoch.store(guard.epoch, Ordering::Relaxed);
+        let epoch = {
+            let mut guard = self.cloud.lock();
+            guard.scene_cache.clear();
+            guard.epoch = guard.epoch.wrapping_add(1).max(1);
+            guard.map_sequence = 1;
+            guard.scan_sequence = 1;
+            guard.map_point_count = 0;
+            guard.scan_point_count = 0;
+            guard.latest_map_frame = None;
+            guard.latest_scan_frame = None;
+            guard.updated_at = Some(Instant::now());
+            guard.epoch
+        };
+        self.cloud_epoch.store(epoch, Ordering::Relaxed);
         self.cloud_map_points.store(0, Ordering::Relaxed);
         self.cloud_scan_points.store(0, Ordering::Relaxed);
         self.cloud_scan_seq.store(1, Ordering::Relaxed);
         self.mark_cloud_updated();
 
-        let fid = b"map";
-        let stamp_s = unix_now_s();
-        let plan = plan_v2_encode(&[], 0, 0.002, false, fid.len() as u8, stamp_s, 3)
-            .expect("empty PCLD v2 reset plan");
-        let mut buf = vec![0u8; plan.total_len];
-        encode_v2_into(
-            &mut buf,
-            &[],
-            0,
-            None,
-            fid,
-            guard.epoch,
-            1,
-            stamp_s,
-            3,
-            &plan,
-        )
-        .expect("empty PCLD v2 reset encode");
-        drop(guard);
-
-        let bytes = Bytes::from(buf);
+        let bytes = encode_pcld_v2_bytes(&[], "map", epoch, 1, unix_now_s(), 3)
+            .expect("empty PCLD v2 reset encode");
         let _ = self.cloud_tx.send((3, bytes.clone()));
         bytes
     }
@@ -3191,28 +3250,38 @@ impl GatewayState {
         }
     }
 
+    fn mode_status_json_with(
+        &self,
+        mode_status: &ModeStatus,
+        explore_route: Option<&str>,
+        control_state: Value,
+        yunzhuo: Value,
+    ) -> Value {
+        let mut payload = self.mode_controller.status_json_for(mode_status);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("available".to_owned(), Value::Bool(true));
+            obj.insert("env".to_owned(), json!(runtime_env_name()));
+            obj.insert("profile".to_owned(), json!(self.config.profile));
+            obj.insert("session_id".to_owned(), json!(self.session_id));
+            obj.insert("explore_route".to_owned(), json!(explore_route));
+            obj.insert("control_state".to_owned(), control_state);
+            obj.insert("yunzhuo".to_owned(), yunzhuo);
+        }
+        payload
+    }
+
     pub fn mode_status_json(&self) -> Value {
         let mode_status = self.mode_controller.current_status();
-        let mut payload = self.mode_controller.status_json_for(&mode_status);
-        let env_name = std::env::var("LINGTU_ENV")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "real".to_owned());
         let explore_route = {
             let tel = self.telemetry.read();
             Self::resolved_explore_route(&mode_status, &tel.exploration).map(str::to_owned)
         };
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("available".to_owned(), Value::Bool(true));
-            obj.insert("env".to_owned(), json!(env_name));
-            obj.insert("profile".to_owned(), json!(self.config.profile));
-            obj.insert("session_id".to_owned(), json!(self.session_id));
-            obj.insert("explore_route".to_owned(), json!(explore_route));
-            obj.insert("control_state".to_owned(), self.control_state_json());
-            obj.insert("yunzhuo".to_owned(), self.yunzhuo_snapshot_json());
-        }
-        payload
+        self.mode_status_json_with(
+            &mode_status,
+            explore_route.as_deref(),
+            self.control_state_json(),
+            self.yunzhuo_snapshot_json(),
+        )
     }
 
     pub fn navigation_status_json_locked(&self, tel: &LiveTelemetry, now_s: f64) -> Value {
@@ -3265,6 +3334,17 @@ impl GatewayState {
             }
         };
 
+        let driver_block = if safety_fresh && tel.safety.critical_fault {
+            Some("driver_critical_fault")
+        } else if safety_fresh
+            && tel.safety.driver_connected
+            && !tel.safety.driver_motion_available()
+        {
+            Some("driver_not_ready")
+        } else {
+            None
+        };
+
         // Public motion permission enum: ESTOPPED | HELD | CLEAR | UNKNOWN.
         let (motion_permission, motion_reason): (&'static str, String) =
             if tel.safety.estop_latched || raw_auth_lower == "estop" {
@@ -3273,13 +3353,8 @@ impl GatewayState {
                 ("HELD", tel.nav.hold_reason.clone())
             } else if operator_takeover_latched {
                 ("HELD", "operator_takeover".to_owned())
-            } else if safety_fresh && tel.safety.critical_fault {
-                ("HELD", "driver_critical_fault".to_owned())
-            } else if safety_fresh
-                && tel.safety.driver_connected
-                && !tel.safety.driver_motion_available()
-            {
-                ("HELD", "driver_not_ready".to_owned())
+            } else if let Some(reason) = driver_block {
+                ("HELD", reason.to_owned())
             } else if !nav_fresh {
                 ("UNKNOWN", "navigation_state_unavailable".to_owned())
             } else {
@@ -3298,13 +3373,8 @@ impl GatewayState {
                 ("BLOCKED", "operator_takeover".to_owned())
             } else if tel.nav.control_mode != enums::NavigationControlMode::AUTONOMY {
                 ("BLOCKED", "navigation_session_inactive".to_owned())
-            } else if safety_fresh && tel.safety.critical_fault {
-                ("BLOCKED", "driver_critical_fault".to_owned())
-            } else if safety_fresh
-                && tel.safety.driver_connected
-                && !tel.safety.driver_motion_available()
-            {
-                ("BLOCKED", "driver_not_ready".to_owned())
+            } else if let Some(reason) = driver_block {
+                ("BLOCKED", reason.to_owned())
             } else {
                 ("ACCEPTING", String::new())
             };
@@ -3612,13 +3682,7 @@ impl GatewayState {
         // Trust slamd's Tracking/Mapping state without double-gating on confidence >= 0.5.
         let algorithm_healthy = is_tracking && pose_fresh;
         let ready = algorithm_healthy && (loc.map_loaded || mode.mode != "nav");
-        let stale_rate = |val: Option<f64>| -> Option<f64> {
-            if has_snapshot && !snap_fresh {
-                val.map(|_| 0.0)
-            } else {
-                val
-            }
-        };
+        let stale_rates = has_snapshot && !snap_fresh;
         let active_map = mode
             .map_name
             .as_deref()
@@ -3716,33 +3780,24 @@ impl GatewayState {
             "map_cloud_fresh": map_cloud_fresh,
         });
         if let Some(dst) = payload.as_object_mut() {
-            let pairs: [(&str, Value); 41] = [
-                ("status_target_hz", json!(loc.status_target_hz)),
-                ("imu_input_hz", json!(stale_rate(loc.imu_input_hz))),
-                ("lidar_input_hz", json!(stale_rate(loc.lidar_input_hz))),
-                ("slam_tick_hz", json!(stale_rate(loc.slam_tick_hz))),
-                ("processed_scan_hz", json!(stale_rate(loc.processed_scan_hz))),
+            for &k in LOC_SLAM_RATE_KEYS {
+                let val = match loc.diag_fields.get(k) {
+                    Some(_) if stale_rates => json!(0.0),
+                    Some(v) => v.clone(),
+                    None => Value::Null,
+                };
+                dst.insert(k.to_owned(), val);
+            }
+            for &k in LOC_DIAG_EXPORT_KEYS {
+                dst.insert(
+                    k.to_owned(),
+                    loc.diag_fields.get(k).cloned().unwrap_or(Value::Null),
+                );
+            }
+            for (k, v) in [
                 ("registered_points", json!(loc.registered_points)),
                 ("map_points", json!(loc.map_points)),
                 ("observation_sequence", json!(loc.observation_sequence)),
-                ("source_epoch", json!(loc.source_epoch)),
-                ("imu_buffer", json!(loc.imu_buffer)),
-                ("lidar_buffer", json!(loc.lidar_buffer)),
-                ("imu_batch", json!(loc.imu_batch)),
-                ("dropped_lidar_frames", json!(loc.dropped_lidar_frames)),
-                ("dropped_imu_frames", json!(loc.dropped_imu_frames)),
-                ("scan_start_s", json!(loc.scan_start_s)),
-                ("scan_end_s", json!(loc.scan_end_s)),
-                ("last_imu_s", json!(loc.last_imu_s)),
-                ("sync_wait_count", json!(loc.sync_wait_count)),
-                ("imu_rollback_count", json!(loc.imu_rollback_count)),
-                ("lidar_rollback_count", json!(loc.lidar_rollback_count)),
-                ("runtime_instance_id", json!(loc.runtime_instance_id)),
-                ("registered_cloud_frame_id", json!(loc.registered_cloud_frame_id)),
-                ("map_cloud_frame_id", json!(loc.map_cloud_frame_id)),
-                ("scene_mode", json!(loc.scene_mode)),
-                ("map_frame_jump", json!(loc.map_frame_jump)),
-                ("map_frame_jump_sequence", json!(loc.map_frame_jump_sequence)),
                 ("map_odom_tf", json!(loc.map_odom_tf)),
                 ("has_map_odom_tf", json!(has_map_odom_tf)),
                 ("map_tracking", loc.map_tracking.clone().unwrap_or_else(|| json!({}))),
@@ -3750,25 +3805,14 @@ impl GatewayState {
                 ("saved_map_relocalization_supported", json!(loc.saved_map_relocalization_supported)),
                 ("global_relocalization_supported", json!(loc.global_relocalization_supported)),
                 ("relocalization_state", json!(loc.relocalization_state)),
-                ("relocalization_progress", json!(loc.relocalization_progress)),
-                ("relocalization_quality", json!(loc.relocalization_quality)),
                 ("can_relocalize", json!(can_relocalize)),
-                ("ltlio_velocity", json!(loc.ltlio_velocity)),
-                ("ltlio_degeneracy", json!(loc.ltlio_degeneracy)),
-                ("gnss_fusion_health", json!(loc.gnss_fusion_health)),
                 ("ts", json!(loc.stamp_s)),
                 ("diag_received_ts", json!(loc.snapshot_written_at_s)),
-            ];
-            for (k, v) in pairs {
+                ("diag_age_ms", json!(diag_age_ms)),
+                ("raw", json!({"source_data_age_s": loc.source_data_age_s.unwrap_or(0.0)})),
+            ] {
                 dst.insert(k.to_owned(), v);
             }
-            dst.insert("diag_age_ms".to_owned(), json!(diag_age_ms));
-            dst.insert(
-                "raw".to_owned(),
-                json!({
-                    "source_data_age_s": loc.source_data_age_s.unwrap_or(0.0),
-                }),
-            );
         }
         payload
     }
@@ -3782,8 +3826,10 @@ impl GatewayState {
         let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
         let cloud_points = self.cloud_map_points();
         let cloud_fresh = self.cloud_is_fresh(freshness);
-        let tel = self.telemetry.read();
         let now_s = unix_now_s();
+        // Read SHM status file before acquiring the telemetry RwLock so I/O never blocks writers.
+        let glass_status = Self::read_nav_glass_status(now_s);
+        let tel = self.telemetry.read();
 
         let control_state = build_control_state_with(
             &mode_status,
@@ -3793,24 +3839,12 @@ impl GatewayState {
             &yunzhuo,
             self.backend.is_live_zenoh(),
         );
-        let env_name = std::env::var("LINGTU_ENV")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "real".to_owned());
-        let mut mode = self.mode_controller.status_json_for(&mode_status);
-        if let Some(obj) = mode.as_object_mut() {
-            obj.insert("available".to_owned(), Value::Bool(true));
-            obj.insert("env".to_owned(), json!(env_name));
-            obj.insert("profile".to_owned(), json!(self.config.profile));
-            obj.insert("session_id".to_owned(), json!(self.session_id));
-            obj.insert(
-                "explore_route".to_owned(),
-                json!(Self::resolved_explore_route(&mode_status, &tel.exploration)),
-            );
-            obj.insert("control_state".to_owned(), control_state.clone());
-            obj.insert("yunzhuo".to_owned(), yunzhuo.clone());
-        }
+        let mode = self.mode_status_json_with(
+            &mode_status,
+            Self::resolved_explore_route(&mode_status, &tel.exploration),
+            control_state.clone(),
+            yunzhuo.clone(),
+        );
         let safety = self.safety_json_locked(&tel, &control_state, &yunzhuo);
         let navigation = self.navigation_status_json_locked(&tel, now_s);
         let odom_json = Self::odom_json_locked(&tel, freshness);
@@ -3849,6 +3883,7 @@ impl GatewayState {
             },
             "localization": localization,
             "navigation": navigation,
+            "glass": glass_status,
             "safety": safety,
             "exploration": {
                 "active": tel.exploration.active,
@@ -3887,6 +3922,27 @@ impl GatewayState {
             "visual_servo": follow_status.clone(),
             "follow": follow_status,
         })
+    }
+
+    fn read_nav_glass_status(now_s: f64) -> Value {
+        let path = std::env::var("LINGTU_NAV_STATUS_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/dev/shm/lingtu/nav_endpoint_status.json".to_owned());
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Value::Null;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            return Value::Null;
+        };
+        let stamp_s = val.get("stamp_s").and_then(Value::as_f64).unwrap_or(0.0);
+        if !stamp_s.is_finite()
+            || stamp_s <= 0.0
+            || (now_s - stamp_s).abs() > DEFAULT_FRESHNESS_SECS as f64
+        {
+            return Value::Null;
+        }
+        val.get("glass").cloned().unwrap_or(Value::Null)
     }
 
     pub fn safety_json(&self) -> Value {
@@ -3969,11 +4025,7 @@ impl GatewayState {
         mode: &ModeStatus,
         localization: &Value,
     ) -> Value {
-        let env_name = std::env::var("LINGTU_ENV")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "real".to_owned());
+        let env_name = runtime_env_name();
         let active_map = mode
             .map_name
             .as_deref()
@@ -4045,6 +4097,39 @@ impl GatewayState {
     }
 }
 
+
+fn runtime_env_name() -> String {
+    env_nonempty(&["LINGTU_ENV"]).unwrap_or_else(|| "real".to_owned())
+}
+
+pub(crate) fn encode_pcld_v2_bytes(
+    points: &[[f32; 3]],
+    frame_id: &str,
+    epoch: u32,
+    seq: u32,
+    stamp_s: f64,
+    stream_code: u8,
+) -> Option<Bytes> {
+    let fid = &frame_id.as_bytes()[..frame_id.len().min(255)];
+    let flat_xyz = points.as_flattened();
+    let count = points.len() as u32;
+    let plan = plan_v2_encode(flat_xyz, count, 0.002, false, fid.len() as u8, stamp_s, stream_code).ok()?;
+    let mut buf = vec![0u8; plan.total_len];
+    encode_v2_into(
+        &mut buf,
+        flat_xyz,
+        count,
+        None,
+        fid,
+        epoch,
+        seq,
+        stamp_s,
+        stream_code,
+        &plan,
+    )
+    .ok()?;
+    Some(Bytes::from(buf))
+}
 
 fn build_cloud_ai_client(cfg: &GatewayConfig) -> Option<Arc<DosoGatewayClient>> {
     let url = cfg.cloud_gateway_url.as_deref()?.trim();
@@ -4169,6 +4254,12 @@ impl FollowGoalSink for GatewayFollowSink {
 #[derive(Deserialize)]
 struct RobotYamlDoc {
     camera: Option<RobotCameraYaml>,
+    geometry: Option<RobotGeometryYaml>,
+}
+
+#[derive(Deserialize)]
+struct RobotGeometryYaml {
+    support_height: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -4208,6 +4299,15 @@ fn resolve_robot_yaml_path(robots_dir: &Path, robot_model: &str) -> Option<PathB
         }
     }
     None
+}
+
+pub fn load_robot_support_height_m(robots_dir: &Path, robot_model: &str) -> Option<f64> {
+    let path = resolve_robot_yaml_path(robots_dir, robot_model)?;
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let doc: RobotYamlDoc = serde_yaml::from_str(&raw).ok()?;
+    doc.geometry?
+        .support_height
+        .filter(|v| v.is_finite() && (0.0..=3.0).contains(v))
 }
 
 pub fn load_robot_camera_config(
@@ -4506,18 +4606,30 @@ mod tests {
         s.driver_ready = false;
         s.motors_enabled = true;
         s.critical_fault = false;
-        s.driver_lease_valid = false;
+        s.hw_estop_active = false;
         s.driver_owner = "none".to_owned();
         s.fsm = "standing".to_owned();
-        s.driver_reason = String::new();
-        assert!(s.driver_motion_available());
+        for reason in [
+            "",
+            "idle_released",
+            "stop_confirmed",
+            "telemetry_snapshot",
+            "body_action_accepted:stand",
+            "command_accepted",
+            "motors_enabled",
+        ] {
+            s.driver_reason = reason.to_owned();
+            assert!(
+                s.driver_motion_available(),
+                "healthy driver_reason '{reason}' should remain available"
+            );
+        }
 
         s.driver_owner = String::new();
         s.fsm = "walking".to_owned();
-        s.driver_reason = "idle_released".to_owned();
         assert!(s.driver_motion_available());
 
-        s.driver_reason = "stop_confirmed".to_owned();
+        s.driver_owner = "driver".to_owned();
         assert!(s.driver_motion_available());
     }
 
@@ -4528,12 +4640,16 @@ mod tests {
             driver_ready: false,
             motors_enabled: true,
             critical_fault: false,
-            driver_lease_valid: false,
+            hw_estop_active: false,
             driver_owner: "none".to_owned(),
             driver_reason: String::new(),
             fsm: "standing".to_owned(),
             ..SafetySnapshot::default()
         };
+
+        let mut disconnected = base();
+        disconnected.driver_connected = false;
+        assert!(!disconnected.driver_motion_available());
 
         let mut grounded = base();
         grounded.fsm = "grounded".to_owned();
@@ -4547,6 +4663,14 @@ mod tests {
         disabled.motors_enabled = false;
         assert!(!disabled.driver_motion_available());
 
+        let mut faulted = base();
+        faulted.critical_fault = true;
+        assert!(!faulted.driver_motion_available());
+
+        let mut hw_estop = base();
+        hw_estop.hw_estop_active = true;
+        assert!(!hw_estop.driver_motion_available());
+
         let mut preempted = base();
         preempted.driver_owner = "yunzhuo".to_owned();
         assert!(!preempted.driver_motion_available());
@@ -4558,9 +4682,255 @@ mod tests {
         let mut external = base();
         external.driver_reason = "external_control_selected".to_owned();
         assert!(!external.driver_motion_available());
+    }
 
-        let mut leased_unready = base();
-        leased_unready.driver_lease_valid = true;
-        assert!(!leased_unready.driver_motion_available());
+    fn test_wp_item(id: &str, x: f64, y: f64) -> WaypointDispatchItem {
+        WaypointDispatchItem {
+            id: id.to_owned(),
+            label: String::new(),
+            x,
+            y,
+            z: 0.0,
+            yaw: None,
+            acceptance_radius_m: 0.4,
+            max_speed_mps: 0.0,
+            dwell_s: 0.0,
+            pass_through: false,
+        }
+    }
+
+    // Identical waypoint progress ticks must not rewrite checkpoint disk file on every 4 Hz tick.
+    #[test]
+    fn checkpoint_dedup_skips_unchanged() {
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu_gw_cp_dedup_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut cfg = GatewayConfig::default();
+        cfg.no_zenoh = true;
+        cfg.inspection_dir = dir.clone();
+        let state = GatewayState::new(cfg, crate::zenoh_bridge::OfflineMockBackend::new());
+
+        let mut snap = WaypointMissionSnapshot {
+            task_id: "wp-dedup".to_owned(),
+            state: enums::WaypointMissionState::EXECUTING,
+            state_name: "EXECUTING".to_owned(),
+            loop_mode: "once".to_owned(),
+            current_index: 0,
+            waypoint_count: 2,
+            completed_waypoints: 0,
+            skipped_waypoints: 0,
+            current_loop: 0,
+            loop_count: 1,
+            reverse_leg: false,
+            returning_home: false,
+            remaining_distance_m: 12.0,
+            dwell_remaining_s: 0.0,
+            current_waypoint_id: "w1".to_owned(),
+            current_waypoint_label: String::new(),
+            reason: "running".to_owned(),
+            disconnect_policy: "pause".to_owned(),
+            waypoints: vec![test_wp_item("w1", 1.0, 0.0), test_wp_item("w2", 2.0, 0.0)],
+            updated_at_s: 100.0,
+        };
+        state.sync_waypoint_checkpoint_from_snapshot(&snap);
+        let cp_path = state.waypoint_checkpoint_path();
+        assert!(cp_path.is_file());
+
+        // Remove file out-of-band: an unchanged 4 Hz tick must skip disk I/O completely.
+        std::fs::remove_file(&cp_path).unwrap();
+        snap.remaining_distance_m = 11.5;
+        snap.updated_at_s = 100.25;
+        state.sync_waypoint_checkpoint_from_snapshot(&snap);
+        assert!(!cp_path.exists(), "unchanged snapshot must not rewrite checkpoint");
+
+        // Advancing current_index triggers a real checkpoint write.
+        snap.current_index = 1;
+        snap.completed_waypoints = 1;
+        state.sync_waypoint_checkpoint_from_snapshot(&snap);
+        assert!(cp_path.is_file());
+        let loaded = load_waypoint_checkpoint_file(&cp_path).unwrap().unwrap();
+        assert_eq!(loaded.current_index, 1);
+        assert_eq!(loaded.completed_waypoints, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Disconnect watchdog retries after RPC error and preserves original mission checkpoint on -rth.
+    #[test]
+    fn disconnect_retry_preserves_checkpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu_gw_disc_rth_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut cfg = GatewayConfig::default();
+        cfg.no_zenoh = true;
+        cfg.inspection_dir = dir.clone();
+        let mock = crate::zenoh_bridge::OfflineMockBackend::new();
+        let state = GatewayState::new(cfg, mock.clone());
+
+        let orig = WaypointMissionSnapshot {
+            task_id: "patrol-9".to_owned(),
+            state: enums::WaypointMissionState::EXECUTING,
+            state_name: "EXECUTING".to_owned(),
+            loop_mode: "loop".to_owned(),
+            current_index: 1,
+            waypoint_count: 3,
+            completed_waypoints: 1,
+            skipped_waypoints: 0,
+            current_loop: 0,
+            loop_count: 2,
+            reverse_leg: false,
+            returning_home: false,
+            remaining_distance_m: 3.0,
+            dwell_remaining_s: 0.0,
+            current_waypoint_id: "w2".to_owned(),
+            current_waypoint_label: String::new(),
+            reason: "running".to_owned(),
+            disconnect_policy: "return_home".to_owned(),
+            waypoints: vec![
+                test_wp_item("w1", 1.0, 0.0),
+                test_wp_item("w2", 2.0, 0.0),
+                test_wp_item("w3", 3.0, 0.0),
+            ],
+            updated_at_s: 10.0,
+        };
+        state.persist_waypoint_checkpoint_full(&orig, "stop", 0, 0.0, None, 0.4, [0.0; 3], None);
+        state.telemetry.write().nav.waypoint_mission = Some(orig);
+        let now = Instant::now();
+        state.set_waypoint_disconnect_guard(Some(WaypointDisconnectGuard {
+            task_id: "patrol-9".to_owned(),
+            policy: WaypointDisconnectPolicy::ReturnHome,
+            holder: None,
+            home_xyz: [0.0, 0.0, 0.0],
+            home_yaw: None,
+            started_at: now,
+            last_heartbeat_at: now,
+            heartbeat_timeout: Some(Duration::from_secs(20)),
+            lease_was_active: false,
+            triggered: false,
+        }));
+
+        // Transient RPC error must NOT latch triggered=true, so the next tick retries.
+        mock.set_fail_waypoint_cmd(true);
+        let t_expired = now + Duration::from_secs(21);
+        let act1 = state.evaluate_waypoint_disconnect_policy(t_expired).unwrap();
+        assert!(state.apply_waypoint_disconnect_action(act1).is_err());
+
+        mock.set_fail_waypoint_cmd(false);
+        let act2 = state
+            .evaluate_waypoint_disconnect_policy(t_expired)
+            .expect("watchdog must retry after transient error");
+        assert!(state.apply_waypoint_disconnect_action(act2).unwrap());
+        assert!(
+            state.evaluate_waypoint_disconnect_policy(t_expired).is_none(),
+            "accepted action must latch triggered=true"
+        );
+
+        // Subsequent -rth snapshots from navd must not overwrite the original 3-point checkpoint.
+        let rth_snap = WaypointMissionSnapshot {
+            task_id: "patrol-9-rth".to_owned(),
+            state: enums::WaypointMissionState::EXECUTING,
+            state_name: "EXECUTING".to_owned(),
+            loop_mode: "once".to_owned(),
+            current_index: 0,
+            waypoint_count: 1,
+            completed_waypoints: 0,
+            skipped_waypoints: 0,
+            current_loop: 0,
+            loop_count: 1,
+            reverse_leg: false,
+            returning_home: false,
+            remaining_distance_m: 1.0,
+            dwell_remaining_s: 0.0,
+            current_waypoint_id: "home".to_owned(),
+            current_waypoint_label: String::new(),
+            reason: String::new(),
+            disconnect_policy: "return_home".to_owned(),
+            waypoints: vec![test_wp_item("home", 0.0, 0.0)],
+            updated_at_s: 12.0,
+        };
+        state.sync_waypoint_checkpoint_from_snapshot(&rth_snap);
+        let loaded = load_waypoint_checkpoint_file(&state.waypoint_checkpoint_path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.task_id, "patrol-9");
+        assert_eq!(loaded.waypoints.len(), 3);
+        assert_eq!(loaded.current_index, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // DOSO Brainstem owns motion under owner="grpc" when driver_lease_valid=true;
+    // external gRPC preemptors (driver_lease_valid=false) remain blocked.
+    #[test]
+    fn doso_grpc_lease_available() {
+        let mut s = SafetySnapshot {
+            driver_connected: true,
+            driver_ready: false,
+            driver_lease_valid: true,
+            motors_enabled: true,
+            critical_fault: false,
+            hw_estop_active: false,
+            driver_owner: "grpc".to_owned(),
+            driver_reason: "rpc_timeout".to_owned(),
+            fsm: "walking".to_owned(),
+            ..SafetySnapshot::default()
+        };
+        assert!(s.driver_motion_available());
+
+        s.driver_lease_valid = false;
+        assert!(!s.driver_motion_available());
+
+        s.driver_lease_valid = true;
+        s.hw_estop_active = true;
+        assert!(!s.driver_motion_available());
+    }
+
+    // Outdoor missions without explicit disconnect_timeout_s must never self-abort after 20 s.
+    #[test]
+    fn waypoint_watchdog_opt_in() {
+        let mut cfg = GatewayConfig::default();
+        cfg.no_zenoh = true;
+        let state = GatewayState::new(cfg, crate::zenoh_bridge::OfflineMockBackend::new());
+        state.telemetry.write().nav.waypoint_mission = Some(WaypointMissionSnapshot {
+            task_id: "patrol-outdoor".to_owned(),
+            state: enums::WaypointMissionState::EXECUTING,
+            state_name: "EXECUTING".to_owned(),
+            loop_mode: "once".to_owned(),
+            current_index: 0,
+            waypoint_count: 1,
+            completed_waypoints: 0,
+            skipped_waypoints: 0,
+            current_loop: 0,
+            loop_count: 1,
+            reverse_leg: false,
+            returning_home: false,
+            remaining_distance_m: 10.0,
+            dwell_remaining_s: 0.0,
+            current_waypoint_id: "w1".to_owned(),
+            current_waypoint_label: String::new(),
+            reason: "running".to_owned(),
+            disconnect_policy: "return_home".to_owned(),
+            waypoints: vec![test_wp_item("w1", 5.0, 0.0)],
+            updated_at_s: 10.0,
+        });
+        let now = Instant::now();
+        state.set_waypoint_disconnect_guard(Some(WaypointDisconnectGuard {
+            task_id: "patrol-outdoor".to_owned(),
+            policy: WaypointDisconnectPolicy::ReturnHome,
+            holder: None,
+            home_xyz: [0.0; 3],
+            home_yaw: None,
+            started_at: now,
+            last_heartbeat_at: now,
+            heartbeat_timeout: None,
+            lease_was_active: false,
+            triggered: false,
+        }));
+        assert!(
+            state
+                .evaluate_waypoint_disconnect_policy(now + Duration::from_secs(3600))
+                .is_none(),
+            "mission without explicit heartbeat timeout must not self-abort"
+        );
     }
 }

@@ -59,7 +59,6 @@ def _sim_plan(product: str = "teleop_avoid") -> RunPlan:
             "global_planner": "octoplanner3d",
             "publish_cmd_vel": True,
             "check_obstacle": True,
-            "use_traversability_cost": False,
             "allow_teleop_takeover": True,
             "teleop_local_planner": True,
         },

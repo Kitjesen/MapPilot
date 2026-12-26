@@ -22,7 +22,7 @@ def test_component_yaml_changes_reach_native_launch(tmp_path, monkeypatch):
         "camera": ("camera", "capture", "timeout_ms", 1234),
         "lidar": ("lidar", "scan_hz", 12.0),
         "limits": ("native_nav", "braking_deceleration_mps2", 5.0),
-        "local": ("parameters", "scan_planner", "smooth_weight", 2.0),
+        "local": ("native_nav", "obstacle_voxel_size_m", 0.10),
         "global": ("native_nav", "global", "snap_search_radius_cells", 13),
         "recovery": ("native_nav", "recovery", "translation_speed_mps", 0.3),
         "slam": ("slam", "runtime", "tick_hz", 40.0),
@@ -48,7 +48,6 @@ def test_component_yaml_changes_reach_native_launch(tmp_path, monkeypatch):
     )
     environment = plan.native_process_environment
     assert float(environment["LINGTU_MAPD_OCCUPANCY_RESOLUTION_M"]) == 0.1
-    assert float(environment["LINGTU_NAV_SCAN_VOXEL_RESOLUTION_M"]) == pytest.approx(0.1)
     assert environment["LINGTU_CAMERA_CAPTURE_TIMEOUT_MS"] == "1234"
     assert environment["LINGTU_LIVOX_SCAN_HZ"] == "12"
     assert environment["LINGTU_SLAM_TICK_HZ"] == "40"
@@ -61,7 +60,7 @@ def test_component_yaml_changes_reach_native_launch(tmp_path, monkeypatch):
     assert json.loads(Path(generated).read_text(encoding="utf-8")) == sdk
     assert float(environment["LINGTU_NAV_SMOOTHER_X_DECEL_MPS2"]) == 5.0
     assert float(environment["LINGTU_NAV_SMOOTHER_Y_DECEL_MPS2"]) == 5.0
-    assert plan.parameters["scan_planner.smooth_weight"] == 2.0
+    assert environment["LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M"] == "0.1"
     assert environment["LINGTU_NAV_OCTO_SNAP_RADIUS_CELLS"] == "13"
     assert float(environment["LINGTU_NAV_RECOVERY_TRANSLATION_SPEED_MPS"]) == 0.3
 

@@ -81,7 +81,8 @@ class TestLoadConfigFromYAML:
         assert cfg.geometry.vehicle_width == 0.31
         assert cfg.geometry.collision_hard_margin == 0.05
         assert cfg.driver.dog_host == "127.0.0.1"
-        assert cfg.safety.obstacle_height_thre == 0.2
+        assert cfg.safety.cmd_vel_timeout_ms == 450.0
+        assert cfg.safety.tilt_limit_deg == 30.0
         assert cfg.lidar.lidar_ip == "192.168.123.20"
         assert cfg.lidar.host_ip == "192.168.123.18"
         assert "robot" in cfg.raw  # raw dict contains full YAML

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import math
-
 import pytest
 
 from lingtu.assembly.config.native_parameters import resolve_parameters
@@ -11,31 +9,6 @@ PRODUCT_PARAMETERS = {
     "risk.stop_threshold": 60.0,
     "risk.resume_threshold": 45.0,
 }
-
-
-def test_scan_uses_shared_path_and_body_axis_limits() -> None:
-    resolved = resolve_parameters()
-    values = resolved.as_dict()
-    environment = resolved.environment()
-    for name, key, limit in (
-        ("scan_planner.max_velocity_mps", "LINGTU_NAV_SCAN_PLANNER_MAX_VELOCITY_MPS", 2 ** 0.5),
-        ("scan_follower.max_vx_mps", "LINGTU_NAV_SCAN_MAX_VX_MPS", 1.0),
-        ("scan_follower.max_vy_mps", "LINGTU_NAV_SCAN_MAX_VY_MPS", 1.0),
-    ):
-        assert values[name] == limit
-        assert float(environment[key]) == limit
-
-
-@pytest.mark.parametrize("axis", ["vx", "vy"])
-@pytest.mark.parametrize("limit", [0.005, 0.0, -0.005])
-def test_scan_axis_limits_accept_positive_low_speeds(axis: str, limit: float) -> None:
-    name = f"scan_follower.max_{axis}_mps"
-    if limit <= 0.0:
-        with pytest.raises(ValueError):
-            resolve_parameters(session_overrides={name: limit})
-    else:
-        parameters = resolve_parameters(session_overrides={name: limit})
-        assert parameters.as_dict()[name] == limit
 
 
 def test_parameter_precedence_is_session_then_product_then_environment() -> None:
@@ -52,7 +25,6 @@ def test_parameter_precedence_is_session_then_product_then_environment() -> None
     assert resolved.values["segment.max_distance_m"].value == 2.0
     assert resolved.values["risk.stop_threshold"].value == 60.0
     assert resolved.values["map_input.max_age_s"].value == 0.5
-    assert resolved.values["map_input.max_cells"].value == 262_144
 
 
 def test_product_parameters_have_higher_priority_than_env() -> None:
@@ -67,8 +39,6 @@ def test_product_parameters_have_higher_priority_than_env() -> None:
     ("overrides", "message"),
     [
         ({"segment.max_waypoints": 1}, "outside"),
-        ({"map_input.max_cells": 1}, "outside"),
-        ({"map_input.max_cells": 1_048_577}, "outside"),
         ({"risk.unknown": 1}, "unknown runtime parameters"),
         (
             {"risk.stop_threshold": 40.0, "risk.resume_threshold": 50.0},
@@ -106,47 +76,15 @@ def test_environment_uses_native_contract_names() -> None:
     assert environment["LINGTU_NAV_SEGMENT_MAP_MAX_AGE_S"] == "1.5"
 
 
-def test_scan_overrides_follow_the_existing_parameter_precedence() -> None:
-    resolved = resolve_parameters(
-        env_overrides={"scan_planner.max_velocity_mps": 0.5},
-        product_parameters={"scan_planner.max_velocity_mps": 0.4},
-        session_overrides={
-            "scan_planner.max_velocity_mps": 0.3,
-            "scan_follower.position_gain": 1.2,
-            "local_collision.max_age_s": 0.75,
-        },
-    )
-    assert resolved.as_dict()["scan_planner.max_velocity_mps"] == 0.3
-    assert resolved.environment()["LINGTU_NAV_SCAN_PLANNER_MAX_VELOCITY_MPS"] == "0.3"
-    assert resolved.environment()["LINGTU_NAV_SCAN_POSITION_GAIN"] == "1.2"
-    assert resolved.environment()["LINGTU_NAV_LOCAL_COLLISION_MAX_AGE_S"] == "0.75"
-
-
-@pytest.mark.parametrize("overrides", [
-    {"scan_planner.max_velocity_mps": True},
-    {"scan_planner.max_velocity_mps": float("nan")},
-    {"scan_planner.max_velocity_mps": 0.02},
-    {"scan_planner.max_acceleration_mps2": 0.0},
-    {"scan_planner.control_point_spacing_m": 0.01},
-    {"scan_planner.smooth_weight": -1.0},
-    {"scan_planner.replan_distance_m": 0.05},
-    {"scan_follower.max_vx_mps": 0.0},
-    {"scan_follower.max_yaw_rate_rad_s": 1.1},
-    {"local_collision.max_age_s": 0.09},
-])
-def test_invalid_scan_parameters_fail_before_launch(overrides) -> None:
-    with pytest.raises(ValueError):
-        resolve_parameters(session_overrides=overrides)
-
-
-def test_removed_terminal_settings_are_not_accepted():
-    with pytest.raises(ValueError):
-        resolve_parameters(product_parameters={"goal_follower.min_yaw_rate_rad_s": 0.35})
+def test_removed_settings_are_not_accepted() -> None:
+    for removed in (
+        {"goal_follower.min_yaw_rate_rad_s": 0.35},
+        {"scan_follower.min_vy_mps": 0.35},
+        {"scan_planner.max_velocity_mps": 0.5},
+        {"local_collision.max_age_s": 0.75},
+    ):
+        with pytest.raises(ValueError):
+            resolve_parameters(product_parameters=removed)
     environment = resolve_parameters().environment()
     assert "LINGTU_NAV_GOAL_MIN_YAW_RATE_RAD_S" not in environment
-    assert "LINGTU_NAV_GOAL_YAW_TOLERANCE_RAD" not in environment
-
-
-def test_removed_lateral_floor_is_not_accepted():
-    with pytest.raises(ValueError):
-        resolve_parameters(product_parameters={"scan_follower.min_vy_mps": 0.35})
+    assert "LINGTU_NAV_LOCAL_COLLISION_MAX_AGE_S" not in environment

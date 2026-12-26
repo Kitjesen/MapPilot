@@ -46,6 +46,7 @@ struct MockState {
     active_goal_task_id: Option<String>,
     active_inspection_task_id: Option<String>,
     nav_commands: Vec<(i32, String)>,
+    nav_configure_profiles: Vec<String>,
     velocities: Vec<RecordedVelocity>,
     operator_controls: Vec<(String, i32, String)>,
     explore_commands: Vec<(i32, String, String, String, String)>,
@@ -65,8 +66,10 @@ struct MockState {
     slam_actions: Vec<(String, String)>,
     slam_timeouts: Vec<(String, f64)>,
     map_activations: Vec<(MapActivationOp, String)>,
+    mapd_query_timeouts: Vec<(String, u64)>,
     active_save_job: Option<String>,
     fail_save_map_query: bool,
+    fail_waypoint_cmd: bool,
     active_recording: Option<String>,
     fail_slam_action: Option<String>,
     fail_explore_action: Option<i32>,
@@ -101,6 +104,14 @@ impl OfflineMockBackend {
 
     pub fn set_fail_save_map_query(&self, fail: bool) {
         self.inner.lock().fail_save_map_query = fail;
+    }
+
+    pub fn set_fail_waypoint_cmd(&self, fail: bool) {
+        self.inner.lock().fail_waypoint_cmd = fail;
+    }
+
+    pub fn recorded_mapd_query_timeouts(&self) -> Vec<(String, u64)> {
+        self.inner.lock().mapd_query_timeouts.clone()
     }
 
     pub fn set_fail_explore_start(&self, fail: bool) {
@@ -189,6 +200,10 @@ impl OfflineMockBackend {
         self.inner.lock().nav_commands.clone()
     }
 
+    pub fn recorded_nav_configure_profiles(&self) -> Vec<String> {
+        self.inner.lock().nav_configure_profiles.clone()
+    }
+
     pub fn recorded_slam_actions(&self) -> Vec<(String, String)> {
         self.inner.lock().slam_actions.clone()
     }
@@ -230,6 +245,42 @@ impl OfflineMockBackend {
     }
 }
 
+fn mock_outcome(accepted: bool, prefix: &str, task_id: impl Into<String>, reason: impl Into<String>) -> CommandOutcome {
+    CommandOutcome {
+        accepted,
+        request_id: make_request_id(prefix),
+        task_id: task_id.into(),
+        reason: reason.into(),
+    }
+}
+
+fn wp_outcome(
+    req: &WaypointMissionCommand,
+    accepted: bool,
+    task_id: impl Into<String>,
+    reason: &str,
+    waypoint_count: u32,
+    current_index: u32,
+) -> WaypointCommandOutcome {
+    WaypointCommandOutcome {
+        accepted,
+        duplicate: false,
+        request_id: req.request_id.clone(),
+        task_id: task_id.into(),
+        reason: reason.to_owned(),
+        waypoint_count,
+        current_index,
+    }
+}
+
+fn task_mismatch_reason(active: Option<&str>, task_id: &str, missing_label: &'static str) -> Option<&'static str> {
+    if !task_id.is_empty() && active != Some(task_id) {
+        Some(if active.is_some() { "task_id_mismatch" } else { missing_label })
+    } else {
+        None
+    }
+}
+
 impl RuntimeBackend for OfflineMockBackend {
     fn is_live_zenoh(&self) -> bool {
         false
@@ -247,12 +298,7 @@ impl RuntimeBackend for OfflineMockBackend {
         let mut guard = self.inner.lock();
         guard.goals.push(req.clone());
         guard.active_goal_task_id = Some(req.task_id.clone());
-        Ok(CommandOutcome {
-            accepted: true,
-            request_id: make_request_id("mock-goal"),
-            task_id: req.task_id.clone(),
-            reason: "accepted (offline mock)".to_owned(),
-        })
+        Ok(mock_outcome(true, "mock-goal", &req.task_id, "accepted (offline mock)"))
     }
 
     fn send_nav_simple(
@@ -262,8 +308,7 @@ impl RuntimeBackend for OfflineMockBackend {
         reason: &str,
     ) -> Result<CommandOutcome, String> {
         if kind == enums::NavigationCommandKind::TASK_CANCEL {
-            let delay = self.inner.lock().task_cancel_delay;
-            if let Some(d) = delay {
+            if let Some(d) = self.inner.lock().task_cancel_delay {
                 thread::sleep(d);
             }
         }
@@ -271,32 +316,21 @@ impl RuntimeBackend for OfflineMockBackend {
         guard.nav_commands.push((kind, reason.to_owned()));
         guard.command_timeline.push(format!("nav:{kind}"));
         if kind == enums::NavigationCommandKind::STOP && guard.fail_stop {
-            return Ok(CommandOutcome {
-                accepted: false,
-                request_id: make_request_id("mock-nav"),
-                task_id: task_id.to_owned(),
-                reason: "injected STOP rejection".to_owned(),
-            });
+            return Ok(mock_outcome(false, "mock-nav", task_id, "injected STOP rejection"));
         }
         if matches!(
             kind,
             enums::NavigationCommandKind::PAUSE_TASK
                 | enums::NavigationCommandKind::RESUME_TASK
                 | enums::NavigationCommandKind::TASK_CANCEL
-        ) && !task_id.is_empty()
-            && guard.active_goal_task_id.as_deref() != Some(task_id)
-        {
-            let rej = if guard.active_goal_task_id.is_some() {
-                "task_id_mismatch"
-            } else {
-                "no_active_goal"
-            };
-            return Ok(CommandOutcome {
-                accepted: false,
-                request_id: make_request_id("mock-nav"),
-                task_id: task_id.to_owned(),
-                reason: rej.to_owned(),
-            });
+        ) {
+            if let Some(rej) = task_mismatch_reason(
+                guard.active_goal_task_id.as_deref(),
+                task_id,
+                "no_active_goal",
+            ) {
+                return Ok(mock_outcome(false, "mock-nav", task_id, rej));
+            }
         }
         if matches!(
             kind,
@@ -306,12 +340,7 @@ impl RuntimeBackend for OfflineMockBackend {
         {
             guard.active_goal_task_id = None;
         }
-        Ok(CommandOutcome {
-            accepted: true,
-            request_id: make_request_id("mock-nav"),
-            task_id: task_id.to_owned(),
-            reason: "accepted (offline mock)".to_owned(),
-        })
+        Ok(mock_outcome(true, "mock-nav", task_id, "accepted (offline mock)"))
     }
 
     fn send_driver_damp(&self, reason: &str) -> Result<CommandOutcome, String> {
@@ -319,19 +348,9 @@ impl RuntimeBackend for OfflineMockBackend {
         guard.driver_damp_calls.push(reason.to_owned());
         guard.command_timeline.push("driver:damp".to_owned());
         if guard.fail_driver_damp {
-            return Ok(CommandOutcome {
-                accepted: false,
-                request_id: make_request_id("mock-damp"),
-                task_id: String::new(),
-                reason: "injected driver damp rejection".to_owned(),
-            });
+            return Ok(mock_outcome(false, "mock-damp", "", "injected driver damp rejection"));
         }
-        Ok(CommandOutcome {
-            accepted: true,
-            request_id: make_request_id("mock-damp"),
-            task_id: String::new(),
-            reason: "motors_damped".to_owned(),
-        })
+        Ok(mock_outcome(true, "mock-damp", "", "motors_damped"))
     }
 
     fn configure_nav_mode(
@@ -342,27 +361,39 @@ impl RuntimeBackend for OfflineMockBackend {
         map_path: &str,
         reason: &str,
     ) -> Result<CommandOutcome, String> {
+        self.configure_nav_mode_with_epoch(
+            "",
+            control_mode,
+            teleop_local_planner,
+            map_id,
+            map_path,
+            0,
+            reason,
+        )
+    }
+
+    fn configure_nav_mode_with_epoch(
+        &self,
+        mode_name: &str,
+        control_mode: i32,
+        teleop_local_planner: bool,
+        map_id: &str,
+        map_path: &str,
+        _map_content_epoch: i64,
+        reason: &str,
+    ) -> Result<CommandOutcome, String> {
         let mut guard = self.inner.lock();
+        guard.nav_configure_profiles.push(mode_name.to_owned());
         guard.nav_commands.push((
             enums::NavigationCommandKind::CONFIGURE_MODE,
             format!(
-                "mode={control_mode}:avoid={teleop_local_planner}:map={map_id}:path={map_path}:{reason}"
+                "mode={control_mode}:avoid={teleop_local_planner}:map={map_id}:path={map_path}:profile={mode_name}:{reason}"
             ),
         ));
         if guard.fail_nav_configure && !reason.starts_with("mode_switch_fallback") {
-            return Ok(CommandOutcome {
-                accepted: false,
-                request_id: make_request_id("mock-cfg"),
-                task_id: String::new(),
-                reason: "injected navd configure failure".to_owned(),
-            });
+            return Ok(mock_outcome(false, "mock-cfg", "", "injected navd configure failure"));
         }
-        Ok(CommandOutcome {
-            accepted: true,
-            request_id: make_request_id("mock-cfg"),
-            task_id: String::new(),
-            reason: "configured (offline mock)".to_owned(),
-        })
+        Ok(mock_outcome(true, "mock-cfg", "", "configured (offline mock)"))
     }
 
     fn prewarm_nav_map(
@@ -376,15 +407,8 @@ impl RuntimeBackend for OfflineMockBackend {
         guard
             .prewarm_calls
             .push((map_id.to_owned(), map_path.to_owned(), map_content_epoch));
-        guard
-            .command_timeline
-            .push(format!("nav_prewarm:{map_id}"));
-        Ok(CommandOutcome {
-            accepted: true,
-            request_id: make_request_id("mock-prewarm"),
-            task_id: map_id.to_owned(),
-            reason: "prewarmed (offline mock)".to_owned(),
-        })
+        guard.command_timeline.push(format!("nav_prewarm:{map_id}"));
+        Ok(mock_outcome(true, "mock-prewarm", map_id, "prewarmed (offline mock)"))
     }
 
     fn set_speed_limit(&self, max_speed_mps: f64, reason: &str) -> Result<CommandOutcome, String> {
@@ -398,29 +422,18 @@ impl RuntimeBackend for OfflineMockBackend {
         reason: &str,
     ) -> Result<CommandOutcome, String> {
         let mut guard = self.inner.lock();
-        if !task_id.is_empty() && guard.active_goal_task_id.as_deref() != Some(task_id) {
-            let rej = if guard.active_goal_task_id.is_some() {
-                "task_id_mismatch"
-            } else {
-                "no_active_goal"
-            };
-            return Ok(CommandOutcome {
-                accepted: false,
-                request_id: make_request_id("mock-spd"),
-                task_id: task_id.to_owned(),
-                reason: rej.to_owned(),
-            });
+        if let Some(rej) = task_mismatch_reason(
+            guard.active_goal_task_id.as_deref(),
+            task_id,
+            "no_active_goal",
+        ) {
+            return Ok(mock_outcome(false, "mock-spd", task_id, rej));
         }
         guard.nav_commands.push((
             enums::NavigationCommandKind::TASK_SPEED_LIMIT,
             format!("task={task_id}:speed={max_speed_mps}:{reason}"),
         ));
-        Ok(CommandOutcome {
-            accepted: true,
-            request_id: make_request_id("mock-spd"),
-            task_id: task_id.to_owned(),
-            reason: "accepted (offline mock)".to_owned(),
-        })
+        Ok(mock_outcome(true, "mock-spd", task_id, "accepted (offline mock)"))
     }
 
     fn switch_profile(&self, profile: &str, reason: &str) -> Result<CommandOutcome, String> {
@@ -428,12 +441,7 @@ impl RuntimeBackend for OfflineMockBackend {
             enums::NavigationCommandKind::SWITCH_PROFILE,
             format!("profile={profile}:{reason}"),
         ));
-        Ok(CommandOutcome {
-            accepted: true,
-            request_id: make_request_id("mock-prof"),
-            task_id: String::new(),
-            reason: "accepted (offline mock)".to_owned(),
-        })
+        Ok(mock_outcome(true, "mock-prof", "", "accepted (offline mock)"))
     }
 
     fn send_operator_control(
@@ -451,20 +459,10 @@ impl RuntimeBackend for OfflineMockBackend {
             .push((source_id.to_owned(), action, reason.to_owned()));
         if action == enums::OperatorMotionAction::CLAIM {
             if let Some(rej) = guard.operator_claim_rejection.clone() {
-                return Ok(CommandOutcome {
-                    accepted: false,
-                    request_id: make_request_id("mock-op"),
-                    task_id: String::new(),
-                    reason: rej,
-                });
+                return Ok(mock_outcome(false, "mock-op", "", rej));
             }
         }
-        Ok(CommandOutcome {
-            accepted: true,
-            request_id: make_request_id("mock-op"),
-            task_id: String::new(),
-            reason: "accepted (offline mock)".to_owned(),
-        })
+        Ok(mock_outcome(true, "mock-op", "", "accepted (offline mock)"))
     }
 
     fn send_operator_sample(
@@ -508,20 +506,13 @@ impl RuntimeBackend for OfflineMockBackend {
             map_id.to_owned(),
         ));
         guard.command_timeline.push(format!("explore:{kind}"));
-        if guard.fail_explore_action == Some(kind) {
-            return Ok(CommandOutcome {
-                accepted: false,
-                request_id: make_request_id("mock-exp"),
-                task_id: exploration_run_id.to_owned(),
-                reason: "injected explore failure".to_owned(),
-            });
-        }
-        Ok(CommandOutcome {
-            accepted: true,
-            request_id: make_request_id("mock-exp"),
-            task_id: exploration_run_id.to_owned(),
-            reason: "accepted (offline mock)".to_owned(),
-        })
+        let rejected = guard.fail_explore_action == Some(kind);
+        Ok(mock_outcome(
+            !rejected,
+            "mock-exp",
+            exploration_run_id,
+            if rejected { "injected explore failure" } else { "accepted (offline mock)" },
+        ))
     }
 
     fn send_explore_start(
@@ -546,25 +537,15 @@ impl RuntimeBackend for OfflineMockBackend {
             route.to_owned(),
             map_id.to_owned(),
         ));
-        guard
-            .command_timeline
-            .push(format!("explore_start:{run_id}"));
-        if guard.fail_explore_start
-            || guard.fail_explore_action == Some(enums::ExplorationCommandKind::START)
-        {
-            return Ok(CommandOutcome {
-                accepted: false,
-                request_id: make_request_id("mock-exp-start"),
-                task_id: run_id.to_owned(),
-                reason: "injected explore start rejection".to_owned(),
-            });
-        }
-        Ok(CommandOutcome {
-            accepted: true,
-            request_id: make_request_id("mock-exp-start"),
-            task_id: run_id.to_owned(),
-            reason: "accepted (offline mock)".to_owned(),
-        })
+        guard.command_timeline.push(format!("explore_start:{run_id}"));
+        let rejected = guard.fail_explore_start
+            || guard.fail_explore_action == Some(enums::ExplorationCommandKind::START);
+        Ok(mock_outcome(
+            !rejected,
+            "mock-exp-start",
+            run_id,
+            if rejected { "injected explore start rejection" } else { "accepted (offline mock)" },
+        ))
     }
 
     fn send_explore_stop(
@@ -573,8 +554,7 @@ impl RuntimeBackend for OfflineMockBackend {
         product_session_id: &str,
         reason: &str,
     ) -> Result<CommandOutcome, String> {
-        let delay = self.inner.lock().explore_stop_delay;
-        if let Some(d) = delay {
+        if let Some(d) = self.inner.lock().explore_stop_delay {
             thread::sleep(d);
         }
         let mut guard = self.inner.lock();
@@ -590,25 +570,15 @@ impl RuntimeBackend for OfflineMockBackend {
             product_session_id.to_owned(),
             reason.to_owned(),
         ));
-        guard
-            .command_timeline
-            .push(format!("explore_stop:{run_id}"));
-        if guard.fail_explore_stop
-            || guard.fail_explore_action == Some(enums::ExplorationCommandKind::STOP)
-        {
-            return Ok(CommandOutcome {
-                accepted: false,
-                request_id: make_request_id("mock-exp-stop"),
-                task_id: run_id.to_owned(),
-                reason: "injected explore stop rejection".to_owned(),
-            });
-        }
-        Ok(CommandOutcome {
-            accepted: true,
-            request_id: make_request_id("mock-exp-stop"),
-            task_id: run_id.to_owned(),
-            reason: "accepted (offline mock)".to_owned(),
-        })
+        guard.command_timeline.push(format!("explore_stop:{run_id}"));
+        let rejected = guard.fail_explore_stop
+            || guard.fail_explore_action == Some(enums::ExplorationCommandKind::STOP);
+        Ok(mock_outcome(
+            !rejected,
+            "mock-exp-stop",
+            run_id,
+            if rejected { "injected explore stop rejection" } else { "accepted (offline mock)" },
+        ))
     }
 
     fn send_explore_route(
@@ -620,38 +590,16 @@ impl RuntimeBackend for OfflineMockBackend {
         map_id: &str,
         map_content_epoch: i64,
         occupancy_path: &str,
-        _reason: &str,
+        reason: &str,
     ) -> Result<CommandOutcome, String> {
-        let mut guard = self.inner.lock();
-        guard.explore_commands.push((
-            kind,
-            exploration_run_id.to_owned(),
-            product_session_id.to_owned(),
-            route.to_owned(),
-            map_id.to_owned(),
-        ));
-        guard.explore_routes.push((
+        self.inner.lock().explore_routes.push((
             product_session_id.to_owned(),
             route.to_owned(),
             map_id.to_owned(),
             map_content_epoch,
             occupancy_path.to_owned(),
         ));
-        guard.command_timeline.push(format!("explore:{kind}"));
-        if guard.fail_explore_action == Some(kind) {
-            return Ok(CommandOutcome {
-                accepted: false,
-                request_id: make_request_id("mock-exp"),
-                task_id: exploration_run_id.to_owned(),
-                reason: "injected explore failure".to_owned(),
-            });
-        }
-        Ok(CommandOutcome {
-            accepted: true,
-            request_id: make_request_id("mock-exp"),
-            task_id: exploration_run_id.to_owned(),
-            reason: "accepted (offline mock)".to_owned(),
-        })
+        self.send_explore_command(kind, exploration_run_id, product_session_id, route, map_id, reason)
     }
 
     fn send_slam_relocalization(
@@ -702,7 +650,25 @@ impl RuntimeBackend for OfflineMockBackend {
         })
     }
 
-    fn mapd_query(&self, _request: Value) -> Result<Option<Value>, String> {
+    fn mapd_query(&self, request: Value) -> Result<Option<Value>, String> {
+        let timeout_ms = crate::state::mapd_query_timeout_ms(&request);
+        self.mapd_query_with_timeout(request, timeout_ms)
+    }
+
+    fn mapd_query_with_timeout(
+        &self,
+        request: Value,
+        timeout_ms: u64,
+    ) -> Result<Option<Value>, String> {
+        let action = request
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        self.inner
+            .lock()
+            .mapd_query_timeouts
+            .push((action, timeout_ms));
         Ok(None)
     }
 
@@ -716,12 +682,7 @@ impl RuntimeBackend for OfflineMockBackend {
             .lock()
             .map_activations
             .push((op, map_id.to_owned()));
-        Ok(CommandOutcome {
-            accepted: true,
-            request_id: make_request_id("mock-map"),
-            task_id: String::new(),
-            reason: "accepted (offline mock)".to_owned(),
-        })
+        Ok(mock_outcome(true, "mock-map", "", "accepted (offline mock)"))
     }
 
     fn clear_cloud(&self) -> Result<(), String> {
@@ -781,155 +742,82 @@ impl RuntimeBackend for OfflineMockBackend {
     ) -> Result<WaypointCommandOutcome, String> {
         let mut guard = self.inner.lock();
         guard.waypoint_commands.push(req.clone());
-        match req.kind {
-            enums::WaypointCommandKind::START => {
-                if req.waypoints.is_empty() {
-                    return Ok(WaypointCommandOutcome {
-                        accepted: false,
-                        duplicate: false,
-                        request_id: req.request_id.clone(),
-                        task_id: req.task_id.clone(),
-                        reason: "waypoints_empty".to_owned(),
-                        waypoint_count: 0,
-                        current_index: 0,
-                    });
-                }
-                guard.active_waypoint_task_id = Some(req.task_id.clone());
-                guard.active_waypoint_count = req.waypoints.len() as u32;
-                let start_idx = req
-                    .target_index
-                    .min(guard.active_waypoint_count.saturating_sub(1));
-                guard.active_waypoint_index = start_idx;
-                Ok(WaypointCommandOutcome {
-                    accepted: true,
-                    duplicate: false,
-                    request_id: req.request_id.clone(),
-                    task_id: req.task_id.clone(),
-                    reason: "started (offline mock)".to_owned(),
-                    waypoint_count: guard.active_waypoint_count,
-                    current_index: start_idx,
-                })
+        if guard.fail_waypoint_cmd {
+            return Err("injected waypoint command transport error".to_owned());
+        }
+        if req.kind == enums::WaypointCommandKind::START {
+            if req.waypoints.is_empty() {
+                return Ok(wp_outcome(req, false, &req.task_id, "waypoints_empty", 0, 0));
             }
+            guard.active_waypoint_task_id = Some(req.task_id.clone());
+            guard.active_waypoint_count = req.waypoints.len() as u32;
+            let start_idx = req
+                .target_index
+                .min(guard.active_waypoint_count.saturating_sub(1));
+            guard.active_waypoint_index = start_idx;
+            return Ok(wp_outcome(
+                req,
+                true,
+                &req.task_id,
+                "started (offline mock)",
+                guard.active_waypoint_count,
+                start_idx,
+            ));
+        }
+        if !matches!(
+            req.kind,
+            enums::WaypointCommandKind::APPEND
+                | enums::WaypointCommandKind::SKIP_CURRENT
+                | enums::WaypointCommandKind::JUMP_TO
+                | enums::WaypointCommandKind::PAUSE
+                | enums::WaypointCommandKind::RESUME
+                | enums::WaypointCommandKind::CANCEL
+        ) {
+            return Ok(wp_outcome(req, false, &req.task_id, "unknown_waypoint_command", 0, 0));
+        }
+        let Some(tid) = guard.active_waypoint_task_id.clone() else {
+            return Ok(wp_outcome(req, false, &req.task_id, "waypoint_mission_not_active", 0, 0));
+        };
+        let reason = match req.kind {
             enums::WaypointCommandKind::APPEND => {
-                let Some(tid) = guard.active_waypoint_task_id.clone() else {
-                    return Ok(WaypointCommandOutcome {
-                        accepted: false,
-                        duplicate: false,
-                        request_id: req.request_id.clone(),
-                        task_id: req.task_id.clone(),
-                        reason: "waypoint_mission_not_active".to_owned(),
-                        waypoint_count: 0,
-                        current_index: 0,
-                    });
-                };
                 guard.active_waypoint_count =
                     guard.active_waypoint_count.saturating_add(req.waypoints.len() as u32);
-                Ok(WaypointCommandOutcome {
-                    accepted: true,
-                    duplicate: false,
-                    request_id: req.request_id.clone(),
-                    task_id: tid,
-                    reason: "appended (offline mock)".to_owned(),
-                    waypoint_count: guard.active_waypoint_count,
-                    current_index: guard.active_waypoint_index,
-                })
+                "appended (offline mock)"
             }
             enums::WaypointCommandKind::SKIP_CURRENT => {
-                let Some(tid) = guard.active_waypoint_task_id.clone() else {
-                    return Ok(WaypointCommandOutcome {
-                        accepted: false,
-                        duplicate: false,
-                        request_id: req.request_id.clone(),
-                        task_id: req.task_id.clone(),
-                        reason: "waypoint_mission_not_active".to_owned(),
-                        waypoint_count: 0,
-                        current_index: 0,
-                    });
-                };
                 if guard.active_waypoint_index + 1 < guard.active_waypoint_count {
                     guard.active_waypoint_index += 1;
                 }
-                Ok(WaypointCommandOutcome {
-                    accepted: true,
-                    duplicate: false,
-                    request_id: req.request_id.clone(),
-                    task_id: tid,
-                    reason: "skipped (offline mock)".to_owned(),
-                    waypoint_count: guard.active_waypoint_count,
-                    current_index: guard.active_waypoint_index,
-                })
+                "skipped (offline mock)"
             }
             enums::WaypointCommandKind::JUMP_TO => {
-                let Some(tid) = guard.active_waypoint_task_id.clone() else {
-                    return Ok(WaypointCommandOutcome {
-                        accepted: false,
-                        duplicate: false,
-                        request_id: req.request_id.clone(),
-                        task_id: req.task_id.clone(),
-                        reason: "waypoint_mission_not_active".to_owned(),
-                        waypoint_count: 0,
-                        current_index: 0,
-                    });
-                };
                 if req.target_index >= guard.active_waypoint_count {
-                    return Ok(WaypointCommandOutcome {
-                        accepted: false,
-                        duplicate: false,
-                        request_id: req.request_id.clone(),
-                        task_id: tid,
-                        reason: "target_index_out_of_range".to_owned(),
-                        waypoint_count: guard.active_waypoint_count,
-                        current_index: guard.active_waypoint_index,
-                    });
+                    return Ok(wp_outcome(
+                        req,
+                        false,
+                        tid,
+                        "target_index_out_of_range",
+                        guard.active_waypoint_count,
+                        guard.active_waypoint_index,
+                    ));
                 }
                 guard.active_waypoint_index = req.target_index;
-                Ok(WaypointCommandOutcome {
-                    accepted: true,
-                    duplicate: false,
-                    request_id: req.request_id.clone(),
-                    task_id: tid,
-                    reason: "jumped (offline mock)".to_owned(),
-                    waypoint_count: guard.active_waypoint_count,
-                    current_index: guard.active_waypoint_index,
-                })
+                "jumped (offline mock)"
             }
-            enums::WaypointCommandKind::PAUSE
-            | enums::WaypointCommandKind::RESUME
-            | enums::WaypointCommandKind::CANCEL => {
-                let Some(tid) = guard.active_waypoint_task_id.clone() else {
-                    return Ok(WaypointCommandOutcome {
-                        accepted: false,
-                        duplicate: false,
-                        request_id: req.request_id.clone(),
-                        task_id: req.task_id.clone(),
-                        reason: "waypoint_mission_not_active".to_owned(),
-                        waypoint_count: 0,
-                        current_index: 0,
-                    });
-                };
-                if req.kind == enums::WaypointCommandKind::CANCEL {
-                    guard.active_waypoint_task_id = None;
-                }
-                Ok(WaypointCommandOutcome {
-                    accepted: true,
-                    duplicate: false,
-                    request_id: req.request_id.clone(),
-                    task_id: tid,
-                    reason: "ok (offline mock)".to_owned(),
-                    waypoint_count: guard.active_waypoint_count,
-                    current_index: guard.active_waypoint_index,
-                })
+            enums::WaypointCommandKind::CANCEL => {
+                guard.active_waypoint_task_id = None;
+                "ok (offline mock)"
             }
-            _ => Ok(WaypointCommandOutcome {
-                accepted: false,
-                duplicate: false,
-                request_id: req.request_id.clone(),
-                task_id: req.task_id.clone(),
-                reason: "unknown_waypoint_command".to_owned(),
-                waypoint_count: 0,
-                current_index: 0,
-            }),
-        }
+            _ => "ok (offline mock)",
+        };
+        Ok(wp_outcome(
+            req,
+            true,
+            tid,
+            reason,
+            guard.active_waypoint_count,
+            guard.active_waypoint_index,
+        ))
     }
 
     fn send_multi_plan_preview(
@@ -1032,22 +920,14 @@ impl RuntimeBackend for OfflineMockBackend {
             product_session_id.to_owned(),
             target,
         ));
-        if guard.fail_explore_action == Some(kind)
-            || (target.is_none() && guard.fail_directed_clear)
-        {
-            return Ok(CommandOutcome {
-                accepted: false,
-                request_id: make_request_id("mock-dir"),
-                task_id: exploration_run_id.to_owned(),
-                reason: "injected directed explore failure".to_owned(),
-            });
-        }
-        Ok(CommandOutcome {
-            accepted: true,
-            request_id: make_request_id("mock-dir"),
-            task_id: exploration_run_id.to_owned(),
-            reason: "accepted (offline mock)".to_owned(),
-        })
+        let rejected = guard.fail_explore_action == Some(kind)
+            || (target.is_none() && guard.fail_directed_clear);
+        Ok(mock_outcome(
+            !rejected,
+            "mock-dir",
+            exploration_run_id,
+            if rejected { "injected directed explore failure" } else { "accepted (offline mock)" },
+        ))
     }
 
     fn send_inspection_command(
@@ -1064,26 +944,18 @@ impl RuntimeBackend for OfflineMockBackend {
             enums::InspectionCommandKind::PAUSE
                 | enums::InspectionCommandKind::RESUME
                 | enums::InspectionCommandKind::CANCEL
-        ) && !task_id.is_empty()
-            && guard.active_inspection_task_id.as_deref() != Some(task_id)
-        {
-            let rej = if guard.active_inspection_task_id.is_some() {
-                "task_id_mismatch"
-            } else {
-                "inspection_not_active"
-            };
-            return Ok(CommandOutcome {
-                accepted: false,
-                request_id: make_request_id("mock-insp"),
-                task_id: task_id.to_owned(),
-                reason: rej.to_owned(),
-            });
+        ) {
+            if let Some(rej) = task_mismatch_reason(
+                guard.active_inspection_task_id.as_deref(),
+                task_id,
+                "inspection_not_active",
+            ) {
+                return Ok(mock_outcome(false, "mock-insp", task_id, rej));
+            }
         }
-        guard.inspection_commands.push((
-            kind,
-            task_id.to_owned(),
-            route_id.to_owned(),
-        ));
+        guard
+            .inspection_commands
+            .push((kind, task_id.to_owned(), route_id.to_owned()));
         if kind == enums::InspectionCommandKind::START {
             guard.active_inspection_task_id = Some(task_id.to_owned());
         } else if kind == enums::InspectionCommandKind::CANCEL
@@ -1092,12 +964,7 @@ impl RuntimeBackend for OfflineMockBackend {
         {
             guard.active_inspection_task_id = None;
         }
-        Ok(CommandOutcome {
-            accepted: true,
-            request_id: make_request_id("mock-insp"),
-            task_id: task_id.to_owned(),
-            reason: "accepted (offline mock)".to_owned(),
-        })
+        Ok(mock_outcome(true, "mock-insp", task_id, "accepted (offline mock)"))
     }
 }
 
@@ -1192,94 +1059,83 @@ impl ZenohRuntimeBackend {
         }))
     }
 
-    fn get_slam_rpc(&self) -> Result<Arc<SlamRpc>, String> {
-        let mut slot = self.slam_rpc.lock();
-        if let Some(rpc) = slot.as_ref() {
+    fn get_or_open_rpc<Req, Resp>(
+        &self,
+        slot: &Mutex<Option<Arc<PersistentRpc<Req, Resp>>>>,
+        req_topic: &topics::TopicContract,
+        resp_topic: &topics::TopicContract,
+        name: &str,
+        key_fn: fn(&Resp) -> &str,
+    ) -> Result<Arc<PersistentRpc<Req, Resp>>, String>
+    where
+        Req: lingtu_zenoh_bus::CdrEncode + Send + Sync + 'static,
+        Resp: lingtu_zenoh_bus::CdrDecode + Send + Sync + 'static,
+    {
+        let mut guard = slot.lock();
+        if let Some(rpc) = guard.as_ref() {
             return Ok(Arc::clone(rpc));
         }
         let rpc = Arc::new(PersistentRpc::open(
             &self.session,
-            topics::SLAM_RELOCALIZATION_REQUEST.wire_key,
-            topics::SLAM_RELOCALIZATION_REQUEST.qos,
-            topics::SLAM_RELOCALIZATION_RESPONSE.wire_key,
-            topics::SLAM_RELOCALIZATION_RESPONSE.qos,
+            req_topic.wire_key,
+            req_topic.qos,
+            resp_topic.wire_key,
+            resp_topic.qos,
+            name,
+            key_fn,
+        )?);
+        *guard = Some(Arc::clone(&rpc));
+        Ok(rpc)
+    }
+
+    fn get_slam_rpc(&self) -> Result<Arc<SlamRpc>, String> {
+        self.get_or_open_rpc(
+            &self.slam_rpc,
+            &topics::SLAM_RELOCALIZATION_REQUEST,
+            &topics::SLAM_RELOCALIZATION_RESPONSE,
             "gw-slam-rpc",
             |r: &msg::RelocalizationResponse| r.request_id.as_str(),
-        )?);
-        *slot = Some(Arc::clone(&rpc));
-        Ok(rpc)
+        )
     }
 
     fn get_plan_rpc(&self) -> Result<Arc<PlanRpc>, String> {
-        let mut slot = self.plan_rpc.lock();
-        if let Some(rpc) = slot.as_ref() {
-            return Ok(Arc::clone(rpc));
-        }
-        let rpc = Arc::new(PersistentRpc::open(
-            &self.session,
-            topics::PLAN_REQUEST.wire_key,
-            topics::PLAN_REQUEST.qos,
-            topics::PLAN_RESULT.wire_key,
-            topics::PLAN_RESULT.qos,
+        self.get_or_open_rpc(
+            &self.plan_rpc,
+            &topics::PLAN_REQUEST,
+            &topics::PLAN_RESULT,
             "gw-plan-rpc",
             |r: &msg::PlanResult| r.request_id.as_str(),
-        )?);
-        *slot = Some(Arc::clone(&rpc));
-        Ok(rpc)
+        )
     }
 
     fn get_wp_rpc(&self) -> Result<Arc<WaypointRpc>, String> {
-        let mut slot = self.wp_rpc.lock();
-        if let Some(rpc) = slot.as_ref() {
-            return Ok(Arc::clone(rpc));
-        }
-        let rpc = Arc::new(PersistentRpc::open(
-            &self.session,
-            topics::NAV_WAYPOINTS_REQUEST.wire_key,
-            topics::NAV_WAYPOINTS_REQUEST.qos,
-            topics::NAV_WAYPOINTS_ACK.wire_key,
-            topics::NAV_WAYPOINTS_ACK.qos,
+        self.get_or_open_rpc(
+            &self.wp_rpc,
+            &topics::NAV_WAYPOINTS_REQUEST,
+            &topics::NAV_WAYPOINTS_ACK,
             "gw-wp-rpc",
             |r: &msg::WaypointMissionAck| r.request_id.as_str(),
-        )?);
-        *slot = Some(Arc::clone(&rpc));
-        Ok(rpc)
+        )
     }
 
     fn get_multi_plan_rpc(&self) -> Result<Arc<MultiPlanRpc>, String> {
-        let mut slot = self.multi_plan_rpc.lock();
-        if let Some(rpc) = slot.as_ref() {
-            return Ok(Arc::clone(rpc));
-        }
-        let rpc = Arc::new(PersistentRpc::open(
-            &self.session,
-            topics::NAV_MULTI_PLAN_REQUEST.wire_key,
-            topics::NAV_MULTI_PLAN_REQUEST.qos,
-            topics::NAV_MULTI_PLAN_RESULT.wire_key,
-            topics::NAV_MULTI_PLAN_RESULT.qos,
+        self.get_or_open_rpc(
+            &self.multi_plan_rpc,
+            &topics::NAV_MULTI_PLAN_REQUEST,
+            &topics::NAV_MULTI_PLAN_RESULT,
             "gw-mplan-rpc",
             |r: &msg::MultiPlanResult| r.request_id.as_str(),
-        )?);
-        *slot = Some(Arc::clone(&rpc));
-        Ok(rpc)
+        )
     }
 
     fn get_insp_rpc(&self) -> Result<Arc<InspRpc>, String> {
-        let mut slot = self.insp_rpc.lock();
-        if let Some(rpc) = slot.as_ref() {
-            return Ok(Arc::clone(rpc));
-        }
-        let rpc = Arc::new(PersistentRpc::open(
-            &self.session,
-            topics::INSPECTION_TASK_REQUEST.wire_key,
-            topics::INSPECTION_TASK_REQUEST.qos,
-            topics::INSPECTION_TASK_ACK.wire_key,
-            topics::INSPECTION_TASK_ACK.qos,
+        self.get_or_open_rpc(
+            &self.insp_rpc,
+            &topics::INSPECTION_TASK_REQUEST,
+            &topics::INSPECTION_TASK_ACK,
             "gw-insp-rpc",
             |r: &msg::InspectionTaskAck| r.request_id.as_str(),
-        )?);
-        *slot = Some(Arc::clone(&rpc));
-        Ok(rpc)
+        )
     }
 
     fn poll_camera_shm(
@@ -1355,6 +1211,24 @@ impl ZenohRuntimeBackend {
     }
 }
 
+fn nav_ack_outcome(ack: msg::NavigationCommandAck) -> CommandOutcome {
+    CommandOutcome {
+        accepted: ack.accepted,
+        request_id: ack.request_id,
+        task_id: ack.task_id,
+        reason: ack.reason,
+    }
+}
+
+fn explore_ack_outcome(ack: msg::ExplorationCommandAck) -> CommandOutcome {
+    CommandOutcome {
+        accepted: ack.accepted,
+        request_id: ack.request_id,
+        task_id: ack.exploration_run_id,
+        reason: ack.reason,
+    }
+}
+
 impl RuntimeBackend for ZenohRuntimeBackend {
     fn is_live_zenoh(&self) -> bool {
         true
@@ -1365,24 +1239,20 @@ impl RuntimeBackend for ZenohRuntimeBackend {
     }
 
     fn send_nav_goal(&self, req: &GoalDispatch) -> Result<CommandOutcome, String> {
-        let ack = self.nav.send_goal_with_options(
-            req.x,
-            req.y,
-            req.z,
-            req.yaw,
-            &req.task_id,
-            "",
-            req.continue_motion,
-            req.acceptance_radius_m,
-            req.max_speed_mps,
-            Duration::from_secs(5),
-        )?;
-        Ok(CommandOutcome {
-            accepted: ack.accepted,
-            request_id: ack.request_id,
-            task_id: ack.task_id,
-            reason: ack.reason,
-        })
+        self.nav
+            .send_goal_with_options(
+                req.x,
+                req.y,
+                req.z,
+                req.yaw,
+                &req.task_id,
+                "",
+                req.continue_motion,
+                req.acceptance_radius_m,
+                req.max_speed_mps,
+                Duration::from_secs(5),
+            )
+            .map(nav_ack_outcome)
     }
 
     fn send_nav_simple(
@@ -1391,15 +1261,9 @@ impl RuntimeBackend for ZenohRuntimeBackend {
         task_id: &str,
         reason: &str,
     ) -> Result<CommandOutcome, String> {
-        let ack = self
-            .nav
-            .send_simple(kind, task_id, reason, "", Duration::from_secs(4))?;
-        Ok(CommandOutcome {
-            accepted: ack.accepted,
-            request_id: ack.request_id,
-            task_id: ack.task_id,
-            reason: ack.reason,
-        })
+        self.nav
+            .send_simple(kind, task_id, reason, "", Duration::from_secs(4))
+            .map(nav_ack_outcome)
     }
 
     fn configure_nav_mode(
@@ -1411,6 +1275,7 @@ impl RuntimeBackend for ZenohRuntimeBackend {
         reason: &str,
     ) -> Result<CommandOutcome, String> {
         self.configure_nav_mode_with_epoch(
+            "",
             control_mode,
             teleop_local_planner,
             map_id,
@@ -1422,6 +1287,7 @@ impl RuntimeBackend for ZenohRuntimeBackend {
 
     fn configure_nav_mode_with_epoch(
         &self,
+        mode_name: &str,
         control_mode: i32,
         teleop_local_planner: bool,
         map_id: &str,
@@ -1429,21 +1295,18 @@ impl RuntimeBackend for ZenohRuntimeBackend {
         map_content_epoch: i64,
         reason: &str,
     ) -> Result<CommandOutcome, String> {
-        let mut req = msg::NavigationCommandRequest::default();
-        req.kind = enums::NavigationCommandKind::CONFIGURE_MODE;
-        req.control_mode = control_mode;
-        req.teleop_local_planner = teleop_local_planner;
-        req.map_id = map_id.to_owned();
-        req.map_path = map_path.to_owned();
-        req.map_content_epoch = map_content_epoch;
-        req.reason = reason.to_owned();
-        let ack = self.nav.send_nav_command(req, Duration::from_secs(5))?;
-        Ok(CommandOutcome {
-            accepted: ack.accepted,
-            request_id: ack.request_id,
-            task_id: ack.task_id,
-            reason: ack.reason,
-        })
+        let req = build_configure_nav_mode_request(
+            mode_name,
+            control_mode,
+            teleop_local_planner,
+            map_id,
+            map_path,
+            map_content_epoch,
+            reason,
+        );
+        self.nav
+            .send_nav_command(req, Duration::from_secs(5))
+            .map(nav_ack_outcome)
     }
 
     fn prewarm_nav_map(
@@ -1460,13 +1323,9 @@ impl RuntimeBackend for ZenohRuntimeBackend {
         req.map_content_epoch = map_content_epoch;
         req.map_frame = "map".to_owned();
         req.reason = reason.to_owned();
-        let ack = self.nav.send_nav_command(req, Duration::from_secs(3))?;
-        Ok(CommandOutcome {
-            accepted: ack.accepted,
-            request_id: ack.request_id,
-            task_id: ack.task_id,
-            reason: ack.reason,
-        })
+        self.nav
+            .send_nav_command(req, Duration::from_secs(3))
+            .map(nav_ack_outcome)
     }
 
     fn set_speed_limit(&self, max_speed_mps: f64, reason: &str) -> Result<CommandOutcome, String> {
@@ -1484,13 +1343,9 @@ impl RuntimeBackend for ZenohRuntimeBackend {
         req.task_id = task_id.to_owned();
         req.max_speed_mps = max_speed_mps;
         req.reason = reason.to_owned();
-        let ack = self.nav.send_nav_command(req, Duration::from_secs(3))?;
-        Ok(CommandOutcome {
-            accepted: ack.accepted,
-            request_id: ack.request_id,
-            task_id: ack.task_id,
-            reason: ack.reason,
-        })
+        self.nav
+            .send_nav_command(req, Duration::from_secs(3))
+            .map(nav_ack_outcome)
     }
 
     fn switch_profile(&self, profile: &str, reason: &str) -> Result<CommandOutcome, String> {
@@ -1498,26 +1353,18 @@ impl RuntimeBackend for ZenohRuntimeBackend {
         req.kind = enums::NavigationCommandKind::SWITCH_PROFILE;
         req.profile_name = profile.to_owned();
         req.reason = reason.to_owned();
-        let ack = self.nav.send_nav_command(req, Duration::from_secs(4))?;
-        Ok(CommandOutcome {
-            accepted: ack.accepted,
-            request_id: ack.request_id,
-            task_id: ack.task_id,
-            reason: ack.reason,
-        })
+        self.nav
+            .send_nav_command(req, Duration::from_secs(4))
+            .map(nav_ack_outcome)
     }
 
     fn send_driver_damp(&self, reason: &str) -> Result<CommandOutcome, String> {
         let mut req = msg::NavigationCommandRequest::default();
         req.kind = enums::NavigationCommandKind::DAMP;
         req.reason = reason.to_owned();
-        let ack = self.nav.send_nav_command(req, Duration::from_millis(800))?;
-        Ok(CommandOutcome {
-            accepted: ack.accepted,
-            request_id: ack.request_id,
-            task_id: ack.task_id,
-            reason: ack.reason,
-        })
+        self.nav
+            .send_nav_command(req, Duration::from_millis(800))
+            .map(nav_ack_outcome)
     }
 
     fn send_operator_control(
@@ -1646,13 +1493,9 @@ impl RuntimeBackend for ZenohRuntimeBackend {
         req.map_frame = "map".to_owned();
         req.occupancy_path = occupancy_path.to_owned();
         req.reason = reason.to_owned();
-        let ack = self.nav.send_explore_command(req, Duration::from_secs(4))?;
-        Ok(CommandOutcome {
-            accepted: ack.accepted,
-            request_id: ack.request_id,
-            task_id: ack.exploration_run_id,
-            reason: ack.reason,
-        })
+        self.nav
+            .send_explore_command(req, Duration::from_secs(4))
+            .map(explore_ack_outcome)
     }
 
     fn send_slam_relocalization(
@@ -1689,7 +1532,7 @@ impl RuntimeBackend for ZenohRuntimeBackend {
             .call(
                 &req,
                 &request_id,
-                Duration::from_secs_f64(timeout_s.clamp(0.5, 120.0)),
+                Duration::from_secs_f64(timeout_s.clamp(0.5, 300.0)),
                 Duration::from_millis(150),
                 Duration::from_millis(200),
             )
@@ -1707,8 +1550,20 @@ impl RuntimeBackend for ZenohRuntimeBackend {
     }
 
     fn mapd_query(&self, request: Value) -> Result<Option<Value>, String> {
+        let timeout_ms = crate::state::mapd_query_timeout_ms(&request);
+        self.mapd_query_with_timeout(request, timeout_ms)
+    }
+
+    fn mapd_query_with_timeout(
+        &self,
+        request: Value,
+        timeout_ms: u64,
+    ) -> Result<Option<Value>, String> {
         let payload = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
-        let Some(reply) = self.session.get("rt/maps/query", &payload, 3000)? else {
+        let Some(reply) = self
+            .session
+            .get("rt/maps/query", &payload, timeout_ms.max(100))?
+        else {
             return Ok(None);
         };
         let parsed = serde_json::from_slice::<Value>(&reply)
@@ -1746,7 +1601,7 @@ impl RuntimeBackend for ZenohRuntimeBackend {
             "reason": reason,
         });
         let reply = self
-            .mapd_query(req)?
+            .mapd_query_with_timeout(req, 10_000)?
             .ok_or_else(|| "mapd activation query timed out".to_owned())?;
         let accepted = reply
             .get("accepted")
@@ -1874,13 +1729,9 @@ impl RuntimeBackend for ZenohRuntimeBackend {
             }
         }
         req.reason = reason.to_owned();
-        let ack = self.nav.send_explore_command(req, Duration::from_secs(4))?;
-        Ok(CommandOutcome {
-            accepted: ack.accepted,
-            request_id: ack.request_id,
-            task_id: ack.exploration_run_id,
-            reason: ack.reason,
-        })
+        self.nav
+            .send_explore_command(req, Duration::from_secs(4))
+            .map(explore_ack_outcome)
     }
 
     fn send_inspection_command(
@@ -2087,46 +1938,40 @@ pub fn extract_active_save_map_job(reply: &Value) -> Option<String> {
     None
 }
 
-pub fn nav_status_file() -> PathBuf {
-    let configured = std::env::var("LINGTU_NAV_STATUS_FILE").unwrap_or_default();
-    if !configured.trim().is_empty() {
-        return PathBuf::from(configured.trim());
+fn resolve_status_file(env_var: &str, sim_filename: &str, default_path: &str) -> PathBuf {
+    if let Some(p) = crate::state::env_nonempty(&[env_var]) {
+        return PathBuf::from(p);
     }
     if std::env::var("LINGTU_ENV").as_deref() == Ok("sim") {
-        let root = std::env::var("LINGTU_SESSION_ROOT").unwrap_or_default();
-        if !root.trim().is_empty() {
-            return Path::new(root.trim()).join("nav.status.json");
+        if let Some(root) = crate::state::env_nonempty(&["LINGTU_SESSION_ROOT"]) {
+            return Path::new(&root).join(sim_filename);
         }
     }
-    PathBuf::from("/dev/shm/lingtu/nav_endpoint_status.json")
+    PathBuf::from(default_path)
+}
+
+pub fn nav_status_file() -> PathBuf {
+    resolve_status_file(
+        "LINGTU_NAV_STATUS_FILE",
+        "nav.status.json",
+        "/dev/shm/lingtu/nav_endpoint_status.json",
+    )
 }
 
 pub fn traversability_status_file() -> PathBuf {
-    let configured = std::env::var("LINGTU_TRAVERSABILITY_STATUS_FILE").unwrap_or_default();
-    if !configured.trim().is_empty() {
-        return PathBuf::from(configured.trim());
-    }
-    if std::env::var("LINGTU_ENV").as_deref() == Ok("sim") {
-        let root = std::env::var("LINGTU_SESSION_ROOT").unwrap_or_default();
-        if !root.trim().is_empty() {
-            return Path::new(root.trim()).join("traversability.status.json");
-        }
-    }
-    PathBuf::from("/dev/shm/lingtu/traversability_status.json")
+    resolve_status_file(
+        "LINGTU_TRAVERSABILITY_STATUS_FILE",
+        "traversability.status.json",
+        "/dev/shm/lingtu/traversability_status.json",
+    )
 }
 
 pub fn explore_status_file() -> PathBuf {
-    let configured = std::env::var("LINGTU_EXPLORE_STATUS_FILE").unwrap_or_default();
-    if !configured.trim().is_empty() {
-        return PathBuf::from(configured.trim());
-    }
-    if std::env::var("LINGTU_ENV").as_deref() == Ok("sim") {
-        let root = std::env::var("LINGTU_SESSION_ROOT").unwrap_or_default();
-        if !root.trim().is_empty() {
-            return Path::new(root.trim()).join("explore.status.json");
-        }
-    }
-    PathBuf::from("/dev/shm/lingtu/explore_status.json")
+    resolve_status_file(
+        "LINGTU_EXPLORE_STATUS_FILE",
+        "explore.status.json",
+        "/dev/shm/lingtu/explore_status.json",
+    )
 }
 
 /// Checks status snapshot freshness, preferring monotonic `boottime_ns` over wall-clock time.
@@ -2333,22 +2178,54 @@ mod tests {
         assert_eq!(paused_payload["motion_stop_reason"], "stop_confirmed");
         assert!(explore_snapshot_active(&paused_payload));
     }
+
+    // CONFIGURE_MODE must set profile_name so navd replaces/clears stale static map bindings.
+    #[test]
+    fn configure_mode_sets_profile_name() {
+        let req = build_configure_nav_mode_request(
+            "explore",
+            enums::NavigationControlMode::AUTONOMY,
+            true,
+            "",
+            "",
+            0,
+            "mode_switch:explore",
+        );
+        assert_eq!(req.kind, enums::NavigationCommandKind::CONFIGURE_MODE);
+        assert_eq!(req.profile_name, "explore");
+        assert_eq!(req.control_mode, enums::NavigationControlMode::AUTONOMY);
+        assert!(req.map_id.is_empty());
+        assert!(req.map_path.is_empty());
+    }
+}
+
+pub(crate) fn build_configure_nav_mode_request(
+    mode_name: &str,
+    control_mode: i32,
+    teleop_local_planner: bool,
+    map_id: &str,
+    map_path: &str,
+    map_content_epoch: i64,
+    reason: &str,
+) -> msg::NavigationCommandRequest {
+    let mut req = msg::NavigationCommandRequest::default();
+    req.kind = enums::NavigationCommandKind::CONFIGURE_MODE;
+    req.profile_name = mode_name.to_owned();
+    req.control_mode = control_mode;
+    req.teleop_local_planner = teleop_local_planner;
+    req.map_id = map_id.to_owned();
+    req.map_path = map_path.to_owned();
+    req.map_content_epoch = map_content_epoch;
+    req.reason = reason.to_owned();
+    req
 }
 
 pub fn resolve_recording_root() -> PathBuf {
-    if let Ok(raw) = std::env::var("LINGTU_RECORDING_ROOT") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
+    if let Some(p) = crate::state::env_nonempty(&["LINGTU_RECORDING_ROOT"]) {
+        return PathBuf::from(p);
     }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    match home {
-        Some(h) => PathBuf::from(h).join("data").join("lingtu").join("recordings"),
+    match crate::state::home_dir() {
+        Some(h) => h.join("data").join("lingtu").join("recordings"),
         None => PathBuf::from("data/lingtu/recordings"),
     }
 }
@@ -2404,12 +2281,14 @@ pub fn apply_nav_state_to_telemetry(tel: &mut LiveTelemetry, nav: msg::Navigatio
             tel.safety.estop_source = "navd".to_owned();
         }
         tel.safety.zero_output = true;
-        tel.safety.updated_at = Some(Instant::now());
-    } else if tel.safety.estop_latched && tel.safety.estop_source == "navd" {
+        tel.safety.updated_at = Some(now);
+    } else if tel.safety.estop_latched && !tel.safety.hw_estop_active {
+        // navd is the single source of truth for software E-stop; clear any stale local latch
+        // regardless of estop_source when fresh NavigationState reports estop is cleared.
         tel.safety.estop_latched = false;
         tel.safety.estop_reason.clear();
         tel.safety.estop_source.clear();
-        tel.safety.updated_at = Some(Instant::now());
+        tel.safety.updated_at = Some(now);
     }
 }
 
@@ -2605,6 +2484,33 @@ fn extract_pointcloud2_xyz_into(cloud: &msg::PointCloud2, out: &mut Vec<[f32; 3]
         return;
     };
     out.truncate(kept);
+}
+
+fn decode_path_msg(path: msg::Path) -> (Vec<[f64; 3]>, String, f64) {
+    let frame_id = if path.header.frame_id.is_empty() {
+        "map".to_owned()
+    } else {
+        path.header.frame_id
+    };
+    let stamp_s = path.header.stamp.sec as f64 + (path.header.stamp.nanosec as f64) * 1e-9;
+    let pts = path
+        .poses
+        .iter()
+        .map(|p| [p.pose.position.x, p.pose.position.y, p.pose.position.z])
+        .collect();
+    (pts, frame_id, stamp_s)
+}
+
+fn path_event_json(pts: &[[f64; 3]], frame_id: &str, stamp_s: f64) -> Value {
+    let json_pts: Vec<Value> = pts
+        .iter()
+        .map(|p| json!({"x": p[0], "y": p[1], "z": p[2]}))
+        .collect();
+    json!({
+        "points": json_pts,
+        "frame_id": frame_id,
+        "stamp_s": if stamp_s > 0.0 { stamp_s } else { unix_now_s() },
+    })
 }
 
 fn run_subscription_loop(
@@ -2836,40 +2742,12 @@ fn run_subscription_loop(
         let global_path_upd = global_path_sub
             .as_ref()
             .and_then(|s| s.take_latest().ok().flatten())
-            .map(|(path, _, _)| {
-                let frame_id = if path.header.frame_id.is_empty() {
-                    "map".to_owned()
-                } else {
-                    path.header.frame_id
-                };
-                let stamp_s = path.header.stamp.sec as f64
-                    + (path.header.stamp.nanosec as f64) * 1e-9;
-                let pts: Vec<[f64; 3]> = path
-                    .poses
-                    .iter()
-                    .map(|p| [p.pose.position.x, p.pose.position.y, p.pose.position.z])
-                    .collect();
-                (pts, frame_id, stamp_s)
-            });
+            .map(|(path, _, _)| decode_path_msg(path));
 
         let local_path_upd = local_path_sub
             .as_ref()
             .and_then(|s| s.take_latest().ok().flatten())
-            .map(|(path, _, _)| {
-                let frame_id = if path.header.frame_id.is_empty() {
-                    "map".to_owned()
-                } else {
-                    path.header.frame_id
-                };
-                let stamp_s = path.header.stamp.sec as f64
-                    + (path.header.stamp.nanosec as f64) * 1e-9;
-                let pts: Vec<[f64; 3]> = path
-                    .poses
-                    .iter()
-                    .map(|p| [p.pose.position.x, p.pose.position.y, p.pose.position.z])
-                    .collect();
-                (pts, frame_id, stamp_s)
-            });
+            .map(|(path, _, _)| decode_path_msg(path));
 
         let map_state_upd = map_state_sub
             .as_ref()
@@ -3056,29 +2934,13 @@ fn run_subscription_loop(
             }
             if let Some((pts, frame_id, stamp_s)) = global_path_upd {
                 if has_event_subs {
-                    let json_pts: Vec<Value> = pts
-                        .iter()
-                        .map(|p| json!({"x": p[0], "y": p[1], "z": p[2]}))
-                        .collect();
-                    global_path_emit = Some(json!({
-                        "points": json_pts,
-                        "frame_id": frame_id,
-                        "stamp_s": if stamp_s > 0.0 { stamp_s } else { unix_now_s() },
-                    }));
+                    global_path_emit = Some(path_event_json(&pts, &frame_id, stamp_s));
                 }
                 tel.nav.global_path = pts;
             }
             if let Some((pts, frame_id, stamp_s)) = local_path_upd {
                 if has_event_subs {
-                    let json_pts: Vec<Value> = pts
-                        .iter()
-                        .map(|p| json!({"x": p[0], "y": p[1], "z": p[2]}))
-                        .collect();
-                    local_path_emit = Some(json!({
-                        "points": json_pts,
-                        "frame_id": frame_id,
-                        "stamp_s": if stamp_s > 0.0 { stamp_s } else { unix_now_s() },
-                    }));
+                    local_path_emit = Some(path_event_json(&pts, &frame_id, stamp_s));
                 }
                 tel.nav.local_path = pts;
             }
@@ -3206,10 +3068,10 @@ fn run_subscription_loop(
             }
         }
 
-        // Sync checkpoint outside telemetry write lock to avoid RwLock self-deadlock
-        // when active_map_name_for_checkpoint() acquires telemetry.read().
+        // Sync checkpoint outside telemetry write lock and off the subscriber thread so
+        // 4 Hz WaypointMissionStatus ticks never block telemetry ingestion on fsync.
         if let Some(snap) = wp_checkpoint_sync {
-            state.sync_waypoint_checkpoint_from_snapshot(&snap);
+            state.sync_waypoint_checkpoint_from_snapshot_async(&snap);
         }
 
         if hw_estop_latched {
@@ -3365,7 +3227,6 @@ pub fn apply_driver_state_to_telemetry(
     drv: msg::DriverControlState,
     now: Instant,
 ) -> bool {
-    let fsm_lower = drv.fsm.trim().to_ascii_lowercase();
     let hw_estop = drv.connected && drv.hw_estop_active;
 
     tel.safety.driver_connected = drv.connected;
@@ -3415,11 +3276,10 @@ pub fn apply_driver_state_to_telemetry(
         return true;
     } else if !hw_estop
         && drv.connected
-        && drv.motors_enabled
-        && matches!(fsm_lower.as_str(), "standing" | "walking")
         && tel.safety.estop_latched
         && tel.safety.estop_source == "driver_hw_estop"
     {
+        // Clear as soon as hardware E-stop drops so operator can immediately command Stand.
         tel.safety.estop_latched = false;
         tel.safety.estop_reason.clear();
         tel.safety.estop_source.clear();

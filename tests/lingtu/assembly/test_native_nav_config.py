@@ -30,14 +30,10 @@ def test_component_settings_reach_exploration_launch(tmp_path):
     for name, section, key, value in (
         ("explore", ("explore",), "tick_hz", 3.0),
         ("explore", ("explore",), "directed_target_max_ttl_s", 900.0),
-        ("explore", ("standalone", "parameters"), "map_input.future_tolerance_s", 0.7),
-        ("control", ("native_nav",), "stop_confirmation_timeout_s", 3.0),
-        ("control", ("native_nav",), "smoother_feedback_timeout_s", 0.4),
-        ("control", ("native_nav",), "input_future_tolerance_s", 0.07),
+        ("explore", ("standalone", "parameters"), "map_input.max_age_s", 2.0),
+        ("control", ("native_nav",), "odom_max_age_s", 1.2),
         ("local", ("native_nav",), "obstacle_voxel_size_m", 0.06),
-        ("local", ("native_nav",), "local_planner_obstacle_height_min_m", 0.10),
-        ("local", ("native_nav",), "local_planner_obstacle_height_max_m", 0.8),
-        ("local", ("native_nav",), "scan_motion_voxel_size_m", 0.09),
+        ("local", ("native_nav",), "live_obstacle_min_hits", 3),
         ("maps", ("maps", "occupancy"), "resolution_m", 0.10),
         ("teleop", ("native_nav", "teleop"), "cmd_max_age_s", 0.5),
     ):
@@ -54,37 +50,17 @@ def test_component_settings_reach_exploration_launch(tmp_path):
     environment = plan.native_process_environment
     assert float(environment["LINGTU_EXPLORE_TICK_HZ"]) == 3.0
     assert float(environment["LINGTU_EXPLORE_DIRECTED_TARGET_MAX_TTL_S"]) == 900.0
-    assert float(environment["LINGTU_NAV_SEGMENT_FUTURE_TOLERANCE_S"]) == 0.7
-    assert float(environment["LINGTU_NAV_STOP_CONFIRMATION_TIMEOUT_S"]) == 3.0
-    assert float(environment["LINGTU_NAV_SMOOTHER_FEEDBACK_TIMEOUT_S"]) == 0.4
+    assert float(environment["LINGTU_NAV_SEGMENT_MAP_MAX_AGE_S"]) == 2.0
+    assert float(environment["LINGTU_NAV_ODOM_MAX_AGE_S"]) == 1.2
     assert float(environment["LINGTU_TELEOP_CMD_MAX_AGE_S"]) == 0.5
-    assert float(environment["LINGTU_NAV_INPUT_FUTURE_TOLERANCE_S"]) == 0.07
     assert environment["LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M"] == "0.06"
-    assert environment["LINGTU_NAV_SCAN_MOTION_VOXEL_SIZE_M"] == "0.09"
-    assert environment["LINGTU_NAV_LOCAL_PLANNER_OBSTACLE_HEIGHT_MIN_M"] == "0.1"
-    assert environment["LINGTU_NAV_LOCAL_PLANNER_OBSTACLE_HEIGHT_MAX_M"] == "0.8"
+    assert environment["LINGTU_NAV_LIVE_OBSTACLE_MIN_HITS"] == "3"
     assert "LINGTU_TELEOP_OBSTACLE_HEIGHT_MIN_M" not in environment
     assert "LINGTU_TELEOP_OBSTACLE_HEIGHT_MAX_M" not in environment
     assert "LINGTU_NAV_LIVE_OBSTACLE_INFLATION_RADIUS_M" not in environment
     scan = compile_run_plan("nav", "real", robot="unitree/go2", graph=graph)
-    assert scan.native_process_environment["LINGTU_NAV_SCAN_MOTION_VOXEL_SIZE_M"] == "0.09"
     assert scan.native_process_environment["LINGTU_MAPD_OCCUPANCY_RESOLUTION_M"] == "0.1"
-    assert scan.native_process_environment["LINGTU_NAV_SCAN_VOXEL_RESOLUTION_M"] == "0.1"
     assert scan.native_process_environment["LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M"] == "0.06"
-
-    for invalid_min, message in ((-0.1, "must be non-negative"), (0.9, "maximum must be at least")):
-        with pytest.raises(ValueError, match=message):
-            compile_native_nav_config(
-                "test",
-                {
-                    "native_control_mode": "autonomy",
-                    "native_nav": {
-                        "local_planner_obstacle_height_min_m": invalid_min,
-                        "local_planner_obstacle_height_max_m": 0.8,
-                    },
-                },
-                settings_directory=settings,
-            )
 
 
 def test_native_nav_omits_legacy_final_stop_distances() -> None:
@@ -110,14 +86,8 @@ def test_nav_product_compiles_native_endpoint_motion_parameters() -> None:
         "collision_cylinder_offset_m": 0.19,
         "collision_cylinder_radius_m": 0.25,
         "collision_hard_margin_m": 0.05,
-        "corridor_lookahead_m": 3.5,
-        "dynamic_confirm_frames": 4,
-        "dynamic_min_cells": 8,
-        "dynamic_min_speed_mps": 0.25,
         "goal_height_tolerance_m": 0.75,
         "goal_reached_m": 0.15,
-        "path_follower_goal_tolerance_m": 0.15,
-        "path_follower_lookahead_m": 0.35,
         "path_follower_max_accel_mps2": 0.75,
         "path_follower_max_speed_mps": 1.0,
         "path_follower_max_yaw_accel_rad_s2": 4.0,
@@ -127,19 +97,15 @@ def test_nav_product_compiles_native_endpoint_motion_parameters() -> None:
         "path_follower_heading_align_exit_rad": 0.35,
         "teleop_max_speed_mps": 1.0,
         "teleop_max_yaw_rate_rad_s": 1.0,
-        "teleop_planner_horizon_m": 3.5,
-        "teleop_planner_max_deviation_deg": 55.0,
         "tick_hz": 50.0,
         "vehicle_length_m": 0.76,
         "vehicle_width_m": 0.31,
         "sensor_offset_x_m": 0.24,
         "sensor_offset_y_m": 0.0,
         "sensor_offset_z_m": 0.20262,
-        "waypoint_reached_m": 0.2,
     }
     assert {key: payload["parameters"][key] for key in expected_parameters} == expected_parameters
     expected_environment = {
-        "LINGTU_NAV_CORRIDOR_LOOKAHEAD_M": "3.5",
         "LINGTU_NAV_GOAL_REACHED_M": "0.15",
         "LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M": "0.75",
         "LINGTU_NAV_CONTROL_MODE": "autonomy",
@@ -147,11 +113,6 @@ def test_nav_product_compiles_native_endpoint_motion_parameters() -> None:
         "LINGTU_NAV_LOCAL_PLANNER_BACKEND": "scan",
         "LINGTU_NAV_PUBLISH_CMD_VEL": "1",
         "LINGTU_NAV_CHECK_OBSTACLE": "1",
-        "LINGTU_NAV_DYNAMIC_MIN_CELLS": "8",
-        "LINGTU_NAV_DYNAMIC_MIN_SPEED_MPS": "0.25",
-        "LINGTU_NAV_DYNAMIC_CONFIRM_FRAMES": "4",
-        "LINGTU_NAV_PATH_FOLLOWER_GOAL_TOLERANCE_M": "0.15",
-        "LINGTU_NAV_PATH_FOLLOWER_LOOKAHEAD_M": "0.35",
         "LINGTU_NAV_PATH_FOLLOWER_MAX_ACCEL_MPS2": "0.75",
         "LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS": "1",
         "LINGTU_NAV_PATH_FOLLOWER_MIN_SPEED_MPS": "0.08",
@@ -160,20 +121,24 @@ def test_nav_product_compiles_native_endpoint_motion_parameters() -> None:
         "LINGTU_NAV_PATH_FOLLOWER_HEADING_ALIGN_EXIT_RAD": "0.35",
         "LINGTU_NAV_RECOVERY_TRANSLATION_SPEED_MPS": "0.5",
         "LINGTU_PRODUCT": "nav",
-        "LINGTU_NAV_USE_TRAVERSABILITY_COST": "0",
         "LINGTU_NAV_ALLOW_TELEOP_TAKEOVER": "1",
-        "LINGTU_TELEOP_PLANNER_HORIZON_M": "3.5",
-        "LINGTU_TELEOP_PLANNER_MAX_DEVIATION_DEG": "55",
         "LINGTU_TELEOP_LOCAL_PLANNER": "1",
         "LINGTU_TELEOP_OBSTACLE_MARGIN_M": "0.05",
         "LINGTU_NAV_VEHICLE_LENGTH_M": "0.76",
         "LINGTU_NAV_VEHICLE_WIDTH_M": "0.31",
         "LINGTU_NAV_COLLISION_CYLINDER_RADIUS_M": "0.25",
         "LINGTU_NAV_COLLISION_CYLINDER_OFFSET_M": "0.19",
+        "LINGTU_NAV_MAX_STEP_HEIGHT_M": "0.23",
+        "LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M": "0.25",
+        "LINGTU_NAV_LOWER_BODY_HALF_LENGTH_M": "0.38",
+        "LINGTU_NAV_LOWER_BODY_HALF_WIDTH_M": "0.17",
+        "LINGTU_NAV_WHEELBASE_HALF_LENGTH_M": "0.22",
+        "LINGTU_NAV_TRACK_HALF_WIDTH_M": "0.14",
+        "LINGTU_NAV_MAX_CLIMB_PITCH_RAD": "0.72",
+        "LINGTU_NAV_MIN_TREAD_DEPTH_M": "0.2",
         "LINGTU_NAV_SENSOR_OFFSET_X_M": "0.24",
         "LINGTU_NAV_SENSOR_OFFSET_Y_M": "0",
         "LINGTU_NAV_SENSOR_OFFSET_Z_M": "0.20262",
-        "LINGTU_NAV_WAYPOINT_REACHED_M": "0.2",
     }
     assert expected_environment.items() <= payload["environment"].items()
     assert payload["native_nav"]["global_planner"] == "octoplanner3d"
@@ -207,7 +172,7 @@ def test_go2_standing_height_reaches_native_planner() -> None:
     compiled = compile_native_nav_config("nav", _compiled_product_config("nav"))
 
     assert compiled.environment["LINGTU_NAV_OCTO_SEARCH_RESOLUTION_M"] == "0.4"
-    assert compiled.environment["LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M"] == "0.4"
+    assert compiled.environment["LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M"] == "0.6"
     assert compiled.environment["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M"] == "0.35"
     assert compiled.environment["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_TOLERANCE_M"] == "0.05"
     assert compiled.environment["LINGTU_NAV_OCTO_DIRECT_SUPPORT_ONLY"] == "0"
@@ -236,7 +201,6 @@ def test_snapped_global_goal_does_not_change_execution_arrival_tolerance() -> No
     compiled = compile_native_nav_config("nav", config)
 
     assert compiled.environment["LINGTU_NAV_GOAL_REACHED_M"] == "0.15"
-    assert compiled.environment["LINGTU_NAV_PATH_FOLLOWER_GOAL_TOLERANCE_M"] == "0.15"
     assert compiled.environment["LINGTU_NAV_OCTO_TERMINAL_GOAL_XY_TOLERANCE_M"] == "0.35"
 
 
@@ -273,8 +237,7 @@ def test_scan_tuning_does_not_change_global_planner_or_arrival_configuration() -
         {
             **config,
             "parameters": {
-                "scan_planner.collision_weight": 9.0,
-                "scan_planner.planning_horizon_m": 1.5,
+                "segment.max_distance_m": 6.0,
             },
         },
     )
@@ -333,23 +296,6 @@ def test_go2_vertical_clearance_reaches_nav_and_mapd(product: str) -> None:
     assert environment["LINGTU_MAPD_INFLATION_Z_DOWN_M"] == "0.24"
 
 
-def test_dynamic_obstacle_thresholds_reach_native_endpoint() -> None:
-    config = _compiled_product_config("teleop_avoid")
-    config["native_nav"].update(
-        {
-            "dynamic_min_cells": 5,
-            "dynamic_min_speed_mps": 0.18,
-            "dynamic_confirm_frames": 3,
-        }
-    )
-
-    compiled = compile_native_nav_config("teleop_avoid", config)
-
-    assert compiled.environment["LINGTU_NAV_DYNAMIC_MIN_CELLS"] == "5"
-    assert compiled.environment["LINGTU_NAV_DYNAMIC_MIN_SPEED_MPS"] == "0.18"
-    assert compiled.environment["LINGTU_NAV_DYNAMIC_CONFIRM_FRAMES"] == "3"
-
-
 def test_native_nav_config_accepts_scan_as_second_local_backend() -> None:
     compiled = compile_native_nav_config(
         "nav",
@@ -362,7 +308,7 @@ def test_native_nav_config_accepts_scan_as_second_local_backend() -> None:
     assert compiled.native_nav["local_planner"] == "scan"
     assert compiled.environment["LINGTU_NAV_LOCAL_PLANNER_BACKEND"] == "scan"
     assert compiled.environment["LINGTU_NAV_DDS_TICK_HZ"] == "100"
-    assert compiled.native_nav["use_traversability_cost"] is False
+    assert "LINGTU_NAV_USE_TRAVERSABILITY_COST" not in compiled.environment
 
 
     with pytest.raises(ValueError, match="tick_hz must be in"):
@@ -384,24 +330,6 @@ def test_native_nav_config_accepts_scan_as_second_local_backend() -> None:
         )
 
 
-@pytest.mark.parametrize("mode", ["autonomy", "teleop_avoid"])
-def test_scan_does_not_compile_an_unused_2d_terrain_dependency(mode: str) -> None:
-    compiled = compile_native_nav_config(
-        "nav",
-        {
-            "native_control_mode": mode,
-            "native_nav": {
-                "local_planner": "scan",
-                "tick_hz": 100.0,
-                "use_traversability_cost": True,
-            },
-        },
-    )
-    assert compiled.native_nav["use_traversability_cost"] is False
-    assert compiled.environment["LINGTU_NAV_USE_TRAVERSABILITY_COST"] == "0"
-    assert compiled.native_nav["check_obstacle"] is True
-
-
 def test_scan_octoplanner_radius_follows_collision_cylinder_not_a_separate_override() -> None:
     compiled = compile_native_nav_config(
         "nav",
@@ -415,26 +343,6 @@ def test_scan_octoplanner_radius_follows_collision_cylinder_not_a_separate_overr
     # navd derives the global body from the collision cylinder; no second radius is sent.
     assert "LINGTU_NAV_OCTO_ROBOT_RADIUS_M" not in compiled.environment
     assert compiled.environment["LINGTU_NAV_COLLISION_CYLINDER_RADIUS_M"] == "0.4"
-
-
-@pytest.mark.parametrize(
-    "settings,expected",
-    [
-        ({}, ("0", "0")),
-        (
-            {"octoplanner3d_support_patch_radius_cells": 2,
-             "octoplanner3d_support_patch_min_samples": 3},
-            ("2", "3"),
-        ),
-    ],
-)
-def test_octoplanner_support_patch_settings_reach_environment(settings, expected) -> None:
-    compiled = compile_native_nav_config(
-        "nav", {"native_control_mode": "autonomy", "native_nav": settings}
-    )
-
-    assert compiled.environment["LINGTU_NAV_OCTO_SUPPORT_PATCH_RADIUS_CELLS"] == expected[0]
-    assert compiled.environment["LINGTU_NAV_OCTO_SUPPORT_PATCH_MIN_SAMPLES"] == expected[1]
 
 
 @pytest.mark.parametrize(
@@ -528,7 +436,6 @@ def test_bare_native_config_uses_shared_motion_defaults(mode, path_speed) -> Non
     assert compiled.parameters["path_follower_max_speed_mps"] == pytest.approx(path_speed)
     assert float(compiled.environment["LINGTU_TELEOP_MAX_SPEED_MPS"]) == 1.0
     assert float(compiled.environment["LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS"]) == pytest.approx(path_speed)
-    assert compiled.environment["LINGTU_NAV_SCAN_MOTION_VOXEL_SIZE_M"] == "0.08"
     assert compiled.environment["LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M"] == "0.08"
 
 
@@ -548,32 +455,20 @@ def test_product_smoother_uses_the_complete_shared_motion_profile(product: str) 
     environment = compiled.environment
 
     for axis in ("X", "Y"):
-        assert environment[f"LINGTU_NAV_SMOOTHER_{axis}_MIN_MPS"] == "-1"
-        assert environment[f"LINGTU_NAV_SMOOTHER_{axis}_MAX_MPS"] == "1"
-        assert environment[f"LINGTU_NAV_SMOOTHER_{axis}_ACCEL_MPS2"] == ("0.75" if product == "nav" else "0.5")
         assert environment[f"LINGTU_NAV_SMOOTHER_{axis}_DECEL_MPS2"] == "4"
-    assert environment["LINGTU_NAV_SMOOTHER_YAW_MIN_RADPS"] == "-1"
-    assert environment["LINGTU_NAV_SMOOTHER_YAW_MAX_RADPS"] == "1"
-    assert environment["LINGTU_NAV_SMOOTHER_YAW_ACCEL_RADPS2"] == "4"
     assert environment["LINGTU_NAV_SMOOTHER_YAW_DECEL_RADPS2"] == "4"
 
 
-@pytest.mark.parametrize(
-    ("control_mode", "expected_yaw_rate"),
-    [("autonomy", 0.7), ("teleop", 0.9), ("teleop_avoid", 0.9)],
-)
+@pytest.mark.parametrize("control_mode", ["autonomy", "teleop", "teleop_avoid"])
 def test_smoother_derives_braking_and_yaw_from_resolved_product_parameters(
-    control_mode: str, expected_yaw_rate: float
+    control_mode: str,
 ) -> None:
     compiled = compile_native_nav_config(
         "test",
         {
             "native_control_mode": control_mode,
             "native_nav": {
-                "path_follower_max_accel_mps2": 3.5,
                 "braking_deceleration_mps2": 2.5,
-                "path_follower_max_yaw_rate_rad_s": 0.7,
-                "teleop_max_yaw_rate_rad_s": 0.9,
                 "path_follower_max_yaw_accel_rad_s2": 3.0,
             },
         },
@@ -581,11 +476,7 @@ def test_smoother_derives_braking_and_yaw_from_resolved_product_parameters(
     environment = compiled.environment
 
     for axis in ("X", "Y"):
-        assert float(environment[f"LINGTU_NAV_SMOOTHER_{axis}_ACCEL_MPS2"]) == 3.5
         assert float(environment[f"LINGTU_NAV_SMOOTHER_{axis}_DECEL_MPS2"]) == 2.5
-    assert float(environment["LINGTU_NAV_SMOOTHER_YAW_MIN_RADPS"]) == -expected_yaw_rate
-    assert float(environment["LINGTU_NAV_SMOOTHER_YAW_MAX_RADPS"]) == expected_yaw_rate
-    assert float(environment["LINGTU_NAV_SMOOTHER_YAW_ACCEL_RADPS2"]) == 3.0
     assert float(environment["LINGTU_NAV_SMOOTHER_YAW_DECEL_RADPS2"]) == 3.0
 
 
@@ -612,7 +503,6 @@ def test_native_nav_config_preserves_control_contract() -> None:
         "native_nav": {
             "publish_cmd_vel": True,
             "check_obstacle": True,
-            "use_traversability_cost": True,
             "allow_teleop_takeover": False,
             "teleop_local_planner": True,
         },
@@ -643,7 +533,6 @@ def test_native_nav_config_preserves_control_contract() -> None:
             "native_nav": {
                 "publish_cmd_vel": True,
                 "check_obstacle": False,
-                "use_traversability_cost": False,
                 "allow_teleop_takeover": False,
                 "teleop_local_planner": False,
             },
@@ -665,14 +554,6 @@ def test_native_nav_config_preserves_control_contract() -> None:
             }
         },
         {"native_nav": {"path_follower_max_speed_mps": math.nan}},
-        {
-            "native_nav": {
-                "path_follower_goal_tolerance_m": 0.2,
-                "goal_reached_m": 0.1,
-            }
-        },
-        {"native_nav": {"teleop_planner_horizon_m": 0.4}},
-        {"native_nav": {"teleop_planner_max_deviation_deg": 91.0}},
         {
             "native_nav": {
                 "path_follower_heading_align_enter_rad": 0.3,
@@ -722,12 +603,103 @@ def test_teleop_avoid_compiles_assisted_planner_parameters() -> None:
     ).as_dict()
 
     assert payload["schema_version"] == "lingtu.native_nav_config.v1"
-    assert payload["parameters"]["teleop_planner_horizon_m"] == 3.5
-    assert payload["parameters"]["teleop_planner_max_deviation_deg"] == 90.0
-    assert payload["environment"]["LINGTU_TELEOP_PLANNER_HORIZON_M"] == "3.5"
-    assert payload["environment"]["LINGTU_TELEOP_PLANNER_MAX_DEVIATION_DEG"] == "90"
     assert payload["environment"]["LINGTU_NAV_CONTROL_MODE"] == "teleop_avoid"
     assert payload["environment"]["LINGTU_NAV_CHECK_OBSTACLE"] == "1"
-    assert payload["environment"]["LINGTU_NAV_USE_TRAVERSABILITY_COST"] == "0"
     assert payload["environment"]["LINGTU_TELEOP_LOCAL_PLANNER"] == "1"
+    assert "LINGTU_NAV_USE_TRAVERSABILITY_COST" not in payload["environment"]
     assert "LINGTU_NAV_RECOVERY_MAX_ATTEMPTS" not in payload["environment"]
+
+
+# Verify Go2 and Thunder V4 all-terrain geometry reaches navd while preserving MLS step height.
+@pytest.mark.parametrize(
+    ("robot", "expected"),
+    [
+        (
+            "unitree/go2",
+            {
+                "LINGTU_NAV_LOWER_BODY_HALF_LENGTH_M": "0.38",
+                "LINGTU_NAV_LOWER_BODY_HALF_WIDTH_M": "0.17",
+                "LINGTU_NAV_WHEELBASE_HALF_LENGTH_M": "0.22",
+                "LINGTU_NAV_TRACK_HALF_WIDTH_M": "0.14",
+                "LINGTU_NAV_MAX_STEP_HEIGHT_M": "0.23",
+                "LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M": "0.25",
+                "LINGTU_NAV_MAX_CLIMB_PITCH_RAD": "0.72",
+                "LINGTU_NAV_MIN_TREAD_DEPTH_M": "0.2",
+            },
+        ),
+        (
+            "doso/thunder_v4",
+            {
+                "LINGTU_NAV_LOWER_BODY_HALF_LENGTH_M": "0.5",
+                "LINGTU_NAV_LOWER_BODY_HALF_WIDTH_M": "0.31",
+                "LINGTU_NAV_WHEELBASE_HALF_LENGTH_M": "0.35",
+                "LINGTU_NAV_TRACK_HALF_WIDTH_M": "0.23",
+                "LINGTU_NAV_MAX_STEP_HEIGHT_M": "0.25",
+                "LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M": "0.25",
+                "LINGTU_NAV_MAX_CLIMB_PITCH_RAD": "0.65",
+                "LINGTU_NAV_MIN_TREAD_DEPTH_M": "0.22",
+            },
+        ),
+    ],
+)
+def test_robot_all_terrain_env(robot: str, expected: dict[str, str]) -> None:
+    plan = compile_run_plan("nav", "real", robot=robot)
+    env = plan.native_process_environment
+    assert expected.items() <= env.items()
+
+
+# Bare configs omit optional all-terrain body vars and retain global 0.25 m step default.
+def test_bare_all_terrain_defaults() -> None:
+    env = compile_native_nav_config("nav", {"native_control_mode": "autonomy"}).environment
+    for key in (
+        "LINGTU_NAV_LOWER_BODY_HALF_LENGTH_M",
+        "LINGTU_NAV_LOWER_BODY_HALF_WIDTH_M",
+        "LINGTU_NAV_WHEELBASE_HALF_LENGTH_M",
+        "LINGTU_NAV_TRACK_HALF_WIDTH_M",
+        "LINGTU_NAV_MAX_CLIMB_PITCH_RAD",
+        "LINGTU_NAV_MIN_TREAD_DEPTH_M",
+    ):
+        assert key not in env
+    assert env["LINGTU_NAV_MAX_STEP_HEIGHT_M"] == "0.25"
+    assert env["LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M"] == "0.25"
+
+
+# Explicit native_nav step override wins; unset/0 octo step falls back to robot geometry.
+def test_step_height_precedence() -> None:
+    cfg = _compiled_product_config("nav", "unitree/go2")
+    cfg["native_nav"]["max_step_height_m"] = 0.21
+    overridden = compile_native_nav_config("nav", cfg).environment
+    assert overridden["LINGTU_NAV_MAX_STEP_HEIGHT_M"] == "0.21"
+    assert overridden["LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M"] == "0.25"
+
+    fallback = compile_native_nav_config(
+        "nav",
+        {
+            "native_control_mode": "autonomy",
+            "max_step_height_m": 0.23,
+            "native_nav": {"octoplanner3d_max_step_height": 0.0},
+        },
+    ).environment
+    assert fallback["LINGTU_NAV_MAX_STEP_HEIGHT_M"] == "0.23"
+    assert fallback["LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M"] == "0.23"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"lower_body_half_length_m": 0.0},
+        {"lower_body_half_width_m": -0.1},
+        {"wheelbase_half_length_m": math.nan},
+        {"track_half_width_m": math.inf},
+        {"max_step_height_m": 0.0},
+        {"min_tread_depth_m": -0.05},
+        {"max_climb_pitch_rad": 0.0},
+        {"max_climb_pitch_rad": math.pi / 2.0},
+    ],
+)
+def test_invalid_all_terrain_geometry(overrides: dict[str, float]) -> None:
+    with pytest.raises(ValueError):
+        compile_native_nav_config(
+            "nav",
+            {**overrides, "native_control_mode": "autonomy"},
+        )

@@ -4,8 +4,8 @@
 use std::sync::{Arc, Mutex};
 
 use crate::common::{
-    AdapterDiagnostics, BodyAction, BodyResult, BodyState, Capabilities, HealthState, Posture,
-    Velocity, K_DRIVER_MOTION_PRINCIPAL,
+    AdapterDiagnostics, BodyAction, BodyResult, BodyState, Capabilities, ControlState, HealthState,
+    Posture, Velocity, K_DRIVER_MOTION_PRINCIPAL,
 };
 use crate::config::DriverConfig;
 use crate::runtime::body::{steady_now_ns, wall_epoch_s, Body, JointState};
@@ -13,6 +13,7 @@ use crate::runtime::body::{steady_now_ns, wall_epoch_s, Body, JointState};
 // Unitree SDK2 internal_error.hpp: API response timeout, not a rejection.
 pub const GO2_RPC_TIMEOUT: i32 = 3104;
 pub const GO2_STATE_MAX_AGE_NS: i64 = 500_000_000;
+const GO2_TRANSIENT_TIMEOUT_LIMIT: u32 = 3;
 
 pub const GO2_JOINT_NAMES: [&str; 12] = [
     "FR_hip_joint",
@@ -87,20 +88,47 @@ fn posture_for_mode(mode: u8) -> Posture {
 
 fn failure_reason(code: i32, state_fresh: bool, mode_ready: bool, fallback: &str) -> String {
     if code == GO2_RPC_TIMEOUT {
-        return format!("rpc_timeout:code={code}");
+        format!("rpc_timeout:code={code}")
+    } else if code != 0 {
+        format!("{fallback}:code={code}")
+    } else if !state_fresh {
+        "sport_state_stale".to_string()
+    } else if !mode_ready {
+        "sport_mode_not_motion_ready".to_string()
+    } else {
+        fallback.to_string()
     }
-    if code != 0 {
-        return format!("{fallback}:code={code}");
-    }
-    if !state_fresh {
-        return "sport_state_stale".to_string();
-    }
-    if !mode_ready {
-        return "sport_mode_not_motion_ready".to_string();
-    }
-    fallback.to_string()
 }
 
+fn make_control_state(
+    connected: bool,
+    ready: bool,
+    control_assured: bool,
+    motors_enabled: bool,
+    fsm: String,
+    reason: String,
+) -> ControlState {
+    ControlState {
+        connected,
+        ready,
+        motors_enabled,
+        critical_fault: false,
+        control_assured,
+        owner: if control_assured { "driver" } else { "none" }.to_string(),
+        owner_id: if control_assured {
+            K_DRIVER_MOTION_PRINCIPAL.to_string()
+        } else {
+            String::new()
+        },
+        lease_valid: false,
+        initial_zero_acknowledged: ready,
+        fsm,
+        reason,
+        ..ControlState::default()
+    }
+}
+
+#[derive(Clone, Copy)]
 struct SportSnapshot {
     received: bool,
     error_code: u32,
@@ -154,19 +182,26 @@ impl Go2Telemetry {
         Self::default()
     }
 
+    fn sport_snapshot(&self, now_ns: i64) -> (SportSnapshot, bool) {
+        let s = *self.sport.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = s.received && now_ns.saturating_sub(s.received_at_ns) <= GO2_STATE_MAX_AGE_NS;
+        (s, fresh)
+    }
+
     pub fn on_sport(&self, sample: Go2SportSample) {
         let mut s = self.sport.lock().unwrap_or_else(|e| e.into_inner());
-        let now_ns = steady_now_ns();
-        s.received = true;
-        s.error_code = sample.error_code;
-        s.mode = sample.mode;
-        s.position = sample.position;
-        s.velocity = sample.velocity;
-        s.yaw_speed = sample.yaw_speed;
-        s.body_height = sample.body_height;
-        s.roll = sample.roll;
-        s.pitch = sample.pitch;
-        s.received_at_ns = now_ns;
+        *s = SportSnapshot {
+            received: true,
+            error_code: sample.error_code,
+            mode: sample.mode,
+            position: sample.position,
+            velocity: sample.velocity,
+            yaw_speed: sample.yaw_speed,
+            body_height: sample.body_height,
+            roll: sample.roll,
+            pitch: sample.pitch,
+            received_at_ns: steady_now_ns(),
+        };
     }
 
     pub fn on_low(&self, sample: Go2LowSample) {
@@ -189,20 +224,10 @@ impl Go2Telemetry {
         j.tick = sample.tick;
         j.received_at_ns = steady_now_ns();
         if sample.bms_valid != 0 {
-            j.battery_soc_pct = sample
-                .battery_soc_pct
-                .is_finite()
-                .then(|| f64::from(sample.battery_soc_pct));
-            j.battery_voltage_v = sample
-                .battery_voltage_v
-                .is_finite()
-                .then(|| f64::from(sample.battery_voltage_v));
-            j.battery_current_a = sample
-                .battery_current_a
-                .is_finite()
-                .then(|| f64::from(sample.battery_current_a));
-            j.max_motor_temp_c = (sample.max_motor_temp_c.is_finite()
-                && sample.max_motor_temp_c > -100.0)
+            j.battery_soc_pct = sample.battery_soc_pct.is_finite().then(|| f64::from(sample.battery_soc_pct));
+            j.battery_voltage_v = sample.battery_voltage_v.is_finite().then(|| f64::from(sample.battery_voltage_v));
+            j.battery_current_a = sample.battery_current_a.is_finite().then(|| f64::from(sample.battery_current_a));
+            j.max_motor_temp_c = (sample.max_motor_temp_c.is_finite() && sample.max_motor_temp_c > -100.0)
                 .then(|| f64::from(sample.max_motor_temp_c));
         }
         j.state = Some(JointState {
@@ -213,10 +238,6 @@ impl Go2Telemetry {
             velocity,
             effort,
         });
-    }
-
-    fn sport_mode(&self) -> u8 {
-        self.sport.lock().unwrap_or_else(|e| e.into_inner()).mode
     }
 }
 
@@ -236,8 +257,8 @@ pub struct Go2Body<T: Go2Transport> {
     target: String,
     transport: T,
     telemetry: Arc<Go2Telemetry>,
-    initial_zero_acknowledged: bool,
     factory_avoidance_attempted: bool,
+    consecutive_rpc_timeouts: u32,
 }
 
 impl<T: Go2Transport> Go2Body<T> {
@@ -250,95 +271,71 @@ impl<T: Go2Transport> Go2Body<T> {
             target: format!("dds://{}/rt/api/sport/request", cfg.network_interface),
             transport,
             telemetry,
-            initial_zero_acknowledged: false,
             factory_avoidance_attempted: false,
+            consecutive_rpc_timeouts: 0,
         }
     }
 
     fn result_for_code(
-        &self,
+        &mut self,
         code: i32,
         accepted: bool,
         reason: &str,
         calls: u32,
+        allow_transient_timeout: bool,
     ) -> BodyResult {
-        let now_ns = steady_now_ns();
-        let (received, mode, received_at_ns) = {
-            let s = self
-                .telemetry
-                .sport
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            (s.received, s.mode, s.received_at_ns)
-        };
-        let state_fresh =
-            received && now_ns.saturating_sub(received_at_ns) <= GO2_STATE_MAX_AGE_NS;
+        if code == GO2_RPC_TIMEOUT && allow_transient_timeout {
+            self.consecutive_rpc_timeouts = self.consecutive_rpc_timeouts.saturating_add(1);
+        } else {
+            self.consecutive_rpc_timeouts = 0;
+        }
+
+        let (s, state_fresh) = self.telemetry.sport_snapshot(steady_now_ns());
         let transport_ok = code == 0;
-        let mode_ready = ready_mode(mode);
+        let mode_ready = ready_mode(s.mode);
+        let transient_timeout = code == GO2_RPC_TIMEOUT
+            && allow_transient_timeout
+            && self.consecutive_rpc_timeouts < GO2_TRANSIENT_TIMEOUT_LIMIT
+            && state_fresh
+            && mode_ready;
 
         // Chassis balance/attitude protection stays with Unitree Sport; SLAM driver only
-        // gates on transport, fresh state, motion-ready sport mode, and initial zero stop.
-        let ok = accepted
-            && transport_ok
-            && state_fresh
-            && mode_ready
-            && self.initial_zero_acknowledged;
-
+        // gates on transport, fresh state, and motion-ready sport mode.
+        let ok = accepted && transport_ok && state_fresh && mode_ready;
+        let control_assured = ok || transient_timeout;
         let state_reason = if ok {
             reason.to_string()
+        } else if transient_timeout {
+            "rpc_timeout".to_string()
         } else {
             failure_reason(code, state_fresh, mode_ready, reason)
         };
+        let fsm = if state_fresh { mode_name(s.mode) } else { "unknown".to_string() };
 
-        let mut res = BodyResult {
+        BodyResult {
             ok,
             transport_ok,
             accepted: accepted && transport_ok,
             calls,
             stop_confirmed: false,
-            error: if ok {
-                String::new()
-            } else {
-                state_reason.clone()
-            },
-            ..BodyResult::default()
-        };
-        res.state.connected = state_fresh;
-        res.state.ready = ok;
-        res.state.motors_enabled = mode_ready;
-        res.state.critical_fault = false;
-        res.state.control_assured = ok;
-        res.state.owner = if ok {
-            "driver".to_string()
-        } else {
-            "none".to_string()
-        };
-        res.state.owner_id = if ok {
-            K_DRIVER_MOTION_PRINCIPAL.to_string()
-        } else {
-            String::new()
-        };
-        res.state.lease_valid = false;
-        res.state.initial_zero_acknowledged = self.initial_zero_acknowledged;
-        res.state.fsm = mode_name(mode);
-        res.state.reason = state_reason;
-        res
+            error: if ok { String::new() } else { state_reason.clone() },
+            state: make_control_state(
+                state_fresh,
+                ok,
+                control_assured,
+                state_fresh && mode_ready,
+                fsm,
+                state_reason,
+            ),
+        }
     }
 }
 
 impl<T: Go2Transport> Body for Go2Body<T> {
     fn refresh(&mut self) -> BodyResult {
         let mut calls = 0u32;
-        if !self.initial_zero_acknowledged {
-            calls += 1;
-            let rc = self.transport.stop_move();
-            self.initial_zero_acknowledged = rc == 0;
-            if !self.initial_zero_acknowledged {
-                return self.result_for_code(rc, false, "initial_stop_rejected", calls);
-            }
-        }
         if !self.factory_avoidance_attempted {
-            // Best-effort disable once per acquisition; never block readiness if unsupported.
+            // Best-effort disable once per process; never block readiness if unsupported.
             self.factory_avoidance_attempted = true;
             calls += 1;
             let (rc, enabled) = self.transport.avoid_switch_get();
@@ -348,47 +345,32 @@ impl<T: Go2Transport> Body for Go2Body<T> {
                 if set_rc == 0 {
                     eprintln!("lingtu_driver: Go2 factory avoidance disabled");
                 } else {
-                    eprintln!(
-                        "lingtu_driver: Go2 factory avoidance disable skipped (code={set_rc})"
-                    );
+                    eprintln!("lingtu_driver: Go2 factory avoidance disable skipped (code={set_rc})");
                 }
             }
         }
-        self.result_for_code(0, true, "ready", calls)
+        self.result_for_code(0, true, "ready", calls, false)
     }
 
     fn move_vel(&mut self, vel: Velocity) -> BodyResult {
-        let zero = vel.is_zero();
         // Configuration and attitude remain diagnostics; the SDK decides command acceptance.
-        let rc = if zero {
+        let rc = if vel.is_zero() {
             self.transport.stop_move()
         } else {
             self.transport
                 .move_vel(vel.vx_mps as f32, vel.vy_mps as f32, vel.yaw_rps as f32)
         };
-        let mut resp = self.result_for_code(
-            rc,
-            rc == 0,
-            if rc == 0 {
-                "command_accepted"
-            } else {
-                "command_rejected"
-            },
-            1,
-        );
-        if zero && rc == 0 {
-            resp.accepted = true;
-        }
-        resp
+        let reason = if rc == 0 { "command_accepted" } else { "command_rejected" };
+        self.result_for_code(rc, rc == 0, reason, 1, true)
     }
 
     fn stop(&mut self) -> BodyResult {
         let rc = self.transport.stop_move();
-        let mode = self.telemetry.sport_mode();
+        if rc == 0 {
+            self.consecutive_rpc_timeouts = 0;
+        }
+        let (s, state_fresh) = self.telemetry.sport_snapshot(steady_now_ns());
         let stopped = rc == 0;
-        self.initial_zero_acknowledged = false;
-        self.factory_avoidance_attempted = false;
-
         let reason = if stopped {
             "stop_confirmed".to_string()
         } else if rc == GO2_RPC_TIMEOUT {
@@ -396,35 +378,26 @@ impl<T: Go2Transport> Body for Go2Body<T> {
         } else {
             format!("stop_rejected:code={rc}")
         };
-        let mut resp = BodyResult {
+        let fsm = if state_fresh { mode_name(s.mode) } else { "unknown".to_string() };
+        BodyResult {
             ok: stopped,
             transport_ok: stopped,
             accepted: stopped,
             calls: 1,
             stop_confirmed: stopped,
-            error: if stopped {
-                String::new()
-            } else {
-                reason.clone()
-            },
-            ..BodyResult::default()
-        };
-        resp.state.connected = stopped;
-        resp.state.ready = false;
-        resp.state.motors_enabled = ready_mode(mode);
-        resp.state.critical_fault = false;
-        resp.state.control_assured = false;
-        resp.state.lease_valid = false;
-        resp.state.initial_zero_acknowledged = false;
-        resp.state.fsm = mode_name(mode);
-        resp.state.reason = reason;
-        resp
+            error: if stopped { String::new() } else { reason.clone() },
+            state: make_control_state(
+                stopped,
+                false,
+                false,
+                state_fresh && ready_mode(s.mode),
+                fsm,
+                reason,
+            ),
+        }
     }
 
     fn act(&mut self, action: BodyAction) -> BodyResult {
-        // Re-verify zero-stop and factory obstacle avoidance after every posture action.
-        self.initial_zero_acknowledged = false;
-        self.factory_avoidance_attempted = false;
         let rc = match action {
             BodyAction::Stand => self.transport.stand_up(),
             BodyAction::Sit => self.transport.sit(),
@@ -436,8 +409,8 @@ impl<T: Go2Transport> Body for Go2Body<T> {
         } else {
             format!("body_action_rejected:{}", action.name())
         };
-        let mut resp = self.result_for_code(rc, rc == 0, &reason, 1);
-        if rc == 0 && resp.transport_ok && resp.state.connected && !resp.state.critical_fault {
+        let mut resp = self.result_for_code(rc, rc == 0, &reason, 1, false);
+        if rc == 0 && (resp.state.connected || action == BodyAction::Damp) {
             resp.ok = true;
             resp.accepted = true;
             resp.error.clear();
@@ -448,7 +421,26 @@ impl<T: Go2Transport> Body for Go2Body<T> {
     }
 
     fn inspect_control(&mut self) -> BodyResult {
-        self.result_for_code(0, true, "telemetry_snapshot", 0)
+        let (s, state_fresh) = self.telemetry.sport_snapshot(steady_now_ns());
+        let mode_ready = ready_mode(s.mode);
+        let ready = state_fresh && mode_ready;
+        let reason = if state_fresh { "telemetry_snapshot" } else { "sport_state_stale" }.to_string();
+        let fsm = if !state_fresh {
+            "unknown".to_string()
+        } else if s.mode == 8 {
+            "transitioning".to_string()
+        } else {
+            mode_name(s.mode)
+        };
+        BodyResult {
+            ok: state_fresh,
+            transport_ok: true,
+            accepted: false,
+            calls: 0,
+            stop_confirmed: false,
+            error: if state_fresh { String::new() } else { reason.clone() },
+            state: make_control_state(state_fresh, ready, ready, ready, fsm, reason),
+        }
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -465,21 +457,11 @@ impl<T: Go2Transport> Body for Go2Body<T> {
 
     fn state(&self) -> BodyState {
         let now_ns = steady_now_ns();
-        let s = self
-            .telemetry
-            .sport
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let fresh = s.received
-            && now_ns.saturating_sub(s.received_at_ns) <= GO2_STATE_MAX_AGE_NS;
+        let (s, fresh) = self.telemetry.sport_snapshot(now_ns);
         let mut out = BodyState {
             fresh,
             observed_at_ns: s.received_at_ns,
-            posture: if fresh {
-                posture_for_mode(s.mode)
-            } else {
-                Posture::Unknown
-            },
+            posture: if fresh { posture_for_mode(s.mode) } else { Posture::Unknown },
             ..BodyState::default()
         };
         if fresh {
@@ -500,15 +482,8 @@ impl<T: Go2Transport> Body for Go2Body<T> {
             out.telemetry.roll_deg = s.roll.is_finite().then(|| f64::from(s.roll).to_degrees());
             out.telemetry.pitch_deg = s.pitch.is_finite().then(|| f64::from(s.pitch).to_degrees());
         }
-        drop(s);
-        let j = self
-            .telemetry
-            .joint
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if j.received_at_ns > 0
-            && steady_now_ns().saturating_sub(j.received_at_ns) <= GO2_STATE_MAX_AGE_NS
-        {
+        let j = self.telemetry.joint.lock().unwrap_or_else(|e| e.into_inner());
+        if j.received_at_ns > 0 && now_ns.saturating_sub(j.received_at_ns) <= GO2_STATE_MAX_AGE_NS {
             out.telemetry.battery_soc_pct = j.battery_soc_pct;
             out.telemetry.battery_voltage_v = j.battery_voltage_v;
             out.telemetry.battery_current_a = j.battery_current_a;
@@ -518,46 +493,25 @@ impl<T: Go2Transport> Body for Go2Body<T> {
     }
 
     fn health(&self) -> HealthState {
-        let now_ns = steady_now_ns();
-        let s = self
-            .telemetry
-            .sport
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let fresh = s.received
-            && now_ns.saturating_sub(s.received_at_ns) <= GO2_STATE_MAX_AGE_NS;
+        let (_, fresh) = self.telemetry.sport_snapshot(steady_now_ns());
         HealthState {
             fresh,
             healthy: fresh,
             fault_code: 0,
-            reason: if !fresh {
-                "sport_state_stale".to_string()
-            } else {
-                "sport_state_available".to_string()
-            },
+            reason: if fresh { "sport_state_available" } else { "sport_state_stale" }.to_string(),
         }
     }
 
     fn joint_state(&self) -> Option<JointState> {
-        let j = self
-            .telemetry
-            .joint
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if j.state.is_none()
-            || steady_now_ns().saturating_sub(j.received_at_ns) > GO2_STATE_MAX_AGE_NS
-        {
+        let j = self.telemetry.joint.lock().unwrap_or_else(|e| e.into_inner());
+        if j.state.is_none() || steady_now_ns().saturating_sub(j.received_at_ns) > GO2_STATE_MAX_AGE_NS {
             return None;
         }
         j.state.clone()
     }
 
     fn diagnostics(&self) -> AdapterDiagnostics {
-        let s = self
-            .telemetry
-            .sport
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let s = *self.telemetry.sport.lock().unwrap_or_else(|e| e.into_inner());
         AdapterDiagnostics {
             name: "go2".to_string(),
             protocol: "unitree_sdk2".to_string(),
@@ -614,8 +568,7 @@ mod sdk {
         // SAFETY: `ctx` points to a live `Arc<Go2Telemetry>` owned by `SdkGo2Transport`
         // until after `lt_go2_bridge_destroy` stops all DDS subscriber callbacks.
         let telemetry = unsafe { &*(ctx as *const Arc<Go2Telemetry>) };
-        let copy = unsafe { *sample };
-        telemetry.on_sport(copy);
+        telemetry.on_sport(unsafe { *sample });
     }
 
     extern "C" fn on_low_cb(ctx: *mut c_void, sample: *const Go2LowSample) {
@@ -624,8 +577,7 @@ mod sdk {
         }
         // SAFETY: same lifetime guarantee as `on_sport_cb`.
         let telemetry = unsafe { &*(ctx as *const Arc<Go2Telemetry>) };
-        let copy = unsafe { *sample };
-        telemetry.on_low(copy);
+        telemetry.on_low(unsafe { *sample });
     }
 
     pub struct SdkGo2Transport {
@@ -648,36 +600,17 @@ mod sdk {
     }
 
     impl Go2Transport for SdkGo2Transport {
-        fn stop_move(&mut self) -> i32 {
-            unsafe { lt_go2_stop_move(self.handle) }
-        }
-
-        fn move_vel(&mut self, vx: f32, vy: f32, wz: f32) -> i32 {
-            unsafe { lt_go2_move(self.handle, vx, vy, wz) }
-        }
-
-        fn stand_up(&mut self) -> i32 {
-            unsafe { lt_go2_stand_up(self.handle) }
-        }
-
-        fn sit(&mut self) -> i32 {
-            unsafe { lt_go2_sit(self.handle) }
-        }
-
-        fn recovery_stand(&mut self) -> i32 {
-            unsafe { lt_go2_recovery_stand(self.handle) }
-        }
-
-        fn damp(&mut self) -> i32 {
-            unsafe { lt_go2_damp(self.handle) }
-        }
-
+        fn stop_move(&mut self) -> i32 { unsafe { lt_go2_stop_move(self.handle) } }
+        fn move_vel(&mut self, vx: f32, vy: f32, wz: f32) -> i32 { unsafe { lt_go2_move(self.handle, vx, vy, wz) } }
+        fn stand_up(&mut self) -> i32 { unsafe { lt_go2_stand_up(self.handle) } }
+        fn sit(&mut self) -> i32 { unsafe { lt_go2_sit(self.handle) } }
+        fn recovery_stand(&mut self) -> i32 { unsafe { lt_go2_recovery_stand(self.handle) } }
+        fn damp(&mut self) -> i32 { unsafe { lt_go2_damp(self.handle) } }
         fn avoid_switch_get(&mut self) -> (i32, bool) {
             let mut enabled = 1u8;
             let rc = unsafe { lt_go2_avoid_switch_get(self.handle, &mut enabled) };
             (rc, enabled != 0)
         }
-
         fn avoid_switch_set(&mut self, enabled: bool) -> i32 {
             unsafe { lt_go2_avoid_switch_set(self.handle, u8::from(enabled)) }
         }
@@ -693,13 +626,7 @@ mod sdk {
         let ctx = Box::into_raw(Box::new(Arc::clone(&telemetry)));
         let timeout_s = (cfg.rpc_timeout_ms.max(1) as f32) / 1000.0;
         let handle = unsafe {
-            lt_go2_bridge_create(
-                iface.as_ptr(),
-                timeout_s,
-                ctx as *mut c_void,
-                on_sport_cb,
-                on_low_cb,
-            )
+            lt_go2_bridge_create(iface.as_ptr(), timeout_s, ctx as *mut c_void, on_sport_cb, on_low_cb)
         };
         if handle.is_null() {
             unsafe { drop(Box::from_raw(ctx)) };
@@ -708,11 +635,7 @@ mod sdk {
                 cfg.network_interface
             )));
         }
-        Ok(Go2Body::with_transport(
-            cfg,
-            SdkGo2Transport { handle, ctx },
-            telemetry,
-        ))
+        Ok(Go2Body::with_transport(cfg, SdkGo2Transport { handle, ctx }, telemetry))
     }
 }
 

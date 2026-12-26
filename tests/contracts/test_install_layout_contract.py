@@ -133,15 +133,23 @@ def test_native_release_owners_install_only_published_executables() -> None:
     assert not (ROOT / "src/maps/CMakeLists.txt").exists()
     assert not (ROOT / "src/maps/cpp").exists()
     assert 'name = "octoplanner3d_headless"' in mls_cargo
-    assert 'name = "octoplanner3d_verify_path"' in mls_cargo
+    assert "octoplanner3d_verify_path" not in mls_cargo
     assert "octoplanner3d_pcd_to_octomap" not in mls_cargo
+
+    map_opt_cargo = _read("src/kernels/slam/map_opt_core/Cargo.toml")
+    maps_rt_cargo = _read("src/kernels/maps/maps_rt/Cargo.toml")
+    assert 'crate-type = ["rlib"]' in map_opt_cargo
+    assert "lt_pgo" not in map_opt_cargo
+    assert "lt_loop_verify" not in map_opt_cargo
+    assert "lingtu_map_opt_core" in maps_rt_cargo
 
     package = _read("scripts/deploy/package_native_release.sh")
     assert 'install_pure_rust_bin_list "${ROOT}/build/camera_dds" lingtu_camera_dds' in package
     assert 'install_pure_rust_bin_list "${ROOT}/build/camera_video"' in package
     assert "lingtu_camera_webrtc lingtu_video_enc lingtu_whep" in package
     assert 'install_pure_rust_bin_list "${ROOT}/build/slam_core" slamd slamctl' in package
-    assert 'install_pure_rust_bin_list "${ROOT}/build/map_optimization" lt_pgo lt_loop_verify' in package
+    assert "lt_pgo" not in package
+    assert "lt_loop_verify" not in package
     for retired in (
         "src/localization/slam",
         "src/localization/ltlio",
@@ -244,7 +252,8 @@ def test_agent_sidecar_unit_contract() -> None:
     assert "[Install]" not in unit
     assert "WantedBy=" not in unit
 
-    bash_only = (re.compile(r"\$\{[^}]*:-"), re.compile(r"\$\{args\[@\]\}"), re.compile(r"args=\("))
+    bash_only = (re.compile(r"(?<!\$)\$\{[^}]*:-"), re.compile(r"\$\{args\[@\]\}"), re.compile(r"args=\("))
+    shell_default = re.compile(r"\$\$\{[^}]*:-")
     for service_file in sorted(thunder.glob("*.service")):
         raw = service_file.read_bytes()
         assert b"\r" not in raw, f"CRLF detected in {service_file.name}"
@@ -252,6 +261,10 @@ def test_agent_sidecar_unit_contract() -> None:
             if line.startswith(("ExecStart=", "ExecStartPre=", "ExecStartPost=")):
                 for pattern in bash_only:
                     assert not pattern.search(line), f"{service_file.name}: {line}"
+                if shell_default.search(line):
+                    assert any(
+                        shell in line for shell in ("/bin/bash -lc ", "/bin/sh -c ")
+                    ), f"{service_file.name}: {line}"
 
     spec = service_spec("lt-agent")
     assert spec is not None
@@ -265,8 +278,8 @@ def test_agent_sidecar_unit_contract() -> None:
     release_installer = _read("scripts/deploy/install_native_release.sh")
     service_installer = _read("scripts/deploy/thunder/install_services.sh")
     assert "lt-agent.service" in release_installer
-    assert "run_agent_sidecar.sh" in release_installer
-    assert "run_gateway_rust.sh" in release_installer
+    assert 'for launcher in "${thunder_dir}"/*.sh; do' in release_installer
+    assert 'chmod 0755 "${launcher}"' in release_installer
     assert "lt-agent.service" in service_installer
 
 

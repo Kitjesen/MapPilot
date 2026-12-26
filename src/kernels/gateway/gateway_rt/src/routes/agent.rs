@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use crate::http_util::{error_response, json_response, unix_now_s};
 use crate::proxy::forward_request;
 use crate::routes::maps::{load_pois_for_dir, read_active_map_file};
-use crate::routes::navigation::resolve_goal_z;
+use crate::routes::navigation::resolve_goal_z_async;
 use crate::routes::waypoints::{parse_failure_policy, parse_loop_mode};
 use crate::state::{
     waypoint_loop_mode_name, waypoint_state_name, GatewayState, GoalDispatch, NavTaskRecord,
@@ -56,7 +56,9 @@ impl GatewayToolExecutor {
         if state.is_estop_latched() {
             return Err("cannot navigate while E-stop is latched".to_owned());
         }
-        let goal_z = resolve_goal_z(&state, z).map_err(str::to_owned)?;
+        let goal_z = resolve_goal_z_async(&state, x, y, z)
+            .await
+            .map_err(|err| err.message())?;
         let task_id = format!("agent-goal-{}", uuid::Uuid::new_v4());
         let dispatch = GoalDispatch {
             x,
@@ -268,8 +270,14 @@ impl RobotToolExecutor for GatewayToolExecutor {
                         .get("y")
                         .and_then(Value::as_f64)
                         .ok_or_else(|| format!("target[{idx}] requires numeric 'y'"))?;
-                    let z = resolve_goal_z(&state, item.get("z").and_then(Value::as_f64))
-                        .map_err(str::to_owned)?;
+                    let z = resolve_goal_z_async(
+                        &state,
+                        x,
+                        y,
+                        item.get("z").and_then(Value::as_f64),
+                    )
+                    .await
+                    .map_err(|err| err.message())?;
                     let yaw = item.get("yaw").and_then(Value::as_f64);
                     let label = item
                         .get("label")

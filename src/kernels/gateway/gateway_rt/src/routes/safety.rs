@@ -86,17 +86,6 @@ pub async fn post_estop_release(
 }
 
 async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str) -> Response {
-    // Latch immediately in local state so concurrent teleop/goal requests are blocked at once,
-    // while leaving `zero_output` / nav cancellation unconfirmed until backend ACK.
-    {
-        let mut tel = state.telemetry.write();
-        tel.safety.estop_latched = true;
-        tel.safety.estop_reason = reason.to_owned();
-        tel.safety.estop_source = source.to_owned();
-        tel.safety.updated_at = Some(Instant::now());
-    }
-    state.yunzhuo.notify_wake();
-
     let explore_target = state.active_explore_identity();
     let backend = Arc::clone(&state.backend);
     let reason_owned = reason.to_owned();
@@ -137,8 +126,13 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
 
     match nav_res {
         Ok(outcome) if outcome.accepted => {
+            // Mirror navd's accepted latch locally (also drives --no-zenoh mock mode);
+            // live NavigationState remains authoritative on subsequent heartbeats.
             {
                 let mut tel = state.telemetry.write();
+                tel.safety.estop_latched = true;
+                tel.safety.estop_reason = reason.to_owned();
+                tel.safety.estop_source = source.to_owned();
                 tel.safety.zero_output = true;
                 tel.safety.updated_at = Some(Instant::now());
                 tel.teleop.last_vx = 0.0;
@@ -149,6 +143,7 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
                 tel.exploration.state = "cancelled".to_owned();
                 tel.nav.lifecycle_state = enums::NavigationLifecycle::CANCELLED;
             }
+            state.yunzhuo.notify_wake();
             state.runtime_logs.record("E-stop latched", "warn", "safety", reason, source);
             let safety = state.safety_json();
             state.emit_event("safety", safety.clone());
@@ -167,6 +162,7 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
             )
         }
         Ok(outcome) => {
+            let latched = state.is_estop_latched();
             let safety = state.safety_json();
             state.emit_event("safety", safety.clone());
             json_response(
@@ -174,8 +170,8 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
                 json!({
                     "ok": false,
                     "accepted": false,
-                    "estop": true,
-                    "estop_latched": true,
+                    "estop": latched,
+                    "estop_latched": latched,
                     "driver_damped": false,
                     "error": "estop_rejected",
                     "code": "estop_rejected",
@@ -193,6 +189,7 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
                 &err,
                 source,
             );
+            let latched = state.is_estop_latched();
             let safety = state.safety_json();
             state.emit_event("safety", safety.clone());
             json_response(
@@ -200,8 +197,8 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
                 json!({
                     "ok": false,
                     "accepted": false,
-                    "estop": true,
-                    "estop_latched": true,
+                    "estop": latched,
+                    "estop_latched": latched,
                     "driver_damped": false,
                     "error": "estop_dispatch_failed",
                     "code": "estop_dispatch_failed",

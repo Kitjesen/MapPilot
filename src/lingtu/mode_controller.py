@@ -63,6 +63,11 @@ _STOP_STATUS_MAX_AGE_S = 1.0
 _STOP_POLL_INTERVAL_S = 0.05
 _RELOC_READY_STATES = frozenset({"completed", "localized"})
 _RELOC_FAILED_STATES = frozenset({"failed", "ambiguous", "cancelled"})
+# Seeded ICP rejection codes that precede slamd's automatic global BBS3D fallback.
+_RELOC_TRANSIENT_SEED_REASONS: tuple[str, ...] = (
+    "seed_quality_rejected",
+    "seed_outside_search_window",
+)
 # Match global BBS3D relocalization budget (45 s) so slow global search does not strand navd HELD.
 _RELOC_HOLD_TIMEOUT_S = 45.0
 _RELOC_POLL_INTERVAL_S = 0.1
@@ -1781,8 +1786,16 @@ class RuntimeModeController:
                         if reloc_state in _RELOC_READY_STATES:
                             reloc_outcome = "ready"
                         elif reloc_state in _RELOC_FAILED_STATES:
-                            reloc_outcome = reloc_state
                             reloc_detail = str(slam.get("last_relocalization_message") or "").strip()
+                            detail_lower = reloc_detail.lower()
+                            # Seeded ICP rejection is transient while global BBS3D fallback is pending.
+                            transient_seed = (
+                                reloc_state == "failed"
+                                and slam.get("global_relocalization_supported") is not False
+                                and any(tok in detail_lower for tok in _RELOC_TRANSIENT_SEED_REASONS)
+                            )
+                            if not transient_seed:
+                                reloc_outcome = reloc_state
                 except (OSError, ValueError, json.JSONDecodeError):
                     pass
                 if reloc_outcome == "ready":

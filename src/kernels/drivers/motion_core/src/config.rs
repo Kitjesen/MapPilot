@@ -28,9 +28,6 @@ impl BrainstemTlsConfig {
     }
 }
 
-pub const DEFAULT_DOSO_STAIRS_UP_PROFILE: &str = "stairs";
-pub const DEFAULT_DOSO_STAIRS_DOWN_PROFILE: &str = "stairs";
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct DriverConfig {
     pub robot: String,
@@ -39,11 +36,7 @@ pub struct DriverConfig {
     pub host: String,
     pub port: u16,
     pub brainstem_tls: BrainstemTlsConfig,
-    pub stairs_up_profile: String,
-    pub stairs_down_profile: String,
     pub limits: Limits,
-    pub tilt_limit_deg: f64,
-    pub pitch_tilt_limit_deg: Option<f64>,
     pub poll_hz: f64,
     pub rpc_timeout_ms: i64,
     pub reconnect_delay_ms: i64,
@@ -60,11 +53,7 @@ impl Default for DriverConfig {
             host: "127.0.0.1".to_string(),
             port: 13145,
             brainstem_tls: BrainstemTlsConfig::default(),
-            stairs_up_profile: String::new(),
-            stairs_down_profile: String::new(),
             limits: Limits::default(),
-            tilt_limit_deg: 30.0,
-            pitch_tilt_limit_deg: None,
             poll_hz: 100.0,
             rpc_timeout_ms: 1000,
             reconnect_delay_ms: 1000,
@@ -78,8 +67,6 @@ pub const USAGE_TEXT: &str = "\
 usage: lingtu_driver [options]\n\
   --robot NAME          doso or go2\n\
   --network-interface IFACE  Go2 DDS discovery interface\n\
-  --stairs-up-profile NAME    installed ascent controller profile\n\
-  --stairs-down-profile NAME  installed descent controller profile\n\
   --domain-id N          CycloneDDS domain\n\
   --host HOST            Brainstem gRPC host\n\
   --port PORT            Brainstem gRPC port\n\
@@ -153,14 +140,6 @@ pub fn validate_config(cfg: &DriverConfig) -> Result<(), MotionError> {
         return Err(MotionError::runtime("domain id must be nonnegative"));
     }
     if cfg.robot == "go2" {
-        if !cfg.tilt_limit_deg.is_finite()
-            || cfg.tilt_limit_deg <= 0.0
-            || cfg.tilt_limit_deg >= 90.0
-        {
-            return Err(MotionError::runtime(
-                "Go2 tilt limit must be within (0, 90) degrees",
-            ));
-        }
         if !valid_interface_name(&cfg.network_interface) {
             return Err(MotionError::runtime(
                 "Go2 requires a valid network interface name",
@@ -181,13 +160,6 @@ pub fn validate_config(cfg: &DriverConfig) -> Result<(), MotionError> {
         if !is_loopback_host(&cfg.host) && !cfg.brainstem_tls.enabled() {
             return Err(MotionError::runtime(
                 "remote Brainstem requires mTLS credentials",
-            ));
-        }
-    }
-    if let Some(pitch_limit) = cfg.pitch_tilt_limit_deg {
-        if !pitch_limit.is_finite() || pitch_limit <= 0.0 || pitch_limit >= 90.0 {
-            return Err(MotionError::runtime(
-                "Go2 pitch tilt limit must be within (0, 90) degrees",
             ));
         }
     }
@@ -265,15 +237,8 @@ where
 
     let mut cfg = DriverConfig {
         robot: env_string(&mut env_nonempty, "LINGTU_DRIVER_BACKEND", ""),
-        stairs_up_profile: env_string(&mut env_nonempty, "LINGTU_DRIVER_STAIRS_UP_PROFILE", ""),
-        stairs_down_profile: env_string(&mut env_nonempty, "LINGTU_DRIVER_STAIRS_DOWN_PROFILE", ""),
         domain_id: env_long(&mut env_nonempty, "LINGTU_DDS_DOMAIN_ID", 0)? as i32,
         network_interface: env_string(&mut env_nonempty, "LINGTU_DRIVER_NETWORK_INTERFACE", ""),
-        tilt_limit_deg: env_double(&mut env_nonempty, "LINGTU_DRIVER_TILT_LIMIT_DEG", 30.0)?,
-        pitch_tilt_limit_deg: match env_nonempty("LINGTU_DRIVER_PITCH_TILT_LIMIT_DEG") {
-            Some(v) => Some(parse_double(&v, "LINGTU_DRIVER_PITCH_TILT_LIMIT_DEG")?),
-            None => None,
-        },
         host: env_string(&mut env_nonempty, "LINGTU_BRAINSTEM_HOST", "127.0.0.1"),
         port: checked_port(env_long(&mut env_nonempty, "LINGTU_BRAINSTEM_PORT", 13145)?)?,
         brainstem_tls: BrainstemTlsConfig {
@@ -316,7 +281,7 @@ where
                     &mut env_nonempty,
                     "LINGTU_DRIVER_CMD_TIMEOUT_MS",
                     "LINGTU_BRAINSTEM_CMD_TIMEOUT_MS",
-                    200.0,
+                    450.0,
                 )?,
                 "command timeout",
             )? * 1_000_000,
@@ -349,8 +314,10 @@ where
             Ok(args[*idx])
         };
         match arg {
-            "--stairs-up-profile" => cfg.stairs_up_profile = next(&mut i)?.to_string(),
-            "--stairs-down-profile" => cfg.stairs_down_profile = next(&mut i)?.to_string(),
+            // Accepted as silent no-ops so existing launch scripts keep working.
+            "--stairs-up-profile" | "--stairs-down-profile" => {
+                let _ = next(&mut i)?;
+            }
             "--robot" => cfg.robot = next(&mut i)?.to_string(),
             "--network-interface" => cfg.network_interface = next(&mut i)?.to_string(),
             "--domain-id" => cfg.domain_id = parse_long(next(&mut i)?, "domain id")? as i32,

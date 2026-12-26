@@ -115,7 +115,7 @@ def test_real_support_height_reaches_run_plan(product, robot, height, tolerance)
 
     assert float(environment["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M"]) == height
     assert float(environment["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_TOLERANCE_M"]) == tolerance
-    assert float(environment["LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M"]) == .4
+    assert float(environment["LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M"]) == .6
     assert "LINGTU_NAV_OCTO_SURFACE_MAX_HOLE_AREA_M2" not in environment
     assert "LINGTU_NAV_OCTO_SURFACE_MAX_SLOPE" not in environment
 
@@ -210,31 +210,23 @@ def test_standard_remains_available_in_sim_without_claiming_camera_support(produ
 
 
 @pytest.mark.parametrize("env", ["real", "sim"])
-def test_scan_parameters_survive_run_plan_round_trip(env, tmp_path) -> None:
+def test_segment_parameters_survive_run_plan_round_trip(env, tmp_path) -> None:
     overrides = {
-        "scan_planner.control_point_spacing_m": 0.16,
-        "scan_planner.max_velocity_mps": 0.42,
-        "scan_planner.max_acceleration_mps2": 0.30,
-        "scan_planner.planning_horizon_m": 2.5,
-        "scan_planner.collision_weight": 1.3,
-        "scan_follower.max_vx_mps": 0.4,
-        "scan_follower.time_forward_s": 0.65,
-        "scan_follower.finish_distance_m": 0.07,
-        "local_collision.max_age_s": 0.75,
+        "segment.max_distance_m": 6.0,
+        "segment.max_waypoints": 64,
+        "risk.stop_threshold": 70.0,
+        "risk.resume_threshold": 60.0,
+        "map_input.max_age_s": 0.75,
     }
     plan = compile_run_plan("nav", env, parameter_overrides=overrides)
     loaded = RunPlan.load(plan.write(tmp_path / "scan-plan.json"))
     assert overrides.items() <= loaded.parameters.items()
     expected = {
-        "LINGTU_NAV_SCAN_CONTROL_POINT_SPACING_M": "0.16",
-        "LINGTU_NAV_SCAN_PLANNER_MAX_VELOCITY_MPS": "0.42",
-        "LINGTU_NAV_SCAN_PLANNER_MAX_ACCELERATION_MPS2": "0.3",
-        "LINGTU_NAV_SCAN_PLANNING_HORIZON_M": "2.5",
-        "LINGTU_NAV_SCAN_COLLISION_WEIGHT": "1.3",
-        "LINGTU_NAV_SCAN_MAX_VX_MPS": "0.4",
-        "LINGTU_NAV_SCAN_TIME_FORWARD_S": "0.65",
-        "LINGTU_NAV_SCAN_FINISH_DISTANCE_M": "0.07",
-        "LINGTU_NAV_LOCAL_COLLISION_MAX_AGE_S": "0.75",
+        "LINGTU_NAV_SEGMENT_MAX_DISTANCE_M": "6.0",
+        "LINGTU_NAV_SEGMENT_MAX_WAYPOINTS": "64",
+        "LINGTU_NAV_SEGMENT_RISK_STOP": "70.0",
+        "LINGTU_NAV_SEGMENT_RISK_RESUME": "60.0",
+        "LINGTU_NAV_SEGMENT_MAP_MAX_AGE_S": "0.75",
     }
     assert expected.items() <= loaded.native_process_environment.items()
     assert not (set(expected) & set(loaded.as_dict()["launch"]["process_environment"]))
@@ -252,19 +244,19 @@ def test_nav_product_owns_arrival_height_across_envs_and_local_planners(
     assert "scan_planner.route_z_tolerance_m" not in plan.parameters
     assert "LINGTU_NAV_SCAN_ROUTE_Z_TOLERANCE_M" not in plan.native_process_environment
     if env == "real":
-        assert plan.native_process_environment["LINGTU_NAV_CLOUD_MAX_AGE_S"] == "0.65"
+        assert plan.native_process_environment["LINGTU_NAV_CLOUD_MAX_AGE_S"] == "2"
         assert "LINGTU_NAV_LOCAL_PLANNER_THREADS" not in plan.native_process_environment
 
 
 @pytest.mark.parametrize("env", ["real", "sim"])
-def test_scan_tuning_does_not_change_global_route_or_arrival_configuration(env: str) -> None:
+def test_segment_tuning_does_not_change_global_route_or_arrival_configuration(env: str) -> None:
     baseline = compile_run_plan("nav", env)
     changed = compile_run_plan(
         "nav",
         env,
         parameter_overrides={
-            "scan_planner.collision_weight": 9.0,
-            "scan_planner.planning_horizon_m": 1.5,
+            "segment.max_distance_m": 6.0,
+            "risk.stop_threshold": 70.0,
         },
     )
     prefix = "LINGTU_NAV_OCTO"
@@ -283,7 +275,7 @@ def test_scan_tuning_does_not_change_global_route_or_arrival_configuration(env: 
     ] == "0.75"
 
 
-def test_scan_defaults_follow_product_motion_limits() -> None:
+def test_follower_defaults_follow_product_motion_limits() -> None:
     from dataclasses import replace
 
     graph = load_runtime_graph()
@@ -294,12 +286,10 @@ def test_scan_defaults_follow_product_motion_limits() -> None:
         "path_follower_max_yaw_rate_rad_s": 0.7,
     })
     plan = compile_run_plan("nav", "real", graph=replace(graph, products=products))
-    assert plan.parameters["scan_planner.max_velocity_mps"] == 0.4
-    assert plan.parameters["scan_planner.max_acceleration_mps2"] == 0.3
-    assert float(plan.native_process_environment["LINGTU_NAV_SMOOTHER_X_ACCEL_MPS2"]) == 0.3
-    assert float(plan.native_process_environment["LINGTU_NAV_SMOOTHER_Y_ACCEL_MPS2"]) == 0.3
-    assert plan.parameters["scan_follower.max_vx_mps"] == 0.4
-    assert plan.parameters["scan_follower.max_yaw_rate_rad_s"] == 0.7
+    env = plan.native_process_environment
+    assert float(env["LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS"]) == 0.4
+    assert float(env["LINGTU_NAV_PATH_FOLLOWER_MAX_ACCEL_MPS2"]) == 0.3
+    assert float(env["LINGTU_NAV_PATH_FOLLOWER_MAX_YAW_RATE_RAD_S"]) == 0.7
 
 
 @pytest.mark.parametrize("product", ["nav", "teleop", "teleop_avoid"])
@@ -317,26 +307,15 @@ def test_real_motion_budget_respects_robot_limits(product: str) -> None:
     environment = plan.native_process_environment
     assert float(environment["LINGTU_DRIVER_MAX_LINEAR_MPS"]) == 0.5
     assert float(environment["LINGTU_DRIVER_MAX_ANGULAR_RPS"]) == 0.4
-    for key in (
-        "LINGTU_TELEOP_MAX_SPEED_MPS", "LINGTU_NAV_SMOOTHER_X_MAX_MPS",
-        "LINGTU_NAV_SMOOTHER_Y_MAX_MPS",
-    ):
-        assert float(environment[key]) == 0.5
+    assert float(environment["LINGTU_TELEOP_MAX_SPEED_MPS"]) == 0.5
     for key in (
         "LINGTU_TELEOP_MAX_YAW_RATE", "LINGTU_NAV_PATH_FOLLOWER_MAX_YAW_RATE_RAD_S",
-        "LINGTU_NAV_SMOOTHER_YAW_MAX_RADPS",
     ):
         assert float(environment[key]) == 0.4
     assert float(environment["LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS"]) == pytest.approx(math.hypot(0.5, 0.5))
-    if product != "teleop":
-        assert float(environment["LINGTU_NAV_SCAN_MAX_VX_MPS"]) == 0.5
-        assert float(environment["LINGTU_NAV_SCAN_MAX_VY_MPS"]) == 0.5
-        assert float(environment["LINGTU_NAV_SCAN_MAX_YAW_RATE_RAD_S"]) == 0.4
-        assert float(environment["LINGTU_NAV_SCAN_PLANNER_MAX_VELOCITY_MPS"]) == pytest.approx(math.hypot(0.5, 0.5))
 
 
-@pytest.mark.parametrize("session_speed", [0.2, 2.0])
-def test_real_robot_limits_apply_after_product_and_session_overrides(session_speed: float) -> None:
+def test_real_robot_limits_apply_after_product_overrides() -> None:
     from dataclasses import replace
 
     from runtime.config import load_config
@@ -351,25 +330,15 @@ def test_real_robot_limits_apply_after_product_and_session_overrides(session_spe
         "teleop_max_speed_mps": 0.25,
         "teleop_max_yaw_rate_rad_s": 0.2,
     })
-    parameters = {
-        "scan_planner.max_velocity_mps": session_speed,
-        "scan_follower.max_vx_mps": session_speed,
-        "scan_follower.max_vy_mps": session_speed,
-        "scan_follower.max_yaw_rate_rad_s": min(session_speed, 1.0),
-    }
     with patch("lingtu.assembly.config.product.load_config", return_value=robot):
         plan = compile_run_plan("nav", "real", robot=SIM_ROBOT, local_planner="scan",
-                                graph=replace(graph, products=products), parameter_overrides=parameters)
+                                graph=replace(graph, products=products))
 
     environment = plan.native_process_environment
     assert float(environment["LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS"]) == 0.3
     assert float(environment["LINGTU_NAV_PATH_FOLLOWER_MAX_YAW_RATE_RAD_S"]) == 0.15
     assert float(environment["LINGTU_TELEOP_MAX_SPEED_MPS"]) == 0.25
     assert float(environment["LINGTU_TELEOP_MAX_YAW_RATE"]) == 0.2
-    assert plan.parameters["scan_planner.max_velocity_mps"] == min(session_speed, math.hypot(0.5, 0.5))
-    assert plan.parameters["scan_follower.max_vx_mps"] == min(session_speed, 0.5)
-    assert plan.parameters["scan_follower.max_vy_mps"] == min(session_speed, 0.5)
-    assert plan.parameters["scan_follower.max_yaw_rate_rad_s"] == min(session_speed, 0.4)
     assert RunPlan.from_dict(plan.as_dict()).native_process_environment == environment
 
 
@@ -403,19 +372,12 @@ def test_low_physical_speed_compiles_with_consistent_budget(max_linear: float, p
     assert float(environment["LINGTU_TELEOP_MAX_SPEED_MPS"]) == max_linear
     assert float(environment["LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS"]) == pytest.approx(math.hypot(max_linear, max_linear))
     assert float(environment["LINGTU_TELEOP_MIN_MOTION_SPEED_MPS"]) == 0.03
-    if product == "nav":
-        assert plan.parameters["scan_follower.max_vx_mps"] == max_linear
-        assert plan.parameters["scan_follower.max_vy_mps"] == max_linear
-        assert plan.parameters["scan_planner.max_velocity_mps"] == 0.05
     assert RunPlan.from_dict(plan.as_dict()).native_process_environment == environment
 
 
 def test_sim_motion_budget_uses_its_package_without_real_robot_limits() -> None:
     with patch("lingtu.assembly.config.product.load_config", side_effect=AssertionError("real RobotConfig read")):
         plan = compile_run_plan("nav", "sim", robot=SIM_ROBOT, local_planner="scan")
-    assert plan.parameters["scan_follower.max_vx_mps"] == 1.0
-    assert plan.parameters["scan_follower.max_vy_mps"] == 1.0
-    assert plan.parameters["scan_follower.position_gain"] == 1.5
     assert float(plan.native_process_environment["LINGTU_TELEOP_MAX_SPEED_MPS"]) == 1.0
     assert float(plan.native_process_environment["LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS"]) == pytest.approx(1.0)
     geometry = plan.simulation["physics_plan"]["robots"][0]["navigation_geometry"]
@@ -455,51 +417,32 @@ def test_low_product_motion_budget_preserves_configured_deadband(env: str, produ
     env_key = "LINGTU_TELEOP_MAX_SPEED_MPS" if limit == "teleop_max_speed_mps" else "LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS"
     assert float(environment[env_key]) == 0.02
     assert float(environment["LINGTU_TELEOP_MIN_MOTION_SPEED_MPS"]) == 0.03
-    if product == "nav":
-        assert plan.parameters["scan_planner.max_velocity_mps"] >= 0.05
 
 
 @pytest.mark.parametrize(("env", "robot"), [
     ("real", REAL_ROBOT), ("real", SIM_ROBOT), ("sim", SIM_ROBOT),
 ])
-@pytest.mark.parametrize(("product", "speed", "forward", "accel", "lateral"), [
-    ("nav", 1.0, 1.0, 0.75, 1.0),
-    ("teleop_avoid", math.sqrt(2.0), 1.0, 0.5, 1.0),
+@pytest.mark.parametrize(("product", "speed", "forward", "accel"), [
+    ("nav", 1.0, 1.0, 0.75),
+    ("teleop_avoid", math.sqrt(2.0), 1.0, 0.5),
 ])
-def test_scan_products_preserve_default_planner_and_follower_values(product, speed, forward, accel, lateral, env, robot) -> None:
+def test_scan_products_preserve_default_follower_values(product, speed, forward, accel, env, robot) -> None:
     plan = compile_run_plan(product, env, robot=robot)
     if env == "real":
         forward = min(forward, 1.0)
-    assert plan.parameters["scan_planner.max_velocity_mps"] == speed
-    assert plan.parameters["scan_planner.max_acceleration_mps2"] == accel
     assert float(plan.native_process_environment["LINGTU_NAV_PATH_FOLLOWER_MAX_ACCEL_MPS2"]) == accel
-    assert plan.parameters["scan_follower.max_vx_mps"] == forward
-    assert float(plan.native_process_environment["LINGTU_NAV_SCAN_MAX_VX_MPS"]) == forward
-    assert plan.parameters["scan_follower.max_vy_mps"] == lateral
-    assert float(plan.native_process_environment["LINGTU_NAV_SCAN_MAX_VY_MPS"]) == lateral
-    assert float(plan.native_process_environment["LINGTU_NAV_SCAN_PLANNER_MAX_ACCELERATION_MPS2"]) == accel
     if product == "teleop_avoid":
         assert float(plan.native_process_environment["LINGTU_TELEOP_MAX_SPEED_MPS"]) == forward
-    assert plan.parameters["scan_follower.finish_distance_m"] == 0.15
-    assert plan.parameters["scan_follower.heading_error_rad"] == pytest.approx(0.8)
-    assert float(plan.native_process_environment["LINGTU_NAV_SCAN_HEADING_ERROR_RAD"]) == pytest.approx(0.8)
-    for key in (
-        "LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS",
-        "LINGTU_NAV_SCAN_PLANNER_MAX_VELOCITY_MPS",
-    ):
-        assert float(plan.native_process_environment[key]) == pytest.approx(speed)
+    assert float(plan.native_process_environment["LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS"]) == pytest.approx(speed)
 
 
-def test_assisted_total_speed_override_does_not_raise_body_axis_limits() -> None:
+def test_assisted_total_speed_override_does_not_raise_teleop_limit() -> None:
     from dataclasses import replace
 
     graph = load_runtime_graph()
     products = deepcopy(graph.products)
     products["teleop_avoid"]["native_nav"]["path_follower_max_speed_mps"] = 1.2
     plan = compile_run_plan("teleop_avoid", "real", graph=replace(graph, products=products))
-    assert plan.parameters["scan_planner.max_velocity_mps"] == 1.2
-    assert plan.parameters["scan_follower.max_vx_mps"] == 1.0
-    assert plan.parameters["scan_follower.max_vy_mps"] == 1.0
     assert float(plan.native_process_environment["LINGTU_TELEOP_MAX_SPEED_MPS"]) == 1.0
     assert float(plan.native_process_environment["LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS"]) == 1.2
 
@@ -537,16 +480,9 @@ def test_product_acceleration_preserves_braking(product, robot) -> None:
     plan = compile_run_plan(product, "real", robot=robot)
     env = plan.native_process_environment
     expected_acceleration = 0.75 if product == "nav" else 0.5
-    for key in (
-        "LINGTU_NAV_PATH_FOLLOWER_MAX_ACCEL_MPS2",
-        "LINGTU_NAV_SMOOTHER_X_ACCEL_MPS2",
-        "LINGTU_NAV_SMOOTHER_Y_ACCEL_MPS2",
-    ):
-        assert float(env[key]) == expected_acceleration
-    if plan.native_nav["local_planner"] == "scan":
-        assert float(env["LINGTU_NAV_SCAN_PLANNER_MAX_ACCELERATION_MPS2"]) == expected_acceleration
+    assert float(env["LINGTU_NAV_PATH_FOLLOWER_MAX_ACCEL_MPS2"]) == expected_acceleration
     assert float(env["LINGTU_NAV_PATH_FOLLOWER_MAX_YAW_ACCEL_RAD_S2"]) == 4.0
-    assert float(env["LINGTU_NAV_SMOOTHER_YAW_ACCEL_RADPS2"]) == 4.0
+    assert float(env["LINGTU_NAV_SMOOTHER_YAW_DECEL_RADPS2"]) == 4.0
     if product in ("map", "teleop"):
         assert env["LINGTU_NAV_SMOOTHER_ENABLED"] == "1"
     else:
@@ -928,7 +864,6 @@ def test_real_scan_nav_has_no_2d_terrain_process_dependency(variant: str) -> Non
     assert {"maps", "slam", "nav", "driver", "host"} <= names
     assert ("camera" in names) is (variant == "camera")
     assert plan.native_nav["local_planner"] == "scan"
-    assert plan.native_nav["use_traversability_cost"] is False
     assert plan.native_nav["check_obstacle"] is True
 
 
@@ -2289,7 +2224,6 @@ def test_teleop_avoid_uses_native_operator_motion_not_python_session_module() ->
     assert product.native_nav["control_mode"] == "teleop_avoid"
     assert product.native_nav["teleop_local_planner"] is True
     assert product.native_nav["check_obstacle"] is True
-    assert product.native_nav["use_traversability_cost"] is False
     assert not product.has_process("traversability")
     assert "/nav/operator_motion/control" in product.required_topics
     assert "/nav/operator_motion/sample" in product.required_topics
@@ -2532,13 +2466,6 @@ def test_product_env_and_session_parameters_are_resolved_before_launch() -> None
     assert "native_process_environment" not in payload["launch"]
     assert payload["launch"]["native_nav"] == product.native_nav
     assert product.native_process_environment["LINGTU_NAV_SEGMENT_MAX_DISTANCE_M"] == "2.0"
-
-
-def test_nav_product_uses_the_field_scan_acceleration_tolerance() -> None:
-    product = compile_run_plan("nav", "real", robot="unitree/go2")
-
-    assert product.parameters["scan_planner.acceleration_tolerance"] == 1.2
-    assert product.native_process_environment["LINGTU_NAV_SCAN_ACCELERATION_TOLERANCE"] == "1.2"
 
 
 def test_parameter_validation_uses_declared_traversability_publish_rate() -> None:

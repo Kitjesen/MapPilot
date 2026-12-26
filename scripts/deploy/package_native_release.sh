@@ -56,9 +56,6 @@ MAPD_EXECUTABLES=(
   build/maps/lingtu-mapctl
   build/prune/prune
 )
-MAP_OPT_EXECUTABLES=(
-  build/map_optimization/lt_pgo
-)
 GATEWAY_EXECUTABLES=(
   build/gateway_rt/lingtu_gateway
 )
@@ -175,7 +172,6 @@ run_self_test() {
   local tar_listing
   local mapd_tar_listing
   local mapd_missing_output
-  local map_optimization_missing_output
   local gateway_missing_output
   local preflight_output
   local unexpected_root_output
@@ -335,27 +331,11 @@ PY
   fi
   test ! -e "${test_root}/output-unsigned"
 
-  # A map-optimizer build entrypoint makes lt_pgo a required release artifact.
-  # Prove that omission fails before supplying the fixture binary.
+  # Map optimization (lingtu_map_opt_core) links in-process into mapd; having
+  # build_map_opt.sh present must not require standalone optimizer binaries.
   mkdir -p "${test_root}/source/scripts/build"
   install -m 0755 "${SCRIPT_ROOT}/scripts/build/build_map_opt.sh" \
     "${test_root}/source/scripts/build/build_map_opt.sh"
-  if map_optimization_missing_output="$(
-    LINGTU_NATIVE_RELEASE_SOURCE_ROOT="${test_root}/source" \
-      LINGTU_NATIVE_RELEASE_INSTALL_SOURCE="${install_prefix}" \
-      LINGTU_NATIVE_RELEASE_ARCH=aarch64 \
-      SOURCE_DATE_EPOCH=1704067200 \
-      bash "${BASH_SOURCE[0]}" v0.0.0 "${test_root}/output-map-opt-missing" 2>&1
-  )"; then
-    echo "packager accepted a map optimizer without lt_pgo" >&2
-    return 1
-  fi
-  grep -Fq \
-    "Standard install prefix is missing executable: ${install_prefix}/bin/lt_pgo" \
-    <<<"${map_optimization_missing_output}"
-  printf '#!/usr/bin/env bash\nprintf "map optimizer fixture\\n"\n' \
-    > "${install_prefix}/bin/lt_pgo"
-  chmod 0755 "${install_prefix}/bin/lt_pgo"
 
   install -m 0755 /dev/null "${test_root}/source/scripts/build/build_gateway_rt.sh"
   if gateway_missing_output="$(
@@ -574,9 +554,6 @@ PY
   grep -Fq \
     'lingtu-0.0.0-aarch64-native-release/build/orbbec_native/lib/extensions/depthengine/libdepthengine.so' \
     <<<"${tar_listing}"
-  grep -Fq \
-    'lingtu-0.0.0-aarch64-native-release/build/map_optimization/lt_pgo' \
-    <<<"${tar_listing}"
   if grep -Fq 'lingtu-0.0.0-aarch64-native-release/build/maps/mapd' \
       <<<"${tar_listing}"; then
     echo "mapd must not be inferred when its build entrypoint is absent" >&2
@@ -606,11 +583,6 @@ PY
   test -f "${extracted_package}/build/orbbec_native/lib/libOrbbecSDK.so"
   test -f \
     "${extracted_package}/build/orbbec_native/lib/extensions/depthengine/libdepthengine.so"
-  test -x "${extracted_package}/build/map_optimization/lt_pgo"
-  test -x "${extracted_package}/bin/lt_pgo"
-  cmp "${install_prefix}/bin/lt_pgo" "${extracted_package}/bin/lt_pgo"
-  cmp "${install_prefix}/bin/lt_pgo" \
-    "${extracted_package}/build/map_optimization/lt_pgo"
   test -x "${extracted_package}/bin/lingtu_gateway"
   cmp "${install_prefix}/bin/lingtu_gateway" "${extracted_package}/bin/lingtu_gateway"
   bash "${extracted_package}/install_nav.sh" \
@@ -1288,9 +1260,6 @@ prepare_default_install_prefix() {
         "${INSTALL_PREFIX}/share/licenses/lingtu-prune/${license_file}"
     done
   fi
-  if [[ -f "${ROOT}/scripts/build/build_map_opt.sh" ]]; then
-    install_pure_rust_bin_list "${ROOT}/build/map_optimization" lt_pgo lt_loop_verify
-  fi
   if [[ -f "${ROOT}/scripts/build/build_gateway_rt.sh" ]]; then
     install_pure_rust_bin_list "${ROOT}/build/gateway_rt" lingtu_gateway
   fi
@@ -1399,11 +1368,6 @@ if git -C "${ROOT}" ls-files --error-unmatch -- \
     require_install_executable "$(basename "${relative}")"
   done
 fi
-if [[ -f "${ROOT}/scripts/build/build_map_opt.sh" ]]; then
-  for relative in "${MAP_OPT_EXECUTABLES[@]}"; do
-    require_install_executable "$(basename "${relative}")"
-  done
-fi
 if [[ -f "${ROOT}/scripts/build/build_gateway_rt.sh" ]]; then
   for relative in "${GATEWAY_EXECUTABLES[@]}"; do
     require_install_executable "$(basename "${relative}")"
@@ -1462,13 +1426,6 @@ stage_legacy_build_layout() {
   if git -C "${ROOT}" ls-files --error-unmatch -- \
       scripts/build/build_mapd.sh >/dev/null 2>&1; then
     for relative in "${MAPD_EXECUTABLES[@]}"; do
-      copy_legacy_file \
-        "${PACKAGE_ROOT}/bin/$(basename "${relative}")" \
-        "${relative}" 0755
-    done
-  fi
-  if [[ -f "${ROOT}/scripts/build/build_map_opt.sh" ]]; then
-    for relative in "${MAP_OPT_EXECUTABLES[@]}"; do
       copy_legacy_file \
         "${PACKAGE_ROOT}/bin/$(basename "${relative}")" \
         "${relative}" 0755

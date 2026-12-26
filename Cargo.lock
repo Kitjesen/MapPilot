@@ -1871,7 +1871,6 @@ dependencies = [
  "lingtu_camera_rt",
  "lingtu_cloud_ai",
  "lingtu_follow_core",
- "lingtu_nav_client",
  "lingtu_zenoh_bus",
  "parking_lot",
  "rustls",
@@ -1881,7 +1880,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
- "tracing-subscriber",
  "webpki-roots",
 ]
 
@@ -1994,6 +1992,9 @@ dependencies = [
 [[package]]
 name = "lingtu_mls_core"
 version = "0.1.0"
+dependencies = [
+ "lingtu_map_io",
+]
 
 [[package]]
 name = "lingtu_motion_core_rs"

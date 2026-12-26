@@ -10,7 +10,6 @@ use crate::common::{
     AdapterDiagnostics, BodyState, Capabilities, ControlState, HealthState, MotionError, Velocity,
 };
 use crate::core::{Counters, Limits};
-use crate::freshness::{CommandFreshnessDecision, CommandFreshnessReason};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MotionRunEvidence {
@@ -76,12 +75,8 @@ pub struct RuntimeStats {
     pub command_rejections: u64,
     pub lease_refreshes: u64,
     pub lease_rejections: u64,
-    pub cmd_vel_writer_faults: u64,
     pub freshness_accepted: u64,
     pub freshness_rejected: u64,
-    pub freshness_boot_mismatch: u64,
-    pub freshness_producer_boot_missing: u64,
-    pub freshness_future: u64,
     pub freshness_expired: u64,
     pub last_receive_s: f64,
     pub last_send_s: f64,
@@ -106,7 +101,7 @@ impl Default for RuntimeStats {
         Self {
             connected: false,
             ready: false,
-            cmd_vel_writer_ready: false,
+            cmd_vel_writer_ready: true,
             zero_output: false,
             matched_cmd_vel_writers: 0,
             capabilities: Capabilities::default(),
@@ -121,12 +116,8 @@ impl Default for RuntimeStats {
             command_rejections: 0,
             lease_refreshes: 0,
             lease_rejections: 0,
-            cmd_vel_writer_faults: 0,
             freshness_accepted: 0,
             freshness_rejected: 0,
-            freshness_boot_mismatch: 0,
-            freshness_producer_boot_missing: 0,
-            freshness_future: 0,
             freshness_expired: 0,
             last_receive_s: 0.0,
             last_send_s: 0.0,
@@ -177,22 +168,6 @@ pub fn json_escape(value: &str) -> String {
         }
     }
     out
-}
-
-pub fn record_freshness_decision(stats: &mut RuntimeStats, decision: CommandFreshnessDecision) {
-    stats.last_freshness_reason = decision.reason.name().to_string();
-    if decision.accepted {
-        stats.freshness_accepted += 1;
-        return;
-    }
-    stats.freshness_rejected += 1;
-    match decision.reason {
-        CommandFreshnessReason::Accepted => {}
-        CommandFreshnessReason::BootMismatch => stats.freshness_boot_mismatch += 1,
-        CommandFreshnessReason::ProducerBootMissing => stats.freshness_producer_boot_missing += 1,
-        CommandFreshnessReason::Future => stats.freshness_future += 1,
-        CommandFreshnessReason::Expired => stats.freshness_expired += 1,
-    }
 }
 
 pub fn record_velocity_tracking(stats: &mut RuntimeStats, command: Velocity, body: &BodyState) {
@@ -510,12 +485,12 @@ pub fn format_status_json(snap: &StatusSnapshot<'_>) -> String {
         stats.command_rejections,
         stats.lease_refreshes,
         stats.lease_rejections,
-        stats.cmd_vel_writer_faults,
+        0u64,
         stats.freshness_accepted,
         stats.freshness_rejected,
-        stats.freshness_boot_mismatch,
-        stats.freshness_producer_boot_missing,
-        stats.freshness_future,
+        0u64,
+        0u64,
+        0u64,
         stats.freshness_expired,
     );
     out

@@ -172,7 +172,6 @@ if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
                     ;;
                 scripts/build/build_map_opt.sh)
                     rust_pkgs+=(-p lingtu_map_opt_core)
-                    rust_bins+=(--bin lt_pgo --bin lt_loop_verify)
                     ;;
                 scripts/build/build_nav_endpoint.sh)
                     rust_pkgs+=(-p lingtu_nav_rt -p lingtu_nav_client -p lingtu_inspection_core_rs)

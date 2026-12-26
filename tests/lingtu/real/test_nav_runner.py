@@ -155,7 +155,6 @@ def test_nav_runner_accepts_pcd_only_localization_session_without_octomap(tmp_pa
             "local_planner": "scan",
             "publish_cmd_vel": True,
             "check_obstacle": True,
-            "use_traversability_cost": False,
             "allow_teleop_takeover": True,
             "teleop_local_planner": True,
         },

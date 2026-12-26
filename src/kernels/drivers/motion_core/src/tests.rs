@@ -3,10 +3,8 @@ use std::collections::HashMap;
 use crate::common::*;
 use crate::config::*;
 use crate::core::*;
-use crate::freshness::*;
 use crate::posture::*;
 use crate::status::*;
-use crate::writer_gate::*;
 
 const MS: i64 = 1_000_000;
 
@@ -17,137 +15,14 @@ fn close(actual: f64, expected: f64) {
     );
 }
 
-// --- Writer Gate Tests ---
-
-#[test]
-fn writer_gate_transitions() {
-    let mut gate = CmdVelWriterGate::new();
-
-    let d0 = gate.update(0);
-    assert!(d0.ready && !d0.requires_stop && d0.reason == WriterReason::Missing);
-    assert_eq!(d0.reason.name(), "missing_cmd_vel_writer");
-
-    let d1 = gate.update(1);
-    assert!(d1.ready && !d1.requires_stop && d1.reason == WriterReason::Single);
-    assert_eq!(d1.reason.name(), "single_cmd_vel_writer");
-
-    let d2 = gate.update(2);
-    assert!(!d2.ready && d2.requires_stop && d2.reason == WriterReason::Ambiguous);
-    assert_eq!(d2.reason.name(), "ambiguous_cmd_vel_writers");
-
-    let d3 = gate.update(1);
-    assert!(d3.ready && !d3.requires_stop);
-
-    let d4 = gate.update(0);
-    assert!(d4.ready && !d4.requires_stop);
-
-    gate.reset();
-    assert!(!gate.ready());
-}
-
-// --- Command Freshness Gate Tests ---
-
-#[test]
-fn freshness_same_host_rules() {
-    let mut gate = CommandFreshnessGate::new(200 * MS, "host-boot", false).unwrap();
-
-    let ok = gate.evaluate(&CommandFreshnessInput {
-        host_boot_id: "host-boot",
-        producer_boot_id: "producer-a",
-        source_boottime_ns: 1000 * MS,
-        receive_boottime_ns: 1050 * MS,
-    });
-    assert!(ok.accepted && ok.reason == CommandFreshnessReason::Accepted);
-
-    let boot = gate.evaluate(&CommandFreshnessInput {
-        host_boot_id: "other-host",
-        producer_boot_id: "producer-a",
-        source_boottime_ns: 1000 * MS,
-        receive_boottime_ns: 1050 * MS,
-    });
-    assert!(!boot.accepted && boot.reason == CommandFreshnessReason::BootMismatch);
-
-    let missing = gate.evaluate(&CommandFreshnessInput {
-        host_boot_id: "host-boot",
-        producer_boot_id: "",
-        source_boottime_ns: 1000 * MS,
-        receive_boottime_ns: 1050 * MS,
-    });
-    assert!(!missing.accepted && missing.reason == CommandFreshnessReason::ProducerBootMissing);
-
-    let future = gate.evaluate(&CommandFreshnessInput {
-        host_boot_id: "host-boot",
-        producer_boot_id: "producer-a",
-        source_boottime_ns: 1100 * MS,
-        receive_boottime_ns: 1099 * MS,
-    });
-    assert!(!future.accepted && future.reason == CommandFreshnessReason::Future);
-
-    let expired = gate.evaluate(&CommandFreshnessInput {
-        host_boot_id: "host-boot",
-        producer_boot_id: "producer-a",
-        source_boottime_ns: 1000 * MS,
-        receive_boottime_ns: 1200 * MS,
-    });
-    assert!(!expired.accepted && expired.reason == CommandFreshnessReason::Expired);
-
-    assert!(CommandFreshnessGate::new(0, "host", false).is_err());
-    assert!(CommandFreshnessGate::new(100 * MS, "", false).is_err());
-}
-
-#[test]
-fn freshness_cross_board_offset() {
-    let mut gate = CommandFreshnessGate::new(200 * MS, "*", true).unwrap();
-
-    let d1 = gate.evaluate(&CommandFreshnessInput {
-        host_boot_id: "board-b-boot",
-        producer_boot_id: "producer-b",
-        source_boottime_ns: 500_000 * MS,
-        receive_boottime_ns: 20_010 * MS,
-    });
-    assert!(d1.accepted);
-
-    let d2 = gate.evaluate(&CommandFreshnessInput {
-        host_boot_id: "board-b-boot",
-        producer_boot_id: "producer-b",
-        source_boottime_ns: 500_020 * MS,
-        receive_boottime_ns: 20_022 * MS,
-    });
-    assert!(d2.accepted);
-
-    let d3 = gate.evaluate(&CommandFreshnessInput {
-        host_boot_id: "board-b-boot",
-        producer_boot_id: "producer-b",
-        source_boottime_ns: 500_040 * MS,
-        receive_boottime_ns: 20_260 * MS,
-    });
-    assert!(!d3.accepted && d3.reason == CommandFreshnessReason::Expired);
-
-    let d4 = gate.evaluate(&CommandFreshnessInput {
-        host_boot_id: "board-b-boot",
-        producer_boot_id: "producer-b",
-        source_boottime_ns: 500_010 * MS,
-        receive_boottime_ns: 20_040 * MS,
-    });
-    assert!(!d4.accepted && d4.reason == CommandFreshnessReason::Expired);
-
-    let d5 = gate.evaluate(&CommandFreshnessInput {
-        host_boot_id: "board-b-boot",
-        producer_boot_id: "producer-b",
-        source_boottime_ns: 500_200 * MS,
-        receive_boottime_ns: 20_100 * MS,
-    });
-    assert!(!d5.accepted && d5.reason == CommandFreshnessReason::Future);
-}
-
 // --- Motion Safety Core Tests ---
 
 #[test]
 fn core_physical_limits_and_frames() {
-    let mut core = MotionCore::with_legacy_boot(Limits {
+    let mut core = MotionCore::new(Limits {
         max_linear_mps: 0.5,
         max_angular_rps: 2.0,
-        command_timeout_ns: 200 * MS,
+        command_timeout_ns: 450 * MS,
     })
     .unwrap();
 
@@ -164,7 +39,7 @@ fn core_physical_limits_and_frames() {
 
 #[test]
 fn core_invalid_input_stops_motion() {
-    let mut core = MotionCore::with_legacy_boot(Limits::default()).unwrap();
+    let mut core = MotionCore::new(Limits::default()).unwrap();
     assert!(core.accept("body", 0.4, 0.0, 0.0, 1000 * MS).is_some());
 
     let frame_stop = core.accept("map", 0.4, 0.0, 0.0, 1001 * MS).unwrap();
@@ -181,46 +56,35 @@ fn core_invalid_input_stops_motion() {
 }
 
 #[test]
-fn core_watchdog_and_transport_delay() {
-    let mut core = MotionCore::new(Limits::default(), "host-boot").unwrap();
-    let res = core.accept_fresh(
-        &CommandFreshnessInput {
-            host_boot_id: "host-boot",
-            producer_boot_id: "producer-a",
-            source_boottime_ns: 1000 * MS,
-            receive_boottime_ns: 1190 * MS,
-        },
-        "body",
-        0.3,
-        0.0,
-        0.0,
-        1190 * MS,
-    );
-    assert!(res.freshness.accepted && res.action.is_some());
-    assert!(core.poll(1199 * MS).is_none());
-    let stop = core.poll(1200 * MS).unwrap();
+fn core_monotonic_watchdog() {
+    let mut core = MotionCore::new(Limits::default()).unwrap();
+    assert_eq!(core.limits().command_timeout_ns, 450 * MS);
+    let act = core.accept("body", 0.3, 0.0, 0.0, 1000 * MS);
+    assert!(act.is_some());
+    assert!(core.poll(1449 * MS).is_none());
+    let stop = core.poll(1450 * MS).unwrap();
     assert_eq!(stop.reason, ActionReason::Watchdog);
-    assert!(core.poll(1400 * MS).is_none());
+    assert!(core.poll(1600 * MS).is_none());
     assert_eq!(core.counters().watchdog_stops, 1);
 }
 
 #[test]
 fn core_latest_replaces_pending() {
-    let mut core = MotionCore::with_legacy_boot(Limits::default()).unwrap();
+    let mut core = MotionCore::new(Limits::default()).unwrap();
     core.accept("body", 0.1, 0.0, 0.0, 500 * MS);
     core.accept("body", 0.3, 0.2, 0.0, 500 * MS);
     let latest = core.take(500 * MS).unwrap();
     close(latest.velocity.vx_mps, 0.3);
     close(latest.velocity.vy_mps, 0.2);
     assert!(core.take(500 * MS).is_none());
-    let exp = core.take(700 * MS).unwrap();
+    let exp = core.take(950 * MS).unwrap();
     assert_eq!(exp.reason, ActionReason::Watchdog);
-    assert!(core.take(700 * MS).is_none());
+    assert!(core.take(950 * MS).is_none());
 
-    assert!(MotionCore::with_legacy_boot(Limits {
+    assert!(MotionCore::new(Limits {
         max_linear_mps: 0.0,
         max_angular_rps: 1.0,
-        command_timeout_ns: 200 * MS,
+        command_timeout_ns: 450 * MS,
     })
     .is_err());
 }
@@ -252,10 +116,10 @@ fn config_validation_matrix() {
     let cfg = load_config(|k| local.get(k).cloned(), &["--poll-hz", "10"]).unwrap();
     assert!(!cfg.brainstem_tls.enabled());
     close(cfg.poll_hz, 10.0);
-    assert!(cfg.stairs_up_profile.is_empty());
-    assert!(cfg.stairs_down_profile.is_empty());
+    assert_eq!(cfg.limits.command_timeout_ns, 450 * MS);
 
-    let custom_stairs = load_config(
+    // Retired CLI profile flags and tilt env vars remain silent no-ops.
+    assert!(load_config(
         |k| local.get(k).cloned(),
         &[
             "--stairs-up-profile",
@@ -264,73 +128,23 @@ fn config_validation_matrix() {
             "stairs_down_v2",
         ],
     )
-    .unwrap();
-    assert_eq!(custom_stairs.stairs_up_profile, "stairs_cts_v39");
-    assert_eq!(custom_stairs.stairs_down_profile, "stairs_down_v2");
+    .is_ok());
 
     assert!(load_config(|k| local.get(k).cloned(), &["--poll-hz", "9"]).is_err());
 
-    let go2_ok = env_map(&[
-        ("LINGTU_DRIVER_BACKEND", "go2"),
-        ("LINGTU_DRIVER_NETWORK_INTERFACE", "eth0"),
-        ("LINGTU_DRIVER_TILT_LIMIT_DEG", "25"),
-    ]);
-    let gcfg = load_config(|k| go2_ok.get(k).cloned(), &[]).unwrap();
-    close(gcfg.tilt_limit_deg, 25.0);
-
-    for bad_tilt in ["0", "90", "nan"] {
+    for retired_val in ["0", "25", "90", "nan", "abc"] {
         let m = env_map(&[
             ("LINGTU_DRIVER_BACKEND", "go2"),
             ("LINGTU_DRIVER_NETWORK_INTERFACE", "eth0"),
-            ("LINGTU_DRIVER_TILT_LIMIT_DEG", bad_tilt),
+            ("LINGTU_DRIVER_TILT_LIMIT_DEG", retired_val),
+            ("LINGTU_DRIVER_PITCH_TILT_LIMIT_DEG", retired_val),
+            ("LINGTU_DRIVER_STAIRS_UP_PROFILE", "stairs"),
         ]);
-        assert!(load_config(|k| m.get(k).cloned(), &[]).is_err());
+        assert!(load_config(|k| m.get(k).cloned(), &[]).is_ok());
     }
 
     let help = load_config(|k| empty.get(k).cloned(), &["--help"]).unwrap();
     assert!(help.help);
-}
-
-// LINGTU_DRIVER_PITCH_TILT_LIMIT_DEG parses independently of tilt_limit_deg and validates (0, 90).
-#[test]
-fn config_pitch_tilt_limit() {
-    let env_map = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
-        pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-            .collect()
-    };
-
-    let default_go2 = env_map(&[
-        ("LINGTU_DRIVER_BACKEND", "go2"),
-        ("LINGTU_DRIVER_NETWORK_INTERFACE", "eth0"),
-        ("LINGTU_DRIVER_PITCH_TILT_LIMIT_DEG", ""),
-    ]);
-    let cfg = load_config(|k| default_go2.get(k).cloned(), &[]).unwrap();
-    close(cfg.tilt_limit_deg, 30.0);
-    assert_eq!(cfg.pitch_tilt_limit_deg, None);
-
-    let custom_go2 = env_map(&[
-        ("LINGTU_DRIVER_BACKEND", "go2"),
-        ("LINGTU_DRIVER_NETWORK_INTERFACE", "eth0"),
-        ("LINGTU_DRIVER_TILT_LIMIT_DEG", "28"),
-        ("LINGTU_DRIVER_PITCH_TILT_LIMIT_DEG", "52.5"),
-    ]);
-    let cfg = load_config(|k| custom_go2.get(k).cloned(), &[]).unwrap();
-    close(cfg.tilt_limit_deg, 28.0);
-    close(cfg.pitch_tilt_limit_deg.unwrap(), 52.5);
-
-    for bad in ["0", "-5", "90", "95", "nan", "inf", "abc"] {
-        let m = env_map(&[
-            ("LINGTU_DRIVER_BACKEND", "go2"),
-            ("LINGTU_DRIVER_NETWORK_INTERFACE", "eth0"),
-            ("LINGTU_DRIVER_PITCH_TILT_LIMIT_DEG", bad),
-        ]);
-        assert!(
-            load_config(|k| m.get(k).cloned(), &[]).is_err(),
-            "expected error for pitch limit '{bad}'"
-        );
-    }
 }
 
 // --- Posture Control Tests ---
@@ -348,6 +162,7 @@ struct MockPostureBody {
     switches: u32,
     current_profile: String,
     damp: bool,
+    reject_act: bool,
 }
 
 impl MockPostureBody {
@@ -365,6 +180,7 @@ impl MockPostureBody {
             switches: 0,
             current_profile: "ordinary".to_string(),
             damp: false,
+            reject_act: false,
         }
     }
 }
@@ -423,6 +239,16 @@ impl PostureBody for MockPostureBody {
     }
     fn act(&mut self, _action: BodyAction) -> BodyResult {
         self.actions += 1;
+        if self.reject_act {
+            let mut r = BodyResult {
+                ok: false,
+                transport_ok: true,
+                accepted: false,
+                ..BodyResult::default()
+            };
+            r.state.reason = "rejected".to_string();
+            return r;
+        }
         BodyResult {
             ok: true,
             transport_ok: true,
@@ -491,28 +317,40 @@ fn posture_stand_replay_and_observe() {
         profile_name: String::new(),
         external_session_id: String::new(),
     };
-    let reply = ctrl.request(&req, &mut body, "", false, false);
+    let reply = ctrl.request(&req, &mut body, "", false);
     assert!(reply.ack.final_result && reply.ack.accepted);
     assert_eq!(body.actions, 1);
     assert!(ctrl.holds_motion());
 
-    ctrl.observe_body(&BodyState {
-        fresh: true,
-        observed_at_ns: 900 * MS,
-        posture: Posture::Standing,
-        ..BodyState::default()
-    });
+    let standing_ctrl = ControlState {
+        connected: true,
+        motors_enabled: true,
+        fsm: "standing".to_string(),
+        ..ControlState::default()
+    };
+    ctrl.observe_control(
+        &BodyState {
+            fresh: true,
+            observed_at_ns: 900 * MS,
+            posture: Posture::Standing,
+            ..BodyState::default()
+        },
+        &standing_ctrl,
+    );
     assert!(ctrl.holds_motion());
 
-    ctrl.observe_body(&BodyState {
-        fresh: true,
-        observed_at_ns: 1100 * MS,
-        posture: Posture::Standing,
-        ..BodyState::default()
-    });
+    ctrl.observe_control(
+        &BodyState {
+            fresh: true,
+            observed_at_ns: 1100 * MS,
+            posture: Posture::Standing,
+            ..BodyState::default()
+        },
+        &standing_ctrl,
+    );
     assert!(!ctrl.holds_motion());
 
-    let replay = ctrl.request(&req, &mut body, "", false, false);
+    let replay = ctrl.request(&req, &mut body, "", false);
     assert!(replay.ack.accepted && !replay.new_request);
     assert_eq!(body.actions, 1);
 }
@@ -533,7 +371,7 @@ fn posture_profile_switch_releases_hold() {
         profile_name: "stairs".to_string(),
         external_session_id: String::new(),
     };
-    let reply = ctrl.request(&req, &mut body, "", false, false);
+    let reply = ctrl.request(&req, &mut body, "", false);
     assert!(reply.ack.final_result && reply.ack.accepted);
     assert_eq!(body.switches, 1);
     assert!(ctrl.holds_motion());
@@ -554,23 +392,33 @@ fn posture_profile_switch_releases_hold() {
     assert!(!ctrl.holds_motion());
 }
 
-// Accepted CMD_DAMP clears posture hold after observing damping/disabled and then
-// physical recovery to standing with motors enabled.
+// Accepted CMD_DAMP holds while damped and recovers on fresh standing+enabled;
+// rejected CMD_DAMP never latches motion hold.
 #[test]
-fn posture_damp_remote_stand_recovers() {
+fn posture_damp_recovery_and_rejection() {
     let mut body = MockPostureBody::new();
     body.damp = true;
+    body.reject_act = true;
     let mut ctrl = PostureControl::new();
-    let req = PostureRequest {
+    let rej_req = PostureRequest {
         producer_boot_id: "nav-boot".to_string(),
         client_id: "sdk".to_string(),
-        request_id: "damp-1".to_string(),
+        request_id: "damp-rej".to_string(),
         action: CMD_DAMP,
         phase: 0,
         profile_name: String::new(),
         external_session_id: String::new(),
     };
-    let reply = ctrl.request(&req, &mut body, "", false, false);
+    let rej = ctrl.request(&rej_req, &mut body, "", false);
+    assert!(rej.ack.final_result && !rej.ack.accepted);
+    assert!(!ctrl.holds_motion());
+
+    body.reject_act = false;
+    let req = PostureRequest {
+        request_id: "damp-1".to_string(),
+        ..rej_req
+    };
+    let reply = ctrl.request(&req, &mut body, "", false);
     assert!(reply.ack.final_result && reply.ack.accepted);
     assert!(ctrl.holds_motion());
 
@@ -587,7 +435,7 @@ fn posture_damp_remote_stand_recovers() {
         ..ControlState::default()
     };
     ctrl.observe_control(&damped_body, &damped_ctrl);
-    assert!(ctrl.holds_motion() && ctrl.saw_non_standing);
+    assert!(ctrl.holds_motion());
 
     let standing_body = BodyState {
         fresh: true,
@@ -601,6 +449,16 @@ fn posture_damp_remote_stand_recovers() {
         fsm: "standing".to_string(),
         ..ControlState::default()
     };
+    ctrl.observe_control(&standing_body, &standing_ctrl);
+    assert!(!ctrl.holds_motion());
+
+    // A fresh standing observation clears hold even without seeing a non-standing sample first.
+    let req2 = PostureRequest {
+        request_id: "damp-2".to_string(),
+        ..req
+    };
+    let reply2 = ctrl.request(&req2, &mut body, "", false);
+    assert!(reply2.ack.accepted && ctrl.holds_motion());
     ctrl.observe_control(&standing_body, &standing_ctrl);
     assert!(!ctrl.holds_motion());
 }

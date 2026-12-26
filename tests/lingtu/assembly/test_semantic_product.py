@@ -64,7 +64,7 @@ def test_semantic_variant_resolves_explicit_model_and_detector_contract() -> Non
     )
 
     assert plan.host_config["detector"] == "yolo_world"
-    assert plan.host_config["default_classes"] == "person . bottle . cup"
+    assert plan.host_config["default_classes"] == "person . bottle . cup . glass wall . glass door . window"
     assert plan.host_config["llm"] == "kimi"
     assert plan.host_config["llm_model"] == "kimi-k3.1-pro"
     assert plan.host_config["llm_base_url"] == "https://api.moonshot.cn/v1"

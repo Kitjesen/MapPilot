@@ -110,13 +110,10 @@ def test_teleop_avoid_compiles_native_motion_settings() -> None:
         "local_planner": "scan",
         "publish_cmd_vel": True,
         "check_obstacle": True,
-        "use_traversability_cost": False,
         "allow_teleop_takeover": False,
         "teleop_local_planner": True,
     }
     assert {key: compiled.native_nav[key] for key in expected_native} == expected_native
-    assert compiled.parameters["teleop_planner_horizon_m"] == 3.5
-    assert compiled.parameters["teleop_planner_max_deviation_deg"] == 90.0
     assert compiled.native_nav["smoothing"] is True
     assert "traversability" not in product["processes"]
     assert OPERATOR_MOTION_CAPABILITIES <= set(contract["capabilities"])
@@ -147,7 +144,6 @@ def test_nav_uses_practical_terminal_tolerances(monkeypatch) -> None:
 
     expected_tolerances = {
         "LINGTU_NAV_GOAL_REACHED_M": "0.15",
-        "LINGTU_NAV_PATH_FOLLOWER_GOAL_TOLERANCE_M": "0.15",
         "LINGTU_NAV_OCTO_TERMINAL_GOAL_TOLERANCE_M": "0.5",
         "LINGTU_NAV_OCTO_TERMINAL_GOAL_XY_TOLERANCE_M": "0.35",
         "LINGTU_NAV_OCTO_TERMINAL_GOAL_Z_TOLERANCE_M": "0.75",

@@ -1635,7 +1635,7 @@ async fn yunzhuo_bridge_delegation_forwarding_refusal_and_shutdown() {
         "expected CLAIM control before forwarding stick intent"
     );
 
-    // 5. Center stick -> wait past center_release_s (150ms) -> RELEASE control emitted.
+    // 5. Center stick -> wait past center_release_s (1.5s) -> RELEASE control emitted (no HOLD).
     {
         let mut guard = bs.lock();
         guard.stick_active = false;
@@ -1643,13 +1643,19 @@ async fn yunzhuo_bridge_delegation_forwarding_refusal_and_shutdown() {
         guard.yaw_rps = 0.0;
     }
     assert!(
-        wait_until(1500, || {
+        wait_until(2500, || {
             srv.mock.recorded_operator_controls().iter().any(|(src, act, _)| {
                 src == SOURCE_ID && *act == enums::OperatorMotionAction::RELEASE
             })
         })
         .await,
         "expected RELEASE after stick centered past center_release_s"
+    );
+    assert!(
+        !srv.mock.recorded_operator_controls().iter().any(|(src, act, _)| {
+            src == SOURCE_ID && *act == enums::OperatorMotionAction::HOLD
+        }),
+        "release_navd should emit RELEASE directly without redundant HOLD"
     );
 
     // 5b. E-stop release while holding a deflected RC stick must enforce await_center_unlock
@@ -3039,23 +3045,25 @@ async fn safety_endpoints_fail_closed_on_dispatch_error() {
     let (st, emergency) = http_json(addr, Method::POST, "/api/v1/stop", &[], None).await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(emergency["code"], "estop_dispatch_failed");
-    assert!(state.is_estop_latched());
+    assert!(!state.is_estop_latched());
     assert_eq!(state.safety_json()["zero_output"], false);
 
     let (st, estop_err) = http_json(addr, Method::POST, "/api/v1/safety/estop", &[], None).await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(estop_err["ok"], false);
     assert_eq!(estop_err["accepted"], false);
-    assert_eq!(estop_err["estop_latched"], true);
+    assert_eq!(estop_err["estop_latched"], false);
     assert_eq!(estop_err["code"], "estop_dispatch_failed");
     assert_eq!(state.safety_json()["zero_output"], false);
-    assert!(state.is_estop_latched());
+    assert!(!state.is_estop_latched());
 
     *backend.nav_simple_err.lock().unwrap() = None;
     *backend.reject_estop.lock().unwrap() = true;
     let (st, estop_rej) = http_json(addr, Method::POST, "/api/v1/safety/estop", &[], None).await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(estop_rej["code"], "estop_rejected");
+    assert_eq!(estop_rej["estop_latched"], false);
+    assert!(!state.is_estop_latched());
     assert_eq!(state.safety_json()["zero_output"], false);
 
     *backend.reject_estop.lock().unwrap() = false;
@@ -3065,10 +3073,12 @@ async fn safety_endpoints_fail_closed_on_dispatch_error() {
     assert_eq!(stop_rej["code"], "stop_rejected");
     assert_eq!(state.safety_json()["zero_output"], false);
 
-    // Once backend accepts ESTOP, zero_output flips to true cleanly.
+    // Once backend accepts ESTOP, latch and zero_output flip to true cleanly.
     let (st, estop_ok) = http_json(addr, Method::POST, "/api/v1/safety/estop", &[], None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(estop_ok["accepted"], true);
+    assert_eq!(estop_ok["estop_latched"], true);
+    assert!(state.is_estop_latched());
     assert_eq!(state.safety_json()["zero_output"], true);
 
     let _ = tx.send(());
@@ -3746,7 +3756,8 @@ async fn step2_control_safety_nav_contracts() {
     assert_eq!(st_takeover["navigation"]["motion"]["permission"], "HELD");
     assert_eq!(st_takeover["navigation"]["goal_admission"]["state"], "BLOCKED");
 
-    // 4. Teleop ingress clamps to configured platform limits and expires delayed input_window tokens.
+    // 4. Teleop ingress replies to input_request for Web compat, forwards finite speeds without
+    // redundant Gateway clamping (navd/driver own platform limits), and accepts delayed tokens.
     let (mut ws_r, mut ws_w) = ws_connect(srv.addr, "/ws/teleop?client_id=t1", "").await;
     let _ = ws_r.read_message().await.unwrap();
     ws_w.write_all(&encode_frame(
@@ -3776,9 +3787,9 @@ async fn step2_control_safety_nav_contracts() {
         panic!("expected ingress_ack");
     };
     let v_val: Value = serde_json::from_str(&v_ack).unwrap();
-    assert_eq!(v_val["vx"], 0.6);
-    assert_eq!(v_val["vy"], -0.4);
-    assert_eq!(v_val["wz"], 0.9);
+    assert_eq!(v_val["vx"], 2.5);
+    assert_eq!(v_val["vy"], -2.0);
+    assert_eq!(v_val["wz"], 3.0);
 
     ws_w.write_all(&encode_frame(
         OP_TEXT,
@@ -3804,9 +3815,9 @@ async fn step2_control_safety_nav_contracts() {
     ws_w.write_all(&encode_frame(OP_TEXT, vel_late.as_bytes(), true, Some([4, 5, 6, 7])))
         .await
         .unwrap();
-    let rej_v: Value = loop {
+    let late_ack: Value = loop {
         let WsMessage::Text(msg_s) = ws_r.read_message().await.unwrap().unwrap() else {
-            panic!("expected control_rejected");
+            panic!("expected ingress_ack");
         };
         let v: Value = serde_json::from_str(&msg_s).unwrap();
         if v["type"] == "deadman_timeout" {
@@ -3814,8 +3825,9 @@ async fn step2_control_safety_nav_contracts() {
         }
         break v;
     };
-    assert_eq!(rej_v["type"], "control_rejected");
-    assert_eq!(rej_v["error"], "input_expired");
+    assert_eq!(late_ack["type"], "ingress_ack");
+    assert_eq!(late_ack["accepted"], true);
+    assert_eq!(late_ack["vx"], 0.2);
 
     // 5. Task speed limit rejects mismatched/nonexistent task IDs; NavigationGoalStatus REACHED transitions goal history.
     let (st, _) = http_json(
@@ -4192,8 +4204,20 @@ async fn step3_maps_annotations_and_locations_parity() {
         LtMapPointXyz { x: 2.0, y: 1.0, z: 0.5 },
         LtMapPointXyz { x: 50.0, y: 50.0, z: 0.5 },
     ];
+    let pcd_meta = fs::metadata(srv._workspace.maps_dir.join("hall").join("map.pcd")).unwrap();
+    let pcd_mtime_ns = pcd_meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        .min(i64::MAX as u128) as i64;
     let plan = lingtu_map_core_rs::spatial_chunks::build_spatial_chunk_plan(
-        &chunk_pts, 20.0, 1, 100, 1,
+        &chunk_pts,
+        20.0,
+        1,
+        pcd_meta.len(),
+        pcd_mtime_ns,
     );
     assert!(plan.should_write);
     let chunks_dir = srv._workspace.maps_dir.join("hall").join(".chunks");
@@ -7516,7 +7540,8 @@ async fn p0_01_p0_03_bidirectional_estop_and_driver_telemetry() {
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(blocked_rel["error"], "hw_estop_active");
 
-    // Once hardware exits damping to grounded, release succeeds.
+    // Once hardware exits damping (hw_estop_active=false), driver_hw_estop clears immediately
+    // even while grounded so Stand is never Catch-22 blocked; explicit release stays idempotent.
     let hw_cleared = msg::DriverControlState {
         connected: true,
         ready: false,
@@ -7531,6 +7556,7 @@ async fn p0_01_p0_03_bidirectional_estop_and_driver_telemetry() {
         std::time::Instant::now(),
     );
     assert!(!newly_latched);
+    assert!(!srv.state.is_estop_latched());
 
     let (st, rel_ok) = http_json(
         srv.addr,
@@ -7612,7 +7638,8 @@ async fn p0_01_p0_03_bidirectional_estop_and_driver_telemetry() {
     ));
     assert!(!srv.state.is_estop_latched());
 
-    // Explicit software E-stop is NOT auto-cleared by standing with motors enabled.
+    // Explicit software E-stop is NOT auto-cleared by standing driver state,
+    // but IS cleared when fresh navd NavigationState reports hold_reason != "estop_latched".
     let (st, _) = http_json(
         srv.addr,
         Method::POST,
@@ -7628,6 +7655,15 @@ async fn p0_01_p0_03_bidirectional_estop_and_driver_telemetry() {
         std::time::Instant::now(),
     );
     assert!(srv.state.is_estop_latched());
+
+    apply_nav_state_to_telemetry(
+        &mut srv.state.telemetry.write(),
+        msg::NavigationState {
+            hold_reason: String::new(),
+            ..Default::default()
+        },
+    );
+    assert!(!srv.state.is_estop_latched());
 }
 
 struct LiveNoGoMockBackend {

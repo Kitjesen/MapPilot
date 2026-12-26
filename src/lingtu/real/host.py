@@ -62,23 +62,48 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _load_plan(environment: Mapping[str, str]) -> RunPlan:
     raw_path = environment.get("LINGTU_RUN_PLAN", "")
+    plan: RunPlan | None = None
+    fallback_robot = str(environment.get("LINGTU_ROBOT") or "").strip() or None
+    default_profile = "semantic" if environment.get("LINGTU_AGENT_SIDECAR") == "1" else "standard"
+    fallback_profile = str(environment.get("LINGTU_PROFILE") or default_profile).strip().lower()
     if raw_path:
         if raw_path != raw_path.strip():
             raise RuntimeError("LINGTU_RUN_PLAN contains surrounding whitespace")
-        plan = RunPlan.load(raw_path)
-    else:
+        try:
+            plan = RunPlan.load(raw_path)
+        except Exception:
+            # Rust `bin/lingtu up` writes a lightweight plan stub (identity/launch/processes)
+            # without Python host_config; compile the full RunPlan from its identity fields.
+            import json
+            from pathlib import Path
+
+            payload = json.loads(Path(raw_path).read_text(encoding="utf-8"))
+            identity = payload.get("identity") if isinstance(payload, dict) else None
+            processes = payload.get("processes") if isinstance(payload, dict) else None
+            if (
+                isinstance(identity, dict)
+                and identity.get("env") == "real"
+                and (processes is None or isinstance(processes, (list, dict)))
+                and "host" not in payload
+            ):
+                fallback_robot = str(identity.get("robot") or fallback_robot or "").strip() or None
+                fallback_profile = str(
+                    identity.get("product_variant") or fallback_profile or default_profile
+                ).strip().lower()
+            else:
+                raise
+    if plan is None:
         # Persistent systemd boot compiles the Host from robot + declared Profile.
         from lingtu.assembly.compile_plan import compile_profile_run_plan
         from lingtu.assembly.profiles import load_profile
 
-        robot = str(environment.get("LINGTU_ROBOT") or "").strip() or None
-        default_profile = "semantic" if environment.get("LINGTU_AGENT_SIDECAR") == "1" else "standard"
-        raw_profile = str(environment.get("LINGTU_PROFILE") or default_profile).strip().lower()
-        profile_spec = load_profile(raw_profile if raw_profile in {"standard", "camera", "semantic"} else default_profile)
+        profile_spec = load_profile(
+            fallback_profile if fallback_profile in {"standard", "camera", "semantic"} else default_profile
+        )
         plan = compile_profile_run_plan(
             profile_spec.name,
             "real",
-            robot=robot,
+            robot=fallback_robot,
         )
     if plan.env != "real":
         raise RuntimeError("real Host requires env=real")

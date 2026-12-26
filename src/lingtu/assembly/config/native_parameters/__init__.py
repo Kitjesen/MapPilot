@@ -8,16 +8,11 @@ from typing import Any, Mapping
 
 from lingtu.assembly.graph.settings import SYSTEM_SETTINGS_DIR, load_settings
 
-from .map_input import COLLISION_SPECS, MAP_INPUT_SPECS
-from .planning import PLANNING_SPECS
+from .map_input import MAP_INPUT_SPECS
 from .schema import ParameterSpec, ResolvedParameter, RuntimeParameterSet
 from .segment import RISK_SPECS, SEGMENT_SPECS
-from .tracking import TRACKING_SPECS
 
 PARAMETER_SPECS: tuple[ParameterSpec, ...] = (
-    *PLANNING_SPECS,
-    *TRACKING_SPECS,
-    *COLLISION_SPECS,
     *SEGMENT_SPECS,
     *MAP_INPUT_SPECS,
     *RISK_SPECS,
@@ -38,23 +33,16 @@ def resolve_parameters(
 
     resolved: dict[str, ResolvedParameter] = {}
     if not (session_overrides and _SPECS_BY_NAME.keys() <= session_overrides.keys()):
-        settings = {"includes": ["local", "follower", "limits", "explore"]}
+        settings = {"includes": ["explore"]}
         load_settings(settings, settings_directory, standalone=True)
-        defaults = settings["parameters"]
-        # SCAN inherits the follower motion limits before Product overrides.
-        limits = settings["native_nav"]
-        defaults["scan_planner.max_velocity_mps"] = limits["path_follower_max_speed_mps"]
-        defaults["scan_planner.max_acceleration_mps2"] = limits["path_follower_max_accel_mps2"]
-        defaults["scan_follower.max_yaw_rate_rad_s"] = limits["path_follower_max_yaw_rate_rad_s"]
-        if defaults.keys() != _SPECS_BY_NAME.keys():
+        raw_defaults = settings["parameters"]
+        if not (_SPECS_BY_NAME.keys() <= raw_defaults.keys()):
             raise ValueError("navigation settings must define every runtime parameter default")
+        defaults = {name: raw_defaults[name] for name in _SPECS_BY_NAME}
         _apply_overrides(resolved, defaults)
     _apply_overrides(resolved, env_overrides)
     _apply_overrides(resolved, product_parameters)
     _apply_overrides(resolved, session_overrides)
-
-    if resolved["scan_planner.replan_distance_m"].value < resolved["scan_planner.no_replan_distance_m"].value:
-        raise ValueError("scan_planner.replan_distance_m must be at least no_replan_distance_m")
 
     stop = float(resolved["risk.stop_threshold"].value)
     resume = float(resolved["risk.resume_threshold"].value)

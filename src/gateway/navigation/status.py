@@ -74,6 +74,33 @@ def _session_mode(session: Mapping[str, Any]) -> str:
     return mode or "unknown"
 
 
+def _empty_readiness(
+    *,
+    required: bool,
+    expected_control_mode: str,
+    operator_motion_required: bool,
+    ok: bool | None = None,
+    blockers: list[str] | None = None,
+    status_available: bool | None = None,
+    active_cmd_source: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "required": required,
+        "ok": ok,
+        "navigation_ready": ok,
+        "blockers": blockers or [],
+        "input_gate": {},
+        "status_available": status_available,
+        "active_cmd_source": active_cmd_source,
+        "control_authority": {},
+        "expected_control_mode": expected_control_mode,
+        "operator_motion": {
+            "required": operator_motion_required,
+            "status_available": status_available,
+        },
+    }
+
+
 def _native_endpoint_readiness(
     session: Mapping[str, Any],
     gw: Any | None = None,
@@ -87,21 +114,17 @@ def _native_endpoint_readiness(
         if mode_controller is not None and callable(getattr(mode_controller, "current_mode", None))
         else None
     )
-    raw_product = str(
+    product = str(
         (live_mode.mode if live_mode is not None else "")
         or getattr(plan, "product", "")
         or session.get("product")
         or os.environ.get("LINGTU_PRODUCT")
         or ""
     ).strip()
-    product = raw_product
-    required_capabilities = tuple(getattr(plan, "required_capabilities", ()) if plan is not None else ())
+    required_capabilities = set(getattr(plan, "required_capabilities", ()) if plan is not None else ())
     operator_motion_required = bool(
-        {
-            "operator_motion_typed_dds_interface",
-            "native_operator_motion_authority",
-        }
-        & set(required_capabilities)
+        {"operator_motion_typed_dds_interface", "native_operator_motion_authority"}
+        & required_capabilities
     )
     native_nav = getattr(plan, "native_nav", {}) if plan is not None else {}
     expected_control_mode = (
@@ -123,39 +146,21 @@ def _native_endpoint_readiness(
     legacy_runtime_requires_native_endpoint = (
         plan is None and endpoint_only_enabled(gw) and _session_mode(session) in {"navigating", "exploring"}
     )
-    required = product_requires_native_endpoint or managed_run_plan_missing or legacy_runtime_requires_native_endpoint
-    if not required:
-        return {
-            "required": False,
-            "ok": None,
-            "navigation_ready": None,
-            "blockers": [],
-            "input_gate": {},
-            "status_available": None,
-            "active_cmd_source": None,
-            "control_authority": {},
-            "expected_control_mode": expected_control_mode,
-            "operator_motion": {
-                "required": operator_motion_required,
-                "status_available": None,
-            },
-        }
+    if not (product_requires_native_endpoint or managed_run_plan_missing or legacy_runtime_requires_native_endpoint):
+        return _empty_readiness(
+            required=False,
+            expected_control_mode=expected_control_mode,
+            operator_motion_required=operator_motion_required,
+        )
     if managed_run_plan_missing:
-        return {
-            "required": True,
-            "ok": False,
-            "navigation_ready": False,
-            "blockers": ["run_plan_missing"],
-            "input_gate": {},
-            "status_available": None,
-            "active_cmd_source": "unknown",
-            "control_authority": {},
-            "expected_control_mode": expected_control_mode,
-            "operator_motion": {
-                "required": False,
-                "status_available": None,
-            },
-        }
+        return _empty_readiness(
+            required=True,
+            expected_control_mode=expected_control_mode,
+            operator_motion_required=False,
+            ok=False,
+            blockers=["run_plan_missing"],
+            active_cmd_source="unknown",
+        )
     # A caller that already captured a status snapshot must be able to reuse
     # that exact sample.  ``None`` is a valid captured result, so the caller
     # uses the private sentinel below when it did not capture one.
@@ -164,21 +169,15 @@ def _native_endpoint_readiness(
     else:
         snapshot = dict(native_status) if isinstance(native_status, Mapping) else None
     if not native_control_status_is_fresh(snapshot):
-        return {
-            "required": True,
-            "ok": False,
-            "navigation_ready": False,
-            "blockers": ["native_endpoint_status_missing_or_stale"],
-            "input_gate": {},
-            "status_available": False,
-            "active_cmd_source": "unknown",
-            "control_authority": {},
-            "expected_control_mode": expected_control_mode,
-            "operator_motion": {
-                "required": operator_motion_required,
-                "status_available": False,
-            },
-        }
+        return _empty_readiness(
+            required=True,
+            expected_control_mode=expected_control_mode,
+            operator_motion_required=operator_motion_required,
+            ok=False,
+            blockers=["native_endpoint_status_missing_or_stale"],
+            status_available=False,
+            active_cmd_source="unknown",
+        )
     input_gate = _mapping(snapshot.get("input_gate"))
     control_loop_health = _mapping(snapshot.get("control_loop_health"))
     blockers: list[str] = []
@@ -212,43 +211,24 @@ def _native_endpoint_readiness(
         else (
             plan is not None
             and bool(
-                {
-                    "operator_assisted_local_planner_control",
-                    "operator_assisted_local_planner_takeover",
-                }
-                & set(required_capabilities)
+                {"operator_assisted_local_planner_control", "operator_assisted_local_planner_takeover"}
+                & required_capabilities
             )
         )
     )
     teleop_local_planner = _as_optional_bool(snapshot.get("teleop_local_planner"))
     check_obstacle = _as_optional_bool(snapshot.get("check_obstacle"))
-    use_traversability_cost = _as_optional_bool(snapshot.get("use_traversability_cost"))
     if assisted_teleop_required:
         if teleop_local_planner is not True:
             blockers.append("native_teleop_local_planner_disabled")
         if check_obstacle is not True:
             blockers.append("native_obstacle_check_disabled")
-        expected_traversability_cost = _as_optional_bool(_mapping(native_nav).get("use_traversability_cost"))
-        if expected_traversability_cost is None or use_traversability_cost is not expected_traversability_cost:
-            blockers.append(
-                "native_traversability_cost_disabled"
-                if expected_traversability_cost is True
-                else "native_traversability_cost_mismatch"
-            )
-    expected_global_planner = (
-        str(native_nav.get("global_planner") or "" if isinstance(native_nav, Mapping) else "").strip().lower()
-    )
-    if not expected_global_planner:
-        expected_global_planner = (
-            str(
-                session.get("global_planner")
-                or session.get("planner")
-                or os.environ.get("NAV_GLOBAL_PLANNER")
-                or "octoplanner3d"
-            )
-            .strip()
-            .lower()
-        )
+    expected_global_planner = str(
+        (native_nav.get("global_planner") if isinstance(native_nav, Mapping) else None)
+        or session.get("global_planner")
+        or session.get("planner")
+        or "octoplanner3d"
+    ).strip().lower()
     aliases = {"octo": "octoplanner3d", "octplanner": "octoplanner3d"}
     global_planner = aliases.get(global_planner, global_planner)
     expected_global_planner = aliases.get(expected_global_planner, expected_global_planner)
@@ -286,7 +266,7 @@ def _native_endpoint_readiness(
         else (
             plan is None
             or requires_map
-            or bool({"global_planning", "octoplanner3d_global_planning"} & set(required_capabilities))
+            or bool({"global_planning", "octoplanner3d_global_planning"} & required_capabilities)
         )
     )
     planner_map_required = requires_map if live_mode is not None else (plan is None or requires_map)
@@ -328,7 +308,6 @@ def _native_endpoint_readiness(
         "assisted_teleop_required": assisted_teleop_required,
         "teleop_local_planner": teleop_local_planner,
         "check_obstacle": check_obstacle,
-        "use_traversability_cost": use_traversability_cost,
         "motion_stop_evidence": _mapping(_mapping(snapshot).get("motion_stop_evidence")),
         "operator_motion": {
             "required": operator_motion_required,

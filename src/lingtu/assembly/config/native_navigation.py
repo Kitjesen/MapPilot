@@ -9,8 +9,6 @@ from typing import Any, Mapping
 
 from lingtu.assembly.graph.settings import SYSTEM_SETTINGS_DIR, load_settings
 
-from .maps import default_map_settings, occupancy_resolution
-
 _SCHEMA_VERSION = "lingtu.native_nav_config.v1"
 _CONTROL_MODES = frozenset({"autonomy", "teleop", "teleop_avoid"})
 _LEGACY_NAV_PARAMETER_KEYS = frozenset(
@@ -24,7 +22,7 @@ _LEGACY_NAV_PARAMETER_KEYS = frozenset(
         "path_follower_max_accel",
     }
 )
-_GLOBAL_PLANNERS = frozenset({"octoplanner3d", "far"})
+_GLOBAL_PLANNERS = frozenset({"octoplanner3d"})
 _LOCAL_PLANNERS = frozenset({"scan"})
 NATIVE_NAV_ENVIRONMENT = {
     "control_mode": "LINGTU_NAV_CONTROL_MODE",
@@ -32,14 +30,12 @@ NATIVE_NAV_ENVIRONMENT = {
     "local_planner": "LINGTU_NAV_LOCAL_PLANNER_BACKEND",
     "publish_cmd_vel": "LINGTU_NAV_PUBLISH_CMD_VEL",
     "check_obstacle": "LINGTU_NAV_CHECK_OBSTACLE",
-    "use_traversability_cost": "LINGTU_NAV_USE_TRAVERSABILITY_COST",
     "allow_teleop_takeover": "LINGTU_NAV_ALLOW_TELEOP_TAKEOVER",
     "teleop_local_planner": "LINGTU_TELEOP_LOCAL_PLANNER",
 }
 NATIVE_NAV_TEXT_FIELDS = frozenset({"control_mode", "global_planner", "local_planner"})
 _TUNING_ENVIRONMENT = {
     "status_s": "LINGTU_NAV_STATUS_S",
-    "stop_confirmation_timeout_s": "LINGTU_NAV_STOP_CONFIRMATION_TIMEOUT_S",
     "control_loop_deadline_miss_ratio_limit": "LINGTU_NAV_CONTROL_LOOP_DEADLINE_MISS_RATIO_LIMIT",
     "control_loop_p95_utilization_limit": "LINGTU_NAV_CONTROL_LOOP_P95_UTILIZATION_LIMIT",
     "localization_health_max_age_s": "LINGTU_NAV_LOCALIZATION_HEALTH_MAX_AGE_S",
@@ -47,52 +43,16 @@ _TUNING_ENVIRONMENT = {
     "odom_max_age_s": "LINGTU_NAV_ODOM_MAX_AGE_S",
     "tf_max_age_s": "LINGTU_NAV_TF_MAX_AGE_S",
     "cloud_max_age_s": "LINGTU_NAV_CLOUD_MAX_AGE_S",
-    "cloud_pose_max_gap_s": "LINGTU_NAV_CLOUD_POSE_MAX_GAP_S",
-    "input_future_tolerance_s": "LINGTU_NAV_INPUT_FUTURE_TOLERANCE_S",
-    "smoother_target_timeout_s": "LINGTU_NAV_SMOOTHER_TARGET_TIMEOUT_S",
-    "smoother_feedback_timeout_s": "LINGTU_NAV_SMOOTHER_FEEDBACK_TIMEOUT_S",
-    "smoother_max_step_s": "LINGTU_NAV_SMOOTHER_MAX_STEP_S",
-    "smoother_future_tolerance_s": "LINGTU_NAV_SMOOTHER_FUTURE_TOLERANCE_S",
-    "smoother_scale_velocities": "LINGTU_NAV_SMOOTHER_SCALE_VELOCITIES",
-    "smoother_x_deadband_mps": "LINGTU_NAV_SMOOTHER_X_DEADBAND_MPS",
-    "smoother_y_deadband_mps": "LINGTU_NAV_SMOOTHER_Y_DEADBAND_MPS",
-    "smoother_yaw_deadband_rad_s": "LINGTU_NAV_SMOOTHER_YAW_DEADBAND_RADPS",
-    "traversability_max_age_s": "LINGTU_NAV_TRAVERSABILITY_MAX_AGE_S",
-    "terrain_map_max_age_s": "LINGTU_NAV_TERRAIN_MAP_MAX_AGE_S",
-    "traversability_hard_cost": "LINGTU_NAV_TRAVERSABILITY_HARD_COST",
-    "traversability_soft_cost": "LINGTU_NAV_TRAVERSABILITY_SOFT_COST",
-    "traversability_weight": "LINGTU_NAV_TRAVERSABILITY_WEIGHT",
-    "max_obstacle_points": "LINGTU_NAV_DDS_MAX_OBSTACLE_POINTS",
     "local_map_debug_points": "LINGTU_NAV_LOCAL_MAP_DEBUG_POINTS",
     "obstacle_voxel_size_m": "LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M",
-    "live_obstacle_decay_s": "LINGTU_NAV_LIVE_OBSTACLE_DECAY_S",
-    "live_obstacle_ray_clearing": "LINGTU_NAV_LIVE_OBSTACLE_RAY_CLEARING",
     "live_obstacle_ray_clear_max_range_m": "LINGTU_NAV_LIVE_OBSTACLE_RAY_CLEAR_MAX_RANGE_M",
-    "live_obstacle_ray_clearing_interval_s": "LINGTU_NAV_LIVE_OBSTACLE_RAY_CLEARING_INTERVAL_S",
-    "live_obstacle_max_clearing_rays": "LINGTU_NAV_LIVE_OBSTACLE_MAX_CLEARING_RAYS",
     "live_obstacle_min_hits": "LINGTU_NAV_LIVE_OBSTACLE_MIN_HITS",
     "teleop_cmd_max_age_s": "LINGTU_TELEOP_CMD_MAX_AGE_S",
     "teleop_min_motion_speed_mps": "LINGTU_TELEOP_MIN_MOTION_SPEED_MPS",
-    "teleop_traversability_hard_cost": "LINGTU_TELEOP_TRAVERSABILITY_HARD_COST",
-    "teleop_traversability_soft_cost": "LINGTU_TELEOP_TRAVERSABILITY_SOFT_COST",
-}
-_FAR_ENVIRONMENT = {
-    field: f"LINGTU_NAV_{field.upper()}"
-    for field in (
-        "far_robot_radius_m", "far_obstacle_clearance_m",
-        "far_max_visibility_distance_m", "far_unknown_cost_multiplier",
-        "far_corner_separation_cells", "far_snap_search_radius_cells",
-        "far_max_graph_nodes", "far_max_visibility_pairs",
-        "far_max_search_expansions", "far_simplify_path",
-    )
 }
 _TUNING_INTEGER_FIELDS = frozenset({
-    "max_obstacle_points",
     "local_map_debug_points",
-    "live_obstacle_max_clearing_rays", "live_obstacle_min_hits",
-})
-_TUNING_BOOLEAN_FIELDS = frozenset({
-    "smoother_scale_velocities", "live_obstacle_ray_clearing", "far_simplify_path",
+    "live_obstacle_min_hits",
 })
 _OCTOPLANNER_ENVIRONMENT = {
     "octoplanner3d_max_iterations": "LINGTU_NAV_OCTO_MAX_ITERATIONS",
@@ -100,27 +60,26 @@ _OCTOPLANNER_ENVIRONMENT = {
     "octoplanner3d_body_collision": "LINGTU_NAV_OCTO_BODY_COLLISION",
     "octoplanner3d_ground_support": "LINGTU_NAV_OCTO_GROUND_SUPPORT",
     "octoplanner3d_direct_support_only": "LINGTU_NAV_OCTO_DIRECT_SUPPORT_ONLY",
-    "octoplanner3d_support_depth_cells": "LINGTU_NAV_OCTO_SUPPORT_DEPTH_CELLS",
-    "octoplanner3d_support_patch_radius_cells": "LINGTU_NAV_OCTO_SUPPORT_PATCH_RADIUS_CELLS",
-    "octoplanner3d_support_patch_min_samples": "LINGTU_NAV_OCTO_SUPPORT_PATCH_MIN_SAMPLES",
     "octoplanner3d_search_resolution_m": "LINGTU_NAV_OCTO_SEARCH_RESOLUTION_M",
     "octoplanner3d_surface_closing_radius_m": "LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M",
     "octoplanner3d_support_height_m": "LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M",
     "octoplanner3d_support_height_tolerance_m": "LINGTU_NAV_OCTO_SUPPORT_HEIGHT_TOLERANCE_M",
-    "octoplanner3d_enable_preblocked_costmap": "LINGTU_NAV_OCTO_ENABLE_PREBLOCKED_COSTMAP",
-    "octoplanner3d_preblocked_costmap_radius_cells": "LINGTU_NAV_OCTO_PREBLOCKED_RADIUS_CELLS",
-    "octoplanner3d_preblocked_costmap_weight": "LINGTU_NAV_OCTO_PREBLOCKED_WEIGHT",
-    "octoplanner3d_lowest_traversable_only": "LINGTU_NAV_OCTO_LOWEST_TRAVERSABLE_ONLY",
     "octoplanner3d_floor_change_penalty": "LINGTU_NAV_OCTO_FLOOR_CHANGE_PENALTY",
     "octoplanner3d_max_step_height": "LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M",
     "octoplanner3d_max_slope": "LINGTU_NAV_OCTO_MAX_SLOPE",
-    "octoplanner3d_same_floor_preference": "LINGTU_NAV_OCTO_SAME_FLOOR_PREFERENCE",
-    "octoplanner3d_same_floor_z_tolerance": "LINGTU_NAV_OCTO_SAME_FLOOR_Z_TOLERANCE_M",
     "octoplanner3d_obstacle_clearance_radius_cells": "LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_RADIUS_CELLS",
     "octoplanner3d_obstacle_clearance_weight": "LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_WEIGHT",
     "octoplanner3d_terminal_goal_tolerance_m": "LINGTU_NAV_OCTO_TERMINAL_GOAL_TOLERANCE_M",
     "octoplanner3d_terminal_goal_xy_tolerance_m": "LINGTU_NAV_OCTO_TERMINAL_GOAL_XY_TOLERANCE_M",
     "octoplanner3d_terminal_goal_z_tolerance_m": "LINGTU_NAV_OCTO_TERMINAL_GOAL_Z_TOLERANCE_M",
+}
+_ALL_TERRAIN_GEOMETRY_ENVIRONMENT = {
+    "lower_body_half_length_m": "LINGTU_NAV_LOWER_BODY_HALF_LENGTH_M",
+    "lower_body_half_width_m": "LINGTU_NAV_LOWER_BODY_HALF_WIDTH_M",
+    "wheelbase_half_length_m": "LINGTU_NAV_WHEELBASE_HALF_LENGTH_M",
+    "track_half_width_m": "LINGTU_NAV_TRACK_HALF_WIDTH_M",
+    "max_climb_pitch_rad": "LINGTU_NAV_MAX_CLIMB_PITCH_RAD",
+    "min_tread_depth_m": "LINGTU_NAV_MIN_TREAD_DEPTH_M",
 }
 
 
@@ -168,13 +127,6 @@ def _finite_number(
 
 def _env_number(value: float) -> str:
     return format(value, ".15g")
-
-
-def _positive_integer(config: Mapping[str, Any], key: str) -> int:
-    value = config.get(key)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError(f"{key} must be a positive integer")
-    return value
 
 
 def _bool(config: Mapping[str, Any], key: str, default: bool = False) -> bool:
@@ -233,7 +185,6 @@ class NativeNavConfig:
     product: str
     parameters: Mapping[str, float]
     native_nav: Mapping[str, Any]
-    map_resolution_m: float | None = None
     tuning_environment: Mapping[str, str] = field(default_factory=dict)
 
     def limit_motion(self, max_linear_mps: float, max_angular_rps: float) -> NativeNavConfig:
@@ -261,41 +212,19 @@ class NativeNavConfig:
         parameters = self.parameters
         native_nav = self.native_nav
         recovery = native_nav["recovery"]
-        yaw_rate = parameters[
-            "path_follower_max_yaw_rate_rad_s"
-            if native_nav["control_mode"] == "autonomy"
-            else "teleop_max_yaw_rate_rad_s"
-        ]
+        octo = native_nav["octoplanner3d"]
         env = {
             **render_native_nav_environment(native_nav),
             **self.tuning_environment,
             "LINGTU_NAV_DDS_TICK_HZ": _env_number(parameters["tick_hz"]),
-            "LINGTU_NAV_CORRIDOR_LOOKAHEAD_M": _env_number(parameters["corridor_lookahead_m"]),
             "LINGTU_NAV_GOAL_REACHED_M": _env_number(parameters["goal_reached_m"]),
             "LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M": _env_number(
                 parameters["goal_height_tolerance_m"]
             ),
-            "LINGTU_NAV_DYNAMIC_MIN_CELLS": str(parameters["dynamic_min_cells"]),
-            "LINGTU_NAV_DYNAMIC_MIN_SPEED_MPS": _env_number(parameters["dynamic_min_speed_mps"]),
-            "LINGTU_NAV_DYNAMIC_CONFIRM_FRAMES": str(parameters["dynamic_confirm_frames"]),
             "LINGTU_NAV_SMOOTHER_ENABLED": _env_bool(bool(native_nav["smoothing"])),
-            "LINGTU_NAV_SMOOTHER_X_ACCEL_MPS2": _env_number(parameters["path_follower_max_accel_mps2"]),
-            "LINGTU_NAV_SMOOTHER_Y_ACCEL_MPS2": _env_number(parameters["path_follower_max_accel_mps2"]),
             "LINGTU_NAV_SMOOTHER_X_DECEL_MPS2": _env_number(parameters["braking_deceleration_mps2"]),
             "LINGTU_NAV_SMOOTHER_Y_DECEL_MPS2": _env_number(parameters["braking_deceleration_mps2"]),
-            # The smoother has independent body-axis limits. Keep both axes
-            # at the product's 1 m/s operator budget instead of its legacy
-            # lateral default of 0.5 m/s.
-            "LINGTU_NAV_SMOOTHER_X_MIN_MPS": _env_number(-parameters["teleop_max_speed_mps"]),
-            "LINGTU_NAV_SMOOTHER_X_MAX_MPS": _env_number(parameters["teleop_max_speed_mps"]),
-            "LINGTU_NAV_SMOOTHER_Y_MIN_MPS": _env_number(-parameters["teleop_max_speed_mps"]),
-            "LINGTU_NAV_SMOOTHER_Y_MAX_MPS": _env_number(parameters["teleop_max_speed_mps"]),
-            "LINGTU_NAV_SMOOTHER_YAW_MIN_RADPS": _env_number(-yaw_rate),
-            "LINGTU_NAV_SMOOTHER_YAW_MAX_RADPS": _env_number(yaw_rate),
-            "LINGTU_NAV_SMOOTHER_YAW_ACCEL_RADPS2": _env_number(parameters["path_follower_max_yaw_accel_rad_s2"]),
             "LINGTU_NAV_SMOOTHER_YAW_DECEL_RADPS2": _env_number(parameters["path_follower_max_yaw_accel_rad_s2"]),
-            "LINGTU_NAV_PATH_FOLLOWER_GOAL_TOLERANCE_M": _env_number(parameters["path_follower_goal_tolerance_m"]),
-            "LINGTU_NAV_PATH_FOLLOWER_LOOKAHEAD_M": _env_number(parameters["path_follower_lookahead_m"]),
             "LINGTU_NAV_PATH_FOLLOWER_MAX_ACCEL_MPS2": _env_number(parameters["path_follower_max_accel_mps2"]),
             "LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS": _env_number(parameters["path_follower_max_speed_mps"]),
             "LINGTU_NAV_PATH_FOLLOWER_MIN_SPEED_MPS": _env_number(parameters["path_follower_min_speed_mps"]),
@@ -312,8 +241,6 @@ class NativeNavConfig:
             "LINGTU_NAV_RECOVERY_TRANSLATION_SPEED_MPS": _env_number(recovery["translation_speed_mps"]),
             # Native endpoint ABI; the value is the active Product name.
             "LINGTU_PRODUCT": self.product,
-            "LINGTU_TELEOP_PLANNER_HORIZON_M": _env_number(parameters["teleop_planner_horizon_m"]),
-            "LINGTU_TELEOP_PLANNER_MAX_DEVIATION_DEG": _env_number(parameters["teleop_planner_max_deviation_deg"]),
             "LINGTU_TELEOP_MAX_SPEED_MPS": _env_number(parameters["teleop_max_speed_mps"]),
             "LINGTU_TELEOP_MAX_YAW_RATE": _env_number(parameters["teleop_max_yaw_rate_rad_s"]),
             "LINGTU_TELEOP_OBSTACLE_MARGIN_M": _env_number(parameters["collision_hard_margin_m"]),
@@ -323,19 +250,18 @@ class NativeNavConfig:
             "LINGTU_NAV_COLLISION_CYLINDER_OFFSET_M": _env_number(parameters["collision_cylinder_offset_m"]),
             "LINGTU_NAV_COLLISION_CLEARANCE_BELOW_M": _env_number(parameters["collision_clearance_below_m"]),
             "LINGTU_NAV_COLLISION_CLEARANCE_ABOVE_M": _env_number(parameters["collision_clearance_above_m"]),
+            "LINGTU_NAV_MAX_STEP_HEIGHT_M": _env_number(parameters["max_step_height_m"]),
             "LINGTU_NAV_SENSOR_OFFSET_X_M": _env_number(parameters["sensor_offset_x_m"]),
             "LINGTU_NAV_SENSOR_OFFSET_Y_M": _env_number(parameters["sensor_offset_y_m"]),
             "LINGTU_NAV_SENSOR_OFFSET_Z_M": _env_number(parameters["sensor_offset_z_m"]),
             "LINGTU_NAV_SENSOR_ROLL_RAD": _env_number(parameters["sensor_roll_rad"]),
             "LINGTU_NAV_SENSOR_PITCH_RAD": _env_number(parameters["sensor_pitch_rad"]),
             "LINGTU_NAV_SENSOR_YAW_RAD": _env_number(parameters["sensor_yaw_rad"]),
-            "LINGTU_NAV_WAYPOINT_REACHED_M": _env_number(parameters["waypoint_reached_m"]),
         }
-        env.update(_octoplanner_environment(self.native_nav["octoplanner3d"]))
-        # navd derives the global body (radius, offset and whole-cell
-        # clearances) from these collision values and this resolution.
-        if self.map_resolution_m is not None:
-            env["LINGTU_NAV_SCAN_VOXEL_RESOLUTION_M"] = _env_number(self.map_resolution_m)
+        for param_key, env_key in _ALL_TERRAIN_GEOMETRY_ENVIRONMENT.items():
+            if param_key in parameters:
+                env[env_key] = _env_number(parameters[param_key])
+        env.update(_octoplanner_environment(octo))
         return env
 
     def as_dict(self) -> dict[str, Any]:
@@ -400,11 +326,6 @@ def compile_native_nav_config(
             "check_obstacle",
             raw_control_mode != "teleop",
         ),
-        "use_traversability_cost": _bool(
-            native_nav_config,
-            "use_traversability_cost",
-            False,
-        ),
         "allow_teleop_takeover": _bool(
             native_nav_config,
             "allow_teleop_takeover",
@@ -418,8 +339,8 @@ def compile_native_nav_config(
         "smoothing": _bool(native_nav_config, "smoothing"),
         "recovery": _recovery_config(native_nav_config, recovery_defaults),
     }
-    if raw_control_mode == "teleop" and (native_nav["check_obstacle"] or native_nav["use_traversability_cost"]):
-        raise ValueError("native_nav teleop mode must not enable obstacle or traversability checks")
+    if raw_control_mode == "teleop" and native_nav["check_obstacle"]:
+        raise ValueError("native_nav teleop mode must not enable obstacle checks")
     if raw_control_mode == "teleop_avoid" and (
         not native_nav["check_obstacle"]
         or not native_nav["teleop_local_planner"]
@@ -427,17 +348,43 @@ def compile_native_nav_config(
         raise ValueError(
             "native_nav teleop_avoid must enable obstacle checks and teleop local planner"
         )
-    # SCAN consumes Mapd's 3D collision volume.
-    native_nav["use_traversability_cost"] = False
     vehicle_length_m = _finite_number(config, "vehicle_length_m", 1.0)
     vehicle_width_m = _finite_number(config, "vehicle_width_m", 0.6)
     vehicle_height_m = _finite_number(config, "vehicle_height_m", 0.5)
+    raw_step_height = explicit.get("max_step_height_m")
+    if raw_step_height is None:
+        raw_step_height = config.get("max_step_height_m")
+    robot_max_step_height_m: float | None = None
+    if raw_step_height is not None:
+        robot_max_step_height_m = _finite_number(
+            {"max_step_height_m": raw_step_height}, "max_step_height_m"
+        )
+        if robot_max_step_height_m <= 0.0:
+            raise ValueError("max_step_height_m must be positive")
     native_nav["octoplanner3d"] = {
         key: explicit.get(key, config.get(key, defaults[key]))
         for key in _OCTOPLANNER_ENVIRONMENT
     }
+    # Explicit global.max_step_height_m wins for 0.20 m MLS graphs; fall back to robot geometry when unset/0.
+    raw_octo_step = explicit.get(
+        "octoplanner3d_max_step_height", config.get("octoplanner3d_max_step_height")
+    )
+    if raw_octo_step is None or (
+        isinstance(raw_octo_step, (int, float))
+        and not isinstance(raw_octo_step, bool)
+        and raw_octo_step <= 0.0
+    ):
+        native_nav["octoplanner3d"]["octoplanner3d_max_step_height"] = (
+            robot_max_step_height_m
+            if robot_max_step_height_m is not None
+            else defaults["octoplanner3d_max_step_height"]
+        )
+    max_step_height_m = (
+        robot_max_step_height_m
+        if robot_max_step_height_m is not None
+        else _finite_number(native_nav["octoplanner3d"], "octoplanner3d_max_step_height")
+    )
     default_cylinder_radius_m = math.hypot(0.25 * vehicle_length_m, 0.5 * vehicle_width_m)
-    path_follower_goal_tolerance_m = _finite_number(native_nav_config, "path_follower_goal_tolerance_m")
     goal_reached_m = _finite_number(native_nav_config, "goal_reached_m")
     goal_height_tolerance_m = _finite_number(
         native_nav_config,
@@ -455,14 +402,8 @@ def compile_native_nav_config(
         )
     parameters = {
         "tick_hz": _finite_number(native_nav_config, "tick_hz"),
-        "corridor_lookahead_m": _finite_number(native_nav_config, "corridor_lookahead_m"),
-        "dynamic_min_cells": _positive_integer(native_nav_config, "dynamic_min_cells"),
-        "dynamic_min_speed_mps": _finite_number(native_nav_config, "dynamic_min_speed_mps"),
-        "dynamic_confirm_frames": _positive_integer(native_nav_config, "dynamic_confirm_frames"),
         "goal_reached_m": goal_reached_m,
         "goal_height_tolerance_m": goal_height_tolerance_m,
-        "path_follower_goal_tolerance_m": path_follower_goal_tolerance_m,
-        "path_follower_lookahead_m": _finite_number(native_nav_config, "path_follower_lookahead_m"),
         "path_follower_max_accel_mps2": _finite_number(native_nav_config, "path_follower_max_accel_mps2"),
         "braking_deceleration_mps2": _finite_number(native_nav_config, "braking_deceleration_mps2"),
         "path_follower_max_speed_mps": _finite_number(
@@ -473,9 +414,6 @@ def compile_native_nav_config(
         "path_follower_max_yaw_accel_rad_s2": _finite_number(native_nav_config, "path_follower_max_yaw_accel_rad_s2"),
         "path_follower_heading_align_enter_rad": _finite_number(native_nav_config, "path_follower_heading_align_enter_rad"),
         "path_follower_heading_align_exit_rad": _finite_number(native_nav_config, "path_follower_heading_align_exit_rad"),
-        "waypoint_reached_m": _finite_number(native_nav_config, "waypoint_reached_m"),
-        "teleop_planner_horizon_m": _finite_number(native_nav_config, "teleop_planner_horizon_m"),
-        "teleop_planner_max_deviation_deg": _finite_number(native_nav_config, "teleop_planner_max_deviation_deg"),
         "teleop_max_speed_mps": teleop_max_speed_mps,
         "teleop_max_yaw_rate_rad_s": _finite_number(native_nav_config, "teleop_max_yaw_rate_rad_s"),
         "vehicle_length_m": vehicle_length_m,
@@ -495,6 +433,7 @@ def compile_native_nav_config(
         "collision_clearance_above_m": _finite_number(
             config, "collision_clearance_above_m", 0.5 * vehicle_height_m
         ),
+        "max_step_height_m": max_step_height_m,
         "sensor_offset_x_m": _finite_number(config, "sensor_offset_x_m", 0.0, allow_negative=True),
         "sensor_offset_y_m": _finite_number(config, "sensor_offset_y_m", 0.0, allow_negative=True),
         "sensor_offset_z_m": _finite_number(config, "sensor_offset_z_m", 0.0, allow_negative=True),
@@ -502,45 +441,28 @@ def compile_native_nav_config(
         "sensor_pitch_rad": _finite_number(config, "sensor_pitch_rad", 0.0, allow_negative=True),
         "sensor_yaw_rad": _finite_number(config, "sensor_yaw_rad", 0.0, allow_negative=True),
     }
-    feedback_mode = native_nav_config["smoother_feedback_mode"]
-    if feedback_mode not in ("open", "closed"):
-        raise ValueError("native_nav.smoother_feedback_mode must be open or closed")
-    obstacle_height_min = _finite_number(native_nav_config, "local_planner_obstacle_height_min_m")
-    obstacle_height_max = _finite_number(native_nav_config, "local_planner_obstacle_height_max_m")
-    if obstacle_height_max < obstacle_height_min:
-        raise ValueError("local planner obstacle height maximum must be at least the minimum")
-    tuning_environment = {
-        "LINGTU_NAV_SMOOTHER_FEEDBACK_MODE": feedback_mode,
-        "LINGTU_NAV_LOCAL_PLANNER_OBSTACLE_HEIGHT_MIN_M": _env_number(obstacle_height_min),
-        "LINGTU_NAV_LOCAL_PLANNER_OBSTACLE_HEIGHT_MAX_M": _env_number(obstacle_height_max),
-    }
-    tuning_environment["LINGTU_NAV_SCAN_MOTION_VOXEL_SIZE_M"] = _env_number(
-        _finite_number(native_nav_config, "scan_motion_voxel_size_m")
-    )
-    tuning_fields = dict(_TUNING_ENVIRONMENT)
-    if global_planner == "far":
-        tuning_fields.update(_FAR_ENVIRONMENT)
-    for key, env_key in tuning_fields.items():
-        if key in _TUNING_BOOLEAN_FIELDS:
-            value = native_nav_config[key]
-            if not isinstance(value, bool):
-                raise ValueError(f"{key} must be a boolean")
-            tuning_environment[env_key] = _env_bool(value)
-        elif key in _TUNING_INTEGER_FIELDS:
+    for key in _ALL_TERRAIN_GEOMETRY_ENVIRONMENT:
+        raw_value = explicit.get(key)
+        if raw_value is None:
+            raw_value = config.get(key)
+        if raw_value is not None:
+            parsed = _finite_number({key: raw_value}, key)
+            if parsed <= 0.0:
+                raise ValueError(f"{key} must be positive")
+            if key == "max_climb_pitch_rad" and parsed >= math.pi / 2.0:
+                raise ValueError("max_climb_pitch_rad must be in (0, pi/2)")
+            parameters[key] = parsed
+    tuning_environment: dict[str, str] = {}
+    for key, env_key in _TUNING_ENVIRONMENT.items():
+        if key in _TUNING_INTEGER_FIELDS:
             value = native_nav_config[key]
             if type(value) is not int or value < 0:
                 raise ValueError(f"{key} must be a non-negative integer")
             tuning_environment[env_key] = str(value)
         else:
             tuning_environment[env_key] = _env_number(_finite_number(native_nav_config, key))
-    if parameters["teleop_planner_horizon_m"] < 0.5:
-        raise ValueError("teleop_planner_horizon_m must be at least 0.5")
     if parameters["tick_hz"] <= 0.0 or parameters["tick_hz"] > 100.0:
         raise ValueError("native_nav.tick_hz must be in (0, 100]")
-    if parameters["dynamic_confirm_frames"] < 2:
-        raise ValueError("dynamic_confirm_frames must be at least 2")
-    if parameters["teleop_planner_max_deviation_deg"] > 90.0:
-        raise ValueError("teleop_planner_max_deviation_deg must not exceed 90")
     if parameters["teleop_max_speed_mps"] <= 0.0:
         raise ValueError("teleop_max_speed_mps must be positive")
     if parameters["braking_deceleration_mps2"] <= 0.0:
@@ -557,8 +479,6 @@ def compile_native_nav_config(
         raise ValueError("collision_hard_margin_m must be non-negative")
     if parameters["path_follower_min_speed_mps"] > parameters["path_follower_max_speed_mps"]:
         raise ValueError("path_follower_min_speed must not exceed path_follower_max_speed")
-    if parameters["path_follower_goal_tolerance_m"] > parameters["goal_reached_m"]:
-        raise ValueError("path_follower_goal_tolerance must not exceed final_waypoint_threshold")
     if not 0.0 < parameters["path_follower_heading_align_enter_rad"] <= math.pi:
         raise ValueError(
             "path_follower_heading_align_enter_rad must be in (0, pi]"
@@ -569,11 +489,7 @@ def compile_native_nav_config(
         raise ValueError(
             "path_follower_heading_align_exit_rad must be below the enter angle"
         )
-    resolution = None
-    if native_nav["local_planner"] == "scan":
-        maps = config.get("maps")
-        resolution = occupancy_resolution(default_map_settings(settings_directory) if maps is None else maps)
-    return NativeNavConfig(product_name, parameters, native_nav, resolution, tuning_environment)
+    return NativeNavConfig(product_name, parameters, native_nav, tuning_environment)
 
 
 __all__ = [

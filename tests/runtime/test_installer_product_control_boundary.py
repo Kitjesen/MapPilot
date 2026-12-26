@@ -60,7 +60,6 @@ def _write_current_run_plan(path: Path, current_path: Path) -> None:
             "global_planner": "octoplanner3d",
             "publish_cmd_vel": False,
             "check_obstacle": False,
-            "use_traversability_cost": False,
             "allow_teleop_takeover": False,
             "teleop_local_planner": False,
         },

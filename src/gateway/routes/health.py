@@ -269,6 +269,7 @@ def _health_module_needs_detail(name: str) -> bool:
             "slamadapter",
             "slammodule",
             "navigation",
+            "perception",
         )
     )
 
@@ -358,6 +359,14 @@ async def build_health(gw: Any, details: bool = False) -> dict[str, Any]:
                     slam_status = _module_odometry_status(h)
                     if slam_status is not None:
                         _sensors["slam"] = slam_status
+                elif "perception" in name_l:
+                    _sensors["glass"] = {
+                        "depth_prior_ready": bool(h.get("glass_depth_prior_ready", False)),
+                        "mask_model_ready": bool(h.get("glass_mask_model_ready", False)),
+                        "publisher_ready": bool(h.get("glass_publisher_ready", False)),
+                        "published_count": int(h.get("glass_published_count", 0)),
+                        "failed_count": int(h.get("glass_failed_count", 0)),
+                    }
             except Exception:
                 _summary[name] = "error"
                 _fail += 1

@@ -70,8 +70,6 @@ pub struct PostureControl {
     pub preparing: Option<PostureRequest>,
     pub completed: VecDeque<PostureAck>,
     pub hold: bool,
-    pub resume_when_standing: bool,
-    pub saw_non_standing: bool,
     pub accepted_at_ns: i64,
 }
 
@@ -82,18 +80,6 @@ impl PostureControl {
 
     pub fn holds_motion(&self) -> bool {
         self.hold
-    }
-
-    pub fn observe_body(&mut self, state: &BodyState) {
-        if self.resume_when_standing
-            && state.fresh
-            && state.observed_at_ns > self.accepted_at_ns
-            && state.posture == Posture::Standing
-        {
-            self.hold = false;
-            self.resume_when_standing = false;
-            self.saw_non_standing = false;
-        }
     }
 
     pub fn observe_control(&mut self, body: &BodyState, ctrl: &ControlState) {
@@ -107,17 +93,8 @@ impl PostureControl {
             && ctrl.motors_enabled
             && !ctrl.critical_fault
             && !hw_estop;
-        if self.resume_when_standing {
-            if standing_ready {
-                self.hold = false;
-                self.resume_when_standing = false;
-                self.saw_non_standing = false;
-            }
-        } else if !standing_ready {
-            self.saw_non_standing = true;
-        } else if self.saw_non_standing {
+        if standing_ready {
             self.hold = false;
-            self.saw_non_standing = false;
         }
     }
 
@@ -129,15 +106,10 @@ impl PostureControl {
         reason: impl Into<String>,
         accepted: bool,
     ) -> PostureReply {
-        let req_action = reply.ack.request.action;
         reply.ack.accepted = accepted;
         reply.ack.reason = reason.into();
         if motion_changed {
             self.hold = true;
-            // Non-grounding commands may still leave the robot standing safely.
-            self.resume_when_standing =
-                matches!(req_action, CMD_STAND | CMD_ENABLE_MOTORS | CMD_SWITCH_PROFILE);
-            self.saw_non_standing = false;
             self.accepted_at_ns = now_ns;
         }
         if self
@@ -160,7 +132,6 @@ impl PostureControl {
         body: &mut dyn PostureBody,
         zero_producer: &str,
         fresh_zero: bool,
-        profile_busy: bool,
     ) -> PostureReply {
         for ack in &self.completed {
             if same_posture_request(&ack.request, request) {
@@ -250,9 +221,6 @@ impl PostureControl {
         if request.phase != 0 && request.phase != 1 {
             return self.finish(reply, false, 0, "invalid_posture_phase", false);
         }
-        if profile_busy && !disable && !damp_cmd {
-            return self.finish(reply, false, 0, "profile_transition_active", false);
-        }
 
         if damp_cmd {
             if !body.capabilities().damp {
@@ -271,7 +239,7 @@ impl PostureControl {
                 return self.finish(reply, true, now, "posture_action_ack_unknown", false);
             }
             if !ok_accepted {
-                return self.finish(reply, true, now, reason, false);
+                return self.finish(reply, false, now, reason, false);
             }
             return self.finish(reply, true, now, "motors_damped", true);
         }
@@ -349,7 +317,8 @@ impl PostureControl {
             if !transport_ok {
                 return self.finish(reply, true, now, "posture_action_ack_unknown", false);
             }
-            return self.finish(reply, true, now, reason, ok && accepted);
+            let accepted = ok && accepted;
+            return self.finish(reply, accepted, now, reason, accepted);
         }
 
         if disable && !request.external_session_id.is_empty() {
@@ -552,7 +521,8 @@ impl PostureControl {
             reply.result = Some(res);
             if !transport_ok {
                 let now = body.now_ns();
-                return self.finish(reply, true, now, "posture_action_ack_unknown", false);
+                // SwitchProfile timeout does not mutate physical posture; do not latch hold.
+                return self.finish(reply, false, now, "posture_action_ack_unknown", false);
             }
             if !ok_accepted {
                 let now = body.now_ns();
@@ -564,7 +534,7 @@ impl PostureControl {
             }
             let now = body.now_ns();
             if !confirmed.fresh || !confirmed.matches_profile(&request.profile_name) {
-                return self.finish(reply, true, now, "posture_action_ack_unknown", false);
+                return self.finish(reply, false, now, "posture_action_ack_unknown", false);
             }
             return self.finish(reply, true, now, "profile_switch_confirmed", true);
         }
@@ -588,7 +558,11 @@ impl PostureControl {
             if inspection.state.reason != "control_inspection_unsupported" {
                 if !inspection.ok || !inspection.transport_ok {
                     err = Some(inspection.state.reason.clone());
-                } else if !enable && !inspection.state.motors_enabled {
+                } else if !enable
+                    && body.capabilities().motor_power
+                    && !inspection.state.motors_enabled
+                {
+                    // Only bodies with explicit motor-power control require enabling before stand/sit.
                     err = Some("motors_disabled".to_string());
                 } else if inspection.state.critical_fault {
                     err = Some("critical_motor_fault".to_string());
@@ -600,8 +574,10 @@ impl PostureControl {
                     err = Some("body_transition_active".to_string());
                 } else {
                     grounded = !inspection.state.lease_valid
-                        && (inspection.state.fsm == "grounded"
-                            || (enable && !inspection.state.motors_enabled));
+                        && (matches!(
+                            inspection.state.fsm.as_str(),
+                            "grounded" | "lying" | "sitting" | "damping"
+                        ) || (enable && !inspection.state.motors_enabled));
                 }
             }
             reply.result = Some(inspection);
@@ -686,5 +662,146 @@ impl PostureControl {
         };
         // Explicit Brainstem rejection did not mutate physical posture.
         self.finish(reply, accepted, now, reason, accepted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TimeoutProfileBody {
+        fail_switch_transport: bool,
+        stale_readback: bool,
+        fail_act_transport: bool,
+    }
+
+    impl PostureBody for TimeoutProfileBody {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                stand: true,
+                sit: true,
+                recover: false,
+                damp: true,
+                motor_power: true,
+                external_control: false,
+                control_lease: false,
+            }
+        }
+        fn external_state(&self) -> ExternalState {
+            ExternalState::default()
+        }
+        fn external_selected(&self) -> bool {
+            false
+        }
+        fn inspect_control(&mut self) -> BodyResult {
+            let mut r = BodyResult {
+                ok: true,
+                transport_ok: true,
+                ..BodyResult::default()
+            };
+            r.state.connected = true;
+            r.state.motors_enabled = true;
+            r.state.fsm = "standing".to_string();
+            r.state.owner = "none".to_string();
+            r
+        }
+        fn stop(&mut self) -> BodyResult {
+            BodyResult {
+                ok: true,
+                transport_ok: true,
+                accepted: true,
+                stop_confirmed: true,
+                ..BodyResult::default()
+            }
+        }
+        fn act(&mut self, _action: BodyAction) -> BodyResult {
+            BodyResult {
+                ok: !self.fail_act_transport,
+                transport_ok: !self.fail_act_transport,
+                accepted: !self.fail_act_transport,
+                ..BodyResult::default()
+            }
+        }
+        fn motor_power(&mut self, _enabled: bool) -> BodyResult {
+            BodyResult::default()
+        }
+        fn read_profile(&mut self) -> ProfileState {
+            ProfileState {
+                supported: true,
+                fresh: !self.stale_readback,
+                current: "ordinary".to_string(),
+                available: vec!["ordinary".to_string(), "stairs".to_string()],
+                ..ProfileState::default()
+            }
+        }
+        fn switch_profile(&mut self, _profile: &str) -> BodyResult {
+            BodyResult {
+                ok: !self.fail_switch_transport,
+                transport_ok: !self.fail_switch_transport,
+                accepted: !self.fail_switch_transport,
+                ..BodyResult::default()
+            }
+        }
+        fn enter_external(&mut self, _session: &str) -> BodyResult {
+            BodyResult::default()
+        }
+        fn enable_external(&mut self) -> BodyResult {
+            BodyResult::default()
+        }
+        fn exit_external(&mut self) -> BodyResult {
+            BodyResult::default()
+        }
+        fn now_ns(&self) -> i64 {
+            1_000_000_000
+        }
+    }
+
+    // SwitchProfile transport/readback timeouts must not latch motion hold,
+    // while actual posture-mutating Damp timeouts still latch hold.
+    #[test]
+    fn profile_timeout_no_hold() {
+        let mut ctrl = PostureControl::new();
+        let mut body = TimeoutProfileBody {
+            fail_switch_transport: true,
+            stale_readback: false,
+            fail_act_transport: false,
+        };
+        let req = PostureRequest {
+            producer_boot_id: "nav".to_string(),
+            client_id: "sdk".to_string(),
+            request_id: "prof-to-1".to_string(),
+            action: CMD_SWITCH_PROFILE,
+            phase: 0,
+            profile_name: "stairs".to_string(),
+            external_session_id: String::new(),
+        };
+        let r1 = ctrl.request(&req, &mut body, "", false);
+        assert!(!r1.ack.accepted);
+        assert_eq!(r1.ack.reason, "posture_action_ack_unknown");
+        assert!(!ctrl.holds_motion());
+
+        body.fail_switch_transport = false;
+        body.stale_readback = false;
+        let req2 = PostureRequest {
+            request_id: "prof-to-2".to_string(),
+            ..req.clone()
+        };
+        // read_profile returns "ordinary" (mismatch after switch) -> must not latch hold.
+        let r2 = ctrl.request(&req2, &mut body, "", false);
+        assert!(!r2.ack.accepted);
+        assert_eq!(r2.ack.reason, "posture_action_ack_unknown");
+        assert!(!ctrl.holds_motion());
+
+        // Posture-mutating Damp timeout still latches hold.
+        body.fail_act_transport = true;
+        let damp = PostureRequest {
+            request_id: "damp-to-1".to_string(),
+            action: CMD_DAMP,
+            profile_name: String::new(),
+            ..req
+        };
+        let r3 = ctrl.request(&damp, &mut body, "", false);
+        assert!(!r3.ack.accepted);
+        assert!(ctrl.holds_motion());
     }
 }

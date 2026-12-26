@@ -3,9 +3,9 @@
 //! Physical velocity safety core, frame validation, clamping, and watchdog expiry.
 
 use crate::common::{MotionError, Velocity};
-use crate::freshness::{
-    CommandFreshnessDecision, CommandFreshnessGate, CommandFreshnessInput,
-};
+
+/// Coarse upper bound on producer-stamped sample age before dropping stale packets.
+pub const STALE_SAMPLE_MAX_AGE_NS: u64 = 2_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limits {
@@ -19,7 +19,7 @@ impl Default for Limits {
         Self {
             max_linear_mps: 1.0,
             max_angular_rps: 1.0,
-            command_timeout_ns: 200_000_000,
+            command_timeout_ns: 450_000_000,
         }
     }
 }
@@ -78,12 +78,6 @@ impl Default for Action {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FreshCommandResult {
-    pub freshness: CommandFreshnessDecision,
-    pub action: Option<Action>,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
     pub received: u64,
@@ -115,23 +109,11 @@ pub fn validate_limits(limits: &Limits) -> Result<(), MotionError> {
     Ok(())
 }
 
-/// Transfers elapsed command age into the local steady clock without comparing epochs.
-pub fn transfer_command_time(
-    received_at_ns: i64,
-    receive_boottime_ns: i64,
-    source_boottime_ns: i64,
-) -> i64 {
-    let elapsed = (receive_boottime_ns as i128) - (source_boottime_ns as i128);
-    let transferred = (received_at_ns as i128) - elapsed;
-    transferred.clamp(i64::MIN as i128, i64::MAX as i128) as i64
-}
-
 fn clamp_magnitude(value: f64, maximum: f64) -> f64 {
     value.clamp(-maximum, maximum)
 }
 
-/// Mutable core state separate from the freshness gate so C++ value wrappers can
-/// project their fields directly into Rust.
+/// Mutable core velocity state and monotonic deadman watchdog.
 #[derive(Clone, Copy, Debug)]
 pub struct CoreState {
     pub limits: Limits,
@@ -238,22 +220,12 @@ impl CoreState {
 #[derive(Clone, Debug)]
 pub struct MotionCore {
     state: CoreState,
-    freshness_gate: CommandFreshnessGate,
 }
 
 impl MotionCore {
-    pub fn new(limits: Limits, expected_host_boot_id: impl Into<String>) -> Result<Self, MotionError> {
-        let freshness_gate =
-            CommandFreshnessGate::new(limits.command_timeout_ns, expected_host_boot_id, false)?;
+    pub fn new(limits: Limits) -> Result<Self, MotionError> {
         let state = CoreState::new(limits)?;
-        Ok(Self {
-            state,
-            freshness_gate,
-        })
-    }
-
-    pub fn with_legacy_boot(limits: Limits) -> Result<Self, MotionError> {
-        Self::new(limits, "legacy-host-boot")
+        Ok(Self { state })
     }
 
     pub fn accept(
@@ -266,37 +238,6 @@ impl MotionCore {
     ) -> Option<Action> {
         self.state.counters.received += 1;
         self.state.accept_payload(frame, vx, vy, wz, now_ns)
-    }
-
-    pub fn accept_fresh(
-        &mut self,
-        freshness: &CommandFreshnessInput<'_>,
-        frame: &str,
-        vx: f64,
-        vy: f64,
-        wz: f64,
-        received_at_ns: i64,
-    ) -> FreshCommandResult {
-        self.state.counters.received += 1;
-        let decision = self.freshness_gate.evaluate(freshness);
-        if !decision.accepted {
-            return FreshCommandResult {
-                freshness: decision,
-                action: None,
-            };
-        }
-        let command_time_ns = transfer_command_time(
-            received_at_ns,
-            freshness.receive_boottime_ns,
-            freshness.source_boottime_ns,
-        );
-        let action = self
-            .state
-            .accept_payload(frame, vx, vy, wz, command_time_ns);
-        FreshCommandResult {
-            freshness: decision,
-            action,
-        }
     }
 
     pub fn poll(&mut self, now_ns: i64) -> Option<Action> {

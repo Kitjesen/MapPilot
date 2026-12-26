@@ -50,6 +50,14 @@ class GeometryConfig:
     support_height_tolerance: float = 0.0
     sensor_offset_x: float = 0.3
     sensor_offset_y: float = 0.0
+    # Optional 3D all-terrain body profile and climbing limits; None defers to navd defaults.
+    lower_body_half_length: float | None = None
+    lower_body_half_width: float | None = None
+    wheelbase_half_length: float | None = None
+    track_half_width: float | None = None
+    max_step_height: float | None = None
+    max_climb_pitch_rad: float | None = None
+    min_tread_depth: float | None = None
 
 
 @dataclass
@@ -80,12 +88,7 @@ class DriverConfig:
 class SafetyConfig:
     """Safety thresholds and timeouts."""
 
-    obstacle_height_thre: float = 0.2
-    ground_height_thre: float = 0.1
-    stop_distance: float = 0.8
-    slow_distance: float = 2.0
-    deadman_timeout_ms: float = 300.0
-    cmd_vel_timeout_ms: float = 200.0
+    cmd_vel_timeout_ms: float = 450.0
     tilt_limit_deg: float = 30.0
 
 
@@ -517,13 +520,33 @@ def validate_config(cfg: RobotConfig) -> list[str]:
             errors.append(f"geometry.{name} must be finite and non-negative")
     if cfg.geometry.support_height_tolerance > cfg.geometry.support_height:
         errors.append("geometry.support_height_tolerance must not exceed support_height")
-
-    # Safety distances must be positive and ordered
-    if cfg.safety.stop_distance <= 0:
-        errors.append(f"safety.stop_distance must be > 0, got {cfg.safety.stop_distance}")
-    if cfg.safety.slow_distance <= cfg.safety.stop_distance:
+    for name in (
+        "lower_body_half_length",
+        "lower_body_half_width",
+        "wheelbase_half_length",
+        "track_half_width",
+        "max_step_height",
+        "max_climb_pitch_rad",
+        "min_tread_depth",
+    ):
+        value = getattr(cfg.geometry, name)
+        if value is not None and (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value <= 0
+        ):
+            errors.append(f"geometry.{name} must be finite and > 0, got {value}")
+    if (
+        cfg.geometry.max_climb_pitch_rad is not None
+        and not isinstance(cfg.geometry.max_climb_pitch_rad, bool)
+        and isinstance(cfg.geometry.max_climb_pitch_rad, (int, float))
+        and math.isfinite(cfg.geometry.max_climb_pitch_rad)
+        and cfg.geometry.max_climb_pitch_rad >= math.pi / 2.0
+    ):
         errors.append(
-            f"safety.slow_distance ({cfg.safety.slow_distance}) must be > stop_distance ({cfg.safety.stop_distance})"
+            "geometry.max_climb_pitch_rad must be in radians (< pi/2), got "
+            f"{cfg.geometry.max_climb_pitch_rad}"
         )
 
     # The native loop must be able to execute its 100 ms control-lease refresh.

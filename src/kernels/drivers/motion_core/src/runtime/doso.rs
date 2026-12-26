@@ -23,7 +23,7 @@ use crate::common::{
 use crate::config::{is_loopback_host, DriverConfig};
 use crate::runtime::body::{steady_now_ns, Body, ExternalFrame};
 use crate::runtime::proto::{
-    control_owner_name, reject_reason_name, AcquireControlRequest, BodyHeightStatus,
+    control_owner_name, reject_reason_name, AcquireControlRequest, BodyHeightStatus, ControlLease,
     ControlLeaseRequest, ControlStatus, ExternalControlClient, ExternalEnterRequest,
     ExternalFrameMsg, ExternalJointCmd, ExternalSession, ExternalStatus, MotorStatusResponse,
     ProfileInfo, ProfileRequest, Quaternion as ProtoQuaternion, RobotControlClient, Vector3,
@@ -42,33 +42,6 @@ const DOSO_IMU_MAX_AGE: Duration = Duration::from_millis(500);
 const IMU_RECONNECT_DELAY: Duration = Duration::from_millis(200);
 const DOSO_TRANSIENT_TIMEOUT_LIMIT: u32 = 3;
 
-fn quat_to_roll_pitch_deg(q: &ProtoQuaternion) -> Option<(f64, f64)> {
-    if !q.w.is_finite() || !q.x.is_finite() || !q.y.is_finite() || !q.z.is_finite() {
-        return None;
-    }
-    let norm_sq = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z;
-    if !norm_sq.is_finite() || norm_sq <= 1e-12 {
-        return None;
-    }
-    let inv_norm = norm_sq.sqrt().recip();
-    // Brainstem cms.proto reports world -> body rotation; conjugate to body -> world
-    // before extracting intrinsic ZYX body-frame roll and pitch.
-    let w = q.w * inv_norm;
-    let x = -q.x * inv_norm;
-    let y = -q.y * inv_norm;
-    let z = -q.z * inv_norm;
-
-    let roll_rad = (2.0 * (w * x + y * z)).atan2(1.0 - 2.0 * (x * x + y * y));
-    let pitch_rad = (2.0 * (w * y - z * x)).clamp(-1.0, 1.0).asin();
-    let roll_deg = roll_rad.to_degrees();
-    let pitch_deg = pitch_rad.to_degrees();
-    if roll_deg.is_finite() && pitch_deg.is_finite() {
-        Some((roll_deg, pitch_deg))
-    } else {
-        None
-    }
-}
-
 const TELEMETRY_POLL_TICK: Duration = Duration::from_millis(250);
 const MOTOR_STATUS_POLL_PERIOD: Duration = Duration::from_millis(2000);
 const VOLTAGE_POLL_PERIOD: Duration = Duration::from_millis(3000);
@@ -81,28 +54,30 @@ const TELEMETRY_STALE_TIMEOUT: Duration = Duration::from_secs(5);
 const IMU_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 const FATAL_MOTOR_ERROR_MASK: u32 = 0x08 | 0x20 | 0x80;
-const MOTOR_TEMP_OVERTEMP_C: f64 = 78.0;
-const MOTOR_TEMP_CRITICAL_C: f64 = 85.0;
 const BATTERY_14S_EMPTY_V: f64 = 43.0;
 const BATTERY_14S_FULL_V: f64 = 58.8;
 
 /// Convert a Hamilton quaternion `(w, x, y, z)` into `(roll_deg, pitch_deg)`.
-#[cfg(test)]
 pub(crate) fn quaternion_to_roll_pitch_deg(w: f64, x: f64, y: f64, z: f64) -> Option<(f64, f64)> {
     if !(w.is_finite() && x.is_finite() && y.is_finite() && z.is_finite()) {
         return None;
     }
-    let norm = (w * w + x * x + y * y + z * z).sqrt();
-    if norm < 1e-6 {
+    let norm_sq = w * w + x * x + y * y + z * z;
+    if !norm_sq.is_finite() || norm_sq <= 1e-12 {
         return None;
     }
-    let (w, x, y, z) = (w / norm, x / norm, y / norm, z / norm);
-    let sinr_cosp = 2.0 * (w * x + y * z);
-    let cosr_cosp = 1.0 - 2.0 * (x * x + y * y);
-    let roll_deg = sinr_cosp.atan2(cosr_cosp).to_degrees();
-    let sinp = (2.0 * (w * y - z * x)).clamp(-1.0, 1.0);
-    let pitch_deg = sinp.asin().to_degrees();
-    Some((roll_deg, pitch_deg))
+    let inv = norm_sq.sqrt().recip();
+    let (w, x, y, z) = (w * inv, x * inv, y * inv, z * inv);
+    let roll_deg = (2.0 * (w * x + y * z))
+        .atan2(1.0 - 2.0 * (x * x + y * y))
+        .to_degrees();
+    let pitch_deg = (2.0 * (w * y - z * x)).clamp(-1.0, 1.0).asin().to_degrees();
+    (roll_deg.is_finite() && pitch_deg.is_finite()).then_some((roll_deg, pitch_deg))
+}
+
+fn quat_to_roll_pitch_deg(q: &ProtoQuaternion) -> Option<(f64, f64)> {
+    // Brainstem cms.proto reports world -> body rotation; conjugate to body -> world.
+    quaternion_to_roll_pitch_deg(q.w, -q.x, -q.y, -q.z)
 }
 
 /// Estimate 14S battery state-of-charge (%) from bus voltage.
@@ -121,20 +96,32 @@ fn extract_min_valid_voltage(values: &[f64]) -> Option<f64> {
         .iter()
         .copied()
         .filter(|v| v.is_finite() && *v > 5.0 && *v < 120.0)
-        .fold(None, |acc: Option<f64>, v| {
-            Some(acc.map_or(v, |cur| cur.min(v)))
-        })
+        .reduce(f64::min)
 }
 
 fn profile_indicates_body_height(info: &ProfileInfo) -> bool {
-    if info.active_mode_id.eq_ignore_ascii_case("height") {
-        return true;
+    info.active_mode_id.eq_ignore_ascii_case("height")
+        || info.mode_capabilities.iter().any(|cap| {
+            cap.kind == ROBOT_MODE_KIND_BODY_HEIGHT_PROFILE
+                && ((!info.active_mode_id.is_empty() && cap.id == info.active_mode_id)
+                    || (!info.current.is_empty() && cap.profile_id == info.current))
+        })
+}
+
+fn poll_backoff(status: &Status) -> Duration {
+    if status.code() == Code::Unimplemented {
+        UNIMPLEMENTED_BACKOFF
+    } else {
+        ERROR_BACKOFF
     }
-    info.mode_capabilities.iter().any(|cap| {
-        cap.kind == ROBOT_MODE_KIND_BODY_HEIGHT_PROFILE
-            && ((!info.active_mode_id.is_empty() && cap.id == info.active_mode_id)
-                || (!info.current.is_empty() && cap.profile_id == info.current))
-    })
+}
+
+fn status_error_msg(rpc: &str, status: &Status) -> String {
+    if status.message().is_empty() {
+        format!("{rpc}: {:?}", status.code())
+    } else {
+        format!("{rpc}: {}", status.message())
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -147,7 +134,6 @@ struct DosoTelemetrySnapshot {
     voltage_updated_at: Option<Instant>,
     max_motor_temp_c: Option<f64>,
     motor_voltage_fallback_v: Option<f64>,
-    motor_critical_fault: bool,
     motor_fault_recoverable: Option<bool>,
     motor_updated_at: Option<Instant>,
     body_height_m: Option<f64>,
@@ -161,7 +147,6 @@ impl DosoTelemetrySnapshot {
     fn apply_motor_status(&mut self, resp: &MotorStatusResponse, now: Instant) {
         let mut max_temp: Option<f64> = None;
         let mut min_vbus: Option<f64> = None;
-        let mut any_error = false;
         let mut any_fatal = false;
         for m in &resp.motors {
             if !m.online {
@@ -173,27 +158,15 @@ impl DosoTelemetrySnapshot {
             if m.voltage.is_finite() && m.voltage > 5.0 && m.voltage < 120.0 {
                 min_vbus = Some(min_vbus.map_or(m.voltage, |cur| cur.min(m.voltage)));
             }
-            if m.status_code != 0 && (m.status_code & FATAL_MOTOR_ERROR_MASK) != 0 {
-                any_error = true;
+            if (m.status_code & FATAL_MOTOR_ERROR_MASK) != 0
+                || m.errors.iter().any(|&err| (err & FATAL_MOTOR_ERROR_MASK) != 0)
+            {
                 any_fatal = true;
             }
-            for &err in &m.errors {
-                if err != 0 {
-                    any_error = true;
-                    if (err & FATAL_MOTOR_ERROR_MASK) != 0 {
-                        any_fatal = true;
-                    }
-                }
-            }
         }
-        let critical_overtemp = max_temp.is_some_and(|t| t >= MOTOR_TEMP_CRITICAL_C);
         self.max_motor_temp_c = max_temp;
         self.motor_voltage_fallback_v = min_vbus;
-        self.motor_critical_fault = any_fatal || critical_overtemp;
-        self.motor_fault_recoverable = Some(!(any_fatal || critical_overtemp));
-        if any_error && !any_fatal && !critical_overtemp {
-            self.motor_fault_recoverable = Some(true);
-        }
+        self.motor_fault_recoverable = Some(!any_fatal);
         self.motor_updated_at = Some(now);
     }
 
@@ -206,14 +179,10 @@ impl DosoTelemetrySnapshot {
     }
 
     fn apply_body_height(&mut self, resp: &BodyHeightStatus, now: Instant) {
-        self.body_height_m = if resp.supported
+        self.body_height_m = (resp.supported
             && resp.current_height_m.is_finite()
-            && resp.current_height_m > 0.0
-        {
-            Some(resp.current_height_m)
-        } else {
-            None
-        };
+            && resp.current_height_m > 0.0)
+            .then_some(resp.current_height_m);
         self.height_updated_at = Some(now);
     }
 
@@ -225,6 +194,21 @@ impl DosoTelemetrySnapshot {
         self.profile_updated_at = Some(now);
     }
 
+    fn set_imu(&mut self, attitude: Option<(f64, f64)>) {
+        match attitude {
+            Some((roll_deg, pitch_deg)) => {
+                self.roll_deg = Some(roll_deg);
+                self.pitch_deg = Some(pitch_deg);
+                self.imu_updated_at = Some(Instant::now());
+            }
+            None => {
+                self.roll_deg = None;
+                self.pitch_deg = None;
+                self.imu_updated_at = None;
+            }
+        }
+    }
+
     fn fresh(at: Option<Instant>, now: Instant) -> bool {
         at.is_some_and(|t| now.saturating_duration_since(t) <= TELEMETRY_STALE_TIMEOUT)
     }
@@ -233,12 +217,11 @@ impl DosoTelemetrySnapshot {
         at.is_some_and(|t| now.saturating_duration_since(t) <= DOSO_IMU_MAX_AGE)
     }
 
-    fn effective_telemetry(&self, now: Instant, _fsm: &str) -> (HardwareTelemetry, Option<f64>, bool, bool, String) {
+    fn effective_body_telemetry(&self, now: Instant) -> (HardwareTelemetry, Option<f64>) {
         let imu_ok = Self::fresh_imu(self.imu_updated_at, now);
         let motor_ok = Self::fresh(self.motor_updated_at, now);
         let voltage_ok = Self::fresh(self.voltage_updated_at, now);
         let height_ok = Self::fresh(self.height_updated_at, now);
-        let profile_ok = Self::fresh(self.profile_updated_at, now);
 
         let battery_voltage_v = if voltage_ok {
             self.battery_voltage_v
@@ -253,29 +236,17 @@ impl DosoTelemetrySnapshot {
             battery_voltage_v.and_then(estimate_battery_soc_pct)
         };
         let telemetry = HardwareTelemetry {
-            roll_deg: if imu_ok { self.roll_deg } else { None },
-            pitch_deg: if imu_ok { self.pitch_deg } else { None },
+            roll_deg: imu_ok.then_some(self.roll_deg).flatten(),
+            pitch_deg: imu_ok.then_some(self.pitch_deg).flatten(),
             battery_soc_pct,
             battery_voltage_v,
             battery_current_a: None,
-            max_motor_temp_c: if motor_ok { self.max_motor_temp_c } else { None },
+            max_motor_temp_c: motor_ok.then_some(self.max_motor_temp_c).flatten(),
             // DOSO Brainstem has no dedicated hardware E-STOP pin; damping is reported via `fsm`.
             hw_estop_active: Some(false),
-            fault_recoverable: if motor_ok {
-                self.motor_fault_recoverable
-            } else {
-                None
-            },
+            fault_recoverable: motor_ok.then_some(self.motor_fault_recoverable).flatten(),
         };
-        let height_m = if height_ok { self.body_height_m } else { None };
-        let height_active = profile_ok && self.profile_height_active;
-        let motor_crit = motor_ok && self.motor_critical_fault;
-        let active_profile = if profile_ok {
-            self.active_profile.clone()
-        } else {
-            String::new()
-        };
-        (telemetry, height_m, height_active, motor_crit, active_profile)
+        (telemetry, height_ok.then_some(self.body_height_m).flatten())
     }
 }
 
@@ -289,102 +260,34 @@ fn spawn_telemetry_poller(
     let effective_timeout = rpc_timeout.max(Duration::from_millis(250));
     rt.spawn(async move {
         let mut client = RobotControlClient::new(channel, effective_timeout);
-        let mut next_motor = Instant::now();
-        let mut next_voltage = Instant::now();
-        let mut next_height = Instant::now();
-        let mut next_profile = Instant::now();
+        let now = Instant::now();
+        let (mut next_motor, mut next_voltage, mut next_height, mut next_profile) = (now, now, now, now);
+
+        macro_rules! poll_step {
+            ($next:expr, $period:expr, $call:expr, $apply:ident) => {
+                if !stop.load(Ordering::Relaxed) && Instant::now() >= $next {
+                    $next = match $call.await {
+                        Ok(resp) => {
+                            let ts = Instant::now();
+                            if let Ok(mut guard) = shared.lock() {
+                                guard.$apply(&resp, ts);
+                            }
+                            ts + $period
+                        }
+                        Err(st) => Instant::now() + poll_backoff(&st),
+                    };
+                }
+            };
+        }
 
         while !stop.load(Ordering::Relaxed) {
-            let now = Instant::now();
-
-            if now >= next_motor {
-                match client.get_motor_status().await {
-                    Ok(resp) => {
-                        if let Ok(mut guard) = shared.lock() {
-                            guard.apply_motor_status(&resp, Instant::now());
-                        }
-                        next_motor = Instant::now() + MOTOR_STATUS_POLL_PERIOD;
-                    }
-                    Err(st) => {
-                        let backoff = if st.code() == Code::Unimplemented {
-                            UNIMPLEMENTED_BACKOFF
-                        } else {
-                            ERROR_BACKOFF
-                        };
-                        next_motor = Instant::now() + backoff;
-                    }
-                }
-            }
-
+            poll_step!(next_motor, MOTOR_STATUS_POLL_PERIOD, client.get_motor_status(), apply_motor_status);
+            poll_step!(next_voltage, VOLTAGE_POLL_PERIOD, client.get_voltage(), apply_voltage);
+            poll_step!(next_height, BODY_HEIGHT_POLL_PERIOD, client.get_body_height_status(), apply_body_height);
+            poll_step!(next_profile, PROFILE_POLL_PERIOD, client.get_profile(), apply_profile);
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-
-            if Instant::now() >= next_voltage {
-                match client.get_voltage().await {
-                    Ok(resp) => {
-                        if let Ok(mut guard) = shared.lock() {
-                            guard.apply_voltage(&resp, Instant::now());
-                        }
-                        next_voltage = Instant::now() + VOLTAGE_POLL_PERIOD;
-                    }
-                    Err(st) => {
-                        let backoff = if st.code() == Code::Unimplemented {
-                            UNIMPLEMENTED_BACKOFF
-                        } else {
-                            ERROR_BACKOFF
-                        };
-                        next_voltage = Instant::now() + backoff;
-                    }
-                }
-            }
-
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-
-            if Instant::now() >= next_height {
-                match client.get_body_height_status().await {
-                    Ok(resp) => {
-                        if let Ok(mut guard) = shared.lock() {
-                            guard.apply_body_height(&resp, Instant::now());
-                        }
-                        next_height = Instant::now() + BODY_HEIGHT_POLL_PERIOD;
-                    }
-                    Err(st) => {
-                        let backoff = if st.code() == Code::Unimplemented {
-                            UNIMPLEMENTED_BACKOFF
-                        } else {
-                            ERROR_BACKOFF
-                        };
-                        next_height = Instant::now() + backoff;
-                    }
-                }
-            }
-
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-
-            if Instant::now() >= next_profile {
-                match client.get_profile().await {
-                    Ok(info) => {
-                        if let Ok(mut guard) = shared.lock() {
-                            guard.apply_profile(&info, Instant::now());
-                        }
-                        next_profile = Instant::now() + PROFILE_POLL_PERIOD;
-                    }
-                    Err(st) => {
-                        let backoff = if st.code() == Code::Unimplemented {
-                            UNIMPLEMENTED_BACKOFF
-                        } else {
-                            ERROR_BACKOFF
-                        };
-                        next_profile = Instant::now() + backoff;
-                    }
-                }
-            }
-
             tokio::time::sleep(TELEMETRY_POLL_TICK).await;
         }
     })
@@ -401,16 +304,10 @@ fn spawn_imu_listener(
     rt.spawn(async move {
         let mut client = RobotControlClient::new(stream_channel, effective_open_timeout);
         while !stop.load(Ordering::Relaxed) {
-            let open_res = tokio::time::timeout(effective_open_timeout, client.listen_imu()).await;
-            let mut stream = match open_res {
+            let mut stream = match tokio::time::timeout(effective_open_timeout, client.listen_imu()).await {
                 Ok(Ok(resp)) => resp.into_inner(),
                 Ok(Err(st)) => {
-                    let backoff = if st.code() == Code::Unimplemented {
-                        UNIMPLEMENTED_BACKOFF
-                    } else {
-                        ERROR_BACKOFF
-                    };
-                    tokio::time::sleep(backoff).await;
+                    tokio::time::sleep(poll_backoff(&st)).await;
                     continue;
                 }
                 Err(_) => {
@@ -424,25 +321,12 @@ fn spawn_imu_listener(
                     Ok(Ok(Some(imu))) => {
                         let attitude = imu.quaternion.as_ref().and_then(quat_to_roll_pitch_deg);
                         if let Ok(mut guard) = shared.lock() {
-                            match attitude {
-                                Some((roll_deg, pitch_deg)) => {
-                                    guard.roll_deg = Some(roll_deg);
-                                    guard.pitch_deg = Some(pitch_deg);
-                                    guard.imu_updated_at = Some(Instant::now());
-                                }
-                                None => {
-                                    guard.roll_deg = None;
-                                    guard.pitch_deg = None;
-                                    guard.imu_updated_at = None;
-                                }
-                            }
+                            guard.set_imu(attitude);
                         }
                     }
-                    Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+                    _ => {
                         if let Ok(mut guard) = shared.lock() {
-                            guard.roll_deg = None;
-                            guard.pitch_deg = None;
-                            guard.imu_updated_at = None;
+                            guard.set_imu(None);
                         }
                         break;
                     }
@@ -578,14 +462,10 @@ impl ExternalBridge {
         }
     }
 
-    fn update_status(&self, next: ExternalState) {
-        if let Ok(mut guard) = self.status.lock() {
-            *guard = next;
-        }
-    }
-
     fn sync_status(&mut self, ext: &ExternalStatus) {
-        self.update_status(external_from_proto(ext));
+        if let Ok(mut guard) = self.status.lock() {
+            *guard = external_from_proto(ext);
+        }
         if !ext.selected && ext.motor_disable_confirmed {
             self.session_id.clear();
             self.session_token.clear();
@@ -600,10 +480,7 @@ impl ExternalBridge {
     }
 
     fn snapshot(&self) -> ExternalState {
-        self.status
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.status.lock().map(|g| g.clone()).unwrap_or_default()
     }
 }
 
@@ -647,44 +524,26 @@ impl DosoBody {
             ));
         }
         if !cfg.brainstem_tls.enabled() && !is_loopback_host(&cfg.host) {
-            return Err(MotionError::runtime(
-                "remote Brainstem requires mTLS credentials",
-            ));
+            return Err(MotionError::runtime("remote Brainstem requires mTLS credentials"));
         }
 
         let target = format_target(&cfg.host, cfg.port);
-        let scheme = if cfg.brainstem_tls.enabled() {
-            "https"
-        } else {
-            "http"
-        };
-        let uri = format!("{scheme}://{target}");
+        let scheme = if cfg.brainstem_tls.enabled() { "https" } else { "http" };
         let timeout = Duration::from_millis(cfg.rpc_timeout_ms.max(1) as u64);
 
-        let mut base_endpoint = Endpoint::from_shared(uri)
+        let mut base_endpoint = Endpoint::from_shared(format!("{scheme}://{target}"))
             .map_err(|e| MotionError::runtime(format!("invalid Brainstem URI: {e}")))?
             .connect_timeout(timeout)
             .tcp_nodelay(true);
 
         if cfg.brainstem_tls.enabled() {
-            let ca = fs::read(&cfg.brainstem_tls.ca_file).map_err(|e| {
-                MotionError::io(format!(
-                    "failed to read Brainstem CA file {}: {e}",
-                    cfg.brainstem_tls.ca_file
-                ))
-            })?;
-            let cert = fs::read(&cfg.brainstem_tls.certificate_file).map_err(|e| {
-                MotionError::io(format!(
-                    "failed to read Brainstem cert file {}: {e}",
-                    cfg.brainstem_tls.certificate_file
-                ))
-            })?;
-            let key = fs::read(&cfg.brainstem_tls.private_key_file).map_err(|e| {
-                MotionError::io(format!(
-                    "failed to read Brainstem key file {}: {e}",
-                    cfg.brainstem_tls.private_key_file
-                ))
-            })?;
+            let read_pem = |label: &str, path: &str| {
+                fs::read(path)
+                    .map_err(|e| MotionError::io(format!("failed to read Brainstem {label} file {path}: {e}")))
+            };
+            let ca = read_pem("CA", &cfg.brainstem_tls.ca_file)?;
+            let cert = read_pem("cert", &cfg.brainstem_tls.certificate_file)?;
+            let key = read_pem("key", &cfg.brainstem_tls.private_key_file)?;
             let domain = if cfg.brainstem_tls.server_name.is_empty() {
                 cfg.host.clone()
             } else {
@@ -700,7 +559,6 @@ impl DosoBody {
         }
 
         let endpoint = base_endpoint.clone().timeout(timeout);
-
         let rt = RtBuilder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -712,28 +570,16 @@ impl DosoBody {
         // with 50 Hz WalkChecked control RPCs.
         let (channel, telemetry_channel, stream_channel) = {
             let _guard = rt.enter();
-            (
-                endpoint.connect_lazy(),
-                endpoint.connect_lazy(),
-                base_endpoint.connect_lazy(),
-            )
+            (endpoint.connect_lazy(), endpoint.connect_lazy(), base_endpoint.connect_lazy())
         };
 
         let telemetry = Arc::new(Mutex::new(DosoTelemetrySnapshot::default()));
         let telemetry_stop = Arc::new(AtomicBool::new(false));
         let poller = spawn_telemetry_poller(
-            &rt,
-            telemetry_channel,
-            timeout,
-            Arc::clone(&telemetry),
-            Arc::clone(&telemetry_stop),
+            &rt, telemetry_channel, timeout, Arc::clone(&telemetry), Arc::clone(&telemetry_stop),
         );
         let imu_listener = spawn_imu_listener(
-            &rt,
-            stream_channel,
-            timeout,
-            Arc::clone(&telemetry),
-            Arc::clone(&telemetry_stop),
+            &rt, stream_channel, timeout, Arc::clone(&telemetry), Arc::clone(&telemetry_stop),
         );
 
         Ok(Self {
@@ -754,25 +600,30 @@ impl DosoBody {
         })
     }
 
-    fn merge_cached_telemetry(&self, body: &mut BodyState, control: &mut ControlState) {
-        let now = Instant::now();
-        let Ok(guard) = self.telemetry.lock() else {
-            return;
-        };
-        let (hw_tel, height_m, height_active, _motor_crit, active_profile) =
-            guard.effective_telemetry(now, &control.fsm);
+    fn apply_body_telemetry(&self, body: &mut BodyState, now: Instant) -> Option<(HardwareTelemetry, Option<f64>, bool, String)> {
+        let guard = self.telemetry.lock().ok()?;
+        let (hw_tel, height_m) = guard.effective_body_telemetry(now);
         body.telemetry = hw_tel;
+        body.height_available = height_m.is_some();
         if let Some(h) = height_m {
             body.height_m = h;
-            body.height_available = true;
-        } else {
-            body.height_available = false;
         }
-        control.telemetry = hw_tel;
-        control.body_height_m = height_m;
-        control.body_height_active = height_active;
-        if !active_profile.is_empty() {
-            control.active_profile = active_profile;
+        let profile_ok = DosoTelemetrySnapshot::fresh(guard.profile_updated_at, now);
+        let height_active = profile_ok && guard.profile_height_active;
+        let active_profile = if profile_ok { guard.active_profile.clone() } else { String::new() };
+        Some((hw_tel, height_m, height_active, active_profile))
+    }
+
+    fn merge_cached_telemetry(&self, body: &mut BodyState, control: &mut ControlState) {
+        if let Some((hw_tel, height_m, height_active, active_profile)) =
+            self.apply_body_telemetry(body, Instant::now())
+        {
+            control.telemetry = hw_tel;
+            control.body_height_m = height_m;
+            control.body_height_active = height_active;
+            if !active_profile.is_empty() {
+                control.active_profile = active_profile;
+            }
         }
         // Trust Brainstem's authoritative ControlStatus.critical_motor_fault rather than
         // synthesizing control.critical_fault from polled MotorState bitmasks.
@@ -791,12 +642,52 @@ impl DosoBody {
         self.client.clear_control_auth();
     }
 
+    fn ok_result(&self, ok: bool, accepted: bool, calls: u32, stop_confirmed: bool) -> BodyResult {
+        BodyResult {
+            ok,
+            transport_ok: true,
+            accepted,
+            state: self.last_control.clone(),
+            error: String::new(),
+            calls,
+            stop_confirmed,
+        }
+    }
+
+    fn err_result(&self, transport_ok: bool, error: String, calls: u32) -> BodyResult {
+        BodyResult {
+            ok: false,
+            transport_ok,
+            accepted: false,
+            state: self.last_control.clone(),
+            error,
+            calls,
+            stop_confirmed: false,
+        }
+    }
+
+    fn reject_local(&self, reason: impl Into<String>, clear_ready: bool) -> BodyResult {
+        let reason = reason.into();
+        let mut state = self.last_control.clone();
+        if clear_ready {
+            state.ready = false;
+        }
+        state.reason = reason.clone();
+        BodyResult {
+            ok: false,
+            transport_ok: true,
+            accepted: false,
+            state,
+            error: reason,
+            calls: 0,
+            stop_confirmed: false,
+        }
+    }
+
     fn apply_control_status(&mut self, status: &ControlStatus, stamp_body: bool) -> bool {
         self.consecutive_rpc_timeouts = 0;
         let kind = status.fsm.as_ref().map_or(-1, |f| f.kind);
         let fsm = cms_kind_fsm_name(kind);
-        let owner = control_owner_name(status.owner);
-        let decision = reject_reason_name(status.last_decision);
         let server_lease = is_driver_grpc_lease(status);
         let own_lease = !self.lease_token.is_empty() && server_lease;
 
@@ -811,8 +702,8 @@ impl DosoBody {
             accepted_sequence: status.last_accepted_sequence,
             initial_zero_acknowledged: self.initial_zero_acknowledged,
             fsm: fsm.to_string(),
-            reason: decision.to_string(),
-            owner: owner.to_string(),
+            reason: reject_reason_name(status.last_decision).to_string(),
+            owner: control_owner_name(status.owner).to_string(),
             owner_id: status.owner_id.clone(),
             telemetry: HardwareTelemetry::default(),
             body_height_m: None,
@@ -827,11 +718,7 @@ impl DosoBody {
 
         let fresh = fsm != "unknown";
         self.last_body.fresh = fresh;
-        self.last_body.posture = if fresh {
-            cms_kind_posture(kind)
-        } else {
-            Posture::Unknown
-        };
+        self.last_body.posture = if fresh { cms_kind_posture(kind) } else { Posture::Unknown };
         if stamp_body && fresh {
             self.last_body.observed_at_ns = steady_now_ns();
         }
@@ -844,7 +731,6 @@ impl DosoBody {
     fn rpc_error(&mut self, rpc: &str, status: Status, clear_lease_on_transport: bool) -> BodyResult {
         let code = status.code();
         let transport_ok = !is_transport_error(code);
-        let reason = status_reason_slug(code);
         let transient_timeout = code == Code::DeadlineExceeded
             && clear_lease_on_transport
             && !self.lease_token.is_empty();
@@ -859,50 +745,54 @@ impl DosoBody {
             self.clear_lease();
         }
         self.last_control.connected = transport_ok || keep_lease;
-        self.last_control.ready = false;
+        if !keep_lease {
+            self.last_control.ready = false;
+        }
         if !transport_ok && !keep_lease {
             self.last_control.control_assured = false;
             self.last_control.initial_zero_acknowledged = false;
             self.last_body.fresh = false;
         }
-        self.last_control.reason = reason.to_string();
-        let error = if status.message().is_empty() {
-            format!("{rpc}: {code:?}")
-        } else {
-            format!("{rpc}: {}", status.message())
-        };
-        BodyResult {
-            ok: false,
-            transport_ok,
-            accepted: false,
-            state: self.last_control.clone(),
-            error,
-            calls: 1,
-            stop_confirmed: false,
-        }
+        self.last_control.reason = status_reason_slug(code).to_string();
+        self.err_result(transport_ok, status_error_msg(rpc, &status), 1)
     }
 
-    fn walk_checked(&mut self, vel: Velocity) -> BodyResult {
+    fn reject_lease(&mut self, lease: &ControlLease) -> BodyResult {
+        self.clear_lease();
+        if let Some(st) = lease.status.as_ref() {
+            self.apply_control_status(st, false);
+        } else {
+            self.last_control.initial_zero_acknowledged = false;
+        }
+        let reason = reject_reason_name(lease.reason);
+        self.last_control.reason = if reason.is_empty() { "lease_rejected" } else { reason }.to_string();
+        self.last_control.ready = false;
+        self.last_control.control_assured = false;
+        self.err_result(true, self.last_control.reason.clone(), 1)
+    }
+
+    fn ack_initial_zero(&mut self) -> BodyResult {
+        // Skip stamping WALK_MIN_SPACING for the post-acquire zero-velocity ack so the
+        // first real motion command after 5 s idle is never silently dropped.
+        let mut zero = self.walk_checked(Velocity::default(), false);
+        zero.calls = zero.calls.saturating_add(1);
+        if zero.accepted {
+            zero.ok = zero.state.ready;
+        }
+        zero
+    }
+
+    fn walk_checked(&mut self, vel: Velocity, stamp_spacing: bool) -> BodyResult {
         if self.lease_token.is_empty() {
             self.last_control.ready = false;
             self.last_control.control_assured = false;
             self.last_control.reason = "lease_missing".to_string();
-            return BodyResult {
-                ok: false,
-                transport_ok: true,
-                accepted: false,
-                state: self.last_control.clone(),
-                error: "lease_missing".to_string(),
-                calls: 0,
-                stop_confirmed: false,
-            };
+            return self.err_result(true, "lease_missing".to_string(), 0);
         }
 
-        if let Some(prev) = self.last_walk_at {
-            let elapsed = prev.elapsed();
-            if elapsed < WALK_MIN_SPACING {
-                std::thread::sleep(WALK_MIN_SPACING - elapsed);
-            }
+        // Never block the control loop or delay zero-velocity stops.
+        if !vel.is_zero() && self.last_walk_at.is_some_and(|prev| prev.elapsed() < WALK_MIN_SPACING) {
+            return self.ok_result(self.last_control.ready, true, 0, false);
         }
 
         self.sequence = self.sequence.saturating_add(1);
@@ -918,7 +808,9 @@ impl DosoBody {
         };
 
         let resp = self.rt.block_on(self.client.walk_checked(req));
-        self.last_walk_at = Some(Instant::now());
+        if stamp_spacing {
+            self.last_walk_at = Some(Instant::now());
+        }
 
         let ack = match resp {
             Ok(ack) => ack,
@@ -946,19 +838,12 @@ impl DosoBody {
                 self.last_control.reason = "command_rejected".to_string();
             }
             self.last_control.ready = false;
-            let err = self.last_control.reason.clone();
-            return BodyResult {
-                ok: false,
-                transport_ok: true,
-                accepted: false,
-                state: self.last_control.clone(),
-                error: err,
-                calls: 1,
-                stop_confirmed: false,
-            };
+            return self.err_result(true, self.last_control.reason.clone(), 1);
         }
 
-        if ack.sequence != sent_seq || status_seq != sent_seq {
+        // Tolerate 1-frame `status.last_accepted_sequence` lag when Brainstem explicitly
+        // accepted `sent_seq` under our valid lease; still reject genuine ack.sequence mismatch.
+        if ack.sequence != sent_seq || (!self.last_control.lease_valid && status_seq != sent_seq) {
             if !self.last_control.lease_valid {
                 self.clear_lease();
                 self.last_control.control_assured = false;
@@ -966,37 +851,26 @@ impl DosoBody {
             }
             self.last_control.ready = false;
             self.last_control.reason = "ack_sequence_mismatch".to_string();
-            return BodyResult {
-                ok: false,
-                transport_ok: true,
-                accepted: false,
-                state: self.last_control.clone(),
-                error: format!(
+            return self.err_result(
+                true,
+                format!(
                     "WalkChecked ack sequence mismatch: sent {sent_seq}, ack {}, status {status_seq}",
                     ack.sequence
                 ),
-                calls: 1,
-                stop_confirmed: false,
-            };
+                1,
+            );
         }
 
         if vel.is_zero() {
             self.initial_zero_acknowledged = true;
         }
+        self.last_control.accepted_sequence = self.last_control.accepted_sequence.max(sent_seq);
         self.last_control.initial_zero_acknowledged = self.initial_zero_acknowledged;
         self.last_control.ready = compute_motion_ready(&self.last_control, server_ready);
         if self.last_control.reason.is_empty() {
             self.last_control.reason = "accepted".to_string();
         }
-        BodyResult {
-            ok: true,
-            transport_ok: true,
-            accepted: true,
-            state: self.last_control.clone(),
-            error: String::new(),
-            calls: 1,
-            stop_confirmed: false,
-        }
+        self.ok_result(true, true, 1, false)
     }
 
     fn remember_external(&mut self, rpc: &str, resp: Result<ExternalStatus, Status>) -> BodyResult {
@@ -1011,27 +885,15 @@ impl DosoBody {
                 ctrl.control_assured = false;
                 ctrl.lease_valid = false;
                 ctrl.motors_enabled = ext.motor_output_enabled;
-                ctrl.owner = if ext.selected {
-                    "external".to_string()
-                } else {
-                    "none".to_string()
-                };
+                ctrl.owner = if ext.selected { "external" } else { "none" }.to_string();
                 ctrl.owner_id = if ext.selected {
                     K_DRIVER_MOTION_PRINCIPAL.to_string()
                 } else {
                     String::new()
                 };
                 ctrl.reason = ext.reason.clone();
-                self.last_control = ctrl.clone();
-                BodyResult {
-                    ok: true,
-                    transport_ok: true,
-                    accepted: true,
-                    state: ctrl,
-                    error: String::new(),
-                    calls: 1,
-                    stop_confirmed: ext.motor_disable_confirmed,
-                }
+                self.last_control = ctrl;
+                self.ok_result(true, true, 1, ext.motor_disable_confirmed)
             }
             Err(status) => {
                 let mut res = self.rpc_error(rpc, status, false);
@@ -1072,42 +934,14 @@ impl Body for DosoBody {
                 Err(status) => return self.rpc_error("AcquireControl", status, true),
             };
             if !lease.accepted || lease.token.is_empty() {
-                self.clear_lease();
-                if let Some(st) = lease.status.as_ref() {
-                    self.apply_control_status(st, false);
-                } else {
-                    self.last_control.initial_zero_acknowledged = false;
-                }
-                let reason = reject_reason_name(lease.reason);
-                self.last_control.reason = if reason.is_empty() {
-                    "lease_rejected".to_string()
-                } else {
-                    reason.to_string()
-                };
-                self.last_control.ready = false;
-                self.last_control.control_assured = false;
-                let err = self.last_control.reason.clone();
-                return BodyResult {
-                    ok: false,
-                    transport_ok: true,
-                    accepted: false,
-                    state: self.last_control.clone(),
-                    error: err,
-                    calls: 1,
-                    stop_confirmed: false,
-                };
+                return self.reject_lease(&lease);
             }
             self.set_lease(lease.token);
             self.initial_zero_acknowledged = false;
             if let Some(st) = lease.status.as_ref() {
                 self.apply_control_status(st, false);
             }
-            let mut zero = self.walk_checked(Velocity::default());
-            zero.calls = zero.calls.saturating_add(1);
-            if zero.accepted {
-                zero.ok = zero.state.ready;
-            }
-            return zero;
+            return self.ack_initial_zero();
         }
 
         let req = ControlLeaseRequest {
@@ -1117,34 +951,9 @@ impl Body for DosoBody {
             Ok(lease) => lease,
             Err(status) => return self.rpc_error("RenewControlLease", status, true),
         };
-
         if !lease.accepted {
-            self.clear_lease();
-            if let Some(st) = lease.status.as_ref() {
-                self.apply_control_status(st, false);
-            } else {
-                self.last_control.initial_zero_acknowledged = false;
-            }
-            let reason = reject_reason_name(lease.reason);
-            self.last_control.reason = if reason.is_empty() {
-                "lease_rejected".to_string()
-            } else {
-                reason.to_string()
-            };
-            self.last_control.ready = false;
-            self.last_control.control_assured = false;
-            let err = self.last_control.reason.clone();
-            return BodyResult {
-                ok: false,
-                transport_ok: true,
-                accepted: false,
-                state: self.last_control.clone(),
-                error: err,
-                calls: 1,
-                stop_confirmed: false,
-            };
+            return self.reject_lease(&lease);
         }
-
         if !lease.token.is_empty() {
             self.set_lease(lease.token);
         }
@@ -1153,27 +962,12 @@ impl Body for DosoBody {
             .as_ref()
             .map(|st| self.apply_control_status(st, false))
             .unwrap_or(false);
-
         if !self.initial_zero_acknowledged {
-            let mut zero = self.walk_checked(Velocity::default());
-            zero.calls = zero.calls.saturating_add(1);
-            if zero.accepted {
-                zero.ok = zero.state.ready;
-            }
-            return zero;
+            return self.ack_initial_zero();
         }
-
         self.last_control.initial_zero_acknowledged = true;
         self.last_control.ready = compute_motion_ready(&self.last_control, server_ready);
-        BodyResult {
-            ok: self.last_control.ready,
-            transport_ok: true,
-            accepted: true,
-            state: self.last_control.clone(),
-            error: String::new(),
-            calls: 1,
-            stop_confirmed: false,
-        }
+        self.ok_result(self.last_control.ready, true, 1, false)
     }
 
     fn inspect_control(&mut self) -> BodyResult {
@@ -1182,32 +976,14 @@ impl Body for DosoBody {
             Err(err) => return self.rpc_error("GetControlStatus", err, false),
         };
         self.apply_control_status(&status, true);
-        BodyResult {
-            ok: true,
-            transport_ok: true,
-            accepted: false,
-            state: self.last_control.clone(),
-            error: String::new(),
-            calls: 1,
-            stop_confirmed: false,
-        }
+        self.ok_result(true, false, 1, false)
     }
 
     fn move_vel(&mut self, vel: Velocity) -> BodyResult {
         if self.external_selected() {
-            let mut state = self.last_control.clone();
-            state.reason = "external_control_selected".to_string();
-            return BodyResult {
-                ok: false,
-                transport_ok: true,
-                accepted: false,
-                state,
-                error: "external_control_selected".to_string(),
-                calls: 0,
-                stop_confirmed: false,
-            };
+            return self.reject_local("external_control_selected", false);
         }
-        self.walk_checked(vel)
+        self.walk_checked(vel, true)
     }
 
     fn stop(&mut self) -> BodyResult {
@@ -1216,9 +992,7 @@ impl Body for DosoBody {
             let resp = {
                 let mut guard = self.external.lock().unwrap_or_else(|e| e.into_inner());
                 guard.close_stream();
-                self.rt.block_on(guard.client.disable(ExternalSession {
-                    session_token: token,
-                }))
+                self.rt.block_on(guard.client.disable(ExternalSession { session_token: token }))
             };
             return self.remember_external("RobotExternalControl/Disable", resp);
         }
@@ -1234,34 +1008,18 @@ impl Body for DosoBody {
             self.last_control.ready = false;
             self.last_control.control_assured = false;
             self.last_control.lease_valid = driver_lease_active;
-            self.last_control.reason = if confirmed {
-                "stop_confirmed".to_string()
+            self.last_control.reason = if confirmed { "stop_confirmed" } else { "stop_unconfirmed" }.to_string();
+            return if confirmed {
+                self.ok_result(true, true, 1, true)
             } else {
-                "stop_unconfirmed".to_string()
-            };
-            return BodyResult {
-                ok: confirmed,
-                transport_ok: true,
-                accepted: confirmed,
-                state: self.last_control.clone(),
-                error: if confirmed {
-                    String::new()
-                } else {
-                    "stop_unconfirmed".to_string()
-                },
-                calls: 1,
-                stop_confirmed: confirmed,
+                self.err_result(true, "stop_unconfirmed".to_string(), 1)
             };
         }
 
         let token = self.lease_token.clone();
-        let zero = self.walk_checked(Velocity::default());
-        let mut total_calls = zero.calls;
-
-        let release_resp = self
-            .rt
-            .block_on(self.client.release_control(ControlLeaseRequest { token }));
-        total_calls = total_calls.saturating_add(1);
+        let zero = self.walk_checked(Velocity::default(), true);
+        let total_calls = zero.calls.saturating_add(1);
+        let release_resp = self.rt.block_on(self.client.release_control(ControlLeaseRequest { token }));
         self.clear_lease();
 
         match release_resp {
@@ -1274,41 +1032,17 @@ impl Body for DosoBody {
                 self.last_control.initial_zero_acknowledged = false;
                 if server_lease_active {
                     self.last_control.reason = "stop_unconfirmed".to_string();
-                    BodyResult {
-                        ok: false,
-                        transport_ok: true,
-                        accepted: false,
-                        state: self.last_control.clone(),
-                        error: "stop_unconfirmed".to_string(),
-                        calls: total_calls,
-                        stop_confirmed: false,
-                    }
+                    self.err_result(true, "stop_unconfirmed".to_string(), total_calls)
                 } else if zero.ok && zero.accepted {
                     self.last_control.reason = "stop_confirmed".to_string();
-                    BodyResult {
-                        ok: true,
-                        transport_ok: true,
-                        accepted: true,
-                        state: self.last_control.clone(),
-                        error: String::new(),
-                        calls: total_calls,
-                        stop_confirmed: true,
-                    }
+                    self.ok_result(true, true, total_calls, true)
                 } else {
                     self.last_control.reason = if zero.state.reason.is_empty() {
                         "stop_zero_unconfirmed".to_string()
                     } else {
                         zero.state.reason
                     };
-                    BodyResult {
-                        ok: false,
-                        transport_ok: zero.transport_ok,
-                        accepted: false,
-                        state: self.last_control.clone(),
-                        error: zero.error,
-                        calls: total_calls,
-                        stop_confirmed: false,
-                    }
+                    self.err_result(zero.transport_ok, zero.error, total_calls)
                 }
             }
             Err(status) => {
@@ -1328,53 +1062,17 @@ impl Body for DosoBody {
                 self.last_control.lease_valid = true;
                 self.last_control.initial_zero_acknowledged = false;
                 self.last_control.reason = reason.to_string();
-                let error = if status.message().is_empty() {
-                    format!("ReleaseControl: {code:?}")
-                } else {
-                    format!("ReleaseControl: {}", status.message())
-                };
-                BodyResult {
-                    ok: false,
-                    transport_ok,
-                    accepted: false,
-                    state: self.last_control.clone(),
-                    error,
-                    calls: total_calls,
-                    stop_confirmed: false,
-                }
+                self.err_result(transport_ok, status_error_msg("ReleaseControl", &status), total_calls)
             }
         }
     }
 
     fn act(&mut self, action: BodyAction) -> BodyResult {
         if self.external_selected() && action != BodyAction::Damp {
-            let mut state = self.last_control.clone();
-            state.reason = "external_control_selected".to_string();
-            return BodyResult {
-                ok: false,
-                transport_ok: true,
-                accepted: false,
-                state,
-                error: "external_control_selected".to_string(),
-                calls: 0,
-                stop_confirmed: false,
-            };
+            return self.reject_local("external_control_selected", false);
         }
-
         if action == BodyAction::Recover {
-            let mut state = self.last_control.clone();
-            state.ready = false;
-            state.reason = format!("unsupported_body_action:{}", action.name());
-            let err = state.reason.clone();
-            return BodyResult {
-                ok: false,
-                transport_ok: true,
-                accepted: false,
-                state,
-                error: err,
-                calls: 0,
-                stop_confirmed: false,
-            };
+            return self.reject_local(format!("unsupported_body_action:{}", action.name()), true);
         }
 
         // Damp is an immediate emergency power-cut/relax transition and must not
@@ -1422,15 +1120,7 @@ impl Body for DosoBody {
                 self.last_control.reason = format!("body_action_accepted:{}", action.name());
                 self.last_body.fresh = true;
                 self.last_body.observed_at_ns = steady_now_ns();
-                BodyResult {
-                    ok: true,
-                    transport_ok: true,
-                    accepted: true,
-                    state: self.last_control.clone(),
-                    error: String::new(),
-                    calls: prior_calls.saturating_add(1),
-                    stop_confirmed: action == BodyAction::Damp,
-                }
+                self.ok_result(true, true, prior_calls.saturating_add(1), action == BodyAction::Damp)
             }
             Err(status) => {
                 let mut res = self.rpc_error(rpc, status, false);
@@ -1442,19 +1132,10 @@ impl Body for DosoBody {
 
     fn motor_power(&mut self, enabled: bool) -> BodyResult {
         if self.external_selected() {
-            if !enabled {
-                return self.stop();
-            }
-            let mut state = self.last_control.clone();
-            state.reason = "external_enable_required".to_string();
-            return BodyResult {
-                ok: false,
-                transport_ok: true,
-                accepted: false,
-                state,
-                error: "external_enable_required".to_string(),
-                calls: 0,
-                stop_confirmed: false,
+            return if !enabled {
+                self.stop()
+            } else {
+                self.reject_local("external_enable_required", false)
             };
         }
 
@@ -1465,14 +1146,12 @@ impl Body for DosoBody {
             // Send Disable while carrying the active lease token headers so Brainstem
             // authorizes our own lease; release the lease cleanly right after success.
             let res = self.rt.block_on(self.client.disable());
-            if res.is_ok() && !self.lease_token.is_empty() {
-                let token = self.lease_token.clone();
-                let _ = self
-                    .rt
-                    .block_on(self.client.release_control(ControlLeaseRequest { token }));
-                extra_calls = 1;
-                self.clear_lease();
-            } else if res.is_ok() {
+            if res.is_ok() {
+                if !self.lease_token.is_empty() {
+                    let token = self.lease_token.clone();
+                    let _ = self.rt.block_on(self.client.release_control(ControlLeaseRequest { token }));
+                    extra_calls = 1;
+                }
                 self.clear_lease();
             }
             ("Disable", res)
@@ -1489,20 +1168,8 @@ impl Body for DosoBody {
                     self.last_control.owner = "none".to_string();
                     self.last_control.owner_id.clear();
                 }
-                self.last_control.reason = if enabled {
-                    "motors_enabled".to_string()
-                } else {
-                    "motors_disabled".to_string()
-                };
-                BodyResult {
-                    ok: true,
-                    transport_ok: true,
-                    accepted: true,
-                    state: self.last_control.clone(),
-                    error: String::new(),
-                    calls: 1u32.saturating_add(extra_calls),
-                    stop_confirmed: !enabled,
-                }
+                self.last_control.reason = if enabled { "motors_enabled" } else { "motors_disabled" }.to_string();
+                self.ok_result(true, true, 1u32.saturating_add(extra_calls), !enabled)
             }
             Err(status) => self.rpc_error(rpc, status, !enabled),
         }
@@ -1522,54 +1189,29 @@ impl Body for DosoBody {
 
     fn state(&self) -> BodyState {
         let mut body = self.last_body;
-        let mut ctrl = self.last_control.clone();
+        let now = Instant::now();
         if self.last_control.connected {
-            self.merge_cached_telemetry(&mut body, &mut ctrl);
+            let _ = self.apply_body_telemetry(&mut body, now);
         } else if let Ok(guard) = self.telemetry.lock() {
-            let now = Instant::now();
-            if DosoTelemetrySnapshot::fresh_imu(guard.imu_updated_at, now) {
-                body.telemetry.roll_deg = guard.roll_deg;
-                body.telemetry.pitch_deg = guard.pitch_deg;
-            } else {
-                body.telemetry.roll_deg = None;
-                body.telemetry.pitch_deg = None;
-            }
+            let imu_ok = DosoTelemetrySnapshot::fresh_imu(guard.imu_updated_at, now);
+            body.telemetry.roll_deg = imu_ok.then_some(guard.roll_deg).flatten();
+            body.telemetry.pitch_deg = imu_ok.then_some(guard.pitch_deg).flatten();
         }
         body
     }
 
     fn health(&self) -> HealthState {
         let fresh = self.last_control.connected;
-        let body = self.state();
-        let overtemp = body
-            .telemetry
-            .max_motor_temp_c
-            .is_some_and(|t| t >= MOTOR_TEMP_OVERTEMP_C);
-        let hw_estop = body.telemetry.hw_estop_active.unwrap_or(false);
         let damped = self.last_control.fsm.eq_ignore_ascii_case("damping");
-        let critical_fault = self.last_control.critical_fault
-            || body
-                .telemetry
-                .max_motor_temp_c
-                .is_some_and(|t| t >= MOTOR_TEMP_CRITICAL_C);
-
-        // Balance/attitude protection belongs to Brainstem; report IMU tilt as telemetry only.
-        let healthy = fresh
-            && self.last_control.motors_enabled
-            && !critical_fault
-            && !hw_estop
-            && !damped
-            && !overtemp;
+        let critical_fault = self.last_control.critical_fault;
+        // Balance, attitude, and thermal protection belong to Brainstem; report telemetry only.
+        let healthy = fresh && self.last_control.motors_enabled && !critical_fault && !damped;
         let reason = if !fresh {
             "not_connected"
-        } else if hw_estop {
-            "hw_estop_active"
         } else if damped {
             "damping"
         } else if critical_fault {
             "critical_motor_fault"
-        } else if overtemp {
-            "motor_overtemp"
         } else if self.last_control.motors_enabled {
             "healthy"
         } else {
@@ -1594,9 +1236,8 @@ impl Body for DosoBody {
             Ok(info) => info,
             Err(status) => {
                 out.supported = status.code() != Code::Unimplemented;
-                let res = self.rpc_error("GetProfile", status, false);
+                out.reason = self.rpc_error("GetProfile", status, false).error;
                 self.last_body.fresh = false;
-                out.reason = res.error;
                 return out;
             }
         };
@@ -1609,9 +1250,8 @@ impl Body for DosoBody {
             Ok(st) => st,
             Err(status) => {
                 out.supported = status.code() != Code::Unimplemented;
-                let res = self.rpc_error("GetControlStatus", status, false);
+                out.reason = self.rpc_error("GetControlStatus", status, false).error;
                 self.last_body.fresh = false;
-                out.reason = res.error;
                 return out;
             }
         };
@@ -1648,9 +1288,7 @@ impl Body for DosoBody {
     }
 
     fn switch_profile(&mut self, name: &str) -> BodyResult {
-        let req = ProfileRequest {
-            name: name.to_string(),
-        };
+        let req = ProfileRequest { name: name.to_string() };
         match self.rt.block_on(self.client.switch_profile(req)) {
             Ok(info) => {
                 if let Ok(mut guard) = self.telemetry.lock() {
@@ -1665,25 +1303,14 @@ impl Body for DosoBody {
                 self.last_control.control_assured = false;
                 self.last_control.lease_valid = false;
                 self.last_control.reason = "profile_switched".to_string();
-                BodyResult {
-                    ok: true,
-                    transport_ok: true,
-                    accepted: true,
-                    state: self.last_control.clone(),
-                    error: String::new(),
-                    calls: 1,
-                    stop_confirmed: false,
-                }
+                self.ok_result(true, true, 1, false)
             }
             Err(status) => self.rpc_error("SwitchProfile", status, false),
         }
     }
 
     fn external_selected(&self) -> bool {
-        self.external
-            .lock()
-            .map(|g| !g.session_id.is_empty())
-            .unwrap_or(false)
+        self.external.lock().map(|g| !g.session_id.is_empty()).unwrap_or(false)
     }
 
     fn external_state(&self) -> ExternalState {
@@ -1701,12 +1328,9 @@ impl Body for DosoBody {
             } else {
                 false
             };
-            let backoff = if ok {
-                EXTERNAL_STATUS_POLL_PERIOD
-            } else {
-                Duration::from_secs(2)
-            };
-            guard.next_query = Some(Instant::now() + backoff);
+            guard.next_query = Some(
+                Instant::now() + if ok { EXTERNAL_STATUS_POLL_PERIOD } else { Duration::from_secs(2) },
+            );
         }
         guard.snapshot()
     }
@@ -1740,9 +1364,7 @@ impl Body for DosoBody {
         let token = self.external_token();
         let resp = {
             let mut guard = self.external.lock().unwrap_or_else(|e| e.into_inner());
-            self.rt.block_on(guard.client.enable(ExternalSession {
-                session_token: token,
-            }))
+            self.rt.block_on(guard.client.enable(ExternalSession { session_token: token }))
         };
         self.remember_external("RobotExternalControl/Enable", resp)
     }
@@ -1760,9 +1382,7 @@ impl Body for DosoBody {
             }
         }
         let token = guard.session_token.clone();
-        let resp = self.rt.block_on(guard.client.exit(ExternalSession {
-            session_token: token,
-        }));
+        let resp = self.rt.block_on(guard.client.exit(ExternalSession { session_token: token }));
         drop(guard);
         self.remember_external("RobotExternalControl/Exit", resp)
     }
@@ -1771,9 +1391,7 @@ impl Body for DosoBody {
         let token = self.external_token();
         let resp = {
             let mut guard = self.external.lock().unwrap_or_else(|e| e.into_inner());
-            self.rt.block_on(guard.client.heartbeat(ExternalSession {
-                session_token: token,
-            }))
+            self.rt.block_on(guard.client.heartbeat(ExternalSession { session_token: token }))
         };
         self.remember_external("RobotExternalControl/Heartbeat", resp)
     }
@@ -1781,17 +1399,7 @@ impl Body for DosoBody {
     fn external_frame(&mut self, frame: &ExternalFrame) -> BodyResult {
         let token = self.external_token();
         if !self.external_selected() || token.is_empty() {
-            let mut state = self.last_control.clone();
-            state.reason = "external_session_missing".to_string();
-            return BodyResult {
-                ok: false,
-                transport_ok: true,
-                accepted: false,
-                state,
-                error: "external_session_missing".to_string(),
-                calls: 0,
-                stop_confirmed: false,
-            };
+            return self.reject_local("external_session_missing", false);
         }
 
         let wire = ExternalFrameMsg {
@@ -1800,13 +1408,7 @@ impl Body for DosoBody {
             targets: frame
                 .joints
                 .iter()
-                .map(|j| ExternalJointCmd {
-                    q: j.q,
-                    dq: j.dq,
-                    kp: j.kp,
-                    kd: j.kd,
-                    tau: j.tau,
-                })
+                .map(|j| ExternalJointCmd { q: j.q, dq: j.dq, kp: j.kp, kd: j.kd, tau: j.tau })
                 .collect(),
             input_window: frame.input_window,
         };
@@ -1814,8 +1416,7 @@ impl Body for DosoBody {
         let mut guard = self.external.lock().unwrap_or_else(|e| e.into_inner());
         if guard.stream_tx.is_none() {
             let (tx, rx) = mpsc::channel(EXTERNAL_STREAM_CAPACITY);
-            let stream = ReceiverStream::new(rx);
-            match self.rt.block_on(guard.client.open_control_stream(stream)) {
+            match self.rt.block_on(guard.client.open_control_stream(ReceiverStream::new(rx))) {
                 Ok(resp) => {
                     let mut inbound = resp.into_inner();
                     let status_cell = Arc::clone(&guard.status);
@@ -1838,41 +1439,14 @@ impl Body for DosoBody {
             }
         }
 
-        let send_res = guard
-            .stream_tx
-            .as_ref()
-            .expect("stream initialized")
-            .try_send(wire);
-        match send_res {
-            Ok(()) => BodyResult {
-                ok: true,
-                transport_ok: true,
-                accepted: true,
-                state: self.last_control.clone(),
-                error: String::new(),
-                calls: 1,
-                stop_confirmed: false,
-            },
-            Err(mpsc::error::TrySendError::Full(_)) => BodyResult {
-                ok: false,
-                transport_ok: true,
-                accepted: false,
-                state: self.last_control.clone(),
-                error: "external_stream_backpressure".to_string(),
-                calls: 1,
-                stop_confirmed: false,
-            },
+        match guard.stream_tx.as_ref().expect("stream initialized").try_send(wire) {
+            Ok(()) => self.ok_result(true, true, 1, false),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.err_result(true, "external_stream_backpressure".to_string(), 1)
+            }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 guard.close_stream();
-                BodyResult {
-                    ok: false,
-                    transport_ok: false,
-                    accepted: false,
-                    state: self.last_control.clone(),
-                    error: "external_stream_closed".to_string(),
-                    calls: 1,
-                    stop_confirmed: false,
-                }
+                self.err_result(false, "external_stream_closed".to_string(), 1)
             }
         }
     }
@@ -1887,5 +1461,40 @@ impl Body for DosoBody {
             state_code_available: false,
             state_code: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 1-2 transient DeadlineExceeded timeouts with an active lease keep ready=true;
+    // the 3rd consecutive timeout clears the lease and drops ready/connected.
+    #[test]
+    fn transient_timeout_preserves_ready() {
+        let cfg = DriverConfig {
+            robot: "doso".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            ..DriverConfig::default()
+        };
+        let mut body = DosoBody::new(&cfg).expect("lazy loopback doso body");
+        body.set_lease("tok-1".to_string());
+        body.last_control.connected = true;
+        body.last_control.ready = true;
+        body.last_control.control_assured = true;
+        body.last_control.lease_valid = true;
+
+        let t1 = body.rpc_error("WalkChecked", Status::deadline_exceeded("t1"), true);
+        assert!(t1.state.connected && t1.state.ready && t1.state.lease_valid);
+        assert!(!body.lease_token.is_empty());
+
+        let t2 = body.rpc_error("WalkChecked", Status::deadline_exceeded("t2"), true);
+        assert!(t2.state.connected && t2.state.ready && t2.state.lease_valid);
+        assert!(!body.lease_token.is_empty());
+
+        let t3 = body.rpc_error("WalkChecked", Status::deadline_exceeded("t3"), true);
+        assert!(!t3.state.connected && !t3.state.ready && !t3.state.control_assured);
+        assert!(body.lease_token.is_empty());
     }
 }

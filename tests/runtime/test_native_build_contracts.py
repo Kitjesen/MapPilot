@@ -65,7 +65,7 @@ def test_pure_rust_nav_and_maps_crates_own_runtime_targets():
 
     assert 'name = "navd"' in nav_rt
     assert 'name = "octoplanner3d_headless"' in mls_core
-    assert 'name = "octoplanner3d_verify_path"' in mls_core
+    assert "octoplanner3d_verify_path" not in mls_core
     assert 'name = "prune"' in map_core
     assert 'name = "lingtu_driver"' in motion_core
     assert 'name = "livox_sdk2_stream"' in livox_lidar

@@ -128,7 +128,7 @@ pub async fn post_visual_servo(
     JsonBody(req): JsonBody<VisualServoRequest>,
 ) -> Response {
     let raw_mode = req.mode.as_deref().unwrap_or("status").trim().to_ascii_lowercase();
-    if raw_mode != "status" {
+    if raw_mode != "status" && raw_mode != "stop" {
         let body_client = Some(req.client_id.as_str())
             .filter(|s| !s.trim().is_empty() && s.trim() != "unknown");
         let caller = caller_client_id(body_client, &headers);
@@ -522,4 +522,51 @@ pub async fn post_follow_cancel(
             .await;
     }
     json_response(StatusCode::OK, with_ok(res))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::state::{ControlLease, GatewayConfig};
+    use crate::zenoh_bridge::OfflineMockBackend;
+
+    // Non-holder operators must be able to stop visual servoing even while another
+    // client holds the control lease, while start/find remains lease-gated.
+    #[tokio::test]
+    async fn visual_servo_stop_bypasses_lease() {
+        let state = GatewayState::new(GatewayConfig::default(), OfflineMockBackend::new());
+        *state.control_lease.write() = Some(ControlLease {
+            lease_id: "lease-1".to_owned(),
+            holder: "holder-a".to_owned(),
+            expires_at: Instant::now() + Duration::from_secs(30),
+            ttl_ms: 30_000,
+        });
+
+        let find_resp = post_visual_servo(
+            State(Arc::clone(&state)),
+            HeaderMap::new(),
+            JsonBody(VisualServoRequest {
+                mode: Some("find".to_owned()),
+                target: "person".to_owned(),
+                client_id: "operator-b".to_owned(),
+                ..VisualServoRequest::default()
+            }),
+        )
+        .await;
+        assert_eq!(find_resp.status(), StatusCode::FORBIDDEN);
+
+        let stop_resp = post_visual_servo(
+            State(Arc::clone(&state)),
+            HeaderMap::new(),
+            JsonBody(VisualServoRequest {
+                mode: Some("stop".to_owned()),
+                client_id: "operator-b".to_owned(),
+                ..VisualServoRequest::default()
+            }),
+        )
+        .await;
+        assert_eq!(stop_resp.status(), StatusCode::OK);
+    }
 }

@@ -13,7 +13,6 @@ const NAV_SETTINGS_FILES: &[&str] = &[
 
 const NAV_TUNING_FIELDS: &[(&str, &str)] = &[
     ("status_s", "LINGTU_NAV_STATUS_S"),
-    ("stop_confirmation_timeout_s", "LINGTU_NAV_STOP_CONFIRMATION_TIMEOUT_S"),
     ("control_loop_deadline_miss_ratio_limit", "LINGTU_NAV_CONTROL_LOOP_DEADLINE_MISS_RATIO_LIMIT"),
     ("control_loop_p95_utilization_limit", "LINGTU_NAV_CONTROL_LOOP_P95_UTILIZATION_LIMIT"),
     ("localization_health_max_age_s", "LINGTU_NAV_LOCALIZATION_HEALTH_MAX_AGE_S"),
@@ -21,38 +20,12 @@ const NAV_TUNING_FIELDS: &[(&str, &str)] = &[
     ("odom_max_age_s", "LINGTU_NAV_ODOM_MAX_AGE_S"),
     ("tf_max_age_s", "LINGTU_NAV_TF_MAX_AGE_S"),
     ("cloud_max_age_s", "LINGTU_NAV_CLOUD_MAX_AGE_S"),
-    ("cloud_pose_max_gap_s", "LINGTU_NAV_CLOUD_POSE_MAX_GAP_S"),
-    ("input_future_tolerance_s", "LINGTU_NAV_INPUT_FUTURE_TOLERANCE_S"),
-    ("smoother_feedback_mode", "LINGTU_NAV_SMOOTHER_FEEDBACK_MODE"),
-    ("smoother_target_timeout_s", "LINGTU_NAV_SMOOTHER_TARGET_TIMEOUT_S"),
-    ("smoother_feedback_timeout_s", "LINGTU_NAV_SMOOTHER_FEEDBACK_TIMEOUT_S"),
-    ("smoother_max_step_s", "LINGTU_NAV_SMOOTHER_MAX_STEP_S"),
-    ("smoother_future_tolerance_s", "LINGTU_NAV_SMOOTHER_FUTURE_TOLERANCE_S"),
-    ("smoother_scale_velocities", "LINGTU_NAV_SMOOTHER_SCALE_VELOCITIES"),
-    ("smoother_x_deadband_mps", "LINGTU_NAV_SMOOTHER_X_DEADBAND_MPS"),
-    ("smoother_y_deadband_mps", "LINGTU_NAV_SMOOTHER_Y_DEADBAND_MPS"),
-    ("smoother_yaw_deadband_rad_s", "LINGTU_NAV_SMOOTHER_YAW_DEADBAND_RADPS"),
-    ("traversability_max_age_s", "LINGTU_NAV_TRAVERSABILITY_MAX_AGE_S"),
-    ("terrain_map_max_age_s", "LINGTU_NAV_TERRAIN_MAP_MAX_AGE_S"),
-    ("traversability_hard_cost", "LINGTU_NAV_TRAVERSABILITY_HARD_COST"),
-    ("traversability_soft_cost", "LINGTU_NAV_TRAVERSABILITY_SOFT_COST"),
-    ("traversability_weight", "LINGTU_NAV_TRAVERSABILITY_WEIGHT"),
-    ("local_planner_obstacle_height_min_m", "LINGTU_NAV_LOCAL_PLANNER_OBSTACLE_HEIGHT_MIN_M"),
-    ("local_planner_obstacle_height_max_m", "LINGTU_NAV_LOCAL_PLANNER_OBSTACLE_HEIGHT_MAX_M"),
-    ("max_obstacle_points", "LINGTU_NAV_DDS_MAX_OBSTACLE_POINTS"),
     ("local_map_debug_points", "LINGTU_NAV_LOCAL_MAP_DEBUG_POINTS"),
     ("obstacle_voxel_size_m", "LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M"),
-    ("scan_motion_voxel_size_m", "LINGTU_NAV_SCAN_MOTION_VOXEL_SIZE_M"),
-    ("live_obstacle_decay_s", "LINGTU_NAV_LIVE_OBSTACLE_DECAY_S"),
-    ("live_obstacle_ray_clearing", "LINGTU_NAV_LIVE_OBSTACLE_RAY_CLEARING"),
     ("live_obstacle_ray_clear_max_range_m", "LINGTU_NAV_LIVE_OBSTACLE_RAY_CLEAR_MAX_RANGE_M"),
-    ("live_obstacle_ray_clearing_interval_s", "LINGTU_NAV_LIVE_OBSTACLE_RAY_CLEARING_INTERVAL_S"),
-    ("live_obstacle_max_clearing_rays", "LINGTU_NAV_LIVE_OBSTACLE_MAX_CLEARING_RAYS"),
     ("live_obstacle_min_hits", "LINGTU_NAV_LIVE_OBSTACLE_MIN_HITS"),
     ("teleop_cmd_max_age_s", "LINGTU_TELEOP_CMD_MAX_AGE_S"),
     ("teleop_min_motion_speed_mps", "LINGTU_TELEOP_MIN_MOTION_SPEED_MPS"),
-    ("teleop_traversability_hard_cost", "LINGTU_TELEOP_TRAVERSABILITY_HARD_COST"),
-    ("teleop_traversability_soft_cost", "LINGTU_TELEOP_TRAVERSABILITY_SOFT_COST"),
 ];
 
 const OCTO_FIELDS: &[(&str, &str)] = &[
@@ -61,27 +34,27 @@ const OCTO_FIELDS: &[(&str, &str)] = &[
     ("body_collision", "LINGTU_NAV_OCTO_BODY_COLLISION"),
     ("ground_support", "LINGTU_NAV_OCTO_GROUND_SUPPORT"),
     ("direct_support_only", "LINGTU_NAV_OCTO_DIRECT_SUPPORT_ONLY"),
-    ("support_depth_cells", "LINGTU_NAV_OCTO_SUPPORT_DEPTH_CELLS"),
-    ("support_patch_radius_cells", "LINGTU_NAV_OCTO_SUPPORT_PATCH_RADIUS_CELLS"),
-    ("support_patch_min_samples", "LINGTU_NAV_OCTO_SUPPORT_PATCH_MIN_SAMPLES"),
     ("search_resolution_m", "LINGTU_NAV_OCTO_SEARCH_RESOLUTION_M"),
     ("surface_closing_radius_m", "LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M"),
     ("support_height_m", "LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M"),
     ("support_height_tolerance_m", "LINGTU_NAV_OCTO_SUPPORT_HEIGHT_TOLERANCE_M"),
-    ("preblocked", "LINGTU_NAV_OCTO_ENABLE_PREBLOCKED_COSTMAP"),
-    ("preblocked_radius_cells", "LINGTU_NAV_OCTO_PREBLOCKED_RADIUS_CELLS"),
-    ("preblocked_weight", "LINGTU_NAV_OCTO_PREBLOCKED_WEIGHT"),
-    ("lowest_traversable_only", "LINGTU_NAV_OCTO_LOWEST_TRAVERSABLE_ONLY"),
     ("floor_change_penalty", "LINGTU_NAV_OCTO_FLOOR_CHANGE_PENALTY"),
     ("max_step_height_m", "LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M"),
     ("max_slope", "LINGTU_NAV_OCTO_MAX_SLOPE"),
-    ("same_floor_preference", "LINGTU_NAV_OCTO_SAME_FLOOR_PREFERENCE"),
-    ("same_floor_z_tolerance_m", "LINGTU_NAV_OCTO_SAME_FLOOR_Z_TOLERANCE_M"),
     ("obstacle_clearance_radius_cells", "LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_RADIUS_CELLS"),
     ("obstacle_clearance_weight", "LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_WEIGHT"),
     ("terminal_tolerance_m", "LINGTU_NAV_OCTO_TERMINAL_GOAL_TOLERANCE_M"),
     ("terminal_xy_tolerance_m", "LINGTU_NAV_OCTO_TERMINAL_GOAL_XY_TOLERANCE_M"),
     ("terminal_z_tolerance_m", "LINGTU_NAV_OCTO_TERMINAL_GOAL_Z_TOLERANCE_M"),
+];
+
+const ALL_TERRAIN_GEOM_FIELDS: &[(&str, &str)] = &[
+    ("lower_body_half_length", "LINGTU_NAV_LOWER_BODY_HALF_LENGTH_M"),
+    ("lower_body_half_width", "LINGTU_NAV_LOWER_BODY_HALF_WIDTH_M"),
+    ("wheelbase_half_length", "LINGTU_NAV_WHEELBASE_HALF_LENGTH_M"),
+    ("track_half_width", "LINGTU_NAV_TRACK_HALF_WIDTH_M"),
+    ("max_climb_pitch_rad", "LINGTU_NAV_MAX_CLIMB_PITCH_RAD"),
+    ("min_tread_depth", "LINGTU_NAV_MIN_TREAD_DEPTH_M"),
 ];
 
 const MAPS_FIELDS: &[(&str, &str, &str)] = &[
@@ -145,12 +118,10 @@ const EXPLORE_PARAM_FLOATS: &[(&str, &str, f64, f64)] = &[
     ("risk.stop_threshold", "LINGTU_NAV_SEGMENT_RISK_STOP", 0.0, 100.0),
     ("risk.resume_threshold", "LINGTU_NAV_SEGMENT_RISK_RESUME", 0.0, 100.0),
     ("map_input.max_age_s", "LINGTU_NAV_SEGMENT_MAP_MAX_AGE_S", 0.02, 10.0),
-    ("map_input.future_tolerance_s", "LINGTU_NAV_SEGMENT_FUTURE_TOLERANCE_S", 0.0, 2.0),
 ];
 
 const EXPLORE_PARAM_INTS: &[(&str, &str, i64, i64)] = &[
     ("segment.max_waypoints", "LINGTU_NAV_SEGMENT_MAX_WAYPOINTS", 2, 4096),
-    ("map_input.max_cells", "LINGTU_NAV_SEGMENT_MAX_GRID_CELLS", 64, 1_048_576),
 ];
 
 fn read_yaml(path: &Path) -> Result<Value> {
@@ -672,9 +643,6 @@ fn add_nav_env(repo: &Path, robot_yaml: &Value, env: &mut BTreeMap<String, Strin
     // navd only engages the velocity smoother on unassisted teleop and operator takeover.
     let smoothing = true;
 
-    let maps_doc = read_yaml(&settings_dir.join("maps.yaml"))?;
-    let map_res = get_f64(maps_doc.get("maps").and_then(|m| m.get("occupancy")), "resolution_m", None)?;
-
     env.insert(
         "NAV_GLOBAL_PLANNER".into(),
         octo.get("planner")
@@ -687,7 +655,6 @@ fn add_nav_env(repo: &Path, robot_yaml: &Value, env: &mut BTreeMap<String, Strin
     env.insert("LINGTU_NAV_CONTROL_MODE".into(), "teleop_avoid".into());
     env.insert("LINGTU_NAV_PUBLISH_CMD_VEL".into(), scalar_text(flat.get("publish_cmd_vel").unwrap_or(&Value::Bool(true)))?);
     env.insert("LINGTU_NAV_CHECK_OBSTACLE".into(), "1".into());
-    env.insert("LINGTU_NAV_USE_TRAVERSABILITY_COST".into(), "0".into());
     env.insert("LINGTU_NAV_ALLOW_TELEOP_TAKEOVER".into(), "1".into());
     env.insert("LINGTU_TELEOP_LOCAL_PLANNER".into(), "1".into());
     env.insert("LINGTU_PRODUCT".into(), "teleop_avoid".into());
@@ -703,6 +670,29 @@ fn add_nav_env(repo: &Path, robot_yaml: &Value, env: &mut BTreeMap<String, Strin
             env.insert((*env_key).into(), scalar_text(v)?);
         }
     }
+    let robot_step_height = match geom.and_then(|g| g.get("max_step_height")) {
+        Some(v) if !v.is_null() => {
+            let parsed = v
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .context("expected finite number for 'max_step_height'")?;
+            ensure!(parsed > 0.0, "geometry.max_step_height must be positive");
+            Some(parsed)
+        }
+        _ => None,
+    };
+    if let Some(step) = robot_step_height {
+        env.insert("LINGTU_NAV_MAX_STEP_HEIGHT_M".into(), fmt_num(step));
+        let octo_step_missing = octo
+            .get("max_step_height_m")
+            .and_then(Value::as_f64)
+            .is_none_or(|n| !n.is_finite() || n <= 0.0);
+        if octo_step_missing {
+            env.insert("LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M".into(), fmt_num(step));
+        }
+    } else if let Some(v) = octo.get("max_step_height_m") {
+        env.insert("LINGTU_NAV_MAX_STEP_HEIGHT_M".into(), scalar_text(v)?);
+    }
 
     let goal_height_tol = flat
         .get("goal_height_tolerance_m")
@@ -711,28 +701,12 @@ fn add_nav_env(repo: &Path, robot_yaml: &Value, env: &mut BTreeMap<String, Strin
         .unwrap_or(goal_reached);
     let pairs: &[(&str, String)] = &[
         ("LINGTU_NAV_DDS_TICK_HZ", fmt_num(val_num(&flat, "tick_hz")?)),
-        ("LINGTU_NAV_CORRIDOR_LOOKAHEAD_M", fmt_num(val_num(&flat, "corridor_lookahead_m")?)),
         ("LINGTU_NAV_GOAL_REACHED_M", fmt_num(goal_reached)),
         ("LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M", fmt_num(goal_height_tol)),
-        ("LINGTU_NAV_WAYPOINT_REACHED_M", fmt_num(val_num(&flat, "waypoint_reached_m")?)),
-        ("LINGTU_NAV_DYNAMIC_MIN_CELLS", scalar_text(flat.get("dynamic_min_cells").context("missing dynamic_min_cells")?)?),
-        ("LINGTU_NAV_DYNAMIC_MIN_SPEED_MPS", fmt_num(val_num(&flat, "dynamic_min_speed_mps")?)),
-        ("LINGTU_NAV_DYNAMIC_CONFIRM_FRAMES", scalar_text(flat.get("dynamic_confirm_frames").context("missing dynamic_confirm_frames")?)?),
         ("LINGTU_NAV_SMOOTHER_ENABLED", if smoothing { "1" } else { "0" }.into()),
-        ("LINGTU_NAV_SMOOTHER_X_ACCEL_MPS2", fmt_num(pf_accel)),
-        ("LINGTU_NAV_SMOOTHER_Y_ACCEL_MPS2", fmt_num(pf_accel)),
         ("LINGTU_NAV_SMOOTHER_X_DECEL_MPS2", fmt_num(decel)),
         ("LINGTU_NAV_SMOOTHER_Y_DECEL_MPS2", fmt_num(decel)),
-        ("LINGTU_NAV_SMOOTHER_X_MIN_MPS", fmt_num(-teleop_speed)),
-        ("LINGTU_NAV_SMOOTHER_X_MAX_MPS", fmt_num(teleop_speed)),
-        ("LINGTU_NAV_SMOOTHER_Y_MIN_MPS", fmt_num(-teleop_speed)),
-        ("LINGTU_NAV_SMOOTHER_Y_MAX_MPS", fmt_num(teleop_speed)),
-        ("LINGTU_NAV_SMOOTHER_YAW_MIN_RADPS", fmt_num(-teleop_yaw)),
-        ("LINGTU_NAV_SMOOTHER_YAW_MAX_RADPS", fmt_num(teleop_yaw)),
-        ("LINGTU_NAV_SMOOTHER_YAW_ACCEL_RADPS2", fmt_num(pf_yaw_accel)),
         ("LINGTU_NAV_SMOOTHER_YAW_DECEL_RADPS2", fmt_num(pf_yaw_accel)),
-        ("LINGTU_NAV_PATH_FOLLOWER_GOAL_TOLERANCE_M", fmt_num(val_num(&follower, "goal_tolerance_m")?)),
-        ("LINGTU_NAV_PATH_FOLLOWER_LOOKAHEAD_M", fmt_num(val_num(&follower, "lookahead_m")?)),
         ("LINGTU_NAV_PATH_FOLLOWER_MAX_ACCEL_MPS2", fmt_num(pf_accel)),
         ("LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS", fmt_num(pf_speed)),
         ("LINGTU_NAV_PATH_FOLLOWER_MIN_SPEED_MPS", fmt_num(pf_min_speed)),
@@ -741,8 +715,6 @@ fn add_nav_env(repo: &Path, robot_yaml: &Value, env: &mut BTreeMap<String, Strin
         ("LINGTU_NAV_PATH_FOLLOWER_HEADING_ALIGN_ENTER_RAD", fmt_num(val_num(&follower, "align_enter_rad")?)),
         ("LINGTU_NAV_PATH_FOLLOWER_HEADING_ALIGN_EXIT_RAD", fmt_num(val_num(&follower, "align_exit_rad")?)),
         ("LINGTU_NAV_RECOVERY_TRANSLATION_SPEED_MPS", fmt_num(rec_speed)),
-        ("LINGTU_TELEOP_PLANNER_HORIZON_M", fmt_num(val_num(&teleop, "horizon_m")?)),
-        ("LINGTU_TELEOP_PLANNER_MAX_DEVIATION_DEG", fmt_num(val_num(&teleop, "max_deviation_deg")?)),
         ("LINGTU_TELEOP_MAX_SPEED_MPS", fmt_num(teleop_speed)),
         ("LINGTU_TELEOP_MAX_YAW_RATE", fmt_num(teleop_yaw)),
         ("LINGTU_TELEOP_OBSTACLE_MARGIN_M", fmt_num(hard_margin)),
@@ -758,10 +730,25 @@ fn add_nav_env(repo: &Path, robot_yaml: &Value, env: &mut BTreeMap<String, Strin
         ("LINGTU_NAV_SENSOR_ROLL_RAD", fmt_num(sroll)),
         ("LINGTU_NAV_SENSOR_PITCH_RAD", fmt_num(spitch)),
         ("LINGTU_NAV_SENSOR_YAW_RAD", fmt_num(syaw)),
-        ("LINGTU_NAV_SCAN_VOXEL_RESOLUTION_M", fmt_num(map_res)),
     ];
     for (k, v) in pairs {
         env.insert((*k).into(), v.clone());
+    }
+    for &(field, env_key) in ALL_TERRAIN_GEOM_FIELDS {
+        if let Some(v) = geom.and_then(|g| g.get(field)).filter(|v| !v.is_null()) {
+            let parsed = v
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .with_context(|| format!("expected finite number for '{field}'"))?;
+            ensure!(parsed > 0.0, "geometry.{field} must be positive");
+            if field == "max_climb_pitch_rad" {
+                ensure!(
+                    parsed < std::f64::consts::FRAC_PI_2,
+                    "geometry.max_climb_pitch_rad must be in (0, pi/2)"
+                );
+            }
+            env.insert(env_key.into(), fmt_num(parsed));
+        }
     }
     if let Some(rcam) = map_at(robot_yaml, "camera") {
         let px = get_f64(Some(rcam), "position_x", Some(0.15))?;
@@ -770,7 +757,7 @@ fn add_nav_env(repo: &Path, robot_yaml: &Value, env: &mut BTreeMap<String, Strin
         let rr = get_f64(Some(rcam), "roll", Some(0.0))?;
         let rp = get_f64(Some(rcam), "pitch", Some(0.0))?;
         let ry = get_f64(Some(rcam), "yaw", Some(0.0))?;
-        if rr.abs() > 1e-6 || rp.abs() > 1e-6 || ry.abs() > 1e-6 {
+        if [px, py, pz, rr, rp, ry].iter().any(|v| v.abs() > 1e-6) {
             env.insert(
                 "LINGTU_NAV_CAMERA_TO_BODY".into(),
                 format!("{px:.6},{py:.6},{pz:.6},{rr:.6},{rp:.6},{ry:.6}"),
@@ -952,7 +939,29 @@ pub fn compile_profile(
     add_slam_env(repo, robot_dir, &mut env)?;
     add_maps_env(repo, cyl_r, clear_below, clear_above, &mut env)?;
     add_explore_env(repo, &mut env)?;
-    if roles.iter().any(|r| r == "camera") {
+    let has_camera = roles.iter().any(|r| r == "camera");
+    env.insert(
+        "LINGTU_NAV_GLASS_DEPTH_ENABLED".into(),
+        if has_camera { "1" } else { "0" }.into(),
+    );
+    for key in [
+        "LINGTU_GLASS_DEPTH_MODEL",
+        "LINGTU_GLASS_MASK_MODEL",
+        "LINGTU_GLASS_MASK_CLASS_IDS",
+        "LINGTU_GLASS_DEPTH_MAX_SIDE",
+        "LINGTU_GLASS_RECON_MIN_INTERVAL_S",
+        "LINGTU_GLASS_OBSERVATION_ZENOH",
+        "LINGTU_TRT_CACHE_DIR",
+        "LINGTU_PERCEPTION_DETECTOR",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                env.insert(key.into(), trimmed.into());
+            }
+        }
+    }
+    if has_camera {
         let include_video = roles.iter().any(|r| r == "video");
         add_camera_env(repo, &robot_yaml, include_video, &mut env)?;
     }
@@ -1049,13 +1058,11 @@ mod tests {
     #[test]
     fn explore_env_matches_run_plan() {
         let (_, env) = compile_profile(&repo(), "go2", "standard").expect("compile go2 standard");
-        assert_eq!(env["LINGTU_NAV_SEGMENT_MAX_DISTANCE_M"], "12.0");
+        assert_eq!(env["LINGTU_NAV_SEGMENT_MAX_DISTANCE_M"], "25.0");
         assert_eq!(env["LINGTU_NAV_SEGMENT_MAX_WAYPOINTS"], "128");
         assert_eq!(env["LINGTU_NAV_SEGMENT_RISK_STOP"], "75.0");
         assert_eq!(env["LINGTU_NAV_SEGMENT_RISK_RESUME"], "68.0");
-        assert_eq!(env["LINGTU_NAV_SEGMENT_MAX_GRID_CELLS"], "262144");
         assert_eq!(env["LINGTU_NAV_SEGMENT_MAP_MAX_AGE_S"], "1.5");
-        assert_eq!(env["LINGTU_NAV_SEGMENT_FUTURE_TOLERANCE_S"], "0.25");
         assert_eq!(env["LINGTU_EXPLORE_REPLAN_PERIOD_S"], "1.5");
         assert_eq!(env["LINGTU_EXPLORE_TICK_HZ"], "2.0");
         assert_eq!(env["LINGTU_EXPLORE_RETURN_HOME"], "1");
@@ -1063,10 +1070,49 @@ mod tests {
         assert_eq!(env["LINGTU_NAV_LIVE_OBSTACLE_MIN_HITS"], "2");
         assert_eq!(env["LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M"], "0.08");
         assert_eq!(env["LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M"], "0.75");
+        assert_eq!(env["LINGTU_NAV_MAX_STEP_HEIGHT_M"], "0.23");
+        assert_eq!(env["LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M"], "0.25");
         assert!(
             !env.contains_key("LINGTU_EXPLORE_ROUTE"),
             "persistent boot must not lock LINGTU_EXPLORE_ROUTE"
         );
+    }
+
+    // Verify Go2, Thunder V4, and minimal robot.yaml emit matching all-terrain geometry env vars.
+    #[test]
+    fn all_terrain_geom_env_parity() {
+        let (_, env_g) = compile_profile(&repo(), "go2", "standard").expect("compile go2");
+        assert_eq!(env_g["LINGTU_NAV_LOWER_BODY_HALF_LENGTH_M"], "0.38");
+        assert_eq!(env_g["LINGTU_NAV_LOWER_BODY_HALF_WIDTH_M"], "0.17");
+        assert_eq!(env_g["LINGTU_NAV_WHEELBASE_HALF_LENGTH_M"], "0.22");
+        assert_eq!(env_g["LINGTU_NAV_TRACK_HALF_WIDTH_M"], "0.14");
+        assert_eq!(env_g["LINGTU_NAV_MAX_CLIMB_PITCH_RAD"], "0.72");
+        assert_eq!(env_g["LINGTU_NAV_MIN_TREAD_DEPTH_M"], "0.2");
+        assert_eq!(env_g["LINGTU_NAV_MAX_STEP_HEIGHT_M"], "0.23");
+        assert_eq!(env_g["LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M"], "0.25");
+
+        let (_, env_t) =
+            compile_profile(&repo(), "doso/thunder_v4", "standard").expect("compile thunder");
+        assert_eq!(env_t["LINGTU_NAV_LOWER_BODY_HALF_LENGTH_M"], "0.5");
+        assert_eq!(env_t["LINGTU_NAV_LOWER_BODY_HALF_WIDTH_M"], "0.31");
+        assert_eq!(env_t["LINGTU_NAV_WHEELBASE_HALF_LENGTH_M"], "0.35");
+        assert_eq!(env_t["LINGTU_NAV_TRACK_HALF_WIDTH_M"], "0.23");
+        assert_eq!(env_t["LINGTU_NAV_MAX_CLIMB_PITCH_RAD"], "0.65");
+        assert_eq!(env_t["LINGTU_NAV_MIN_TREAD_DEPTH_M"], "0.22");
+        assert_eq!(env_t["LINGTU_NAV_MAX_STEP_HEIGHT_M"], "0.25");
+        assert_eq!(env_t["LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M"], "0.25");
+
+        let minimal: Value = serde_yaml::from_str(
+            "geometry:\n  vehicle_length: 0.8\n  vehicle_width: 0.4\nspeed:\n  max_linear: 1.0\n  max_angular: 1.0\n",
+        )
+        .unwrap();
+        let mut env_m = BTreeMap::new();
+        add_nav_env(&repo(), &minimal, &mut env_m).expect("add_nav_env minimal");
+        for &(_, key) in ALL_TERRAIN_GEOM_FIELDS {
+            assert!(!env_m.contains_key(key), "optional {key} must be omitted when unset");
+        }
+        assert_eq!(env_m["LINGTU_NAV_MAX_STEP_HEIGHT_M"], "0.25");
+        assert_eq!(env_m["LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M"], "0.25");
     }
 
     // Verify add_maps_env keeps mapd inflation/layers while leaving LINGTU_EXPLORE_ROUTE unset.
@@ -1092,7 +1138,7 @@ mod tests {
 
         fs::write(
             &path,
-            "parameters:\n  segment:\n    max_distance_m: 8\n    max_waypoints: 64\n  risk.stop_threshold: 70.0\n  risk.resume_threshold: 60.0\n  map_input.max_cells: 131072\n  map_input.max_age_s: 2.0\n  map_input.future_tolerance_s: 0.5\nexplore:\n  replan_period_s: 2.5\n",
+            "parameters:\n  segment:\n    max_distance_m: 8\n    max_waypoints: 64\n  risk.stop_threshold: 70.0\n  risk.resume_threshold: 60.0\n  map_input.max_age_s: 2.0\nexplore:\n  replan_period_s: 2.5\n",
         )
         .unwrap();
         let mut env = BTreeMap::new();
@@ -1101,21 +1147,19 @@ mod tests {
         assert_eq!(env["LINGTU_NAV_SEGMENT_MAX_WAYPOINTS"], "64");
         assert_eq!(env["LINGTU_NAV_SEGMENT_RISK_STOP"], "70.0");
         assert_eq!(env["LINGTU_NAV_SEGMENT_RISK_RESUME"], "60.0");
-        assert_eq!(env["LINGTU_NAV_SEGMENT_MAX_GRID_CELLS"], "131072");
         assert_eq!(env["LINGTU_NAV_SEGMENT_MAP_MAX_AGE_S"], "2.0");
-        assert_eq!(env["LINGTU_NAV_SEGMENT_FUTURE_TOLERANCE_S"], "0.5");
         assert_eq!(env["LINGTU_EXPLORE_REPLAN_PERIOD_S"], "2.5");
 
         fs::write(
             &path,
-            "parameters:\n  segment.max_distance_m: 12.0\n  segment.max_waypoints: 128\n  risk.stop_threshold: 60.0\n  risk.resume_threshold: 70.0\nstandalone:\n  parameters:\n    map_input.max_cells: 262144\n    map_input.max_age_s: 1.5\n    map_input.future_tolerance_s: 0.25\nexplore:\n  replan_period_s: 1.5\n",
+            "parameters:\n  segment.max_distance_m: 12.0\n  segment.max_waypoints: 128\n  risk.stop_threshold: 60.0\n  risk.resume_threshold: 70.0\nstandalone:\n  parameters:\n    map_input.max_age_s: 1.5\nexplore:\n  replan_period_s: 1.5\n",
         )
         .unwrap();
         assert!(add_explore_env(&tmp, &mut BTreeMap::new()).is_err());
 
         fs::write(
             &path,
-            "parameters:\n  segment.max_distance_m: 12.0\n  segment.max_waypoints: 128\n  risk.stop_threshold: 75.0\n  risk.resume_threshold: 68.0\nstandalone:\n  parameters:\n    map_input.max_cells: 262144\n    map_input.max_age_s: 1.5\n    map_input.future_tolerance_s: 0.25\nexplore:\n  tick_hz: 2.0\n",
+            "parameters:\n  segment.max_distance_m: 12.0\n  segment.max_waypoints: 128\n  risk.stop_threshold: 75.0\n  risk.resume_threshold: 68.0\nstandalone:\n  parameters:\n    map_input.max_age_s: 1.5\nexplore:\n  tick_hz: 2.0\n",
         )
         .unwrap();
         assert!(add_explore_env(&tmp, &mut BTreeMap::new()).is_err());

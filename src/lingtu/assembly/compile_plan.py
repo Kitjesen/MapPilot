@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -21,7 +22,7 @@ from lingtu.assembly.config.native_navigation import (
     NATIVE_NAV_ENVIRONMENT,
     compile_native_nav_config,
 )
-from lingtu.assembly.config.native_parameters import PARAMETER_SPECS, resolve_parameters
+from lingtu.assembly.config.native_parameters import resolve_parameters
 from lingtu.assembly.config.product import (
     EnvSpec,
     resolve_env_spec,
@@ -122,8 +123,11 @@ def compile_profile_run_plan(
     )
     host_cfg["capabilities"] = host_caps
     if env_name == "real" and "semantic" in host_caps and env_spec.robot_config is not None:
+        env_detector = str(os.environ.get("LINGTU_PERCEPTION_DETECTOR") or "").strip()
         robot_detector = str(env_spec.robot_config.perception.detector.backend or "").strip()
-        if robot_detector:
+        if env_detector:
+            host_cfg["detector"] = env_detector
+        elif robot_detector:
             host_cfg["detector"] = robot_detector
     spec["host"] = host_cfg
 
@@ -349,44 +353,12 @@ def compile_run_plan(
     product_parameters = product_spec.get("parameters", {})
     if not isinstance(product_parameters, Mapping):
         raise ValueError(f"Product {resolved_product!r} parameters must be a mapping")
-    # Product defaults express the per-axis budget (1 m/s), while a route or
-    # acceptance override may intentionally lower the total path speed. Keep
-    # the local follower axes inside that resolved route budget instead of
-    # letting a stale 1 m/s axis value bypass a lower path cap.
     product_parameters = dict(product_parameters)
     env_parameters = _env_parameters(
         env=env_name,
         implementation=implementation,
         env_spec=graph.envs.get(env_name),
     )
-    if compiled_native_nav.native_nav["local_planner"] == "scan":
-        path_speed = compiled_native_nav.parameters["path_follower_max_speed_mps"]
-        minimum_planner_speed = next(spec.minimum for spec in PARAMETER_SPECS
-                                    if spec.name == "scan_planner.max_velocity_mps")
-        # SCAN initializes above this floor, then applies the actual request speed.
-        planner_speed = max(path_speed, minimum_planner_speed)
-        for axis in ("scan_follower.max_vx_mps", "scan_follower.max_vy_mps"):
-            if axis in product_parameters:
-                product_parameters[axis] = min(float(product_parameters[axis]), path_speed)
-        if product_spec.get("switch_policy") == "online":
-            # Online-switching stacks boot in teleop_avoid; keep autonomous speed budget available.
-            forward_limit = max(
-                compiled_native_nav.parameters["teleop_max_speed_mps"],
-                compiled_native_nav.parameters["path_follower_max_speed_mps"],
-            )
-        else:
-            forward_limit = compiled_native_nav.parameters[
-                "teleop_max_speed_mps"
-                if compiled_native_nav.native_nav["control_mode"] == "teleop_avoid"
-                else "path_follower_max_speed_mps"
-            ]
-        env_parameters = {
-            "scan_planner.max_velocity_mps": planner_speed,
-            "scan_planner.max_acceleration_mps2": compiled_native_nav.parameters["path_follower_max_accel_mps2"],
-            "scan_follower.max_vx_mps": forward_limit,
-            "scan_follower.max_yaw_rate_rad_s": compiled_native_nav.parameters["path_follower_max_yaw_rate_rad_s"],
-            **env_parameters,
-        }
     parameters = resolve_parameters(
         settings_directory=graph.root / "settings",
         env_overrides=env_parameters,
@@ -398,18 +370,6 @@ def compile_run_plan(
             env_spec=graph.envs.get(env_name),
         ),
     ).as_dict()
-    if physical_limits is not None and compiled_native_nav.native_nav["local_planner"] == "scan":
-        max_linear_mps, max_angular_rps = physical_limits
-        parameters["scan_planner.max_velocity_mps"] = max(
-            minimum_planner_speed,
-            min(parameters["scan_planner.max_velocity_mps"], math.hypot(max_linear_mps, max_linear_mps)),
-        )
-        for name, limit in (
-            ("scan_follower.max_vx_mps", max_linear_mps),
-            ("scan_follower.max_vy_mps", max_linear_mps),
-            ("scan_follower.max_yaw_rate_rad_s", max_angular_rps),
-        ):
-            parameters[name] = min(parameters[name], limit)
     return RunPlan.create(
         product=resolved_product,
         product_variant=resolved_product_variant,
@@ -689,6 +649,18 @@ def _quat_wxyz_to_zyx_rpy(q: Sequence[float]) -> tuple[float, float, float]:
     return roll, pitch, yaw
 
 
+_GLASS_FORWARD_ENV_KEYS = (
+    "LINGTU_GLASS_DEPTH_MODEL",
+    "LINGTU_GLASS_MASK_MODEL",
+    "LINGTU_GLASS_MASK_CLASS_IDS",
+    "LINGTU_GLASS_DEPTH_MAX_SIDE",
+    "LINGTU_GLASS_RECON_MIN_INTERVAL_S",
+    "LINGTU_GLASS_OBSERVATION_ZENOH",
+    "LINGTU_TRT_CACHE_DIR",
+    "LINGTU_PERCEPTION_DETECTOR",
+)
+
+
 def _nav_camera_environment(
     *,
     env_spec: EnvSpec,
@@ -697,13 +669,25 @@ def _nav_camera_environment(
 ) -> dict[str, str]:
     if "nav" not in roles:
         return {}
+    env_out: dict[str, str] = {}
+    for key in _GLASS_FORWARD_ENV_KEYS:
+        val = str(os.environ.get(key) or "").strip()
+        if val:
+            env_out[key] = val
     if env_spec.name == "real":
-        env_out: dict[str, str] = {}
+        env_out["LINGTU_NAV_GLASS_DEPTH_ENABLED"] = "1" if "camera" in roles else "0"
         cam = getattr(env_spec.robot_config, "camera", None)
         if cam is not None:
-            if abs(float(cam.roll)) > 1e-6 or abs(float(cam.pitch)) > 1e-6 or abs(float(cam.yaw)) > 1e-6:
-                pose = (cam.position_x, cam.position_y, cam.position_z, cam.roll, cam.pitch, cam.yaw)
-                env_out["LINGTU_NAV_CAMERA_TO_BODY"] = ",".join(f"{float(v):.6f}" for v in pose)
+            pose = (
+                float(cam.position_x),
+                float(cam.position_y),
+                float(cam.position_z),
+                float(cam.roll),
+                float(cam.pitch),
+                float(cam.yaw),
+            )
+            if any(abs(v) > 1e-6 for v in pose):
+                env_out["LINGTU_NAV_CAMERA_TO_BODY"] = ",".join(f"{v:.6f}" for v in pose)
             env_out["LINGTU_NAV_DEPTH_SCALE"] = f"{float(cam.depth_scale):.6g}"
         lidar = getattr(env_spec.robot_config, "lidar", None)
         spec_min = getattr(lidar, "glass_spec_intensity_min", None)
@@ -720,11 +704,10 @@ def _nav_camera_environment(
             if isinstance(pos, Sequence) and len(pos) == 3 and isinstance(quat, Sequence) and len(quat) == 4:
                 roll, pitch, yaw = _quat_wxyz_to_zyx_rpy(quat)
                 pose = (float(pos[0]), float(pos[1]), float(pos[2]), roll, pitch, yaw)
-                return {
-                    "LINGTU_NAV_CAMERA_TO_BODY": ",".join(f"{v:.6f}" for v in pose),
-                    "LINGTU_NAV_DEPTH_SCALE": "0.001",
-                }
-    return {}
+                env_out["LINGTU_NAV_CAMERA_TO_BODY"] = ",".join(f"{v:.6f}" for v in pose)
+                env_out["LINGTU_NAV_DEPTH_SCALE"] = "0.001"
+                env_out["LINGTU_NAV_GLASS_DEPTH_ENABLED"] = "1"
+    return env_out
 
 
 def _process_environment(

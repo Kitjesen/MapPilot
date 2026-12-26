@@ -72,7 +72,7 @@ build-rust:
 	      bins=(--bins) ;; \
 	    *) \
 	      bins=(--bin lingtu_dds_probe --bin slamd --bin slamctl \
-	            --bin lt_pgo --bin lt_loop_verify --bin navd --bin lingtu_operator_keyboard \
+	            --bin navd --bin lingtu_operator_keyboard \
 	            --bin mapd --bin prune --bin lingtu_recorder --bin lingtu_gnss_dds \
 	            --bin livox_sdk2_stream --bin lingtu_driver \
 	            --bin lingtu_camera_dds --bin lingtu_gateway) ;; \

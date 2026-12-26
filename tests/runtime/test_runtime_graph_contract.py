@@ -608,7 +608,6 @@ def test_inspection_reuses_scan_navigation_without_traversability_process() -> N
     assert "tracking" not in graph.products
     assert semantic_nav["native_nav"]["global_planner"] == "octoplanner3d"
     assert semantic_nav["native_nav"]["local_planner"] == "scan"
-    assert semantic_nav["native_nav"]["use_traversability_cost"] is False
     assert "local_planner_collision_scoring" in semantic_nav["capabilities"]
     assert "local_planner_collision_and_traversability_scoring" not in semantic_nav["capabilities"]
     assert "/nav/traversability" not in semantic_nav["topics"]

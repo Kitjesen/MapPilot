@@ -216,6 +216,32 @@ impl<R: Runner> Field<'_, R> {
         }
         let imp = a.implementation.as_deref().unwrap_or("rust");
         vars.push(("LINGTU_GATEWAY_IMPL", imp.into()));
+        if imp == "rust" {
+            if a.profile == "semantic" {
+                vars.push(("LINGTU_ENABLE_AGENT_SIDECAR", "1".into()));
+                vars.push(("LINGTU_AGENT_UPSTREAM_URL", "http://127.0.0.1:5051".into()));
+            } else {
+                vars.push(("LINGTU_ENABLE_AGENT_SIDECAR", "0".into()));
+            }
+        }
+        // Always forward operator glass/detector overrides even when using a cached profile.json.
+        for key in [
+            "LINGTU_GLASS_DEPTH_MODEL",
+            "LINGTU_GLASS_MASK_MODEL",
+            "LINGTU_GLASS_MASK_CLASS_IDS",
+            "LINGTU_GLASS_DEPTH_MAX_SIDE",
+            "LINGTU_GLASS_RECON_MIN_INTERVAL_S",
+            "LINGTU_GLASS_OBSERVATION_ZENOH",
+            "LINGTU_TRT_CACHE_DIR",
+            "LINGTU_PERCEPTION_DETECTOR",
+        ] {
+            if let Ok(val) = std::env::var(key) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    vars.push((key, trimmed.to_owned()));
+                }
+            }
+        }
         fs::create_dir_all(&a.session)?;
         let temp = a
             .session
@@ -244,12 +270,17 @@ impl<R: Runner> Field<'_, R> {
         self.runner.change("stop", &[TARGET.into()])?;
         // PartOf handles an active target. Also clean up independently started units in one check.
         let active_flags = self.runner.active_batch(&deploy.stop_before_start)?;
-        let active_units: Vec<String> = deploy
+        let mut active_units: Vec<String> = deploy
             .stop_before_start
             .iter()
             .zip(active_flags)
             .filter_map(|(u, active)| active.then(|| u.clone()))
             .collect();
+        if !active_units.iter().any(|u| u == "lt-agent.service")
+            && self.runner.active("lt-agent.service").unwrap_or(false)
+        {
+            active_units.push("lt-agent.service".into());
+        }
         if !active_units.is_empty() {
             self.runner.change("stop", &active_units)?;
         }
@@ -368,6 +399,20 @@ impl<R: Runner> Field<'_, R> {
                         })
                     {
                         report["degraded"][unit] = json!(err.to_string());
+                    }
+                }
+                let imp = a.implementation.as_deref().unwrap_or("rust");
+                if imp == "rust" && a.profile == "semantic" {
+                    let sidecar = "lt-agent.service".to_owned();
+                    if let Err(err) = self
+                        .runner
+                        .change("start", std::slice::from_ref(&sidecar))
+                        .and_then(|()| {
+                            ensure!(self.runner.active(&sidecar)?, "service inactive");
+                            Ok(())
+                        })
+                    {
+                        report["degraded"][&sidecar] = json!(err.to_string());
                     }
                 }
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
@@ -626,7 +671,37 @@ mod tests {
         let env_txt = fs::read_to_string(tmp.join("session.env")).unwrap();
         assert!(env_txt.contains("LINGTU_ROBOT=\"unitree/go2\""));
         assert!(env_txt.contains("LINGTU_CAMERA_DRIVER=\"realsense_native\""));
+        assert!(env_txt.contains("LINGTU_NAV_GLASS_DEPTH_ENABLED=\"1\""));
+        assert!(env_txt.contains("LINGTU_ENABLE_AGENT_SIDECAR=\"0\""));
         assert!(env_txt.contains("LINGTU_LIVOX_CONFIG_JSON="));
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn semantic_session_enables_agent_sidecar() {
+        let mut args = Args::parse(
+            ["up", "--profile", "semantic", "--robot", "go2", "--gateway-impl", "rust"]
+                .map(String::from)
+                .to_vec(),
+        )
+        .unwrap();
+        let tmp = std::env::temp_dir().join(format!("lt_sem_{}", uuid::Uuid::new_v4()));
+        args.state = tmp.clone();
+        args.session = tmp.clone();
+        args.current = tmp.join("current.json");
+        args.plans = tmp.join("missing_plans");
+        fs::create_dir_all(&tmp).unwrap();
+        let f = Field {
+            args: &args,
+            runner: &Mock::default(),
+            gw: Gateway::new("http://localhost").unwrap(),
+        };
+        let record = f.write_session().unwrap().expect("expected session record");
+        assert_eq!(record["product_variant"], "semantic");
+        let env_txt = fs::read_to_string(tmp.join("session.env")).unwrap();
+        assert!(env_txt.contains("LINGTU_ENABLE_AGENT_SIDECAR=\"1\""));
+        assert!(env_txt.contains("LINGTU_AGENT_UPSTREAM_URL=\"http://127.0.0.1:5051\""));
+        assert!(env_txt.contains("LINGTU_NAV_GLASS_DEPTH_ENABLED=\"1\""));
         fs::remove_dir_all(tmp).unwrap();
     }
 }

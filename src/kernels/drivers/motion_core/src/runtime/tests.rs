@@ -29,7 +29,7 @@ type BoxStream<T> = Pin<Box<dyn tokio_stream::Stream<Item = Result<T, Status>> +
 use crate::common::{
     AdapterDiagnostics, BodyAction, BodyResult, BodyState, Capabilities, ControlState,
     ExternalState, HealthState, Posture, Velocity, CMD_DAMP, CMD_DISABLE_MOTORS,
-    CMD_ENABLE_MOTORS, CMD_STAND, CMD_SWITCH_PROFILE, K_DRIVER_MOTION_PRINCIPAL,
+    CMD_ENABLE_MOTORS, CMD_SIT, CMD_STAND, CMD_SWITCH_PROFILE, K_DRIVER_MOTION_PRINCIPAL,
 };
 use crate::config::DriverConfig;
 use crate::core::Limits;
@@ -193,7 +193,8 @@ impl Body for MockLoopBody {
                 let h = s.host.clone();
                 let mut samp = make_sample(sc, &h, 0.2);
                 if sc == "stale" {
-                    samp.source_boottime_ns = samp.source_boottime_ns.saturating_sub(1_000_000_000);
+                    samp.source_boottime_ns = samp.source_boottime_ns.max(1_000_000_000);
+                    samp.receive_boottime_ns = samp.source_boottime_ns.saturating_add(3_000_000_000);
                 }
                 s.pending = Some(samp);
                 30
@@ -203,6 +204,7 @@ impl Body for MockLoopBody {
                     | "unready"
                     | "recovery"
                     | "writer_missing"
+                    | "writer_ambiguous"
                     | "lease_idle"
                     | "lease_preempt"
                     | "lease_release"
@@ -659,15 +661,12 @@ fn loop_writer_missing_uses_watchdog() {
 }
 
 #[test]
-fn loop_writer_ambiguous_stops_cleanly() {
+fn loop_writer_ambiguous_warns_without_stopping() {
     let s = run_loop_scenario("writer_ambiguous");
-    assert!(s.sent.is_empty());
-    assert!(s.stop_calls >= 1);
+    assert_eq!(s.sent.len(), 1);
+    assert_eq!(s.sent[0].vx_mps, 0.1);
+    assert_eq!(s.stop_calls, 1);
     assert_eq!(s.zero_outputs.last(), Some(&true));
-    assert_eq!(
-        s.control_states.first().map(|c| c.reason.as_str()),
-        Some("ambiguous_cmd_vel_writers")
-    );
 }
 
 #[test]
@@ -754,12 +753,12 @@ fn loop_lease_moving_state() {
     );
 }
 
-// Continuous non-lease motion must keep publishing fresh control state instead of
-// starving behind loop-start now_ns.
+// Continuous non-lease motion publishes fresh control state and skips 10 Hz refresh_control.
 #[test]
 fn loop_moving_state() {
     let s = run_loop_scenario("continuous");
     assert!(s.sent.len() >= 12);
+    assert_eq!(s.refresh_calls, 1);
     let published = s
         .control_states
         .iter()
@@ -1689,15 +1688,36 @@ fn doso_lease_walk_spacing_ack_and_preempt() {
         assert!(st.first_vel.is_zero());
     }
 
+    // Initial zero ack does not throttle the first real motion command, while an immediate
+    // follow-up non-zero RPC within 19 ms is still skipped non-blockingly.
+    let first_move = client.move_vel(Velocity {
+        vx_mps: 0.25,
+        vy_mps: -0.5,
+        yaw_rps: 1.0,
+    });
+    assert!(first_move.ok && first_move.accepted && first_move.calls == 1);
+    assert_eq!(srv.state.lock().unwrap().walk_calls, 2);
+
+    let fast_start = Instant::now();
+    let skipped = client.move_vel(Velocity {
+        vx_mps: 0.25,
+        vy_mps: -0.5,
+        yaw_rps: 1.0,
+    });
+    assert!(skipped.ok && skipped.accepted && skipped.calls == 0);
+    assert!(fast_start.elapsed() < Duration::from_millis(15));
+    assert_eq!(srv.state.lock().unwrap().walk_calls, 2);
+
+    thread::sleep(Duration::from_millis(20));
     let moved = client.move_vel(Velocity {
         vx_mps: 0.25,
         vy_mps: -0.5,
         yaw_rps: 1.0,
     });
-    assert!(moved.ok && moved.accepted);
+    assert!(moved.ok && moved.accepted && moved.calls == 1);
     {
         let st = srv.state.lock().unwrap();
-        assert_eq!(st.walk_calls, 2);
+        assert_eq!(st.walk_calls, 3);
         let spacing = st.last_at.unwrap().duration_since(st.first_at.unwrap());
         assert!(spacing >= Duration::from_millis(18), "spacing was {spacing:?}");
         assert!((st.last_vel.vx_mps - 0.25).abs() < 1e-9);
@@ -1964,16 +1984,16 @@ fn doso_posture_control_end_to_end_via_bridge() {
     };
 
     let r1 = req("stand-1", CMD_STAND, "");
-    let stand = posture.request(&r1, &mut BodyBridge::new(&mut client), "", false, false);
+    let stand = posture.request(&r1, &mut BodyBridge::new(&mut client), "", false);
     assert!(stand.ack.accepted);
     // Replay must return cached ACK without issuing a second StandUp.
-    let replay = posture.request(&r1, &mut BodyBridge::new(&mut client), "", false, false);
+    let replay = posture.request(&r1, &mut BodyBridge::new(&mut client), "", false);
     assert!(replay.ack.accepted);
 
     let r2 = req("disable-1", CMD_DISABLE_MOTORS, "");
     assert!(
         posture
-            .request(&r2, &mut BodyBridge::new(&mut client), "", false, false)
+            .request(&r2, &mut BodyBridge::new(&mut client), "", false)
             .ack
             .accepted
     );
@@ -1981,7 +2001,7 @@ fn doso_posture_control_end_to_end_via_bridge() {
     let r3 = req("switch-1", CMD_SWITCH_PROFILE, "stair-test");
     assert!(
         posture
-            .request(&r3, &mut BodyBridge::new(&mut client), "", false, false)
+            .request(&r3, &mut BodyBridge::new(&mut client), "", false)
             .ack
             .accepted
     );
@@ -1989,7 +2009,7 @@ fn doso_posture_control_end_to_end_via_bridge() {
     let r4 = req("enable-1", CMD_ENABLE_MOTORS, "");
     assert!(
         posture
-            .request(&r4, &mut BodyBridge::new(&mut client), "", false, false)
+            .request(&r4, &mut BodyBridge::new(&mut client), "", false)
             .ack
             .accepted
     );
@@ -2052,6 +2072,7 @@ fn doso_external_grpc_owner_unleased_and_preempt() {
 
     // Acquire our own lease, then get preempted by "doso-app" (still grpc_lease_active == true).
     assert!(client.refresh().ok);
+    thread::sleep(Duration::from_millis(20));
     {
         let mut st = srv.state.lock().unwrap();
         st.reject_next = true;
@@ -2312,18 +2333,22 @@ impl Go2Transport for MockGo2Transport {
     }
 
     fn stand_up(&mut self) -> i32 {
+        self.state.lock().unwrap().calls.push("stand_up");
         0
     }
 
     fn sit(&mut self) -> i32 {
+        self.state.lock().unwrap().calls.push("sit");
         0
     }
 
     fn recovery_stand(&mut self) -> i32 {
+        self.state.lock().unwrap().calls.push("recovery_stand");
         0
     }
 
     fn damp(&mut self) -> i32 {
+        self.state.lock().unwrap().calls.push("damp");
         0
     }
 
@@ -2385,9 +2410,6 @@ fn go2_timeout_and_rejection_codes() {
     let stopped = body.stop();
     assert!(!stopped.confirms_stop());
     assert_eq!(stopped.state.reason, "stop_timeout:code=3104");
-    let reacquired = body.refresh();
-    assert!(!reacquired.ok);
-    assert_eq!(reacquired.error, "rpc_timeout:code=3104");
 
     let (mut body, sdk, _) = make_mock_go2();
     sdk.lock().unwrap().move_code = 42;
@@ -2399,17 +2421,45 @@ fn go2_timeout_and_rejection_codes() {
     assert!(!rejected.accepted && !rejected.transport_ok);
     assert_eq!(rejected.state.reason, "command_rejected:code=42");
 
+    // Transient < 3 consecutive GO2_RPC_TIMEOUT keeps control_assured with reason "rpc_timeout".
     sdk.lock().unwrap().move_code = GO2_RPC_TIMEOUT;
-    let timed_out = body.move_vel(Velocity {
+    let t1 = body.move_vel(Velocity {
         vx_mps: 0.5,
         vy_mps: 0.0,
         yaw_rps: 0.0,
     });
-    assert!(!timed_out.accepted);
-    assert_eq!(timed_out.error, "rpc_timeout:code=3104");
+    assert!(!t1.accepted && !t1.transport_ok && t1.state.control_assured);
+    assert_eq!(t1.state.reason, "rpc_timeout");
 
+    let t2 = body.move_vel(Velocity {
+        vx_mps: 0.5,
+        vy_mps: 0.0,
+        yaw_rps: 0.0,
+    });
+    assert!(!t2.accepted && !t2.transport_ok && t2.state.control_assured);
+    assert_eq!(t2.state.reason, "rpc_timeout");
+
+    // 3rd consecutive timeout drops control_assured.
+    let t3 = body.move_vel(Velocity {
+        vx_mps: 0.5,
+        vy_mps: 0.0,
+        yaw_rps: 0.0,
+    });
+    assert!(!t3.accepted && !t3.transport_ok && !t3.state.control_assured);
+    assert_eq!(t3.error, "rpc_timeout:code=3104");
+
+    // Any successful RPC resets the consecutive timeout counter.
     assert!(body.move_vel(Velocity::default()).accepted);
-    assert_eq!(sdk.lock().unwrap().calls, vec!["move", "move", "stop"]);
+    let t4 = body.move_vel(Velocity {
+        vx_mps: 0.5,
+        vy_mps: 0.0,
+        yaw_rps: 0.0,
+    });
+    assert!(t4.state.control_assured && t4.state.reason == "rpc_timeout");
+    assert_eq!(
+        sdk.lock().unwrap().calls,
+        vec!["move", "move", "move", "move", "stop", "move"]
+    );
 }
 
 #[test]
@@ -2433,8 +2483,8 @@ fn go2_acquisition_hot_path_and_reacquire() {
     sdk.lock().unwrap().calls.clear();
 
     let acquired = body.refresh();
-    assert!(acquired.state.ready && acquired.calls == 3);
-    assert_eq!(sdk.lock().unwrap().calls, vec!["stop", "get", "disable"]);
+    assert!(acquired.state.ready && acquired.calls == 2);
+    assert_eq!(sdk.lock().unwrap().calls, vec!["get", "disable"]);
     sdk.lock().unwrap().calls.clear();
 
     for _ in 0..100 {
@@ -2452,6 +2502,7 @@ fn go2_acquisition_hot_path_and_reacquire() {
     assert!(body.move_vel(Velocity::default()).accepted);
     assert_eq!(sdk.lock().unwrap().calls, vec!["move", "stop"]);
 
+    // stop() must not reset factory_avoidance_attempted or require a blocking StopMove() on resume.
     assert!(body.stop().confirms_stop());
     sdk.lock().unwrap().enabled = true;
     sdk.lock().unwrap().calls.clear();
@@ -2464,25 +2515,19 @@ fn go2_acquisition_hot_path_and_reacquire() {
         .accepted);
     assert_eq!(sdk.lock().unwrap().calls, vec!["move"]);
     sdk.lock().unwrap().calls.clear();
-    assert!(body.refresh().ok);
-    assert_eq!(sdk.lock().unwrap().calls, vec!["stop", "get", "disable"]);
+    let resumed = body.refresh();
+    assert!(resumed.ok && resumed.calls == 0);
+    assert!(sdk.lock().unwrap().calls.is_empty());
 
     // Already disabled avoidance skips SwitchSet.
     let (mut body2, sdk2, _) = make_mock_go2();
     sdk2.lock().unwrap().enabled = false;
     assert!(body2.refresh().ok);
-    assert_eq!(sdk2.lock().unwrap().calls, vec!["stop", "get"]);
+    assert_eq!(sdk2.lock().unwrap().calls, vec!["get"]);
 }
 
 #[test]
 fn go2_acquisition_best_effort_avoid_switch() {
-    // Initial stop_move failure still blocks readiness.
-    let (mut body, sdk, _) = make_mock_go2();
-    sdk.lock().unwrap().stop_code = 42;
-    let res = body.refresh();
-    assert!(!res.ok && !res.state.ready);
-    assert_eq!(sdk.lock().unwrap().calls, vec!["stop"]);
-
     // Factory avoid_switch RPC failures or unsupported firmware must never block Go2 readiness.
     for failure in 1..=3 {
         let (mut body, sdk, _) = make_mock_go2();
@@ -2524,7 +2569,7 @@ fn go2_stale_state_and_posture_modes() {
     telemetry.on_sport(default_go2_sport());
     sdk.lock().unwrap().calls.clear();
     assert!(body.refresh().ok);
-    assert_eq!(sdk.lock().unwrap().calls, vec!["stop", "get", "disable"]);
+    assert!(sdk.lock().unwrap().calls.is_empty());
 
     // Tilted attitude (e.g. steep stairs) is reported as telemetry only; Sport controller owns balance.
     telemetry.on_sport(Go2SportSample {
@@ -2769,6 +2814,184 @@ fn go2_runner_forwards_velocity_under_tilt() {
     assert_eq!(calls.as_slice(), &["move"]);
 }
 
+// Go2 inspect_control reports truthful motors_enabled=false and exact fsm in lying (5),
+// damped (7), and sitting (10) states while CMD_STAND still succeeds in phase 0;
+// mid-recovery (8) and stale telemetry fail closed.
+#[test]
+fn go2_stand_from_grounded_modes() {
+    for (idx, (mode, expected_fsm)) in [(5u8, "lying"), (7, "damping"), (10, "sitting")]
+        .into_iter()
+        .enumerate()
+    {
+        let (mut body, sdk, telemetry) = make_mock_go2();
+        telemetry.on_sport(Go2SportSample {
+            mode,
+            ..default_go2_sport()
+        });
+        let inspected = body.inspect_control();
+        assert!(inspected.ok && inspected.transport_ok && inspected.state.connected);
+        assert!(
+            !inspected.state.motors_enabled,
+            "Go2 mode={mode} must report motors_enabled=false"
+        );
+        assert!(!inspected.state.ready && !inspected.state.control_assured);
+        assert_eq!(inspected.state.fsm, expected_fsm);
+        assert_eq!(inspected.state.owner, "none");
+        assert!(inspected.state.owner_id.is_empty());
+
+        let mut posture = PostureControl::new();
+        let req = PostureRequest {
+            producer_boot_id: "nav-boot".to_string(),
+            client_id: "operator".to_string(),
+            request_id: format!("go2-stand-{idx}"),
+            action: CMD_STAND,
+            phase: 0,
+            profile_name: String::new(),
+            external_session_id: String::new(),
+        };
+        let reply = posture.request(&req, &mut BodyBridge::new(&mut body), "", false);
+        assert!(
+            reply.ack.final_result && reply.ack.accepted,
+            "CMD_STAND from Go2 mode={mode} failed: {:?}",
+            reply.ack
+        );
+        assert_eq!(reply.ack.reason, "body_action_accepted");
+        assert_eq!(sdk.lock().unwrap().calls, vec!["stand_up"]);
+    }
+
+    // Recovery transition (mode=8) reports transitioning + motors_enabled=false and rejects stand.
+    let (mut body, sdk, telemetry) = make_mock_go2();
+    telemetry.on_sport(Go2SportSample {
+        mode: 8,
+        ..default_go2_sport()
+    });
+    let rec_inspected = body.inspect_control();
+    assert!(rec_inspected.ok && rec_inspected.state.connected);
+    assert!(!rec_inspected.state.motors_enabled);
+    assert_eq!(rec_inspected.state.fsm, "transitioning");
+    let mut posture = PostureControl::new();
+    let rec_req = PostureRequest {
+        producer_boot_id: "nav-boot".to_string(),
+        client_id: "operator".to_string(),
+        request_id: "go2-stand-rec".to_string(),
+        action: CMD_STAND,
+        phase: 0,
+        profile_name: String::new(),
+        external_session_id: String::new(),
+    };
+    let rec_reply = posture.request(&rec_req, &mut BodyBridge::new(&mut body), "", false);
+    assert!(rec_reply.ack.final_result && !rec_reply.ack.accepted);
+    assert_eq!(rec_reply.ack.reason, "body_transition_active");
+    assert!(sdk.lock().unwrap().calls.is_empty());
+
+    // Stale sport telemetry reports disconnected/unknown/motors_enabled=false and fails closed.
+    thread::sleep(Duration::from_millis(550));
+    let stale_inspected = body.inspect_control();
+    assert!(!stale_inspected.ok && stale_inspected.transport_ok);
+    assert!(!stale_inspected.state.connected && !stale_inspected.state.motors_enabled);
+    assert_eq!(stale_inspected.state.fsm, "unknown");
+    let stale_req = PostureRequest {
+        request_id: "go2-stand-stale".to_string(),
+        ..rec_req
+    };
+    let stale_reply =
+        posture.request(&stale_req, &mut BodyBridge::new(&mut body), "", false);
+    assert!(stale_reply.ack.final_result && !stale_reply.ack.accepted);
+    assert_eq!(stale_reply.ack.reason, "sport_state_stale");
+}
+
+// Go2 CMD_SIT from standing (mode=1) succeeds after stop(): phase 0 asks for
+// stop_required, phase 1 stops and sits.
+#[test]
+fn go2_sit_from_standing_after_stop() {
+    let (mut body, sdk, telemetry) = make_mock_go2();
+    assert!(body.refresh().ok);
+    let ready_snap = body.inspect_control();
+    assert!(ready_snap.ok && ready_snap.state.ready && ready_snap.state.motors_enabled);
+    assert_eq!(ready_snap.state.fsm, "standing");
+    assert_eq!(ready_snap.state.owner, "driver");
+    assert_eq!(ready_snap.state.owner_id, K_DRIVER_MOTION_PRINCIPAL);
+
+    assert!(body.stop().confirms_stop());
+    telemetry.on_sport(Go2SportSample {
+        mode: 1,
+        ..default_go2_sport()
+    });
+    let stopped_snap = body.inspect_control();
+    assert!(stopped_snap.ok && stopped_snap.state.ready && stopped_snap.state.motors_enabled);
+    assert_eq!(stopped_snap.state.fsm, "standing");
+    sdk.lock().unwrap().calls.clear();
+
+    let mut posture = PostureControl::new();
+    let p0 = PostureRequest {
+        producer_boot_id: "nav-boot".to_string(),
+        client_id: "operator".to_string(),
+        request_id: "go2-sit-1".to_string(),
+        action: CMD_SIT,
+        phase: 0,
+        profile_name: String::new(),
+        external_session_id: String::new(),
+    };
+    let r0 = posture.request(&p0, &mut BodyBridge::new(&mut body), "", false);
+    assert!(!r0.ack.final_result, "standing CMD_SIT must require stop phase: {:?}", r0.ack);
+    assert_eq!(r0.ack.reason, "stop_required");
+
+    let p1 = PostureRequest { phase: 1, ..p0 };
+    let r1 = posture.request(&p1, &mut BodyBridge::new(&mut body), "nav-boot", true);
+    assert!(
+        r1.ack.final_result && r1.ack.accepted,
+        "phase 1 CMD_SIT failed: {:?}",
+        r1.ack
+    );
+    assert_eq!(r1.ack.reason, "body_action_accepted");
+    assert_eq!(sdk.lock().unwrap().calls, vec!["stop", "sit"]);
+}
+
+// Polling inspect_control while posture_control holds motion after CMD_DAMP must keep
+// motors_enabled=false and fsm="damping" rather than overwriting safety telemetry.
+#[test]
+fn go2_damp_keeps_motors_off() {
+    let (mut body, sdk, telemetry) = make_mock_go2();
+    assert!(body.refresh().ok);
+    sdk.lock().unwrap().calls.clear();
+
+    let mut posture = PostureControl::new();
+    let damp_req = PostureRequest {
+        producer_boot_id: "nav-boot".to_string(),
+        client_id: "gateway-estop".to_string(),
+        request_id: "go2-damp-1".to_string(),
+        action: CMD_DAMP,
+        phase: 0,
+        profile_name: String::new(),
+        external_session_id: String::new(),
+    };
+    let damp_reply = posture.request(&damp_req, &mut BodyBridge::new(&mut body), "", false);
+    assert!(damp_reply.ack.final_result && damp_reply.ack.accepted);
+    assert!(posture.holds_motion());
+
+    telemetry.on_sport(Go2SportSample {
+        mode: 7,
+        ..default_go2_sport()
+    });
+    let inspected = body.inspect_control();
+    assert!(inspected.ok && inspected.state.connected);
+    assert!(!inspected.state.motors_enabled);
+    assert!(!inspected.state.ready);
+    assert_eq!(inspected.state.fsm, "damping");
+    posture.observe_control(&body.state(), &inspected.state);
+    assert!(posture.holds_motion());
+
+    let stand_req = PostureRequest {
+        request_id: "go2-stand-after-damp".to_string(),
+        action: CMD_STAND,
+        ..damp_req
+    };
+    let stand_reply =
+        posture.request(&stand_req, &mut BodyBridge::new(&mut body), "", false);
+    assert!(stand_reply.ack.final_result && stand_reply.ack.accepted);
+    assert_eq!(sdk.lock().unwrap().calls, vec!["damp", "stand_up"]);
+}
+
 // ============================================================================
 // Part 4: P0-01 / P0-03 / P0-04 DosoBody telemetry, online switch & CMD_DAMP tests
 // ============================================================================
@@ -2913,13 +3136,14 @@ fn doso_telemetry_overtemp_and_fatal_motor_fault() {
     loop {
         let inspected = client.inspect_control();
         if inspected.state.telemetry.max_motor_temp_c.is_some() {
-            // Brainstem ControlStatus.critical_motor_fault is authoritative for control gating;
-            // polled MotorState telemetry surfaces unrecoverable/critical status via health().
+            // Brainstem ControlStatus.critical_motor_fault is authoritative; driver surfaces
+            // temperature and fatal error flags as telemetry without synthetic fault overrides.
+            assert!((inspected.state.telemetry.max_motor_temp_c.unwrap() - 86.0).abs() < 1e-4);
             assert!(!inspected.state.critical_fault);
             assert_eq!(inspected.state.telemetry.fault_recoverable, Some(false));
             let h = client.health();
-            assert!(!h.healthy);
-            assert_eq!(h.reason, "critical_motor_fault");
+            assert!(h.healthy);
+            assert_eq!(h.reason, "healthy");
             break;
         }
         assert!(Instant::now() < dl, "timed out waiting for motor fault telemetry");
@@ -2973,7 +3197,7 @@ fn doso_cmd_damp_overrides_yunzhuo_owner() {
         profile_name: String::new(),
         external_session_id: String::new(),
     };
-    let reply = posture.request(&damp_req, &mut BodyBridge::new(&mut client), "", false, false);
+    let reply = posture.request(&damp_req, &mut BodyBridge::new(&mut client), "", false);
     assert!(reply.ack.final_result && reply.ack.accepted);
     assert_eq!(reply.ack.reason, "motors_damped");
     assert_eq!(srv.state.lock().unwrap().damp_calls, 1);
@@ -3001,4 +3225,125 @@ fn doso_motor_power_off_sends_lease_auth_headers_without_self_lockout() {
     assert_eq!(st.last_disable_token.as_deref(), Some("test-token"));
     assert_eq!(st.last_disable_client_id.as_deref(), Some(K_DRIVER_MOTION_PRINCIPAL));
     assert!(!st.motors_enabled);
+}
+
+// DosoBody declares explicit motor_power control, so CMD_STAND must remain rejected with
+// motors_disabled whenever motors_enabled is false (both grounded and damped).
+#[test]
+fn doso_stand_requires_motors() {
+    for (idx, fsm_kind) in [CMS_STATE_GROUNDED, CMS_STATE_DAMPING].into_iter().enumerate() {
+        let srv = TestBrainstemServer::start(MockBrainstemState {
+            fsm_kind,
+            motors_enabled: false,
+            query_owner: CONTROL_OWNER_NONE,
+            ..MockBrainstemState::default()
+        });
+        let mut client = srv.client();
+        let mut posture = PostureControl::new();
+        let req = PostureRequest {
+            producer_boot_id: "nav-boot".to_string(),
+            client_id: "operator".to_string(),
+            request_id: format!("doso-stand-off-{idx}"),
+            action: CMD_STAND,
+            phase: 0,
+            profile_name: String::new(),
+            external_session_id: String::new(),
+        };
+        let reply = posture.request(&req, &mut BodyBridge::new(&mut client), "", false);
+        assert!(reply.ack.final_result && !reply.ack.accepted);
+        assert_eq!(reply.ack.reason, "motors_disabled");
+        assert_eq!(srv.state.lock().unwrap().stand_calls, 0);
+    }
+}
+
+// 3 consecutive Go2 RPC timeouts must not stack a blocking StopMove() inside stop_output.
+#[test]
+fn go2_rpc_timeout_no_stop_pileup() {
+    struct TimeoutBus {
+        host: String,
+        running: Arc<AtomicBool>,
+        published: Vec<ControlState>,
+    }
+
+    impl DriverBus for TimeoutBus {
+        fn host_boot_id(&self) -> &str {
+            &self.host
+        }
+        fn matched_cmd_writers(&self) -> u32 {
+            1
+        }
+        fn take_latest(&mut self) -> ReadResult {
+            ReadResult {
+                latest: Some(make_sample("go2_timeout", &self.host, 0.2)),
+                valid_samples: 1,
+            }
+        }
+        fn take_posture_request(&mut self) -> Option<PostureRequest> {
+            None
+        }
+        fn take_external(&mut self) -> ExternalRead {
+            ExternalRead::default()
+        }
+        fn write_control_state(
+            &mut self,
+            state: &ControlState,
+            _zero_output: bool,
+            _stamp_s: f64,
+        ) -> bool {
+            self.published.push(state.clone());
+            if (!state.control_assured && state.reason.starts_with("rpc_timeout"))
+                || self.published.len() >= 20
+            {
+                self.running.store(false, Ordering::SeqCst);
+            }
+            true
+        }
+        fn write_posture_ack(&mut self, _ack: &PostureAck, _stamp_s: f64) -> bool {
+            true
+        }
+        fn write_external_state(&mut self, _state: &ExternalState, _stamp_s: f64) -> bool {
+            true
+        }
+        fn write_joint_state(&mut self, _state: &JointState) -> bool {
+            true
+        }
+    }
+
+    let (mut body, sdk, _) = make_mock_go2();
+    assert!(body.refresh().state.ready);
+    sdk.lock().unwrap().calls.clear();
+    sdk.lock().unwrap().move_code = GO2_RPC_TIMEOUT;
+
+    let running = Arc::new(AtomicBool::new(true));
+    let mut bus = TimeoutBus {
+        host: "test-host".to_string(),
+        running: Arc::clone(&running),
+        published: Vec::new(),
+    };
+    let status_file = std::env::temp_dir()
+        .join(format!("lt_go2_timeout_{}.json", steady_now_ns()))
+        .to_string_lossy()
+        .into_owned();
+    let cfg = DriverConfig {
+        robot: "go2".to_string(),
+        network_interface: "eth0".to_string(),
+        poll_hz: 100.0,
+        limits: Limits {
+            max_linear_mps: 1.0,
+            max_angular_rps: 1.0,
+            command_timeout_ns: 450_000_000,
+        },
+        reconnect_delay_ms: 1000,
+        status_file: status_file.clone(),
+        ..DriverConfig::default()
+    };
+
+    let res = run_driver_loop(&cfg, &mut body, &mut bus, &running);
+    let _ = std::fs::remove_file(&status_file);
+    assert!(res.is_ok(), "go2 timeout loop failed: {res:?}");
+
+    // 3 timed-out moves + 1 shutdown stop only — zero redundant stop_move inside stop_output.
+    assert_eq!(sdk.lock().unwrap().calls, vec!["move", "move", "move", "stop"]);
+    assert!(bus.published.iter().any(|s| s.control_assured && s.reason == "rpc_timeout"));
+    assert!(bus.published.iter().any(|s| !s.control_assured && s.reason == "rpc_timeout:code=3104"));
 }

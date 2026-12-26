@@ -19,11 +19,10 @@ use crate::http_util::{
     error_response, is_safe_id, iso_now_utc, json_response, parse_query_map, unix_now_s,
     OptionalJsonBody,
 };
-use crate::state::{GatewayState, DEFAULT_FRESHNESS_SECS};
+use crate::state::{env_nonempty, home_dir, GatewayState, DEFAULT_FRESHNESS_SECS};
 use crate::zenoh_bridge::nav_status_file;
 
 const REAL_RUNTIME_CONTRACT: &str = "thunder_real_runtime_v1";
-const KNOWN_ROBOT_SENSORS: &[&str] = &["imu", "joints", "motors", "voltages", "lidar", "camera", "gnss"];
 
 #[derive(Debug, Default, Deserialize)]
 pub struct FieldCheckRequest {
@@ -66,20 +65,8 @@ fn json_no_store(status: StatusCode, payload: Value) -> Response {
     resp
 }
 
-fn home_dir() -> Option<PathBuf> {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-}
-
 fn read_gnss_location_blocking() -> Value {
-    let path = std::env::var("LINGTU_GNSS_STATUS_FILE")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    let path = env_nonempty(&["LINGTU_GNSS_STATUS_FILE"])
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/dev/shm/lingtu/gnss_status.json"));
 
@@ -175,18 +162,17 @@ fn read_gnss_location_blocking() -> Value {
 }
 
 fn read_amap_config_blocking() -> Value {
+    let amap_reply = |state: &str, key: Value| {
+        json!({"state": state, "key": key, "service_host": "/_AMapService"})
+    };
     let mut key = std::env::var("LINGTU_AMAP_KEY").unwrap_or_default();
     let mut code = std::env::var("LINGTU_AMAP_SECURITY_CODE").unwrap_or_default();
     if key.is_empty() && code.is_empty() {
-        let path = std::env::var("LINGTU_AMAP_CONFIG")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
+        let path = env_nonempty(&["LINGTU_AMAP_CONFIG"])
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 if cfg!(windows) {
-                    std::env::var("LOCALAPPDATA")
-                        .ok()
+                    env_nonempty(&["LOCALAPPDATA"])
                         .map(PathBuf::from)
                         .or_else(home_dir)
                         .unwrap_or_else(|| PathBuf::from("."))
@@ -199,57 +185,28 @@ fn read_amap_config_blocking() -> Value {
         let raw = match fs::read_to_string(&path) {
             Ok(s) => s,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return json!({
-                    "state": "missing",
-                    "key": Value::Null,
-                    "service_host": "/_AMapService",
-                });
+                return amap_reply("missing", Value::Null);
             }
-            Err(_) => {
-                return json!({
-                    "state": "invalid",
-                    "key": Value::Null,
-                    "service_host": "/_AMapService",
-                });
-            }
+            Err(_) => return amap_reply("invalid", Value::Null),
         };
-        let cleaned = raw.trim_start_matches('\u{feff}');
-        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(cleaned) else {
-            return json!({
-                "state": "invalid",
-                "key": Value::Null,
-                "service_host": "/_AMapService",
-            });
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
+            return amap_reply("invalid", Value::Null);
         };
-        let Some(k) = obj.get("key").and_then(Value::as_str) else {
-            return json!({
-                "state": "invalid",
-                "key": Value::Null,
-                "service_host": "/_AMapService",
-            });
-        };
-        let Some(c) = obj.get("security_code").and_then(Value::as_str) else {
-            return json!({
-                "state": "invalid",
-                "key": Value::Null,
-                "service_host": "/_AMapService",
-            });
+        let (Some(k), Some(c)) = (
+            obj.get("key").and_then(Value::as_str),
+            obj.get("security_code").and_then(Value::as_str),
+        ) else {
+            return amap_reply("invalid", Value::Null);
         };
         key = k.to_owned();
         code = c.to_owned();
     }
-    let key = key.trim();
-    let code = code.trim();
-    let state = if !key.is_empty() && !code.is_empty() {
-        "configured"
+    let (key, code) = (key.trim(), code.trim());
+    if !key.is_empty() && !code.is_empty() {
+        amap_reply("configured", Value::String(key.to_owned()))
     } else {
-        "incomplete"
-    };
-    json!({
-        "state": state,
-        "key": if state == "configured" { Value::String(key.to_owned()) } else { Value::Null },
-        "service_host": "/_AMapService",
-    })
+        amap_reply("incomplete", Value::Null)
+    }
 }
 
 fn build_imu_live_payload(state: &GatewayState, after: u64) -> Value {
@@ -257,32 +214,7 @@ fn build_imu_live_payload(state: &GatewayState, after: u64) -> Value {
     let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
     let fresh = tel.imu.updated_at.is_some_and(|t| t.elapsed() <= freshness);
     let age_s = tel.imu.updated_at.map(|t| t.elapsed().as_secs_f64());
-    let samples: Vec<Value> = tel
-        .imu
-        .history
-        .iter()
-        .filter(|s| s.seq > after)
-        .map(|s| {
-            json!({
-                "seq": s.seq,
-                "stamp_s": s.stamp_s,
-                "frame_id": s.frame_id,
-                "orientation": s.orientation,
-                "angular_velocity": s.angular_velocity,
-                "linear_acceleration": s.linear_acceleration,
-            })
-        })
-        .collect();
-    let latest = tel.imu.latest.as_ref().map(|s| {
-        json!({
-            "seq": s.seq,
-            "stamp_s": s.stamp_s,
-            "frame_id": s.frame_id,
-            "orientation": s.orientation,
-            "angular_velocity": s.angular_velocity,
-            "linear_acceleration": s.linear_acceleration,
-        })
-    });
+    let samples: Vec<_> = tel.imu.history.iter().filter(|s| s.seq > after).collect();
     json!({
         "ok": true,
         "success": true,
@@ -291,7 +223,7 @@ fn build_imu_live_payload(state: &GatewayState, after: u64) -> Value {
         "age_s": age_s,
         "seq": tel.imu.seq,
         "after": after,
-        "latest": latest,
+        "latest": tel.imu.latest,
         "samples": samples,
         "count": samples.len(),
         "ts": unix_now_s(),
@@ -397,13 +329,6 @@ pub async fn get_robot_sensor(
             "Invalid sensor identifier",
         );
     }
-    if !KNOWN_ROBOT_SENSORS.contains(&sensor_id.as_str()) {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "unknown_sensor",
-            format!("Unknown robot sensor: {sensor_id}"),
-        );
-    }
     let now = unix_now_s();
     match sensor_id.as_str() {
         "imu" => {
@@ -491,7 +416,7 @@ pub async fn get_robot_sensor(
                     "values": {
                         "motors_enabled": tel.safety.motors_enabled,
                         "driver_connected": tel.safety.driver_connected,
-                        "driver_ready": tel.safety.driver_ready,
+                        "driver_ready": tel.safety.driver_motion_available(),
                         "critical_fault": tel.safety.critical_fault,
                         "fault_recoverable": tel.safety.fault_recoverable,
                         "hw_estop_active": tel.safety.hw_estop_active,
@@ -609,12 +534,18 @@ pub async fn post_sensor_control(AxumPath(sensor_id): AxumPath<String>) -> Respo
     )
 }
 
+fn file_mtime_s(path: &Path) -> f64 {
+    fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
 fn routecheck_roots() -> Vec<PathBuf> {
-    if let Ok(env_root) = std::env::var("LINGTU_ROUTECHECK_ARTIFACT_ROOT") {
-        let trimmed = env_root.trim();
-        if !trimmed.is_empty() {
-            return vec![PathBuf::from(trimmed)];
-        }
+    if let Some(root) = env_nonempty(&["LINGTU_ROUTECHECK_ARTIFACT_ROOT"]) {
+        return vec![PathBuf::from(root)];
     }
     let mut roots = Vec::new();
     if let Some(h) = home_dir() {
@@ -679,13 +610,7 @@ fn build_routecheck_latest_blocking() -> Value {
             if data.get("mode").and_then(Value::as_str) != Some("routecheck_non_motion") {
                 continue;
             }
-            let mtime = fs::metadata(&summary_path)
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0);
-            found.push((mtime, root.clone(), summary_path, data));
+            found.push((file_mtime_s(&summary_path), root.clone(), summary_path, data));
         }
     }
 
@@ -735,17 +660,11 @@ fn build_routecheck_latest_blocking() -> Value {
 }
 
 fn real_runtime_evidence_root() -> PathBuf {
-    if let Ok(raw) = std::env::var("LINGTU_REAL_RUNTIME_EVIDENCE_ROOT") {
-        let t = raw.trim();
-        if !t.is_empty() {
-            return PathBuf::from(t);
-        }
+    if let Some(p) = env_nonempty(&["LINGTU_REAL_RUNTIME_EVIDENCE_ROOT"]) {
+        return PathBuf::from(p);
     }
-    if let Ok(raw) = std::env::var("LINGTU_ARTIFACT_ROOT") {
-        let t = raw.trim();
-        if !t.is_empty() {
-            return PathBuf::from(t).join("real_runtime");
-        }
+    if let Some(p) = env_nonempty(&["LINGTU_ARTIFACT_ROOT"]) {
+        return PathBuf::from(p).join("real_runtime");
     }
     PathBuf::from("artifacts").join("real_runtime")
 }
@@ -784,13 +703,7 @@ fn build_real_runtime_evidence_blocking() -> Value {
         if !data.is_object() {
             continue;
         }
-        let mtime = fs::metadata(&rp)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
-        parsed.push((mtime, rp, data));
+        parsed.push((file_mtime_s(&rp), rp, data));
     }
 
     if parsed.is_empty() {
@@ -1301,6 +1214,16 @@ pub async fn get_runtime_dataflow(State(state): State<Arc<GatewayState>>) -> Res
     json_response(StatusCode::OK, build_dataflow_snapshot(&state))
 }
 
+fn find_topic_contract(query: &str) -> Option<&'static lingtu_zenoh_bus::generated::topics::TopicContract> {
+    let trimmed_slash = query.trim_start_matches('/');
+    ALL_TOPICS.iter().find(|c| {
+        c.topic == query
+            || c.wire_key == query
+            || c.topic.trim_start_matches('/') == trimmed_slash
+            || c.topic.ends_with(&format!("/{query}"))
+    })
+}
+
 pub async fn get_runtime_dataflow_topic(
     State(state): State<Arc<GatewayState>>,
     req: Request,
@@ -1314,13 +1237,7 @@ pub async fn get_runtime_dataflow_topic(
             "Query parameter 'topic' is required",
         );
     }
-    let matched = ALL_TOPICS.iter().find(|c| {
-        c.topic == query_topic
-            || c.wire_key == query_topic
-            || c.topic.trim_start_matches('/') == query_topic.trim_start_matches('/')
-            || c.topic.ends_with(&format!("/{query_topic}"))
-    });
-    let Some(contract) = matched else {
+    let Some(contract) = find_topic_contract(query_topic) else {
         return error_response(
             StatusCode::NOT_FOUND,
             "topic_not_found",
@@ -1365,12 +1282,7 @@ pub async fn post_runtime_dataflow_subscribe(
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(contract) = ALL_TOPICS.iter().find(|c| {
-            c.topic == trimmed
-                || c.wire_key == trimmed
-                || c.topic.trim_start_matches('/') == trimmed.trim_start_matches('/')
-                || c.topic.ends_with(&format!("/{trimmed}"))
-        }) {
+        if let Some(contract) = find_topic_contract(trimmed) {
             let channels = topic_gateway_channels(contract.topic);
             for ch in &channels {
                 if let Some(et) = ch.get("event_type").and_then(Value::as_str) {

@@ -41,32 +41,29 @@ def test_run_plan_rejects_duplicate_processes(process_plan, catalog, field, mess
 
 
 @pytest.mark.parametrize("product", ["nav", "teleop_avoid"])
-def test_scan_run_plan_keeps_one_meter_per_second_body_axis_limits(product: str) -> None:
+def test_scan_run_plan_keeps_one_meter_per_second_driver_limits(product: str) -> None:
     plan = ProductControl(robot="unitree/go2", env="real", process_env={})._resolve(product)
     environment = plan.native_process_environment
-    assert float(environment["LINGTU_NAV_SCAN_MAX_VX_MPS"]) == 1.0
-    assert float(environment["LINGTU_NAV_SCAN_MAX_VY_MPS"]) == 1.0
-    expected_planner_speed = 1.0 if product == "nav" else 2.0**0.5
-    assert float(environment["LINGTU_NAV_SCAN_PLANNER_MAX_VELOCITY_MPS"]) == pytest.approx(expected_planner_speed)
     assert float(environment["LINGTU_DRIVER_MAX_LINEAR_MPS"]) == 1.0
+    assert float(environment["LINGTU_TELEOP_MAX_SPEED_MPS"]) == 1.0
 
 
 @pytest.mark.parametrize("product", ["nav", "teleop_avoid"])
-def test_scan_explicit_lower_speed_survives_run_plan_round_trip(product, tmp_path) -> None:
+def test_parameter_overrides_survive_run_plan_round_trip(product, tmp_path) -> None:
     plan = ProductControl(robot="unitree/go2", env="real", process_env={})._resolve(
         product,
         parameter_overrides={
-            "scan_planner.max_velocity_mps": 0.4,
-            "scan_follower.max_vx_mps": 0.35,
-            "scan_follower.max_vy_mps": 0.25,
+            "segment.max_distance_m": 6.0,
+            "risk.stop_threshold": 70.0,
+            "risk.resume_threshold": 60.0,
         },
     )
     loaded = RunPlan.load(plan.write(tmp_path / "run-plan.json"))
     assert loaded.parameters == plan.parameters
     environment = loaded.native_process_environment
-    assert float(environment["LINGTU_NAV_SCAN_PLANNER_MAX_VELOCITY_MPS"]) == 0.4
-    assert float(environment["LINGTU_NAV_SCAN_MAX_VX_MPS"]) == 0.35
-    assert float(environment["LINGTU_NAV_SCAN_MAX_VY_MPS"]) == 0.25
+    assert float(environment["LINGTU_NAV_SEGMENT_MAX_DISTANCE_M"]) == 6.0
+    assert float(environment["LINGTU_NAV_SEGMENT_RISK_STOP"]) == 70.0
+    assert float(environment["LINGTU_NAV_SEGMENT_RISK_RESUME"]) == 60.0
 
 
 def test_run_plan_round_trips_without_re_resolving_runtime_graph(tmp_path) -> None:

@@ -149,17 +149,22 @@ struct StreamState {
     suspect_count: u32,
 }
 
+const REANCHOR_WARN_PERIOD_NS: u64 = 5_000_000_000;
+// Bound soft-slew to 500 ppm (0.5 ms/s => <= 0.05 ms across a 100 ms scan).
+const MAX_SLEW_DIVISOR: u64 = 2_000;
+// Ignore normal sub-2 ms UDP delivery jitter when clocks are already aligned.
+const SLEW_DEADBAND_NS: u64 = 2_000_000;
+
 #[derive(Debug)]
 struct PacketClockInner {
     has_fallback: bool,
-    has_device_anchor: bool,
-    has_sync_source: bool,
-    faulted: bool,
-    sync_source: PacketTimestampSource,
-    device_anchor_ns: u64,
-    output_anchor_ns: u64,
+    device_anchor_ns: Option<u64>,
+    output_anchor_ns: Option<u64>,
+    last_slew_device_ns: Option<u64>,
+    sync_source: Option<PacketTimestampSource>,
     latest_fallback_ns: u64,
-    fault_reason: &'static str,
+    last_warn_fallback_ns: u64,
+    suppressed_warns: u64,
     streams: [StreamState; 2],
 }
 
@@ -179,14 +184,13 @@ impl PacketTimestampClock {
             max_source_skew_ns,
             inner: Mutex::new(PacketClockInner {
                 has_fallback: false,
-                has_device_anchor: false,
-                has_sync_source: false,
-                faulted: false,
-                sync_source: PacketTimestampSource::Invalid,
-                device_anchor_ns: 0,
-                output_anchor_ns: 0,
+                device_anchor_ns: None,
+                output_anchor_ns: None,
+                last_slew_device_ns: None,
+                sync_source: None,
                 latest_fallback_ns: 0,
-                fault_reason: "",
+                last_warn_fallback_ns: 0,
+                suppressed_warns: 0,
                 streams: [StreamState::default(); 2],
             }),
         }
@@ -200,19 +204,19 @@ impl PacketTimestampClock {
         fallback_ns: u64,
     ) -> PacketTimestampResult {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.faulted {
-            return PacketTimestampResult {
-                action: PacketTimestampAction::Fatal,
-                stamp_ns: 0,
-                reason: g.fault_reason,
-            };
-        }
-        if source == PacketTimestampSource::Invalid {
-            return Self::fault(&mut g, "timestamp_source_invalid");
-        }
-
         let fallback_ns = Self::commit_fallback(&mut g, fallback_ns);
         let idx = stream as usize;
+
+        if source == PacketTimestampSource::Invalid {
+            return Self::reanchor_to_fallback(
+                &mut g,
+                idx,
+                source,
+                0,
+                fallback_ns,
+                "timestamp_source_invalid",
+            );
+        }
         if source == PacketTimestampSource::Fallback {
             let state = &mut g.streams[idx];
             if state.has_output && fallback_ns < state.last_output_ns {
@@ -232,33 +236,62 @@ impl PacketTimestampClock {
         }
 
         if device_ns == 0 {
-            return Self::fault(&mut g, "device_timestamp_zero");
+            return Self::reanchor_to_fallback(
+                &mut g,
+                idx,
+                source,
+                0,
+                fallback_ns,
+                "device_timestamp_zero",
+            );
         }
-        if g.has_sync_source && source != g.sync_source {
-            return Self::fault(&mut g, "device_timestamp_source_changed");
+        if g.sync_source.is_some_and(|prev| prev != source) {
+            return Self::reanchor_to_fallback(
+                &mut g,
+                idx,
+                source,
+                device_ns,
+                fallback_ns,
+                "device_timestamp_source_changed",
+            );
         }
-        if !g.has_sync_source {
-            g.sync_source = source;
-            g.has_sync_source = true;
+        if g.sync_source.is_none() {
+            g.sync_source = Some(source);
         }
-        if !g.has_device_anchor {
-            g.device_anchor_ns = device_ns;
-            g.output_anchor_ns = fallback_ns;
-            g.has_device_anchor = true;
+        if g.device_anchor_ns.is_none() || g.output_anchor_ns.is_none() {
+            let anchor_out = Self::monotonic_anchor_ns(&g, fallback_ns);
+            g.device_anchor_ns = Some(device_ns);
+            g.output_anchor_ns = Some(anchor_out);
+            g.last_slew_device_ns = Some(device_ns);
         }
 
         if g.streams[idx].has_device && device_ns < g.streams[idx].last_device_ns {
             let rollback_ns = g.streams[idx].last_device_ns - device_ns;
-            let fatal_count = if rollback_ns > Self::SEVERE_ROLLBACK_NS {
+            let reanchor_count = if rollback_ns > Self::SEVERE_ROLLBACK_NS {
                 2
             } else {
                 3
             };
-            return Self::suspect(&mut g, idx, device_ns, "device_timestamp_rollback", fatal_count);
+            return Self::suspect(
+                &mut g,
+                idx,
+                source,
+                device_ns,
+                fallback_ns,
+                "device_timestamp_rollback",
+                reanchor_count,
+            );
         }
 
-        let Some(candidate_ns) = Self::translate_from_device(&g, device_ns) else {
-            return Self::fault(&mut g, "device_timestamp_arithmetic_overflow");
+        let Some(mut candidate_ns) = Self::translate_from_device(&g, device_ns) else {
+            return Self::reanchor_to_fallback(
+                &mut g,
+                idx,
+                source,
+                device_ns,
+                fallback_ns,
+                "device_timestamp_arithmetic_overflow",
+            );
         };
         if candidate_ns.abs_diff(fallback_ns) > self.max_source_skew_ns {
             let reason = if candidate_ns > fallback_ns {
@@ -266,11 +299,21 @@ impl PacketTimestampClock {
             } else {
                 "device_timestamp_rollback"
             };
-            return Self::suspect(&mut g, idx, device_ns, reason, 3);
+            return Self::suspect(&mut g, idx, source, device_ns, fallback_ns, reason, 3);
         }
         if g.streams[idx].has_output && candidate_ns < g.streams[idx].last_output_ns {
-            return Self::suspect(&mut g, idx, device_ns, "device_timestamp_stream_reorder", 3);
+            return Self::suspect(
+                &mut g,
+                idx,
+                source,
+                device_ns,
+                fallback_ns,
+                "device_timestamp_stream_reorder",
+                3,
+            );
         }
+
+        candidate_ns = self.slew_anchor(&mut g, idx, device_ns, candidate_ns, fallback_ns);
 
         let state = &mut g.streams[idx];
         state.suspect_count = 0;
@@ -288,22 +331,84 @@ impl PacketTimestampClock {
     }
 
     pub fn faulted(&self) -> bool {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).faulted
+        false
     }
 
     pub fn fault_reason(&self) -> &'static str {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .fault_reason
+        ""
+    }
+
+    fn slew_anchor(
+        &self,
+        g: &mut PacketClockInner,
+        idx: usize,
+        device_ns: u64,
+        candidate_ns: u64,
+        fallback_ns: u64,
+    ) -> u64 {
+        let Some(prev_dev) = g.last_slew_device_ns else {
+            g.last_slew_device_ns = Some(device_ns);
+            return candidate_ns;
+        };
+        if device_ns <= prev_dev {
+            return candidate_ns;
+        }
+        let max_slew = (device_ns - prev_dev) / MAX_SLEW_DIVISOR;
+        if max_slew == 0 {
+            return candidate_ns;
+        }
+        g.last_slew_device_ns = Some(device_ns);
+        let deadband = SLEW_DEADBAND_NS.min(self.max_source_skew_ns / 4);
+        let diff = candidate_ns.abs_diff(fallback_ns);
+        if diff <= deadband {
+            return candidate_ns;
+        }
+        let Some(anchor) = g.output_anchor_ns else {
+            return candidate_ns;
+        };
+        let mut step = (diff - deadband).min(max_slew);
+        if fallback_ns > candidate_ns {
+            if let (Some(new_anchor), Some(new_cand)) =
+                (anchor.checked_add(step), candidate_ns.checked_add(step))
+            {
+                g.output_anchor_ns = Some(new_anchor);
+                return new_cand;
+            }
+        } else {
+            if g.streams[idx].has_output {
+                step = step.min(candidate_ns.saturating_sub(g.streams[idx].last_output_ns));
+            }
+            if let (Some(new_anchor), Some(new_cand)) =
+                (anchor.checked_sub(step), candidate_ns.checked_sub(step))
+            {
+                g.output_anchor_ns = Some(new_anchor);
+                return new_cand;
+            }
+        }
+        candidate_ns
+    }
+
+    fn monotonic_anchor_ns(g: &PacketClockInner, fallback_ns: u64) -> u64 {
+        let prev_emitted = g
+            .streams
+            .iter()
+            .filter(|s| s.has_output)
+            .map(|s| s.last_output_ns)
+            .max();
+        match prev_emitted {
+            Some(prev) if fallback_ns < prev => prev.saturating_add(1),
+            _ => fallback_ns,
+        }
     }
 
     fn suspect(
         g: &mut PacketClockInner,
         idx: usize,
+        source: PacketTimestampSource,
         device_ns: u64,
+        fallback_ns: u64,
         reason: &'static str,
-        fatal_count: u32,
+        reanchor_count: u32,
     ) -> PacketTimestampResult {
         let state = &mut g.streams[idx];
         let continuing = state.suspect_count > 0
@@ -316,8 +421,8 @@ impl PacketTimestampClock {
         };
         state.suspect_device_ns = device_ns;
         state.suspect_reason = reason;
-        if state.suspect_count >= fatal_count {
-            return Self::fault(g, reason);
+        if state.suspect_count >= reanchor_count {
+            return Self::reanchor_to_fallback(g, idx, source, device_ns, fallback_ns, reason);
         }
         PacketTimestampResult {
             action: PacketTimestampAction::DropStale,
@@ -326,21 +431,68 @@ impl PacketTimestampClock {
         }
     }
 
-    fn fault(g: &mut PacketClockInner, reason: &'static str) -> PacketTimestampResult {
-        g.faulted = true;
-        g.fault_reason = reason;
+    fn reanchor_to_fallback(
+        g: &mut PacketClockInner,
+        idx: usize,
+        source: PacketTimestampSource,
+        device_ns: u64,
+        fallback_ns: u64,
+        reason: &'static str,
+    ) -> PacketTimestampResult {
+        if g.last_warn_fallback_ns == 0
+            || fallback_ns.saturating_sub(g.last_warn_fallback_ns) >= REANCHOR_WARN_PERIOD_NS
+        {
+            eprintln!(
+                "livox_lidar: timestamp re-anchor to fallback reason={reason} suppressed={}",
+                g.suppressed_warns
+            );
+            g.last_warn_fallback_ns = fallback_ns;
+            g.suppressed_warns = 0;
+        } else {
+            g.suppressed_warns += 1;
+        }
+        let stamp_ns = Self::monotonic_anchor_ns(g, fallback_ns);
+        let anchor_device = device_ns != 0
+            && matches!(source, PacketTimestampSource::Ptp | PacketTimestampSource::Gps);
+        if anchor_device {
+            g.sync_source = Some(source);
+            g.device_anchor_ns = Some(device_ns);
+            g.output_anchor_ns = Some(stamp_ns);
+            g.last_slew_device_ns = Some(device_ns);
+        } else {
+            g.sync_source = None;
+            g.device_anchor_ns = None;
+            g.output_anchor_ns = None;
+            g.last_slew_device_ns = None;
+        }
+        // Reset per-stream device/suspect state while keeping each stream's monotonic output floor.
+        for stream in &mut g.streams {
+            stream.has_device = false;
+            stream.last_device_ns = 0;
+            stream.suspect_device_ns = 0;
+            stream.suspect_reason = "";
+            stream.suspect_count = 0;
+        }
+        let state = &mut g.streams[idx];
+        state.has_output = true;
+        state.last_output_ns = stamp_ns;
+        if anchor_device {
+            state.has_device = true;
+            state.last_device_ns = device_ns;
+        }
         PacketTimestampResult {
-            action: PacketTimestampAction::Fatal,
-            stamp_ns: 0,
+            action: PacketTimestampAction::Publish,
+            stamp_ns,
             reason,
         }
     }
 
     fn translate_from_device(g: &PacketClockInner, device_ns: u64) -> Option<u64> {
-        if device_ns >= g.device_anchor_ns {
-            g.output_anchor_ns.checked_add(device_ns - g.device_anchor_ns)
+        let (device_anchor_ns, output_anchor_ns) = (g.device_anchor_ns?, g.output_anchor_ns?);
+        if device_ns >= device_anchor_ns {
+            output_anchor_ns.checked_add(device_ns - device_anchor_ns)
         } else {
-            g.output_anchor_ns.checked_sub(g.device_anchor_ns - device_ns)
+            output_anchor_ns.checked_sub(device_anchor_ns - device_ns)
         }
     }
 
@@ -808,7 +960,7 @@ mod tests {
             fallback_start + 10 * MS,
         );
 
-        // Persistent forward jump is fatal on third monotonic packet.
+        // Persistent forward jump / > 250 ms drift re-anchors cleanly on third monotonic packet.
         let fwd = PacketTimestampClock::default();
         expect_pub(fwd.map(lidar, ptp, first_ptp_raw, fallback_start), fallback_start);
         assert_eq!(
@@ -819,13 +971,16 @@ mod tests {
             fwd.map(lidar, ptp, first_ptp_raw + 10 * SEC + 5 * MS, fallback_start + 10 * MS).action,
             PacketTimestampAction::DropStale
         );
-        assert_eq!(
-            fwd.map(lidar, ptp, first_ptp_raw + 10 * SEC + 10 * MS, fallback_start + 15 * MS).action,
-            PacketTimestampAction::Fatal
+        expect_pub(
+            fwd.map(lidar, ptp, first_ptp_raw + 10 * SEC + 10 * MS, fallback_start + 15 * MS),
+            fallback_start + 15 * MS,
         );
-        assert!(fwd.faulted());
+        assert!(!fwd.faulted());
+        let reanchored = fwd.map(lidar, ptp, first_ptp_raw + 10 * SEC + 15 * MS, fallback_start + 20 * MS);
+        expect_pub(reanchored, fallback_start + 20 * MS);
+        assert_eq!(reanchored.reason, "synchronized");
 
-        // Severe rollback (>1s) is fatal after two confirming packets.
+        // Severe rollback (>1s) re-anchors after two confirming packets without faulting.
         let rb = PacketTimestampClock::default();
         expect_pub(rb.map(imu, ptp, first_ptp_raw, fallback_start), fallback_start);
         expect_pub(
@@ -836,10 +991,14 @@ mod tests {
             rb.map(imu, ptp, 50 * MS, fallback_start + 10 * SEC + 5 * MS).action,
             PacketTimestampAction::DropStale
         );
-        assert_eq!(
-            rb.map(imu, ptp, 55 * MS, fallback_start + 10 * SEC + 10 * MS).action,
-            PacketTimestampAction::Fatal
+        expect_pub(
+            rb.map(imu, ptp, 55 * MS, fallback_start + 10 * SEC + 10 * MS),
+            fallback_start + 10 * SEC + 10 * MS,
         );
+        assert!(!rb.faulted());
+        let rb_next = rb.map(imu, ptp, 60 * MS, fallback_start + 10 * SEC + 15 * MS);
+        expect_pub(rb_next, fallback_start + 10 * SEC + 15 * MS);
+        assert_eq!(rb_next.reason, "synchronized");
 
         // Real 10s gap advances both device and fallback equally.
         let gap = PacketTimestampClock::default();
@@ -849,22 +1008,30 @@ mod tests {
             fallback_start + 10 * SEC,
         );
 
-        // PTP -> GPS epoch switch is fatal.
+        // PTP -> GPS epoch switch and device_ns == 0 re-anchor cleanly onto fallback.
         let src = PacketTimestampClock::default();
         expect_pub(src.map(lidar, ptp, first_ptp_raw, fallback_start), fallback_start);
-        assert_eq!(
-            src.map(lidar, PacketTimestampSource::Gps, first_ptp_raw + 5 * MS, fallback_start + 5 * MS)
-                .action,
-            PacketTimestampAction::Fatal
+        expect_pub(
+            src.map(lidar, PacketTimestampSource::Gps, first_ptp_raw + 5 * MS, fallback_start + 5 * MS),
+            fallback_start + 5 * MS,
         );
+        let gps_next = src.map(lidar, PacketTimestampSource::Gps, first_ptp_raw + 10 * MS, fallback_start + 10 * MS);
+        expect_pub(gps_next, fallback_start + 10 * MS);
+        assert_eq!(gps_next.reason, "synchronized");
+        expect_pub(
+            src.map(lidar, PacketTimestampSource::Gps, 0, fallback_start + 15 * MS),
+            fallback_start + 15 * MS,
+        );
+        assert!(!src.faulted());
 
-        // Overflow rejected without emitting u64::MAX.
+        // Overflow re-anchors onto fallback without emitting u64::MAX or faulting.
         let ovf = PacketTimestampClock::default();
         let near_max = u64::MAX - 2;
         expect_pub(ovf.map(lidar, ptp, 1, near_max), near_max);
         let res = ovf.map(lidar, ptp, 10, near_max);
-        assert_eq!(res.action, PacketTimestampAction::Fatal);
+        expect_pub(res, near_max);
         assert_ne!(res.stamp_ns, u64::MAX);
+        assert!(!ovf.faulted());
     }
 
     // Ported from tests/drivers/cpp/lidar/sdk2_stream/test_replay_deadline_restamper.cpp
@@ -960,5 +1127,106 @@ mod tests {
         assert!(!clean.timestamp_fault);
         assert!(clean.flush_final_batch);
         assert_eq!(clean.return_code, 0);
+    }
+
+    // Simulates 2 hours (7,200 s) of +100 ppm and -100 ppm crystal drift across interleaved
+    // 200 Hz IMU and 20 Hz LiDAR packets: verifies zero re-anchors, strict monotonicity,
+    // and |mapped - fallback| < 50 ms throughout.
+    #[test]
+    fn crystal_drift_soft_slew() {
+        let fallback_start = 1_720_000_000u64 * SEC;
+        let device_start = 50_000u64 * SEC;
+        let duration_s = 7_200u64;
+        let imu_step_ns = 5 * MS;
+        let steps = duration_s * (SEC / imu_step_ns);
+
+        for ppm in [100i64, -100i64] {
+            let clock = PacketTimestampClock::default();
+            let mut prev_imu = 0u64;
+            let mut prev_lidar = 0u64;
+
+            for step in 0..=steps {
+                let elapsed_ns = step * imu_step_ns;
+                let fallback_ns = fallback_start + elapsed_ns;
+                let drift_ns = (elapsed_ns as i128 * ppm as i128) / 1_000_000;
+                let device_ns = (device_start as i128 + elapsed_ns as i128 + drift_ns) as u64;
+
+                let imu_res = clock.map(
+                    PacketTimestampStream::Imu,
+                    PacketTimestampSource::Ptp,
+                    device_ns,
+                    fallback_ns,
+                );
+                assert_eq!(imu_res.action, PacketTimestampAction::Publish);
+                assert_eq!(imu_res.reason, "synchronized", "unexpected reanchor at step={step} ppm={ppm}");
+                if step > 0 {
+                    assert!(imu_res.stamp_ns > prev_imu, "backward IMU step at step={step} ppm={ppm}");
+                }
+                assert!(
+                    imu_res.stamp_ns.abs_diff(fallback_ns) < 50 * MS,
+                    "skew {} ms exceeded 50 ms at step={step} ppm={ppm}",
+                    imu_res.stamp_ns.abs_diff(fallback_ns) / MS
+                );
+                prev_imu = imu_res.stamp_ns;
+
+                if step % 10 == 0 {
+                    let lidar_offset = 500_000u64;
+                    let lidar_res = clock.map(
+                        PacketTimestampStream::Lidar,
+                        PacketTimestampSource::Ptp,
+                        device_ns + lidar_offset,
+                        fallback_ns + lidar_offset,
+                    );
+                    assert_eq!(lidar_res.action, PacketTimestampAction::Publish);
+                    assert_eq!(lidar_res.reason, "synchronized");
+                    if step > 0 {
+                        assert!(lidar_res.stamp_ns > prev_lidar);
+                    }
+                    assert!(lidar_res.stamp_ns.abs_diff(fallback_ns + lidar_offset) < 50 * MS);
+                    prev_lidar = lidar_res.stamp_ns;
+                }
+            }
+        }
+    }
+
+    // Re-anchoring while fallback trails the last emitted stamp must stay strictly monotonic
+    // across both LiDAR and IMU streams so ImuRateLimiter does not drop an IMU window.
+    #[test]
+    fn reanchor_preserves_monotonicity() {
+        let lidar = PacketTimestampStream::Lidar;
+        let imu = PacketTimestampStream::Imu;
+        let ptp = PacketTimestampSource::Ptp;
+        let gps = PacketTimestampSource::Gps;
+        let fallback_start = 1_720_000_000u64 * SEC;
+        let dev_start = 10_000u64 * SEC;
+        let gps_start = 20_000u64 * SEC;
+
+        let clock = PacketTimestampClock::default();
+        let limiter = ImuRateLimiter::from_hz(200.0);
+
+        let r0 = clock.map(lidar, ptp, dev_start, fallback_start);
+        assert_eq!(r0.action, PacketTimestampAction::Publish);
+        let r1 = clock.map(lidar, ptp, dev_start + 100 * MS, fallback_start + 10 * MS);
+        assert_eq!(r1.action, PacketTimestampAction::Publish);
+        let pre_imu = clock.map(imu, ptp, dev_start + 95 * MS, fallback_start + 11 * MS);
+        assert_eq!(pre_imu.action, PacketTimestampAction::Publish);
+        assert!(limiter.should_emit(pre_imu.stamp_ns));
+
+        // Fallback (F0 + 15 ms) is ~85 ms behind r1.stamp_ns (~F0 + 100 ms); re-anchor must not jump backward.
+        let reanchored = clock.map(lidar, gps, gps_start, fallback_start + 15 * MS);
+        assert_eq!(reanchored.action, PacketTimestampAction::Publish);
+        assert_eq!(reanchored.reason, "device_timestamp_source_changed");
+        assert!(reanchored.stamp_ns >= r1.stamp_ns + 1);
+
+        let post_imu = clock.map(imu, gps, gps_start + 5 * MS, fallback_start + 20 * MS);
+        assert_eq!(post_imu.action, PacketTimestampAction::Publish);
+        assert_eq!(post_imu.reason, "synchronized");
+        assert!(post_imu.stamp_ns > pre_imu.stamp_ns);
+        assert!(limiter.should_emit(post_imu.stamp_ns));
+
+        let post_lidar = clock.map(lidar, gps, gps_start + 10 * MS, fallback_start + 25 * MS);
+        assert_eq!(post_lidar.action, PacketTimestampAction::Publish);
+        assert_eq!(post_lidar.reason, "synchronized");
+        assert!(post_lidar.stamp_ns > reanchored.stamp_ns);
     }
 }

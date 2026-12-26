@@ -20,8 +20,6 @@ use crate::http_util::{
 use crate::state::{ActiveTeleopSession, GatewayState};
 use crate::ws::{upgrade_websocket, WsMessage, WsStream};
 
-const TELEOP_INPUT_WINDOW_MS: u64 = 350;
-
 #[derive(Debug, Default, Deserialize)]
 pub struct MotionCommandRequest {
     #[serde(default)]
@@ -275,7 +273,6 @@ async fn handle_teleop_ws(
     let epoch = now_unix_ns().max(1);
     let deadman_timeout = Duration::from_millis(state.config.teleop_deadman_ms.max(50));
     let claim_ttl_ms = (state.config.teleop_deadman_ms.max(500) * 3).min(5000) as u32;
-    let init_ttl_ms = (state.config.teleop_deadman_ms.max(200) * 2) as u32;
 
     state.inc_ws_connections();
     let init_backend = Arc::clone(&state.backend);
@@ -286,7 +283,7 @@ async fn handle_teleop_ws(
             epoch,
             1,
             enums::OperatorMotionAction::CLAIM,
-            init_ttl_ms,
+            claim_ttl_ms,
             "teleop websocket connected",
         )
     })
@@ -314,14 +311,14 @@ async fn handle_teleop_ws(
     };
 
     let mut input_window_seq: u64 = 0;
-    let mut active_input_window: Option<(String, Instant)> = None;
-    let mut window_protocol_active = false;
-    let input_window_ttl = Duration::from_millis(
-        state.config.teleop_deadman_ms.clamp(50, TELEOP_INPUT_WINDOW_MS),
-    );
     let mut motion_active = false;
-    let claim_renew_interval = Duration::from_millis((claim_ttl_ms / 3).max(150) as u64);
-    let mut last_claim_at = Instant::now();
+    // Track navd's lease horizon; handle_sample extends it on every velocity sample so
+    // continuous driving never triggers a blocking CLAIM RPC.
+    let mut lease_expires_at = if has_navd_claim {
+        Instant::now() + Duration::from_millis(claim_ttl_ms as u64)
+    } else {
+        Instant::now()
+    };
     let mut watchdog_deadline = tokio::time::Instant::now() + Duration::from_secs(86_400);
 
     let mut ready_obj = serde_json::Map::new();
@@ -424,7 +421,6 @@ async fn handle_teleop_ws(
                                 }).to_string()).await;
                             }
                             "input_request" => {
-                                window_protocol_active = true;
                                 if state.check_control_lease(caller_client_id.as_deref()).is_err() {
                                     let _ = writer.send_text(&rejected_json(
                                         request_id,
@@ -435,7 +431,6 @@ async fn handle_teleop_ws(
                                     continue;
                                 }
                                 if state.is_estop_latched() {
-                                    active_input_window = None;
                                     let _ = writer.send_text(&rejected_json(
                                         request_id,
                                         "safety_stop",
@@ -446,8 +441,6 @@ async fn handle_teleop_ws(
                                 }
                                 input_window_seq = input_window_seq.saturating_add(1);
                                 let token = format!("iw-{epoch}-{input_window_seq}");
-                                active_input_window =
-                                    Some((token.clone(), Instant::now() + input_window_ttl));
                                 let mut reply = serde_json::Map::new();
                                 reply.insert("type".to_owned(), json!("input_ack"));
                                 reply.insert("accepted".to_owned(), json!(true));
@@ -460,7 +453,6 @@ async fn handle_teleop_ws(
                                 let _ = writer.send_text(&Value::Object(reply).to_string()).await;
                             }
                             "stop" | "release" => {
-                                active_input_window = None;
                                 motion_active = false;
                                 watchdog_deadline = tokio::time::Instant::now() + Duration::from_secs(86_400);
                                 cleanup.seq = cleanup.seq.saturating_add(1);
@@ -509,12 +501,9 @@ async fn handle_teleop_ws(
                                 }
 
                                 let speed_scale = state.telemetry.read().safety.speed_scale.clamp(0.1, 2.0);
-                                let max_lin = state.config.teleop_max_linear_mps;
-                                let max_lat = state.config.teleop_max_lateral_mps;
-                                let max_yaw = state.config.teleop_max_yaw_rps;
-                                let clamped_vx = (vx * speed_scale).clamp(-max_lin, max_lin);
-                                let clamped_vy = (vy * speed_scale).clamp(-max_lat, max_lat);
-                                let clamped_wz = (wz * speed_scale).clamp(-max_yaw, max_yaw);
+                                let scaled_vx = vx * speed_scale;
+                                let scaled_vy = vy * speed_scale;
+                                let scaled_wz = wz * speed_scale;
                                 let deadman = val.get("deadman").and_then(Value::as_bool).unwrap_or(true);
                                 let manual_mode = val.get("manual_mode").and_then(Value::as_bool).unwrap_or(false);
 
@@ -526,60 +515,6 @@ async fn handle_teleop_ws(
                                         false,
                                     )).await;
                                     continue;
-                                }
-
-                                if deadman && (window_protocol_active || val.get("input_window").is_some()) {
-                                    let provided = val.get("input_window").and_then(Value::as_str);
-                                    let expected = active_input_window.take();
-                                    let now = Instant::now();
-                                    let (valid, expired) = match (provided, expected) {
-                                        (Some(tok), Some((exp_tok, deadline))) if tok == exp_tok => {
-                                            (now < deadline, now >= deadline)
-                                        }
-                                        _ => (false, false),
-                                    };
-                                    if !valid {
-                                        motion_active = false;
-                                        watchdog_deadline =
-                                            tokio::time::Instant::now() + Duration::from_secs(86_400);
-                                        cleanup.seq = cleanup.seq.saturating_add(1);
-                                        let _ = state.backend.send_operator_sample(
-                                            &source_id,
-                                            epoch,
-                                            cleanup.seq,
-                                            0.0,
-                                            0.0,
-                                            0.0,
-                                            false,
-                                            false,
-                                            150,
-                                        );
-                                        {
-                                            let mut tel = state.telemetry.write();
-                                            tel.teleop.last_vx = 0.0;
-                                            tel.teleop.last_vy = 0.0;
-                                            tel.teleop.last_wz = 0.0;
-                                            tel.teleop.deadman_active = false;
-                                            tel.safety.zero_output = true;
-                                        }
-                                        let (code, msg) = if expired {
-                                            ("input_expired", "Teleop input_window token expired")
-                                        } else {
-                                            (
-                                                "stale_input_window",
-                                                "Fresh single-use input_window token is required",
-                                            )
-                                        };
-                                        let _ = writer.send_text(&rejected_json(
-                                            request_id,
-                                            code,
-                                            msg,
-                                            false,
-                                        )).await;
-                                        continue;
-                                    }
-                                } else if !deadman {
-                                    active_input_window = None;
                                 }
 
                                 if state.is_estop_latched() {
@@ -606,13 +541,14 @@ async fn handle_teleop_ws(
                                 }
 
                                 let (out_vx, out_vy, out_wz) = if deadman {
-                                    (clamped_vx, clamped_vy, clamped_wz)
+                                    (scaled_vx, scaled_vy, scaled_wz)
                                 } else {
                                     (0.0, 0.0, 0.0)
                                 };
 
-                                // Acquire or renew navd operator lease and verify CLAIM ACK before forwarding velocity.
-                                if !has_navd_claim || last_claim_at.elapsed() >= claim_renew_interval {
+                                // Re-claim only if initial CLAIM failed or the session sat idle past
+                                // navd's lease TTL; active samples auto-extend the lease in navd.
+                                if !has_navd_claim || Instant::now() >= lease_expires_at {
                                     cleanup.seq = cleanup.seq.saturating_add(1);
                                     let claim_seq = cleanup.seq;
                                     let claim_backend = Arc::clone(&state.backend);
@@ -624,7 +560,7 @@ async fn handle_teleop_ws(
                                             claim_seq,
                                             enums::OperatorMotionAction::CLAIM,
                                             claim_ttl_ms,
-                                            "teleop websocket lease renew",
+                                            "teleop websocket claim",
                                         )
                                     })
                                     .await;
@@ -632,7 +568,8 @@ async fn handle_teleop_ws(
                                         Ok(Ok(outcome)) if outcome.accepted => {
                                             has_navd_claim = true;
                                             cleanup.claimed = true;
-                                            last_claim_at = Instant::now();
+                                            lease_expires_at = Instant::now()
+                                                + Duration::from_millis(claim_ttl_ms as u64);
                                         }
                                         Ok(Ok(outcome)) => {
                                             has_navd_claim = false;
@@ -697,6 +634,7 @@ async fn handle_teleop_ws(
                                     manual_mode,
                                     freshness_ms,
                                 ) {
+                                    has_navd_claim = false;
                                     motion_active = false;
                                     watchdog_deadline =
                                         tokio::time::Instant::now() + Duration::from_secs(86_400);
@@ -710,6 +648,10 @@ async fn handle_teleop_ws(
                                         .await;
                                     continue;
                                 }
+                                lease_expires_at = lease_expires_at.max(
+                                    Instant::now()
+                                        + Duration::from_millis(freshness_ms as u64 + 400),
+                                );
 
                                 let is_nonzero = out_vx.abs() > 1e-6 || out_vy.abs() > 1e-6 || out_wz.abs() > 1e-6;
                                 {
@@ -755,6 +697,21 @@ async fn handle_teleop_ws(
     // `cleanup` drop enforces zero-speed sample & RELEASE when still the active owner.
 }
 
+fn is_lease_exempt_posture(action: &str) -> bool {
+    matches!(
+        action.trim().to_ascii_lowercase().as_str(),
+        "damp"
+            | "disable_motors"
+            | "motors_disable"
+            | "disable"
+            | "sit"
+            | "sit_down"
+            | "lie"
+            | "crouch"
+            | "stop"
+    )
+}
+
 pub async fn post_command_motion(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -762,7 +719,7 @@ pub async fn post_command_motion(
 ) -> Response {
     let caller = caller_client_id(req.client_id.as_deref(), &headers);
     if let Some(action) = req.action.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if !action.eq_ignore_ascii_case("stop") {
+        if !is_lease_exempt_posture(action) {
             if let Err(resp) = state.check_control_lease(caller) {
                 return resp;
             }
@@ -794,12 +751,6 @@ pub async fn post_command_motion(
         );
     }
 
-    let max_lin = state.config.teleop_max_linear_mps;
-    let max_lat = state.config.teleop_max_lateral_mps;
-    let max_yaw = state.config.teleop_max_yaw_rps;
-    let clamped_vx = vx.clamp(-max_lin, max_lin);
-    let clamped_vy = vy.clamp(-max_lat, max_lat);
-    let clamped_wz = wz.clamp(-max_yaw, max_yaw);
     let deadman = req.deadman.unwrap_or(is_nonzero);
     let manual = req.manual_mode.unwrap_or(false);
     let backend = Arc::clone(&state.backend);
@@ -824,9 +775,9 @@ pub async fn post_command_motion(
             "gateway-http-motion",
             epoch,
             sample_seq,
-            clamped_vx,
-            clamped_vy,
-            clamped_wz,
+            vx,
+            vy,
+            wz,
             deadman,
             manual,
             500,
@@ -840,9 +791,9 @@ pub async fn post_command_motion(
             {
                 let mut tel = state.telemetry.write();
                 tel.teleop.active_source_id = Some("gateway-http-motion".to_owned());
-                tel.teleop.last_vx = clamped_vx;
-                tel.teleop.last_vy = clamped_vy;
-                tel.teleop.last_wz = clamped_wz;
+                tel.teleop.last_vx = vx;
+                tel.teleop.last_vy = vy;
+                tel.teleop.last_wz = wz;
                 tel.teleop.last_cmd_at = Some(Instant::now());
                 tel.safety.zero_output = !is_nonzero;
             }
@@ -851,9 +802,9 @@ pub async fn post_command_motion(
                 json!({
                     "ok": true,
                     "accepted": true,
-                    "vx": clamped_vx,
-                    "vy": clamped_vy,
-                    "wz": clamped_wz,
+                    "vx": vx,
+                    "vy": vy,
+                    "wz": wz,
                 }),
             )
         }
@@ -890,7 +841,7 @@ pub async fn post_command_posture(
     headers: HeaderMap,
     JsonBody(req): JsonBody<PostureRequest>,
 ) -> Response {
-    if !req.posture.trim().eq_ignore_ascii_case("stop") {
+    if !is_lease_exempt_posture(&req.posture) {
         let caller = caller_client_id(req.client_id.as_deref(), &headers);
         if let Err(resp) = state.check_control_lease(caller) {
             return resp;
@@ -909,13 +860,7 @@ pub async fn post_motion_stand(
     dispatch_posture_action(&state, "stand", Some("operator stand")).await
 }
 
-pub async fn post_motion_sit(
-    State(state): State<Arc<GatewayState>>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(resp) = state.check_control_lease(header_client_id(&headers)) {
-        return resp;
-    }
+pub async fn post_motion_sit(State(state): State<Arc<GatewayState>>) -> Response {
     dispatch_posture_action(&state, "sit", Some("operator sit")).await
 }
 
@@ -955,8 +900,14 @@ async fn dispatch_posture_action(
             None,
             Some(true),
         ),
-        "disable_motors" | "motors_disable" | "disable" | "damp" => (
+        "disable_motors" | "motors_disable" | "disable" => (
             enums::NavigationCommandKind::DISABLE_MOTORS,
+            false,
+            Some("damped"),
+            Some(false),
+        ),
+        "damp" => (
+            enums::NavigationCommandKind::DAMP,
             false,
             Some("damped"),
             Some(false),
@@ -1124,5 +1075,104 @@ pub async fn post_command_speed(
             "speed_error",
             format!("speed task failed: {err}"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::GatewayConfig;
+    use crate::zenoh_bridge::OfflineMockBackend;
+
+    // Posture "damp" must dispatch NavigationCommandKind::DAMP rather than DISABLE_MOTORS.
+    #[tokio::test]
+    async fn posture_damp_dispatches_damp_kind() {
+        let mock = OfflineMockBackend::new();
+        let state = GatewayState::new(GatewayConfig::default(), mock.clone());
+
+        let damp_resp = post_command_posture(
+            State(Arc::clone(&state)),
+            HeaderMap::new(),
+            JsonBody(PostureRequest {
+                posture: "damp".to_owned(),
+                reason: Some("operator damp".to_owned()),
+                client_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(damp_resp.status(), StatusCode::OK);
+        let disable_resp = post_command_posture(
+            State(Arc::clone(&state)),
+            HeaderMap::new(),
+            JsonBody(PostureRequest {
+                posture: "disable_motors".to_owned(),
+                reason: Some("operator disable".to_owned()),
+                client_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(disable_resp.status(), StatusCode::OK);
+
+        let cmds = mock.recorded_nav_commands();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0].0, enums::NavigationCommandKind::DAMP);
+        assert_eq!(cmds[1].0, enums::NavigationCommandKind::DISABLE_MOTORS);
+        let safety = &state.telemetry.read().safety;
+        assert_eq!(safety.posture, "damped");
+        assert!(!safety.motors_enabled);
+    }
+
+    // Emergency/de-energizing postures bypass HTTP control_lease; stand still enforces it.
+    #[tokio::test]
+    async fn emergency_postures_bypass_lease() {
+        let mock = OfflineMockBackend::new();
+        let state = GatewayState::new(GatewayConfig::default(), mock);
+        *state.control_lease.write() = Some(crate::state::ControlLease {
+            lease_id: "l-1".to_owned(),
+            holder: "owner-a".to_owned(),
+            expires_at: Instant::now() + Duration::from_secs(60),
+            ttl_ms: 60_000,
+        });
+
+        for action in ["damp", "disable_motors", "motors_disable", "disable", "sit", "stop"] {
+            let p_resp = post_command_posture(
+                State(Arc::clone(&state)),
+                HeaderMap::new(),
+                JsonBody(PostureRequest {
+                    posture: action.to_owned(),
+                    reason: None,
+                    client_id: Some("other-b".to_owned()),
+                }),
+            )
+            .await;
+            assert_eq!(p_resp.status(), StatusCode::OK, "posture '{action}' blocked by lease");
+
+            let m_resp = post_command_motion(
+                State(Arc::clone(&state)),
+                HeaderMap::new(),
+                JsonBody(MotionCommandRequest {
+                    action: Some(action.to_owned()),
+                    client_id: Some("other-b".to_owned()),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            assert_eq!(m_resp.status(), StatusCode::OK, "motion action '{action}' blocked by lease");
+        }
+
+        let sit_resp = post_motion_sit(State(Arc::clone(&state))).await;
+        assert_eq!(sit_resp.status(), StatusCode::OK);
+
+        let stand_resp = post_command_posture(
+            State(Arc::clone(&state)),
+            HeaderMap::new(),
+            JsonBody(PostureRequest {
+                posture: "stand".to_owned(),
+                reason: None,
+                client_id: Some("other-b".to_owned()),
+            }),
+        )
+        .await;
+        assert_eq!(stand_resp.status(), StatusCode::FORBIDDEN);
     }
 }

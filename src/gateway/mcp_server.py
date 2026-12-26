@@ -363,9 +363,8 @@ class MCPServerModule(Module, layer=6):
                         "length": cfg.geometry.vehicle_length,
                     },
                     "safety": {
-                        "stop_distance": cfg.safety.stop_distance,
+                        "cmd_vel_timeout_ms": cfg.safety.cmd_vel_timeout_ms,
                         "tilt_limit_deg": cfg.safety.tilt_limit_deg,
-                        "obstacle_height_thre": cfg.safety.obstacle_height_thre,
                     },
                 }
             )

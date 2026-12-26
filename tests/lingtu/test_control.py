@@ -111,7 +111,7 @@ def test_compile_profile_run_plan_real_includes_full_persistent_stack(profile: s
     # Persistent online stacks leave LINGTU_EXPLORE_ROUTE unset so traversability tracks /maps/state.
     assert "LINGTU_EXPLORE_ROUTE" not in plan.native_process_environment
     assert plan.native_process_environment["LINGTU_EXPLORE_REPLAN_PERIOD_S"] == "1.5"
-    assert plan.native_process_environment["LINGTU_NAV_SEGMENT_MAX_DISTANCE_M"] == "12.0"
+    assert plan.native_process_environment["LINGTU_NAV_SEGMENT_MAX_DISTANCE_M"] == "25.0"
     assert plan.native_process_environment["LINGTU_NAV_SEGMENT_MAX_WAYPOINTS"] == "128"
     assert plan.native_process_environment["LINGTU_NAV_SEGMENT_RISK_STOP"] == "75.0"
     assert plan.native_process_environment["LINGTU_NAV_SEGMENT_RISK_RESUME"] == "68.0"
@@ -162,7 +162,7 @@ def test_compile_profile_run_plan_sim_includes_persistent_processes(monkeypatch:
     assert plan.native_process_environment["LINGTU_SLAM_MODE"] == "odometry"
     assert "LINGTU_EXPLORE_ROUTE" not in plan.native_process_environment
     assert plan.native_process_environment["LINGTU_EXPLORE_REPLAN_PERIOD_S"] == "1.5"
-    assert plan.native_process_environment["LINGTU_NAV_SEGMENT_MAX_DISTANCE_M"] == "12.0"
+    assert plan.native_process_environment["LINGTU_NAV_SEGMENT_MAX_DISTANCE_M"] == "25.0"
     assert plan.native_process_environment["LINGTU_NAV_SEGMENT_MAX_WAYPOINTS"] == "128"
     assert plan.native_process_environment["LINGTU_NAV_SEGMENT_RISK_STOP"] == "75.0"
     assert plan.native_process_environment["LINGTU_NAV_SEGMENT_RISK_RESUME"] == "68.0"
@@ -173,7 +173,7 @@ def test_compile_profile_run_plan_sim_includes_persistent_processes(monkeypatch:
     assert host_builder_from_run_plan(plan).module_names == plan.modules
 
 
-def test_compile_profile_online_stack_preserves_autonomous_scan_vx_ceiling() -> None:
+def test_compile_profile_online_stack_preserves_autonomous_speed_ceiling() -> None:
     import copy
 
     from lingtu.assembly.graph import load_runtime_graph
@@ -182,12 +182,11 @@ def test_compile_profile_online_stack_preserves_autonomous_scan_vx_ceiling() -> 
     nav_spec = copy.deepcopy(graph.products["nav"])
     nav_spec["native_nav"]["teleop_max_speed_mps"] = 0.4
     nav_spec["native_nav"]["path_follower_max_speed_mps"] = 1.0
-    nav_spec["parameters"].pop("scan_follower.max_vx_mps", None)
     graph.products["nav"] = nav_spec
 
     plan = compile_profile_run_plan("standard", "real", robot="unitree/go2", graph=graph)
     assert plan.native_nav["control_mode"] == "teleop_avoid"
-    assert plan.parameters["scan_follower.max_vx_mps"] == pytest.approx(1.0)
+    assert float(plan.native_process_environment["LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS"]) == pytest.approx(1.0)
 
 
 def test_thunder_v4_semantic_profile_selects_bpu_and_camera_rotation() -> None:

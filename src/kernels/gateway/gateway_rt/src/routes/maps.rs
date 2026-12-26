@@ -1,6 +1,8 @@
 //! Map catalog, save/load/rename/delete, POI CRUD, and map-cloud endpoints.
 
+use std::collections::HashMap;
 use std::fs;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -9,6 +11,8 @@ use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::response::Response;
 use base64::Engine as _;
+use bytes::Bytes;
+use futures_util::stream::try_unfold;
 use http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use lingtu_map_core_rs::common::{LtMapBounds, LtMapPointXyz};
 use lingtu_map_core_rs::pcd::{
@@ -16,19 +20,20 @@ use lingtu_map_core_rs::pcd::{
 };
 use lingtu_map_core_rs::spatial_chunks::{MANIFEST_MAGIC, MANIFEST_VERSION};
 use lingtu_nav_client::client::make_request_id;
-use lingtu_pointcloud_codec::codec::{encode_v2_into, plan_v2_encode};
 use lingtu_zenoh_bus::generated::enums;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::io::AsyncReadExt as _;
 
 use crate::http_util::{
     caller_client_id, error_response, header_client_id, is_safe_id, iso_now_utc, json_response,
     parse_query_map, run_blocking_result, unix_now_s, HttpErr, JsonBody, OptionalJsonBody,
 };
-use crate::mode_controller::is_safe_map_name;
+use crate::mode_controller::{is_safe_map_name, slam_load_timeout_s};
 use crate::state::{
-    GatewayState, MapActivationOp, MapPreviewCacheEntry, MapPreviewCacheKey, MapPreviewLruCache,
-    RuntimeBackend, DEFAULT_FRESHNESS_SECS,
+    encode_pcld_v2_bytes, env_nonempty, mapd_query_timeout_ms, GatewayState, MapActivationOp,
+    MapPreviewCacheEntry, MapPreviewCacheKey, MapPreviewLruCache, RuntimeBackend,
+    DEFAULT_FRESHNESS_SECS,
 };
 use parking_lot::Mutex;
 
@@ -287,13 +292,51 @@ fn mapd_reply_ok(reply: &Value) -> bool {
         .unwrap_or(false)
 }
 
+fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("artifact");
+    let tmp = parent.join(format!(".{file_name}.tmp.{}", uuid::Uuid::new_v4().simple()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    lingtu_inspection_core_rs::atomic_publish_file(&tmp, target)
+}
+
+fn write_binary_xyz_pcd_atomic(target: &Path, points: &[LtMapPointXyz]) -> Result<(), String> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("map.pcd");
+    let tmp = parent.join(format!(".{file_name}.tmp.{}", uuid::Uuid::new_v4().simple()));
+    if let Err(err) = write_binary_xyz_pcd_file(&tmp, points) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    if let Ok(f) = fs::File::open(&tmp) {
+        let _ = f.sync_all();
+    }
+    lingtu_inspection_core_rs::atomic_publish_file(&tmp, target)
+}
+
 fn mapd_query_sync(
     backend: &Arc<dyn RuntimeBackend>,
     cmd: Value,
     op_label: &str,
 ) -> Result<Value, HttpErr> {
+    let timeout_ms = mapd_query_timeout_ms(&cmd);
     backend
-        .mapd_query(cmd)
+        .mapd_query_with_timeout(cmd, timeout_ms)
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, "mapd_query_failed", e))?
         .ok_or_else(|| {
             (
@@ -309,7 +352,8 @@ async fn mapd_rpc_optional(state: &GatewayState, cmd: Value) -> Option<Value> {
         return None;
     }
     let backend = Arc::clone(&state.backend);
-    tokio::task::spawn_blocking(move || backend.mapd_query(cmd))
+    let timeout_ms = mapd_query_timeout_ms(&cmd);
+    tokio::task::spawn_blocking(move || backend.mapd_query_with_timeout(cmd, timeout_ms))
         .await
         .ok()?
         .ok()?
@@ -317,7 +361,10 @@ async fn mapd_rpc_optional(state: &GatewayState, cmd: Value) -> Option<Value> {
 
 async fn mapd_rpc(state: &GatewayState, cmd: Value, op_label: &str) -> Result<Value, Response> {
     let backend = Arc::clone(&state.backend);
-    match tokio::task::spawn_blocking(move || backend.mapd_query(cmd)).await {
+    let timeout_ms = mapd_query_timeout_ms(&cmd);
+    match tokio::task::spawn_blocking(move || backend.mapd_query_with_timeout(cmd, timeout_ms))
+        .await
+    {
         Ok(Ok(Some(reply))) => Ok(reply),
         Ok(Ok(None)) => Err(error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -337,49 +384,56 @@ async fn mapd_rpc(state: &GatewayState, cmd: Value, op_label: &str) -> Result<Va
     }
 }
 
-fn encode_pcld_v2_points(
-    pts: &[[f32; 3]],
-    frame_id: &str,
-    epoch: u32,
-    seq: u32,
-    stamp_s: f64,
-    stream_kind: u8,
-) -> Vec<u8> {
-    let mut flat = Vec::with_capacity(pts.len() * 3);
-    for p in pts {
-        flat.extend_from_slice(p);
+pub(crate) fn extract_active_map_from_reply(reply: &Value) -> Option<String> {
+    reply
+        .get("active")
+        .and_then(|v| {
+            if let Some(s) = v.as_str() {
+                Some(s.to_owned())
+            } else {
+                let present = v.get("present").and_then(Value::as_bool).unwrap_or(true);
+                present
+                    .then(|| v.get("map_id").and_then(Value::as_str).map(str::to_owned))
+                    .flatten()
+            }
+        })
+        .or_else(|| {
+            reply
+                .get("active_map")
+                .or_else(|| reply.get("map_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+async fn ensure_no_save_map_job(state: &Arc<GatewayState>, verb: &str) -> Result<(), Response> {
+    match state.active_save_map_job_async().await {
+        Ok(Some(_)) => Err(error_response(
+            StatusCode::CONFLICT,
+            "map_save_in_progress",
+            format!("Cannot {verb} map while SaveMap is active"),
+        )),
+        Err(err) => Err(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "map_save_status_unavailable",
+            format!("Cannot verify SaveMap status before {verb}: {err}"),
+        )),
+        Ok(None) => Ok(()),
     }
-    let fid = &frame_id.as_bytes()[..frame_id.len().min(255)];
-    let Ok(plan) = plan_v2_encode(
-        &flat,
-        pts.len() as u32,
-        0.002,
-        false,
-        fid.len() as u8,
-        stamp_s,
-        stream_kind,
-    ) else {
-        return Vec::new();
-    };
-    let mut buf = vec![0u8; plan.total_len];
-    if encode_v2_into(
-        &mut buf,
-        &flat,
-        pts.len() as u32,
-        None,
-        fid,
-        epoch,
-        seq,
-        stamp_s,
-        stream_kind,
-        &plan,
-    )
-    .is_ok()
-    {
-        buf
-    } else {
-        Vec::new()
+}
+
+fn update_local_metadata(dir: &Path, map_name: &str, update: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+    let meta_path = dir.join("metadata.json");
+    let mut meta: Value = fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({"name": map_name, "map_id": map_name}));
+    if let Some(obj) = meta.as_object_mut() {
+        update(obj);
     }
+    let _ = write_bytes_atomic(&meta_path, &serde_json::to_vec_pretty(&meta).unwrap_or_default());
 }
 
 fn set_map_identity_headers(resp: &mut Response, map_id: &str, epoch: i64, frame_id: &str) {
@@ -570,29 +624,30 @@ fn project_map_processing(source_report: Option<&Value>) -> Option<Value> {
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
+fn first_nonempty_str<'a>(sources: &[Option<&'a Value>], keys: &[&str]) -> Option<&'a str> {
+    for src in sources.iter().flatten() {
+        for &key in keys {
+            if let Some(val) = src
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
 fn sanitize_external_operation_status(raw: &Value) -> Option<Value> {
     let src = raw.as_object()?;
     let mut out = serde_json::Map::new();
-    if let Some(op_id) = src
-        .get("operation_id")
-        .or_else(|| src.get("job_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(op_id) = first_nonempty_str(&[Some(raw)], &["operation_id", "job_id"]) {
         out.insert("operation_id".to_owned(), Value::String(op_id.to_owned()));
     }
-    if let Some(src_op_id) = src
-        .get("source_job_id")
-        .or_else(|| src.get("source_operation_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        out.insert(
-            "source_operation_id".to_owned(),
-            Value::String(src_op_id.to_owned()),
-        );
+    if let Some(src_op_id) = first_nonempty_str(&[Some(raw)], &["source_job_id", "source_operation_id"]) {
+        out.insert("source_operation_id".to_owned(), Value::String(src_op_id.to_owned()));
     }
     for key in EXTERNAL_STATUS_SCALAR_FIELDS {
         let Some(v) = src.get(*key) else {
@@ -633,63 +688,30 @@ fn normalize_mapd_operation_reply(
         .or_else(|| reply.get("job").filter(|v| v.is_object()))
         .or_else(|| reply.get("status").filter(|v| v.is_object()));
     let operation = op_src.and_then(sanitize_external_operation_status);
+    let op_ref = operation.as_ref();
+    fn trim_opt(s: Option<&str>) -> Option<&str> {
+        s.map(str::trim).filter(|s| !s.is_empty())
+    }
 
-    let resolved_op_id = reply
-        .get("operation_id")
-        .and_then(Value::as_str)
-        .or_else(|| reply.get("job_id").and_then(Value::as_str))
-        .or_else(|| {
-            operation
-                .as_ref()
-                .and_then(|o| o.get("operation_id"))
-                .and_then(Value::as_str)
-        })
-        .or(fallback_op_id)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let resolved_op_id = first_nonempty_str(&[Some(reply), op_ref], &["operation_id", "job_id"])
+        .or_else(|| trim_opt(fallback_op_id))
         .map(str::to_owned);
-    let resolved_name = fallback_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            reply
-                .get("name")
-                .or_else(|| reply.get("map_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            operation
-                .as_ref()
-                .and_then(|o| o.get("name").or_else(|| o.get("map_id")))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
+    let resolved_name = trim_opt(fallback_name)
+        .or_else(|| first_nonempty_str(&[Some(reply), op_ref], &["name", "map_id"]))
+        .map(str::to_owned);
+    let resolved_req_id = first_nonempty_str(&[Some(reply), op_ref], &["request_id"])
+        .or_else(|| trim_opt(fallback_request_id))
         .map(str::to_owned);
     let reason_code = reply
         .get("reason_code")
         .and_then(Value::as_str)
         .and_then(map_public_reason_code)
-        .or_else(|| {
-            operation
-                .as_ref()
-                .and_then(|o| o.get("reason_code"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
-    let state_str = operation
-        .as_ref()
+        .or_else(|| op_ref.and_then(|o| o.get("reason_code")).and_then(Value::as_str).map(str::to_owned));
+    let state_str = op_ref
         .and_then(|o| o.get("state"))
         .and_then(Value::as_str)
         .or_else(|| reply.get("state").and_then(Value::as_str));
-    let message = public_operation_message(
-        reason_code.as_deref(),
-        state_str,
-        accepted,
-        success.as_bool(),
-    );
+    let message = public_operation_message(reason_code.as_deref(), state_str, accepted, success.as_bool());
 
     let mut out = serde_json::Map::new();
     out.insert("schema_version".to_owned(), json!(1));
@@ -699,19 +721,6 @@ fn normalize_mapd_operation_reply(
     if let Some(acc) = accepted {
         out.insert("accepted".to_owned(), Value::Bool(acc));
     }
-    let resolved_req_id = reply
-        .get("request_id")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            operation
-                .as_ref()
-                .and_then(|o| o.get("request_id"))
-                .and_then(Value::as_str)
-        })
-        .or(fallback_request_id)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
     if let Some(op_id) = resolved_op_id {
         out.insert("operation_id".to_owned(), Value::String(op_id));
     }
@@ -871,7 +880,7 @@ pub async fn post_save_map(
             .collect()
     };
     let point_count = points.len();
-    if let Err(err) = write_binary_xyz_pcd_file(&dir.join("map.pcd"), &points) {
+    if let Err(err) = write_binary_xyz_pcd_atomic(&dir.join("map.pcd"), &points) {
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "map_save_failed",
@@ -886,9 +895,9 @@ pub async fn post_save_map(
         "point_count": point_count,
         "notes": req.notes.unwrap_or_default(),
     });
-    let _ = fs::write(
-        dir.join("metadata.json"),
-        serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+    let _ = write_bytes_atomic(
+        &dir.join("metadata.json"),
+        &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
     );
     let _ = write_active_map_file(&state.config.maps_dir, Some(name));
     state.telemetry.write().map_runtime.active_map_id = Some(name.to_owned());
@@ -933,43 +942,56 @@ pub async fn post_save_map(
     )
 }
 
+fn rollback_loaded_map(
+    backend: &Arc<dyn RuntimeBackend>,
+    maps_dir: &Path,
+    prev_active: Option<String>,
+    err: String,
+    rollback_slam: bool,
+    reason: &str,
+) -> (String, Option<String>, bool) {
+    let rb_res = match prev_active.as_deref().filter(|s| !s.is_empty()) {
+        Some(prev) => {
+            if rollback_slam {
+                let prev_pcd = maps_dir.join(prev).join("map.pcd");
+                if prev_pcd.is_file() {
+                    let _ = backend.send_slam_relocalization(
+                        "start-localization",
+                        &prev_pcd.to_string_lossy(),
+                        None,
+                        30.0,
+                    );
+                }
+            }
+            backend.map_activation(MapActivationOp::Restore, prev, reason)
+        }
+        None => {
+            if rollback_slam {
+                let _ = backend.send_slam_relocalization("start-odometry", "", None, 10.0);
+            }
+            backend.map_activation(MapActivationOp::Clear, "", reason)
+        }
+    };
+    match rb_res {
+        Ok(rb_ack) if rb_ack.accepted => (err, prev_active, false),
+        Ok(rb_ack) => (format!("{err}; map rollback rejected: {}", rb_ack.reason), None, true),
+        Err(rb_err) => (format!("{err}; map rollback failed: {rb_err}"), None, true),
+    }
+}
+
 pub async fn post_load_map(
     State(state): State<Arc<GatewayState>>,
-    headers: HeaderMap,
+    _headers: HeaderMap,
     JsonBody(req): JsonBody<LoadMapRequest>,
 ) -> Response {
-    if let Err(resp) = state.check_control_lease(header_client_id(&headers)) {
+    if let Err(resp) = ensure_no_save_map_job(&state, "load").await {
         return resp;
     }
-    match state.active_save_map_job_async().await {
-        Ok(Some(_)) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                "map_save_in_progress",
-                "Cannot load map while SaveMap is active",
-            );
-        }
-        Err(err) => {
-            return error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "map_save_status_unavailable",
-                format!("Cannot verify SaveMap status before load: {err}"),
-            );
-        }
-        Ok(None) => {}
-    }
     let name = req.name.trim();
-    let dir = match map_dir_checked(&state, name) {
+    let dir = match map_dir_existing(&state, name) {
         Ok(d) => d,
         Err(resp) => return resp,
     };
-    if !dir.is_dir() {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "map_not_found",
-            format!("Map '{name}' not found"),
-        );
-    }
 
     let pcd_path = dir.join("map.pcd");
     let map_path = if pcd_path.is_file() {
@@ -1020,27 +1042,9 @@ pub async fn post_load_map(
         .clone()
         .or_else(|| read_active_map_file(&state.config.maps_dir));
     let res = tokio::task::spawn_blocking(move || {
-        // Query mapd's authoritative active map before staging so a failed
-        // relocalization or navd reconfigure restores the exact prior map cleanly.
         let prev_active = if backend.is_live_zenoh() {
             match backend.mapd_query(json!({"action": "get_active_map"})) {
-                Ok(Some(reply)) => reply
-                    .get("active")
-                    .and_then(|a| {
-                        let present = a.get("present").and_then(Value::as_bool).unwrap_or(true);
-                        if present {
-                            a.get("map_id").and_then(Value::as_str).map(str::to_owned)
-                        } else {
-                            None
-                        }
-                    })
-                    .or_else(|| {
-                        reply
-                            .get("active_map")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    })
-                    .filter(|s| !s.is_empty()),
+                Ok(Some(reply)) => extract_active_map_from_reply(&reply),
                 _ => cached_prev_active,
             }
         } else {
@@ -1076,53 +1080,37 @@ pub async fn post_load_map(
                 false,
             ));
         }
-        let already_staged = prev_active.as_deref() == Some(name_owned.as_str())
-            || ack.reason.to_ascii_lowercase().contains("already_staged");
-        let staged_changed = !already_staged;
+        let staged_changed = prev_active.as_deref() != Some(name_owned.as_str())
+            && !ack.reason.to_ascii_lowercase().contains("already_staged");
 
         if reloc {
             let slam_err = match backend.send_slam_relocalization(
                 "start-localization",
                 &map_path,
                 None,
-                30.0,
+                slam_load_timeout_s(),
             ) {
                 Ok(s) if s.success => None,
                 Ok(s) => Some(format!("slamd start-localization failed: {}", s.message)),
                 Err(err) => Some(err),
             };
             if let Some(err) = slam_err {
-                if !staged_changed {
-                    return Err((err, prev_active, false));
-                }
-                let rb_res = match prev_active.as_deref().filter(|s| !s.is_empty()) {
-                    Some(prev) => backend.map_activation(
-                        MapActivationOp::Restore,
-                        prev,
+                return Err(if staged_changed {
+                    rollback_loaded_map(
+                        &backend,
+                        &maps_dir,
+                        prev_active,
+                        err,
+                        false,
                         "rollback failed load_map localization",
-                    ),
-                    None => backend.map_activation(
-                        MapActivationOp::Clear,
-                        "",
-                        "rollback failed load_map localization",
-                    ),
-                };
-                return match rb_res {
-                    Ok(rb_ack) if rb_ack.accepted => Err((err, prev_active, false)),
-                    Ok(rb_ack) => Err((
-                        format!("{err}; map rollback rejected: {}", rb_ack.reason),
-                        None,
-                        true,
-                    )),
-                    Err(rb_err) => Err((
-                        format!("{err}; map rollback failed: {rb_err}"),
-                        None,
-                        true,
-                    )),
-                };
+                    )
+                } else {
+                    (err, prev_active, false)
+                });
             }
 
             let nav_err = match backend.configure_nav_mode_with_epoch(
+                &cur_mode_name,
                 cur_control_mode,
                 cur_avoid,
                 &name_owned,
@@ -1135,49 +1123,18 @@ pub async fn post_load_map(
                 Err(err) => Some(err),
             };
             if let Some(err) = nav_err {
-                if !staged_changed {
-                    return Err((err, prev_active, false));
-                }
-                let rb_res = match prev_active.as_deref().filter(|s| !s.is_empty()) {
-                    Some(prev) => {
-                        let prev_dir = maps_dir.join(prev);
-                        let prev_pcd = prev_dir.join("map.pcd");
-                        if prev_pcd.is_file() {
-                            let _ = backend.send_slam_relocalization(
-                                "start-localization",
-                                &prev_pcd.to_string_lossy(),
-                                None,
-                                30.0,
-                            );
-                        }
-                        backend.map_activation(
-                            MapActivationOp::Restore,
-                            prev,
-                            "rollback failed load_map navd configure",
-                        )
-                    }
-                    None => {
-                        let _ = backend.send_slam_relocalization("start-odometry", "", None, 10.0);
-                        backend.map_activation(
-                            MapActivationOp::Clear,
-                            "",
-                            "rollback failed load_map navd configure",
-                        )
-                    }
-                };
-                return match rb_res {
-                    Ok(rb_ack) if rb_ack.accepted => Err((err, prev_active, false)),
-                    Ok(rb_ack) => Err((
-                        format!("{err}; map rollback rejected: {}", rb_ack.reason),
-                        None,
+                return Err(if staged_changed {
+                    rollback_loaded_map(
+                        &backend,
+                        &maps_dir,
+                        prev_active,
+                        err,
                         true,
-                    )),
-                    Err(rb_err) => Err((
-                        format!("{err}; map rollback failed: {rb_err}"),
-                        None,
-                        true,
-                    )),
-                };
+                        "rollback failed load_map navd configure",
+                    )
+                } else {
+                    (err, prev_active, false)
+                });
             }
         }
         Ok::<i64, (String, Option<String>, bool)>(active_epoch)
@@ -1336,22 +1293,8 @@ pub async fn delete_map(
     if let Err(resp) = map_dir_checked(&state, name) {
         return resp;
     }
-    match state.active_save_map_job_async().await {
-        Ok(Some(_)) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                "map_save_in_progress",
-                "Cannot delete map while SaveMap is active",
-            );
-        }
-        Err(err) => {
-            return error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "map_save_status_unavailable",
-                format!("Cannot verify SaveMap status before delete: {err}"),
-            );
-        }
-        Ok(None) => {}
+    if let Err(resp) = ensure_no_save_map_job(&state, "delete").await {
+        return resp;
     }
     let dir = match map_dir_existing(&state, name) {
         Ok(d) => d,
@@ -1697,6 +1640,19 @@ pub async fn put_location(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let parse_opt_finite = |key: &str| -> Result<Option<f64>, Response> {
+        match body.get(key) {
+            Some(v) if !v.is_null() => v.as_f64().filter(|n| n.is_finite()).map(Some).ok_or_else(|| {
+                error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_location",
+                    format!("{key} must be finite"),
+                )
+            }),
+            _ => Ok(None),
+        }
+    };
+
     let (x, y, z, yaw) = if use_current_pose {
         let tel = state.telemetry.read();
         let (rx, ry, rz, ryaw, _, frame_id) = GatewayState::resolved_odom_pose(&tel);
@@ -1715,60 +1671,29 @@ pub async fn put_location(
                 "A fresh, valid map-frame robot pose is required",
             );
         }
-        let yaw_val = match body.get("yaw") {
-            Some(v) if !v.is_null() => match v.as_f64() {
-                Some(n) if n.is_finite() => Some(n),
-                _ => {
-                    return error_response(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_location",
-                        "yaw must be finite",
-                    );
-                }
-            },
-            _ => Some(ryaw),
+        let yaw_val = match parse_opt_finite("yaw") {
+            Ok(v) => v.or(Some(ryaw)),
+            Err(resp) => return resp,
         };
         (rx, ry, rz, yaw_val)
     } else {
-        let Some(x) = body.get("x").and_then(Value::as_f64).filter(|v| v.is_finite()) else {
+        let (Some(x), Some(y)) = (
+            body.get("x").and_then(Value::as_f64).filter(|v| v.is_finite()),
+            body.get("y").and_then(Value::as_f64).filter(|v| v.is_finite()),
+        ) else {
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "coordinates_required",
                 "x and y are required unless use_current_pose is true",
             );
         };
-        let Some(y) = body.get("y").and_then(Value::as_f64).filter(|v| v.is_finite()) else {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "coordinates_required",
-                "x and y are required unless use_current_pose is true",
-            );
+        let z = match parse_opt_finite("z") {
+            Ok(v) => v.unwrap_or(0.0),
+            Err(resp) => return resp,
         };
-        let z = match body.get("z") {
-            Some(v) if !v.is_null() => match v.as_f64() {
-                Some(n) if n.is_finite() => n,
-                _ => {
-                    return error_response(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_location",
-                        "z must be finite",
-                    );
-                }
-            },
-            _ => 0.0,
-        };
-        let yaw = match body.get("yaw") {
-            Some(v) if !v.is_null() => match v.as_f64() {
-                Some(n) if n.is_finite() => Some(n),
-                _ => {
-                    return error_response(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_location",
-                        "yaw must be finite",
-                    );
-                }
-            },
-            _ => None,
+        let yaw = match parse_opt_finite("yaw") {
+            Ok(v) => v,
+            Err(resp) => return resp,
         };
         (x, y, z, yaw)
     };
@@ -2160,7 +2085,9 @@ pub async fn get_global_map_points(State(state): State<Arc<GatewayState>>, req: 
     });
 
     if format == "binary" {
-        let frame_bytes = encode_pcld_v2_points(&pts, "map", epoch, seq, unix_now_s(), 1);
+        let frame_bytes = encode_pcld_v2_bytes(&pts, "map", epoch, seq, unix_now_s(), 1)
+            .map(|b| b.to_vec())
+            .unwrap_or_default();
         let mut resp = binary_file_response(frame_bytes, "application/octet-stream", None);
         set_header_str(&mut resp, "x-lingtu-global-mapping", &meta.to_string());
         return resp;
@@ -2256,6 +2183,21 @@ fn bounds_to_json(b: &LtMapBounds) -> Value {
     })
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn resolve_import_source_path(raw: &str, fallback_root: &Path) -> Result<PathBuf, (StatusCode, &'static str, String)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -2265,10 +2207,7 @@ fn resolve_import_source_path(raw: &str, fallback_root: &Path) -> Result<PathBuf
             "source_path is required".to_owned(),
         ));
     }
-    let import_root = std::env::var("LINGTU_MAP_IMPORT_ROOT")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    let import_root = env_nonempty(&["LINGTU_MAP_IMPORT_ROOT"])
         .map(PathBuf::from)
         .unwrap_or_else(|| fallback_root.to_path_buf());
     let canon_root = fs::canonicalize(&import_root).map_err(|_| {
@@ -2286,18 +2225,20 @@ fn resolve_import_source_path(raw: &str, fallback_root: &Path) -> Result<PathBuf
             canon_root.join(p)
         }
     };
-    let meta = fs::symlink_metadata(&candidate).map_err(|_| {
+    // Follow operator-mounted symlinks (e.g. USB/NAS mounts under the import root) while
+    // still blocking `..` traversal and absolute paths outside the import root.
+    let meta = fs::metadata(&candidate).map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
             "source_not_found",
             "Source PCD file not found".to_owned(),
         )
     })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if !meta.is_file() {
         return Err((
             StatusCode::BAD_REQUEST,
             "invalid_source_path",
-            "Source path must be a regular non-symlink .pcd file".to_owned(),
+            "Source path must be a regular .pcd file".to_owned(),
         ));
     }
     let canon_file = fs::canonicalize(&candidate).map_err(|_| {
@@ -2307,7 +2248,12 @@ fn resolve_import_source_path(raw: &str, fallback_root: &Path) -> Result<PathBuf
             "Unable to resolve source PCD path".to_owned(),
         )
     })?;
-    if !canon_file.starts_with(&canon_root) {
+    let logical_candidate = normalize_lexical(&candidate);
+    let logical_root = normalize_lexical(&import_root);
+    let inside_root = logical_candidate.starts_with(&canon_root)
+        || logical_candidate.starts_with(&logical_root)
+        || canon_file.starts_with(&canon_root);
+    if !inside_root {
         return Err((
             StatusCode::FORBIDDEN,
             "path_forbidden",
@@ -2409,7 +2355,7 @@ pub async fn post_import_pcd(
                 format!("Failed to create map dir: {e}"),
             )
         })?;
-        write_binary_xyz_pcd_file(&target_dir.join("map.pcd"), &filtered).map_err(|e| {
+        write_binary_xyz_pcd_atomic(&target_dir.join("map.pcd"), &filtered).map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "import_failed",
@@ -2424,9 +2370,9 @@ pub async fn post_import_pcd(
             "content_epoch": 1,
             "source": "import_pcd",
         });
-        let _ = fs::write(
-            target_dir.join("metadata.json"),
-            serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+        let _ = write_bytes_atomic(
+            &target_dir.join("metadata.json"),
+            &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
         );
         let entry = scan_map_entry(&target_dir, &name_c, read_active_map_file(&maps_dir).as_deref());
         Ok(json!({
@@ -2525,7 +2471,7 @@ pub async fn post_crop_map(
                 _pad: [0; 7],
             },
         );
-        write_binary_xyz_pcd_file(&pcd_path, &cropped).map_err(|e| {
+        write_binary_xyz_pcd_atomic(&pcd_path, &cropped).map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "crop_failed",
@@ -2535,12 +2481,7 @@ pub async fn post_crop_map(
         for stale in ["semantic_map.bin", "terrain_semantics.bin"] {
             let _ = fs::remove_file(dir.join(stale));
         }
-        let meta_path = dir.join("metadata.json");
-        let mut meta: Value = fs::read_to_string(&meta_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!({"name": name_c, "map_id": name_c}));
-        if let Some(obj) = meta.as_object_mut() {
+        update_local_metadata(&dir, &name_c, |obj| {
             obj.insert("point_count".to_owned(), json!(cropped.len()));
             let next_epoch = obj
                 .get("content_epoch")
@@ -2548,11 +2489,7 @@ pub async fn post_crop_map(
                 .unwrap_or(1)
                 .saturating_add(1);
             obj.insert("content_epoch".to_owned(), json!(next_epoch));
-        }
-        let _ = fs::write(
-            meta_path,
-            serde_json::to_vec_pretty(&meta).unwrap_or_default(),
-        );
+        });
         Ok((before, cropped.len()))
     })
     .await
@@ -3119,20 +3056,11 @@ pub async fn post_build_octomap(
                 )
             })?;
         }
-        let meta_path = dir.join("metadata.json");
-        let mut meta: Value = fs::read_to_string(&meta_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!({"name": name_c, "map_id": name_c}));
-        if let Some(obj) = meta.as_object_mut() {
+        update_local_metadata(&dir, &name_c, |obj| {
             obj.insert("octomap_resolution".to_owned(), json!(resolution));
             obj.insert("frame_id".to_owned(), Value::String(frame_c));
             obj.insert("octomap_built_at".to_owned(), Value::String(iso_now_utc()));
-        }
-        let _ = fs::write(
-            meta_path,
-            serde_json::to_vec_pretty(&meta).unwrap_or_default(),
-        );
+        });
         Ok(())
     })
     .await
@@ -3289,33 +3217,19 @@ fn query_authoritative_active_map(
                     .to_owned(),
             ));
         }
-        let active = reply
-            .get("active")
-            .and_then(|v| {
-                if let Some(s) = v.as_str() {
-                    Some(s.to_owned())
-                } else {
-                    let present = v.get("present").and_then(Value::as_bool).unwrap_or(true);
-                    present
-                        .then(|| v.get("map_id").and_then(Value::as_str).map(str::to_owned))
-                        .flatten()
-                }
-            })
-            .or_else(|| {
-                reply
-                    .get("active_map")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        return Ok(active);
+        return Ok(extract_active_map_from_reply(&reply));
     }
     Ok(cached.or_else(|| read_active_map_file(maps_dir)))
 }
 
-fn read_map_file_bytes(path: &Path) -> Result<Vec<u8>, HttpErr> {
-    fs::read(path).map_err(|e| {
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+async fn open_stream_file_response(
+    path: &Path,
+    content_type: &'static str,
+    filename: Option<&str>,
+) -> Result<Response, HttpErr> {
+    let file = tokio::fs::File::open(path).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             (
                 StatusCode::NOT_FOUND,
@@ -3326,10 +3240,50 @@ fn read_map_file_bytes(path: &Path) -> Result<Vec<u8>, HttpErr> {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "artifact_read_failed",
-                format!("Failed to read artifact: {e}"),
+                format!("Failed to open artifact: {e}"),
             )
         }
-    })
+    })?;
+    let meta = file.metadata().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "artifact_read_failed",
+            format!("Failed to stat artifact: {e}"),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "artifact_not_found",
+            "Requested map artifact was not found".to_owned(),
+        ));
+    }
+    let len = meta.len();
+    let stream = try_unfold(file, |mut f| async move {
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+        match f.read(&mut buf).await {
+            Ok(0) => Ok(None),
+            Ok(n) => {
+                buf.truncate(n);
+                Ok::<_, std::io::Error>(Some((Bytes::from(buf), f)))
+            }
+            Err(e) => Err(e),
+        }
+    });
+    let mut resp = Response::new(Body::from_stream(stream));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Some(name) = filename {
+        if let Ok(hdr) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+            resp.headers_mut().insert(header::CONTENT_DISPOSITION, hdr);
+        }
+    }
+    Ok(resp)
 }
 
 async fn forward_mapd_query(state: &GatewayState, cmd: Value, op_label: &str) -> Response {
@@ -3400,9 +3354,9 @@ pub async fn get_map_pcd(
     let requested_epoch = q.get("epoch").map(|s| s.trim().to_owned());
     let backend = Arc::clone(&state.backend);
     let name_c = map_name.clone();
-    let (bytes, filename, content_epoch, frame_id) = match run_blocking_result(
+    let (path, filename, content_epoch, frame_id) = match run_blocking_result(
         "artifact_error",
-        "map.pcd read",
+        "map.pcd lookup",
         move || {
             let (content_epoch, frame_id) =
                 query_authoritative_map_identity(&backend, &dir, &name_c)?;
@@ -3414,8 +3368,7 @@ pub async fn get_map_pcd(
             } else {
                 (dir.join("map.pcd"), "map.pcd")
             };
-            let bytes = read_map_file_bytes(&path)?;
-            Ok((bytes, filename, content_epoch, frame_id))
+            Ok((path, filename, content_epoch, frame_id))
         },
     )
     .await
@@ -3423,7 +3376,12 @@ pub async fn get_map_pcd(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let mut resp = binary_file_response(bytes, "application/octet-stream", Some(filename));
+    let mut resp = match open_stream_file_response(&path, "application/octet-stream", Some(filename))
+        .await
+    {
+        Ok(r) => r,
+        Err((st, code, msg)) => return error_response(st, code, msg),
+    };
     set_map_identity_headers(&mut resp, &map_name, content_epoch, &frame_id);
     if requested_epoch.as_deref() == Some(content_epoch.to_string().as_str()) {
         resp.headers_mut().insert(
@@ -3443,24 +3401,29 @@ pub async fn get_map_octomap(
         Ok(d) => d,
         Err(resp) => return resp,
     };
+    let octo_path = dir.join("octomap.ot");
     let backend = Arc::clone(&state.backend);
     let name_c = map_name.clone();
-    let (bytes, content_epoch, frame_id) = match run_blocking_result(
+    let (content_epoch, frame_id) = match run_blocking_result(
         "artifact_error",
-        "octomap.ot read",
-        move || {
-            let (content_epoch, frame_id) =
-                query_authoritative_map_identity(&backend, &dir, &name_c)?;
-            let bytes = read_map_file_bytes(&dir.join("octomap.ot"))?;
-            Ok((bytes, content_epoch, frame_id))
-        },
+        "octomap.ot lookup",
+        move || query_authoritative_map_identity(&backend, &dir, &name_c),
     )
     .await
     {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let mut resp = binary_file_response(bytes, "application/octet-stream", Some("octomap.ot"));
+    let mut resp = match open_stream_file_response(
+        &octo_path,
+        "application/octet-stream",
+        Some("octomap.ot"),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err((st, code, msg)) => return error_response(st, code, msg),
+    };
     set_map_identity_headers(&mut resp, &map_name, content_epoch, &frame_id);
     resp
 }
@@ -3477,11 +3440,11 @@ pub async fn get_map_operation_source_pcd(
         );
     }
     let root = state.config.maps_dir.join(".save_jobs").join(&operation_id);
-    let bytes = match run_blocking_result("artifact_error", "source PCD read", move || {
+    let path = match run_blocking_result("artifact_error", "source PCD lookup", move || {
         for rel in ["capture/source.pcd", "capture/map.pcd", "source.pcd", "map.pcd"] {
             let p = root.join(rel);
             if p.is_file() {
-                return read_map_file_bytes(&p);
+                return Ok(p);
             }
         }
         Err((
@@ -3492,10 +3455,19 @@ pub async fn get_map_operation_source_pcd(
     })
     .await
     {
-        Ok(b) => b,
+        Ok(p) => p,
         Err(resp) => return resp,
     };
-    let mut resp = binary_file_response(bytes, "application/octet-stream", Some("source.pcd"));
+    let mut resp = match open_stream_file_response(
+        &path,
+        "application/octet-stream",
+        Some("source.pcd"),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err((st, code, msg)) => return error_response(st, code, msg),
+    };
     set_header_str(&mut resp, "x-lingtu-operation-id", &operation_id);
     resp
 }
@@ -3569,31 +3541,22 @@ fn resolve_saved_map_pcd_path(maps_dir: &Path, map_name: &str) -> Result<(PathBu
     Ok((canon_dir, canon_pcd))
 }
 
-fn read_disk_map_identity(map_dir: &Path) -> (i64, String) {
-    let meta: Value = fs::read_to_string(map_dir.join("metadata.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| json!({}));
-    let content_epoch = meta
-        .get("content_epoch")
-        .and_then(Value::as_i64)
-        .filter(|&e| e > 0)
-        .unwrap_or(1);
-    let frame_id = meta
-        .get("frame_id")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().trim_start_matches('/'))
-        .filter(|s| !s.is_empty())
-        .unwrap_or("map")
-        .to_owned();
-    (content_epoch, frame_id)
-}
-
 fn load_disk_map_preview(
     maps_dir: &Path,
     map_name: &str,
     max_points: usize,
     voxel_size_m: f64,
+    cache: &Arc<Mutex<MapPreviewLruCache>>,
+) -> Result<(Arc<Vec<[f32; 3]>>, u64, i64, String, bool), HttpErr> {
+    load_disk_map_preview_for_identity(maps_dir, map_name, max_points, voxel_size_m, None, cache)
+}
+
+fn load_disk_map_preview_for_identity(
+    maps_dir: &Path,
+    map_name: &str,
+    max_points: usize,
+    voxel_size_m: f64,
+    authoritative: Option<(i64, String)>,
     cache: &Arc<Mutex<MapPreviewLruCache>>,
 ) -> Result<(Arc<Vec<[f32; 3]>>, u64, i64, String, bool), HttpErr> {
     let (canon_dir, canon_pcd) = resolve_saved_map_pcd_path(maps_dir, map_name)?;
@@ -3611,6 +3574,8 @@ fn load_disk_map_preview(
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let (content_epoch, frame_id) =
+        authoritative.unwrap_or_else(|| read_local_map_identity(&canon_dir));
     let clamped_voxel = if voxel_size_m.is_finite() && voxel_size_m > 0.0 {
         voxel_size_m.clamp(0.01, 2.0)
     } else {
@@ -3619,6 +3584,7 @@ fn load_disk_map_preview(
     let voxel_mm = (clamped_voxel * 1000.0).round() as u32;
     let key = MapPreviewCacheKey {
         map_name: map_name.to_owned(),
+        content_epoch,
         max_points,
         voxel_mm,
         file_len,
@@ -3684,7 +3650,6 @@ fn load_disk_map_preview(
         filtered.into_iter().map(|p| [p.x, p.y, p.z]).collect()
     };
 
-    let (content_epoch, frame_id) = read_disk_map_identity(&canon_dir);
     let points = Arc::new(rows);
     cache.lock().insert(
         key,
@@ -3713,14 +3678,9 @@ fn render_map_points_response(
 ) -> Response {
     let count = rows.len();
     if format == "binary" {
-        let bytes = encode_pcld_v2_points(
-            rows,
-            frame_id,
-            scene_epoch,
-            scene_seq,
-            unix_now_s(),
-            1,
-        );
+        let bytes = encode_pcld_v2_bytes(rows, frame_id, scene_epoch, scene_seq, unix_now_s(), 1)
+            .map(|b| b.to_vec())
+            .unwrap_or_default();
         let mut resp = binary_file_response(bytes, "application/octet-stream", None);
         set_map_identity_headers(&mut resp, map_name, content_epoch, frame_id);
         set_header_str(&mut resp, "x-lingtu-points-source", source);
@@ -3759,16 +3719,8 @@ fn render_map_points_response(
     )
 }
 
-pub async fn get_saved_map_preview(
-    State(state): State<Arc<GatewayState>>,
-    AxumPath(name): AxumPath<String>,
-    req: Request,
-) -> Response {
-    let map_name = name.trim().to_owned();
-    if let Err(resp) = map_dir_checked(&state, &map_name) {
-        return resp;
-    }
-    let q = parse_query_map(req.uri());
+fn parse_map_points_query(uri: &http::Uri) -> (usize, f64, String) {
+    let q = parse_query_map(uri);
     let max_points = q
         .get("max_points")
         .and_then(|s| s.parse::<usize>().ok())
@@ -3783,6 +3735,19 @@ pub async fn get_saved_map_preview(
         .map(String::as_str)
         .unwrap_or("json")
         .to_owned();
+    (max_points, voxel_size_m, format)
+}
+
+pub async fn get_saved_map_preview(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(name): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let map_name = name.trim().to_owned();
+    if let Err(resp) = map_dir_checked(&state, &map_name) {
+        return resp;
+    }
+    let (max_points, voxel_size_m, format) = parse_map_points_query(req.uri());
 
     let (scene_epoch, scene_seq) = {
         let g = state.cloud.lock();
@@ -3834,21 +3799,7 @@ pub async fn get_saved_map_points(
             "Native mapd is required for saved map points",
         );
     }
-    let q = parse_query_map(req.uri());
-    let max_points = q
-        .get("max_points")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(30_000)
-        .clamp(1, 250_000);
-    let voxel_size_m = q
-        .get("voxel_size")
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(DEFAULT_PREVIEW_VOXEL_M);
-    let format = q
-        .get("format")
-        .map(String::as_str)
-        .unwrap_or("json")
-        .to_owned();
+    let (max_points, voxel_size_m, format) = parse_map_points_query(req.uri());
 
     let (scene_epoch_before, scene_seq_before) = {
         let g = state.cloud.lock();
@@ -3860,7 +3811,7 @@ pub async fn get_saved_map_points(
     let preview_cache = Arc::clone(&state.map_preview_cache);
     let name_c = map_name.clone();
 
-    let (rows, total_points, content_epoch, frame_id, is_active, cache_hit) = match run_blocking_result(
+    let (rows, total_points, content_epoch, frame_id, is_active, cache_hit, source) = match run_blocking_result(
         "map_points_error",
         "saved map points",
         move || {
@@ -3874,7 +3825,35 @@ pub async fn get_saved_map_points(
                     voxel_size_m,
                     &preview_cache,
                 )?;
-                return Ok((pts, total, epoch, fid, false, hit));
+                return Ok((pts, total, epoch, fid, false, hit, "disk_preview"));
+            }
+
+            // Serve active map points from Gateway's local MapPreviewLruCache keyed by
+            // (map_id, content_epoch) instead of shipping multi-MB JSON over Zenoh RPC.
+            if resolve_saved_map_pcd_path(&maps_dir, &name_c).is_ok() {
+                let (auth_epoch, auth_frame) = query_authoritative_map_identity(
+                    &backend,
+                    &maps_dir.join(&name_c),
+                    &name_c,
+                )?;
+                let (pts, total, epoch, fid, hit) = load_disk_map_preview_for_identity(
+                    &maps_dir,
+                    &name_c,
+                    max_points,
+                    voxel_size_m,
+                    Some((auth_epoch, auth_frame)),
+                    &preview_cache,
+                )?;
+                let active_after =
+                    query_authoritative_active_map(&backend, cached_active, &maps_dir)?;
+                if active_after.as_deref() != Some(name_c.as_str()) {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "active_map_changed",
+                        "Active map changed while loading saved map points; retry".to_owned(),
+                    ));
+                }
+                return Ok((pts, total, epoch, fid, true, hit, "gateway_cache"));
             }
 
             let reply = mapd_query_sync(
@@ -3964,7 +3943,7 @@ pub async fn get_saved_map_points(
                 ));
             }
 
-            Ok((Arc::new(rows), total, epoch, raw_frame.to_owned(), true, false))
+            Ok((Arc::new(rows), total, epoch, raw_frame.to_owned(), true, false, "mapd"))
         },
     )
     .await
@@ -3984,7 +3963,6 @@ pub async fn get_saved_map_points(
             "Map scene changed while saved map points were loading; retry",
         );
     }
-    let source = if is_active { "mapd" } else { "disk_preview" };
     render_map_points_response(
         &map_name,
         &rows,
@@ -4018,8 +3996,26 @@ fn le_u32(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
 }
 
+fn le_u64(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+}
+
+fn le_i64(buf: &[u8], off: usize) -> i64 {
+    i64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+}
+
 fn le_f32(buf: &[u8], off: usize) -> f32 {
     f32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+}
+
+fn pcd_file_stamp(path: &Path) -> Option<(u64, i64)> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let mtime_ns = match modified.duration_since(UNIX_EPOCH) {
+        Ok(dur) => dur.as_nanos().min(i64::MAX as u128) as i64,
+        Err(err) => -(err.duration().as_nanos().min(i64::MAX as u128) as i64),
+    };
+    Some((meta.len(), mtime_ns))
 }
 
 /// Serve `<map>/.chunks` tiles (written by mapd/slamd for large maps) around a focus.
@@ -4065,7 +4061,14 @@ pub async fn get_map_chunks(
             return Err("chunks_unreadable");
         }
         let tile_count = le_u32(&manifest, 12) as usize;
-        let total_points = u64::from_le_bytes(manifest[32..40].try_into().unwrap());
+        let stored_pcd_size = le_u64(&manifest, 16);
+        let stored_pcd_mtime = le_i64(&manifest, 24);
+        if let Some((pcd_size, pcd_mtime_ns)) = pcd_file_stamp(&dir.join("map.pcd")) {
+            if stored_pcd_size != pcd_size || stored_pcd_mtime != pcd_mtime_ns {
+                return Err("chunks_not_available");
+            }
+        }
+        let total_points = le_u64(&manifest, 32);
         let chunk_size_m = le_f32(&manifest, 40) as f64;
         if !chunk_size_m.is_finite() || chunk_size_m <= 0.0 {
             return Err("chunks_unreadable");
@@ -4076,31 +4079,56 @@ pub async fn get_map_chunks(
         let (min_cy, max_cy) = (cell(center_y - radius_m), cell(center_y + radius_m));
 
         let mut tiles = Vec::new();
+        let mut matched_tile_points: u64 = 0;
         for rec in manifest[72..].chunks_exact(16).take(tile_count) {
             let cx = le_u32(rec, 0) as i32;
             let cy = le_u32(rec, 4) as i32;
-            if le_u32(rec, 8) > 0 && (min_cx..=max_cx).contains(&cx) && (min_cy..=max_cy).contains(&cy) {
+            let pt_count = le_u32(rec, 8);
+            if pt_count > 0 && (min_cx..=max_cx).contains(&cx) && (min_cy..=max_cy).contains(&cy) {
                 tiles.push((cx, cy));
+                matched_tile_points = matched_tile_points.saturating_add(u64::from(pt_count));
             }
         }
 
+        // Compute stride upfront from manifest counts and stream tiles through a single 64 KiB
+        // buffer so large maps use < 1 MB RAM instead of materializing all points in memory.
+        let matched_cap = matched_tile_points.min(usize::MAX as u64) as usize;
+        let stride = matched_cap.div_ceil(max_points).max(1);
         let radius_sq = (radius_m * radius_m) as f32;
         let (fx, fy) = (center_x as f32, center_y as f32);
-        let mut inside: Vec<[f32; 4]> = Vec::new();
+        let mut emitted: Vec<[f32; 4]> = Vec::with_capacity(max_points.min(matched_cap));
+        let mut in_radius_seen: usize = 0;
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
         for &(cx, cy) in &tiles {
-            let Ok(tile) = fs::read(chunks_dir.join(format!("c_{cx}_{cy}.bin"))) else {
+            let Ok(mut file) = fs::File::open(chunks_dir.join(format!("c_{cx}_{cy}.bin"))) else {
                 continue;
             };
-            for p in tile.chunks_exact(16) {
-                let pt = [le_f32(p, 0), le_f32(p, 4), le_f32(p, 8), le_f32(p, 12)];
-                let (dx, dy) = (pt[0] - fx, pt[1] - fy);
-                if dx * dx + dy * dy <= radius_sq {
-                    inside.push(pt);
+            let mut carry = 0usize;
+            loop {
+                let Ok(n) = file.read(&mut buf[carry..]) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                let total_bytes = carry + n;
+                let aligned = total_bytes - (total_bytes % 16);
+                for p in buf[..aligned].chunks_exact(16) {
+                    let pt = [le_f32(p, 0), le_f32(p, 4), le_f32(p, 8), le_f32(p, 12)];
+                    let (dx, dy) = (pt[0] - fx, pt[1] - fy);
+                    if dx * dx + dy * dy <= radius_sq {
+                        if in_radius_seen % stride == 0 && emitted.len() < max_points {
+                            emitted.push(pt);
+                        }
+                        in_radius_seen += 1;
+                    }
+                }
+                carry = total_bytes - aligned;
+                if carry > 0 {
+                    buf.copy_within(aligned..total_bytes, 0);
                 }
             }
         }
-        let stride = inside.len().div_ceil(max_points).max(1);
-        let emitted: Vec<[f32; 4]> = inside.into_iter().step_by(stride).take(max_points).collect();
         let (_, frame_id) = read_local_map_identity(&dir);
         let meta = json!({
             "name": name_c,
@@ -4205,7 +4233,74 @@ fn render_minimap(
     };
     let obs_lo = z_min.unwrap_or(floor_z + 0.22);
     let obs_hi = z_max.unwrap_or(floor_z + 1.80);
-    let (ground_lo, ground_hi) = (floor_z - 0.20, obs_lo.min(floor_z + 0.18));
+
+    // Estimate ground elevation per 2 m XY tile (10th percentile) so multi-floor upper levels
+    // remain visible and sloped outdoor terrain renders as ground instead of solid white.
+    const TILE_SIZE_M: f64 = 2.0;
+    const MIN_TILE_SAMPLES: usize = 8;
+    const FLOOR_JUMP_MAX_M: f64 = 1.0;
+
+    let tile_coord = |x: f64, y: f64| -> (i32, i32) {
+        (
+            ((x - lo[0]) / TILE_SIZE_M).floor() as i32,
+            ((y - lo[1]) / TILE_SIZE_M).floor() as i32,
+        )
+    };
+    let mut tile_buckets: HashMap<(i32, i32), Vec<f64>> = HashMap::new();
+    for p in points {
+        tile_buckets.entry(tile_coord(p[0], p[1])).or_default().push(p[2]);
+    }
+    let mut tile_floors: HashMap<(i32, i32), f64> = HashMap::with_capacity(tile_buckets.len());
+    let mut scratch: Vec<f64> = Vec::new();
+    for (&(tx, ty), bucket) in &tile_buckets {
+        scratch.clear();
+        if bucket.len() >= MIN_TILE_SAMPLES {
+            scratch.extend_from_slice(bucket);
+        } else {
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(nb) = tile_buckets.get(&(tx + dx, ty + dy)) {
+                        scratch.extend_from_slice(nb);
+                    }
+                }
+            }
+        }
+        let lf = if scratch.is_empty() {
+            floor_z
+        } else {
+            let k = scratch.len() / 10;
+            *scratch.select_nth_unstable_by(k, f64::total_cmp).1
+        };
+        tile_floors.insert((tx, ty), lf);
+    }
+
+    let local_floor_at = |x: f64, y: f64| -> f64 {
+        let self_tile = tile_coord(x, y);
+        let self_z = tile_floors.get(&self_tile).copied().unwrap_or(floor_z);
+        let u = (x - lo[0]) / TILE_SIZE_M - 0.5;
+        let v = (y - lo[1]) / TILE_SIZE_M - 0.5;
+        let bx = u.floor() as i32;
+        let by = v.floor() as i32;
+        let fx = (u - bx as f64).clamp(0.0, 1.0);
+        let fy = (v - by as f64).clamp(0.0, 1.0);
+        let corners = [
+            ((bx, by), (1.0 - fx) * (1.0 - fy)),
+            ((bx + 1, by), fx * (1.0 - fy)),
+            ((bx, by + 1), (1.0 - fx) * fy),
+            ((bx + 1, by + 1), fx * fy),
+        ];
+        let mut w_sum = 0.0;
+        let mut z_sum = 0.0;
+        for (key, w) in corners {
+            if let Some(&cz) = tile_floors.get(&key) {
+                if (cz - self_z).abs() <= FLOOR_JUMP_MAX_M {
+                    w_sum += w;
+                    z_sum += w * cz;
+                }
+            }
+        }
+        if w_sum > 1e-6 { z_sum / w_sum } else { self_z }
+    };
 
     let pad = (resolution_m * 4.0).max(0.5);
     let span_x = (hi[0] - lo[0] + 2.0 * pad).max(resolution_m * 4.0);
@@ -4224,10 +4319,15 @@ fn render_minimap(
         let px = (((p[0] - origin_x) / res) as isize).clamp(0, width as isize - 1) as usize;
         let row = (((p[1] - origin_y) / res) as isize).clamp(0, height as isize - 1) as usize;
         let idx = (height - 1 - row) * width + px;
-        if (obs_lo..=obs_hi).contains(&p[2]) {
+        let lf = local_floor_at(p[0], p[1]);
+        let p_obs_lo = z_min.unwrap_or(lf + 0.22);
+        let p_obs_hi = z_max.unwrap_or(lf + 1.80);
+        let p_gnd_lo = lf - 0.20;
+        let p_gnd_hi = p_obs_lo.min(lf + 0.22);
+        if (p_obs_lo..=p_obs_hi).contains(&p[2]) {
             obstacle[idx] = obstacle[idx].saturating_add(1);
             rendered += 1;
-        } else if (ground_lo..=ground_hi).contains(&p[2]) {
+        } else if (p_gnd_lo..=p_gnd_hi).contains(&p[2]) {
             ground[idx] = ground[idx].saturating_add(1);
             rendered += 1;
         }
@@ -4317,52 +4417,84 @@ pub async fn get_map_minimap(
     }
 
     let backend = Arc::clone(&state.backend);
+    let maps_dir = state.config.maps_dir.clone();
+    let preview_cache = Arc::clone(&state.map_preview_cache);
     let name_c = map_name.clone();
     let (png_bytes, meta, epoch, frame_id) = match run_blocking_result(
         "minimap_error",
         "minimap render",
         move || {
-            let reply = mapd_query_sync(
-                &backend,
-                json!({"action": "get_map_points", "map_id": name_c, "max_points": 60_000}),
-                "get_map_points",
-            )?;
-            if reply.get("success").and_then(Value::as_bool) != Some(true) {
-                return Err((
-                    mapd_error_status(&reply),
-                    "map_minimap_unavailable",
-                    "Saved map minimap is unavailable.".to_owned(),
-                ));
-            }
-            let epoch = reply.get("content_epoch").and_then(Value::as_i64).unwrap_or(0);
-            if expected_epoch.is_some_and(|e| e != epoch) {
-                return Err((
-                    StatusCode::CONFLICT,
-                    "minimap_epoch_mismatch",
-                    "Saved map minimap content changed; refresh the map list".to_owned(),
-                ));
-            }
-            let frame = reply
-                .get("frame_id")
-                .and_then(Value::as_str)
-                .map(normalize_frame_id)
-                .unwrap_or_else(|| "map".to_owned());
-            let pts: Vec<[f64; 3]> = reply
-                .get("points")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|p| {
-                            let t = p.as_array()?;
-                            Some([t.first()?.as_f64()?, t.get(1)?.as_f64()?, t.get(2)?.as_f64()?])
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let total = reply
-                .get("point_count")
-                .and_then(Value::as_u64)
-                .unwrap_or(pts.len() as u64);
+            let (pts, total, epoch, frame) = if resolve_saved_map_pcd_path(&maps_dir, &name_c).is_ok()
+            {
+                let (epoch, frame) = query_authoritative_map_identity(
+                    &backend,
+                    &maps_dir.join(&name_c),
+                    &name_c,
+                )?;
+                if expected_epoch.is_some_and(|e| e != epoch) {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "minimap_epoch_mismatch",
+                        "Saved map minimap content changed; refresh the map list".to_owned(),
+                    ));
+                }
+                let (cached_pts, total, ep, fid, _hit) = load_disk_map_preview_for_identity(
+                    &maps_dir,
+                    &name_c,
+                    60_000,
+                    DEFAULT_PREVIEW_VOXEL_M,
+                    Some((epoch, frame)),
+                    &preview_cache,
+                )?;
+                let pts: Vec<[f64; 3]> = cached_pts
+                    .iter()
+                    .map(|p| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])])
+                    .collect();
+                (pts, total, ep, fid)
+            } else {
+                let reply = mapd_query_sync(
+                    &backend,
+                    json!({"action": "get_map_points", "map_id": name_c, "max_points": 60_000}),
+                    "get_map_points",
+                )?;
+                if reply.get("success").and_then(Value::as_bool) != Some(true) {
+                    return Err((
+                        mapd_error_status(&reply),
+                        "map_minimap_unavailable",
+                        "Saved map minimap is unavailable.".to_owned(),
+                    ));
+                }
+                let epoch = reply.get("content_epoch").and_then(Value::as_i64).unwrap_or(0);
+                if expected_epoch.is_some_and(|e| e != epoch) {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "minimap_epoch_mismatch",
+                        "Saved map minimap content changed; refresh the map list".to_owned(),
+                    ));
+                }
+                let frame = reply
+                    .get("frame_id")
+                    .and_then(Value::as_str)
+                    .map(normalize_frame_id)
+                    .unwrap_or_else(|| "map".to_owned());
+                let pts: Vec<[f64; 3]> = reply
+                    .get("points")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|p| {
+                                let t = p.as_array()?;
+                                Some([t.first()?.as_f64()?, t.get(1)?.as_f64()?, t.get(2)?.as_f64()?])
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let total = reply
+                    .get("point_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(pts.len() as u64);
+                (pts, total, epoch, frame)
+            };
             let m = render_minimap(&pts, resolution_m, max_dim, z_min, z_max);
             let meta = json!({
                 "schema_version": 1,
@@ -4443,24 +4575,11 @@ pub async fn get_map_surface(
     forward_mapd_query(&state, Value::Object(cmd), "get_surface_map").await
 }
 
-fn translate_no_go_set_command(
-    map_name: &str,
-    body: &Value,
-) -> Result<Value, (StatusCode, &'static str, String)> {
+fn translate_no_go_set_command(map_name: &str, body: &Value) -> Result<Value, HttpErr> {
+    let bad = |msg: &str| (StatusCode::BAD_REQUEST, "invalid_no_go", msg.to_owned());
     let region = body.get("region").unwrap_or(body);
-    let region_id = body
-        .get("region_id")
-        .or_else(|| region.get("id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                "invalid_no_go",
-                "region.id (or region_id) is required".to_owned(),
-            )
-        })?;
+    let region_id = first_nonempty_str(&[Some(body), Some(region)], &["region_id", "id"])
+        .ok_or_else(|| bad("region.id (or region_id) is required"))?;
     let expected_epoch = body
         .get("expected_content_epoch")
         .or_else(|| body.get("content_epoch"))
@@ -4477,64 +4596,34 @@ fn translate_no_go_set_command(
     let mut poly_max_z = f64::NEG_INFINITY;
     let mut poly_has_z = false;
     if let Some(poly_val) = raw_polygon {
-        let Some(items) = poly_val.as_array() else {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "invalid_no_go",
-                "No-go polygon must be an array of vertices".to_owned(),
-            ));
-        };
-        if items.len() < 3 || items.len() > 128 {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "invalid_no_go",
-                "No-go polygon requires 3 to 128 finite vertices".to_owned(),
-            ));
+        let items = poly_val
+            .as_array()
+            .ok_or_else(|| bad("No-go polygon must be an array of vertices"))?;
+        if !(3..=128).contains(&items.len()) {
+            return Err(bad("No-go polygon requires 3 to 128 finite vertices"));
         }
         for item in items {
             let (x, y, z_opt) = if let Some(arr) = item.as_array() {
-                if arr.len() < 2 {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "invalid_no_go",
-                        "No-go polygon vertex requires at least x and y".to_owned(),
-                    ));
-                }
-                let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) else {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "invalid_no_go",
-                        "No-go polygon vertices must be numeric".to_owned(),
-                    ));
+                let (Some(x), Some(y)) = (
+                    arr.first().and_then(Value::as_f64),
+                    arr.get(1).and_then(Value::as_f64),
+                ) else {
+                    return Err(bad("No-go polygon vertices must be numeric [x, y]"));
                 };
-                let z = arr.get(2).and_then(Value::as_f64);
-                (x, y, z)
+                (x, y, arr.get(2).and_then(Value::as_f64))
             } else if let Some(obj) = item.as_object() {
                 let (Some(x), Some(y)) = (
                     obj.get("x").and_then(Value::as_f64),
                     obj.get("y").and_then(Value::as_f64),
                 ) else {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "invalid_no_go",
-                        "No-go polygon vertex requires x and y".to_owned(),
-                    ));
+                    return Err(bad("No-go polygon vertex requires x and y"));
                 };
-                let z = obj.get("z").and_then(Value::as_f64);
-                (x, y, z)
+                (x, y, obj.get("z").and_then(Value::as_f64))
             } else {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "invalid_no_go",
-                    "No-go polygon vertex must be [x, y] or {x, y}".to_owned(),
-                ));
+                return Err(bad("No-go polygon vertex must be [x, y] or {x, y}"));
             };
             if !x.is_finite() || !y.is_finite() || z_opt.is_some_and(|z| !z.is_finite()) {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "invalid_no_go",
-                    "No-go polygon vertices must be finite".to_owned(),
-                ));
+                return Err(bad("No-go polygon vertices must be finite"));
             }
             if let Some(z) = z_opt {
                 poly_has_z = true;
@@ -4559,17 +4648,10 @@ fn translate_no_go_set_command(
             .filter(|v| v.is_finite())
     };
     let (min_x, min_y, max_x, max_y) = if !polygon.is_empty() {
-        let mut lo_x = f64::INFINITY;
-        let mut lo_y = f64::INFINITY;
-        let mut hi_x = f64::NEG_INFINITY;
-        let mut hi_y = f64::NEG_INFINITY;
-        for &[px, py] in &polygon {
-            lo_x = lo_x.min(px);
-            lo_y = lo_y.min(py);
-            hi_x = hi_x.max(px);
-            hi_y = hi_y.max(py);
-        }
-        (lo_x, lo_y, hi_x, hi_y)
+        polygon.iter().fold(
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            |(lx, ly, hx, hy), &[px, py]| (lx.min(px), ly.min(py), hx.max(px), hy.max(py)),
+        )
     } else {
         let (Some(min_x), Some(min_y), Some(max_x), Some(max_y)) = (
             extract_axis("min_x", "min", 0),
@@ -4577,11 +4659,7 @@ fn translate_no_go_set_command(
             extract_axis("max_x", "max", 0),
             extract_axis("max_y", "max", 1),
         ) else {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "invalid_no_go",
-                "No-go region requires finite min/max 3D bounds or polygon".to_owned(),
-            ));
+            return Err(bad("No-go region requires finite min/max 3D bounds or polygon"));
         };
         (min_x, min_y, max_x, max_y)
     };
@@ -4594,13 +4672,7 @@ fn translate_no_go_set_command(
                 (poly_min_z - 0.5, poly_max_z + 2.0)
             }
         }
-        _ => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "invalid_no_go",
-                "No-go region requires finite min_z/max_z bounds".to_owned(),
-            ));
-        }
+        _ => return Err(bad("No-go region requires finite min_z/max_z bounds")),
     };
     if !(min_x.is_finite()
         && min_y.is_finite()
@@ -4612,38 +4684,30 @@ fn translate_no_go_set_command(
         && min_y < max_y
         && min_z < max_z)
     {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "invalid_no_go",
-            "No-go region bounds must be finite with min < max on all axes".to_owned(),
-        ));
+        return Err(bad("No-go region bounds must be finite with min < max on all axes"));
     }
     let mut cmd = serde_json::Map::new();
-    cmd.insert("action".to_owned(), json!("set_no_go_region"));
-    cmd.insert("map_id".to_owned(), json!(map_name));
-    cmd.insert("expected_content_epoch".to_owned(), json!(expected_epoch));
-    cmd.insert("region_id".to_owned(), json!(region_id));
-    cmd.insert("min_x".to_owned(), json!(min_x));
-    cmd.insert("min_y".to_owned(), json!(min_y));
-    cmd.insert("min_z".to_owned(), json!(min_z));
-    cmd.insert("max_x".to_owned(), json!(max_x));
-    cmd.insert("max_y".to_owned(), json!(max_y));
-    cmd.insert("max_z".to_owned(), json!(max_z));
+    for (k, v) in [
+        ("action", json!("set_no_go_region")),
+        ("map_id", json!(map_name)),
+        ("expected_content_epoch", json!(expected_epoch)),
+        ("region_id", json!(region_id)),
+        ("min_x", json!(min_x)),
+        ("min_y", json!(min_y)),
+        ("min_z", json!(min_z)),
+        ("max_x", json!(max_x)),
+        ("max_y", json!(max_y)),
+        ("max_z", json!(max_z)),
+    ] {
+        cmd.insert(k.to_owned(), v);
+    }
     if !polygon.is_empty() {
         cmd.insert("polygon".to_owned(), json!(polygon));
     }
-    if let Some(label) = body
-        .get("region_label")
-        .or_else(|| region.get("label"))
-        .and_then(Value::as_str)
-    {
+    if let Some(label) = body.get("region_label").or_else(|| region.get("label")).and_then(Value::as_str) {
         cmd.insert("region_label".to_owned(), json!(label));
     }
-    if let Some(kind) = body
-        .get("region_kind")
-        .or_else(|| region.get("kind"))
-        .and_then(Value::as_str)
-    {
+    if let Some(kind) = body.get("region_kind").or_else(|| region.get("kind")).and_then(Value::as_str) {
         cmd.insert("region_kind".to_owned(), json!(kind));
     }
     Ok(Value::Object(cmd))
@@ -5030,5 +5094,198 @@ mod tests {
         assert_eq!(out["max_y"], 3.0);
         assert_eq!(out["min_z"], -1e6);
         assert_eq!(out["max_z"], 1e6);
+    }
+
+    // Large map.pcd responses stream in 64 KiB chunks with exact Content-Length.
+    #[tokio::test]
+    async fn stream_pcd_content_length() {
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu_gw_stream_pcd_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let map_dir = dir.join("big");
+        fs::create_dir_all(&map_dir).unwrap();
+        let payload: Vec<u8> = (0..(STREAM_CHUNK_BYTES * 2 + 137))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        fs::write(map_dir.join("map.pcd"), &payload).unwrap();
+
+        let mut cfg = GatewayConfig::default();
+        cfg.maps_dir = dir.clone();
+        let state = GatewayState::new(cfg, OfflineMockBackend::new());
+        let req = Request::builder()
+            .uri("/api/v1/maps/big/pcd")
+            .body(Body::empty())
+            .unwrap();
+        let resp = get_map_pcd(State(state), AxumPath("big".to_owned()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &payload.len().to_string()
+        );
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(body.as_ref(), payload.as_slice());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Spatial chunks validate map.pcd stamp and downsample upfront while streaming tiles.
+    #[tokio::test]
+    async fn chunks_validate_stamp_stride() {
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu_gw_chunks_stamp_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let map_dir = dir.join("campus");
+        let chunks_dir = map_dir.join(".chunks");
+        fs::create_dir_all(&chunks_dir).unwrap();
+
+        let pts: Vec<LtMapPointXyz> = (0..200)
+            .map(|i| LtMapPointXyz {
+                x: (i % 20) as f32 * 0.2,
+                y: (i / 20) as f32 * 0.2,
+                z: 0.5,
+            })
+            .collect();
+        let pcd_path = map_dir.join("map.pcd");
+        write_binary_xyz_pcd_atomic(&pcd_path, &pts).unwrap();
+        let (pcd_size, pcd_mtime) = pcd_file_stamp(&pcd_path).unwrap();
+
+        // Stale manifest (wrong size/mtime) must return 404 chunks_not_available.
+        let stale = lingtu_map_core_rs::spatial_chunks::build_spatial_chunk_plan(
+            &pts,
+            20.0,
+            1,
+            pcd_size + 1,
+            pcd_mtime,
+        );
+        fs::write(chunks_dir.join("manifest.bin"), &stale.manifest_bytes).unwrap();
+        for t in &stale.tiles {
+            fs::write(
+                chunks_dir.join(format!("c_{}_{}.bin", t.cx, t.cy)),
+                &t.payload_bytes,
+            )
+            .unwrap();
+        }
+        let mut cfg = GatewayConfig::default();
+        cfg.maps_dir = dir.clone();
+        let state = GatewayState::new(cfg, OfflineMockBackend::new());
+        let req_stale = Request::builder()
+            .uri("/api/v1/maps/campus/chunks?x=1&y=1&radius=10&max_points=50")
+            .body(Body::empty())
+            .unwrap();
+        let resp_stale =
+            get_map_chunks(State(Arc::clone(&state)), AxumPath("campus".to_owned()), req_stale)
+                .await;
+        assert_eq!(resp_stale.status(), StatusCode::NOT_FOUND);
+
+        // Fresh manifest with matching stamp streams with upfront stride <= max_points.
+        let fresh = lingtu_map_core_rs::spatial_chunks::build_spatial_chunk_plan(
+            &pts, 20.0, 1, pcd_size, pcd_mtime,
+        );
+        fs::write(chunks_dir.join("manifest.bin"), &fresh.manifest_bytes).unwrap();
+        let req_ok = Request::builder()
+            .uri("/api/v1/maps/campus/chunks?x=1&y=1&radius=10&max_points=50")
+            .body(Body::empty())
+            .unwrap();
+        let resp_ok =
+            get_map_chunks(State(state), AxumPath("campus".to_owned()), req_ok).await;
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+        let meta: Value = serde_json::from_str(
+            resp_ok
+                .headers()
+                .get("x-lingtu-map-chunks")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta["stride"], 4);
+        assert_eq!(meta["count"], 50);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Local tile floor keeps upper floors visible and outdoor hills from turning white.
+    #[test]
+    fn minimap_multifloor_and_hill() {
+        // Multi-floor: Floor 1 at x in [0, 4], z=0..1; Floor 2 at x in [8, 12], z=3.5..4.5.
+        let mut mf_pts = Vec::new();
+        for ix in 0..10 {
+            for iy in 0..10 {
+                let x = ix as f64 * 0.4;
+                let y = iy as f64 * 0.4;
+                mf_pts.push([x, y, 0.0]);
+                mf_pts.push([x + 8.0, y, 3.5]);
+            }
+        }
+        mf_pts.push([1.0, 1.0, 0.8]); // Floor 1 obstacle
+        mf_pts.push([9.0, 1.0, 4.3]); // Floor 2 obstacle
+        let mm_mf = render_minimap(&mf_pts, 0.20, 256, None, None);
+        assert_eq!(mm_mf.rendered_points, mf_pts.len());
+
+        // Outdoor 15% hill rising 0 m -> 6 m over 40 m with zero obstacles -> all ground rendered.
+        let mut hill_pts = Vec::new();
+        for ix in 0..80 {
+            for iy in 0..10 {
+                let x = ix as f64 * 0.5;
+                let y = iy as f64 * 0.5;
+                hill_pts.push([x, y, x * 0.15]);
+            }
+        }
+        let mm_hill = render_minimap(&hill_pts, 0.25, 256, None, None);
+        assert_eq!(mm_hill.rendered_points, hill_pts.len());
+    }
+
+    #[test]
+    fn mapd_query_timeout_tiers() {
+        assert_eq!(mapd_query_timeout_ms(&json!({"action": "activate_map"})), 10_000);
+        assert_eq!(mapd_query_timeout_ms(&json!({"action": "save_map"})), 10_000);
+        assert_eq!(mapd_query_timeout_ms(&json!({"action": "crop_pcd"})), 60_000);
+        assert_eq!(mapd_query_timeout_ms(&json!({"action": "import_pcd"})), 60_000);
+        assert_eq!(
+            mapd_query_timeout_ms(&json!({"action": "build_occupancy_snapshot"})),
+            60_000
+        );
+        assert_eq!(mapd_query_timeout_ms(&json!({"action": "set_stair"})), 60_000);
+        assert_eq!(mapd_query_timeout_ms(&json!({"action": "list_maps"})), 3_000);
+    }
+
+    // Import path resolution blocks `..` traversal while accepting operator-mounted symlinks.
+    #[test]
+    fn import_source_symlink_check() {
+        let base = std::env::temp_dir().join(format!(
+            "lingtu_gw_imp_sym_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let root = base.join("maps");
+        let usb = base.join("usb_mount");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&usb).unwrap();
+        let outside = base.join("outside.pcd");
+        let usb_pcd = usb.join("site.pcd");
+        fs::write(&outside, b"PCD").unwrap();
+        fs::write(&usb_pcd, b"PCD").unwrap();
+
+        let esc = resolve_import_source_path("../outside.pcd", &root);
+        assert_eq!(esc.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        #[cfg(unix)]
+        {
+            let link = root.join("nas_site.pcd");
+            std::os::unix::fs::symlink(&usb_pcd, &link).unwrap();
+            let resolved = resolve_import_source_path("nas_site.pcd", &root).unwrap();
+            assert_eq!(resolved, fs::canonicalize(&usb_pcd).unwrap());
+        }
+        #[cfg(windows)]
+        {
+            let link = root.join("nas_site.pcd");
+            if std::os::windows::fs::symlink_file(&usb_pcd, &link).is_ok() {
+                let resolved = resolve_import_source_path("nas_site.pcd", &root).unwrap();
+                assert_eq!(resolved, fs::canonicalize(&usb_pcd).unwrap());
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }

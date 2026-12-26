@@ -43,7 +43,7 @@ variants:
         - inspection_evidence
       detector: yolo_world
       llm: kimi
-      default_classes: person . bottle . cup
+      default_classes: "person . bottle . cup . glass wall . glass door . window"
       inspection_evidence_max_rgb_odom_skew_s: 0.2
       visual_search: true
       allow_live_mapless: true
@@ -100,27 +100,17 @@ host:
   run_startup_checks: true
 includes: [control, lidar, slam, maps, limits, global, local, follower, teleop, recovery]
 native_nav:
-  corridor_lookahead_m: 3.5
   goal_reached_m: 0.15
-  waypoint_reached_m: 0.2
   local_planner: scan
   local_planners: [scan]
-  use_traversability_cost: false
   path_follower_max_speed_mps: 1.0
   follower:
     max_accel_mps2: 0.75
     max_yaw_rate_rad_s: 1.0
-    goal_tolerance_m: 0.15
-    lookahead_m: 0.35
     min_speed_mps: 0.08
   teleop:
     takeover: true
     planner: true
-parameters:
-  scan_planner.acceleration_tolerance: 1.2
-  scan_follower.max_vx_mps: 1.0
-  scan_follower.max_vy_mps: 1.0
-  scan_follower.position_gain: 1.5
 processes:
   - lidar
   - imu

@@ -67,7 +67,7 @@ def test_navigation_runtime_install_does_not_publish_internal_headers() -> None:
     mls_core_toml = _read("src/kernels/nav/mls_core/Cargo.toml")
     assert "octomap_vendor" not in mls_core_toml
     assert 'name = "octoplanner3d_headless"' in mls_core_toml
-    assert 'name = "octoplanner3d_verify_path"' in mls_core_toml
+    assert "octoplanner3d_verify_path" not in mls_core_toml
 
     package_release = _read("scripts/deploy/package_native_release.sh")
     assert "navigation runtime install must not contain C/C++ headers" in package_release
@@ -122,10 +122,13 @@ def test_follower_uses_one_tracking_interface() -> None:
     assert not (ROOT / "src/nav/cpp").exists()
     mppi = _read("src/kernels/nav/nav_ctrl/src/mppi_3d/mod.rs")
     goal_flow = _read("src/kernels/nav/nav_rt/src/bin/navd/goal_flow.rs")
+    autonomy_step = _read("src/kernels/nav/nav_rt/src/bin/navd/autonomy_step.rs")
 
     assert "pub struct Mppi3dController" in mppi
     assert "pub fn step(" in mppi
-    assert "self.tracker.set_path_with_yaw(" in goal_flow
+    assert "self.mppi_local.on_new_path();" in goal_flow
+    assert "self.route.set_path(" in goal_flow
+    assert "mppi_local.step(" in autonomy_step
 
 
 def test_endpoint_cmake_uses_portable_threads_and_compiler_options() -> None:
@@ -250,7 +253,7 @@ def test_octoplanner_product_source_has_one_canonical_location() -> None:
     assert not (ROOT / "src/nav/cpp").exists()
     assert (canonical / "Cargo.toml").is_file()
     assert (canonical / "src/bin/headless.rs").is_file()
-    assert (canonical / "src/bin/verify_path.rs").is_file()
+    assert not (canonical / "src/bin/verify_path.rs").exists()
 
 
 def test_build_and_ci_use_the_canonical_navigation_cpp_root() -> None:

@@ -177,7 +177,7 @@ run_stage "rust_workspace_unified" \
     "${DRIVER_CARGO_ARGS[@]}" \
     --lib \
     --bin lingtu_dds_probe --bin slamd --bin slamctl \
-    --bin lt_pgo --bin lt_loop_verify --bin navd --bin mapd \
+    --bin navd --bin mapd \
     --bin prune --bin lingtu_recorder --bin lingtu_gnss_dds --bin livox_sdk2_stream \
     --bin lingtu_camera_dds --bin lingtu_gateway \
     "${VIDEO_CARGO_ARGS[@]}"

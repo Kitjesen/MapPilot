@@ -35,7 +35,7 @@ def test_odom_local_risk_is_a_native_volatile_planning_input() -> None:
 
 
 def test_native_odom_local_risk_wiring_preserves_map_safety_authority() -> None:
-    """Odom risk may guide local planning but must not replace map safety input."""
+    """Traversability stays in the map frame and navd keeps 3D map safety authority."""
 
     topics = _read("src/kernels/transport/zenoh_bus/src/generated/topics.rs")
     qos = _read("src/kernels/transport/zenoh_bus/src/qos.rs")
@@ -49,11 +49,11 @@ def test_native_odom_local_risk_wiring_preserves_map_safety_authority() -> None:
     assert "qos: QosProfile::LocalRiskGrid," in topics
     assert "Self::LocalRiskGrid => mk(false, false, 1, Priority::RealTime, true)" in qos
     assert "topics::TRAVERSABILITY.wire_key" in producer
-    assert "topics::LOCAL_TRAVERSABILITY.wire_key" in producer
+    assert "topics::EXPLORATION_GRID.wire_key" in producer
     assert '.publish(&to_occupancy_msg(&occ_grid, c_stamp, "map"))' in producer
-    assert "project_risk_to_odom(" in producer
-    assert '.publish(&to_occupancy_msg(&local, c_stamp, "odom"))' in producer
-    assert "pub fn project_risk_to_odom(" in trav_lib
+    assert "topics::LOCAL_TRAVERSABILITY" not in producer
+    assert "project_risk_to_odom" not in producer
+    assert "project_risk_to_odom" not in trav_lib
     assert '"map" => None,' in trav_lib
     assert '"odom" => Some(map_odom.ok_or("map_odom_tf_missing")?),' in trav_lib
     assert "evaluate_final_safety_with_grid" in navd_lib

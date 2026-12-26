@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::http_util::{is_safe_id, unix_now_s};
-use crate::routes::maps::read_active_map_file;
+use crate::routes::maps::{extract_active_map_from_reply, read_active_map_file};
 use crate::state::{ExplorationSnapshot, GatewayState, MapActivationOp};
 use crate::zenoh_bridge::{
     explore_snapshot_active, explore_status_file, nav_status_file, read_fresh_status_file,
@@ -26,7 +26,7 @@ use crate::zenoh_bridge::{
 pub const DEFAULT_MODE: &str = "teleop_avoid";
 pub const SUPPORTED_MODES: &[&str] = &["teleop", "teleop_avoid", "map", "nav", "explore"];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModeSpec {
     pub name: String,
     #[serde(default)]
@@ -263,7 +263,7 @@ impl RuntimeModeController {
 
     pub fn reconcile_observed_mode(&self, state: &GatewayState) {
         let now = unix_now_s();
-        {
+        let cur_status = {
             let st = self.status.read();
             if st.switching {
                 return;
@@ -271,13 +271,16 @@ impl RuntimeModeController {
             if st.synced && st.last_switched_at.is_some_and(|t| (now - t).abs() < 2.0) {
                 return;
             }
-        }
+            st.clone()
+        };
         let inferred = {
             let tel = state.telemetry.read();
             if tel.nav.nav_state_updated_at.is_none() {
                 return;
             }
-            let freshness = std::time::Duration::from_secs(crate::state::DEFAULT_FRESHNESS_SECS);
+            // Use a 10 s freshness grace in mode reconciliation so a brief slamd/mapd
+            // pause does not wipe st.map_name to None.
+            let freshness = std::time::Duration::from_secs(10);
             let loc_fresh = tel
                 .localization
                 .snapshot_updated_at
@@ -302,11 +305,9 @@ impl RuntimeModeController {
             } else {
                 None
             };
-            let exp_fresh = tel
-                .exploration
-                .updated_at
-                .is_some_and(|t| t.elapsed() <= freshness);
-            let explore_active = exp_fresh && tel.exploration.active;
+            // EXPLORATION_RUN_EVENT is transition-driven (no periodic heartbeat); do not
+            // expire active state after DEFAULT_FRESHNESS_SECS.
+            let explore_active = tel.exploration.active;
             let map_rt_fresh = tel
                 .map_runtime
                 .updated_at
@@ -320,9 +321,33 @@ impl RuntimeModeController {
                     .map_name
                     .clone()
                     .filter(|s| !s.trim().is_empty())
+                    .or_else(|| (!map_rt_fresh).then(|| cur_status.map_name.clone()).flatten())
             } else {
                 None
             };
+
+            let keep_map_explore = cur_status.synced
+                && cur_status.mode == "explore"
+                && GatewayState::resolved_explore_route(&cur_status, &tel.exploration)
+                    == Some("map")
+                && active_map.is_some();
+            let mapping_paused = loc_fresh
+                && (tel
+                    .localization
+                    .global_map_state
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("paused"))
+                    || tel
+                        .localization
+                        .reason
+                        .as_deref()
+                        .is_some_and(|s| s == "mapping_restored_relocalization_required"));
+            // Restored-map mapping runs slamd in "localization" with mapping paused under
+            // teleop/teleop_avoid until relocalization succeeds (matches recover_from_snapshots).
+            let restored_map = slam_mode_obs.as_deref() == Some("localization")
+                && active_map.is_some()
+                && (mapping_paused || !cur_status.synced || cur_status.mode == "map");
+            let in_map_mode = slam_mode_obs.as_deref() == Some("mapping") || restored_map;
 
             let avoid = tel.nav.control_mode != enums::NavigationControlMode::TELEOP
                 && (tel.nav.teleop_local_planner
@@ -331,7 +356,10 @@ impl RuntimeModeController {
             let (mode, session_mode, default_slam, ctrl_str, default_save) =
                 match tel.nav.control_mode {
                     enums::NavigationControlMode::AUTONOMY => {
-                        if explore_active || slam_mode_obs.as_deref() == Some("mapping") {
+                        if explore_active
+                            || keep_map_explore
+                            || slam_mode_obs.as_deref() == Some("mapping")
+                        {
                             (
                                 "explore",
                                 "exploring",
@@ -357,24 +385,17 @@ impl RuntimeModeController {
                             )
                         }
                     }
-                    enums::NavigationControlMode::TELEOP => {
-                        if slam_mode_obs.as_deref() == Some("mapping") {
-                            ("map", "mapping", "mapping", "teleop", true)
+                    ctrl => {
+                        let ctrl_name = if ctrl == enums::NavigationControlMode::TELEOP {
+                            "teleop"
                         } else {
-                            ("teleop", "idle", "odometry", "teleop", false)
-                        }
-                    }
-                    _ => {
-                        if slam_mode_obs.as_deref() == Some("mapping") {
-                            ("map", "mapping", "mapping", "teleop_avoid", true)
+                            "teleop_avoid"
+                        };
+                        if in_map_mode {
+                            let def_slam = if restored_map { "localization" } else { "mapping" };
+                            ("map", "mapping", def_slam, ctrl_name, true)
                         } else {
-                            (
-                                "teleop_avoid",
-                                "idle",
-                                "odometry",
-                                "teleop_avoid",
-                                false,
-                            )
+                            (ctrl_name, "idle", "odometry", ctrl_name, false)
                         }
                     }
                 };
@@ -686,16 +707,7 @@ impl RuntimeModeController {
                 .mapd_query(json!({"action": "get_active_map"}))
                 .ok()
                 .flatten()
-                .and_then(|reply| {
-                    reply
-                        .get("active")
-                        .or_else(|| reply.get("active_map"))
-                        .or_else(|| reply.get("map_id"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                })
+                .and_then(|reply| extract_active_map_from_reply(&reply))
                 .or_else(|| read_active_map_file(&state.config.maps_dir))
         } else {
             None
@@ -814,13 +826,10 @@ impl RuntimeModeController {
         }
         let req = ModeSwitchRequest {
             mode: "nav".to_owned(),
-            map_name: None,
-            initial_pose: None,
             allow_mapless: true,
             teleop_local_planner: Some(true),
-            reset_map: false,
             reason: Some("visual_follow_autonomy".to_owned()),
-            client_id: None,
+            ..Default::default()
         };
         self.switch_internal(state, req, true, true, false)
             .await
@@ -870,13 +879,8 @@ impl RuntimeModeController {
         }
         let req = ModeSwitchRequest {
             mode: lease.restore_mode,
-            map_name: None,
-            initial_pose: None,
-            allow_mapless: false,
-            teleop_local_planner: None,
-            reset_map: false,
             reason: Some(reason.to_owned()),
-            client_id: None,
+            ..Default::default()
         };
         if let Err(err) = self.switch_internal(state, req, true, true, false).await {
             *self.follow_standby_restore_error.write() = Some(err.message);
@@ -908,6 +912,19 @@ impl RuntimeModeController {
                     .await;
             });
         }
+    }
+
+    fn clear_switching_with_error(&self, state: &GatewayState, err: Option<String>) {
+        {
+            let mut st = self.status.write();
+            st.switching = false;
+            st.target_mode = None;
+            if let Some(e) = err {
+                st.last_error = Some(e);
+            }
+            st.updated_at = Instant::now();
+        }
+        state.yunzhuo.notify_wake();
     }
 
     pub async fn switch(
@@ -1042,7 +1059,10 @@ impl RuntimeModeController {
         }
 
         // Motion-safety gates: block before mutating any runtime state.
-        if state.is_estop_latched() {
+        // Downward transitions to stationary standby (`teleop`/`teleop_avoid`, including
+        // `POST /api/v1/mode/stop`) never authorize motion and leave navd E-stop latched.
+        let is_stationary_standby = matches!(target_mode.as_str(), "teleop" | "teleop_avoid");
+        if state.is_estop_latched() && !is_stationary_standby {
             return Err(ModeSwitchError::new(
                 StatusCode::CONFLICT,
                 "estop_latched",
@@ -1060,6 +1080,20 @@ impl RuntimeModeController {
                     "map_save_in_progress",
                     format!("Cannot switch mode while SaveMap job '{job_id}' is active"),
                 ));
+            }
+            Err(err) if is_stationary_standby => {
+                if let Some(job_id) = state.local_active_save_map_job() {
+                    return Err(ModeSwitchError::new(
+                        StatusCode::CONFLICT,
+                        "map_save_in_progress",
+                        format!("Cannot switch mode while SaveMap job '{job_id}' is active"),
+                    ));
+                }
+                tracing::warn!(
+                    target_mode = %target_mode,
+                    error = %err,
+                    "mapd SaveMap status query failed; proceeding to stationary standby via local telemetry"
+                );
             }
             Err(err) => {
                 return Err(ModeSwitchError::new(
@@ -1127,15 +1161,11 @@ impl RuntimeModeController {
         // Step 1: Confirm zero-speed stop before reconfiguring daemons (in-place map
         // avoidance toggle lets navd CONFIGURE_MODE switch atomically without wiping SLAM).
         if !map_avoid_toggle && !already_stopped {
-            let stop_res = self.confirm_stationary_stop(state, &reason).await;
-            if let Err(err) = stop_res {
-                {
-                    let mut st = self.status.write();
-                    st.switching = false;
-                    st.target_mode = None;
-                    st.last_error = Some(err.clone());
-                }
-                state.yunzhuo.notify_wake();
+            if let Err(err) = self
+                .confirm_stationary_stop(state, &reason, is_stationary_standby)
+                .await
+            {
+                self.clear_switching_with_error(state, Some(err.clone()));
                 return Err(ModeSwitchError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "stop_confirmation_failed",
@@ -1280,14 +1310,8 @@ impl RuntimeModeController {
 
         // Always issue and confirm stationary stop BEFORE checking mode-transition gates
         // (SaveMap / active recording), so operator Stop never leaves navigation moving.
-        if let Err(err) = self.confirm_stationary_stop(state, reason).await {
-            {
-                let mut st = self.status.write();
-                st.switching = false;
-                st.target_mode = None;
-                st.last_error = Some(err.clone());
-            }
-            state.yunzhuo.notify_wake();
+        if let Err(err) = self.confirm_stationary_stop(state, reason, true).await {
+            self.clear_switching_with_error(state, Some(err.clone()));
             return Err(ModeSwitchError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "stop_confirmation_failed",
@@ -1297,13 +1321,8 @@ impl RuntimeModeController {
 
         let current = self.current_status();
         if current.synced && current.mode == DEFAULT_MODE {
-            {
-                let mut st = self.status.write();
-                st.switching = false;
-                st.target_mode = None;
-            }
+            self.clear_switching_with_error(state, None);
             let payload = state.mode_status_json();
-            state.yunzhuo.notify_wake();
             state.emit_event("mode", payload.clone());
             return Ok(payload);
         }
@@ -1313,13 +1332,9 @@ impl RuntimeModeController {
                 state,
                 ModeSwitchRequest {
                     mode: DEFAULT_MODE.to_owned(),
-                    map_name: None,
-                    initial_pose: None,
-                    allow_mapless: false,
                     teleop_local_planner: Some(true),
-                    reset_map: false,
                     reason: Some(reason.to_owned()),
-                    client_id: None,
+                    ..Default::default()
                 },
                 false,
                 false,
@@ -1327,11 +1342,7 @@ impl RuntimeModeController {
             )
             .await;
         if res.is_err() {
-            let mut st = self.status.write();
-            st.switching = false;
-            st.target_mode = None;
-            drop(st);
-            state.yunzhuo.notify_wake();
+            self.clear_switching_with_error(state, None);
         }
         res
     }
@@ -1340,10 +1351,26 @@ impl RuntimeModeController {
         &self,
         state: &Arc<GatewayState>,
         reason: &str,
+        allow_disconnected_driver: bool,
     ) -> Result<(), String> {
         let backend = Arc::clone(&state.backend);
         let reason_owned = reason.to_owned();
         let explore_target = state.active_explore_identity();
+        // A disconnected or unpowered driver is already uncommandable; do not stall
+        // 4 s waiting for physical stop confirmation during mode/stop or downward standby.
+        let skip_wait_for_stop = allow_disconnected_driver && {
+            let tel = state.telemetry.read();
+            let freshness = std::time::Duration::from_secs(crate::state::DEFAULT_FRESHNESS_SECS);
+            let safety_fresh = tel
+                .safety
+                .updated_at
+                .is_some_and(|t| t.elapsed() <= freshness);
+            if safety_fresh {
+                !tel.safety.driver_connected || !tel.safety.motors_enabled
+            } else {
+                state.backend.is_live_zenoh()
+            }
+        };
 
         tokio::task::spawn_blocking(move || {
             let mut explore_err: Option<String> = None;
@@ -1379,7 +1406,9 @@ impl RuntimeModeController {
             if !outcome.accepted {
                 return Err(format!("navd rejected STOP: {}", outcome.reason));
             }
-            backend.wait_for_stop(&outcome.request_id)?;
+            if !skip_wait_for_stop {
+                backend.wait_for_stop(&outcome.request_id)?;
+            }
             if let Some(err) = explore_err {
                 return Err(err);
             }
@@ -1477,12 +1506,12 @@ impl RuntimeModeController {
                 mutated_runtime = true;
                 active_epoch = epoch;
 
-                // 2) slamd mode switch (allow up to 30 s for map load / localization / restore-mapping).
+                // 2) slamd mode switch (default 90 s for large-map localization / restore-mapping).
                 // Overlap navd PREWARM_MAP concurrently with slamd's cold PCD load so navd's
                 // OctoPlanner map build hides behind localization startup.
                 let slam_timeout_s =
                     if matches!(slam_action, "start-localization" | "restore-mapping") {
-                        30.0
+                        slam_load_timeout_s()
                     } else {
                         10.0
                     };
@@ -1544,6 +1573,7 @@ impl RuntimeModeController {
             let nav_epoch = if use_nav_map { active_epoch } else { 0 };
             let nav_ack = backend
                 .configure_nav_mode_with_epoch(
+                    &mode_name,
                     control_mode,
                     teleop_avoid,
                     nav_map_id,
@@ -1621,7 +1651,7 @@ impl RuntimeModeController {
         cause: &str,
     ) -> Result<(), String> {
         let reason = format!("mode_switch_fallback: {cause}");
-        self.confirm_stationary_stop(state, &reason).await?;
+        self.confirm_stationary_stop(state, &reason, false).await?;
         let spec = &self.specs[DEFAULT_MODE];
         let control_mode = control_mode_enum(spec.control_mode.as_str());
         let teleop_avoid = spec.teleop_local_planner;
@@ -1642,6 +1672,7 @@ impl RuntimeModeController {
                 Ok(_) => {}
             }
             match backend.configure_nav_mode_with_epoch(
+                DEFAULT_MODE,
                 control_mode,
                 teleop_avoid,
                 "",
@@ -1769,56 +1800,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    struct OverrideMockBackend {
+        inner: Arc<OfflineMockBackend>,
+        live_zenoh: bool,
+        first_map_activation_mode: Option<&'static str>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::state::RuntimeBackend for OverrideMockBackend {
+        fn is_live_zenoh(&self) -> bool { self.live_zenoh }
+        fn send_nav_goal(&self, req: &crate::state::GoalDispatch) -> Result<crate::state::CommandOutcome, String> { self.inner.send_nav_goal(req) }
+        fn send_nav_simple(&self, kind: i32, task_id: &str, reason: &str) -> Result<crate::state::CommandOutcome, String> { self.inner.send_nav_simple(kind, task_id, reason) }
+        fn wait_for_stop(&self, request_id: &str) -> Result<(), String> { self.inner.wait_for_stop(request_id) }
+        fn configure_nav_mode(&self, cm: i32, av: bool, mid: &str, mp: &str, r: &str) -> Result<crate::state::CommandOutcome, String> { self.inner.configure_nav_mode(cm, av, mid, mp, r) }
+        fn set_speed_limit(&self, s: f64, r: &str) -> Result<crate::state::CommandOutcome, String> { self.inner.set_speed_limit(s, r) }
+        fn switch_profile(&self, p: &str, r: &str) -> Result<crate::state::CommandOutcome, String> { self.inner.switch_profile(p, r) }
+        fn send_operator_control(&self, s: &str, e: u64, q: u64, a: i32, t: u32, r: &str) -> Result<crate::state::CommandOutcome, String> { self.inner.send_operator_control(s, e, q, a, t, r) }
+        fn send_operator_sample(&self, s: &str, e: u64, q: u64, vx: f64, vy: f64, wz: f64, d: bool, m: bool, f: u32) -> Result<(), String> { self.inner.send_operator_sample(s, e, q, vx, vy, wz, d, m, f) }
+        fn send_explore_command(&self, k: i32, run: &str, sess: &str, rt: &str, mid: &str, r: &str) -> Result<crate::state::CommandOutcome, String> { self.inner.send_explore_command(k, run, sess, rt, mid, r) }
+        fn send_slam_relocalization(&self, a: &str, mp: &str, ip: Option<[f64; 4]>, ts: f64) -> Result<crate::state::SlamRelocOutcome, String> { self.inner.send_slam_relocalization(a, mp, ip, ts) }
+        fn mapd_query(&self, req: Value) -> Result<Option<Value>, String> {
+            if self.live_zenoh { Ok(Some(json!({"jobs": []}))) } else { self.inner.mapd_query(req) }
+        }
+        fn map_activation(&self, op: MapActivationOp, map_id: &str, reason: &str) -> Result<crate::state::CommandOutcome, String> {
+            if let Some(mode) = self.first_map_activation_mode {
+                if self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                    return if mode == "timeout" {
+                        Err("mapd activation query timed out".to_owned())
+                    } else {
+                        Ok(crate::state::CommandOutcome {
+                            accepted: false,
+                            request_id: "rej-1".to_owned(),
+                            task_id: String::new(),
+                            reason: "map_not_found".to_owned(),
+                        })
+                    };
+                }
+            }
+            self.inner.map_activation(op, map_id, reason)
+        }
+        fn clear_cloud(&self) -> Result<(), String> { self.inner.clear_cloud() }
+        fn read_camera_jpeg(&self) -> Option<(Vec<u8>, u32, u32)> { None }
+        fn send_plan_preview(&self, x: f64, y: f64, z: f64, r: f64, t: f64) -> Result<crate::state::PlanPreviewOutcome, String> { self.inner.send_plan_preview(x, y, z, r, t) }
+    }
+
     // Map activation timeout leaves mapd state ambiguous and must trigger stationary fallback,
     // whereas an explicit rejection leaves runtime untouched without destructive fallback.
     #[tokio::test]
     async fn activation_timeout_triggers_fallback() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use crate::state::{CommandOutcome, GoalDispatch, PlanPreviewOutcome, RuntimeBackend, SlamRelocOutcome};
-
-        struct TimeoutOnceBackend {
-            inner: Arc<OfflineMockBackend>,
-            mode: &'static str,
-            calls: AtomicUsize,
-        }
-        impl RuntimeBackend for TimeoutOnceBackend {
-            fn is_live_zenoh(&self) -> bool { false }
-            fn send_nav_goal(&self, req: &GoalDispatch) -> Result<CommandOutcome, String> { self.inner.send_nav_goal(req) }
-            fn send_nav_simple(&self, kind: i32, task_id: &str, reason: &str) -> Result<CommandOutcome, String> { self.inner.send_nav_simple(kind, task_id, reason) }
-            fn wait_for_stop(&self, request_id: &str) -> Result<(), String> { self.inner.wait_for_stop(request_id) }
-            fn configure_nav_mode(&self, cm: i32, av: bool, mid: &str, mp: &str, r: &str) -> Result<CommandOutcome, String> { self.inner.configure_nav_mode(cm, av, mid, mp, r) }
-            fn set_speed_limit(&self, s: f64, r: &str) -> Result<CommandOutcome, String> { self.inner.set_speed_limit(s, r) }
-            fn switch_profile(&self, p: &str, r: &str) -> Result<CommandOutcome, String> { self.inner.switch_profile(p, r) }
-            fn send_operator_control(&self, s: &str, e: u64, q: u64, a: i32, t: u32, r: &str) -> Result<CommandOutcome, String> { self.inner.send_operator_control(s, e, q, a, t, r) }
-            fn send_operator_sample(&self, s: &str, e: u64, q: u64, vx: f64, vy: f64, wz: f64, d: bool, m: bool, f: u32) -> Result<(), String> { self.inner.send_operator_sample(s, e, q, vx, vy, wz, d, m, f) }
-            fn send_explore_command(&self, k: i32, run: &str, sess: &str, rt: &str, mid: &str, r: &str) -> Result<CommandOutcome, String> { self.inner.send_explore_command(k, run, sess, rt, mid, r) }
-            fn send_slam_relocalization(&self, a: &str, mp: &str, ip: Option<[f64; 4]>, ts: f64) -> Result<SlamRelocOutcome, String> { self.inner.send_slam_relocalization(a, mp, ip, ts) }
-            fn mapd_query(&self, req: Value) -> Result<Option<Value>, String> { self.inner.mapd_query(req) }
-            fn map_activation(&self, op: MapActivationOp, map_id: &str, reason: &str) -> Result<CommandOutcome, String> {
-                if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
-                    if self.mode == "timeout" {
-                        return Err("mapd activation query timed out".to_owned());
-                    }
-                    return Ok(CommandOutcome {
-                        accepted: false,
-                        request_id: "rej-1".to_owned(),
-                        task_id: String::new(),
-                        reason: "map_not_found".to_owned(),
-                    });
-                }
-                self.inner.map_activation(op, map_id, reason)
-            }
-            fn clear_cloud(&self) -> Result<(), String> { self.inner.clear_cloud() }
-            fn read_camera_jpeg(&self) -> Option<(Vec<u8>, u32, u32)> { None }
-            fn send_plan_preview(&self, x: f64, y: f64, z: f64, r: f64, t: f64) -> Result<PlanPreviewOutcome, String> { self.inner.send_plan_preview(x, y, z, r, t) }
-        }
-
-        let mock_to = OfflineMockBackend::new();
-        mock_to.set_stop_confirmed(true);
-        let st_to = GatewayState::new(
-            GatewayConfig::default(),
-            Arc::new(TimeoutOnceBackend { inner: mock_to.clone(), mode: "timeout", calls: AtomicUsize::new(0) }),
-        );
+        let wrap = |mode| {
+            let mock = OfflineMockBackend::new();
+            mock.set_stop_confirmed(true);
+            GatewayState::new(
+                GatewayConfig::default(),
+                Arc::new(OverrideMockBackend {
+                    inner: mock,
+                    live_zenoh: false,
+                    first_map_activation_mode: Some(mode),
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                }),
+            )
+        };
+        let st_to = wrap("timeout");
         let err_to = st_to
             .mode_controller
             .switch(&st_to, serde_json::from_value(json!({"mode": "map"})).unwrap())
@@ -1826,12 +1869,7 @@ mod tests {
             .unwrap_err();
         assert!(err_to.fallback_applied, "ambiguous timeout must run stationary fallback");
 
-        let mock_rej = OfflineMockBackend::new();
-        mock_rej.set_stop_confirmed(true);
-        let st_rej = GatewayState::new(
-            GatewayConfig::default(),
-            Arc::new(TimeoutOnceBackend { inner: mock_rej.clone(), mode: "reject", calls: AtomicUsize::new(0) }),
-        );
+        let st_rej = wrap("reject");
         let err_rej = st_rej
             .mode_controller
             .switch(&st_rej, serde_json::from_value(json!({"mode": "map"})).unwrap())
@@ -1844,35 +1882,16 @@ mod tests {
     // reconfigure daemons instead of short-circuiting, and reconciles from observed telemetry.
     #[tokio::test]
     async fn unsynced_startup_reconciles_mode() {
-        use crate::state::{CommandOutcome, GoalDispatch, PlanPreviewOutcome, RuntimeBackend, SlamRelocOutcome};
-
-        struct LiveFlagBackend {
-            inner: Arc<OfflineMockBackend>,
-        }
-        impl RuntimeBackend for LiveFlagBackend {
-            fn is_live_zenoh(&self) -> bool { true }
-            fn send_nav_goal(&self, req: &GoalDispatch) -> Result<CommandOutcome, String> { self.inner.send_nav_goal(req) }
-            fn send_nav_simple(&self, kind: i32, task_id: &str, reason: &str) -> Result<CommandOutcome, String> { self.inner.send_nav_simple(kind, task_id, reason) }
-            fn wait_for_stop(&self, request_id: &str) -> Result<(), String> { self.inner.wait_for_stop(request_id) }
-            fn configure_nav_mode(&self, cm: i32, av: bool, mid: &str, mp: &str, r: &str) -> Result<CommandOutcome, String> { self.inner.configure_nav_mode(cm, av, mid, mp, r) }
-            fn set_speed_limit(&self, s: f64, r: &str) -> Result<CommandOutcome, String> { self.inner.set_speed_limit(s, r) }
-            fn switch_profile(&self, p: &str, r: &str) -> Result<CommandOutcome, String> { self.inner.switch_profile(p, r) }
-            fn send_operator_control(&self, s: &str, e: u64, q: u64, a: i32, t: u32, r: &str) -> Result<CommandOutcome, String> { self.inner.send_operator_control(s, e, q, a, t, r) }
-            fn send_operator_sample(&self, s: &str, e: u64, q: u64, vx: f64, vy: f64, wz: f64, d: bool, m: bool, f: u32) -> Result<(), String> { self.inner.send_operator_sample(s, e, q, vx, vy, wz, d, m, f) }
-            fn send_explore_command(&self, k: i32, run: &str, sess: &str, rt: &str, mid: &str, r: &str) -> Result<CommandOutcome, String> { self.inner.send_explore_command(k, run, sess, rt, mid, r) }
-            fn send_slam_relocalization(&self, a: &str, mp: &str, ip: Option<[f64; 4]>, ts: f64) -> Result<SlamRelocOutcome, String> { self.inner.send_slam_relocalization(a, mp, ip, ts) }
-            fn mapd_query(&self, _req: Value) -> Result<Option<Value>, String> { Ok(Some(json!({"jobs": []}))) }
-            fn map_activation(&self, op: MapActivationOp, map_id: &str, reason: &str) -> Result<CommandOutcome, String> { self.inner.map_activation(op, map_id, reason) }
-            fn clear_cloud(&self) -> Result<(), String> { self.inner.clear_cloud() }
-            fn read_camera_jpeg(&self) -> Option<(Vec<u8>, u32, u32)> { None }
-            fn send_plan_preview(&self, x: f64, y: f64, z: f64, r: f64, t: f64) -> Result<PlanPreviewOutcome, String> { self.inner.send_plan_preview(x, y, z, r, t) }
-        }
-
         let mock = OfflineMockBackend::new();
         mock.set_stop_confirmed(true);
         let state = GatewayState::new(
             GatewayConfig::default(),
-            Arc::new(LiveFlagBackend { inner: mock.clone() }),
+            Arc::new(OverrideMockBackend {
+                inner: mock.clone(),
+                live_zenoh: true,
+                first_map_activation_mode: None,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }),
         );
         assert!(!state.mode_controller.current_status().synced);
         assert_eq!(crate::yunzhuo_bridge::should_delegate_mode(&state), (false, true));
@@ -1890,10 +1909,14 @@ mod tests {
         );
         assert!(state.mode_controller.current_status().synced);
 
-        let mock2 = OfflineMockBackend::new();
         let state2 = GatewayState::new(
             GatewayConfig::default(),
-            Arc::new(LiveFlagBackend { inner: mock2 }),
+            Arc::new(OverrideMockBackend {
+                inner: OfflineMockBackend::new(),
+                live_zenoh: true,
+                first_map_activation_mode: None,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }),
         );
         assert!(!state2.mode_controller.current_status().synced);
         {
@@ -1923,9 +1946,9 @@ mod tests {
         assert!(serde_json::from_value::<InitialPoseInput>(json!([1.0, 2.0])).is_err());
     }
 
-    // restore-mapping loads a saved PCD and must use the 30 s SLAM timeout matching Python.
+    // restore-mapping loads a saved PCD and must use the 90 s large-map SLAM timeout.
     #[tokio::test]
-    async fn restore_mapping_30s_timeout() {
+    async fn restore_mapping_load_timeout() {
         let dir = std::env::temp_dir().join(format!("lingtu_gw_rm_to_{}", Uuid::new_v4().simple()));
         let map_dir = dir.join("hall");
         std::fs::create_dir_all(&map_dir).unwrap();
@@ -1946,7 +1969,7 @@ mod tests {
         state.mode_controller.switch(&state, req).await.unwrap();
         assert_eq!(
             mock.recorded_slam_timeouts().last(),
-            Some(&("restore-mapping".to_owned(), 30.0))
+            Some(&("restore-mapping".to_owned(), 90.0))
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2160,6 +2183,284 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // Switching from map-backed nav to mapless explore must pass mode_name="explore"
+    // so navd clears its stale static map binding via profile_name.
+    #[tokio::test]
+    async fn switch_threads_nav_profile_name() {
+        let dir = std::env::temp_dir().join(format!("lingtu-prof-{}", Uuid::new_v4().simple()));
+        let map_dir = dir.join("office");
+        std::fs::create_dir_all(&map_dir).unwrap();
+        std::fs::write(map_dir.join("map.pcd"), b"PCD").unwrap();
+
+        let mock = OfflineMockBackend::new();
+        mock.set_stop_confirmed(true);
+        let cfg = GatewayConfig {
+            maps_dir: dir.clone(),
+            ..GatewayConfig::default()
+        };
+        let state = GatewayState::new(cfg, mock.clone());
+
+        let nav_req: ModeSwitchRequest =
+            serde_json::from_value(json!({"mode": "nav", "map_name": "office"})).unwrap();
+        state.mode_controller.switch(&state, nav_req).await.unwrap();
+
+        let exp_req: ModeSwitchRequest =
+            serde_json::from_value(json!({"mode": "explore"})).unwrap();
+        state.mode_controller.switch(&state, exp_req).await.unwrap();
+
+        assert_eq!(
+            mock.recorded_nav_configure_profiles(),
+            vec!["nav".to_owned(), "explore".to_owned()]
+        );
+        let last_nav = mock.recorded_nav_commands().pop().unwrap();
+        assert!(last_nav.1.contains(":map=:path=:profile=explore:"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Reconcile must preserve map-backed explore both while idle awaiting /explore/start
+    // and while active >3s after the last transition-driven EXPLORATION_RUN_EVENT.
+    #[tokio::test]
+    async fn reconcile_preserves_map_explore() {
+        let dir = std::env::temp_dir().join(format!("lingtu-rec-exp-{}", Uuid::new_v4().simple()));
+        let map_dir = dir.join("office");
+        std::fs::create_dir_all(&map_dir).unwrap();
+        std::fs::write(map_dir.join("map.pcd"), b"PCD").unwrap();
+
+        let mock = OfflineMockBackend::new();
+        mock.set_stop_confirmed(true);
+        let cfg = GatewayConfig {
+            maps_dir: dir.clone(),
+            ..GatewayConfig::default()
+        };
+        let state = GatewayState::new(cfg, mock.clone());
+
+        let req: ModeSwitchRequest =
+            serde_json::from_value(json!({"mode": "explore", "map_name": "office"})).unwrap();
+        state.mode_controller.switch(&state, req).await.unwrap();
+
+        // Expire the 2s post-switch grace window while explore is idle.
+        state.mode_controller.status.write().last_switched_at = Some(unix_now_s() - 5.0);
+        {
+            let mut tel = state.telemetry.write();
+            tel.nav.control_mode = enums::NavigationControlMode::AUTONOMY;
+            tel.nav.map_id = "office".to_owned();
+            tel.nav.nav_state_updated_at = Some(Instant::now());
+            tel.localization.native_mode = Some("localization".to_owned());
+            tel.localization.map_loaded = true;
+            tel.localization.updated_at = Some(Instant::now());
+            tel.exploration.active = false;
+            tel.exploration.route = "map".to_owned();
+        }
+        state.mode_controller.reconcile_observed_mode(&state);
+        let idle_st = state.mode_controller.current_status();
+        assert_eq!(idle_st.mode, "explore", "idle map-backed explore must not flip to nav");
+        assert_eq!(idle_st.map_name.as_deref(), Some("office"));
+        assert!(!idle_st.map_save_allowed);
+
+        // Active exploration whose last event was >3s ago must stay explore even if unsynced.
+        {
+            let mut st = state.mode_controller.status.write();
+            st.synced = false;
+            st.mode = DEFAULT_MODE.to_owned();
+        }
+        {
+            let mut tel = state.telemetry.write();
+            tel.exploration.active = true;
+            tel.exploration.updated_at = Instant::now().checked_sub(std::time::Duration::from_secs(10));
+        }
+        state.mode_controller.reconcile_observed_mode(&state);
+        let active_st = state.mode_controller.current_status();
+        assert_eq!(active_st.mode, "explore", "active explore >3s must not flip to nav");
+        assert_eq!(active_st.map_name.as_deref(), Some("office"));
+        assert!(!active_st.map_save_allowed);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Restored-map `map` mode runs slamd in localization with mapping paused under
+    // teleop/teleop_avoid; reconcile must keep "map" instead of flipping to teleop*.
+    #[tokio::test]
+    async fn reconcile_preserves_restored_map() {
+        let dir = std::env::temp_dir().join(format!("lingtu-rec-rmap-{}", Uuid::new_v4().simple()));
+        let map_dir = dir.join("office");
+        std::fs::create_dir_all(&map_dir).unwrap();
+        std::fs::write(map_dir.join("map.pcd"), b"PCD").unwrap();
+
+        let mock = OfflineMockBackend::new();
+        mock.set_stop_confirmed(true);
+        let cfg = GatewayConfig {
+            maps_dir: dir.clone(),
+            ..GatewayConfig::default()
+        };
+        let state = GatewayState::new(cfg, mock.clone());
+
+        let req: ModeSwitchRequest =
+            serde_json::from_value(json!({"mode": "map", "map_name": "office"})).unwrap();
+        state.mode_controller.switch(&state, req).await.unwrap();
+        state.mode_controller.status.write().last_switched_at = Some(unix_now_s() - 5.0);
+
+        for (ctrl, expect_ctrl, expect_avoid) in [
+            (enums::NavigationControlMode::TELEOP_AVOID, "teleop_avoid", true),
+            (enums::NavigationControlMode::TELEOP, "teleop", false),
+        ] {
+            {
+                let mut tel = state.telemetry.write();
+                tel.nav.control_mode = ctrl;
+                tel.nav.teleop_local_planner = expect_avoid;
+                tel.nav.map_id.clear();
+                tel.nav.nav_state_updated_at = Some(Instant::now());
+                tel.localization.native_mode = Some("localization".to_owned());
+                tel.localization.global_map_state = Some("paused".to_owned());
+                tel.localization.map_loaded = true;
+                tel.localization.updated_at = Some(Instant::now());
+                tel.map_runtime.active_map_id = Some("office".to_owned());
+                tel.map_runtime.updated_at = Some(Instant::now());
+            }
+            state.mode_controller.reconcile_observed_mode(&state);
+            let st = state.mode_controller.current_status();
+            assert_eq!(st.mode, "map", "restored map must stay map under {expect_ctrl}");
+            assert_eq!(st.control_mode, expect_ctrl);
+            assert_eq!(st.slam_mode, "localization");
+            assert_eq!(st.map_name.as_deref(), Some("office"));
+            assert!(st.map_save_allowed);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // mode/stop and downward switches to teleop/teleop_avoid must succeed while E-STOP is
+    // latched, when lingtu_driver is disconnected/unpowered, or when SaveMap RPC times out
+    // (while still honoring local save_job_active and blocking upward switches).
+    #[tokio::test]
+    async fn standby_unblocked_gates() {
+        let mock = OfflineMockBackend::new();
+        mock.set_stop_confirmed(true);
+        let state = GatewayState::new(GatewayConfig::default(), mock.clone());
+
+        state
+            .mode_controller
+            .switch(&state, serde_json::from_value(json!({"mode": "map"})).unwrap())
+            .await
+            .unwrap();
+
+        // Latch E-STOP: upward switch stays blocked, downward mode/stop and teleop succeed.
+        state.telemetry.write().safety.estop_latched = true;
+        let up_err = state
+            .mode_controller
+            .switch(&state, serde_json::from_value(json!({"mode": "explore"})).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(up_err.code, "estop_latched");
+
+        let stopped = state
+            .mode_controller
+            .stop(&state, "stop_under_estop")
+            .await
+            .expect("mode/stop must succeed while E-STOP is latched");
+        assert_eq!(stopped["mode"], "teleop_avoid");
+        assert!(state.is_estop_latched(), "mode/stop must keep E-STOP latched");
+
+        let to_teleop = state
+            .mode_controller
+            .switch(&state, serde_json::from_value(json!({"mode": "teleop"})).unwrap())
+            .await
+            .expect("downward switch to teleop must succeed while E-STOP is latched");
+        assert_eq!(to_teleop["mode"], "teleop");
+        state.telemetry.write().safety.estop_latched = false;
+
+        // Disconnected driver: skip wait_for_stop stall on mode/stop and standby switch.
+        mock.set_stop_confirmed(false);
+        {
+            let mut tel = state.telemetry.write();
+            tel.safety.driver_connected = false;
+            tel.safety.motors_enabled = false;
+            tel.safety.updated_at = Some(Instant::now());
+        }
+        let standby_disc = state
+            .mode_controller
+            .stop(&state, "stop_driver_disconnected")
+            .await
+            .expect("mode/stop must not stall when driver is disconnected");
+        assert_eq!(standby_disc["mode"], "teleop_avoid");
+
+        // SaveMap RPC timeout: falls back to local save_job_active for standby, 503 for map.
+        mock.set_fail_save_map_query(true);
+        let map_err = state
+            .mode_controller
+            .switch(&state, serde_json::from_value(json!({"mode": "map"})).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(map_err.code, "map_save_status_unavailable");
+
+        state.telemetry.write().map_runtime.save_job_active = true;
+        let save_block = state
+            .mode_controller
+            .switch(&state, serde_json::from_value(json!({"mode": "teleop"})).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(save_block.code, "map_save_in_progress");
+
+        state.telemetry.write().map_runtime.save_job_active = false;
+        let standby_ok = state
+            .mode_controller
+            .switch(&state, serde_json::from_value(json!({"mode": "teleop"})).unwrap())
+            .await
+            .expect("standby must fall back to local save_job_active on SaveMap RPC error");
+        assert_eq!(standby_ok["mode"], "teleop");
+    }
+
+    // A brief 6 s pause in slamd/mapd updates must stay within the 10 s reconcile grace.
+    #[tokio::test]
+    async fn reconcile_map_grace_window() {
+        let dir = std::env::temp_dir().join(format!("lingtu-rec-grace-{}", Uuid::new_v4().simple()));
+        let map_dir = dir.join("office");
+        std::fs::create_dir_all(&map_dir).unwrap();
+        std::fs::write(map_dir.join("map.pcd"), b"PCD").unwrap();
+
+        let mock = OfflineMockBackend::new();
+        mock.set_stop_confirmed(true);
+        let cfg = GatewayConfig {
+            maps_dir: dir.clone(),
+            ..GatewayConfig::default()
+        };
+        let state = GatewayState::new(cfg, mock);
+        state
+            .mode_controller
+            .switch(
+                &state,
+                serde_json::from_value(json!({"mode": "map", "map_name": "office"})).unwrap(),
+            )
+            .await
+            .unwrap();
+        state.mode_controller.status.write().last_switched_at = Some(unix_now_s() - 10.0);
+
+        let six_s_ago = Instant::now().checked_sub(std::time::Duration::from_secs(6));
+        {
+            let mut tel = state.telemetry.write();
+            tel.nav.control_mode = enums::NavigationControlMode::TELEOP_AVOID;
+            tel.nav.teleop_local_planner = true;
+            tel.nav.map_id.clear();
+            tel.nav.nav_state_updated_at = Some(Instant::now());
+            tel.localization.native_mode = Some("localization".to_owned());
+            tel.localization.global_map_state = Some("paused".to_owned());
+            tel.localization.map_loaded = true;
+            tel.localization.map_name = Some("office".to_owned());
+            tel.localization.updated_at = six_s_ago;
+            tel.map_runtime.active_map_id = Some("office".to_owned());
+            tel.map_runtime.updated_at = six_s_ago;
+        }
+        state.mode_controller.reconcile_observed_mode(&state);
+        let st = state.mode_controller.current_status();
+        assert_eq!(st.mode, "map");
+        assert_eq!(st.map_name.as_deref(), Some("office"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+pub(crate) fn slam_load_timeout_s() -> f64 {
+    crate::state::env_positive_f64(&["LINGTU_SLAM_LOAD_TIMEOUT_S"], 90.0, 10.0, 300.0)
 }
 
 pub fn control_mode_enum(name: &str) -> i32 {
@@ -2176,105 +2477,66 @@ pub fn is_safe_map_name(name: &str) -> bool {
 }
 
 fn builtin_mode_specs() -> BTreeMap<String, ModeSpec> {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "teleop".to_owned(),
+    let specs = [
         ModeSpec {
             name: "teleop".to_owned(),
             summary: "Direct manual teleoperation without obstacle avoidance.".to_owned(),
-            default: false,
             session_mode: "idle".to_owned(),
             slam_mode: "odometry".to_owned(),
-            slam_mode_with_map: None,
             control_mode: "teleop".to_owned(),
-            teleop_local_planner: false,
-            requires_map: false,
-            optional_map_coverage: false,
-            map_save_allowed: false,
-            map_save_allowed_live: None,
-            map_save_allowed_with_map: None,
-            skills: Vec::new(),
+            ..Default::default()
         },
-    );
-    map.insert(
-        "teleop_avoid".to_owned(),
         ModeSpec {
             name: "teleop_avoid".to_owned(),
             summary: "Default standby mode with SCAN obstacle-avoiding teleop.".to_owned(),
             default: true,
             session_mode: "idle".to_owned(),
             slam_mode: "odometry".to_owned(),
-            slam_mode_with_map: None,
             control_mode: "teleop_avoid".to_owned(),
             teleop_local_planner: true,
-            requires_map: false,
-            optional_map_coverage: false,
-            map_save_allowed: false,
-            map_save_allowed_live: None,
-            map_save_allowed_with_map: None,
-            skills: Vec::new(),
+            ..Default::default()
         },
-    );
-    map.insert(
-        "map".to_owned(),
         ModeSpec {
             name: "map".to_owned(),
             summary: "Live SLAM mapping with obstacle-avoiding teleop.".to_owned(),
-            default: false,
             session_mode: "mapping".to_owned(),
             slam_mode: "mapping".to_owned(),
-            slam_mode_with_map: None,
             control_mode: "teleop_avoid".to_owned(),
             teleop_local_planner: true,
-            requires_map: false,
-            optional_map_coverage: false,
             map_save_allowed: true,
             map_save_allowed_live: Some(true),
             map_save_allowed_with_map: Some(true),
-            skills: Vec::new(),
+            ..Default::default()
         },
-    );
-    map.insert(
-        "nav".to_owned(),
         ModeSpec {
             name: "nav".to_owned(),
             summary: "Saved-map localization and autonomous navigation.".to_owned(),
-            default: false,
             session_mode: "navigating".to_owned(),
             slam_mode: "localization".to_owned(),
             slam_mode_with_map: Some("localization".to_owned()),
             control_mode: "autonomy".to_owned(),
             teleop_local_planner: true,
             requires_map: true,
-            optional_map_coverage: false,
-            map_save_allowed: false,
-            map_save_allowed_live: None,
-            map_save_allowed_with_map: None,
             skills: vec![
                 "goal_navigation".to_owned(),
                 "inspection".to_owned(),
                 "visual_tracking".to_owned(),
             ],
+            ..Default::default()
         },
-    );
-    map.insert(
-        "explore".to_owned(),
         ModeSpec {
             name: "explore".to_owned(),
             summary: "Autonomous exploration (live mapping or saved-map coverage).".to_owned(),
-            default: false,
             session_mode: "exploring".to_owned(),
             slam_mode: "mapping".to_owned(),
             slam_mode_with_map: Some("localization".to_owned()),
             control_mode: "autonomy".to_owned(),
             teleop_local_planner: true,
-            requires_map: false,
             optional_map_coverage: true,
-            map_save_allowed: false,
             map_save_allowed_live: Some(true),
             map_save_allowed_with_map: Some(false),
-            skills: Vec::new(),
+            ..Default::default()
         },
-    );
-    map
+    ];
+    specs.into_iter().map(|s| (s.name.clone(), s)).collect()
 }

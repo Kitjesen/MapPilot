@@ -321,7 +321,6 @@ def _native_environment(**extra: str) -> dict[str, str]:
         "LINGTU_NAV_CONTROL_MODE": "test",
         "LINGTU_NAV_PUBLISH_CMD_VEL": "0",
         "LINGTU_NAV_CHECK_OBSTACLE": "0",
-        "LINGTU_NAV_USE_TRAVERSABILITY_COST": "0",
         "LINGTU_NAV_ALLOW_TELEOP_TAKEOVER": "0",
         "LINGTU_TELEOP_LOCAL_PLANNER": "0",
         "NAV_GLOBAL_PLANNER": "octoplanner3d",
@@ -395,7 +394,6 @@ def _plan(
                 "LINGTU_NAV_LOCAL_PLANNER_BACKEND",
                 "LINGTU_NAV_PUBLISH_CMD_VEL",
                 "LINGTU_NAV_CHECK_OBSTACLE",
-                "LINGTU_NAV_USE_TRAVERSABILITY_COST",
                 "LINGTU_NAV_ALLOW_TELEOP_TAKEOVER",
                 "LINGTU_TELEOP_LOCAL_PLANNER",
             }
@@ -404,7 +402,6 @@ def _plan(
             "control_mode": "test",
             "publish_cmd_vel": False,
             "check_obstacle": False,
-            "use_traversability_cost": False,
             "allow_teleop_takeover": False,
             "teleop_local_planner": False,
             "global_planner": "octoplanner3d",

@@ -37,10 +37,7 @@ pub const DEFAULT_POLL_HZ: f64 = 30.0;
 pub const DEFAULT_DELEGATION_TTL_MS: u32 = 1500;
 pub const DEFAULT_HEARTBEAT_INTERVAL_S: f64 = 0.4;
 pub const DEFAULT_REFUSED_RETRY_S: f64 = 1.0;
-pub const DEFAULT_CLAIM_RENEW_S: f64 = 0.5;
-pub const DEFAULT_CENTER_RELEASE_S: f64 = 0.15;
-pub const DEFAULT_MAX_LINEAR_MPS: f64 = 1.0;
-pub const DEFAULT_MAX_ANGULAR_RPS: f64 = 1.0;
+pub const DEFAULT_CENTER_RELEASE_S: f64 = 1.5;
 pub const DELEGATION_DEGRADE_FAILURES: u32 = 3;
 pub const COLD_BOOT_PROBE_INTERVAL_S: f64 = 1.0;
 pub const COLD_BOOT_PROBE_MAX_ATTEMPTS: u32 = 30;
@@ -148,7 +145,7 @@ pub fn should_delegate_mode(state: &GatewayState) -> (bool, bool) {
     (mode != "teleop" && teleop_avoid, false)
 }
 
-pub fn clamp_finite(value: Option<&Value>, limit: f64) -> f64 {
+pub fn parse_finite(value: Option<&Value>) -> f64 {
     let Some(num) = value.and_then(|v| match v {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => s.trim().parse::<f64>().ok(),
@@ -159,8 +156,7 @@ pub fn clamp_finite(value: Option<&Value>, limit: f64) -> f64 {
     if !num.is_finite() {
         return 0.0;
     }
-    let bound = limit.abs();
-    num.clamp(-bound, bound)
+    num
 }
 
 #[derive(Debug, Clone)]
@@ -169,36 +165,18 @@ pub struct YunzhuoBridgeConfig {
     pub delegation_ttl_ms: u32,
     pub heartbeat_interval_s: f64,
     pub refused_retry_s: f64,
-    pub claim_renew_s: f64,
     pub center_release_s: f64,
-    pub max_linear_mps: f64,
-    pub max_angular_rps: f64,
     pub request_timeout_s: f64,
 }
 
 impl Default for YunzhuoBridgeConfig {
     fn default() -> Self {
-        let max_lin = std::env::var("LINGTU_YUNZHUO_MAX_LINEAR")
-            .ok()
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map(|v| v.min(2.5))
-            .unwrap_or(DEFAULT_MAX_LINEAR_MPS);
-        let max_ang = std::env::var("LINGTU_YUNZHUO_MAX_ANGULAR")
-            .ok()
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map(|v| v.min(2.5))
-            .unwrap_or(DEFAULT_MAX_ANGULAR_RPS);
         Self {
             poll_hz: DEFAULT_POLL_HZ,
             delegation_ttl_ms: DEFAULT_DELEGATION_TTL_MS,
             heartbeat_interval_s: DEFAULT_HEARTBEAT_INTERVAL_S,
             refused_retry_s: DEFAULT_REFUSED_RETRY_S,
-            claim_renew_s: DEFAULT_CLAIM_RENEW_S,
             center_release_s: DEFAULT_CENTER_RELEASE_S,
-            max_linear_mps: max_lin,
-            max_angular_rps: max_ang,
             request_timeout_s: 0.25,
         }
     }
@@ -521,7 +499,6 @@ pub struct YunzhuoAvoidBridge {
     delegation_degraded: bool,
     last_heartbeat_mono: f64,
     claimed: bool,
-    last_claim_mono: f64,
     centered_since_mono: Option<f64>,
     await_center_unlock: bool,
     last_motion_allowed: bool,
@@ -535,10 +512,7 @@ impl YunzhuoAvoidBridge {
         cfg.delegation_ttl_ms = cfg.delegation_ttl_ms.max(200);
         cfg.heartbeat_interval_s = cfg.heartbeat_interval_s.max(0.1);
         cfg.refused_retry_s = cfg.refused_retry_s.max(cfg.heartbeat_interval_s);
-        cfg.claim_renew_s = cfg.claim_renew_s.max(0.1);
         cfg.center_release_s = cfg.center_release_s.max(0.0);
-        cfg.max_linear_mps = cfg.max_linear_mps.max(0.1);
-        cfg.max_angular_rps = cfg.max_angular_rps.max(0.1);
         Self {
             client,
             cfg,
@@ -550,7 +524,6 @@ impl YunzhuoAvoidBridge {
             delegation_degraded: false,
             last_heartbeat_mono: -1e9,
             claimed: false,
-            last_claim_mono: -1e9,
             centered_since_mono: None,
             await_center_unlock: false,
             last_motion_allowed: false,
@@ -645,7 +618,6 @@ impl YunzhuoAvoidBridge {
             return;
         }
         let seq_zero = self.next_seq();
-        let seq_hold = self.next_seq();
         let seq_rel = self.next_seq();
         let epoch = self.epoch;
         let reason_owned = reason.to_owned();
@@ -661,14 +633,6 @@ impl YunzhuoAvoidBridge {
                 false,
                 false,
                 350,
-            );
-            let _ = backend.send_operator_control(
-                SOURCE_ID,
-                epoch,
-                seq_hold,
-                enums::OperatorMotionAction::HOLD,
-                500,
-                &reason_owned,
             );
             let _ = backend.send_operator_control(
                 SOURCE_ID,
@@ -814,9 +778,9 @@ impl YunzhuoAvoidBridge {
                 if self.delegation_failures >= DELEGATION_DEGRADE_FAILURES {
                     self.delegation_reason = "brainstem_unreachable".to_owned();
                     self.delegation_degraded = true;
-                }
-                if self.claimed {
-                    self.release_navd(gw, "brainstem_unreachable").await;
+                    if self.claimed {
+                        self.release_navd(gw, "brainstem_unreachable").await;
+                    }
                 }
                 self.record_snapshot(gw, now, None, self.delegated);
                 return;
@@ -913,8 +877,9 @@ impl YunzhuoAvoidBridge {
         }
 
         // Require one centered-stick observation before forwarding velocity when
-        // entering delegation or transitioning from grounded/disabled to standing.
-        if (!was_delegated || !self.last_motion_allowed) && active && stick_active {
+        // transitioning from grounded/damping/disabled, E-stop, or raw teleop into
+        // standing/walking — not on transient delegation re-acquire while standing/walking.
+        if !self.last_motion_allowed && active && stick_active {
             self.await_center_unlock = true;
         }
         self.last_motion_allowed = true;
@@ -933,10 +898,13 @@ impl YunzhuoAvoidBridge {
 
         if active && stick_active {
             self.centered_since_mono = None;
-            if !self.claimed || (now - self.last_claim_mono) >= self.cfg.claim_renew_s {
+            if !self.claimed {
                 let seq = self.next_seq();
                 let epoch = self.epoch;
-                let ttl_ms = self.cfg.delegation_ttl_ms;
+                let ttl_ms = self
+                    .cfg
+                    .delegation_ttl_ms
+                    .max((self.cfg.center_release_s * 1000.0).ceil() as u32 + 500);
                 let backend = Arc::clone(&gw.backend);
                 let claim_res = tokio::task::spawn_blocking(move || {
                     backend.send_operator_control(
@@ -952,7 +920,6 @@ impl YunzhuoAvoidBridge {
                 match claim_res {
                     Ok(Ok(ack)) if ack.accepted => {
                         self.claimed = true;
-                        self.last_claim_mono = now;
                     }
                     Ok(Ok(ack)) => {
                         tracing::debug!(reason = %ack.reason, "YunzhuoAvoidBridge claim rejected");
@@ -975,9 +942,9 @@ impl YunzhuoAvoidBridge {
                 }
             }
 
-            let vx = clamp_finite(remote.and_then(|r| r.get("vx_mps")), self.cfg.max_linear_mps);
-            let vy = clamp_finite(remote.and_then(|r| r.get("vy_mps")), self.cfg.max_linear_mps);
-            let wz = clamp_finite(remote.and_then(|r| r.get("yaw_rps")), self.cfg.max_angular_rps);
+            let vx = parse_finite(remote.and_then(|r| r.get("vx_mps")));
+            let vy = parse_finite(remote.and_then(|r| r.get("vy_mps")));
+            let wz = parse_finite(remote.and_then(|r| r.get("yaw_rps")));
             let seq = self.next_seq();
             if let Err(err) = gw.backend.send_operator_sample(
                 SOURCE_ID,
@@ -991,7 +958,7 @@ impl YunzhuoAvoidBridge {
                 350,
             ) {
                 tracing::debug!(error = %err, "YunzhuoAvoidBridge sample submit failed");
-                self.last_claim_mono = -1e9;
+                self.claimed = false;
             } else {
                 let is_nonzero = vx.abs() > 1e-6 || vy.abs() > 1e-6 || wz.abs() > 1e-6;
                 let mut tel = gw.telemetry.write();
@@ -1013,6 +980,9 @@ impl YunzhuoAvoidBridge {
             if self.centered_since_mono.is_none() {
                 self.centered_since_mono = Some(now);
                 let seq = self.next_seq();
+                // Keep navd's lease alive across center_release_s while commanding zero velocity.
+                let center_freshness_ms =
+                    (self.cfg.center_release_s * 1000.0).ceil().clamp(350.0, 5000.0) as u32;
                 let _ = gw.backend.send_operator_sample(
                     SOURCE_ID,
                     self.epoch,
@@ -1022,7 +992,7 @@ impl YunzhuoAvoidBridge {
                     0.0,
                     false,
                     false,
-                    350,
+                    center_freshness_ms,
                 );
             }
             if let Some(since) = self.centered_since_mono {
@@ -1297,4 +1267,134 @@ pub fn build_control_state_with(
         result["active_profile"] = Value::String(bridge.active_profile.clone());
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU8;
+    use axum::extract::State as AxumState;
+    use axum::routing::{get, post};
+    use axum::Router;
+    use tokio::net::TcpListener;
+
+    use crate::http_util::json_response;
+    use crate::zenoh_bridge::OfflineMockBackend;
+
+    // 1-2 missed GET polls keep active navd RC claim alive; 3rd degrades & releases.
+    // Transient delegation re-acquire while standing/walking must not latch await_center_unlock,
+    // whereas transitioning out of grounded/damping with a deflected stick must latch it.
+    #[tokio::test]
+    async fn yunzhuo_poll_and_unlock() {
+        // Response mode: 0=walking+stick, 1=walking+centered, 2=HTTP 503 miss, 3=grounded+stick.
+        let resp_mode = Arc::new(AtomicU8::new(0));
+        fn mock_brainstem_response(m: u8) -> axum::response::Response {
+            match m {
+                0 => json_response(
+                    StatusCode::OK,
+                    json!({
+                        "delegated": true,
+                        "cms_state": "walking",
+                        "motor_output_enabled": true,
+                        "remote": {"active": true, "stick_active": true, "vx_mps": 0.4, "vy_mps": 0.0, "yaw_rps": 0.0}
+                    }),
+                ),
+                1 => json_response(
+                    StatusCode::OK,
+                    json!({
+                        "delegated": true,
+                        "cms_state": "walking",
+                        "motor_output_enabled": true,
+                        "remote": {"active": true, "stick_active": false, "vx_mps": 0.0, "vy_mps": 0.0, "yaw_rps": 0.0}
+                    }),
+                ),
+                2 => json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "busy"})),
+                _ => json_response(
+                    StatusCode::OK,
+                    json!({
+                        "delegated": true,
+                        "cms_state": "grounded",
+                        "motor_output_enabled": true,
+                        "remote": {"active": true, "stick_active": true, "vx_mps": 0.4, "vy_mps": 0.0, "yaw_rps": 0.0}
+                    }),
+                ),
+            }
+        }
+        let app = Router::new()
+            .route(
+                "/v1/remote/state",
+                get(|AxumState(m): AxumState<Arc<AtomicU8>>| async move {
+                    mock_brainstem_response(m.load(Ordering::Relaxed))
+                }),
+            )
+            .route(
+                "/v1/remote/delegation",
+                post(|AxumState(m): AxumState<Arc<AtomicU8>>| async move {
+                    mock_brainstem_response(m.load(Ordering::Relaxed))
+                }),
+            )
+            .with_state(Arc::clone(&resp_mode));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let state = GatewayState::new(GatewayConfig::default(), OfflineMockBackend::new());
+        let client =
+            BrainstemRemoteClient::new(&format!("http://{addr}"), 0.25, None, false).unwrap();
+        let cfg = YunzhuoBridgeConfig {
+            heartbeat_interval_s: 10.0,
+            ..YunzhuoBridgeConfig::default()
+        };
+        let mut bridge = YunzhuoAvoidBridge::new(client, cfg);
+
+        // Initial entry with centered stick -> claim on deflected stick.
+        resp_mode.store(1, Ordering::Relaxed);
+        bridge.step_once(&state, 0.0).await;
+        assert!(bridge.delegated && bridge.last_motion_allowed && !bridge.await_center_unlock);
+
+        resp_mode.store(0, Ordering::Relaxed);
+        bridge.step_once(&state, 0.1).await;
+        assert!(bridge.claimed && !bridge.await_center_unlock);
+
+        // 1st & 2nd missed GET polls must NOT drop active RC claim or degrade.
+        resp_mode.store(2, Ordering::Relaxed);
+        bridge.step_once(&state, 0.2).await;
+        assert!(bridge.claimed && !bridge.delegation_degraded);
+        bridge.step_once(&state, 0.3).await;
+        assert!(bridge.claimed && !bridge.delegation_degraded);
+
+        // Poll recovers -> failure counter clears while keeping active claim.
+        resp_mode.store(0, Ordering::Relaxed);
+        bridge.step_once(&state, 0.4).await;
+        assert!(bridge.claimed && bridge.delegation_failures == 0 && !bridge.delegation_degraded);
+
+        // 3rd consecutive missed GET poll degrades and releases navd.
+        resp_mode.store(2, Ordering::Relaxed);
+        bridge.step_once(&state, 0.5).await;
+        bridge.step_once(&state, 0.6).await;
+        assert!(bridge.claimed);
+        bridge.step_once(&state, 0.7).await;
+        assert!(!bridge.claimed && bridge.delegation_degraded);
+        assert_eq!(bridge.delegation_reason, "brainstem_unreachable");
+
+        // Transient delegation re-acquire while cms_state stayed walking must not latch center-unlock.
+        resp_mode.store(0, Ordering::Relaxed);
+        bridge.delegated = false;
+        bridge.step_once(&state, 0.8).await;
+        assert!(bridge.delegated && !bridge.await_center_unlock && bridge.claimed);
+
+        // Transitioning out of grounded into walking with deflected stick MUST latch center-unlock.
+        resp_mode.store(3, Ordering::Relaxed);
+        bridge.step_once(&state, 0.9).await;
+        assert!(!bridge.last_motion_allowed && !bridge.claimed);
+
+        resp_mode.store(0, Ordering::Relaxed);
+        bridge.step_once(&state, 1.0).await;
+        assert!(bridge.await_center_unlock && !bridge.claimed);
+
+        srv_task.abort();
+    }
 }

@@ -67,6 +67,13 @@ _RESERVED_PRODUCT_OVERRIDE_KEYS = frozenset(
         "collision_cylinder_offset_m",
         "collision_clearance_below_m",
         "collision_clearance_above_m",
+        "lower_body_half_length_m",
+        "lower_body_half_width_m",
+        "wheelbase_half_length_m",
+        "track_half_width_m",
+        "max_step_height_m",
+        "max_climb_pitch_rad",
+        "min_tread_depth_m",
         "sensor_offset_x_m",
         "sensor_offset_y_m",
         "sensor_offset_z_m",
@@ -413,6 +420,17 @@ def resolve_product_host_runtime(
                 "camera_rotate": int(camera.rotate),
             }
         )
+        for config_key, value in (
+            ("lower_body_half_length_m", geometry.lower_body_half_length),
+            ("lower_body_half_width_m", geometry.lower_body_half_width),
+            ("wheelbase_half_length_m", geometry.wheelbase_half_length),
+            ("track_half_width_m", geometry.track_half_width),
+            ("max_step_height_m", geometry.max_step_height),
+            ("max_climb_pitch_rad", geometry.max_climb_pitch_rad),
+            ("min_tread_depth_m", geometry.min_tread_depth),
+        ):
+            if value is not None:
+                config[config_key] = value
         if uses_lidar:
             config["lidar_ip"] = resolved_env.lidar_ip
 

@@ -1,24 +1,29 @@
 //! Navigation goal/cancel/status and autonomous exploration control routes.
 
+use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use axum::extract::{Path as AxumPath, State};
 use axum::response::Response;
 use http::{HeaderMap, StatusCode};
+use lingtu_map_core_rs::common::LtMapPointXyz;
+use lingtu_map_core_rs::pcd::load_pcd_sampled_file;
 use lingtu_zenoh_bus::generated::enums;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::http_util::{
     caller_client_id, error_response, is_safe_id, json_response, unix_now_s,
     JsonBody, OptionalJsonBody,
 };
-use crate::mode_controller::ModeStatus;
+use crate::mode_controller::{is_safe_map_name, ModeStatus};
+use crate::routes::maps::read_active_map_file;
 use crate::state::{
-    ExplorationSnapshot, GatewayState, GoalDispatch, NavTaskRecord, DEFAULT_FRESHNESS_SECS,
+    CommandOutcome, ExplorationSnapshot, GatewayState, GoalDispatch, NavTaskRecord,
+    DEFAULT_FRESHNESS_SECS,
 };
 use crate::zenoh_bridge::{
     explore_snapshot_active, explore_status_file, nav_status_file, read_fresh_status_file,
@@ -67,18 +72,593 @@ pub struct ExplorationRequest {
     pub client_id: Option<String>,
 }
 
-// Resolve omitted 2D goal/preview/waypoint Z into map frame when map<-odom TF is live,
-// falling back to live odometry Z or 0.0 instead of rejecting before TF arrives.
-pub(crate) fn resolve_goal_z(state: &GatewayState, z: Option<f64>) -> Result<f64, &'static str> {
+const GOAL_Z_QUERY_RADIUS_M: f64 = 0.50;
+const GOAL_Z_INNER_RADIUS_M: f64 = 0.20;
+const GOAL_Z_GRID_CELL_M: f64 = 0.50;
+const GOAL_Z_SUBCOL_M: f64 = 0.15;
+const GOAL_Z_SPAN_MERGE_GAP_M: f64 = 0.35;
+const GOAL_Z_MAX_SURFACE_THICKNESS_M: f64 = 0.40;
+const GOAL_Z_MIN_HEADROOM_M: f64 = 0.60;
+const GOAL_Z_FLOOR_SEPARATION_M: f64 = 1.20;
+const GOAL_Z_LOWER_PERCENTILE: f64 = 0.15;
+const GOAL_Z_MAX_INDEX_POINTS: u64 = 500_000;
+const GOAL_Z_CACHE_CAPACITY: usize = 2;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct FloorCandidate {
+    pub ground_z: f64,
+    pub goal_z: f64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum GoalZError {
+    AmbiguousFloor {
+        x: f64,
+        y: f64,
+        map_id: String,
+        support_height_m: f64,
+        floors: Vec<FloorCandidate>,
+    },
+}
+
+impl GoalZError {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::AmbiguousFloor { .. } => "ambiguous_goal_floor",
+        }
+    }
+
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::AmbiguousFloor { x, y, floors, .. } => {
+                let ground_list: Vec<String> =
+                    floors.iter().map(|f| format!("{:.2}", f.ground_z)).collect();
+                let goal_list: Vec<String> =
+                    floors.iter().map(|f| format!("{:.2}", f.goal_z)).collect();
+                format!(
+                    "Ambiguous 2D goal at ({x:.2}, {y:.2}): {} distinct floor layers (ground_z=[{}], goal_z=[{}]); specify z explicitly",
+                    floors.len(),
+                    ground_list.join(", "),
+                    goal_list.join(", "),
+                )
+            }
+        }
+    }
+
+    pub(crate) fn into_response(&self) -> Response {
+        match self {
+            Self::AmbiguousFloor {
+                x,
+                y,
+                map_id,
+                support_height_m,
+                floors,
+            } => {
+                let msg = self.message();
+                let code = self.code();
+                let ground_zs: Vec<f64> = floors.iter().map(|f| f.ground_z).collect();
+                let goal_zs: Vec<f64> = floors.iter().map(|f| f.goal_z).collect();
+                json_response(
+                    StatusCode::CONFLICT,
+                    json!({
+                        "ok": false,
+                        "error": code,
+                        "code": code,
+                        "detail": msg,
+                        "message": msg,
+                        "floors": floors,
+                        "details": {
+                            "x": x,
+                            "y": y,
+                            "map_id": map_id,
+                            "support_height_m": support_height_m,
+                            "floors": floors,
+                            "ground_z": ground_zs,
+                            "goal_z": goal_zs,
+                        },
+                    }),
+                )
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MapGroundCacheKey {
+    map_id: String,
+    pcd_path: PathBuf,
+    content_epoch: i64,
+    file_len: u64,
+    mtime_ns: u128,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct MapGroundIndex {
+    cells: HashMap<u64, (u32, u32)>,
+    points: Vec<[f32; 3]>,
+}
+
+#[derive(Debug)]
+pub(crate) struct MapGroundCache {
+    entries: VecDeque<(MapGroundCacheKey, Arc<MapGroundIndex>)>,
+    max_entries: usize,
+}
+
+impl Default for MapGroundCache {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::with_capacity(GOAL_Z_CACHE_CAPACITY),
+            max_entries: GOAL_Z_CACHE_CAPACITY,
+        }
+    }
+}
+
+impl MapGroundCache {
+    fn get(&mut self, key: &MapGroundCacheKey) -> Option<Arc<MapGroundIndex>> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let item = self.entries.remove(pos)?;
+        let idx = Arc::clone(&item.1);
+        self.entries.push_back(item);
+        Some(idx)
+    }
+
+    fn insert(&mut self, key: MapGroundCacheKey, index: Arc<MapGroundIndex>) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= self.max_entries {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, index));
+    }
+}
+
+#[inline]
+fn ground_cell_coord(v: f64) -> i32 {
+    (v / GOAL_Z_GRID_CELL_M).floor() as i32
+}
+
+#[inline]
+fn pack_ground_cell(cx: i32, cy: i32) -> u64 {
+    ((cx as u32 as u64) << 32) | (cy as u32 as u64)
+}
+
+#[inline]
+fn lower_percentile_sorted(zs: &[f64], frac: f64) -> f64 {
+    let n = zs.len();
+    if n == 1 {
+        return zs[0];
+    }
+    let pos = frac.clamp(0.0, 1.0) * (n - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let t = pos - lo as f64;
+    zs[lo] * (1.0 - t) + zs[hi] * t
+}
+
+#[derive(Clone, Copy)]
+struct LocalPoint {
+    sub_x: i32,
+    sub_y: i32,
+    z: f64,
+    dist_sq: f64,
+}
+
+#[derive(Clone, Copy)]
+struct SurfacePatch {
+    z: f64,
+    dist_sq: f64,
+}
+
+impl MapGroundIndex {
+    fn from_points(src: &[LtMapPointXyz]) -> Self {
+        let mut counts: HashMap<u64, u32> = HashMap::new();
+        let mut total: usize = 0;
+        for p in src {
+            let (px, py, pz) = (p.x as f64, p.y as f64, p.z as f64);
+            if !(px.is_finite()
+                && py.is_finite()
+                && pz.is_finite()
+                && px.abs() <= 1.0e8
+                && py.abs() <= 1.0e8)
+            {
+                continue;
+            }
+            let key = pack_ground_cell(ground_cell_coord(px), ground_cell_coord(py));
+            *counts.entry(key).or_insert(0) += 1;
+            total += 1;
+        }
+        if total == 0 {
+            return Self::default();
+        }
+        let mut cells: HashMap<u64, (u32, u32)> = HashMap::with_capacity(counts.len());
+        let mut offset = 0u32;
+        for (key, len) in counts {
+            cells.insert(key, (offset, 0));
+            offset = offset.saturating_add(len);
+        }
+        let mut points = vec![[0.0_f32; 3]; offset as usize];
+        for p in src {
+            let (px, py, pz) = (p.x as f64, p.y as f64, p.z as f64);
+            if !(px.is_finite()
+                && py.is_finite()
+                && pz.is_finite()
+                && px.abs() <= 1.0e8
+                && py.abs() <= 1.0e8)
+            {
+                continue;
+            }
+            let key = pack_ground_cell(ground_cell_coord(px), ground_cell_coord(py));
+            if let Some(&mut (base, ref mut len)) = cells.get_mut(&key) {
+                let idx = (base + *len) as usize;
+                if idx < points.len() {
+                    points[idx] = [p.x, p.y, p.z];
+                    *len += 1;
+                }
+            }
+        }
+        Self { cells, points }
+    }
+
+    /// Returns ascending representative ground Z elevations for distinct floor layers near `(x, y)`.
+    fn query_ground_layers(&self, x: f64, y: f64) -> Vec<f64> {
+        if self.points.is_empty()
+            || !x.is_finite()
+            || !y.is_finite()
+            || x.abs() > 1.0e8
+            || y.abs() > 1.0e8
+        {
+            return Vec::new();
+        }
+        let cx = ground_cell_coord(x);
+        let cy = ground_cell_coord(y);
+        let r_sq = GOAL_Z_QUERY_RADIUS_M * GOAL_Z_QUERY_RADIUS_M;
+        let mut local: Vec<LocalPoint> = Vec::new();
+
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let Some(&(base, len)) = self.cells.get(&pack_ground_cell(cx + dx, cy + dy)) else {
+                    continue;
+                };
+                let start = base as usize;
+                let end = start.saturating_add(len as usize).min(self.points.len());
+                for &[px, py, pz] in &self.points[start..end] {
+                    let ddx = px as f64 - x;
+                    let ddy = py as f64 - y;
+                    let dist_sq = ddx * ddx + ddy * ddy;
+                    if dist_sq <= r_sq {
+                        local.push(LocalPoint {
+                            sub_x: (ddx / GOAL_Z_SUBCOL_M).floor() as i32,
+                            sub_y: (ddy / GOAL_Z_SUBCOL_M).floor() as i32,
+                            z: pz as f64,
+                            dist_sq,
+                        });
+                    }
+                }
+            }
+        }
+        if local.is_empty() {
+            return Vec::new();
+        }
+
+        // Filter vertical walls/trunks per 0.15 m sub-column so adjacent walls cannot
+        // bridge stacked floor slabs into a single cluster.
+        local.sort_by(|a, b| {
+            a.sub_x
+                .cmp(&b.sub_x)
+                .then_with(|| a.sub_y.cmp(&b.sub_y))
+                .then_with(|| a.z.total_cmp(&b.z))
+        });
+        let mut patches: Vec<SurfacePatch> = Vec::new();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut g_start = 0usize;
+        while g_start < local.len() {
+            let (sx, sy) = (local[g_start].sub_x, local[g_start].sub_y);
+            let mut g_end = g_start + 1;
+            while g_end < local.len()
+                && local[g_end].sub_x == sx
+                && local[g_end].sub_y == sy
+            {
+                g_end += 1;
+            }
+            let group = &local[g_start..g_end];
+            spans.clear();
+            let mut sp_start = 0usize;
+            for i in 1..group.len() {
+                if group[i].z - group[i - 1].z > GOAL_Z_SPAN_MERGE_GAP_M {
+                    spans.push((sp_start, i));
+                    sp_start = i;
+                }
+            }
+            spans.push((sp_start, group.len()));
+
+            for (si, &(s0, s1)) in spans.iter().enumerate() {
+                let span = &group[s0..s1];
+                let min_z = span[0].z;
+                let max_z = span[span.len() - 1].z;
+                if max_z - min_z > GOAL_Z_MAX_SURFACE_THICKNESS_M {
+                    continue;
+                }
+                let has_headroom = match spans.get(si + 1) {
+                    None => true,
+                    Some(&(next_start, _)) => group[next_start].z - max_z >= GOAL_Z_MIN_HEADROOM_M,
+                };
+                if has_headroom {
+                    let span_zs: Vec<f64> = span.iter().map(|p| p.z).collect();
+                    let min_dist_sq = span
+                        .iter()
+                        .map(|p| p.dist_sq)
+                        .fold(f64::INFINITY, f64::min);
+                    patches.push(SurfacePatch {
+                        z: lower_percentile_sorted(&span_zs, GOAL_Z_LOWER_PERCENTILE),
+                        dist_sq: min_dist_sq,
+                    });
+                }
+            }
+            g_start = g_end;
+        }
+
+        if patches.is_empty() {
+            patches.extend(
+                local
+                    .iter()
+                    .map(|p| SurfacePatch {
+                        z: p.z,
+                        dist_sq: p.dist_sq,
+                    }),
+            );
+        }
+        patches.sort_by(|a, b| a.z.total_cmp(&b.z));
+
+        let mut clusters: Vec<&[SurfacePatch]> = Vec::new();
+        let mut c_start = 0usize;
+        for i in 1..patches.len() {
+            if patches[i].z - patches[i - 1].z >= GOAL_Z_FLOOR_SEPARATION_M {
+                clusters.push(&patches[c_start..i]);
+                c_start = i;
+            }
+        }
+        clusters.push(&patches[c_start..]);
+
+        // Drop isolated stray sky/foliage returns when a dense ground cluster dominates.
+        let max_len = clusters.iter().map(|c| c.len()).max().unwrap_or(0);
+        if clusters.len() > 1 && max_len >= 6 {
+            clusters.retain(|c| c.len() >= 3 || (c.len() >= 2 && c.len() * 10 >= max_len));
+        }
+
+        let inner_r_sq = GOAL_Z_INNER_RADIUS_M * GOAL_Z_INNER_RADIUS_M;
+        let mut layers = Vec::with_capacity(clusters.len());
+        for cluster in clusters {
+            let inner: Vec<f64> = cluster
+                .iter()
+                .filter(|p| p.dist_sq <= inner_r_sq)
+                .map(|p| p.z)
+                .collect();
+            let ground_z = if inner.len() >= 3 {
+                lower_percentile_sorted(&inner, GOAL_Z_LOWER_PERCENTILE)
+            } else {
+                let all_zs: Vec<f64> = cluster.iter().map(|p| p.z).collect();
+                lower_percentile_sorted(&all_zs, GOAL_Z_LOWER_PERCENTILE)
+            };
+            layers.push(ground_z);
+        }
+        layers
+    }
+}
+
+fn active_map_id_for_goal_z(state: &GatewayState) -> Option<String> {
+    {
+        let tel = state.telemetry.read();
+        let nav_map = tel.nav.map_id.trim();
+        if !nav_map.is_empty() && is_safe_map_name(nav_map) {
+            return Some(nav_map.to_owned());
+        }
+        if let Some(ref m) = tel.map_runtime.active_map_id {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() && is_safe_map_name(trimmed) {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    let mode = state.mode_controller.current_status();
+    if let Some(ref m) = mode.map_name {
+        let trimmed = m.trim();
+        if !trimmed.is_empty() && is_safe_map_name(trimmed) {
+            return Some(trimmed.to_owned());
+        }
+    }
+    // Avoid snapping to a stale active_map.txt after an explicit mapless switch.
+    if mode.last_switched_at.is_some() {
+        return None;
+    }
+    read_active_map_file(&state.config.maps_dir)
+}
+
+fn resolve_map_pcd_for_ground(maps_dir: &Path, map_id: &str) -> Option<PathBuf> {
+    if !is_safe_map_name(map_id) || map_id == "operations" {
+        return None;
+    }
+    let map_dir = maps_dir.join(map_id);
+    for file in ["map.pcd", "preview.pcd"] {
+        let candidate = map_dir.join(file);
+        if fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn load_or_get_ground_index(state: &GatewayState, map_id: &str) -> Option<Arc<MapGroundIndex>> {
+    let pcd_path = resolve_map_pcd_for_ground(&state.config.maps_dir, map_id)?;
+    let meta = fs::metadata(&pcd_path).ok()?;
+    let file_len = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let content_epoch = {
+        let tel = state.telemetry.read();
+        if tel.map_runtime.active_map_id.as_deref() == Some(map_id) {
+            tel.map_runtime.active_map_epoch
+        } else {
+            0
+        }
+    };
+    let key = MapGroundCacheKey {
+        map_id: map_id.to_owned(),
+        pcd_path: pcd_path.clone(),
+        content_epoch,
+        file_len,
+        mtime_ns,
+    };
+    if let Some(hit) = state.map_ground_cache.lock().get(&key) {
+        return Some(hit);
+    }
+    let sampled = match load_pcd_sampled_file(&pcd_path, GOAL_Z_MAX_INDEX_POINTS) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::debug!(
+                map_id = %map_id,
+                path = %pcd_path.display(),
+                error = %err,
+                "ground Z index skipped unreadable map PCD"
+            );
+            return None;
+        }
+    };
+    if sampled.points.is_empty() {
+        return None;
+    }
+    let index = Arc::new(MapGroundIndex::from_points(&sampled.points));
+    state.map_ground_cache.lock().insert(key, Arc::clone(&index));
+    Some(index)
+}
+
+fn fallback_odom_z(state: &GatewayState) -> f64 {
+    let tel = state.telemetry.read();
+    if tel.odom.updated_at.is_none() {
+        return 0.0;
+    }
+    let (_, _, mz, _, _, _) = GatewayState::resolved_odom_pose(&tel);
+    if mz.is_finite() {
+        mz
+    } else {
+        0.0
+    }
+}
+
+// Resolve omitted 2D goal/preview/waypoint Z from the active map's ground elevation at (x, y)
+// plus robot support_height_m; reject overlapping multi-floor ambiguity with 409; fall back to
+// resolved odometry Z or 0.0 when no map or local surface points are present.
+pub(crate) fn resolve_goal_z(
+    state: &GatewayState,
+    x: f64,
+    y: f64,
+    z: Option<f64>,
+) -> Result<f64, GoalZError> {
+    resolve_goal_z_for_map(state, None, x, y, z)
+}
+
+pub(crate) fn resolve_goal_z_for_map(
+    state: &GatewayState,
+    explicit_map: Option<&str>,
+    x: f64,
+    y: f64,
+    z: Option<f64>,
+) -> Result<f64, GoalZError> {
     if let Some(v) = z {
         return Ok(v);
     }
-    let tel = state.telemetry.read();
-    if tel.odom.updated_at.is_none() {
-        return Ok(0.0);
+    let target_map = explicit_map
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && is_safe_map_name(m))
+        .map(str::to_owned)
+        .or_else(|| active_map_id_for_goal_z(state));
+
+    if let Some(map_id) = target_map {
+        if let Some(index) = load_or_get_ground_index(state, &map_id) {
+            let layers = index.query_ground_layers(x, y);
+            if !layers.is_empty() {
+                let support_h = state.support_height_m();
+                if layers.len() == 1 {
+                    return Ok(layers[0] + support_h);
+                }
+                let floors = layers
+                    .into_iter()
+                    .map(|ground_z| FloorCandidate {
+                        ground_z,
+                        goal_z: ground_z + support_h,
+                    })
+                    .collect();
+                return Err(GoalZError::AmbiguousFloor {
+                    x,
+                    y,
+                    map_id,
+                    support_height_m: support_h,
+                    floors,
+                });
+            }
+        }
     }
-    let (_, _, mz, _, _, _) = GatewayState::resolved_odom_pose(&tel);
-    Ok(if mz.is_finite() { mz } else { 0.0 })
+    Ok(fallback_odom_z(state))
+}
+
+pub(crate) async fn resolve_goal_z_async(
+    state: &Arc<GatewayState>,
+    x: f64,
+    y: f64,
+    z: Option<f64>,
+) -> Result<f64, GoalZError> {
+    if let Some(v) = z {
+        return Ok(v);
+    }
+    let st = Arc::clone(state);
+    tokio::task::spawn_blocking(move || resolve_goal_z(&st, x, y, None))
+        .await
+        .unwrap_or_else(|_| Ok(fallback_odom_z(state)))
+}
+
+pub(crate) async fn resolve_goal_z_for_map_async(
+    state: &Arc<GatewayState>,
+    explicit_map: Option<&str>,
+    x: f64,
+    y: f64,
+    z: Option<f64>,
+) -> Result<f64, GoalZError> {
+    if let Some(v) = z {
+        return Ok(v);
+    }
+    let st = Arc::clone(state);
+    let map_owned = explicit_map.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        resolve_goal_z_for_map(&st, map_owned.as_deref(), x, y, None)
+    })
+    .await
+    .unwrap_or_else(|_| Ok(fallback_odom_z(state)))
+}
+
+pub(crate) async fn dispatch_command_outcome<F>(
+    rej_code: &'static str,
+    fail_code: &'static str,
+    err_code: &'static str,
+    err_label: &str,
+    f: F,
+) -> Result<CommandOutcome, Response>
+where
+    F: FnOnce() -> Result<CommandOutcome, String> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(Ok(outcome)) if outcome.accepted => Ok(outcome),
+        Ok(Ok(outcome)) => Err(error_response(StatusCode::CONFLICT, rej_code, outcome.reason)),
+        Ok(Err(err)) => Err(error_response(StatusCode::SERVICE_UNAVAILABLE, fail_code, err)),
+        Err(err) => Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            err_code,
+            format!("{err_label} failed: {err}"),
+        )),
+    }
 }
 
 pub async fn post_nav_goal(
@@ -101,22 +681,12 @@ pub async fn post_nav_goal(
             "goal coordinates must be finite",
         );
     }
-    let goal_z = match resolve_goal_z(&state, req.z) {
+    let goal_z = match resolve_goal_z_async(&state, req.x, req.y, req.z).await {
         Ok(v) => v,
-        Err(code) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                code,
-                "Map localization transform is not ready for 2D goal",
-            );
-        }
+        Err(err) => return err.into_response(),
     };
-    if state.is_estop_latched() {
-        return error_response(
-            StatusCode::CONFLICT,
-            "estop_latched",
-            "Cannot dispatch goal while E-stop is latched",
-        );
+    if let Err(resp) = state.check_estop_clear("dispatch goal") {
+        return resp;
     }
 
     let task_id = match req.task_id.filter(|s| !s.trim().is_empty()) {
@@ -138,7 +708,7 @@ pub async fn post_nav_goal(
         y: req.y,
         z: goal_z,
         yaw: req.yaw,
-        task_id: task_id.clone(),
+        task_id,
         acceptance_radius_m: req.acceptance_radius_m.unwrap_or(0.0),
         max_speed_mps: req.max_speed_mps.unwrap_or(0.0),
         continue_motion: req.continue_motion,
@@ -146,73 +716,73 @@ pub async fn post_nav_goal(
 
     let backend = Arc::clone(&state.backend);
     let dispatch_clone = dispatch.clone();
-    let res = tokio::task::spawn_blocking(move || backend.send_nav_goal(&dispatch_clone)).await;
+    let outcome = match dispatch_command_outcome(
+        "goal_rejected",
+        "goal_failed",
+        "goal_error",
+        "goal dispatch",
+        move || backend.send_nav_goal(&dispatch_clone),
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
 
-    match res {
-        Ok(Ok(outcome)) if outcome.accepted => {
-            let now = unix_now_s();
-            {
-                let mut tel = state.telemetry.write();
-                tel.nav.lifecycle_state = enums::NavigationLifecycle::PLANNING;
-                tel.nav.active_task_id = outcome.task_id.clone();
-                tel.nav.active_request_id = outcome.request_id.clone();
-                tel.nav.progress = 0.0;
-                tel.nav.failure_code.clear();
-                tel.nav.physical_settled = false;
-                tel.nav.goal = Some([req.x, req.y, goal_z, req.yaw.unwrap_or(0.0)]);
-                tel.nav.updated_at = Some(Instant::now());
-            }
-            record_nav_task(
-                &state,
-                NavTaskRecord {
-                    task_id: outcome.task_id.clone(),
-                    request_id: outcome.request_id.clone(),
-                    state: "PLANNING".to_owned(),
-                    goal: [req.x, req.y, goal_z, req.yaw.unwrap_or(0.0)],
-                    acceptance_radius_m: dispatch.acceptance_radius_m,
-                    max_speed_mps: dispatch.max_speed_mps,
-                    created_at: now,
-                    updated_at: now,
-                    reason: outcome.reason.clone(),
-                },
-            );
-            state.runtime_logs.record(
-                &format!("Navigation goal dispatched: {}", outcome.task_id),
-                "ok",
-                "nav",
-                &format!("({:.2}, {:.2}, {:.2})", req.x, req.y, goal_z),
-                "navigation",
-            );
-            let nav_status = {
-                let tel = state.telemetry.read();
-                state.navigation_status_json_locked(&tel, now)
-            };
-            state.emit_event("navigation_status", nav_status);
-            let payload = json!({
-                "ok": true,
-                "accepted": true,
-                "task_id": outcome.task_id,
-                "request_id": outcome.request_id,
-                "command": {
-                    "accepted": true,
-                    "task_id": outcome.task_id,
-                    "request_id": outcome.request_id,
-                    "reason": outcome.reason,
-                },
-                "goal": {"x": req.x, "y": req.y, "z": goal_z, "yaw": req.yaw.unwrap_or(0.0)},
-                "reason": outcome.reason,
-            });
-            state.emit_event("goal", payload.clone());
-            json_response(StatusCode::OK, payload)
-        }
-        Ok(Ok(outcome)) => error_response(StatusCode::CONFLICT, "goal_rejected", outcome.reason),
-        Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "goal_failed", err),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "goal_error",
-            format!("goal dispatch failed: {err}"),
-        ),
+    let now = unix_now_s();
+    {
+        let mut tel = state.telemetry.write();
+        tel.nav.lifecycle_state = enums::NavigationLifecycle::PLANNING;
+        tel.nav.active_task_id = outcome.task_id.clone();
+        tel.nav.active_request_id = outcome.request_id.clone();
+        tel.nav.progress = 0.0;
+        tel.nav.failure_code.clear();
+        tel.nav.physical_settled = false;
+        tel.nav.goal = Some([req.x, req.y, goal_z, req.yaw.unwrap_or(0.0)]);
+        tel.nav.updated_at = Some(Instant::now());
     }
+    record_nav_task(
+        &state,
+        NavTaskRecord {
+            task_id: outcome.task_id.clone(),
+            request_id: outcome.request_id.clone(),
+            state: "PLANNING".to_owned(),
+            goal: [req.x, req.y, goal_z, req.yaw.unwrap_or(0.0)],
+            acceptance_radius_m: dispatch.acceptance_radius_m,
+            max_speed_mps: dispatch.max_speed_mps,
+            created_at: now,
+            updated_at: now,
+            reason: outcome.reason.clone(),
+        },
+    );
+    state.runtime_logs.record(
+        &format!("Navigation goal dispatched: {}", outcome.task_id),
+        "ok",
+        "nav",
+        &format!("({:.2}, {:.2}, {:.2})", req.x, req.y, goal_z),
+        "navigation",
+    );
+    let nav_status = {
+        let tel = state.telemetry.read();
+        state.navigation_status_json_locked(&tel, now)
+    };
+    state.emit_event("navigation_status", nav_status);
+    let payload = json!({
+        "ok": true,
+        "accepted": true,
+        "task_id": outcome.task_id,
+        "request_id": outcome.request_id,
+        "command": {
+            "accepted": true,
+            "task_id": outcome.task_id,
+            "request_id": outcome.request_id,
+            "reason": outcome.reason,
+        },
+        "goal": {"x": req.x, "y": req.y, "z": goal_z, "yaw": req.yaw.unwrap_or(0.0)},
+        "reason": outcome.reason,
+    });
+    state.emit_event("goal", payload.clone());
+    json_response(StatusCode::OK, payload)
 }
 
 pub async fn post_nav_cancel(
@@ -222,43 +792,33 @@ pub async fn post_nav_cancel(
     let task_id = req.task_id.unwrap_or_default();
     let reason = req.reason.unwrap_or_else(|| "operator cancel".to_owned());
     let backend = Arc::clone(&state.backend);
-    let tid_clone = task_id.clone();
-    let reason_clone = reason.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        backend.send_nav_simple(
-            enums::NavigationCommandKind::TASK_CANCEL,
-            &tid_clone,
-            &reason_clone,
-        )
-    })
-    .await;
-
-    match res {
-        Ok(Ok(outcome)) if outcome.accepted => {
-            {
-                let mut tel = state.telemetry.write();
-                tel.nav.lifecycle_state = enums::NavigationLifecycle::CANCELLED;
-                tel.nav.goal = None;
-                tel.nav.updated_at = Some(Instant::now());
-            }
-            let payload = json!({
-                "ok": true,
-                "accepted": outcome.accepted,
-                "request_id": outcome.request_id,
-                "task_id": outcome.task_id,
-                "reason": outcome.reason,
-            });
-            state.emit_event("navigation_cancelled", payload.clone());
-            json_response(StatusCode::OK, payload)
-        }
-        Ok(Ok(outcome)) => error_response(StatusCode::CONFLICT, "cancel_rejected", outcome.reason),
-        Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "cancel_failed", err),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "cancel_error",
-            format!("cancel dispatch failed: {err}"),
-        ),
+    let outcome = match dispatch_command_outcome(
+        "cancel_rejected",
+        "cancel_failed",
+        "cancel_error",
+        "cancel dispatch",
+        move || backend.send_nav_simple(enums::NavigationCommandKind::TASK_CANCEL, &task_id, &reason),
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    {
+        let mut tel = state.telemetry.write();
+        tel.nav.lifecycle_state = enums::NavigationLifecycle::CANCELLED;
+        tel.nav.goal = None;
+        tel.nav.updated_at = Some(Instant::now());
     }
+    let payload = json!({
+        "ok": true,
+        "accepted": outcome.accepted,
+        "request_id": outcome.request_id,
+        "task_id": outcome.task_id,
+        "reason": outcome.reason,
+    });
+    state.emit_event("navigation_cancelled", payload.clone());
+    json_response(StatusCode::OK, payload)
 }
 
 pub async fn post_nav_resume(
@@ -267,46 +827,39 @@ pub async fn post_nav_resume(
     OptionalJsonBody(req): OptionalJsonBody<CancelRequest>,
 ) -> Response {
     let caller = caller_client_id(req.client_id.as_deref(), &headers);
-    if let Err(resp) = state.check_control_lease(caller) {
+    if let Err(resp) = state.check_motion_gate(caller, "resume navigation") {
         return resp;
-    }
-    if state.is_estop_latched() {
-        return error_response(
-            StatusCode::CONFLICT,
-            "estop_latched",
-            "Cannot resume navigation while E-stop is latched",
-        );
     }
     let task_id = req.task_id.unwrap_or_default();
     let reason = req.reason.unwrap_or_else(|| "operator resume".to_owned());
     let backend = Arc::clone(&state.backend);
-    let res = tokio::task::spawn_blocking(move || {
-        backend.send_nav_simple(
-            enums::NavigationCommandKind::RESUME_AUTONOMY,
-            &task_id,
-            &reason,
-        )
-    })
-    .await;
-
-    match res {
-        Ok(Ok(outcome)) if outcome.accepted => json_response(
-            StatusCode::OK,
-            json!({
-                "ok": true,
-                "accepted": true,
-                "request_id": outcome.request_id,
-                "reason": outcome.reason,
-            }),
-        ),
-        Ok(Ok(outcome)) => error_response(StatusCode::CONFLICT, "resume_rejected", outcome.reason),
-        Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "resume_failed", err),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "resume_error",
-            format!("resume dispatch failed: {err}"),
-        ),
-    }
+    let outcome = match dispatch_command_outcome(
+        "resume_rejected",
+        "resume_failed",
+        "resume_error",
+        "resume dispatch",
+        move || {
+            backend.send_nav_simple(
+                enums::NavigationCommandKind::RESUME_AUTONOMY,
+                &task_id,
+                &reason,
+            )
+        },
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    json_response(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "accepted": true,
+            "request_id": outcome.request_id,
+            "reason": outcome.reason,
+        }),
+    )
 }
 
 pub async fn get_nav_status(State(state): State<Arc<GatewayState>>) -> Response {
@@ -388,15 +941,8 @@ pub async fn post_exploration_start(
     OptionalJsonBody(req): OptionalJsonBody<ExplorationRequest>,
 ) -> Response {
     let caller = caller_client_id(req.client_id.as_deref(), &headers);
-    if let Err(resp) = state.check_control_lease(caller) {
+    if let Err(resp) = state.check_motion_gate(caller, "start exploration") {
         return resp;
-    }
-    if state.is_estop_latched() {
-        return error_response(
-            StatusCode::CONFLICT,
-            "estop_latched",
-            "Cannot start exploration while E-stop is latched",
-        );
     }
     let mode = state.mode_controller.current_status();
     let (route, map_id) = {
@@ -419,59 +965,54 @@ pub async fn post_exploration_start(
     let run_id = format!("exp-run-{}", uuid::Uuid::new_v4().simple());
     let product_session_id = state.product_session_id.clone();
     let backend = Arc::clone(&state.backend);
-    let route_c = route.clone();
-    let map_c = map_id.clone();
-    let run_c = run_id.clone();
-    let sess_c = product_session_id.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        backend.send_explore_start(&run_c, &sess_c, &route_c, &map_c, &reason)
-    })
-    .await;
+    let (route_c, map_c, run_c, sess_c) = (
+        route.clone(),
+        map_id.clone(),
+        run_id.clone(),
+        product_session_id.clone(),
+    );
+    let outcome = match dispatch_command_outcome(
+        "exploration_rejected",
+        "exploration_failed",
+        "exploration_error",
+        "exploration start",
+        move || backend.send_explore_start(&run_c, &sess_c, &route_c, &map_c, &reason),
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
 
-    match res {
-        Ok(Ok(outcome)) if outcome.accepted => {
-            let effective_run_id = if outcome.task_id.is_empty() {
-                run_id
-            } else {
-                outcome.task_id
-            };
-            {
-                let mut tel = state.telemetry.write();
-                tel.exploration.active = true;
-                tel.exploration.run_id = effective_run_id.clone();
-                tel.exploration.product_session_id = product_session_id.clone();
-                tel.exploration.state = "running".to_owned();
-                tel.exploration.route = route.clone();
-                tel.exploration.map_id = map_id.clone();
-                tel.exploration.reason = outcome.reason.clone();
-                tel.exploration.updated_at = Some(Instant::now());
-            }
-            let payload = json!({
-                "ok": true,
-                "accepted": true,
-                "active": true,
-                "run_id": effective_run_id,
-                "product_session_id": product_session_id,
-                "state": "running",
-                "route": route,
-                "map_id": map_id,
-                "request_id": outcome.request_id,
-            });
-            state.emit_event("exploration", payload.clone());
-            json_response(StatusCode::OK, payload)
-        }
-        Ok(Ok(outcome)) => {
-            error_response(StatusCode::CONFLICT, "exploration_rejected", outcome.reason)
-        }
-        Ok(Err(err)) => {
-            error_response(StatusCode::SERVICE_UNAVAILABLE, "exploration_failed", err)
-        }
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "exploration_error",
-            format!("exploration start failed: {err}"),
-        ),
+    let effective_run_id = if outcome.task_id.is_empty() {
+        run_id
+    } else {
+        outcome.task_id
+    };
+    {
+        let mut tel = state.telemetry.write();
+        tel.exploration.active = true;
+        tel.exploration.run_id = effective_run_id.clone();
+        tel.exploration.product_session_id = product_session_id.clone();
+        tel.exploration.state = "running".to_owned();
+        tel.exploration.route = route.clone();
+        tel.exploration.map_id = map_id.clone();
+        tel.exploration.reason = outcome.reason.clone();
+        tel.exploration.updated_at = Some(Instant::now());
     }
+    let payload = json!({
+        "ok": true,
+        "accepted": true,
+        "active": true,
+        "run_id": effective_run_id,
+        "product_session_id": product_session_id,
+        "state": "running",
+        "route": route,
+        "map_id": map_id,
+        "request_id": outcome.request_id,
+    });
+    state.emit_event("exploration", payload.clone());
+    json_response(StatusCode::OK, payload)
 }
 
 async fn set_exploration_paused(
@@ -482,16 +1023,9 @@ async fn set_exploration_paused(
 ) -> Response {
     if !pause {
         let caller = caller_client_id(req.client_id.as_deref(), &headers);
-        if let Err(resp) = state.check_control_lease(caller) {
+        if let Err(resp) = state.check_motion_gate(caller, "resume exploration") {
             return resp;
         }
-    }
-    if !pause && state.is_estop_latched() {
-        return error_response(
-            StatusCode::CONFLICT,
-            "estop_latched",
-            "Cannot resume exploration while E-stop is latched",
-        );
     }
     let (action, kind, next_state, default_reason, rej_code, fail_code, err_code) = if pause {
         (
@@ -523,50 +1057,47 @@ async fn set_exploration_paused(
     };
     let reason = req.reason.unwrap_or_else(|| default_reason.to_owned());
     let backend = Arc::clone(&state.backend);
-    let run_c = run_id.clone();
-    let sess_c = product_session_id.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        backend.send_explore_command(kind, &run_c, &sess_c, "", "", &reason)
-    })
-    .await;
+    let (run_c, sess_c) = (run_id.clone(), product_session_id.clone());
+    let err_label = format!("exploration {action}");
+    let outcome = match dispatch_command_outcome(
+        rej_code,
+        fail_code,
+        err_code,
+        &err_label,
+        move || backend.send_explore_command(kind, &run_c, &sess_c, "", "", &reason),
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
 
-    match res {
-        Ok(Ok(outcome)) if outcome.accepted => {
-            let (route, map_id) = {
-                let mut tel = state.telemetry.write();
-                tel.exploration.active = true;
-                tel.exploration.run_id = run_id.clone();
-                tel.exploration.product_session_id = product_session_id.clone();
-                tel.exploration.state = next_state.to_owned();
-                tel.exploration.reason = outcome.reason.clone();
-                tel.exploration.updated_at = Some(Instant::now());
-                (tel.exploration.route.clone(), tel.exploration.map_id.clone())
-            };
-            let payload = json!({
-                "ok": true,
-                "accepted": true,
-                "active": true,
-                "exploring": true,
-                "paused": pause,
-                "run_id": run_id,
-                "product_session_id": product_session_id,
-                "state": next_state,
-                "route": route,
-                "map_id": map_id,
-                "request_id": outcome.request_id,
-                "reason": outcome.reason,
-            });
-            state.emit_event("exploration", payload.clone());
-            json_response(StatusCode::OK, payload)
-        }
-        Ok(Ok(outcome)) => error_response(StatusCode::CONFLICT, rej_code, outcome.reason),
-        Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, fail_code, err),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            err_code,
-            format!("exploration {action} failed: {err}"),
-        ),
-    }
+    let (route, map_id) = {
+        let mut tel = state.telemetry.write();
+        tel.exploration.active = true;
+        tel.exploration.run_id = run_id.clone();
+        tel.exploration.product_session_id = product_session_id.clone();
+        tel.exploration.state = next_state.to_owned();
+        tel.exploration.reason = outcome.reason.clone();
+        tel.exploration.updated_at = Some(Instant::now());
+        (tel.exploration.route.clone(), tel.exploration.map_id.clone())
+    };
+    let payload = json!({
+        "ok": true,
+        "accepted": true,
+        "active": true,
+        "exploring": true,
+        "paused": pause,
+        "run_id": run_id,
+        "product_session_id": product_session_id,
+        "state": next_state,
+        "route": route,
+        "map_id": map_id,
+        "request_id": outcome.request_id,
+        "reason": outcome.reason,
+    });
+    state.emit_event("exploration", payload.clone());
+    json_response(StatusCode::OK, payload)
 }
 
 pub async fn post_exploration_pause(
@@ -611,45 +1142,38 @@ pub async fn post_exploration_stop(
         );
     };
     let backend = Arc::clone(&state.backend);
-    let run_c = run_id.clone();
-    let sess_c = product_session_id.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        backend.send_explore_stop(&run_c, &sess_c, &reason)
-    })
-    .await;
-
-    match res {
-        Ok(Ok(outcome)) if outcome.accepted => {
-            {
-                let mut tel = state.telemetry.write();
-                tel.exploration.active = false;
-                tel.exploration.state = "cancelled".to_owned();
-                tel.exploration.reason = outcome.reason.clone();
-                tel.exploration.updated_at = Some(Instant::now());
-            }
-            let payload = json!({
-                "ok": true,
-                "accepted": true,
-                "active": false,
-                "run_id": run_id,
-                "product_session_id": product_session_id,
-                "state": "cancelled",
-                "request_id": outcome.request_id,
-                "reason": outcome.reason,
-            });
-            state.emit_event("exploration", payload.clone());
-            json_response(StatusCode::OK, payload)
-        }
-        Ok(Ok(outcome)) => {
-            error_response(StatusCode::CONFLICT, "exploration_stop_rejected", outcome.reason)
-        }
-        Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "exploration_stop_failed", err),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "exploration_stop_error",
-            format!("exploration stop failed: {err}"),
-        ),
+    let (run_c, sess_c) = (run_id.clone(), product_session_id.clone());
+    let outcome = match dispatch_command_outcome(
+        "exploration_stop_rejected",
+        "exploration_stop_failed",
+        "exploration_stop_error",
+        "exploration stop",
+        move || backend.send_explore_stop(&run_c, &sess_c, &reason),
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    {
+        let mut tel = state.telemetry.write();
+        tel.exploration.active = false;
+        tel.exploration.state = "cancelled".to_owned();
+        tel.exploration.reason = outcome.reason.clone();
+        tel.exploration.updated_at = Some(Instant::now());
     }
+    let payload = json!({
+        "ok": true,
+        "accepted": true,
+        "active": false,
+        "run_id": run_id,
+        "product_session_id": product_session_id,
+        "state": "cancelled",
+        "request_id": outcome.request_id,
+        "reason": outcome.reason,
+    });
+    state.emit_event("exploration", payload.clone());
+    json_response(StatusCode::OK, payload)
 }
 
 // Project GET /api/v1/explore/status with parity to Python `explore_status_payload`,
@@ -778,56 +1302,32 @@ pub async fn get_exploration_status(State(state): State<Arc<GatewayState>>) -> R
     let estop_latched = state.is_estop_latched();
     let tel = state.telemetry.read();
 
-    let snap_frontier_clusters = live_snap
-        .as_ref()
-        .and_then(|s| {
-            s.get("frontier_count")
+    let snap_u64 = |k1: &str, ptr: &str| {
+        live_snap.as_ref().and_then(|s| {
+            s.get(k1)
                 .and_then(Value::as_u64)
-                .or_else(|| s.pointer("/planner/frontier_clusters").and_then(Value::as_u64))
-        });
-    let snap_frontier_cells = live_snap
-        .as_ref()
-        .and_then(|s| {
-            s.get("frontier_cells")
-                .and_then(Value::as_u64)
-                .or_else(|| s.pointer("/planner/frontier_cells").and_then(Value::as_u64))
-        });
-    let snap_active = live_snap
-        .as_ref()
-        .map(crate::zenoh_bridge::explore_snapshot_active);
+                .or_else(|| s.pointer(ptr).and_then(Value::as_u64))
+        })
+    };
+    let frontier_count = snap_u64("frontier_count", "/planner/frontier_clusters")
+        .or(tel.exploration.frontier_count)
+        .unwrap_or(0);
+    let frontier_cells = snap_u64("frontier_cells", "/planner/frontier_cells")
+        .or(tel.exploration.frontier_cells)
+        .unwrap_or(0);
+
+    let mut payload = build_explore_status_payload(live_snap.as_ref(), &tel.exploration, &mode);
+    let active = tel.exploration.active
+        || payload.get("active").and_then(Value::as_bool).unwrap_or(false);
     let snap_ready = live_snap
         .as_ref()
         .and_then(|s| s.get("ready").and_then(Value::as_bool));
-    let snap_reason = live_snap
-        .as_ref()
-        .and_then(|s| s.get("reason").and_then(Value::as_str))
+    let snap_reason = payload
+        .get("reason")
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let snap_state = live_snap
-        .as_ref()
-        .and_then(|s| s.get("state").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
-    let active = tel.exploration.active || snap_active.unwrap_or(false);
-    let state_str = if tel.exploration.active || tel.exploration.state != "idle" {
-        tel.exploration.state.clone()
-    } else {
-        snap_state.unwrap_or_else(|| tel.exploration.state.clone())
-    };
-    let reason = if !tel.exploration.reason.is_empty() {
-        tel.exploration.reason.clone()
-    } else {
-        snap_reason.clone().unwrap_or_default()
-    };
-    let frontier_count = snap_frontier_clusters
-        .or(tel.exploration.frontier_count)
-        .unwrap_or(0);
-    let frontier_cells = snap_frontier_cells
-        .or(tel.exploration.frontier_cells)
-        .unwrap_or(0);
 
     let mut blockers = tel.exploration.blockers.clone();
     if estop_latched && !blockers.iter().any(|b| b == "estop_latched") {
@@ -835,7 +1335,7 @@ pub async fn get_exploration_status(State(state): State<Arc<GatewayState>>) -> R
     }
     if snap_ready == Some(false) {
         let b = snap_reason
-            .filter(|r| !r.is_empty())
+            .clone()
             .unwrap_or_else(|| "exploration_not_ready".to_owned());
         if !blockers.iter().any(|x| x == &b) {
             blockers.push(b);
@@ -846,7 +1346,6 @@ pub async fn get_exploration_status(State(state): State<Arc<GatewayState>>) -> R
         .can_start
         .unwrap_or(!active && blockers.is_empty());
 
-    let mut payload = build_explore_status_payload(live_snap.as_ref(), &tel.exploration, &mode);
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("frontier_count".to_owned(), json!(frontier_count));
         obj.insert("frontier_cells".to_owned(), json!(frontier_cells));
@@ -856,11 +1355,15 @@ pub async fn get_exploration_status(State(state): State<Arc<GatewayState>>) -> R
             obj.insert("exploring".to_owned(), json!(true));
             obj.insert("active".to_owned(), json!(true));
         }
-        if !state_str.is_empty() && obj.get("state").and_then(Value::as_str).unwrap_or("") == "idle" {
-            obj.insert("state".to_owned(), json!(state_str));
+        if (tel.exploration.active || tel.exploration.state != "idle")
+            && obj.get("state").and_then(Value::as_str).unwrap_or("") == "idle"
+        {
+            obj.insert("state".to_owned(), json!(tel.exploration.state));
         }
-        if !reason.is_empty() && obj.get("reason").and_then(Value::as_str).unwrap_or("").is_empty() {
-            obj.insert("reason".to_owned(), json!(reason));
+        if !tel.exploration.reason.is_empty()
+            && obj.get("reason").and_then(Value::as_str).unwrap_or("").is_empty()
+        {
+            obj.insert("reason".to_owned(), json!(tel.exploration.reason));
         }
         if let Some(tare) = obj.get_mut("tare").and_then(Value::as_object_mut) {
             tare.insert("frontier_count".to_owned(), json!(frontier_count));
@@ -973,18 +1476,15 @@ pub async fn get_nav_dds_snapshot(State(state): State<Arc<GatewayState>>) -> Res
     }
 
     let tel = state.telemetry.read();
-    let global_pts: Vec<Value> = tel
-        .nav
-        .global_path
-        .iter()
-        .map(|p| json!({"x": p[0], "y": p[1], "z": p[2], "frame_id": "map"}))
-        .collect();
-    let local_pts: Vec<Value> = tel
-        .nav
-        .local_path
-        .iter()
-        .map(|p| json!({"x": p[0], "y": p[1], "z": p[2], "frame_id": "map"}))
-        .collect();
+    let map_pts = |pts: &[[f64; 3]]| -> Value {
+        let points: Vec<Value> = pts
+            .iter()
+            .map(|p| json!({"x": p[0], "y": p[1], "z": p[2], "frame_id": "map"}))
+            .collect();
+        json!({"count": points.len(), "points": points, "frame_id": "map"})
+    };
+    let global_path = map_pts(&tel.nav.global_path);
+    let local_path = map_pts(&tel.nav.local_path);
     let freshness = Duration::from_secs(DEFAULT_FRESHNESS_SECS);
     let nav_fresh = tel
         .nav
@@ -1033,8 +1533,8 @@ pub async fn get_nav_dds_snapshot(State(state): State<Arc<GatewayState>>) -> Res
         StatusCode::OK,
         json!({
             "schema_version": "lingtu.navigation.dds_snapshot.v1",
-            "global_path": {"count": global_pts.len(), "points": global_pts, "frame_id": "map"},
-            "local_path": {"count": local_pts.len(), "points": local_pts, "frame_id": "map"},
+            "global_path": global_path,
+            "local_path": local_path,
             "cmd_vel": cmd_vel,
             "nav_endpoint": nav_endpoint,
             "traversability_endpoint": trav_endpoint,
@@ -1110,15 +1610,9 @@ pub async fn post_nav_plan(
     let backend = Arc::clone(&state.backend);
     let radius = req.acceptance_radius_m.unwrap_or(0.5);
     let timeout_s = req.timeout_s.unwrap_or(3.0).clamp(0.2, 15.0);
-    let z = match resolve_goal_z(&state, req.z) {
+    let z = match resolve_goal_z_async(&state, req.x, req.y, req.z).await {
         Ok(v) => v,
-        Err(code) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                code,
-                "Map localization transform is not ready for 2D plan preview",
-            );
-        }
+        Err(err) => return err.into_response(),
     };
     let (x, y, z) = (req.x, req.y, z);
     let res = tokio::task::spawn_blocking(move || {
@@ -1140,6 +1634,31 @@ pub async fn post_nav_plan(
     }
 }
 
+fn goal_candidate_response(
+    ok: bool,
+    status: &str,
+    target: Value,
+    preview: Value,
+    reasons: Vec<String>,
+    error: Option<String>,
+    ts: f64,
+) -> Response {
+    json_response(
+        StatusCode::OK,
+        json!({
+            "schema_version": 1,
+            "ok": ok,
+            "status": status,
+            "motion_published": false,
+            "target": target,
+            "preview": preview,
+            "reasons": reasons,
+            "error": error,
+            "ts": ts,
+        }),
+    )
+}
+
 pub async fn post_nav_goal_candidate(
     State(state): State<Arc<GatewayState>>,
     JsonBody(req): JsonBody<GoalCandidateRequest>,
@@ -1150,39 +1669,20 @@ pub async fn post_nav_goal_candidate(
         || req.z.is_some_and(|v| !v.is_finite())
         || req.yaw.is_some_and(|y| !y.is_finite())
     {
-        return json_response(
-            StatusCode::OK,
-            json!({
-                "schema_version": 1,
-                "ok": false,
-                "status": "invalid",
-                "motion_published": false,
-                "target": Value::Null,
-                "preview": Value::Null,
-                "reasons": ["goal candidate coordinates must be finite"],
-                "error": "goal candidate coordinates must be finite",
-                "ts": ts,
-            }),
+        let msg = "goal candidate coordinates must be finite".to_owned();
+        return goal_candidate_response(
+            false,
+            "invalid",
+            Value::Null,
+            Value::Null,
+            vec![msg.clone()],
+            Some(msg),
+            ts,
         );
     }
-    let goal_z = match resolve_goal_z(&state, req.z) {
+    let goal_z = match resolve_goal_z_async(&state, req.x, req.y, req.z).await {
         Ok(v) => v,
-        Err(code) => {
-            return json_response(
-                StatusCode::OK,
-                json!({
-                    "schema_version": 1,
-                    "ok": false,
-                    "status": "blocked",
-                    "motion_published": false,
-                    "target": Value::Null,
-                    "preview": Value::Null,
-                    "reasons": [code],
-                    "error": code,
-                    "ts": ts,
-                }),
-            );
-        }
+        Err(err) => return err.into_response(),
     };
 
     let target = json!({
@@ -1196,20 +1696,7 @@ pub async fn post_nav_goal_candidate(
     });
 
     if !req.preview {
-        return json_response(
-            StatusCode::OK,
-            json!({
-                "schema_version": 1,
-                "ok": true,
-                "status": "constructed",
-                "motion_published": false,
-                "target": target,
-                "preview": Value::Null,
-                "reasons": [],
-                "error": Value::Null,
-                "ts": ts,
-            }),
-        );
+        return goal_candidate_response(true, "constructed", target, Value::Null, Vec::new(), None, ts);
     }
 
     let backend = Arc::clone(&state.backend);
@@ -1225,39 +1712,28 @@ pub async fn post_nav_goal_candidate(
                 "preview_infeasible"
             };
             let reasons = if plan.reason.is_empty() {
-                Vec::<String>::new()
+                Vec::new()
             } else {
                 vec![plan.reason.clone()]
             };
-            let preview = plan_preview_json(&plan, [x, y, z], ts);
-            json_response(
-                StatusCode::OK,
-                json!({
-                    "schema_version": 1,
-                    "ok": true,
-                    "status": status,
-                    "motion_published": false,
-                    "target": target,
-                    "preview": preview,
-                    "reasons": reasons,
-                    "error": Value::Null,
-                    "ts": ts,
-                }),
+            goal_candidate_response(
+                true,
+                status,
+                target,
+                plan_preview_json(&plan, [x, y, z], ts),
+                reasons,
+                None,
+                ts,
             )
         }
-        Ok(Err(err)) => json_response(
-            StatusCode::OK,
-            json!({
-                "schema_version": 1,
-                "ok": false,
-                "status": "preview_unavailable",
-                "motion_published": false,
-                "target": target,
-                "preview": Value::Null,
-                "reasons": [err.clone()],
-                "error": err,
-                "ts": ts,
-            }),
+        Ok(Err(err)) => goal_candidate_response(
+            false,
+            "preview_unavailable",
+            target,
+            Value::Null,
+            vec![err.clone()],
+            Some(err),
+            ts,
         ),
         Err(err) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1316,51 +1792,45 @@ fn task_status_object(
     })
 }
 
-pub async fn get_nav_task(
-    State(state): State<Arc<GatewayState>>,
-    AxumPath(task_id): AxumPath<String>,
-) -> Response {
-    if !is_safe_id(&task_id) {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_task_id",
-            "Invalid navigation task_id",
-        );
-    }
-    if let Some(record) = state
-        .nav_tasks
-        .read()
-        .iter()
-        .find(|t| t.task_id == task_id)
-        .cloned()
-    {
-        let status = task_status_object(
-            &record.task_id,
-            &record.request_id,
-            &record.state,
-            &record.reason,
-        );
-        return json_response(
-            StatusCode::OK,
-            json!({
-                "ok": true,
-                "found": true,
-                "task_id": record.task_id,
-                "request_id": record.request_id,
-                "state": record.state,
-                "status": status,
-                "goal": {"x": record.goal[0], "y": record.goal[1], "z": record.goal[2], "yaw": record.goal[3]},
-                "acceptance_radius_m": record.acceptance_radius_m,
-                "max_speed_mps": record.max_speed_mps,
-                "created_at": record.created_at,
-                "updated_at": record.updated_at,
-                "reason": record.reason,
-                "task": record,
-            }),
-        );
+fn nav_task_lookup_response(state: &GatewayState, by_request: bool, key: &str) -> Response {
+    let record = {
+        let tasks = state.nav_tasks.read();
+        if by_request {
+            tasks.iter().rev().find(|t| t.request_id == key).cloned()
+        } else {
+            tasks.iter().find(|t| t.task_id == key).cloned()
+        }
+    };
+    if let Some(rec) = record {
+        let status = task_status_object(&rec.task_id, &rec.request_id, &rec.state, &rec.reason);
+        let mut obj = json!({
+            "ok": true,
+            "found": true,
+            "task_id": rec.task_id,
+            "request_id": rec.request_id,
+            "state": rec.state,
+            "status": status,
+            "task": rec,
+        });
+        if !by_request {
+            if let Some(m) = obj.as_object_mut() {
+                m.insert("goal".to_owned(), json!({"x": rec.goal[0], "y": rec.goal[1], "z": rec.goal[2], "yaw": rec.goal[3]}));
+                m.insert("acceptance_radius_m".to_owned(), json!(rec.acceptance_radius_m));
+                m.insert("max_speed_mps".to_owned(), json!(rec.max_speed_mps));
+                m.insert("created_at".to_owned(), json!(rec.created_at));
+                m.insert("updated_at".to_owned(), json!(rec.updated_at));
+                m.insert("reason".to_owned(), json!(rec.reason));
+            }
+        }
+        return json_response(StatusCode::OK, obj);
     }
     let tel = state.telemetry.read();
-    if !tel.nav.active_task_id.is_empty() && tel.nav.active_task_id == task_id {
+    let active_match = if by_request {
+        !tel.nav.active_request_id.is_empty() && tel.nav.active_request_id == key
+    } else {
+        !tel.nav.active_task_id.is_empty() && tel.nav.active_task_id == key
+    };
+    if active_match {
         let state_name = GatewayState::nav_lifecycle_name(tel.nav.lifecycle_state);
         let status = task_status_object(
             &tel.nav.active_task_id,
@@ -1368,30 +1838,35 @@ pub async fn get_nav_task(
             state_name,
             &tel.nav.hold_reason,
         );
-        return json_response(
-            StatusCode::OK,
-            json!({
-                "ok": true,
-                "found": true,
-                "task_id": tel.nav.active_task_id,
-                "request_id": tel.nav.active_request_id,
-                "state": state_name,
-                "status": status,
-                "progress": tel.nav.progress,
-                "goal": tel.nav.goal.map(|g| json!({"x": g[0], "y": g[1], "z": g[2], "yaw": g[3]})),
-                "reason": tel.nav.hold_reason,
-            }),
-        );
-    }
-    json_response(
-        StatusCode::OK,
-        json!({
+        let mut obj = json!({
             "ok": true,
-            "found": false,
-            "task_id": task_id,
-            "status": Value::Null,
-        }),
-    )
+            "found": true,
+            "task_id": tel.nav.active_task_id,
+            "request_id": tel.nav.active_request_id,
+            "state": state_name,
+            "status": status,
+        });
+        if !by_request {
+            if let Some(m) = obj.as_object_mut() {
+                m.insert("progress".to_owned(), json!(tel.nav.progress));
+                m.insert("goal".to_owned(), json!(tel.nav.goal.map(|g| json!({"x": g[0], "y": g[1], "z": g[2], "yaw": g[3]}))));
+                m.insert("reason".to_owned(), json!(tel.nav.hold_reason));
+            }
+        }
+        return json_response(StatusCode::OK, obj);
+    }
+    let id_field = if by_request { "request_id" } else { "task_id" };
+    json_response(StatusCode::OK, json!({"ok": true, "found": false, id_field: key, "status": Value::Null}))
+}
+
+pub async fn get_nav_task(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(task_id): AxumPath<String>,
+) -> Response {
+    if !is_safe_id(&task_id) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_task_id", "Invalid navigation task_id");
+    }
+    nav_task_lookup_response(&state, false, &task_id)
 }
 
 pub async fn get_nav_goal_status(
@@ -1400,69 +1875,9 @@ pub async fn get_nav_goal_status(
 ) -> Response {
     let clean = request_id.trim();
     if clean.is_empty() || clean.len() > 128 {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_id",
-            "Invalid navigation request_id",
-        );
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request_id", "Invalid navigation request_id");
     }
-    if let Some(record) = state
-        .nav_tasks
-        .read()
-        .iter()
-        .rev()
-        .find(|t| t.request_id == clean)
-        .cloned()
-    {
-        let status = task_status_object(
-            &record.task_id,
-            &record.request_id,
-            &record.state,
-            &record.reason,
-        );
-        return json_response(
-            StatusCode::OK,
-            json!({
-                "ok": true,
-                "found": true,
-                "request_id": record.request_id,
-                "task_id": record.task_id,
-                "state": record.state,
-                "status": status,
-                "task": record,
-            }),
-        );
-    }
-    let tel = state.telemetry.read();
-    if !tel.nav.active_request_id.is_empty() && tel.nav.active_request_id == clean {
-        let state_name = GatewayState::nav_lifecycle_name(tel.nav.lifecycle_state);
-        let status = task_status_object(
-            &tel.nav.active_task_id,
-            &tel.nav.active_request_id,
-            state_name,
-            &tel.nav.hold_reason,
-        );
-        return json_response(
-            StatusCode::OK,
-            json!({
-                "ok": true,
-                "found": true,
-                "request_id": tel.nav.active_request_id,
-                "task_id": tel.nav.active_task_id,
-                "state": state_name,
-                "status": status,
-            }),
-        );
-    }
-    json_response(
-        StatusCode::OK,
-        json!({
-            "ok": true,
-            "found": false,
-            "request_id": clean,
-            "status": Value::Null,
-        }),
-    )
+    nav_task_lookup_response(&state, true, clean)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1505,39 +1920,118 @@ pub async fn post_nav_task_speed_limit(
     let backend = Arc::clone(&state.backend);
     let speed = req.max_speed_mps;
     let task_id_owned = task_id.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        backend.set_task_speed_limit(&task_id_owned, speed, &reason)
-    })
-    .await;
-    match res {
-        Ok(Ok(outcome)) if outcome.accepted => {
-            {
-                let mut tasks = state.nav_tasks.write();
-                if let Some(t) = tasks.iter_mut().find(|t| t.task_id == task_id) {
-                    t.max_speed_mps = speed;
-                    t.updated_at = unix_now_s();
-                }
-            }
-            json_response(
-                StatusCode::OK,
-                json!({
-                    "ok": true,
-                    "accepted": true,
-                    "task_id": task_id,
-                    "max_speed_mps": speed,
-                    "request_id": outcome.request_id,
-                    "reason": outcome.reason,
-                }),
-            )
+    let outcome = match dispatch_command_outcome(
+        "speed_limit_rejected",
+        "speed_limit_failed",
+        "speed_limit_error",
+        "task speed limit",
+        move || backend.set_task_speed_limit(&task_id_owned, speed, &reason),
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    {
+        let mut tasks = state.nav_tasks.write();
+        if let Some(t) = tasks.iter_mut().find(|t| t.task_id == task_id) {
+            t.max_speed_mps = speed;
+            t.updated_at = unix_now_s();
         }
-        Ok(Ok(outcome)) => error_response(StatusCode::CONFLICT, "speed_limit_rejected", outcome.reason),
-        Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "speed_limit_failed", err),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "speed_limit_error",
-            format!("task speed limit failed: {err}"),
-        ),
     }
+    json_response(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "accepted": true,
+            "task_id": task_id,
+            "max_speed_mps": speed,
+            "request_id": outcome.request_id,
+            "reason": outcome.reason,
+        }),
+    )
+}
+
+async fn handle_nav_task_control(
+    state: Arc<GatewayState>,
+    headers: Option<&HeaderMap>,
+    task_id: String,
+    req: TaskControlRequest,
+    kind: i32,
+) -> Response {
+    if !is_safe_id(&task_id) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_task_id", "Invalid navigation task_id");
+    }
+    let (
+        default_reason,
+        next_state,
+        next_lifecycle,
+        status_label,
+        event_name,
+        ok_status,
+        rej,
+        fail,
+        err_code,
+        err_label,
+    ) = match kind {
+        enums::NavigationCommandKind::TASK_CANCEL => (
+            "operator task cancel", "CANCELLED", enums::NavigationLifecycle::CANCELLED,
+            "cancel_requested", "navigation_cancelled", StatusCode::OK,
+            "cancel_rejected", "cancel_failed", "cancel_error", "task cancel",
+        ),
+        enums::NavigationCommandKind::PAUSE_TASK => (
+            "operator task pause", "PAUSED", enums::NavigationLifecycle::PAUSED,
+            "pause_requested", "navigation_paused", StatusCode::ACCEPTED,
+            "pause_rejected", "pause_failed", "pause_error", "task pause",
+        ),
+        _ => (
+            "operator task resume", "EXECUTING", enums::NavigationLifecycle::EXECUTING,
+            "resume_requested", "navigation_resumed", StatusCode::ACCEPTED,
+            "resume_rejected", "resume_failed", "resume_error", "task resume",
+        ),
+    };
+    if kind == enums::NavigationCommandKind::RESUME_TASK {
+        let caller = headers.and_then(|h| caller_client_id(req.client_id.as_deref(), h));
+        if let Err(resp) = state.check_motion_gate(caller, "resume navigation task") {
+            return resp;
+        }
+    }
+    let reason = req.reason.unwrap_or_else(|| default_reason.to_owned());
+    let backend = Arc::clone(&state.backend);
+    let (tid_c, reason_c) = (task_id.clone(), reason.clone());
+    let outcome = match dispatch_command_outcome(rej, fail, err_code, err_label, move || {
+        backend.send_nav_simple(kind, &tid_c, &reason_c)
+    })
+    .await
+    {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+
+    update_nav_task_state(&state, &task_id, next_state, &reason);
+    {
+        let mut tel = state.telemetry.write();
+        if tel.nav.active_task_id == task_id {
+            tel.nav.lifecycle_state = next_lifecycle;
+            if kind == enums::NavigationCommandKind::TASK_CANCEL {
+                tel.nav.goal = None;
+            } else if kind == enums::NavigationCommandKind::RESUME_TASK {
+                tel.nav.physical_settled = false;
+            }
+            tel.nav.updated_at = Some(Instant::now());
+        }
+    }
+    let payload = json!({
+        "ok": true,
+        "accepted": outcome.accepted,
+        "status": status_label,
+        "task_id": task_id,
+        "request_id": outcome.request_id,
+        "state": next_state,
+        "reason": outcome.reason,
+    });
+    state.emit_event(event_name, payload.clone());
+    json_response(ok_status, payload)
 }
 
 pub async fn post_nav_task_cancel(
@@ -1545,53 +2039,7 @@ pub async fn post_nav_task_cancel(
     AxumPath(task_id): AxumPath<String>,
     OptionalJsonBody(req): OptionalJsonBody<TaskControlRequest>,
 ) -> Response {
-    if !is_safe_id(&task_id) {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_task_id",
-            "Invalid navigation task_id",
-        );
-    }
-    let reason = req.reason.unwrap_or_else(|| "operator task cancel".to_owned());
-    let backend = Arc::clone(&state.backend);
-    let tid_c = task_id.clone();
-    let reason_c = reason.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        backend.send_nav_simple(enums::NavigationCommandKind::TASK_CANCEL, &tid_c, &reason_c)
-    })
-    .await;
-
-    match res {
-        Ok(Ok(outcome)) if outcome.accepted => {
-            update_nav_task_state(&state, &task_id, "CANCELLED", &reason);
-            {
-                let mut tel = state.telemetry.write();
-                if tel.nav.active_task_id == task_id {
-                    tel.nav.lifecycle_state = enums::NavigationLifecycle::CANCELLED;
-                    tel.nav.goal = None;
-                    tel.nav.updated_at = Some(Instant::now());
-                }
-            }
-            let payload = json!({
-                "ok": true,
-                "accepted": outcome.accepted,
-                "status": "cancel_requested",
-                "task_id": task_id,
-                "request_id": outcome.request_id,
-                "state": "CANCELLED",
-                "reason": outcome.reason,
-            });
-            state.emit_event("navigation_cancelled", payload.clone());
-            json_response(StatusCode::OK, payload)
-        }
-        Ok(Ok(outcome)) => error_response(StatusCode::CONFLICT, "cancel_rejected", outcome.reason),
-        Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "cancel_failed", err),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "cancel_error",
-            format!("task cancel failed: {err}"),
-        ),
-    }
+    handle_nav_task_control(state, None, task_id, req, enums::NavigationCommandKind::TASK_CANCEL).await
 }
 
 pub async fn post_nav_task_pause(
@@ -1599,52 +2047,7 @@ pub async fn post_nav_task_pause(
     AxumPath(task_id): AxumPath<String>,
     OptionalJsonBody(req): OptionalJsonBody<TaskControlRequest>,
 ) -> Response {
-    if !is_safe_id(&task_id) {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_task_id",
-            "Invalid navigation task_id",
-        );
-    }
-    let reason = req.reason.unwrap_or_else(|| "operator task pause".to_owned());
-    let backend = Arc::clone(&state.backend);
-    let tid_c = task_id.clone();
-    let reason_c = reason.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        backend.send_nav_simple(enums::NavigationCommandKind::PAUSE_TASK, &tid_c, &reason_c)
-    })
-    .await;
-
-    match res {
-        Ok(Ok(outcome)) if outcome.accepted => {
-            update_nav_task_state(&state, &task_id, "PAUSED", &reason);
-            {
-                let mut tel = state.telemetry.write();
-                if tel.nav.active_task_id == task_id {
-                    tel.nav.lifecycle_state = enums::NavigationLifecycle::PAUSED;
-                    tel.nav.updated_at = Some(Instant::now());
-                }
-            }
-            let payload = json!({
-                "ok": true,
-                "accepted": true,
-                "status": "pause_requested",
-                "task_id": task_id,
-                "request_id": outcome.request_id,
-                "state": "PAUSED",
-                "reason": outcome.reason,
-            });
-            state.emit_event("navigation_paused", payload.clone());
-            json_response(StatusCode::ACCEPTED, payload)
-        }
-        Ok(Ok(outcome)) => error_response(StatusCode::CONFLICT, "pause_rejected", outcome.reason),
-        Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "pause_failed", err),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "pause_error",
-            format!("task pause failed: {err}"),
-        ),
-    }
+    handle_nav_task_control(state, None, task_id, req, enums::NavigationCommandKind::PAUSE_TASK).await
 }
 
 pub async fn post_nav_task_resume(
@@ -1653,63 +2056,7 @@ pub async fn post_nav_task_resume(
     AxumPath(task_id): AxumPath<String>,
     OptionalJsonBody(req): OptionalJsonBody<TaskControlRequest>,
 ) -> Response {
-    if !is_safe_id(&task_id) {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_task_id",
-            "Invalid navigation task_id",
-        );
-    }
-    if let Err(resp) = state.check_control_lease(caller_client_id(req.client_id.as_deref(), &headers)) {
-        return resp;
-    }
-    if state.is_estop_latched() {
-        return error_response(
-            StatusCode::CONFLICT,
-            "estop_latched",
-            "Cannot resume navigation task while E-stop is latched",
-        );
-    }
-    let reason = req.reason.unwrap_or_else(|| "operator task resume".to_owned());
-    let backend = Arc::clone(&state.backend);
-    let tid_c = task_id.clone();
-    let reason_c = reason.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        backend.send_nav_simple(enums::NavigationCommandKind::RESUME_TASK, &tid_c, &reason_c)
-    })
-    .await;
-
-    match res {
-        Ok(Ok(outcome)) if outcome.accepted => {
-            update_nav_task_state(&state, &task_id, "EXECUTING", &reason);
-            {
-                let mut tel = state.telemetry.write();
-                if tel.nav.active_task_id == task_id {
-                    tel.nav.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
-                    tel.nav.physical_settled = false;
-                    tel.nav.updated_at = Some(Instant::now());
-                }
-            }
-            let payload = json!({
-                "ok": true,
-                "accepted": true,
-                "status": "resume_requested",
-                "task_id": task_id,
-                "request_id": outcome.request_id,
-                "state": "EXECUTING",
-                "reason": outcome.reason,
-            });
-            state.emit_event("navigation_resumed", payload.clone());
-            json_response(StatusCode::ACCEPTED, payload)
-        }
-        Ok(Ok(outcome)) => error_response(StatusCode::CONFLICT, "resume_rejected", outcome.reason),
-        Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "resume_failed", err),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "resume_error",
-            format!("task resume failed: {err}"),
-        ),
-    }
+    handle_nav_task_control(state, Some(&headers), task_id, req, enums::NavigationCommandKind::RESUME_TASK).await
 }
 
 pub async fn post_explore_directed(
@@ -1717,7 +2064,8 @@ pub async fn post_explore_directed(
     headers: HeaderMap,
     JsonBody(req): JsonBody<DirectedExploreRequest>,
 ) -> Response {
-    if let Err(resp) = state.check_control_lease(caller_client_id(req.client_id.as_deref(), &headers)) {
+    let caller = caller_client_id(req.client_id.as_deref(), &headers);
+    if let Err(resp) = state.check_control_lease(caller) {
         return resp;
     }
     if !req.x.is_finite()
@@ -1731,12 +2079,8 @@ pub async fn post_explore_directed(
             "Directed exploration coordinates and ttl_s must be finite",
         );
     }
-    if state.is_estop_latched() {
-        return error_response(
-            StatusCode::CONFLICT,
-            "estop_latched",
-            "Cannot dispatch directed exploration while E-stop is latched",
-        );
+    if let Err(resp) = state.check_estop_clear("dispatch directed exploration") {
+        return resp;
     }
     let Some((run_id, product_session_id)) = state.active_explore_identity() else {
         return error_response(
@@ -1751,34 +2095,35 @@ pub async fn post_explore_directed(
         .unwrap_or_else(|| "operator directed exploration".to_owned());
     let backend = Arc::clone(&state.backend);
     let (x, y) = (req.x, req.y);
-    let res = tokio::task::spawn_blocking(move || {
-        backend.send_directed_exploration(&run_id, &product_session_id, Some((x, y, ttl_s)), &reason)
-    })
-    .await;
-
-    match res {
-        Ok(Ok(outcome)) if outcome.accepted => {
-            let payload = json!({
-                "ok": true,
-                "accepted": true,
-                "request_id": outcome.request_id,
-                "target": {"x": req.x, "y": req.y, "z": req.z, "ttl_s": ttl_s},
-                "reason": outcome.reason,
-                "ts": unix_now_s(),
-            });
-            state.emit_event("exploration_directed", payload.clone());
-            json_response(StatusCode::OK, payload)
-        }
-        Ok(Ok(outcome)) => {
-            error_response(StatusCode::CONFLICT, "directed_rejected", outcome.reason)
-        }
-        Ok(Err(err)) => error_response(StatusCode::SERVICE_UNAVAILABLE, "directed_failed", err),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "directed_error",
-            format!("directed exploration failed: {err}"),
-        ),
-    }
+    let outcome = match dispatch_command_outcome(
+        "directed_rejected",
+        "directed_failed",
+        "directed_error",
+        "directed exploration",
+        move || {
+            backend.send_directed_exploration(
+                &run_id,
+                &product_session_id,
+                Some((x, y, ttl_s)),
+                &reason,
+            )
+        },
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let payload = json!({
+        "ok": true,
+        "accepted": true,
+        "request_id": outcome.request_id,
+        "target": {"x": req.x, "y": req.y, "z": req.z, "ttl_s": ttl_s},
+        "reason": outcome.reason,
+        "ts": unix_now_s(),
+    });
+    state.emit_event("exploration_directed", payload.clone());
+    json_response(StatusCode::OK, payload)
 }
 
 pub async fn post_explore_directed_clear(
@@ -1796,36 +2141,29 @@ pub async fn post_explore_directed_clear(
         .reason
         .unwrap_or_else(|| "operator clear directed exploration".to_owned());
     let backend = Arc::clone(&state.backend);
-    let res = tokio::task::spawn_blocking(move || {
-        backend.send_directed_exploration(&run_id, &product_session_id, None, &reason)
-    })
-    .await;
-    match res {
-        Ok(Ok(outcome)) if outcome.accepted => json_response(
-            StatusCode::OK,
-            json!({
-                "ok": true,
-                "accepted": true,
-                "cleared": true,
-                "request_id": outcome.request_id,
-                "reason": outcome.reason,
-                "ts": unix_now_s(),
-            }),
-        ),
-        Ok(Ok(outcome)) => {
-            error_response(StatusCode::CONFLICT, "directed_clear_rejected", outcome.reason)
-        }
-        Ok(Err(err)) => error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "directed_clear_failed",
-            err,
-        ),
-        Err(err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "directed_clear_error",
-            format!("directed clear failed: {err}"),
-        ),
-    }
+    let outcome = match dispatch_command_outcome(
+        "directed_clear_rejected",
+        "directed_clear_failed",
+        "directed_clear_error",
+        "directed clear",
+        move || backend.send_directed_exploration(&run_id, &product_session_id, None, &reason),
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    json_response(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "accepted": true,
+            "cleared": true,
+            "request_id": outcome.request_id,
+            "reason": outcome.reason,
+            "ts": unix_now_s(),
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -1906,5 +2244,233 @@ mod tests {
         assert_eq!(live["counters"]["segments_dispatched"], 4);
         assert_eq!(live["run_event_outbox"]["pending"], 0);
         assert_eq!(live["tare"]["active"], true);
+    }
+
+    fn write_test_map_pcd(maps_dir: &Path, map_id: &str, points: &[LtMapPointXyz]) {
+        let dir = maps_dir.join(map_id);
+        fs::create_dir_all(&dir).unwrap();
+        lingtu_map_core_rs::pcd::write_binary_xyz_pcd_file(&dir.join("map.pcd"), points).unwrap();
+        fs::write(maps_dir.join("active_map.txt"), format!("{map_id}\n")).unwrap();
+    }
+
+    fn write_test_robot_yaml(robots_dir: &Path, vendor: &str, model: &str, support_height: f64) {
+        let dir = robots_dir.join(vendor).join(model);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("robot.yaml"),
+            format!("geometry:\n  support_height: {support_height}\n"),
+        )
+        .unwrap();
+    }
+
+    fn make_slab_points(cx: f64, cy: f64, half_span: f64, step: f64, z_fn: impl Fn(f64, f64) -> f64) -> Vec<LtMapPointXyz> {
+        let mut pts = Vec::new();
+        let steps = (half_span / step).round() as i32;
+        for ix in -steps..=steps {
+            for iy in -steps..=steps {
+                let x = cx + ix as f64 * step;
+                let y = cy + iy as f64 * step;
+                pts.push(LtMapPointXyz {
+                    x: x as f32,
+                    y: y as f32,
+                    z: z_fn(x, y) as f32,
+                });
+            }
+        }
+        pts
+    }
+
+    fn make_test_state(
+        root: &Path,
+        robot_model: &str,
+        odom_z: Option<f64>,
+    ) -> Arc<GatewayState> {
+        let mut cfg = crate::state::GatewayConfig::default();
+        cfg.no_zenoh = true;
+        cfg.maps_dir = root.join("maps");
+        cfg.robots_dir = root.join("robots");
+        cfg.robot_model = robot_model.to_owned();
+        let state = GatewayState::new(cfg, crate::zenoh_bridge::OfflineMockBackend::new());
+        if let Some(z) = odom_z {
+            let mut tel = state.telemetry.write();
+            tel.odom.z = z;
+            tel.odom.updated_at = Some(Instant::now());
+        }
+        state
+    }
+
+    async fn response_json(resp: Response) -> (StatusCode, Value) {
+        use http_body_util::BodyExt as _;
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        (status, body)
+    }
+
+    // Explicit z: Some(v) passes through untouched even when a two-floor map is active.
+    #[test]
+    fn goal_z_explicit_passthrough() {
+        let root = std::env::temp_dir().join(format!("lt_gz_exp_{}", uuid::Uuid::new_v4().simple()));
+        let mut pts = make_slab_points(5.0, 2.0, 1.0, 0.10, |_, _| 0.0);
+        pts.extend(make_slab_points(5.0, 2.0, 1.0, 0.10, |_, _| 3.8));
+        write_test_map_pcd(&root.join("maps"), "two_floor", &pts);
+        write_test_robot_yaml(&root.join("robots"), "doso", "thunder_v4", 0.39);
+
+        let state = make_test_state(&root, "doso/thunder_v4", Some(0.39));
+        let resolved = resolve_goal_z(&state, 5.0, 2.0, Some(4.19)).unwrap();
+        assert!((resolved - 4.19).abs() < 1e-9);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Omitted z on a sloped single-layer hill resolves to hill surface Z + configured
+    // robot support_height_m instead of snapping to the robot's lower start odom Z.
+    #[tokio::test]
+    async fn goal_z_sloped_hill() {
+        let root = std::env::temp_dir().join(format!("lt_gz_hill_{}", uuid::Uuid::new_v4().simple()));
+        // Ramp rising linearly from z=0.0 at x=0 to z=2.50 at x=10 (25% grade).
+        let mut pts = make_slab_points(0.0, 0.0, 1.0, 0.10, |x, _| (0.25 * x).max(0.0));
+        pts.extend(make_slab_points(10.0, 0.0, 1.0, 0.10, |x, _| 2.50 + 0.10 * (x - 10.0)));
+        write_test_map_pcd(&root.join("maps"), "hill_map", &pts);
+        write_test_robot_yaml(&root.join("robots"), "doso", "thunder_v4", 0.39);
+        write_test_robot_yaml(&root.join("robots"), "unitree", "go2", 0.35);
+
+        let thunder = make_test_state(&root, "doso/thunder_v4", Some(0.39));
+        let expected_thunder = 2.50 + thunder.support_height_m();
+        assert!((thunder.support_height_m() - 0.39).abs() < 1e-9);
+        let z_thunder = resolve_goal_z(&thunder, 10.0, 0.0, None).unwrap();
+        assert!(
+            (z_thunder - expected_thunder).abs() < 0.05,
+            "expected ~{expected_thunder:.3}, got {z_thunder:.3}"
+        );
+
+        // Verify POST /api/v1/navigation/goal dispatches the resolved hill elevation.
+        let req: GoalRequest =
+            serde_json::from_value(json!({"x": 10.0, "y": 0.0})).unwrap();
+        let (status, body) = response_json(
+            post_nav_goal(State(Arc::clone(&thunder)), HeaderMap::new(), JsonBody(req)).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body={body}");
+        assert!((body["goal"]["z"].as_f64().unwrap() - z_thunder).abs() < 1e-6);
+
+        // Switching robot model changes support_height_m from 0.39 (Thunder) to 0.35 (Go2).
+        let go2 = make_test_state(&root, "unitree/go2", Some(0.35));
+        assert!((go2.support_height_m() - 0.35).abs() < 1e-9);
+        let z_go2 = resolve_goal_z(&go2, 10.0, 0.0, None).unwrap();
+        assert!(
+            (z_thunder - z_go2 - 0.04).abs() < 1e-6,
+            "thunder={z_thunder:.4}, go2={z_go2:.4}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Omitted z on an overlapping two-floor map (0.0 m & 3.8 m, even near a vertical wall)
+    // returns 409 ambiguous_goal_floor listing both floor Z levels instead of odom Z.
+    #[tokio::test]
+    async fn goal_z_two_floor_ambiguous() {
+        let root = std::env::temp_dir().join(format!("lt_gz_2fl_{}", uuid::Uuid::new_v4().simple()));
+        let mut pts = make_slab_points(3.0, 4.0, 1.0, 0.10, |_, _| 0.0);
+        pts.extend(make_slab_points(3.0, 4.0, 1.0, 0.10, |_, _| 3.8));
+        // Add a vertical wall at x=3.35 spanning 0.0..3.8 to prove walls do not bridge floors.
+        for iz in 0..=38 {
+            for iy in -4..=4 {
+                pts.push(LtMapPointXyz {
+                    x: 3.35,
+                    y: (4.0 + iy as f64 * 0.10) as f32,
+                    z: (iz as f64 * 0.10) as f32,
+                });
+            }
+        }
+        write_test_map_pcd(&root.join("maps"), "indoor_two_floor", &pts);
+        write_test_robot_yaml(&root.join("robots"), "doso", "thunder_v4", 0.39);
+
+        let state = make_test_state(&root, "doso/thunder_v4", Some(0.39));
+        let err = resolve_goal_z(&state, 3.0, 4.0, None).unwrap_err();
+        assert_eq!(err.code(), "ambiguous_goal_floor");
+        let GoalZError::AmbiguousFloor { floors, .. } = &err;
+        assert_eq!(floors.len(), 2);
+        assert!((floors[0].ground_z - 0.0).abs() < 0.02);
+        assert!((floors[0].goal_z - 0.39).abs() < 0.02);
+        assert!((floors[1].ground_z - 3.8).abs() < 0.02);
+        assert!((floors[1].goal_z - 4.19).abs() < 0.02);
+
+        // Verify HTTP 409 structured payload on post_nav_goal, post_nav_plan, and goal_candidate.
+        let req_goal: GoalRequest =
+            serde_json::from_value(json!({"x": 3.0, "y": 4.0})).unwrap();
+        let (st, body) = response_json(
+            post_nav_goal(State(Arc::clone(&state)), HeaderMap::new(), JsonBody(req_goal)).await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "body={body}");
+        assert_eq!(body["error"], "ambiguous_goal_floor");
+        assert_eq!(body["code"], "ambiguous_goal_floor");
+        assert_eq!(body["floors"].as_array().map(Vec::len), Some(2));
+        assert_eq!(body["details"]["ground_z"].as_array().map(Vec::len), Some(2));
+        assert!((body["floors"][0]["ground_z"].as_f64().unwrap() - 0.0).abs() < 0.02);
+        assert!((body["floors"][1]["ground_z"].as_f64().unwrap() - 3.8).abs() < 0.02);
+        assert!((body["floors"][0]["goal_z"].as_f64().unwrap() - 0.39).abs() < 0.02);
+        assert!((body["floors"][1]["goal_z"].as_f64().unwrap() - 4.19).abs() < 0.02);
+
+        let req_plan: PlanPreviewRequest =
+            serde_json::from_value(json!({"x": 3.0, "y": 4.0})).unwrap();
+        let (st_plan, body_plan) =
+            response_json(post_nav_plan(State(Arc::clone(&state)), JsonBody(req_plan)).await).await;
+        assert_eq!(st_plan, StatusCode::CONFLICT, "body={body_plan}");
+        assert_eq!(body_plan["code"], "ambiguous_goal_floor");
+
+        let req_cand: GoalCandidateRequest =
+            serde_json::from_value(json!({"x": 3.0, "y": 4.0, "preview": false})).unwrap();
+        let (st_cand, body_cand) = response_json(
+            post_nav_goal_candidate(State(Arc::clone(&state)), JsonBody(req_cand)).await,
+        )
+        .await;
+        assert_eq!(st_cand, StatusCode::CONFLICT, "body={body_cand}");
+        assert_eq!(body_cand["code"], "ambiguous_goal_floor");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Omitted z with no active map (or outside mapped points) falls back to odom Z or 0.0.
+    #[test]
+    fn goal_z_mapless_fallback() {
+        let root = std::env::temp_dir().join(format!("lt_gz_none_{}", uuid::Uuid::new_v4().simple()));
+        let state_no_odom = make_test_state(&root, "", None);
+        assert_eq!(resolve_goal_z(&state_no_odom, 4.0, 5.0, None).unwrap(), 0.0);
+
+        let state_odom = make_test_state(&root, "", Some(1.23));
+        assert!((resolve_goal_z(&state_odom, 4.0, 5.0, None).unwrap() - 1.23).abs() < 1e-9);
+
+        // Even with an active map, querying outside the mapped area falls back to odom Z.
+        let pts = make_slab_points(0.0, 0.0, 1.0, 0.10, |_, _| 2.0);
+        write_test_map_pcd(&root.join("maps"), "small_map", &pts);
+        assert!((resolve_goal_z(&state_odom, 50.0, 50.0, None).unwrap() - 1.23).abs() < 1e-9);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Stray sky/foliage noise above a dense ground layer does not trigger false ambiguity,
+    // and repeated lookups reuse the cached MapGroundIndex.
+    #[test]
+    fn goal_z_noise_and_cache() {
+        let root = std::env::temp_dir().join(format!("lt_gz_noise_{}", uuid::Uuid::new_v4().simple()));
+        let mut pts = make_slab_points(2.0, 2.0, 1.0, 0.10, |_, _| 1.20);
+        pts.push(LtMapPointXyz {
+            x: 2.05,
+            y: 2.05,
+            z: 4.50,
+        });
+        write_test_map_pcd(&root.join("maps"), "street_map", &pts);
+        write_test_robot_yaml(&root.join("robots"), "doso", "thunder_v4", 0.39);
+
+        let state = make_test_state(&root, "doso/thunder_v4", Some(0.39));
+        let z1 = resolve_goal_z(&state, 2.0, 2.0, None).unwrap();
+        assert!((z1 - 1.59).abs() < 0.02, "got {z1:.4}");
+        assert_eq!(state.map_ground_cache.lock().entries.len(), 1);
+        let ptr1 = Arc::as_ptr(&state.map_ground_cache.lock().entries[0].1);
+
+        let z2 = resolve_goal_z(&state, 2.2, 1.9, None).unwrap();
+        assert!((z2 - 1.59).abs() < 0.02, "got {z2:.4}");
+        let ptr2 = Arc::as_ptr(&state.map_ground_cache.lock().entries[0].1);
+        assert_eq!(ptr1, ptr2, "second lookup must reuse cached MapGroundIndex");
+        let _ = fs::remove_dir_all(&root);
     }
 }

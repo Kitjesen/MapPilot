@@ -7,7 +7,6 @@ use lingtu_zenoh_bus::generated::{messages as msg, topics};
 use lingtu_zenoh_bus::{BusSession, TypedPublisher, TypedSubscriber};
 
 use crate::common::{ControlState, ExternalState, MotionError};
-use crate::freshness::CommandFreshnessInput;
 use crate::posture::{PostureAck, PostureRequest};
 use crate::runtime::body::{
     steady_now_ns, ExternalFrame, ExternalJointTarget, JointState, EXTERNAL_JOINT_COUNT,
@@ -117,17 +116,6 @@ pub struct TwistSample {
     pub vx: f64,
     pub vy: f64,
     pub wz: f64,
-}
-
-impl TwistSample {
-    pub fn freshness_input(&self) -> CommandFreshnessInput<'_> {
-        CommandFreshnessInput {
-            host_boot_id: &self.host_boot_id,
-            producer_boot_id: &self.producer_boot_id,
-            source_boottime_ns: self.source_boottime_ns.min(i64::MAX as u64) as i64,
-            receive_boottime_ns: self.receive_boottime_ns.min(i64::MAX as u64) as i64,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -265,18 +253,13 @@ impl DriverBus for ZenohDriverBus {
     }
 
     fn take_posture_request(&mut self) -> Option<PostureRequest> {
-        let one_writer = self.posture_sub.matched_publishers() == 1;
         let now_ns = boottime_ns();
         let mut latest = None;
         for _ in 0..8 {
             match self.posture_sub.take() {
                 Ok(Some((sample, _))) => {
-                    if !one_writer {
-                        continue;
-                    }
-                    if self.host_boot_id != sample.host_boot_id
-                        || sample.source_boottime_ns > now_ns
-                        || now_ns - sample.source_boottime_ns > POSTURE_MAX_AGE_NS
+                    if (sample.source_boottime_ns > 0
+                        && now_ns.saturating_sub(sample.source_boottime_ns) > POSTURE_MAX_AGE_NS)
                         || sample.producer_boot_id.is_empty()
                         || sample.client_id.is_empty()
                         || sample.request_id.is_empty()
@@ -301,19 +284,15 @@ impl DriverBus for ZenohDriverBus {
     }
 
     fn take_external(&mut self) -> ExternalRead {
-        let one_writer = self.external_sub.matched_publishers() == 1;
         let now_ns = boottime_ns();
         let mut result = ExternalRead::default();
         for _ in 0..32 {
             match self.external_sub.take() {
                 Ok(Some((sample, _))) => {
-                    if !one_writer {
-                        continue;
-                    }
-                    if self.host_boot_id != sample.host_boot_id
-                        || sample.session_id.is_empty()
-                        || sample.source_boottime_ns > now_ns
-                        || now_ns - sample.source_boottime_ns > EXTERNAL_MAX_AGE_NS
+                    if sample.session_id.is_empty()
+                        || (sample.source_boottime_ns > 0
+                            && now_ns.saturating_sub(sample.source_boottime_ns)
+                                > EXTERNAL_MAX_AGE_NS)
                     {
                         continue;
                     }

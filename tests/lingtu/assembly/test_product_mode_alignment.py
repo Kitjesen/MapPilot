@@ -201,11 +201,9 @@ def test_product_native_nav_contract_matches_operator_mode() -> None:
         assert native_nav["publish_cmd_vel"] is True
         if native_control_mode == "teleop":
             assert native_nav["check_obstacle"] is False
-            assert native_nav["use_traversability_cost"] is False
             assert native_nav["teleop_local_planner"] is False
         if native_control_mode == "teleop_avoid":
             assert native_nav["check_obstacle"] is True
-            assert native_nav["use_traversability_cost"] is False
             assert native_nav["teleop_local_planner"] is True
 
 

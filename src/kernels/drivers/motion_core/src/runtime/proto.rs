@@ -42,6 +42,11 @@ pub const REJECT_LEASE_MISSING: i32 = 7;
 pub const REJECT_LEASE_EXPIRED: i32 = 8;
 pub const REJECT_PREEMPTED: i32 = 9;
 
+pub const ROBOT_MODE_KIND_LOCOMOTION_PROFILE: i32 = 1;
+pub const ROBOT_MODE_KIND_RECOVERY_ACTION: i32 = 2;
+pub const ROBOT_MODE_KIND_BODY_HEIGHT_PROFILE: i32 = 3;
+pub const ROBOT_MODE_AVAILABILITY_AVAILABLE: i32 = 2;
+
 pub fn control_owner_name(owner: i32) -> &'static str {
     match owner {
         CONTROL_OWNER_GRPC => "grpc",
@@ -185,11 +190,6 @@ pub struct BodyHeightCapability {
     #[prost(double, tag = "4")]
     pub rate_mps: f64,
 }
-
-pub const ROBOT_MODE_KIND_LOCOMOTION_PROFILE: i32 = 1;
-pub const ROBOT_MODE_KIND_RECOVERY_ACTION: i32 = 2;
-pub const ROBOT_MODE_KIND_BODY_HEIGHT_PROFILE: i32 = 3;
-pub const ROBOT_MODE_AVAILABILITY_AVAILABLE: i32 = 2;
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct RobotModeCapability {
@@ -375,19 +375,6 @@ pub struct ExternalStatus {
 // gRPC clients
 // ============================================================================
 
-async fn call_unary<Req, Resp>(
-    grpc: &mut Grpc<Channel>,
-    path: &'static str,
-    msg: Req,
-    timeout: Duration,
-) -> Result<Resp, Status>
-where
-    Req: prost::Message + 'static,
-    Resp: prost::Message + Default + 'static,
-{
-    call_unary_authed(grpc, path, msg, timeout, None, None).await
-}
-
 async fn call_unary_authed<Req, Resp>(
     grpc: &mut Grpc<Channel>,
     path: &'static str,
@@ -405,19 +392,15 @@ where
         .map_err(|e| Status::unavailable(format!("channel not ready: {e}")))?;
     let mut req = Request::new(msg);
     req.set_timeout(timeout);
-    if let Some(cid) = client_id.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(val) = MetadataValue::try_from(cid) {
-            req.metadata_mut().insert("x-client-id", val);
+    for (header, raw) in [("x-client-id", client_id), ("x-control-token", control_token)] {
+        if let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(mv) = MetadataValue::try_from(val) {
+                req.metadata_mut().insert(header, mv);
+            }
         }
     }
-    if let Some(tok) = control_token.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(val) = MetadataValue::try_from(tok) {
-            req.metadata_mut().insert("x-control-token", val);
-        }
-    }
-    let codec: ProstCodec<Req, Resp> = ProstCodec::default();
     let resp = grpc
-        .unary(req, PathAndQuery::from_static(path), codec)
+        .unary(req, PathAndQuery::from_static(path), ProstCodec::<Req, Resp>::default())
         .await?;
     Ok(resp.into_inner())
 }
@@ -449,39 +432,46 @@ impl RobotControlClient {
         self.control_token.clear();
     }
 
-    pub async fn enable(&mut self) -> Result<Empty, Status> {
+    async fn unary<Req, Resp>(&mut self, path: &'static str, msg: Req) -> Result<Resp, Status>
+    where
+        Req: prost::Message + 'static,
+        Resp: prost::Message + Default + 'static,
+    {
+        call_unary_authed(&mut self.grpc, path, msg, self.timeout, None, None).await
+    }
+
+    async fn authed<Req, Resp>(
+        &mut self,
+        path: &'static str,
+        msg: Req,
+        token_override: Option<String>,
+    ) -> Result<Resp, Status>
+    where
+        Req: prost::Message + 'static,
+        Resp: prost::Message + Default + 'static,
+    {
         let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
-        let tok = (!self.control_token.is_empty()).then_some(self.control_token.as_str());
-        call_unary_authed(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotControl/Enable",
-            Empty {},
-            self.timeout,
-            cid,
-            tok,
-        )
-        .await
+        let tok = token_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!self.control_token.is_empty()).then_some(self.control_token.as_str()));
+        call_unary_authed(&mut self.grpc, path, msg, self.timeout, cid, tok).await
+    }
+
+    pub async fn enable(&mut self) -> Result<Empty, Status> {
+        self.authed("/brainstem.api.v1.RobotControl/Enable", Empty {}, None).await
     }
 
     pub async fn disable(&mut self) -> Result<Empty, Status> {
-        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
-        let tok = (!self.control_token.is_empty()).then_some(self.control_token.as_str());
-        call_unary_authed(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotControl/Disable",
-            Empty {},
-            self.timeout,
-            cid,
-            tok,
-        )
-        .await
+        self.authed("/brainstem.api.v1.RobotControl/Disable", Empty {}, None).await
     }
 
     pub async fn acquire_control(
         &mut self,
         req: AcquireControlRequest,
     ) -> Result<ControlLease, Status> {
-        let cid = (!req.client_id.trim().is_empty()).then_some(req.client_id.clone());
+        let cid = (!req.client_id.trim().is_empty()).then(|| req.client_id.clone());
         call_unary_authed(
             &mut self.grpc,
             "/brainstem.api.v1.RobotControl/AcquireControl",
@@ -497,178 +487,76 @@ impl RobotControlClient {
         &mut self,
         req: ControlLeaseRequest,
     ) -> Result<ControlLease, Status> {
-        let tok = if !req.token.trim().is_empty() {
-            Some(req.token.clone())
-        } else {
-            (!self.control_token.is_empty()).then(|| self.control_token.clone())
-        };
-        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
-        call_unary_authed(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotControl/RenewControlLease",
-            req,
-            self.timeout,
-            cid,
-            tok.as_deref(),
-        )
-        .await
+        let tok = (!req.token.trim().is_empty()).then(|| req.token.clone());
+        self.authed("/brainstem.api.v1.RobotControl/RenewControlLease", req, tok)
+            .await
     }
 
     pub async fn release_control(
         &mut self,
         req: ControlLeaseRequest,
     ) -> Result<ControlStatus, Status> {
-        let tok = if !req.token.trim().is_empty() {
-            Some(req.token.clone())
-        } else {
-            (!self.control_token.is_empty()).then(|| self.control_token.clone())
-        };
-        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
-        call_unary_authed(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotControl/ReleaseControl",
-            req,
-            self.timeout,
-            cid,
-            tok.as_deref(),
-        )
-        .await
+        let tok = (!req.token.trim().is_empty()).then(|| req.token.clone());
+        self.authed("/brainstem.api.v1.RobotControl/ReleaseControl", req, tok)
+            .await
     }
 
     pub async fn walk_checked(&mut self, req: WalkRequest) -> Result<CommandAck, Status> {
-        let tok = if !req.token.trim().is_empty() {
-            Some(req.token.clone())
-        } else {
-            (!self.control_token.is_empty()).then(|| self.control_token.clone())
-        };
-        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
-        call_unary_authed(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotControl/WalkChecked",
-            req,
-            self.timeout,
-            cid,
-            tok.as_deref(),
-        )
-        .await
+        let tok = (!req.token.trim().is_empty()).then(|| req.token.clone());
+        self.authed("/brainstem.api.v1.RobotControl/WalkChecked", req, tok)
+            .await
     }
 
     pub async fn stand_up(&mut self) -> Result<Empty, Status> {
-        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
-        let tok = (!self.control_token.is_empty()).then_some(self.control_token.as_str());
-        call_unary_authed(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotControl/StandUp",
-            Empty {},
-            self.timeout,
-            cid,
-            tok,
-        )
-        .await
+        self.authed("/brainstem.api.v1.RobotControl/StandUp", Empty {}, None).await
     }
 
     pub async fn sit_down(&mut self) -> Result<Empty, Status> {
-        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
-        let tok = (!self.control_token.is_empty()).then_some(self.control_token.as_str());
-        call_unary_authed(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotControl/SitDown",
-            Empty {},
-            self.timeout,
-            cid,
-            tok,
-        )
-        .await
+        self.authed("/brainstem.api.v1.RobotControl/SitDown", Empty {}, None).await
     }
 
     pub async fn damp(&mut self) -> Result<Empty, Status> {
-        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
-        let tok = (!self.control_token.is_empty()).then_some(self.control_token.as_str());
-        call_unary_authed(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotControl/Damp",
-            Empty {},
-            self.timeout,
-            cid,
-            tok,
-        )
-        .await
+        self.authed("/brainstem.api.v1.RobotControl/Damp", Empty {}, None).await
     }
 
     pub async fn get_control_status(&mut self) -> Result<ControlStatus, Status> {
-        call_unary(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotControl/GetControlStatus",
-            Empty {},
-            self.timeout,
-        )
-        .await
+        self.unary("/brainstem.api.v1.RobotControl/GetControlStatus", Empty {})
+            .await
     }
 
     pub async fn get_profile(&mut self) -> Result<ProfileInfo, Status> {
-        call_unary(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotControl/GetProfile",
-            Empty {},
-            self.timeout,
-        )
-        .await
+        self.unary("/brainstem.api.v1.RobotControl/GetProfile", Empty {}).await
     }
 
     pub async fn switch_profile(&mut self, req: ProfileRequest) -> Result<ProfileInfo, Status> {
-        let cid = (!self.client_id.is_empty()).then_some(self.client_id.as_str());
-        let tok = (!self.control_token.is_empty()).then_some(self.control_token.as_str());
-        call_unary_authed(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotControl/SwitchProfile",
-            req,
-            self.timeout,
-            cid,
-            tok,
-        )
-        .await
+        self.authed("/brainstem.api.v1.RobotControl/SwitchProfile", req, None)
+            .await
     }
 
     pub async fn get_voltage(&mut self) -> Result<Voltage, Status> {
-        call_unary(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotControl/GetVoltage",
-            Empty {},
-            self.timeout,
-        )
-        .await
+        self.unary("/brainstem.api.v1.RobotControl/GetVoltage", Empty {}).await
     }
 
     pub async fn get_motor_status(&mut self) -> Result<MotorStatusResponse, Status> {
-        call_unary(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotControl/GetMotorStatus",
-            Empty {},
-            self.timeout,
-        )
-        .await
+        self.unary("/brainstem.api.v1.RobotControl/GetMotorStatus", Empty {})
+            .await
     }
 
     pub async fn get_body_height_status(&mut self) -> Result<BodyHeightStatus, Status> {
-        call_unary(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotControl/GetBodyHeightStatus",
-            Empty {},
-            self.timeout,
-        )
-        .await
+        self.unary("/brainstem.api.v1.RobotControl/GetBodyHeightStatus", Empty {})
+            .await
     }
+
     pub async fn listen_imu(&mut self) -> Result<Response<Streaming<Imu>>, Status> {
         self.grpc
             .ready()
             .await
             .map_err(|e| Status::unavailable(format!("channel not ready: {e}")))?;
-        let codec: ProstCodec<Empty, Imu> = ProstCodec::default();
         self.grpc
             .server_streaming(
                 Request::new(Empty {}),
                 PathAndQuery::from_static("/brainstem.api.v1.RobotControl/ListenImu"),
-                codec,
+                ProstCodec::<Empty, Imu>::default(),
             )
             .await
     }
@@ -687,64 +575,37 @@ impl ExternalControlClient {
         }
     }
 
+    async fn unary<Req, Resp>(&mut self, path: &'static str, msg: Req) -> Result<Resp, Status>
+    where
+        Req: prost::Message + 'static,
+        Resp: prost::Message + Default + 'static,
+    {
+        call_unary_authed(&mut self.grpc, path, msg, self.timeout, None, None).await
+    }
+
     pub async fn enter(&mut self, req: ExternalEnterRequest) -> Result<ExternalStatus, Status> {
-        call_unary(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotExternalControl/Enter",
-            req,
-            self.timeout,
-        )
-        .await
+        self.unary("/brainstem.api.v1.RobotExternalControl/Enter", req).await
     }
 
     pub async fn enable(&mut self, req: ExternalSession) -> Result<ExternalStatus, Status> {
-        call_unary(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotExternalControl/Enable",
-            req,
-            self.timeout,
-        )
-        .await
+        self.unary("/brainstem.api.v1.RobotExternalControl/Enable", req).await
     }
 
     pub async fn disable(&mut self, req: ExternalSession) -> Result<ExternalStatus, Status> {
-        call_unary(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotExternalControl/Disable",
-            req,
-            self.timeout,
-        )
-        .await
+        self.unary("/brainstem.api.v1.RobotExternalControl/Disable", req).await
     }
 
     pub async fn heartbeat(&mut self, req: ExternalSession) -> Result<ExternalStatus, Status> {
-        call_unary(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotExternalControl/Heartbeat",
-            req,
-            self.timeout,
-        )
-        .await
+        self.unary("/brainstem.api.v1.RobotExternalControl/Heartbeat", req).await
     }
 
     pub async fn exit(&mut self, req: ExternalSession) -> Result<ExternalStatus, Status> {
-        call_unary(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotExternalControl/Exit",
-            req,
-            self.timeout,
-        )
-        .await
+        self.unary("/brainstem.api.v1.RobotExternalControl/Exit", req).await
     }
 
     pub async fn get_status(&mut self) -> Result<ExternalStatus, Status> {
-        call_unary(
-            &mut self.grpc,
-            "/brainstem.api.v1.RobotExternalControl/GetStatus",
-            Empty {},
-            self.timeout,
-        )
-        .await
+        self.unary("/brainstem.api.v1.RobotExternalControl/GetStatus", Empty {})
+            .await
     }
 
     pub async fn open_control_stream<S>(
@@ -758,12 +619,11 @@ impl ExternalControlClient {
             .ready()
             .await
             .map_err(|e| Status::unavailable(format!("channel not ready: {e}")))?;
-        let codec: ProstCodec<ExternalFrameMsg, ExternalStatus> = ProstCodec::default();
         self.grpc
             .streaming(
                 Request::new(stream),
                 PathAndQuery::from_static("/brainstem.api.v1.RobotExternalControl/Control"),
-                codec,
+                ProstCodec::<ExternalFrameMsg, ExternalStatus>::default(),
             )
             .await
     }

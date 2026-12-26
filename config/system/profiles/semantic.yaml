@@ -23,7 +23,7 @@ host:
     - inspection_evidence
   detector: yolo_world
   llm: kimi
-  default_classes: person . bottle . cup
+  default_classes: "person . bottle . cup . glass wall . glass door . window"
   visual_search: true
   allow_live_mapless: true
   approach_distance: 2.8

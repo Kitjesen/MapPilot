@@ -4,8 +4,8 @@ from runtime.config import (
     DriverConfig,
     GeometryConfig,
     RobotConfig,
-    SafetyConfig,
     SpeedConfig,
+    load_config,
     validate_config,
 )
 
@@ -38,11 +38,6 @@ class TestConfigValidation(unittest.TestCase):
         self.assertTrue(any("collision_cylinder_radius" in error for error in errors))
         self.assertTrue(any("collision_cylinder_offset" in error for error in errors))
         self.assertTrue(any("collision clearances" in error for error in errors))
-
-    def test_stop_distance_exceeds_slow(self):
-        cfg = RobotConfig(safety=SafetyConfig(stop_distance=3.0, slow_distance=2.0))
-        errors = validate_config(cfg)
-        self.assertTrue(any("slow_distance" in e for e in errors))
 
     def test_support_height_calibration_must_be_bounded(self):
         for height, tolerance in ((-0.1, 0.0), (float("nan"), 0.0), (0.35, -0.1),
@@ -84,3 +79,26 @@ class TestConfigValidation(unittest.TestCase):
         errors = validate_config(cfg)
 
         self.assertTrue(any("same subnet" in error for error in errors))
+
+    def test_all_terrain_geometry_validation(self):
+        # Shipped Go2 and Thunder V4 configs parse cleanly with all-terrain fields.
+        for path in (
+            "config/robots/unitree/go2/robot.yaml",
+            "config/robots/doso/thunder_v4/robot.yaml",
+        ):
+            cfg = load_config(path, required=True)
+            self.assertEqual(validate_config(cfg), [])
+            self.assertIsNotNone(cfg.geometry.lower_body_half_width)
+            self.assertIsNotNone(cfg.geometry.max_step_height)
+
+        bad = RobotConfig(
+            geometry=GeometryConfig(
+                lower_body_half_width=0.0,
+                max_climb_pitch_rad=41.2,
+                min_tread_depth=-0.1,
+            )
+        )
+        errors = validate_config(bad)
+        self.assertTrue(any("lower_body_half_width" in error for error in errors))
+        self.assertTrue(any("max_climb_pitch_rad" in error for error in errors))
+        self.assertTrue(any("min_tread_depth" in error for error in errors))

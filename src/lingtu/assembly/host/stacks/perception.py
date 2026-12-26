@@ -7,7 +7,10 @@ and detections_3d.
 
 from __future__ import annotations
 
+import math
 import os
+
+import numpy as np
 
 from perception.backends import DetectorSpec
 from perception.pipeline import PerceptionSettings
@@ -99,11 +102,16 @@ def _perception_runtime_config(robot_config, detector_name: str, config: dict):
         ),
         max_objects=int(_explicit(config, "max_objects", tracking_config.max_objects)),
     )
+    same_backend = (not detector_config.backend) or (detector_name == detector_config.backend)
     detector = DetectorSpec(
         name=detector_name,
         model_size=str(_explicit(config, "model_size", detector_config.model_size)),
         confidence=float(
-            _explicit(config, "confidence", detector_config.confidence_threshold)
+            _explicit(
+                config,
+                "confidence",
+                detector_config.confidence_threshold if same_backend else 0.25,
+            )
         ),
         iou_threshold=float(
             _explicit(
@@ -134,7 +142,7 @@ def _perception_runtime_config(robot_config, detector_name: str, config: dict):
             _explicit(
                 config,
                 "detector_model_path",
-                detector_config.model_path,
+                detector_config.model_path if same_backend else "",
                 "model_path",
             )
         ),
@@ -171,6 +179,34 @@ def _perception_runtime_config(robot_config, detector_name: str, config: dict):
     return settings, detector, frame_config
 
 
+def _camera_to_body_matrix(robot_config) -> np.ndarray:
+    """Resolve optical->body transform, keeping Python aligned with navd in sim/real."""
+    raw = os.environ.get("LINGTU_NAV_CAMERA_TO_BODY", "").strip()
+    if raw:
+        parts = [p.strip() for p in raw.split(",")]
+        if len(parts) == 6:
+            try:
+                tx, ty, tz, roll, pitch, yaw = (float(p) for p in parts)
+                if all(math.isfinite(v) for v in (tx, ty, tz, roll, pitch, yaw)):
+                    sr, cr = math.sin(roll), math.cos(roll)
+                    sp, cp = math.sin(pitch), math.cos(pitch)
+                    sy, cy = math.sin(yaw), math.cos(yaw)
+                    mat = np.eye(4, dtype=np.float64)
+                    mat[:3, :3] = np.array(
+                        [
+                            [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+                            [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+                            [-sp, cp * sr, cp * cr],
+                        ],
+                        dtype=np.float64,
+                    )
+                    mat[:3, 3] = [tx, ty, tz]
+                    return mat
+            except ValueError:
+                pass
+    return robot_config.camera.T_camera_body
+
+
 def perception(detector: str = "yoloe", **config) -> HostBuilder:
     """RGB-D scene perception plus optional inspection evidence."""
     if "encoder" in config:
@@ -185,9 +221,11 @@ def perception(detector: str = "yoloe", **config) -> HostBuilder:
         fallback="perception.module.PerceptionModule",
     )
 
+    env_detector = os.environ.get("LINGTU_PERCEPTION_DETECTOR", "").strip()
+    effective_detector = env_detector or detector
     settings, detector_spec, frame_config = _perception_runtime_config(
         robot_config,
-        detector,
+        effective_detector,
         config,
     )
 
@@ -196,7 +234,7 @@ def perception(detector: str = "yoloe", **config) -> HostBuilder:
         alias="PerceptionModule",
         settings=settings,
         detector=detector_spec,
-        camera_to_body=robot_config.camera.T_camera_body,
+        camera_to_body=_camera_to_body_matrix(robot_config),
         product_session_id=str(config.get("product_session_id", "") or os.environ.get("LINGTU_PRODUCT_SESSION_ID", "")),
         **frame_config,
     )
