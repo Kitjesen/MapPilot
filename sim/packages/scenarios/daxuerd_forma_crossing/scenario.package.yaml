@@ -1,0 +1,26 @@
+schema: lingtu.sim.scenario-package.v1
+id: daxuerd_forma_crossing
+version: 1.0.0
+kind: scenario
+description: Crosswalk pedestrian crossing for the single-source Forma Daxue Rd corridor.
+world: daxuerd_forma@1.0.0
+entities:
+  - entity_id: crosswalk_ped_01
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [71.0, -6.2, 0.0]
+      quaternion_wxyz: [1.0, 0.0, 0.0, 0.0]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/person_capsule.xml
+      attach_root: proxy_root
+    behavior:
+      profile: linear_crossing
+      seed: 20261225
+      parameters:
+        start_time_s: 2.0
+        duration_s: 16.0
+        speed_mps: 0.775
+        end_position_m: [71.0, 6.2, 0.0]
+    semantic_class: person

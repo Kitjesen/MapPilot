@@ -1,0 +1,5320 @@
+{
+  "schema": "disasterworld.candidates.v1",
+  "geometry_sha256": "74a6860d241ef840258e8a68d9e65b4ff57f230aad4bf74b01dac1fdcd322ec6",
+  "verification": "blender_bvhtree_raycast_post_settling",
+  "candidates": [
+    {
+      "id": "cand_0000",
+      "position": [
+        -432.94,
+        -271.03,
+        0.65
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 105.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0001",
+      "position": [
+        -389.2,
+        -295.11,
+        0.65
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 16.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0002",
+      "position": [
+        -438.75,
+        -305.71,
+        0.5
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 291.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0003",
+      "position": [
+        -385.83,
+        -272.21,
+        0.66
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 8.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0004",
+      "position": [
+        -321.65,
+        191.37,
+        0.4
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 351.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0005",
+      "position": [
+        -347.18,
+        177.66,
+        0.39
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 313.4,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0006",
+      "position": [
+        -270.73,
+        192.09,
+        0.37
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 286.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0007",
+      "position": [
+        -272.55,
+        160.35,
+        0.26
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 55.4,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0008",
+      "position": [
+        -194.01,
+        -312.99,
+        0.6
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 69.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0009",
+      "position": [
+        -163.15,
+        -308.72,
+        0.48
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 0.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0010",
+      "position": [
+        -193.35,
+        -280.15,
+        0.46
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 301.4,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0011",
+      "position": [
+        -209.63,
+        -245.7,
+        0.34
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 295.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0012",
+      "position": [
+        18.59,
+        -15.67,
+        0.02
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 108.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0013",
+      "position": [
+        -48.06,
+        15.56,
+        -0.03
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 222.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0014",
+      "position": [
+        21.89,
+        18.82,
+        0.03
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 270.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0015",
+      "position": [
+        14.56,
+        -21.1,
+        0.02
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 57.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0016",
+      "position": [
+        95.34,
+        -90.51,
+        0.03
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 218.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0017",
+      "position": [
+        63.34,
+        -84.85,
+        0.02
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 231.4,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0018",
+      "position": [
+        102.75,
+        -131.95,
+        -0.02
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 124.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0019",
+      "position": [
+        89.06,
+        -110.21,
+        0.01
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 269.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0020",
+      "position": [
+        116.82,
+        -7.49,
+        0.09
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 29.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0021",
+      "position": [
+        75.2,
+        -13.03,
+        0.07
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 187.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0022",
+      "position": [
+        90.68,
+        -29.42,
+        0.07
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 271.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0023",
+      "position": [
+        71.25,
+        -25.57,
+        0.06
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 301.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0024",
+      "position": [
+        142.41,
+        -90.78,
+        0.05
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 307.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0025",
+      "position": [
+        147.1,
+        -100.27,
+        0.04
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 153.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0026",
+      "position": [
+        162.44,
+        -120.19,
+        0.04
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 258.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0027",
+      "position": [
+        162.38,
+        -91.37,
+        0.05
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 166.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0028",
+      "position": [
+        380.21,
+        169.22,
+        -0.14
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 258.4,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0029",
+      "position": [
+        295.08,
+        192.42,
+        -0.13
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 70.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0030",
+      "position": [
+        408.41,
+        176.65,
+        -0.06
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 123.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0031",
+      "position": [
+        276.96,
+        154.61,
+        -0.13
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 101.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0032",
+      "position": [
+        391.12,
+        -406.86,
+        0.55
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 134.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0033",
+      "position": [
+        347.65,
+        -409.95,
+        0.55
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 282.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0034",
+      "position": [
+        386.0,
+        -425.6,
+        0.46
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 43.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0035",
+      "position": [
+        344.83,
+        -395.38,
+        0.61
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 178.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0036",
+      "position": [
+        394.89,
+        378.72,
+        0.81
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 112.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0037",
+      "position": [
+        361.11,
+        353.08,
+        0.59
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 326.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0038",
+      "position": [
+        354.2,
+        372.63,
+        0.63
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 228.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0039",
+      "position": [
+        403.51,
+        366.85,
+        0.8
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 50.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0040",
+      "position": [
+        470.93,
+        -444.53,
+        0.37
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 126.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0041",
+      "position": [
+        453.79,
+        -413.65,
+        0.48
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 77.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0042",
+      "position": [
+        464.84,
+        -372.48,
+        0.62
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 349.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0043",
+      "position": [
+        456.49,
+        195.1,
+        0.19
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 106.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0044",
+      "position": [
+        470.12,
+        180.31,
+        0.22
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 116.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0045",
+      "position": [
+        467.65,
+        148.71,
+        0.14
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 272.3,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0046",
+      "position": [
+        458.63,
+        328.36,
+        0.77
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 36.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0047",
+      "position": [
+        -156.68,
+        -236.22,
+        0.18
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "evacuation_route",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 201.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0048",
+      "position": [
+        -147.8,
+        -136.09,
+        -0.09
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 1.0,
+      "context": "evacuation_route",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 101.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0049",
+      "position": [
+        -136.67,
+        141.75,
+        0.02
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.875,
+      "context": "evacuation_route",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 45.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0050",
+      "position": [
+        -149.76,
+        203.93,
+        0.21
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 1.0,
+      "context": "evacuation_route",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 248.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0051",
+      "position": [
+        -76.75,
+        -65.11,
+        -0.07
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 1.0,
+      "context": "evacuation_route",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 166.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0052",
+      "position": [
+        -70.6,
+        27.55,
+        -0.05
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 0.875,
+      "context": "evacuation_route",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 263.3,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0053",
+      "position": [
+        -72.67,
+        204.07,
+        0.07
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 1.0,
+      "context": "evacuation_route",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 246.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0054",
+      "position": [
+        38.34,
+        -159.86,
+        -0.07
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "evacuation_route",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 255.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0055",
+      "position": [
+        29.19,
+        -66.32,
+        0.02
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 1.0,
+      "context": "evacuation_route",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 173.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0056",
+      "position": [
+        42.97,
+        145.62,
+        0.02
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 1.0,
+      "context": "evacuation_route",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 86.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0057",
+      "position": [
+        120.61,
+        -240.09,
+        -0.12
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.625,
+      "context": "evacuation_route",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 243.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0058",
+      "position": [
+        116.9,
+        -64.7,
+        0.06
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 0.875,
+      "context": "evacuation_route",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 163.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0059",
+      "position": [
+        127.83,
+        130.69,
+        0.04
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.875,
+      "context": "evacuation_route",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 304.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0060",
+      "position": [
+        206.15,
+        -236.67,
+        0.13
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.875,
+      "context": "evacuation_route",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 335.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0061",
+      "position": [
+        206.49,
+        -64.25,
+        0.07
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "evacuation_route",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 19.4,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0062",
+      "position": [
+        194.96,
+        28.07,
+        0.06
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 1.0,
+      "context": "evacuation_route",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 251.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0063",
+      "position": [
+        192.04,
+        205.32,
+        -0.11
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.875,
+      "context": "evacuation_route",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/upright.usda",
+          "pose_label": "upright",
+          "yaw_degrees": 231.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0064",
+      "position": [
+        -418.91,
+        -193.2,
+        0.81
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.55,
+      "visible_fraction_ugv": 0.5,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 140.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0065",
+      "position": [
+        -418.43,
+        3.29,
+        1.91
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.5,
+      "visible_fraction_ugv": 0.25,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 188.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0066",
+      "position": [
+        -277.09,
+        -352.62,
+        1.53
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.7,
+      "visible_fraction_ugv": 0.625,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 104.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0067",
+      "position": [
+        -320.23,
+        -243.14,
+        0.55
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.75,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 53.3,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0068",
+      "position": [
+        -286.84,
+        -220.05,
+        0.39
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.65,
+      "visible_fraction_ugv": 0.75,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 326.3,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0069",
+      "position": [
+        -252.07,
+        -205.07,
+        1.1
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.625,
+      "context": "near_collapsed_building",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 7.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0070",
+      "position": [
+        -288.77,
+        -190.63,
+        0.29
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.55,
+      "visible_fraction_ugv": 0.375,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 216.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0071",
+      "position": [
+        -342.31,
+        -108.0,
+        0.7
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.45,
+      "visible_fraction_ugv": 0.25,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 250.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0072",
+      "position": [
+        -284.63,
+        -109.33,
+        0.51
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.65,
+      "visible_fraction_ugv": 0.375,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 29.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0073",
+      "position": [
+        -288.39,
+        -80.54,
+        0.0
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.625,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 34.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0074",
+      "position": [
+        -265.54,
+        -104.08,
+        -0.04
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.375,
+      "context": "near_collapsed_building",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 70.4,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0075",
+      "position": [
+        -289.53,
+        -85.97,
+        0.01
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.5,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 161.3,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0076",
+      "position": [
+        -332.62,
+        -58.24,
+        0.82
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.625,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 282.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0077",
+      "position": [
+        -318.81,
+        8.69,
+        1.49
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.55,
+      "visible_fraction_ugv": 0.25,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 8.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0078",
+      "position": [
+        -304.16,
+        -14.26,
+        0.6
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.4,
+      "visible_fraction_ugv": 0.375,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 87.3,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0079",
+      "position": [
+        -322.22,
+        5.92,
+        3.25
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.375,
+      "context": "near_collapsed_building",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 178.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0080",
+      "position": [
+        -281.83,
+        -13.6,
+        -0.06
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.55,
+      "visible_fraction_ugv": 0.25,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 115.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0081",
+      "position": [
+        -287.47,
+        0.41,
+        1.77
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.45,
+      "visible_fraction_ugv": 0.25,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 184.3,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0082",
+      "position": [
+        -354.98,
+        88.61,
+        0.53
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.875,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 140.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0083",
+      "position": [
+        -272.28,
+        92.8,
+        0.07
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.4,
+      "visible_fraction_ugv": 0.25,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 93.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0084",
+      "position": [
+        -258.42,
+        127.32,
+        0.13
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.625,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 54.4,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0085",
+      "position": [
+        -348.81,
+        266.37,
+        2.92
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.55,
+      "visible_fraction_ugv": 0.5,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 113.3,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0086",
+      "position": [
+        -287.93,
+        239.38,
+        4.26
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.45,
+      "visible_fraction_ugv": 0.25,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 347.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0087",
+      "position": [
+        -228.72,
+        261.61,
+        0.56
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.35,
+      "visible_fraction_ugv": 0.375,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 301.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0088",
+      "position": [
+        -191.71,
+        274.43,
+        1.59
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.55,
+      "visible_fraction_ugv": 0.25,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 335.3,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0089",
+      "position": [
+        -191.55,
+        262.12,
+        0.54
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.55,
+      "visible_fraction_ugv": 0.375,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 129.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0090",
+      "position": [
+        -193.12,
+        302.26,
+        0.78
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.625,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 129.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0091",
+      "position": [
+        -222.71,
+        -191.76,
+        0.46
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.5,
+      "visible_fraction_ugv": 0.25,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 108.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0092",
+      "position": [
+        -216.69,
+        -159.81,
+        1.43
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.6,
+      "visible_fraction_ugv": 0.375,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 88.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0093",
+      "position": [
+        -200.05,
+        -202.63,
+        0.75
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.6,
+      "visible_fraction_ugv": 0.375,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 163.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0094",
+      "position": [
+        -192.06,
+        -197.6,
+        0.39
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.6,
+      "visible_fraction_ugv": 0.125,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 237.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0095",
+      "position": [
+        -237.38,
+        -127.38,
+        -0.05
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.75,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 202.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0096",
+      "position": [
+        -198.85,
+        -108.94,
+        -0.13
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.25,
+      "context": "near_collapsed_building",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 315.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0097",
+      "position": [
+        -192.38,
+        -137.66,
+        -0.07
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 0.75,
+      "context": "near_collapsed_building",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 230.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0098",
+      "position": [
+        -156.17,
+        -98.9,
+        -0.14
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 347.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0099",
+      "position": [
+        -205.33,
+        -59.43,
+        -0.19
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.75,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 295.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0100",
+      "position": [
+        -238.5,
+        20.96,
+        0.03
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.875,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 141.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0101",
+      "position": [
+        -198.33,
+        -57.31,
+        -0.19
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 0.75,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 227.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0102",
+      "position": [
+        -156.92,
+        -2.02,
+        -0.17
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 0.875,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 342.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0103",
+      "position": [
+        -240.7,
+        73.1,
+        -0.05
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.625,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 177.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0104",
+      "position": [
+        -194.06,
+        96.82,
+        0.58
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.5,
+      "visible_fraction_ugv": 0.5,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 333.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0105",
+      "position": [
+        -203.14,
+        168.66,
+        0.52
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.5,
+      "visible_fraction_ugv": 0.0,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 58.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0106",
+      "position": [
+        -192.3,
+        164.75,
+        0.15
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.65,
+      "visible_fraction_ugv": 0.375,
+      "context": "near_collapsed_building",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 328.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0107",
+      "position": [
+        -201.38,
+        67.71,
+        0.88
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.375,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 191.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0108",
+      "position": [
+        -202.66,
+        102.97,
+        0.84
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.625,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 194.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0109",
+      "position": [
+        -192.46,
+        126.3,
+        0.18
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.7,
+      "visible_fraction_ugv": 0.5,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 235.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0110",
+      "position": [
+        -184.3,
+        203.43,
+        2.46
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.75,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 101.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0111",
+      "position": [
+        -231.52,
+        319.19,
+        0.72
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.7,
+      "visible_fraction_ugv": 0.875,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 231.3,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0112",
+      "position": [
+        -236.39,
+        357.74,
+        0.77
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.65,
+      "visible_fraction_ugv": 0.75,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 201.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0113",
+      "position": [
+        -156.95,
+        330.66,
+        0.65
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.625,
+      "context": "near_collapsed_building",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 340.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0114",
+      "position": [
+        -199.87,
+        351.97,
+        0.73
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.7,
+      "visible_fraction_ugv": 0.5,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 215.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0115",
+      "position": [
+        -135.27,
+        -294.05,
+        0.32
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 1.0,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 162.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0116",
+      "position": [
+        -102.55,
+        -286.51,
+        1.09
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.65,
+      "visible_fraction_ugv": 0.125,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 276.3,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0117",
+      "position": [
+        -119.96,
+        -184.23,
+        2.1
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.875,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 124.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0118",
+      "position": [
+        -132.83,
+        -189.64,
+        0.01
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 0.875,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 202.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0119",
+      "position": [
+        -133.78,
+        -115.27,
+        0.75
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 0.75,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 171.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0120",
+      "position": [
+        -132.87,
+        -90.51,
+        0.12
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 0.75,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 173.4,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0121",
+      "position": [
+        -133.33,
+        -19.34,
+        0.02
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 0.875,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 151.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0122",
+      "position": [
+        -85.85,
+        -20.46,
+        0.77
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 309.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0123",
+      "position": [
+        -125.8,
+        95.85,
+        0.39
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.5,
+      "visible_fraction_ugv": 0.5,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 133.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0124",
+      "position": [
+        -132.68,
+        109.5,
+        1.96
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.875,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 178.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0125",
+      "position": [
+        -78.15,
+        156.41,
+        0.31
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 0.75,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 353.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0126",
+      "position": [
+        -102.33,
+        205.9,
+        0.12
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 0.75,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 85.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0127",
+      "position": [
+        -80.9,
+        224.56,
+        0.11
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.875,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 321.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0128",
+      "position": [
+        -77.44,
+        276.67,
+        1.24
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.625,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 346.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0129",
+      "position": [
+        -107.3,
+        343.66,
+        4.19
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.65,
+      "visible_fraction_ugv": 0.375,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 97.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0130",
+      "position": [
+        -22.53,
+        -460.32,
+        0.66
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.55,
+      "visible_fraction_ugv": 0.25,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 49.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0131",
+      "position": [
+        -41.57,
+        -423.14,
+        2.02
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.55,
+      "visible_fraction_ugv": 0.125,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 99.4,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0132",
+      "position": [
+        -61.79,
+        -394.79,
+        0.77
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.7,
+      "visible_fraction_ugv": 0.75,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 150.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0133",
+      "position": [
+        -15.55,
+        -376.56,
+        1.3
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.5,
+      "visible_fraction_ugv": 0.25,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 352.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0134",
+      "position": [
+        -16.59,
+        -429.17,
+        0.58
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.7,
+      "visible_fraction_ugv": 0.5,
+      "context": "near_collapsed_building",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 148.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0135",
+      "position": [
+        -60.46,
+        -302.8,
+        1.59
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.75,
+      "context": "near_collapsed_building",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 175.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0136",
+      "position": [
+        -61.91,
+        -249.47,
+        0.04
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.625,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 150.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0137",
+      "position": [
+        12.54,
+        -239.42,
+        0.55
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.625,
+      "context": "near_collapsed_building",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 73.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0138",
+      "position": [
+        -16.99,
+        -192.39,
+        -0.09
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 0.625,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 35.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0139",
+      "position": [
+        -62.7,
+        -172.13,
+        -0.06
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 0.75,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 168.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0140",
+      "position": [
+        30.16,
+        -205.19,
+        0.18
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 0.875,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 8.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0141",
+      "position": [
+        13.57,
+        -200.18,
+        0.84
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.25,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 290.4,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0143",
+      "position": [
+        -41.01,
+        -75.68,
+        1.22
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.875,
+      "context": "near_collapsed_building",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 102.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0144",
+      "position": [
+        -4.33,
+        -100.4,
+        0.71
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.55,
+      "visible_fraction_ugv": 0.0,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 113.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0145",
+      "position": [
+        17.3,
+        -113.58,
+        0.11
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.375,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 303.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0146",
+      "position": [
+        -13.97,
+        86.51,
+        0.13
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.5,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 30.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0147",
+      "position": [
+        -14.53,
+        92.79,
+        0.01
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.625,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 324.3,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0148",
+      "position": [
+        -60.95,
+        147.33,
+        0.0
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.7,
+      "visible_fraction_ugv": 0.625,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 176.4,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0149",
+      "position": [
+        -62.44,
+        180.2,
+        0.03
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 0.375,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 185.3,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0150",
+      "position": [
+        22.91,
+        48.17,
+        0.04
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 0.875,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 306.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0151",
+      "position": [
+        -18.23,
+        121.65,
+        0.57
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 0.375,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 152.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0152",
+      "position": [
+        25.7,
+        165.8,
+        -0.01
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.75,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 44.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0153",
+      "position": [
+        21.45,
+        204.36,
+        -0.04
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 0.875,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 51.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0154",
+      "position": [
+        -14.59,
+        263.14,
+        0.3
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.7,
+      "visible_fraction_ugv": 0.5,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 37.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0155",
+      "position": [
+        27.7,
+        261.41,
+        -0.11
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.75,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 36.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0156",
+      "position": [
+        -6.27,
+        308.32,
+        -0.04
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.65,
+      "visible_fraction_ugv": 1.0,
+      "context": "near_collapsed_building",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 113.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0157",
+      "position": [
+        6.27,
+        353.58,
+        1.33
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.4,
+      "visible_fraction_ugv": 0.125,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 90.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0158",
+      "position": [
+        55.64,
+        -373.75,
+        0.44
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.625,
+      "context": "near_collapsed_building",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 188.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0159",
+      "position": [
+        124.78,
+        -379.35,
+        0.11
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.25,
+      "visible_fraction_ugv": 0.0,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 337.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0160",
+      "position": [
+        149.23,
+        -384.63,
+        0.42
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.4,
+      "visible_fraction_ugv": 0.0,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 57.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0161",
+      "position": [
+        127.41,
+        -388.92,
+        3.91
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.25,
+      "visible_fraction_ugv": 0.125,
+      "context": "near_collapsed_building",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 243.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0162",
+      "position": [
+        185.3,
+        -392.7,
+        0.3
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.55,
+      "visible_fraction_ugv": 0.625,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 301.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0163",
+      "position": [
+        86.9,
+        -309.47,
+        0.59
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.45,
+      "visible_fraction_ugv": 0.375,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 348.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0164",
+      "position": [
+        74.66,
+        -256.31,
+        1.24
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.5,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 79.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0165",
+      "position": [
+        82.73,
+        -264.28,
+        -0.09
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.6,
+      "visible_fraction_ugv": 0.25,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 303.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0166",
+      "position": [
+        89.23,
+        -217.75,
+        3.76
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.5,
+      "context": "near_collapsed_building",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 340.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0167",
+      "position": [
+        87.62,
+        -163.95,
+        -0.07
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.625,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 44.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0168",
+      "position": [
+        102.19,
+        -326.3,
+        1.11
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.625,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 279.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0169",
+      "position": [
+        105.91,
+        -260.83,
+        0.49
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.45,
+      "visible_fraction_ugv": 0.375,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 285.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0170",
+      "position": [
+        117.89,
+        -198.99,
+        -0.09
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.75,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 35.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0171",
+      "position": [
+        83.43,
+        -178.17,
+        0.86
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.125,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 173.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0172",
+      "position": [
+        75.8,
+        52.51,
+        0.42
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 0.625,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 283.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0173",
+      "position": [
+        52.57,
+        97.53,
+        0.15
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.625,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 212.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0174",
+      "position": [
+        74.3,
+        162.68,
+        1.57
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.2,
+      "visible_fraction_ugv": 0.125,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 81.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0175",
+      "position": [
+        54.8,
+        196.8,
+        -0.05
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 0.75,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 137.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0176",
+      "position": [
+        82.63,
+        73.07,
+        0.14
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.25,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 177.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0177",
+      "position": [
+        92.77,
+        89.54,
+        0.49
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.7,
+      "visible_fraction_ugv": 0.375,
+      "context": "near_collapsed_building",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 251.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0178",
+      "position": [
+        82.11,
+        128.96,
+        0.04
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.45,
+      "visible_fraction_ugv": 0.25,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 225.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0179",
+      "position": [
+        109.76,
+        161.82,
+        -0.0
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.625,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 299.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0180",
+      "position": [
+        74.09,
+        222.49,
+        -0.11
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.625,
+      "context": "near_collapsed_building",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 276.4,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0181",
+      "position": [
+        50.93,
+        270.33,
+        -0.17
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.5,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 213.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0182",
+      "position": [
+        83.74,
+        262.4,
+        0.07
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.65,
+      "visible_fraction_ugv": 0.5,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 129.3,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0183",
+      "position": [
+        90.96,
+        305.76,
+        0.19
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.65,
+      "visible_fraction_ugv": 0.5,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 108.4,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0184",
+      "position": [
+        166.29,
+        -282.71,
+        0.87
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.5,
+      "visible_fraction_ugv": 0.25,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 75.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0185",
+      "position": [
+        137.2,
+        -187.88,
+        0.25
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.625,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 137.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0186",
+      "position": [
+        187.42,
+        -196.53,
+        0.1
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.875,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 328.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0187",
+      "position": [
+        134.17,
+        51.37,
+        0.09
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 0.875,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 220.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0188",
+      "position": [
+        180.58,
+        84.51,
+        0.38
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.875,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 311.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0189",
+      "position": [
+        147.54,
+        137.92,
+        0.02
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.625,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 239.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0190",
+      "position": [
+        164.53,
+        206.81,
+        0.63
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.7,
+      "visible_fraction_ugv": 0.625,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 78.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0191",
+      "position": [
+        169.8,
+        338.19,
+        3.42
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.35,
+      "visible_fraction_ugv": 0.5,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 281.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0192",
+      "position": [
+        237.99,
+        -281.68,
+        0.33
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.55,
+      "visible_fraction_ugv": 0.25,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 63.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0193",
+      "position": [
+        233.4,
+        -286.76,
+        1.42
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.45,
+      "visible_fraction_ugv": 0.25,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 285.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0194",
+      "position": [
+        241.33,
+        -319.11,
+        0.39
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.55,
+      "visible_fraction_ugv": 0.375,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 216.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0195",
+      "position": [
+        241.87,
+        -261.92,
+        1.18
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.5,
+      "visible_fraction_ugv": 0.375,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 176.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0196",
+      "position": [
+        313.32,
+        -245.88,
+        0.66
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.65,
+      "visible_fraction_ugv": 0.75,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 37.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0197",
+      "position": [
+        245.56,
+        -213.73,
+        0.28
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.45,
+      "visible_fraction_ugv": 0.375,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 341.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0198",
+      "position": [
+        243.2,
+        -167.18,
+        0.2
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.6,
+      "visible_fraction_ugv": 0.375,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 27.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0199",
+      "position": [
+        235.05,
+        -102.02,
+        0.24
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.45,
+      "visible_fraction_ugv": 0.0,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 64.4,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0200",
+      "position": [
+        244.3,
+        -107.39,
+        0.13
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.375,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 320.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0201",
+      "position": [
+        257.48,
+        -104.34,
+        0.64
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.5,
+      "visible_fraction_ugv": 0.125,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 86.4,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0202",
+      "position": [
+        258.56,
+        -108.0,
+        1.15
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.4,
+      "visible_fraction_ugv": 0.125,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 259.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0203",
+      "position": [
+        274.27,
+        -81.02,
+        0.12
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.65,
+      "visible_fraction_ugv": 0.75,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 154.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0204",
+      "position": [
+        222.77,
+        -58.07,
+        0.64
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.75,
+      "context": "near_fire",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 260.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0205",
+      "position": [
+        222.52,
+        -16.91,
+        1.65
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.5,
+      "visible_fraction_ugv": 0.125,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 258.4,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0206",
+      "position": [
+        238.87,
+        -54.43,
+        0.07
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 0.625,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 223.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0207",
+      "position": [
+        248.7,
+        27.4,
+        -0.01
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.875,
+      "context": "near_collapsed_building",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 117.3,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0208",
+      "position": [
+        312.1,
+        -33.05,
+        0.03
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.75,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 7.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0209",
+      "position": [
+        275.93,
+        -2.24,
+        0.65
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.55,
+      "visible_fraction_ugv": 0.375,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 192.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0210",
+      "position": [
+        208.04,
+        87.49,
+        0.25
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.75,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 141.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0211",
+      "position": [
+        244.71,
+        99.99,
+        0.43
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.55,
+      "visible_fraction_ugv": 0.25,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 338.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0213",
+      "position": [
+        275.6,
+        112.22,
+        1.32
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.5,
+      "visible_fraction_ugv": 0.25,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 171.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0214",
+      "position": [
+        265.56,
+        222.49,
+        0.58
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.75,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 279.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0215",
+      "position": [
+        256.38,
+        305.5,
+        0.96
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.65,
+      "visible_fraction_ugv": 0.75,
+      "context": "near_collapsed_building",
+      "occlusion": "unobstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 102.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0216",
+      "position": [
+        233.6,
+        319.65,
+        0.13
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.65,
+      "visible_fraction_ugv": 0.625,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 290.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0217",
+      "position": [
+        369.51,
+        -191.94,
+        0.74
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.45,
+      "visible_fraction_ugv": 0.375,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/crouched.usda",
+          "pose_label": "crouched",
+          "yaw_degrees": 48.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0218",
+      "position": [
+        405.28,
+        -195.77,
+        4.58
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.3,
+      "visible_fraction_ugv": 0.25,
+      "context": "near_collapsed_building",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/lying.usda",
+          "pose_label": "lying",
+          "yaw_degrees": 290.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0219",
+      "position": [
+        375.12,
+        -49.7,
+        3.86
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.4,
+      "visible_fraction_ugv": 0.375,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 326.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0220",
+      "position": [
+        374.28,
+        76.31,
+        1.78
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.35,
+      "visible_fraction_ugv": 0.25,
+      "context": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/under_rubble.usda",
+          "pose_label": "under_rubble",
+          "yaw_degrees": 167.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0221",
+      "position": [
+        -149.38,
+        -265.85,
+        0.27
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 348.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0222",
+      "position": [
+        -144.42,
+        -123.54,
+        -0.11
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 212.4,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0223",
+      "position": [
+        -147.92,
+        2.78,
+        -0.16
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.75,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 342.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0224",
+      "position": [
+        -70.95,
+        -43.31,
+        -0.06
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 346.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0225",
+      "position": [
+        -67.66,
+        -50.87,
+        -0.06
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.7,
+      "visible_fraction_ugv": 0.75,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 219.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0226",
+      "position": [
+        46.26,
+        -95.08,
+        0.0
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 143.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0227",
+      "position": [
+        45.39,
+        -118.81,
+        -0.02
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 157.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0228",
+      "position": [
+        36.58,
+        -49.49,
+        0.11
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.5,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 330.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0229",
+      "position": [
+        38.14,
+        231.7,
+        -0.09
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 323.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0230",
+      "position": [
+        43.53,
+        266.29,
+        -0.15
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.7,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 184.9,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0231",
+      "position": [
+        199.27,
+        -197.18,
+        0.18
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.7,
+      "visible_fraction_ugv": 0.5,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 156.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0232",
+      "position": [
+        200.72,
+        6.73,
+        0.06
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 166.8,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0233",
+      "position": [
+        196.22,
+        -47.21,
+        0.07
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 356.3,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0234",
+      "position": [
+        98.63,
+        -335.35,
+        -0.08
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 259.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0235",
+      "position": [
+        -204.1,
+        -146.95,
+        -0.04
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 253.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0236",
+      "position": [
+        -120.05,
+        -144.23,
+        -0.08
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.5,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 301.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0237",
+      "position": [
+        -5.02,
+        -152.9,
+        -0.07
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 62.3,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0238",
+      "position": [
+        238.62,
+        -143.77,
+        0.16
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 240.3,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0239",
+      "position": [
+        -116.55,
+        -70.64,
+        -0.12
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 64.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0240",
+      "position": [
+        -47.84,
+        -64.88,
+        -0.04
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.6,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 277.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0241",
+      "position": [
+        -181.02,
+        43.43,
+        -0.15
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 232.6,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0242",
+      "position": [
+        179.49,
+        41.17,
+        0.07
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 254.2,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0243",
+      "position": [
+        165.89,
+        35.08,
+        0.09
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 99.4,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0244",
+      "position": [
+        215.45,
+        42.2,
+        0.03
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.6,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 308.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_0245",
+      "position": [
+        225.41,
+        35.4,
+        0.02
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.7,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 128.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_sc_veh_0055",
+      "position": [
+        -147.79,
+        2.84,
+        -0.16
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.75,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 342.7,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_sc_veh_0072",
+      "position": [
+        -70.52,
+        -43.54,
+        -0.06
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 346.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_sc_veh_0073",
+      "position": [
+        -68.04,
+        -51.01,
+        -0.06
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.75,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 219.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_sc_veh_0088",
+      "position": [
+        45.9,
+        -94.85,
+        0.0
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 143.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_sc_veh_0089",
+      "position": [
+        45.17,
+        -118.66,
+        -0.02
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.75,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 157.0,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_sc_veh_0091",
+      "position": [
+        37.14,
+        -49.53,
+        0.03
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 330.5,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_sc_veh_0216",
+      "position": [
+        -4.86,
+        -152.86,
+        -0.07
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 62.3,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_sc_veh_0230",
+      "position": [
+        -116.38,
+        -70.41,
+        -0.12
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.75,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 64.1,
+          "verified_static_collision": true
+        }
+      ]
+    },
+    {
+      "id": "cand_sc_veh_0232",
+      "position": [
+        -47.86,
+        -65.34,
+        -0.04
+      ],
+      "verified_static_collision": true,
+      "visible_fraction_uav": 0.7,
+      "visible_fraction_ugv": 0.75,
+      "context": "overturned_vehicle",
+      "occlusion": "partially_obstructed",
+      "poses": [
+        {
+          "asset_file": "survivor_assets/in_overturned_car.usda",
+          "pose_label": "in_overturned_car",
+          "yaw_degrees": 277.2,
+          "verified_static_collision": true
+        }
+      ]
+    }
+  ]
+}

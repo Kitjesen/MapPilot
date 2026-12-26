@@ -1,0 +1,1111 @@
+schema: lingtu.sim.scenario-package.v1
+id: disaster_urban_earthquake_fire_l3_search
+version: 1.0.0
+kind: scenario
+description: BVH-verified multi-target post-disaster survivor search task (48 survivors in variant v1, 5 variants under variants/).
+world: disaster_urban_earthquake_fire_l3@1.0.0
+entities:
+  - entity_id: surv_v1_001
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [38.34, -159.86, -0.07]
+      quaternion_wxyz: [-0.61429, -0.0, 0.0, 0.78908]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorCapsule
+      projection: visual/entity.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261224
+      parameters:
+        pose_label: upright
+        occlusion: unobstructed
+        visible_fraction_uav: 1.0
+        context: evacuation_route
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_002
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [347.65, -409.95, 0.55]
+      quaternion_wxyz: [-0.78206, -0.0, 0.0, 0.6232]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorCapsule
+      projection: visual/entity.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261225
+      parameters:
+        pose_label: upright
+        occlusion: unobstructed
+        visible_fraction_uav: 0.95
+        context: shelter_plaza
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_003
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [354.20, 372.63, 0.63]
+      quaternion_wxyz: [-0.40833, -0.0, 0.0, 0.91283]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorCapsule
+      projection: visual/entity.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261226
+      parameters:
+        pose_label: upright
+        occlusion: unobstructed
+        visible_fraction_uav: 1.0
+        context: shelter_plaza
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_004
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-70.60, 27.55, -0.05]
+      quaternion_wxyz: [-0.66458, -0.0, 0.0, 0.74722]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorCapsule
+      projection: visual/entity.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261227
+      parameters:
+        pose_label: upright
+        occlusion: unobstructed
+        visible_fraction_uav: 1.0
+        context: evacuation_route
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_005
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [92.77, 89.54, 0.49]
+      quaternion_wxyz: [-0.58637, -0.0, 0.0, 0.81004]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorCapsule
+      projection: visual/entity.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261228
+      parameters:
+        pose_label: crouched
+        occlusion: unobstructed
+        visible_fraction_uav: 0.7
+        context: near_collapsed_building
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_006
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-192.30, 164.75, 0.15]
+      quaternion_wxyz: [-0.96293, -0.0, 0.0, 0.26976]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorCapsule
+      projection: visual/entity.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261229
+      parameters:
+        pose_label: crouched
+        occlusion: unobstructed
+        visible_fraction_uav: 0.65
+        context: near_collapsed_building
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_007
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-265.54, -104.08, -0.04]
+      quaternion_wxyz: [0.81714, 0.0, 0.0, 0.57643]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorCapsule
+      projection: visual/entity.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261230
+      parameters:
+        pose_label: crouched
+        occlusion: unobstructed
+        visible_fraction_uav: 0.75
+        context: near_collapsed_building
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_008
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-6.27, 308.32, -0.04]
+      quaternion_wxyz: [0.55194, 0.0, 0.0, 0.83389]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorCapsule
+      projection: visual/entity.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261231
+      parameters:
+        pose_label: crouched
+        occlusion: unobstructed
+        visible_fraction_uav: 0.65
+        context: near_collapsed_building
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_009
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-347.18, 177.66, 0.39]
+      quaternion_wxyz: [-0.91845, -0.0, 0.0, 0.39555]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorCapsule
+      projection: visual/entity.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261232
+      parameters:
+        pose_label: upright
+        occlusion: unobstructed
+        visible_fraction_uav: 1.0
+        context: shelter_plaza
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_010
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-147.80, -136.09, -0.09]
+      quaternion_wxyz: [0.63, 0.0, 0.0, 0.7766]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorCapsule
+      projection: visual/entity.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261233
+      parameters:
+        pose_label: crouched
+        occlusion: unobstructed
+        visible_fraction_uav: 0.95
+        context: evacuation_route
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_011
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-16.59, -429.17, 0.58]
+      quaternion_wxyz: [0.27564, 0.0, 0.0, 0.96126]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorCapsule
+      projection: visual/entity.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261234
+      parameters:
+        pose_label: crouched
+        occlusion: unobstructed
+        visible_fraction_uav: 0.7
+        context: near_collapsed_building
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_012
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [470.93, -444.53, 0.37]
+      quaternion_wxyz: [0.44932, 0.0, 0.0, 0.89337]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorCapsule
+      projection: visual/entity.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261235
+      parameters:
+        pose_label: upright
+        occlusion: unobstructed
+        visible_fraction_uav: 0.95
+        context: shelter_plaza
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_013
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [74.66, -256.31, 1.24]
+      quaternion_wxyz: [0.76828, 0.0, 0.0, 0.64011]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261236
+      parameters:
+        pose_label: lying
+        occlusion: partially_obstructed
+        visible_fraction_uav: 0.8
+        context: near_collapsed_building
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_014
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [470.12, 180.31, 0.22]
+      quaternion_wxyz: [0.52918, 0.0, 0.0, 0.84851]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261237
+      parameters:
+        pose_label: lying
+        occlusion: partially_obstructed
+        visible_fraction_uav: 1.0
+        context: shelter_plaza
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_015
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [169.80, 338.19, 3.42]
+      quaternion_wxyz: [-0.77605, -0.0, 0.0, 0.63068]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261238
+      parameters:
+        pose_label: lying
+        occlusion: partially_obstructed
+        visible_fraction_uav: 0.35
+        context: near_collapsed_building
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_016
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [241.87, -261.92, 1.18]
+      quaternion_wxyz: [0.03316, 0.0, 0.0, 0.99945]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorCapsule
+      projection: visual/entity.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261239
+      parameters:
+        pose_label: crouched
+        occlusion: partially_obstructed
+        visible_fraction_uav: 0.5
+        context: near_collapsed_building
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_017
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [243.20, -167.18, 0.20]
+      quaternion_wxyz: [0.97093, 0.0, 0.0, 0.23938]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261240
+      parameters:
+        pose_label: lying
+        occlusion: partially_obstructed
+        visible_fraction_uav: 0.6
+        context: near_collapsed_building
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_018
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [165.89, 35.08, 0.09]
+      quaternion_wxyz: [0.64679, 0.0, 0.0, 0.76267]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261241
+      parameters:
+        pose_label: in_overturned_car
+        occlusion: partially_obstructed
+        visible_fraction_uav: 0.85
+        context: overturned_vehicle
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_019
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-5.02, -152.90, -0.07]
+      quaternion_wxyz: [0.85582, 0.0, 0.0, 0.51728]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261242
+      parameters:
+        pose_label: in_overturned_car
+        occlusion: partially_obstructed
+        visible_fraction_uav: 0.85
+        context: overturned_vehicle
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_020
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-342.31, -108.00, 0.70]
+      quaternion_wxyz: [-0.57715, -0.0, 0.0, 0.81664]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261243
+      parameters:
+        pose_label: lying
+        occlusion: partially_obstructed
+        visible_fraction_uav: 0.45
+        context: near_collapsed_building
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_021
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [238.62, -143.77, 0.16]
+      quaternion_wxyz: [-0.50227, -0.0, 0.0, 0.86471]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261244
+      parameters:
+        pose_label: in_overturned_car
+        occlusion: partially_obstructed
+        visible_fraction_uav: 0.75
+        context: overturned_vehicle
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_022
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [45.90, -94.85, 0.00]
+      quaternion_wxyz: [0.31316, 0.0, 0.0, 0.9497]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261245
+      parameters:
+        pose_label: in_overturned_car
+        occlusion: partially_obstructed
+        visible_fraction_uav: 0.85
+        context: overturned_vehicle
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_023
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [215.45, 42.20, 0.03]
+      quaternion_wxyz: [-0.89918, -0.0, 0.0, 0.43759]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261246
+      parameters:
+        pose_label: in_overturned_car
+        occlusion: partially_obstructed
+        visible_fraction_uav: 0.6
+        context: overturned_vehicle
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_024
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-70.95, -43.31, -0.06]
+      quaternion_wxyz: [-0.99255, -0.0, 0.0, 0.12187]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261247
+      parameters:
+        pose_label: in_overturned_car
+        occlusion: partially_obstructed
+        visible_fraction_uav: 0.75
+        context: overturned_vehicle
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_025
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [86.90, -309.47, 0.59]
+      quaternion_wxyz: [-0.99531, -0.0, 0.0, 0.09671]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorCapsule
+      projection: visual/entity.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261248
+      parameters:
+        pose_label: crouched
+        occlusion: partially_obstructed
+        visible_fraction_uav: 0.45
+        context: near_collapsed_building
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_026
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-385.83, -272.21, 0.66]
+      quaternion_wxyz: [0.99744, 0.0, 0.0, 0.0715]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261249
+      parameters:
+        pose_label: lying
+        occlusion: partially_obstructed
+        visible_fraction_uav: 1.0
+        context: shelter_plaza
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_027
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-204.10, -146.95, -0.04]
+      quaternion_wxyz: [-0.59622, -0.0, 0.0, 0.80282]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261250
+      parameters:
+        pose_label: in_overturned_car
+        occlusion: partially_obstructed
+        visible_fraction_uav: 0.85
+        context: overturned_vehicle
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_028
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-288.77, -190.63, 0.29]
+      quaternion_wxyz: [-0.31316, -0.0, 0.0, 0.9497]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261251
+      parameters:
+        pose_label: lying
+        occlusion: partially_obstructed
+        visible_fraction_uav: 0.55
+        context: near_collapsed_building
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_029
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [43.53, 266.29, -0.15]
+      quaternion_wxyz: [-0.04275, -0.0, 0.0, 0.99909]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261252
+      parameters:
+        pose_label: in_overturned_car
+        occlusion: partially_obstructed
+        visible_fraction_uav: 0.7
+        context: overturned_vehicle
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_030
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-18.23, 121.65, 0.57]
+      quaternion_wxyz: [0.23514, 0.0, 0.0, 0.97196]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261253
+      parameters:
+        pose_label: lying
+        occlusion: partially_obstructed
+        visible_fraction_uav: 0.95
+        context: near_collapsed_building
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_031
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-287.93, 239.38, 4.26]
+      quaternion_wxyz: [-0.99434, -0.0, 0.0, 0.10626]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261254
+      parameters:
+        pose_label: lying
+        occlusion: partially_obstructed
+        visible_fraction_uav: 0.45
+        context: near_collapsed_building
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_032
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [180.58, 84.51, 0.38]
+      quaternion_wxyz: [-0.91319, -0.0, 0.0, 0.40753]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261255
+      parameters:
+        pose_label: lying
+        occlusion: partially_obstructed
+        visible_fraction_uav: 0.85
+        context: near_collapsed_building
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_033
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [241.33, -319.11, 0.39]
+      quaternion_wxyz: [-0.31648, -0.0, 0.0, 0.9486]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261256
+      parameters:
+        pose_label: lying
+        occlusion: partially_obstructed
+        visible_fraction_uav: 0.55
+        context: near_collapsed_building
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_034
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-132.83, -189.64, 0.01]
+      quaternion_wxyz: [-0.19081, -0.0, 0.0, 0.98163]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261257
+      parameters:
+        pose_label: under_rubble
+        occlusion: heavily_occluded
+        visible_fraction_uav: 0.95
+        context: under_rubble
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_035
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-135.27, -294.05, 0.32]
+      quaternion_wxyz: [0.15471, 0.0, 0.0, 0.98796]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261258
+      parameters:
+        pose_label: under_rubble
+        occlusion: heavily_occluded
+        visible_fraction_uav: 0.85
+        context: under_rubble
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_036
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-354.98, 88.61, 0.53]
+      quaternion_wxyz: [0.33463, 0.0, 0.0, 0.94235]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261259
+      parameters:
+        pose_label: under_rubble
+        occlusion: heavily_occluded
+        visible_fraction_uav: 0.75
+        context: under_rubble
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_037
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [109.76, 161.82, -0.00]
+      quaternion_wxyz: [-0.86163, -0.0, 0.0, 0.50754]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261260
+      parameters:
+        pose_label: under_rubble
+        occlusion: heavily_occluded
+        visible_fraction_uav: 0.85
+        context: under_rubble
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_038
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-132.87, -90.51, 0.12]
+      quaternion_wxyz: [0.05756, 0.0, 0.0, 0.99834]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261261
+      parameters:
+        pose_label: under_rubble
+        occlusion: heavily_occluded
+        visible_fraction_uav: 1.0
+        context: under_rubble
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_039
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [21.45, 204.36, -0.04]
+      quaternion_wxyz: [0.89956, 0.0, 0.0, 0.4368]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261262
+      parameters:
+        pose_label: under_rubble
+        occlusion: heavily_occluded
+        visible_fraction_uav: 1.0
+        context: under_rubble
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_040
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-41.57, -423.14, 2.02]
+      quaternion_wxyz: [0.64679, 0.0, 0.0, 0.76267]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261263
+      parameters:
+        pose_label: under_rubble
+        occlusion: heavily_occluded
+        visible_fraction_uav: 0.55
+        context: under_rubble
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_041
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-348.81, 266.37, 2.92]
+      quaternion_wxyz: [0.54975, 0.0, 0.0, 0.83533]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261264
+      parameters:
+        pose_label: under_rubble
+        occlusion: heavily_occluded
+        visible_fraction_uav: 0.55
+        context: under_rubble
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_042
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [313.32, -245.88, 0.66]
+      quaternion_wxyz: [0.94609, 0.0, 0.0, 0.32392]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261265
+      parameters:
+        pose_label: under_rubble
+        occlusion: heavily_occluded
+        visible_fraction_uav: 0.65
+        context: under_rubble
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_043
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-191.55, 262.12, 0.54]
+      quaternion_wxyz: [0.42499, 0.0, 0.0, 0.9052]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261266
+      parameters:
+        pose_label: under_rubble
+        occlusion: heavily_occluded
+        visible_fraction_uav: 0.55
+        context: under_rubble
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_044
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [-61.91, -249.47, 0.04]
+      quaternion_wxyz: [0.25376, 0.0, 0.0, 0.96727]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261267
+      parameters:
+        pose_label: under_rubble
+        occlusion: heavily_occluded
+        visible_fraction_uav: 0.8
+        context: under_rubble
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_045
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [22.91, 48.17, 0.04]
+      quaternion_wxyz: [-0.8914, -0.0, 0.0, 0.45321]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261268
+      parameters:
+        pose_label: under_rubble
+        occlusion: heavily_occluded
+        visible_fraction_uav: 1.0
+        context: under_rubble
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_046
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [82.63, 73.07, 0.14]
+      quaternion_wxyz: [0.02007, 0.0, 0.0, 0.9998]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261269
+      parameters:
+        pose_label: under_rubble
+        occlusion: heavily_occluded
+        visible_fraction_uav: 0.85
+        context: under_rubble
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_047
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [117.89, -198.99, -0.09]
+      quaternion_wxyz: [0.9524, 0.0, 0.0, 0.30486]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261270
+      parameters:
+        pose_label: under_rubble
+        occlusion: heavily_occluded
+        visible_fraction_uav: 0.9
+        context: under_rubble
+        mission_budget_s: 600
+    semantic_class: survivor
+  - entity_id: surv_v1_048
+    entity_type: pedestrian
+    authority: scenario
+    initial_transform:
+      position_m: [13.57, -200.18, 0.84]
+      quaternion_wxyz: [-0.82115, -0.0, 0.0, 0.57071]
+    physics_proxy:
+      mode: kinematic
+      mjcf: physics/survivor_lying_capsule.xml
+      attach_root: proxy_root
+    visual:
+      binding: EntityVisual:SurvivorLyingCapsule
+      projection: visual/entity_lying.visual-projection.json
+    behavior:
+      profile: stationary_survivor
+      seed: 20261271
+      parameters:
+        pose_label: under_rubble
+        occlusion: heavily_occluded
+        visible_fraction_uav: 0.75
+        context: under_rubble
+        mission_budget_s: 600
+    semantic_class: survivor

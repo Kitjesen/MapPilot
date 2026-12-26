@@ -1,0 +1,55 @@
+{
+  "schema": "lingtu.sim.world-provenance.v1",
+  "generator": "sim.tools.worlds.forma_daxuerd.compiler",
+  "forma_version": "forma 0.4.5",
+  "layout_sha256": "7ba6bf33776432fa2f230b4a5401c57dc29f6f87cf5fde48fc2c104c5701b4bf",
+  "forma_wall_ms": 120.93,
+  "zero_interpenetration_verified": true,
+  "spawn_clearance": {
+    "spawn_m": [
+      26.0,
+      -4.5,
+      0.0
+    ],
+    "corridor_x_m": [
+      24.5,
+      52.0
+    ],
+    "corridor_y_m": [
+      -5.05,
+      -3.95
+    ],
+    "supported": true,
+    "blockers": []
+  },
+  "entity_counts": {
+    "total": 446,
+    "collision": 181,
+    "visual_only": 265
+  },
+  "glb_bytes": 96816,
+  "mjcf_bytes": 86852,
+  "nav_truth_grid": {
+    "shape": [
+      1850,
+      320,
+      41
+    ],
+    "voxel_size_m": 0.1,
+    "occupied_voxels": 4649586,
+    "bytes": 224890
+  },
+  "forma_inspect_invariants": {
+    "verts": 5072,
+    "tris": 8360,
+    "watertight": true,
+    "non_manifold_edges": 0,
+    "boundary_edges": 0,
+    "components": 446,
+    "size": [
+      620.0,
+      620.0,
+      16.249800011515617
+    ]
+  }
+}

@@ -1,0 +1,52 @@
+schema: lingtu.sim.world-package.v1
+id: daxuerd_forma
+version: 1.0.0
+kind: world
+description: Single-source Forma 0.4.5 Daxue Rd corridor with zero-interpenetration
+  MuJoCo 4.1 physics, 0.10 m nav-truth grid, and UE 5.8 RobotSimUE bridge.
+physics:
+  mjcf: physics/daxuerd_forma.xml
+  global_policy:
+    timestep_s: 0.005
+    integrator: implicitfast
+    solver: newton
+    iterations: 100
+    gravity_mps2:
+    - 0.0
+    - 0.0
+    - -9.81
+visual:
+  binding: WorldVisual:daxuerd_forma
+  level: /Game/RobotSim/Maps/DaxueRd_Forma
+  projection: visual/world.visual-projection.json
+entities: []
+provenance:
+  path: provenance/generation.json
+content:
+  files:
+  - path: physics/daxuerd_forma.xml
+    size: 86852
+  - path: visual/daxuerd_forma.glb
+    size: 96816
+  - path: visual/daxuerd_forma_quad.png
+    size: 42228
+  - path: visual/world.visual-projection.json
+    size: 2250
+  - path: visual/ue_import.recipe.json
+    size: 1394
+  - path: visual/ue_asset_overrides.json
+    size: 6727
+  - path: generated/daxuerd_forma.forma
+    size: 84772
+  - path: generated/semantic-entities.json
+    size: 239902
+  - path: generated/heightfield_f32.bin
+    size: 8588
+  - path: generated/nav_truth_grid.npz
+    size: 224890
+  - path: provenance/generation.json
+    size: 1124
+  provenance:
+    path: provenance/generation.json
+  visual_projection:
+    path: visual/world.visual-projection.json

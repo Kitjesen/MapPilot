@@ -1,0 +1,124 @@
+{
+  "schema": "lingtu.sim.ue-visual-overrides.v1",
+  "world_package": "daxuerd_forma@1.0.0",
+  "resolution_order": [
+    "fab_or_tripo_override",
+    "external_cc0_asset",
+    "robotsimue_builtin_fallback"
+  ],
+  "notes": "Set fab_or_tripo_override to a /Game/... asset (e.g. Fab City Streets or Tripo /Game/RobotSim/Staging/Tripo/...) to hot-swap without changing code.",
+  "bindings": {
+    "road_asphalt": {
+      "kind": "material",
+      "fab_or_tripo_override": null,
+      "example_override": "/Game/CityStreets/Materials/MI_Asphalt_Main",
+      "external_cc0_asset": "build/daxuerd-urban-ue/external_assets/polyhaven/textures/asphalt_04/2k/asphalt_04_diff_2k.jpg",
+      "robotsimue_builtin_fallback": "/Game/RobotSim/Worlds/FactoryParkHF/Materials/IndustrialRealismV2/MI_FP_asphalt_road_9e1a55c370"
+    },
+    "bike_lane": {
+      "kind": "material",
+      "fab_or_tripo_override": null,
+      "example_override": "/Game/CityStreets/Materials/MI_BikeLane_Green",
+      "external_cc0_asset": "build/daxuerd-urban-ue/external_assets/polyhaven/textures/asphalt_04/2k/asphalt_04_nor_gl_2k.jpg",
+      "robotsimue_builtin_fallback": "/Game/RobotSim/Worlds/FactoryParkHF/Materials/Photographic/M_PhotographicWorld"
+    },
+    "sidewalk": {
+      "kind": "material",
+      "fab_or_tripo_override": null,
+      "example_override": "/Game/CityStreets/Materials/MI_Sidewalk_Tile",
+      "external_cc0_asset": "build/daxuerd-urban-ue/external_assets/polyhaven/textures/brick_pavement_02/2k/brick_pavement_02_diff_2k.jpg",
+      "robotsimue_builtin_fallback": "/Game/RobotSim/Lookdev/InspectionMaterials20261016/MI_FP_concrete_curb_4f77f8657e"
+    },
+    "curb": {
+      "kind": "material",
+      "fab_or_tripo_override": null,
+      "example_override": "/Game/CityStreets/Materials/MI_Curb_Granite",
+      "external_cc0_asset": "build/daxuerd-urban-ue/external_assets/polyhaven/textures/concrete_floor_worn_001/2k/concrete_floor_worn_001_diff_2k.jpg",
+      "robotsimue_builtin_fallback": "/Game/RobotSim/Worlds/FactoryParkHF/Materials/IndustrialRealismV2/MI_FP_curb_concrete_curb_f4a11987a1"
+    },
+    "building_facade": {
+      "kind": "static_mesh",
+      "fab_or_tripo_override": null,
+      "example_override": "/Game/CityStreets/Meshes/SM_Storefront_Module_A",
+      "external_cc0_asset": "build/daxuerd-urban-ue/external_assets/polyhaven/models/modular_urban_apartments_facade/2k/modular_urban_apartments_facade_2k.gltf",
+      "robotsimue_builtin_fallback": "/Game/Materials/MI_BrickWallBlend"
+    },
+    "storefront_glass": {
+      "kind": "material",
+      "fab_or_tripo_override": null,
+      "example_override": "/Game/CityStreets/Materials/MI_ShopGlass",
+      "external_cc0_asset": "build/daxuerd-urban-ue/external_assets/polyhaven/models/rollershutter_door/1k/rollershutter_door_1k.gltf",
+      "robotsimue_builtin_fallback": "/Game/Materials/M_GlassWithRoughness"
+    },
+    "street_tree": {
+      "kind": "static_mesh",
+      "fab_or_tripo_override": null,
+      "example_override": "/Game/CityStreets/Foliage/SM_LondonPlane_Tree",
+      "external_cc0_asset": "build/daxuerd-urban-ue/external_assets/polyhaven/models/jacaranda_tree/2k/jacaranda_tree_2k.gltf",
+      "robotsimue_builtin_fallback": "/Game/RobotSim/Worlds/ForestHF2km/Assets/SM_Forest_Birch_final"
+    },
+    "vehicle_sedan": {
+      "kind": "static_mesh",
+      "fab_or_tripo_override": null,
+      "example_override": "/Game/CitySample/Vehicles/SM_Sedan_Modern",
+      "external_cc0_asset": "build/daxuerd-urban-ue/external_assets/fuel/suv/meshes/suv.obj",
+      "robotsimue_builtin_fallback": "/Game/Materials/M_TruckMetallic_Master"
+    },
+    "street_lamp": {
+      "kind": "static_mesh",
+      "fab_or_tripo_override": null,
+      "example_override": "/Game/RobotSim/Staging/Tripo/SM_Shanghai_StreetLamp",
+      "external_cc0_asset": "build/daxuerd-urban-ue/external_assets/polyhaven/models/street_lamp_01/1k/street_lamp_01_1k.gltf",
+      "robotsimue_builtin_fallback": "/Game/Meshes/SM_Lamp03"
+    },
+    "street_seating": {
+      "kind": "static_mesh",
+      "fab_or_tripo_override": null,
+      "example_override": "/Game/RobotSim/Staging/Tripo/SM_Cafe_Bench",
+      "external_cc0_asset": "build/daxuerd-urban-ue/external_assets/polyhaven/models/modular_street_seating/1k/modular_street_seating_1k.gltf",
+      "robotsimue_builtin_fallback": "/Game/Meshes/SM_Chair01"
+    },
+    "trash_bin": {
+      "kind": "static_mesh",
+      "fab_or_tripo_override": null,
+      "example_override": "/Game/RobotSim/Staging/Tripo/SM_Shanghai_TrashBin",
+      "external_cc0_asset": "build/daxuerd-urban-ue/external_assets/polyhaven/models/metal_trash_can/1k/metal_trash_can_1k.gltf",
+      "robotsimue_builtin_fallback": "/Game/Meshes/SM_PlasticBin01"
+    },
+    "utility_box": {
+      "kind": "static_mesh",
+      "fab_or_tripo_override": null,
+      "example_override": "/Game/RobotSim/Staging/Tripo/SM_Street_PowerBox",
+      "external_cc0_asset": "build/daxuerd-urban-ue/external_assets/polyhaven/models/utility_box_01/1k/utility_box_01_1k.gltf",
+      "robotsimue_builtin_fallback": "/Game/Meshes/SM_AssemblyLineBox01"
+    },
+    "fire_hydrant": {
+      "kind": "static_mesh",
+      "fab_or_tripo_override": null,
+      "example_override": "/Game/RobotSim/Staging/Tripo/SM_China_FireHydrant",
+      "external_cc0_asset": "build/daxuerd-urban-ue/external_assets/polyhaven/models/fire_hydrant/1k/fire_hydrant_1k.gltf",
+      "robotsimue_builtin_fallback": "/Game/Meshes/SM_Canister01"
+    },
+    "coffee_cart": {
+      "kind": "static_mesh",
+      "fab_or_tripo_override": null,
+      "example_override": "/Game/RobotSim/Staging/Tripo/SM_Daxue_CoffeeCart",
+      "external_cc0_asset": "build/daxuerd-urban-ue/external_assets/polyhaven/models/CoffeeCart_01/1k/CoffeeCart_01_1k.gltf",
+      "robotsimue_builtin_fallback": "/Game/Meshes/SM_AssemblyLineTable02"
+    },
+    "delivery_locker": {
+      "kind": "static_mesh",
+      "fab_or_tripo_override": null,
+      "example_override": "/Game/RobotSim/Staging/Tripo/SM_HiveBox_Locker",
+      "external_cc0_asset": "build/daxuerd-urban-ue/external_assets/polyhaven/models/utility_box_01/1k/utility_box_01_1k.gltf",
+      "robotsimue_builtin_fallback": "/Game/Meshes/SM_AssemblyLineBox02"
+    },
+    "bollard": {
+      "kind": "static_mesh",
+      "fab_or_tripo_override": null,
+      "example_override": "/Game/RobotSim/Staging/Tripo/SM_Smart_Bollard",
+      "external_cc0_asset": "build/daxuerd-urban-ue/external_assets/polyhaven/models/concrete_road_barrier_02/1k/concrete_road_barrier_02_1k.gltf",
+      "robotsimue_builtin_fallback": "/Game/Materials/M_BaseMetal"
+    }
+  }
+}

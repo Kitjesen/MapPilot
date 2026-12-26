@@ -1,0 +1,71 @@
+{
+  "schema": "lingtu.sim.world-provenance.v1",
+  "generator": "sim.tools.worlds.disaster_world.v2",
+  "blender_version": "4.5.3 LTS",
+  "config": {
+    "disaster": "earthquake",
+    "locality": "urban",
+    "level": 3,
+    "size_m": 1000.0,
+    "terrain": "gentle",
+    "seed": 20261224,
+    "terrain_seed": 101,
+    "power_seed": 202,
+    "occupancy_period": "day",
+    "survivor_count": 48,
+    "variant_count": 5,
+    "secondary_fire": true,
+    "wind_deg": 32.0,
+    "physics_core_radius_m": 145.0,
+    "physics_frames": 96
+  },
+  "summary": {
+    "blocks": 103,
+    "buildings": 394,
+    "roads": 20,
+    "road_segments": 202,
+    "intersections": 100,
+    "trees": 837,
+    "vehicles": 315,
+    "streetlamps": 426,
+    "street_props": 84,
+    "fire_sites": 6,
+    "road_hazards": 45,
+    "candidates": 253,
+    "survivors_per_variant": {
+      "v1": 48,
+      "v2": 48,
+      "v3": 48,
+      "v4": 48,
+      "v5": 48
+    },
+    "damage_grade_counts": {
+      "None": 23,
+      "Light": 89,
+      "Moderate": 123,
+      "Heavy": 74,
+      "Severe": 50,
+      "Destroyed": 35
+    }
+  },
+  "mujoco_geom_counts": {
+    "buildings": 394,
+    "hazards": 45,
+    "vehicles": 306,
+    "trees": 837,
+    "lamps": 426,
+    "settled_debris": 86
+  },
+  "external_renders": {
+    "glb_path": "D:\\inovxio\\brain\\lingtu\\sim\\output\\disaster_world\\disaster_urban_earthquake_fire_l3\\scene_preview.glb",
+    "glb_bytes": 49835552,
+    "geometry_usdc_path": null,
+    "geometry_sha256": "74a6860d241ef840258e8a68d9e65b4ff57f230aad4bf74b01dac1fdcd322ec6",
+    "cycles_renders": [
+      "D:\\inovxio\\brain\\lingtu\\sim\\output\\disaster_world\\disaster_urban_earthquake_fire_l3\\cycles_renders\\cycles_01_aerial_epicenter.png",
+      "D:\\inovxio\\brain\\lingtu\\sim\\output\\disaster_world\\disaster_urban_earthquake_fire_l3\\cycles_renders\\cycles_02_street_daylight.png",
+      "D:\\inovxio\\brain\\lingtu\\sim\\output\\disaster_world\\disaster_urban_earthquake_fire_l3\\cycles_renders\\cycles_03_survivor_closeup.png",
+      "D:\\inovxio\\brain\\lingtu\\sim\\output\\disaster_world\\disaster_urban_earthquake_fire_l3\\cycles_renders\\cycles_04_dusk_fire.png"
+    ]
+  }
+}

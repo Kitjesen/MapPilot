@@ -1,0 +1,85 @@
+{
+  "schema": "lingtu.sim.entity-visual-projection.v1",
+  "binding": "EntityVisual:SurvivorLyingCapsule",
+  "package": {
+    "id": "disaster_urban_earthquake_fire_l3_search",
+    "version": "1.0.0",
+    "manifest": "scenario.package.yaml"
+  },
+  "mjcf": {
+    "path": "physics/survivor_lying_capsule.xml"
+  },
+  "components": [
+    {
+      "local_body_id": "proxy_root",
+      "body_frame_id": "proxy_root",
+      "visual_id": "survivor_capsule",
+      "visual_frame_id": "proxy_root/visual/survivor_capsule",
+      "asset_key": "EntityVisual:SurvivorLyingCapsule/proxy_root/visual/survivor_capsule",
+      "geometry": {
+        "kind": "primitive",
+        "primitive": "capsule",
+        "size": [
+          0.26,
+          0.56
+        ]
+      },
+      "unreal": {
+        "representation": "component",
+        "component_class": "/Script/Engine.CapsuleComponent",
+        "radius_m": 0.26,
+        "cylinder_half_length_m": 0.56,
+        "capsule_half_height_m": 0.82,
+        "dimensions_m": [
+          0.52,
+          0.52,
+          1.64
+        ]
+      },
+      "local_transform": {
+        "position_m": [
+          0.0,
+          0.0,
+          0.26
+        ],
+        "quaternion_wxyz": [
+          0.7071,
+          0.0,
+          0.7071,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "material_key": null,
+      "material": {
+        "source": "compiler_default",
+        "key": null,
+        "pbr": {
+          "base_color_rgba": [
+            0.62,
+            0.24,
+            0.14,
+            1.0
+          ],
+          "metallic": 0.0,
+          "roughness": 0.88
+        }
+      },
+      "source": {
+        "manifest_schema": "lingtu.sim.scenario-package.v1",
+        "package": {
+          "id": "disaster_urban_earthquake_fire_l3_search",
+          "version": "1.0.0",
+          "manifest": "scenario.package.yaml"
+        },
+        "mjcf": {
+          "path": "physics/survivor_lying_capsule.xml"
+        }
+      }
+    }
+  ]
+}

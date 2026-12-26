@@ -1,0 +1,83 @@
+{
+  "schema": "lingtu.sim.world-visual-projection.v1",
+  "binding": "WorldVisual:disaster_urban_earthquake_fire_l3",
+  "level": "/Game/RobotSim/Generated/disaster_urban_earthquake_fire_l3/Maps/disaster_urban_earthquake_fire_l3",
+  "package": {
+    "id": "disaster_urban_earthquake_fire_l3",
+    "version": "1.0.0",
+    "manifest": "world.package.yaml",
+    "provenance": "provenance/generation.json"
+  },
+  "entities": [],
+  "spawn_alignment": {
+    "aligned_to_heightmap": true,
+    "position_m": [
+      -245.11,
+      212.49,
+      0.91
+    ]
+  },
+  "terrain": {
+    "extent_m": [
+      1000.0,
+      1000.0
+    ],
+    "grid_px": [
+      129,
+      129
+    ],
+    "sample_spacing_m": [
+      7.8125,
+      7.8125
+    ],
+    "physics_bounds_m": {
+      "min_m": [
+        -500.0,
+        -500.0,
+        -0.45899999141693115
+      ],
+      "max_m": [
+        500.0,
+        500.0,
+        81.48800003528595
+      ]
+    },
+    "visual_bounds_m": {
+      "min_m": [
+        -500.0,
+        -500.0,
+        -0.45899999141693115
+      ],
+      "max_m": [
+        500.0,
+        500.0,
+        81.48800003528595
+      ]
+    },
+    "assets": [
+      {
+        "path": "generated/heightfield_f32.bin",
+        "bytes": 66572,
+        "collision": true,
+        "role": "mujoco_f32_heightfield"
+      },
+      {
+        "path": "physics/disaster_urban_earthquake_fire_l3.xml",
+        "bytes": 356803,
+        "collision": true,
+        "role": "mujoco_physics_world"
+      },
+      {
+        "path": "generated/manifest.json",
+        "bytes": 2990,
+        "collision": false,
+        "role": "disasterworld_manifest"
+      }
+    ]
+  },
+  "units": {
+    "handedness": "RH",
+    "length": "m",
+    "up_axis": "Z"
+  }
+}

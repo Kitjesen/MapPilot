@@ -1,0 +1,70 @@
+# Online GRPO configuration for Qwen3.5-4B LightNav-0.5 VLN post-training on Linux GPU clusters.
+schema: lingtu.vln_grpo.v1
+
+model:
+  sft_checkpoint: artifacts/vln_sft_ckpt
+  reference_model: artifacts/vln_sft_ckpt
+  action_tokenizer_dir: artifacts/vln_sft_ckpt/action_tokenizer
+  dtype: bfloat16
+  posxy_axis_bins: 100
+  max_new_tokens: 16
+  skip_cot_prefix: "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+algorithm:
+  method: grpo
+  group_size: 8                  # G rollouts per (world, seed, instruction) prompt group
+  clip_ratio_low: 0.20
+  clip_ratio_high: 0.28          # DAPO-style asymmetric upper clip to prevent entropy collapse
+  kl_beta: 0.02
+  entropy_coef: 0.005
+  advantage_norm: group_std
+  learning_rate: 3.0e-6
+  lr_scheduler: cosine
+  warmup_steps: 50
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  total_steps: 2000
+  ppo_epochs: 1
+  mini_batch_size: 64
+  micro_batch_size: 4
+
+rollout:
+  engine: vllm
+  tensor_parallel_size: 1
+  gpu_memory_utilization: 0.55
+  temperature: 0.85
+  top_p: 0.95
+  num_parallel_envs: 16          # Isolated MuJoCo 4.1 Filament subprocess workers (1 ModelScene/worker)
+  control_hz: 2.0                # Policy replanning cadence; locomotion tracks 10 Hz SE(2) chunk
+  max_episode_steps: 240         # 120 s horizon at 2 Hz
+  env_timeout_s: 90.0
+  eval_interval_steps: 100
+  save_interval_steps: 200
+  worlds:
+    - office_floor_3000m2
+    - industrial_campus_100m
+    - multi_floor_mall
+  task_mix:
+    route: 0.30
+    object_nav: 0.25
+    detour: 0.25
+    spatial_relation: 0.15
+    cross_floor: 0.05
+
+rewards:
+  # Terminal and dense trajectory rewards summed per rollout before group-relative normalization.
+  arrival_success: 5.0           # Stopped within goal_radius_m (1.0 m) of target
+  spl_progress: 2.5              # Geodesic progress delta weighted by shortest-path efficiency
+  collision_penalty: -2.0        # Per hard obstacle/wall collision event (capped at -6.0/episode)
+  collision_cap: -6.0
+  wait_obstacle_compliance: 1.0  # Bonus for emitting <pwait> + near-zero RVQ when pedestrian blocks path (<1.2 m)
+  stop_accuracy: 1.5             # Bonus for clean <pstop> + stop RVQ tuple inside arrival zone (-1.0 false stop)
+  false_stop_penalty: -1.0
+  format_validity: 0.5           # Valid <apos>, <opos>, and 3-level <act_l*> token sequence
+  step_time_penalty: -0.005      # Mild efficiency nudge against infinite loitering
+
+safety_gates:
+  abort_on_nan_loss: true
+  min_format_valid_rate: 0.98
+  max_kl_divergence: 0.25
+  min_eval_success_to_promote: 0.65

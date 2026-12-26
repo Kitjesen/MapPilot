@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>资产库</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/three/build/three.module.js",
+        "three/addons/": "/vendor/three/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="分类与筛选">
+      <div class="brand-block">
+        <div class="brand-row">
+          <div class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2.5 3.5 7.2v9.6L12 21.5l8.5-4.7V7.2L12 2.5Z" />
+              <path d="M3.5 7.2 12 12l8.5-4.8" />
+              <path d="M12 12v9.5" />
+            </svg>
+          </div>
+          <span class="brand-title">资产库</span>
+        </div>
+        <div class="brand-stats">
+          <div class="stat-pill">
+            <span class="stat-label">总数</span>
+            <span class="stat-value" id="statTotalCount">0</span>
+          </div>
+          <div class="stat-pill">
+            <span class="stat-label">总容量</span>
+            <span class="stat-value" id="statTotalSize">0 MB</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="sidebar-scroll">
+        <section class="nav-section">
+          <div class="section-head">
+            <span>分类目录</span>
+            <button class="text-btn hidden" id="btnResetFilters" type="button">重置</button>
+          </div>
+          <nav class="cat-list" id="categoryList"></nav>
+        </section>
+
+        <section class="nav-section">
+          <div class="section-head"><span>来源状态</span></div>
+          <div class="chip-grid" id="sourceFilter">
+            <button class="filter-chip active" data-source="all" type="button">全部</button>
+            <button class="filter-chip" data-source="external_new" type="button">新入库</button>
+            <button class="filter-chip" data-source="local_existing" type="button">本地已有</button>
+            <button class="filter-chip" data-source="unused" type="button">待启用</button>
+          </div>
+        </section>
+
+        <section class="nav-section">
+          <div class="section-head"><span>协议</span></div>
+          <div class="chip-grid" id="licenseFilter">
+            <button class="filter-chip" data-license="CC0" type="button">CC0</button>
+            <button class="filter-chip" data-license="CC-BY" type="button">CC-BY</button>
+            <button class="filter-chip" data-license="MIT-0" type="button">MIT-0</button>
+            <button class="filter-chip" data-license="Apache" type="button">Apache</button>
+            <button class="filter-chip" data-license="内部" type="button">内部</button>
+          </div>
+        </section>
+
+        <section class="nav-section">
+          <div class="section-head"><span>灾种适配</span></div>
+          <div class="biome-list" id="biomeFilter"></div>
+        </section>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="toolbar">
+        <div class="search-box">
+          <svg class="search-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8">
+            <circle cx="9" cy="9" r="6" />
+            <path d="m13.5 13.5 4 4" stroke-linecap="round" />
+          </svg>
+          <input
+            id="searchInput"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="搜索名称、标签、路径..."
+          />
+          <button class="search-clear hidden" id="btnClearSearch" type="button" aria-label="清除">×</button>
+        </div>
+
+        <div class="toolbar-actions">
+          <select id="sortSelect" class="studio-select" aria-label="排序方式">
+            <option value="category">默认分类</option>
+            <option value="size_desc">体积降序</option>
+            <option value="name">名称排序</option>
+            <option value="new_first">新入库优先</option>
+          </select>
+
+          <div class="seg-group" id="viewToggle" role="group" aria-label="视图切换">
+            <button class="seg-btn active" data-view="grid" type="button">网格</button>
+            <button class="seg-btn" data-view="list" type="button">列表</button>
+          </div>
+
+          <button class="action-btn accent" id="btnBatchThumb" type="button">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7">
+              <rect x="3" y="5" width="14" height="11" rx="2" />
+              <circle cx="10" cy="10.5" r="2.6" />
+              <path d="M7.5 5 8.7 3.2h2.6L12.5 5" />
+            </svg>
+            <span>渲染 3D 缩略图</span>
+          </button>
+
+          <button class="action-btn" id="btnReindex" type="button">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+              <path d="M16 10a6 6 0 1 1-1.6-4.1" />
+              <path d="M16 4.2v3.6h-3.6" />
+            </svg>
+            <span>刷新索引</span>
+          </button>
+        </div>
+      </header>
+
+      <div class="batch-bar hidden" id="batchBar">
+        <div class="batch-info">
+          <span class="batch-dot"></span>
+          <span id="batchLabel">准备渲染</span>
+          <span class="batch-count" id="batchCount">0 / 0</span>
+        </div>
+        <div class="batch-track">
+          <div class="batch-fill" id="batchFill"></div>
+        </div>
+        <button class="text-btn danger" id="btnBatchStop" type="button">停止</button>
+      </div>
+
+      <div class="subbar">
+        <div class="subbar-left">
+          <span class="result-count" id="resultCount">0 项</span>
+          <span class="subbar-sep">·</span>
+          <span class="result-size" id="resultSize">0 MB</span>
+        </div>
+        <div class="active-tags" id="activeTags"></div>
+      </div>
+
+      <section class="gallery-scroll" id="galleryScroll">
+        <div class="gallery-grid" id="galleryContainer"></div>
+        <div class="empty-state hidden" id="emptyState">
+          <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.5">
+            <rect x="8" y="10" width="32" height="28" rx="4" />
+            <path d="M8 18h32M18 26h12" stroke-linecap="round" />
+          </svg>
+          <div class="empty-title" id="emptyTitle">无匹配资产</div>
+        </div>
+        <div class="scroll-sentinel" id="scrollSentinel"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Studio 3D & Media Inspector Modal -->
+  <div class="inspector-modal hidden" id="inspectorModal" role="dialog" aria-modal="true" aria-labelledby="inspTitle">
+    <div class="inspector-dialog">
+      <div class="stage-panel" id="stagePanel">
+        <div class="stage-viewport">
+          <div class="stage-canvas-wrap hidden" id="stageCanvasWrap"></div>
+          <div class="stage-image-wrap hidden" id="stageImageWrap">
+            <img id="stageImage" alt="" />
+          </div>
+          <div class="stage-meta-wrap hidden" id="stageMetaWrap"></div>
+
+          <div class="stage-loader hidden" id="stageLoader">
+            <div class="spinner"></div>
+            <span id="stageLoaderText">加载中</span>
+          </div>
+
+          <div class="stage-telemetry hidden" id="stageTelemetry"></div>
+
+          <div class="stage-dock hidden" id="stageDock">
+            <div class="dock-group hidden" id="dockLighting">
+              <button class="dock-btn" data-light="day" type="button">白天</button>
+              <button class="dock-btn" data-light="dusk" type="button">黄昏</button>
+              <button class="dock-btn active" data-light="studio" type="button">棚拍</button>
+            </div>
+            <div class="dock-sep hidden" id="dockSep1"></div>
+            <div class="dock-group hidden" id="dockModelTools">
+              <button class="dock-btn" id="btnWireframe" type="button">线框</button>
+              <button class="dock-btn" id="btnResetCam" type="button">重置视角</button>
+            </div>
+            <div class="dock-group hidden" id="dockPbrTools">
+              <button class="dock-btn active" data-shape="sphere" type="button">球体</button>
+              <button class="dock-btn" data-shape="cube" type="button">立方体</button>
+            </div>
+            <div class="dock-group hidden" id="dockHdriTools">
+              <button class="dock-btn active" data-hdri="sphere" type="button">光照球</button>
+              <button class="dock-btn" data-hdri="pano" type="button">全景图</button>
+            </div>
+            <div class="dock-sep hidden" id="dockSep2"></div>
+            <button class="dock-btn accent hidden" id="btnCaptureThumb" type="button">存为缩略图</button>
+          </div>
+        </div>
+
+        <div class="channel-strip hidden" id="channelStrip"></div>
+      </div>
+
+      <aside class="meta-panel">
+        <div class="meta-header">
+          <div class="meta-nav">
+            <button class="icon-btn" id="btnPrevAsset" type="button" title="上一个">‹</button>
+            <button class="icon-btn" id="btnNextAsset" type="button" title="下一个">›</button>
+          </div>
+          <button class="icon-btn close" id="btnCloseInspector" type="button" title="关闭">×</button>
+        </div>
+
+        <div class="meta-scroll">
+          <div class="meta-title-block">
+            <h2 id="inspTitle"></h2>
+            <div class="meta-badges" id="inspBadges"></div>
+          </div>
+
+          <dl class="spec-grid" id="inspSpecs"></dl>
+
+          <div class="meta-group hidden" id="inspBiomesGroup">
+            <div class="meta-group-label">灾种适配</div>
+            <div class="pill-wrap" id="inspBiomes"></div>
+          </div>
+
+          <div class="meta-group hidden" id="inspTagsGroup">
+            <div class="meta-group-label">标签</div>
+            <div class="pill-wrap" id="inspTags"></div>
+          </div>
+        </div>
+
+        <div class="meta-footer">
+          <div class="meta-group-label">文件路径</div>
+          <div class="path-box" id="inspPath"></div>
+          <div class="footer-actions">
+            <button class="action-btn full" id="btnCopyPath" type="button">复制路径</button>
+            <button class="action-btn accent full" id="btnOpenFolder" type="button">打开目录</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Full-Resolution Channel Lightbox -->
+  <div class="channel-lightbox hidden" id="channelLightbox">
+    <div class="lightbox-inner">
+      <div class="lightbox-head">
+        <span id="lightboxTitle"></span>
+        <button class="icon-btn close" id="btnCloseLightbox" type="button">×</button>
+      </div>
+      <div class="lightbox-body">
+        <img id="lightboxImage" alt="" />
+      </div>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

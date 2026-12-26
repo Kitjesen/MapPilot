@@ -360,7 +360,6 @@ def _run_plan(
             "control_mode": "test",
             "publish_cmd_vel": False,
             "check_obstacle": False,
-            "use_traversability_cost": False,
             "allow_teleop_takeover": False,
             "teleop_local_planner": False,
         },

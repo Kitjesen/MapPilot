@@ -1,0 +1,41 @@
+{
+  "schema": "lingtu.sim.unreal-world-import-recipe.v1",
+  "world_package": "daxuerd_forma@1.0.0",
+  "binding": "WorldVisual:daxuerd_forma",
+  "target_level": "/Game/RobotSim/Maps/DaxueRd_Forma",
+  "coordinate_contract": {
+    "source_frame": "mujoco_rh_z_up_m",
+    "unreal_frame": "unreal_lh_z_up_cm",
+    "linear_scale_m_to_cm": 100.0,
+    "axis_mapping": [
+      "x",
+      "-y",
+      "z"
+    ],
+    "quaternion_conversion": "(-qx, qy, -qz, qw)"
+  },
+  "preplaced_robot_bindings": 0,
+  "visual_collision_policy": "NoCollision",
+  "lighting": {
+    "global_illumination": "Lumen",
+    "reflections": "Lumen",
+    "shadow_method": "VirtualShadowMaps"
+  },
+  "sources": {
+    "semantic_entities": {
+      "path": "sim/packages/worlds/daxuerd_forma/1.0.0/generated/semantic-entities.json",
+      "bytes": 239902,
+      "sha256": "f785d4f7da49927d97d48e3be882095aac5bb886fd77b606bbeb558d3a2f19be"
+    },
+    "mujoco_mjcf": {
+      "path": "sim/packages/worlds/daxuerd_forma/1.0.0/physics/daxuerd_forma.xml",
+      "bytes": 86852,
+      "sha256": "cf6287a698914e730a6f701c683419e8788dc57cb70fcdac14405effe0e4f778"
+    },
+    "ue_asset_overrides": {
+      "path": "sim/packages/worlds/daxuerd_forma/1.0.0/visual/ue_asset_overrides.json",
+      "bytes": 6727,
+      "sha256": "d3ced463fe5c812097cfda7697cc6139e130c4d83b365cb6b60b87c1d4ae1049"
+    }
+  }
+}

@@ -1,0 +1,16 @@
+# Linux GPU cluster training & serving dependencies for LingTu VLN (Qwen3.5-4B / LightNav-0.5).
+# Local CPU/Windows RVQ, SlowFast, shard inspection, and mock policy server require only numpy + Pillow.
+numpy>=1.26,<2.0
+scipy>=1.11
+Pillow>=10.0
+PyYAML>=6.0
+
+torch>=2.5.0
+torchvision>=0.20.0
+transformers>=4.51.0
+accelerate>=1.2.0
+peft>=0.14.0
+deepspeed>=0.15.4
+safetensors>=0.4.5
+qwen-vl-utils>=0.0.10
+vllm>=0.8.0

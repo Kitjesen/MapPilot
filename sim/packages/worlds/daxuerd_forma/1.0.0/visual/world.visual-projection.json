@@ -1,0 +1,107 @@
+{
+  "schema": "lingtu.sim.world-visual-projection.v1",
+  "binding": "WorldVisual:daxuerd_forma",
+  "level": "/Game/RobotSim/Maps/DaxueRd_Forma",
+  "package": {
+    "id": "daxuerd_forma",
+    "version": "1.0.0",
+    "manifest": "world.package.yaml",
+    "provenance": "provenance/generation.json"
+  },
+  "units": {
+    "length": "m",
+    "up_axis": "Z",
+    "handedness": "RH"
+  },
+  "terrain": {
+    "extent_m": [
+      220.0,
+      43.0
+    ],
+    "grid_px": [
+      65,
+      33
+    ],
+    "sample_spacing_m": [
+      3.4375,
+      1.34375
+    ],
+    "physics_bounds_m": {
+      "min_m": [
+        -28.0,
+        -21.5,
+        -0.1
+      ],
+      "max_m": [
+        192.0,
+        21.5,
+        16.08
+      ]
+    },
+    "visual_bounds_m": {
+      "min_m": [
+        -28.0,
+        -21.5,
+        -0.1
+      ],
+      "max_m": [
+        192.0,
+        21.5,
+        16.08
+      ]
+    },
+    "assets": [
+      {
+        "path": "generated/heightfield_f32.bin",
+        "bytes": 8588,
+        "collision": true,
+        "role": "mujoco_f32_heightfield"
+      },
+      {
+        "path": "physics/daxuerd_forma.xml",
+        "bytes": 86852,
+        "collision": true,
+        "role": "mujoco_physics_world"
+      },
+      {
+        "path": "visual/daxuerd_forma.glb",
+        "bytes": 96816,
+        "collision": false,
+        "role": "forma_visual_glb"
+      },
+      {
+        "path": "visual/ue_import.recipe.json",
+        "bytes": 1394,
+        "collision": false,
+        "role": "ue_import_recipe"
+      },
+      {
+        "path": "visual/ue_asset_overrides.json",
+        "bytes": 6727,
+        "collision": false,
+        "role": "ue_asset_overrides"
+      },
+      {
+        "path": "generated/semantic-entities.json",
+        "bytes": 239902,
+        "collision": false,
+        "role": "forma_semantic_entities"
+      },
+      {
+        "path": "generated/nav_truth_grid.npz",
+        "bytes": 224890,
+        "collision": false,
+        "role": "nav_truth_occupancy_grid"
+      }
+    ]
+  },
+  "entities": [],
+  "spawn_alignment": {
+    "aligned_to_heightmap": true,
+    "position_m": [
+      26.0,
+      -4.5,
+      0.0
+    ]
+  }
+}

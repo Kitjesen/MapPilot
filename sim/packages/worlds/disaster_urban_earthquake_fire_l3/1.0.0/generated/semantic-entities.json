@@ -1,0 +1,6760 @@
+[
+  {
+    "id": "bldg_0000",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      -484.3,
+      -484.19,
+      -0.372
+    ],
+    "size_m": [
+      14.68,
+      16.68,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0001",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -485.14,
+      -435.44,
+      -0.269
+    ],
+    "size_m": [
+      14.91,
+      26.65,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0002",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -483.61,
+      -403.02,
+      -0.145
+    ],
+    "size_m": [
+      15.12,
+      26.86,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0003",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -483.97,
+      -370.94,
+      0.002
+    ],
+    "size_m": [
+      17.38,
+      29.12,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0004",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -484.89,
+      -303.93,
+      0.39
+    ],
+    "size_m": [
+      17.13,
+      36.8,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0005",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -484.8,
+      -264.92,
+      0.643
+    ],
+    "size_m": [
+      17.29,
+      36.96,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0006",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -484.58,
+      -207.87,
+      0.993
+    ],
+    "size_m": [
+      15.23,
+      24.73,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0007",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -484.09,
+      -179.02,
+      1.143
+    ],
+    "size_m": [
+      17.07,
+      26.57,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0008",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -483.85,
+      -119.39,
+      1.355
+    ],
+    "size_m": [
+      16.58,
+      22.64,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0009",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -484.22,
+      -92.52,
+      1.389
+    ],
+    "size_m": [
+      15.04,
+      21.11,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0010",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -484.41,
+      -34.71,
+      1.354
+    ],
+    "size_m": [
+      14.69,
+      33.87,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0011",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -484.71,
+      3.59,
+      1.262
+    ],
+    "size_m": [
+      17.15,
+      36.34,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0012",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -484.99,
+      72.81,
+      0.989
+    ],
+    "size_m": [
+      15.29,
+      30.48,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0013",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -484.3,
+      108.29,
+      0.816
+    ],
+    "size_m": [
+      16.15,
+      31.34,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0014",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -483.59,
+      160.51,
+      0.559
+    ],
+    "size_m": [
+      17.22,
+      23.34,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0015",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -483.7,
+      187.1,
+      0.444
+    ],
+    "size_m": [
+      16.8,
+      22.91,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0016",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      -484.43,
+      244.89,
+      0.265
+    ],
+    "size_m": [
+      14.66,
+      33.28,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0017",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      -484.08,
+      283.47,
+      0.214
+    ],
+    "size_m": [
+      15.42,
+      34.04,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0018",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      -484.86,
+      338.26,
+      0.237
+    ],
+    "size_m": [
+      16.22,
+      23.98,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0019",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      -484.51,
+      366.23,
+      0.286
+    ],
+    "size_m": [
+      16.83,
+      24.59,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0020",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -484.05,
+      432.6,
+      0.458
+    ],
+    "size_m": [
+      14.71,
+      36.17,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0021",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      -484.43,
+      474.74,
+      0.572
+    ],
+    "size_m": [
+      17.34,
+      38.81,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0022",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -434.01,
+      -483.48,
+      -0.081
+    ],
+    "size_m": [
+      29.5,
+      18.99,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0023",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -399.32,
+      -482.74,
+      0.143
+    ],
+    "size_m": [
+      27.22,
+      16.71,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0024",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -432.39,
+      -435.53,
+      0.055
+    ],
+    "size_m": [
+      27.42,
+      26.65,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0025",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -433.86,
+      -403.16,
+      0.146
+    ],
+    "size_m": [
+      28.75,
+      27.97,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0026",
+    "class": "lowrise_retail",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -432.59,
+      -370.35,
+      0.268
+    ],
+    "size_m": [
+      27.02,
+      26.25,
+      10.8
+    ]
+  },
+  {
+    "id": "bldg_0027",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -399.62,
+      -435.9,
+      0.279
+    ],
+    "size_m": [
+      27.38,
+      26.61,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0028",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -399.56,
+      -404.08,
+      0.37
+    ],
+    "size_m": [
+      27.9,
+      27.12,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0029",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      -399.26,
+      -370.82,
+      0.46
+    ],
+    "size_m": [
+      28.58,
+      27.8,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0030",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -433.46,
+      -208.03,
+      0.844
+    ],
+    "size_m": [
+      29.83,
+      26.82,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0031",
+    "class": "lowrise_retail",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -433.54,
+      -177.69,
+      0.909
+    ],
+    "size_m": [
+      27.43,
+      24.42,
+      10.8
+    ]
+  },
+  {
+    "id": "bldg_0032",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -401.04,
+      -207.77,
+      0.715
+    ],
+    "size_m": [
+      28.33,
+      25.32,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0033",
+    "class": "lowrise_retail",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -399.79,
+      -177.61,
+      0.721
+    ],
+    "size_m": [
+      27.13,
+      24.12,
+      7.2
+    ]
+  },
+  {
+    "id": "bldg_0034",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -432.79,
+      -120.13,
+      0.975
+    ],
+    "size_m": [
+      27.56,
+      21.11,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0035",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -433.97,
+      -92.53,
+      0.993
+    ],
+    "size_m": [
+      29.61,
+      23.16,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0036",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -400.68,
+      -118.66,
+      0.728
+    ],
+    "size_m": [
+      27.43,
+      20.98,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0037",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -399.94,
+      -93.16,
+      0.714
+    ],
+    "size_m": [
+      29.81,
+      23.36,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0038",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -433.0,
+      -34.65,
+      0.949
+    ],
+    "size_m": [
+      27.17,
+      33.84,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0039",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -433.64,
+      5.34,
+      0.891
+    ],
+    "size_m": [
+      27.25,
+      33.92,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0040",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -400.69,
+      -36.01,
+      0.683
+    ],
+    "size_m": [
+      29.78,
+      36.45,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0041",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -399.36,
+      4.34,
+      0.634
+    ],
+    "size_m": [
+      28.72,
+      35.39,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0042",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -433.39,
+      73.12,
+      0.726
+    ],
+    "size_m": [
+      27.13,
+      30.37,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0043",
+    "class": "lowrise_retail",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -433.47,
+      110.03,
+      0.622
+    ],
+    "size_m": [
+      29.3,
+      32.54,
+      7.2
+    ]
+  },
+  {
+    "id": "bldg_0044",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -432.74,
+      145.99,
+      0.518
+    ],
+    "size_m": [
+      29.8,
+      33.04,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0045",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -433.84,
+      182.41,
+      0.426
+    ],
+    "size_m": [
+      29.37,
+      32.61,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0046",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -400.85,
+      72.77,
+      0.559
+    ],
+    "size_m": [
+      28.17,
+      31.41,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0047",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -400.66,
+      109.1,
+      0.507
+    ],
+    "size_m": [
+      28.54,
+      31.78,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0048",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -399.59,
+      146.1,
+      0.455
+    ],
+    "size_m": [
+      27.94,
+      31.18,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0049",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -399.89,
+      182.65,
+      0.414
+    ],
+    "size_m": [
+      29.91,
+      33.15,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0050",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -433.66,
+      243.65,
+      0.316
+    ],
+    "size_m": [
+      29.36,
+      35.14,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0051",
+    "class": "lowrise_retail",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -433.21,
+      282.04,
+      0.285
+    ],
+    "size_m": [
+      29.55,
+      35.33,
+      10.8
+    ]
+  },
+  {
+    "id": "bldg_0052",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -432.98,
+      320.98,
+      0.295
+    ],
+    "size_m": [
+      29.15,
+      34.93,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0053",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -433.16,
+      361.29,
+      0.346
+    ],
+    "size_m": [
+      27.27,
+      33.05,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0054",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -400.28,
+      244.45,
+      0.372
+    ],
+    "size_m": [
+      29.25,
+      35.03,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0055",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -400.41,
+      283.25,
+      0.373
+    ],
+    "size_m": [
+      27.11,
+      32.89,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0056",
+    "class": "lowrise_retail",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -399.83,
+      322.85,
+      0.394
+    ],
+    "size_m": [
+      28.85,
+      34.63,
+      7.2
+    ]
+  },
+  {
+    "id": "bldg_0057",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -400.63,
+      360.45,
+      0.427
+    ],
+    "size_m": [
+      27.69,
+      33.47,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0058",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -433.18,
+      430.9,
+      0.496
+    ],
+    "size_m": [
+      27.08,
+      36.03,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0059",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      -433.14,
+      474.13,
+      0.595
+    ],
+    "size_m": [
+      27.98,
+      36.93,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0060",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -399.24,
+      432.43,
+      0.534
+    ],
+    "size_m": [
+      27.28,
+      36.23,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0061",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      -400.95,
+      472.85,
+      0.594
+    ],
+    "size_m": [
+      27.24,
+      36.19,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0062",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      -336.48,
+      -483.43,
+      0.514
+    ],
+    "size_m": [
+      27.22,
+      17.2,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0063",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      -304.54,
+      -483.87,
+      0.664
+    ],
+    "size_m": [
+      27.76,
+      17.74,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0064",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      -272.38,
+      -483.39,
+      0.783
+    ],
+    "size_m": [
+      27.34,
+      17.32,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0065",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -337.74,
+      -435.58,
+      0.674
+    ],
+    "size_m": [
+      28.77,
+      28.49,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0066",
+    "class": "lowrise_retail",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -336.99,
+      -403.83,
+      0.753
+    ],
+    "size_m": [
+      27.99,
+      27.71,
+      7.2
+    ]
+  },
+  {
+    "id": "bldg_0067",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -336.31,
+      -371.92,
+      0.8
+    ],
+    "size_m": [
+      27.02,
+      26.74,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0068",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -303.93,
+      -435.69,
+      0.837
+    ],
+    "size_m": [
+      27.76,
+      27.48,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0069",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -303.52,
+      -404.0,
+      0.905
+    ],
+    "size_m": [
+      27.07,
+      26.79,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0070",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -304.76,
+      -370.35,
+      0.891
+    ],
+    "size_m": [
+      26.81,
+      26.53,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0071",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -271.94,
+      -435.09,
+      0.945
+    ],
+    "size_m": [
+      28.07,
+      27.79,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0072",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -272.24,
+      -402.84,
+      0.973
+    ],
+    "size_m": [
+      28.6,
+      28.32,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0073",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -272.51,
+      -370.96,
+      0.93
+    ],
+    "size_m": [
+      27.53,
+      27.25,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0074",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -337.63,
+      -304.22,
+      0.718
+    ],
+    "size_m": [
+      27.2,
+      34.85,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0075",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -336.46,
+      -264.95,
+      0.631
+    ],
+    "size_m": [
+      28.21,
+      35.86,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0076",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -304.58,
+      -304.66,
+      0.738
+    ],
+    "size_m": [
+      27.44,
+      35.09,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0077",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -304.83,
+      -264.04,
+      0.598
+    ],
+    "size_m": [
+      26.92,
+      34.57,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0078",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -272.0,
+      -303.99,
+      0.722
+    ],
+    "size_m": [
+      26.42,
+      34.07,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0079",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -272.15,
+      -264.64,
+      0.556
+    ],
+    "size_m": [
+      27.2,
+      34.85,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0080",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -336.71,
+      -207.7,
+      0.485
+    ],
+    "size_m": [
+      26.49,
+      23.98,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0081",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -337.78,
+      -178.75,
+      0.419
+    ],
+    "size_m": [
+      29.33,
+      26.82,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0082",
+    "class": "lowrise_retail",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -304.36,
+      -208.37,
+      0.393
+    ],
+    "size_m": [
+      26.66,
+      24.15,
+      7.2
+    ]
+  },
+  {
+    "id": "bldg_0083",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -303.74,
+      -177.69,
+      0.287
+    ],
+    "size_m": [
+      28.66,
+      26.14,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0084",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -271.0,
+      -207.41,
+      0.305
+    ],
+    "size_m": [
+      28.38,
+      25.87,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0085",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -270.94,
+      -177.44,
+      0.188
+    ],
+    "size_m": [
+      26.84,
+      24.33,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0086",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -336.07,
+      -119.62,
+      0.294
+    ],
+    "size_m": [
+      26.62,
+      20.67,
+      30.6
+    ]
+  },
+  {
+    "id": "bldg_0087",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -337.24,
+      -93.2,
+      0.263
+    ],
+    "size_m": [
+      27.38,
+      21.42,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0088",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -303.4,
+      -119.97,
+      0.132
+    ],
+    "size_m": [
+      28.89,
+      22.94,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0089",
+    "class": "residential_block",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -305.06,
+      -92.04,
+      0.089
+    ],
+    "size_m": [
+      26.89,
+      20.94,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0090",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -271.28,
+      -120.19,
+      0.015
+    ],
+    "size_m": [
+      27.23,
+      21.27,
+      20.4
+    ]
+  },
+  {
+    "id": "bldg_0091",
+    "class": "residential_block",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      -270.91,
+      -92.27,
+      -0.042
+    ],
+    "size_m": [
+      26.72,
+      20.77,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0092",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -337.67,
+      -35.73,
+      0.22
+    ],
+    "size_m": [
+      27.16,
+      34.33,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0093",
+    "class": "residential_block",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -336.94,
+      3.85,
+      0.212
+    ],
+    "size_m": [
+      27.11,
+      34.28,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0094",
+    "class": "residential_block",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -305.17,
+      -35.55,
+      0.04
+    ],
+    "size_m": [
+      26.62,
+      33.79,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0095",
+    "class": "lowrise_retail",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -304.68,
+      5.58,
+      0.045
+    ],
+    "size_m": [
+      29.18,
+      36.35,
+      10.8
+    ]
+  },
+  {
+    "id": "bldg_0096",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -271.04,
+      -36.16,
+      -0.093
+    ],
+    "size_m": [
+      29.02,
+      36.19,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0097",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -271.92,
+      3.95,
+      -0.08
+    ],
+    "size_m": [
+      27.52,
+      34.68,
+      30.6
+    ]
+  },
+  {
+    "id": "bldg_0098",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -336.51,
+      73.62,
+      0.25
+    ],
+    "size_m": [
+      26.91,
+      30.09,
+      30.6
+    ]
+  },
+  {
+    "id": "bldg_0099",
+    "class": "midrise_office",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -335.88,
+      108.67,
+      0.287
+    ],
+    "size_m": [
+      28.49,
+      31.66,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0100",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -304.52,
+      73.58,
+      0.124
+    ],
+    "size_m": [
+      26.94,
+      30.12,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0101",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -305.1,
+      109.49,
+      0.195
+    ],
+    "size_m": [
+      29.2,
+      32.37,
+      20.4
+    ]
+  },
+  {
+    "id": "bldg_0102",
+    "class": "residential_block",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -270.97,
+      72.98,
+      0.018
+    ],
+    "size_m": [
+      29.01,
+      32.19,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0103",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -271.71,
+      108.73,
+      0.107
+    ],
+    "size_m": [
+      27.11,
+      30.29,
+      23.8
+    ]
+  },
+  {
+    "id": "bldg_0104",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -336.19,
+      244.77,
+      0.49
+    ],
+    "size_m": [
+      28.59,
+      35.7,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0105",
+    "class": "lowrise_retail",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -337.64,
+      283.95,
+      0.542
+    ],
+    "size_m": [
+      26.79,
+      33.9,
+      7.2
+    ]
+  },
+  {
+    "id": "bldg_0106",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -305.53,
+      244.74,
+      0.525
+    ],
+    "size_m": [
+      27.68,
+      34.79,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0107",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -304.75,
+      283.0,
+      0.607
+    ],
+    "size_m": [
+      27.51,
+      34.62,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0108",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -273.73,
+      243.89,
+      0.534
+    ],
+    "size_m": [
+      27.21,
+      34.32,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0109",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -273.21,
+      282.86,
+      0.64
+    ],
+    "size_m": [
+      27.34,
+      34.45,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0110",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -239.88,
+      244.49,
+      0.517
+    ],
+    "size_m": [
+      27.1,
+      34.21,
+      20.4
+    ]
+  },
+  {
+    "id": "bldg_0111",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -241.58,
+      282.56,
+      0.639
+    ],
+    "size_m": [
+      25.94,
+      33.05,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0112",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -208.15,
+      244.65,
+      0.472
+    ],
+    "size_m": [
+      26.87,
+      33.98,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0113",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -208.55,
+      284.46,
+      0.607
+    ],
+    "size_m": [
+      26.31,
+      33.43,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0114",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -176.08,
+      243.51,
+      0.4
+    ],
+    "size_m": [
+      26.21,
+      33.33,
+      30.6
+    ]
+  },
+  {
+    "id": "bldg_0115",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -177.3,
+      283.04,
+      0.536
+    ],
+    "size_m": [
+      26.34,
+      33.46,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0116",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -336.98,
+      336.74,
+      0.607
+    ],
+    "size_m": [
+      29.33,
+      25.08,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0117",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -335.92,
+      367.07,
+      0.637
+    ],
+    "size_m": [
+      29.15,
+      24.9,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0118",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -303.33,
+      337.58,
+      0.689
+    ],
+    "size_m": [
+      28.99,
+      24.74,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0119",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      -303.34,
+      365.32,
+      0.71
+    ],
+    "size_m": [
+      26.63,
+      22.38,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0120",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -271.15,
+      337.5,
+      0.739
+    ],
+    "size_m": [
+      27.61,
+      23.35,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0121",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -272.32,
+      366.52,
+      0.758
+    ],
+    "size_m": [
+      29.42,
+      25.16,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0122",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -337.56,
+      431.93,
+      0.614
+    ],
+    "size_m": [
+      27.39,
+      36.83,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0123",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -336.66,
+      473.88,
+      0.585
+    ],
+    "size_m": [
+      26.75,
+      36.19,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0124",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -304.74,
+      432.5,
+      0.66
+    ],
+    "size_m": [
+      26.74,
+      36.18,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0125",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -304.81,
+      472.92,
+      0.584
+    ],
+    "size_m": [
+      29.15,
+      38.6,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0126",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -271.5,
+      431.5,
+      0.704
+    ],
+    "size_m": [
+      28.14,
+      37.58,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0127",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -271.73,
+      473.15,
+      0.583
+    ],
+    "size_m": [
+      27.57,
+      37.02,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0128",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -215.96,
+      -482.96,
+      0.904
+    ],
+    "size_m": [
+      33.42,
+      18.81,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0129",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -179.24,
+      -482.52,
+      0.931
+    ],
+    "size_m": [
+      32.84,
+      18.23,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0130",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -215.77,
+      -435.55,
+      0.981
+    ],
+    "size_m": [
+      32.47,
+      27.6,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0131",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -216.01,
+      -403.72,
+      0.948
+    ],
+    "size_m": [
+      31.84,
+      26.97,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0132",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -216.22,
+      -370.62,
+      0.873
+    ],
+    "size_m": [
+      31.08,
+      26.21,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0133",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -180.09,
+      -434.82,
+      0.92
+    ],
+    "size_m": [
+      31.14,
+      26.27,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0134",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -179.49,
+      -402.92,
+      0.856
+    ],
+    "size_m": [
+      31.82,
+      26.95,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0135",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -178.45,
+      -370.48,
+      0.761
+    ],
+    "size_m": [
+      32.27,
+      27.4,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0136",
+    "class": "residential_block",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -216.03,
+      -207.47,
+      0.19
+    ],
+    "size_m": [
+      31.5,
+      24.39,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0137",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -217.16,
+      -177.38,
+      0.075
+    ],
+    "size_m": [
+      32.81,
+      25.71,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0138",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -178.26,
+      -209.02,
+      0.127
+    ],
+    "size_m": [
+      31.85,
+      24.74,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0139",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -180.04,
+      -179.04,
+      0.03
+    ],
+    "size_m": [
+      31.41,
+      24.31,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0140",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -216.66,
+      -118.66,
+      -0.096
+    ],
+    "size_m": [
+      33.68,
+      23.13,
+      30.6
+    ]
+  },
+  {
+    "id": "bldg_0141",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -215.47,
+      -92.73,
+      -0.145
+    ],
+    "size_m": [
+      33.82,
+      23.27,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0142",
+    "class": "commercial_tower",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -178.1,
+      -120.17,
+      -0.115
+    ],
+    "size_m": [
+      31.74,
+      21.19,
+      54.0
+    ]
+  },
+  {
+    "id": "bldg_0143",
+    "class": "lowrise_retail",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      -179.13,
+      -93.64,
+      -0.155
+    ],
+    "size_m": [
+      33.05,
+      22.5,
+      14.4
+    ]
+  },
+  {
+    "id": "bldg_0144",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -216.59,
+      -36.1,
+      -0.192
+    ],
+    "size_m": [
+      32.52,
+      35.09,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0145",
+    "class": "residential_block",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -217.1,
+      3.74,
+      -0.181
+    ],
+    "size_m": [
+      31.83,
+      34.4,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0146",
+    "class": "midrise_office",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      -178.78,
+      -35.85,
+      -0.192
+    ],
+    "size_m": [
+      33.1,
+      35.68,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0147",
+    "class": "residential_block",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      -179.45,
+      5.07,
+      -0.183
+    ],
+    "size_m": [
+      31.75,
+      34.33,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0148",
+    "class": "midrise_office",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      -217.19,
+      72.16,
+      -0.085
+    ],
+    "size_m": [
+      33.88,
+      33.02,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0149",
+    "class": "midrise_office",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      -216.23,
+      110.39,
+      0.009
+    ],
+    "size_m": [
+      33.54,
+      32.68,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0150",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -216.69,
+      146.36,
+      0.122
+    ],
+    "size_m": [
+      32.17,
+      31.32,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0151",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -215.35,
+      182.62,
+      0.25
+    ],
+    "size_m": [
+      34.01,
+      33.15,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0152",
+    "class": "midrise_office",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      -179.07,
+      72.31,
+      -0.107
+    ],
+    "size_m": [
+      33.1,
+      32.25,
+      30.6
+    ]
+  },
+  {
+    "id": "bldg_0153",
+    "class": "commercial_tower",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -179.36,
+      109.08,
+      -0.031
+    ],
+    "size_m": [
+      32.87,
+      32.02,
+      54.0
+    ]
+  },
+  {
+    "id": "bldg_0154",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -178.74,
+      146.02,
+      0.068
+    ],
+    "size_m": [
+      31.42,
+      30.57,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0155",
+    "class": "lowrise_retail",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -179.82,
+      181.95,
+      0.187
+    ],
+    "size_m": [
+      33.05,
+      32.2,
+      10.8
+    ]
+  },
+  {
+    "id": "bldg_0156",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -217.3,
+      336.93,
+      0.739
+    ],
+    "size_m": [
+      31.79,
+      22.95,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0157",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -216.93,
+      365.43,
+      0.766
+    ],
+    "size_m": [
+      31.28,
+      22.43,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0158",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -179.92,
+      338.6,
+      0.677
+    ],
+    "size_m": [
+      34.0,
+      25.15,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0159",
+    "class": "lowrise_retail",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -180.07,
+      366.12,
+      0.709
+    ],
+    "size_m": [
+      33.72,
+      24.87,
+      10.8
+    ]
+  },
+  {
+    "id": "bldg_0160",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      -215.37,
+      431.05,
+      0.713
+    ],
+    "size_m": [
+      31.88,
+      36.73,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0161",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -215.71,
+      472.81,
+      0.582
+    ],
+    "size_m": [
+      33.17,
+      38.03,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0162",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      -180.04,
+      430.83,
+      0.676
+    ],
+    "size_m": [
+      32.05,
+      36.91,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0163",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -178.48,
+      473.88,
+      0.565
+    ],
+    "size_m": [
+      33.12,
+      37.97,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0164",
+    "class": "lowrise_retail",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -105.6,
+      -482.65,
+      0.9
+    ],
+    "size_m": [
+      46.34,
+      18.81,
+      10.8
+    ]
+  },
+  {
+    "id": "bldg_0165",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -104.54,
+      -435.16,
+      0.706
+    ],
+    "size_m": [
+      45.59,
+      27.8,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0166",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -104.72,
+      -402.63,
+      0.579
+    ],
+    "size_m": [
+      46.16,
+      28.37,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0167",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -104.17,
+      -371.05,
+      0.458
+    ],
+    "size_m": [
+      46.1,
+      28.31,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0168",
+    "class": "residential_block",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -105.73,
+      -303.52,
+      0.239
+    ],
+    "size_m": [
+      46.2,
+      36.34,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0169",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -105.13,
+      -262.99,
+      0.125
+    ],
+    "size_m": [
+      46.37,
+      36.51,
+      20.4
+    ]
+  },
+  {
+    "id": "bldg_0170",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -104.1,
+      -207.7,
+      0.006
+    ],
+    "size_m": [
+      46.69,
+      26.66,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0171",
+    "class": "lowrise_retail",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": true,
+    "position_m": [
+      -105.07,
+      -178.4,
+      -0.038
+    ],
+    "size_m": [
+      46.77,
+      26.75,
+      10.8
+    ]
+  },
+  {
+    "id": "bldg_0172",
+    "class": "midrise_office",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      -105.26,
+      -119.69,
+      -0.093
+    ],
+    "size_m": [
+      45.72,
+      22.26,
+      20.4
+    ]
+  },
+  {
+    "id": "bldg_0173",
+    "class": "lowrise_retail",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      -104.33,
+      -93.82,
+      -0.103
+    ],
+    "size_m": [
+      45.95,
+      22.49,
+      7.2
+    ]
+  },
+  {
+    "id": "bldg_0174",
+    "class": "midrise_office",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      -104.5,
+      -34.86,
+      -0.108
+    ],
+    "size_m": [
+      45.73,
+      35.38,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0175",
+    "class": "residential_block",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": true,
+    "position_m": [
+      -105.54,
+      3.87,
+      -0.102
+    ],
+    "size_m": [
+      44.63,
+      34.28,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0176",
+    "class": "commercial_tower",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      -104.05,
+      73.23,
+      -0.07
+    ],
+    "size_m": [
+      44.62,
+      30.29,
+      61.2
+    ]
+  },
+  {
+    "id": "bldg_0177",
+    "class": "commercial_tower",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -105.7,
+      108.92,
+      -0.039
+    ],
+    "size_m": [
+      46.07,
+      31.74,
+      57.6
+    ]
+  },
+  {
+    "id": "bldg_0178",
+    "class": "residential_block",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      -105.97,
+      159.82,
+      0.033
+    ],
+    "size_m": [
+      45.85,
+      22.44,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0179",
+    "class": "midrise_office",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": true,
+    "position_m": [
+      -104.05,
+      186.16,
+      0.081
+    ],
+    "size_m": [
+      46.69,
+      23.27,
+      23.8
+    ]
+  },
+  {
+    "id": "bldg_0180",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -105.84,
+      244.42,
+      0.215
+    ],
+    "size_m": [
+      46.08,
+      34.84,
+      30.6
+    ]
+  },
+  {
+    "id": "bldg_0181",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -104.06,
+      282.85,
+      0.299
+    ],
+    "size_m": [
+      43.99,
+      32.75,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0182",
+    "class": "lowrise_retail",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -104.34,
+      321.28,
+      0.382
+    ],
+    "size_m": [
+      45.72,
+      34.48,
+      10.8
+    ]
+  },
+  {
+    "id": "bldg_0183",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -105.88,
+      361.35,
+      0.455
+    ],
+    "size_m": [
+      45.26,
+      34.02,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0184",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -104.11,
+      432.49,
+      0.49
+    ],
+    "size_m": [
+      44.3,
+      36.23,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0185",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -105.95,
+      473.22,
+      0.474
+    ],
+    "size_m": [
+      45.38,
+      37.31,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0186",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -38.86,
+      -476.44,
+      0.796
+    ],
+    "size_m": [
+      37.56,
+      29.72,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0187",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -38.36,
+      -442.61,
+      0.568
+    ],
+    "size_m": [
+      37.08,
+      29.24,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0188",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -38.4,
+      -407.87,
+      0.368
+    ],
+    "size_m": [
+      37.87,
+      30.04,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0189",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -37.94,
+      -372.36,
+      0.202
+    ],
+    "size_m": [
+      39.52,
+      31.69,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0190",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      5.66,
+      -477.93,
+      0.771
+    ],
+    "size_m": [
+      38.1,
+      30.26,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0191",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      5.17,
+      -442.76,
+      0.494
+    ],
+    "size_m": [
+      36.8,
+      28.97,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0192",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      3.82,
+      -406.64,
+      0.26
+    ],
+    "size_m": [
+      37.88,
+      30.05,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0193",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      4.22,
+      -372.12,
+      0.086
+    ],
+    "size_m": [
+      36.93,
+      29.1,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0194",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -37.96,
+      -304.51,
+      0.003
+    ],
+    "size_m": [
+      37.54,
+      34.97,
+      30.6
+    ]
+  },
+  {
+    "id": "bldg_0195",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -37.6,
+      -263.17,
+      -0.055
+    ],
+    "size_m": [
+      37.55,
+      34.98,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0196",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      4.93,
+      -304.53,
+      -0.103
+    ],
+    "size_m": [
+      39.26,
+      36.69,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0197",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      5.18,
+      -264.7,
+      -0.135
+    ],
+    "size_m": [
+      39.42,
+      36.85,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0198",
+    "class": "residential_block",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      -38.5,
+      -207.88,
+      -0.077
+    ],
+    "size_m": [
+      37.36,
+      24.62,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0199",
+    "class": "midrise_office",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      -37.52,
+      -177.49,
+      -0.075
+    ],
+    "size_m": [
+      37.96,
+      25.22,
+      30.6
+    ]
+  },
+  {
+    "id": "bldg_0200",
+    "class": "midrise_office",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      5.11,
+      -209.02,
+      -0.117
+    ],
+    "size_m": [
+      38.34,
+      25.61,
+      30.6
+    ]
+  },
+  {
+    "id": "bldg_0201",
+    "class": "midrise_office",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      5.4,
+      -178.26,
+      -0.09
+    ],
+    "size_m": [
+      37.2,
+      24.47,
+      30.6
+    ]
+  },
+  {
+    "id": "bldg_0202",
+    "class": "lowrise_retail",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": true,
+    "position_m": [
+      -38.58,
+      -119.21,
+      -0.055
+    ],
+    "size_m": [
+      36.66,
+      20.48,
+      10.8
+    ]
+  },
+  {
+    "id": "bldg_0203",
+    "class": "commercial_tower",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -37.16,
+      -92.91,
+      -0.043
+    ],
+    "size_m": [
+      38.04,
+      21.86,
+      28.8
+    ]
+  },
+  {
+    "id": "bldg_0204",
+    "class": "midrise_office",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      3.85,
+      -118.95,
+      -0.035
+    ],
+    "size_m": [
+      36.93,
+      20.76,
+      20.4
+    ]
+  },
+  {
+    "id": "bldg_0205",
+    "class": "midrise_office",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      3.9,
+      -92.93,
+      -0.016
+    ],
+    "size_m": [
+      38.73,
+      22.55,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0206",
+    "class": "commercial_tower",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -38.1,
+      72.51,
+      -0.01
+    ],
+    "size_m": [
+      37.96,
+      31.48,
+      32.4
+    ]
+  },
+  {
+    "id": "bldg_0207",
+    "class": "midrise_office",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      -38.04,
+      109.71,
+      -0.005
+    ],
+    "size_m": [
+      38.5,
+      32.01,
+      23.8
+    ]
+  },
+  {
+    "id": "bldg_0208",
+    "class": "commercial_tower",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      -38.58,
+      145.92,
+      0.001
+    ],
+    "size_m": [
+      37.63,
+      31.15,
+      39.6
+    ]
+  },
+  {
+    "id": "bldg_0209",
+    "class": "residential_block",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      -37.24,
+      182.56,
+      0.009
+    ],
+    "size_m": [
+      39.34,
+      32.85,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0210",
+    "class": "commercial_tower",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": true,
+    "position_m": [
+      5.15,
+      72.56,
+      0.025
+    ],
+    "size_m": [
+      39.24,
+      32.76,
+      50.4
+    ]
+  },
+  {
+    "id": "bldg_0211",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      4.61,
+      109.9,
+      0.02
+    ],
+    "size_m": [
+      37.05,
+      30.57,
+      23.8
+    ]
+  },
+  {
+    "id": "bldg_0212",
+    "class": "lowrise_retail",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      4.82,
+      145.51,
+      0.007
+    ],
+    "size_m": [
+      38.31,
+      31.83,
+      14.4
+    ]
+  },
+  {
+    "id": "bldg_0213",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      4.43,
+      182.73,
+      -0.014
+    ],
+    "size_m": [
+      36.77,
+      30.28,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0214",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      -38.12,
+      244.9,
+      0.036
+    ],
+    "size_m": [
+      38.14,
+      34.52,
+      30.6
+    ]
+  },
+  {
+    "id": "bldg_0215",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -38.59,
+      284.1,
+      0.063
+    ],
+    "size_m": [
+      37.21,
+      33.59,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0216",
+    "class": "lowrise_retail",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      4.65,
+      244.11,
+      -0.056
+    ],
+    "size_m": [
+      38.32,
+      34.7,
+      7.2
+    ]
+  },
+  {
+    "id": "bldg_0217",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      4.35,
+      283.33,
+      -0.074
+    ],
+    "size_m": [
+      37.61,
+      33.99,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0218",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -38.78,
+      338.61,
+      0.116
+    ],
+    "size_m": [
+      37.79,
+      23.32,
+      20.4
+    ]
+  },
+  {
+    "id": "bldg_0219",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -38.11,
+      365.1,
+      0.145
+    ],
+    "size_m": [
+      39.54,
+      25.07,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0220",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      5.61,
+      337.98,
+      -0.074
+    ],
+    "size_m": [
+      37.21,
+      22.74,
+      23.8
+    ]
+  },
+  {
+    "id": "bldg_0221",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      4.97,
+      366.13,
+      -0.049
+    ],
+    "size_m": [
+      37.49,
+      23.02,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0222",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      -39.06,
+      431.62,
+      0.248
+    ],
+    "size_m": [
+      36.89,
+      36.12,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0223",
+    "class": "lowrise_retail",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      -38.19,
+      473.47,
+      0.322
+    ],
+    "size_m": [
+      38.81,
+      38.04,
+      14.4
+    ]
+  },
+  {
+    "id": "bldg_0224",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      4.35,
+      431.96,
+      0.079
+    ],
+    "size_m": [
+      37.4,
+      36.63,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0225",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      5.0,
+      473.29,
+      0.212
+    ],
+    "size_m": [
+      39.55,
+      38.78,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0226",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      72.35,
+      -483.73,
+      0.785
+    ],
+    "size_m": [
+      26.41,
+      16.73,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0227",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      105.28,
+      -483.29,
+      0.755
+    ],
+    "size_m": [
+      28.21,
+      18.54,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0228",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      137.57,
+      -484.4,
+      0.722
+    ],
+    "size_m": [
+      28.61,
+      18.94,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0229",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      170.36,
+      -482.93,
+      0.652
+    ],
+    "size_m": [
+      26.71,
+      17.04,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0230",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      71.69,
+      -435.14,
+      0.39
+    ],
+    "size_m": [
+      26.22,
+      26.29,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0231",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      72.8,
+      -403.27,
+      0.182
+    ],
+    "size_m": [
+      27.73,
+      27.8,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0232",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      73.61,
+      -370.96,
+      0.019
+    ],
+    "size_m": [
+      26.4,
+      26.47,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0233",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      104.84,
+      -435.33,
+      0.396
+    ],
+    "size_m": [
+      26.46,
+      26.52,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0234",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      105.26,
+      -404.16,
+      0.205
+    ],
+    "size_m": [
+      27.18,
+      27.25,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0235",
+    "class": "lowrise_retail",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      105.86,
+      -371.38,
+      0.05
+    ],
+    "size_m": [
+      27.21,
+      27.28,
+      7.2
+    ]
+  },
+  {
+    "id": "bldg_0236",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      137.76,
+      -435.71,
+      0.416
+    ],
+    "size_m": [
+      28.33,
+      28.4,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0237",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      137.78,
+      -402.32,
+      0.24
+    ],
+    "size_m": [
+      27.15,
+      27.21,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0238",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      136.59,
+      -370.47,
+      0.104
+    ],
+    "size_m": [
+      28.72,
+      28.79,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0239",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      169.7,
+      -436.06,
+      0.44
+    ],
+    "size_m": [
+      26.87,
+      26.93,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0240",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      169.39,
+      -403.07,
+      0.302
+    ],
+    "size_m": [
+      28.97,
+      29.04,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0241",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      170.38,
+      -371.81,
+      0.199
+    ],
+    "size_m": [
+      28.69,
+      28.76,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0242",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      70.03,
+      -307.68,
+      -0.155
+    ],
+    "size_m": [
+      24.38,
+      28.06,
+      20.4
+    ]
+  },
+  {
+    "id": "bldg_0243",
+    "class": "residential_block",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      71.21,
+      -275.11,
+      -0.178
+    ],
+    "size_m": [
+      24.63,
+      28.31,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0244",
+    "class": "lowrise_retail",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      69.95,
+      -244.58,
+      -0.17
+    ],
+    "size_m": [
+      23.43,
+      27.11,
+      14.4
+    ]
+  },
+  {
+    "id": "bldg_0245",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      71.69,
+      -211.67,
+      -0.138
+    ],
+    "size_m": [
+      24.28,
+      27.96,
+      30.6
+    ]
+  },
+  {
+    "id": "bldg_0246",
+    "class": "residential_block",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      70.89,
+      -180.22,
+      -0.096
+    ],
+    "size_m": [
+      24.74,
+      28.42,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0247",
+    "class": "residential_block",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      99.07,
+      -307.66,
+      -0.132
+    ],
+    "size_m": [
+      23.14,
+      26.83,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0248",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      99.13,
+      -275.8,
+      -0.157
+    ],
+    "size_m": [
+      23.35,
+      27.03,
+      23.8
+    ]
+  },
+  {
+    "id": "bldg_0249",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      99.96,
+      -244.18,
+      -0.15
+    ],
+    "size_m": [
+      23.49,
+      27.17,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0250",
+    "class": "residential_block",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      100.19,
+      -211.63,
+      -0.122
+    ],
+    "size_m": [
+      25.04,
+      28.72,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0251",
+    "class": "commercial_tower",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      98.96,
+      -179.88,
+      -0.083
+    ],
+    "size_m": [
+      22.79,
+      26.48,
+      36.0
+    ]
+  },
+  {
+    "id": "bldg_0252",
+    "class": "commercial_tower",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      70.61,
+      73.41,
+      0.071
+    ],
+    "size_m": [
+      22.59,
+      30.4,
+      28.8
+    ]
+  },
+  {
+    "id": "bldg_0253",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      70.94,
+      109.34,
+      0.055
+    ],
+    "size_m": [
+      25.04,
+      32.85,
+      23.8
+    ]
+  },
+  {
+    "id": "bldg_0254",
+    "class": "commercial_tower",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      71.61,
+      146.5,
+      0.019
+    ],
+    "size_m": [
+      24.09,
+      31.9,
+      50.4
+    ]
+  },
+  {
+    "id": "bldg_0255",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      71.38,
+      181.67,
+      -0.032
+    ],
+    "size_m": [
+      24.47,
+      32.28,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0256",
+    "class": "midrise_office",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      99.22,
+      72.41,
+      0.084
+    ],
+    "size_m": [
+      24.81,
+      32.62,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0257",
+    "class": "commercial_tower",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      99.49,
+      110.01,
+      0.062
+    ],
+    "size_m": [
+      24.57,
+      32.38,
+      46.8
+    ]
+  },
+  {
+    "id": "bldg_0258",
+    "class": "residential_block",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      99.35,
+      146.32,
+      0.021
+    ],
+    "size_m": [
+      22.5,
+      30.31,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0259",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      98.6,
+      181.94,
+      -0.038
+    ],
+    "size_m": [
+      23.07,
+      30.88,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0260",
+    "class": "residential_block",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      71.67,
+      244.03,
+      -0.15
+    ],
+    "size_m": [
+      25.09,
+      35.77,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0261",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      70.5,
+      283.4,
+      -0.221
+    ],
+    "size_m": [
+      24.03,
+      34.71,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0262",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      98.66,
+      244.16,
+      -0.171
+    ],
+    "size_m": [
+      22.72,
+      33.4,
+      20.4
+    ]
+  },
+  {
+    "id": "bldg_0263",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      98.47,
+      283.2,
+      -0.253
+    ],
+    "size_m": [
+      22.64,
+      33.32,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0264",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      70.64,
+      338.11,
+      -0.277
+    ],
+    "size_m": [
+      24.13,
+      23.95,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0265",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      69.94,
+      366.35,
+      -0.268
+    ],
+    "size_m": [
+      24.27,
+      24.09,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0266",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      99.33,
+      338.04,
+      -0.323
+    ],
+    "size_m": [
+      22.98,
+      22.8,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0267",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      99.77,
+      366.16,
+      -0.321
+    ],
+    "size_m": [
+      23.05,
+      22.87,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0268",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      72.71,
+      431.46,
+      -0.13
+    ],
+    "size_m": [
+      27.0,
+      36.79,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0269",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      73.42,
+      473.35,
+      0.072
+    ],
+    "size_m": [
+      27.63,
+      37.43,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0270",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      104.5,
+      431.96,
+      -0.174
+    ],
+    "size_m": [
+      26.82,
+      36.61,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0271",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      104.79,
+      474.07,
+      0.048
+    ],
+    "size_m": [
+      27.64,
+      37.43,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0272",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      138.2,
+      431.65,
+      -0.176
+    ],
+    "size_m": [
+      27.87,
+      37.66,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0273",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      138.05,
+      473.4,
+      0.049
+    ],
+    "size_m": [
+      26.9,
+      36.69,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0274",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      169.17,
+      432.27,
+      -0.125
+    ],
+    "size_m": [
+      27.25,
+      37.04,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0275",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      169.86,
+      474.13,
+      0.099
+    ],
+    "size_m": [
+      28.0,
+      37.79,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0276",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      160.18,
+      -304.66,
+      0.014
+    ],
+    "size_m": [
+      46.67,
+      35.34,
+      20.4
+    ]
+  },
+  {
+    "id": "bldg_0277",
+    "class": "lowrise_retail",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      160.25,
+      -263.03,
+      -0.024
+    ],
+    "size_m": [
+      47.27,
+      35.94,
+      14.4
+    ]
+  },
+  {
+    "id": "bldg_0278",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      159.27,
+      -208.08,
+      -0.025
+    ],
+    "size_m": [
+      47.0,
+      25.5,
+      23.8
+    ]
+  },
+  {
+    "id": "bldg_0279",
+    "class": "midrise_office",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      159.73,
+      -179.23,
+      -0.009
+    ],
+    "size_m": [
+      47.32,
+      25.83,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0280",
+    "class": "residential_block",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      159.13,
+      72.3,
+      0.077
+    ],
+    "size_m": [
+      47.14,
+      31.33,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0281",
+    "class": "commercial_tower",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      159.75,
+      107.75,
+      0.051
+    ],
+    "size_m": [
+      47.39,
+      31.58,
+      54.0
+    ]
+  },
+  {
+    "id": "bldg_0282",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      160.13,
+      159.42,
+      -0.016
+    ],
+    "size_m": [
+      45.92,
+      21.04,
+      30.6
+    ]
+  },
+  {
+    "id": "bldg_0283",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      160.7,
+      187.8,
+      -0.067
+    ],
+    "size_m": [
+      48.16,
+      23.27,
+      30.6
+    ]
+  },
+  {
+    "id": "bldg_0284",
+    "class": "lowrise_retail",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      160.24,
+      243.56,
+      -0.18
+    ],
+    "size_m": [
+      47.16,
+      34.46,
+      14.4
+    ]
+  },
+  {
+    "id": "bldg_0285",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      159.88,
+      282.77,
+      -0.255
+    ],
+    "size_m": [
+      46.34,
+      33.63,
+      23.8
+    ]
+  },
+  {
+    "id": "bldg_0286",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      159.1,
+      321.11,
+      -0.305
+    ],
+    "size_m": [
+      46.34,
+      33.63,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0287",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      160.68,
+      360.75,
+      -0.309
+    ],
+    "size_m": [
+      47.62,
+      34.91,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0288",
+    "class": "lowrise_retail",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      227.02,
+      -435.49,
+      0.474
+    ],
+    "size_m": [
+      29.58,
+      28.47,
+      10.8
+    ]
+  },
+  {
+    "id": "bldg_0289",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      227.2,
+      -403.2,
+      0.429
+    ],
+    "size_m": [
+      28.9,
+      27.79,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0290",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      226.15,
+      -371.82,
+      0.384
+    ],
+    "size_m": [
+      27.9,
+      26.79,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0291",
+    "class": "lowrise_retail",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      260.21,
+      -436.08,
+      0.478
+    ],
+    "size_m": [
+      27.74,
+      26.63,
+      14.4
+    ]
+  },
+  {
+    "id": "bldg_0292",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      259.51,
+      -371.83,
+      0.498
+    ],
+    "size_m": [
+      29.0,
+      27.89,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0293",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      293.85,
+      -435.51,
+      0.466
+    ],
+    "size_m": [
+      27.26,
+      26.15,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0294",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      292.74,
+      -403.04,
+      0.554
+    ],
+    "size_m": [
+      27.72,
+      26.61,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0295",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      293.43,
+      -371.49,
+      0.602
+    ],
+    "size_m": [
+      30.16,
+      29.05,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0296",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      226.95,
+      -303.95,
+      0.3
+    ],
+    "size_m": [
+      28.91,
+      35.13,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0297",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      227.05,
+      -263.9,
+      0.253
+    ],
+    "size_m": [
+      28.0,
+      34.22,
+      30.6
+    ]
+  },
+  {
+    "id": "bldg_0298",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      261.39,
+      -304.06,
+      0.472
+    ],
+    "size_m": [
+      29.39,
+      35.61,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0299",
+    "class": "lowrise_retail",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      260.48,
+      -263.17,
+      0.42
+    ],
+    "size_m": [
+      28.19,
+      34.41,
+      14.4
+    ]
+  },
+  {
+    "id": "bldg_0300",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      295.74,
+      -304.43,
+      0.638
+    ],
+    "size_m": [
+      29.97,
+      36.19,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0301",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      294.79,
+      -263.39,
+      0.595
+    ],
+    "size_m": [
+      29.48,
+      35.7,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0302",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      329.06,
+      -304.37,
+      0.777
+    ],
+    "size_m": [
+      30.57,
+      36.79,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0303",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      328.79,
+      -263.47,
+      0.752
+    ],
+    "size_m": [
+      30.21,
+      36.43,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0304",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      364.23,
+      -303.42,
+      0.884
+    ],
+    "size_m": [
+      29.95,
+      36.17,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0305",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      363.49,
+      -263.84,
+      0.876
+    ],
+    "size_m": [
+      29.09,
+      35.31,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0306",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      396.73,
+      -303.47,
+      0.937
+    ],
+    "size_m": [
+      28.95,
+      35.17,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0307",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      397.52,
+      -264.38,
+      0.948
+    ],
+    "size_m": [
+      29.78,
+      36.0,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0308",
+    "class": "lowrise_retail",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      226.34,
+      -208.48,
+      0.189
+    ],
+    "size_m": [
+      29.59,
+      26.25,
+      14.4
+    ]
+  },
+  {
+    "id": "bldg_0309",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      225.74,
+      -179.08,
+      0.159
+    ],
+    "size_m": [
+      28.86,
+      25.51,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0310",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      260.83,
+      -208.0,
+      0.335
+    ],
+    "size_m": [
+      29.9,
+      26.55,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0311",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      259.38,
+      -178.79,
+      0.277
+    ],
+    "size_m": [
+      29.81,
+      26.47,
+      23.8
+    ]
+  },
+  {
+    "id": "bldg_0312",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      293.24,
+      -209.0,
+      0.484
+    ],
+    "size_m": [
+      27.72,
+      24.38,
+      23.8
+    ]
+  },
+  {
+    "id": "bldg_0313",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      293.9,
+      -177.43,
+      0.408
+    ],
+    "size_m": [
+      29.86,
+      26.51,
+      20.4
+    ]
+  },
+  {
+    "id": "bldg_0314",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      226.44,
+      -119.96,
+      0.113
+    ],
+    "size_m": [
+      28.72,
+      21.94,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0315",
+    "class": "midrise_office",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      226.16,
+      -92.25,
+      0.094
+    ],
+    "size_m": [
+      29.71,
+      22.93,
+      20.4
+    ]
+  },
+  {
+    "id": "bldg_0316",
+    "class": "lowrise_retail",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      259.41,
+      -118.9,
+      0.172
+    ],
+    "size_m": [
+      27.68,
+      20.9,
+      14.4
+    ]
+  },
+  {
+    "id": "bldg_0317",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      260.85,
+      -93.55,
+      0.131
+    ],
+    "size_m": [
+      28.93,
+      22.15,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0318",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      292.92,
+      -119.33,
+      0.247
+    ],
+    "size_m": [
+      29.8,
+      23.01,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0319",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      293.16,
+      -92.01,
+      0.174
+    ],
+    "size_m": [
+      29.04,
+      22.25,
+      30.6
+    ]
+  },
+  {
+    "id": "bldg_0320",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": true,
+    "position_m": [
+      226.64,
+      -34.76,
+      0.059
+    ],
+    "size_m": [
+      28.2,
+      34.53,
+      20.4
+    ]
+  },
+  {
+    "id": "bldg_0321",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      226.62,
+      5.11,
+      0.036
+    ],
+    "size_m": [
+      28.53,
+      34.86,
+      30.6
+    ]
+  },
+  {
+    "id": "bldg_0322",
+    "class": "lowrise_retail",
+    "damage_grade": 5,
+    "damage_label": "Destroyed",
+    "on_fire": false,
+    "position_m": [
+      259.53,
+      -35.04,
+      0.044
+    ],
+    "size_m": [
+      28.74,
+      35.08,
+      7.2
+    ]
+  },
+  {
+    "id": "bldg_0323",
+    "class": "lowrise_retail",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      260.67,
+      4.18,
+      -0.005
+    ],
+    "size_m": [
+      29.36,
+      35.7,
+      14.4
+    ]
+  },
+  {
+    "id": "bldg_0324",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      293.23,
+      -35.4,
+      0.037
+    ],
+    "size_m": [
+      27.41,
+      33.75,
+      20.4
+    ]
+  },
+  {
+    "id": "bldg_0325",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      293.34,
+      4.64,
+      -0.043
+    ],
+    "size_m": [
+      28.79,
+      35.13,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0326",
+    "class": "midrise_office",
+    "damage_grade": 4,
+    "damage_label": "Severe",
+    "on_fire": false,
+    "position_m": [
+      226.65,
+      72.79,
+      -0.006
+    ],
+    "size_m": [
+      29.15,
+      31.5,
+      30.6
+    ]
+  },
+  {
+    "id": "bldg_0327",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      226.41,
+      109.42,
+      -0.032
+    ],
+    "size_m": [
+      27.83,
+      30.18,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0328",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      260.98,
+      73.62,
+      -0.071
+    ],
+    "size_m": [
+      28.04,
+      30.38,
+      23.8
+    ]
+  },
+  {
+    "id": "bldg_0329",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      260.2,
+      108.96,
+      -0.093
+    ],
+    "size_m": [
+      29.31,
+      31.66,
+      23.8
+    ]
+  },
+  {
+    "id": "bldg_0330",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      293.2,
+      73.14,
+      -0.133
+    ],
+    "size_m": [
+      28.6,
+      30.94,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0331",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      294.11,
+      109.56,
+      -0.157
+    ],
+    "size_m": [
+      28.81,
+      31.15,
+      23.8
+    ]
+  },
+  {
+    "id": "bldg_0332",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      226.09,
+      245.27,
+      -0.141
+    ],
+    "size_m": [
+      29.29,
+      34.47,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0333",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      226.66,
+      283.83,
+      -0.155
+    ],
+    "size_m": [
+      29.14,
+      34.31,
+      27.2
+    ]
+  },
+  {
+    "id": "bldg_0334",
+    "class": "midrise_office",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      261.71,
+      244.55,
+      -0.101
+    ],
+    "size_m": [
+      28.82,
+      33.99,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0335",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      261.5,
+      282.74,
+      -0.069
+    ],
+    "size_m": [
+      29.53,
+      34.7,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0336",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      295.4,
+      244.88,
+      -0.052
+    ],
+    "size_m": [
+      29.43,
+      34.6,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0337",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      294.77,
+      282.67,
+      0.027
+    ],
+    "size_m": [
+      30.44,
+      35.61,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0338",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      328.81,
+      244.8,
+      0.007
+    ],
+    "size_m": [
+      29.95,
+      35.13,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0339",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      329.02,
+      283.37,
+      0.14
+    ],
+    "size_m": [
+      29.54,
+      34.71,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0340",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      363.65,
+      244.46,
+      0.082
+    ],
+    "size_m": [
+      27.93,
+      33.1,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0341",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      363.16,
+      282.65,
+      0.254
+    ],
+    "size_m": [
+      30.36,
+      35.54,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0342",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      397.66,
+      244.12,
+      0.175
+    ],
+    "size_m": [
+      30.18,
+      35.36,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0343",
+    "class": "lowrise_retail",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      397.2,
+      282.86,
+      0.377
+    ],
+    "size_m": [
+      29.15,
+      34.32,
+      7.2
+    ]
+  },
+  {
+    "id": "bldg_0344",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      226.76,
+      337.66,
+      -0.136
+    ],
+    "size_m": [
+      28.74,
+      23.66,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0345",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      227.65,
+      365.28,
+      -0.096
+    ],
+    "size_m": [
+      29.19,
+      24.11,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0346",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      260.92,
+      338.53,
+      0.011
+    ],
+    "size_m": [
+      29.6,
+      24.52,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0347",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      259.7,
+      366.83,
+      0.066
+    ],
+    "size_m": [
+      27.3,
+      22.22,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0348",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      294.27,
+      338.5,
+      0.176
+    ],
+    "size_m": [
+      28.67,
+      23.59,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0349",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      293.58,
+      365.33,
+      0.255
+    ],
+    "size_m": [
+      27.89,
+      22.8,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0350",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      227.03,
+      431.86,
+      0.086
+    ],
+    "size_m": [
+      29.3,
+      37.91,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0351",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      227.37,
+      474.1,
+      0.274
+    ],
+    "size_m": [
+      27.69,
+      36.3,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0352",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      260.69,
+      430.78,
+      0.267
+    ],
+    "size_m": [
+      28.13,
+      36.74,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0353",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      259.22,
+      473.5,
+      0.409
+    ],
+    "size_m": [
+      29.9,
+      38.51,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0354",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      293.89,
+      431.72,
+      0.465
+    ],
+    "size_m": [
+      29.57,
+      38.19,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0355",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      293.51,
+      473.18,
+      0.572
+    ],
+    "size_m": [
+      29.33,
+      37.94,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0356",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      352.05,
+      -483.52,
+      0.217
+    ],
+    "size_m": [
+      36.16,
+      16.98,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0357",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      394.23,
+      -484.14,
+      0.178
+    ],
+    "size_m": [
+      37.22,
+      18.04,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0358",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      352.37,
+      -207.97,
+      0.729
+    ],
+    "size_m": [
+      38.02,
+      26.35,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0359",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      352.24,
+      -177.79,
+      0.631
+    ],
+    "size_m": [
+      37.53,
+      25.86,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0360",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      394.25,
+      -209.32,
+      0.851
+    ],
+    "size_m": [
+      38.39,
+      26.72,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0361",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      393.9,
+      -177.95,
+      0.751
+    ],
+    "size_m": [
+      36.66,
+      24.99,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0362",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      352.17,
+      -118.68,
+      0.399
+    ],
+    "size_m": [
+      37.85,
+      22.74,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0363",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      352.2,
+      -93.57,
+      0.294
+    ],
+    "size_m": [
+      36.36,
+      21.25,
+      20.4
+    ]
+  },
+  {
+    "id": "bldg_0364",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      392.66,
+      -118.62,
+      0.502
+    ],
+    "size_m": [
+      37.43,
+      22.32,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0365",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      393.63,
+      -93.72,
+      0.39
+    ],
+    "size_m": [
+      38.19,
+      23.08,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0366",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      351.73,
+      -34.4,
+      0.061
+    ],
+    "size_m": [
+      37.92,
+      35.93,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0367",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      350.98,
+      4.65,
+      -0.066
+    ],
+    "size_m": [
+      36.56,
+      34.57,
+      17.0
+    ]
+  },
+  {
+    "id": "bldg_0368",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      393.6,
+      -34.89,
+      0.128
+    ],
+    "size_m": [
+      36.04,
+      34.05,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0369",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      393.47,
+      4.84,
+      -0.021
+    ],
+    "size_m": [
+      37.2,
+      35.21,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0370",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      352.44,
+      73.58,
+      -0.205
+    ],
+    "size_m": [
+      37.63,
+      31.65,
+      23.8
+    ]
+  },
+  {
+    "id": "bldg_0371",
+    "class": "midrise_office",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      351.27,
+      108.93,
+      -0.224
+    ],
+    "size_m": [
+      38.35,
+      32.37,
+      23.8
+    ]
+  },
+  {
+    "id": "bldg_0372",
+    "class": "residential_block",
+    "damage_grade": 3,
+    "damage_label": "Heavy",
+    "on_fire": false,
+    "position_m": [
+      394.33,
+      73.24,
+      -0.178
+    ],
+    "size_m": [
+      37.21,
+      31.23,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0373",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      393.09,
+      109.4,
+      -0.199
+    ],
+    "size_m": [
+      36.15,
+      30.17,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0374",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      351.05,
+      431.25,
+      0.773
+    ],
+    "size_m": [
+      37.65,
+      37.94,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0375",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      351.13,
+      472.93,
+      0.826
+    ],
+    "size_m": [
+      38.18,
+      38.47,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0376",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      392.42,
+      431.55,
+      0.932
+    ],
+    "size_m": [
+      36.31,
+      36.6,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0377",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      392.7,
+      474.18,
+      0.95
+    ],
+    "size_m": [
+      38.1,
+      38.39,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0378",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      470.68,
+      -482.64,
+      0.245
+    ],
+    "size_m": [
+      46.54,
+      19.05,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0379",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      469.21,
+      -308.17,
+      0.783
+    ],
+    "size_m": [
+      44.46,
+      26.6,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0380",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      470.13,
+      -276.52,
+      0.829
+    ],
+    "size_m": [
+      45.75,
+      27.89,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0381",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      469.92,
+      -243.05,
+      0.852
+    ],
+    "size_m": [
+      44.09,
+      26.23,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0382",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      469.38,
+      -212.27,
+      0.845
+    ],
+    "size_m": [
+      45.0,
+      27.14,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0383",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      469.25,
+      -179.79,
+      0.804
+    ],
+    "size_m": [
+      46.02,
+      28.16,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0384",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      470.31,
+      -118.92,
+      0.637
+    ],
+    "size_m": [
+      46.46,
+      23.04,
+      18.6
+    ]
+  },
+  {
+    "id": "bldg_0385",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      469.02,
+      -93.39,
+      0.55
+    ],
+    "size_m": [
+      45.81,
+      22.39,
+      24.8
+    ]
+  },
+  {
+    "id": "bldg_0386",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      469.89,
+      -34.86,
+      0.353
+    ],
+    "size_m": [
+      46.86,
+      36.55,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0387",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      469.08,
+      4.52,
+      0.233
+    ],
+    "size_m": [
+      44.43,
+      34.12,
+      12.4
+    ]
+  },
+  {
+    "id": "bldg_0388",
+    "class": "residential_block",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      469.68,
+      73.06,
+      0.113
+    ],
+    "size_m": [
+      45.02,
+      30.73,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0389",
+    "class": "lowrise_retail",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      469.91,
+      108.68,
+      0.106
+    ],
+    "size_m": [
+      44.23,
+      29.93,
+      10.8
+    ]
+  },
+  {
+    "id": "bldg_0390",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      469.58,
+      244.72,
+      0.445
+    ],
+    "size_m": [
+      46.01,
+      35.14,
+      21.7
+    ]
+  },
+  {
+    "id": "bldg_0391",
+    "class": "residential_block",
+    "damage_grade": 2,
+    "damage_label": "Moderate",
+    "on_fire": false,
+    "position_m": [
+      470.39,
+      283.84,
+      0.61
+    ],
+    "size_m": [
+      45.98,
+      35.11,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0392",
+    "class": "residential_block",
+    "damage_grade": 0,
+    "damage_label": "None",
+    "on_fire": false,
+    "position_m": [
+      470.34,
+      431.32,
+      0.992
+    ],
+    "size_m": [
+      45.85,
+      37.82,
+      15.5
+    ]
+  },
+  {
+    "id": "bldg_0393",
+    "class": "lowrise_retail",
+    "damage_grade": 1,
+    "damage_label": "Light",
+    "on_fire": false,
+    "position_m": [
+      469.15,
+      474.27,
+      0.954
+    ],
+    "size_m": [
+      44.44,
+      36.41,
+      7.2
+    ]
+  },
+  {
+    "id": "fire_00",
+    "class": "fire_site",
+    "position_m": [
+      226.64,
+      -34.76,
+      4.547
+    ],
+    "radius_m": 11.5
+  },
+  {
+    "id": "fire_01",
+    "class": "fire_site",
+    "position_m": [
+      -38.58,
+      -119.21,
+      2.545
+    ],
+    "radius_m": 14.9
+  },
+  {
+    "id": "fire_02",
+    "class": "fire_site",
+    "position_m": [
+      -104.05,
+      186.16,
+      2.681
+    ],
+    "radius_m": 14.3
+  },
+  {
+    "id": "fire_03",
+    "class": "fire_site",
+    "position_m": [
+      -105.07,
+      -178.4,
+      2.5620000000000003
+    ],
+    "radius_m": 14.6
+  },
+  {
+    "id": "fire_04",
+    "class": "fire_site",
+    "position_m": [
+      -105.54,
+      3.87,
+      2.498
+    ],
+    "radius_m": 10.4
+  },
+  {
+    "id": "fire_05",
+    "class": "fire_site",
+    "position_m": [
+      5.15,
+      72.56,
+      2.625
+    ],
+    "radius_m": 14.5
+  }
+]

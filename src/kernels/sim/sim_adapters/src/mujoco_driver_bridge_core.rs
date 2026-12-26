@@ -4,8 +4,6 @@
 
 use lingtu_motion_core_rs::common::Velocity;
 use lingtu_motion_core_rs::core::{ActionReason, Limits, MotionCore};
-use lingtu_motion_core_rs::freshness::CommandFreshnessInput;
-use lingtu_motion_core_rs::writer_gate::CmdVelWriterGate;
 
 use crate::mujoco_driver_bridge_protocol::{
     valid_boot_id, valid_producer_token, ActivateMessage, AppliedMessage, BridgeCommand,
@@ -174,7 +172,7 @@ fn is_stop_zero(kind: BridgeCommandKind) -> bool {
 pub struct MujocoDriverBridgeCore {
     config: BridgeConfig,
     motion_core: MotionCore,
-    writer_gate: CmdVelWriterGate,
+    writer_ready: bool,
     lifecycle: BridgeLifecycle,
     fault: BridgeFaultCode,
     stop_cause: BridgeStopCause,
@@ -211,15 +209,11 @@ impl MujocoDriverBridgeCore {
         if config.apply_timeout_ns <= 0 {
             return Err("apply_timeout must be positive".to_owned());
         }
-        let motion_core = MotionCore::new(
-            config.limits,
-            config.expected_product_session_id.clone(),
-        )
-        .map_err(|e| e.message)?;
+        let motion_core = MotionCore::new(config.limits).map_err(|e| e.message)?;
         Ok(Self {
             config,
             motion_core,
-            writer_gate: CmdVelWriterGate::new(),
+            writer_ready: false,
             lifecycle: BridgeLifecycle::AwaitWriter,
             fault: BridgeFaultCode::None,
             stop_cause: BridgeStopCause::None,
@@ -312,16 +306,23 @@ impl MujocoDriverBridgeCore {
         if !self.controller_boot_id.is_empty() && !self.check_deadlines(now_ns) {
             return None;
         }
-        let decision = self.writer_gate.update(matched_writers);
         if self.lifecycle == BridgeLifecycle::AwaitWriter {
-            if decision.ready {
+            let ready = matched_writers == 1;
+            self.writer_ready = ready;
+            if ready {
                 self.lifecycle = BridgeLifecycle::AwaitController;
             } else if matched_writers > 1 {
                 self.fail(BridgeFaultCode::WriterAmbiguous);
             }
             return None;
         }
-        if decision.ready {
+        if matched_writers == 0 {
+            // Writer loss falls through to command timeout rather than immediate stop.
+            return None;
+        }
+        let ready = matched_writers == 1;
+        self.writer_ready = ready;
+        if ready {
             if self.heartbeat_expired(now_ns) && self.stop_cause == BridgeStopCause::None {
                 return self.request_stop(BridgeStopCause::HeartbeatTimeout, now_ns);
             }
@@ -330,12 +331,7 @@ impl MujocoDriverBridgeCore {
         if self.controller_boot_id.is_empty() {
             return None;
         }
-        let cause = if matched_writers == 0 {
-            BridgeStopCause::WriterMissing
-        } else {
-            BridgeStopCause::WriterAmbiguous
-        };
-        self.request_stop(cause, now_ns)
+        self.request_stop(BridgeStopCause::WriterAmbiguous, now_ns)
     }
 
     pub fn on_activate(
@@ -347,7 +343,7 @@ impl MujocoDriverBridgeCore {
             return None;
         }
         if self.lifecycle != BridgeLifecycle::AwaitController
-            || !self.writer_gate.ready()
+            || !self.writer_ready
             || message.bridge_boot_id != self.config.bridge_boot_id
             || !valid_boot_id(&message.controller_boot_id)
             || message.control_seq == 0
@@ -567,24 +563,23 @@ impl MujocoDriverBridgeCore {
             return self.request_stop(BridgeStopCause::InvalidCommand, command.arrival_time_ns);
         }
 
-        let freshness = CommandFreshnessInput {
-            host_boot_id: &command.host_boot_id,
-            producer_boot_id: &command.producer_boot_id,
-            source_boottime_ns: command.source_time_ns,
-            receive_boottime_ns: command.arrival_time_ns,
-        };
-        let result = self.motion_core.accept_fresh(
-            &freshness,
+        let timeout_ns = self.config.limits.command_timeout_ns;
+        let age_ns = command.arrival_time_ns.saturating_sub(command.source_time_ns);
+        let fresh_ok = command.host_boot_id == self.config.expected_product_session_id
+            && (timeout_ns <= 0 || age_ns < timeout_ns);
+        if !fresh_ok {
+            return self.request_stop(BridgeStopCause::RejectedCommand, command.arrival_time_ns);
+        }
+        let Some(action) = self.motion_core.accept(
             &command.frame,
             command.vx,
             command.vy,
             command.wz,
-            command.arrival_time_ns,
-        );
-        let Some(action) = result.action else {
+            command.source_time_ns,
+        ) else {
             return self.request_stop(BridgeStopCause::RejectedCommand, command.arrival_time_ns);
         };
-        if !result.freshness.accepted || action.reason != ActionReason::Command {
+        if action.reason != ActionReason::Command {
             return self.request_stop(BridgeStopCause::RejectedCommand, command.arrival_time_ns);
         }
 
@@ -666,7 +661,7 @@ impl MujocoDriverBridgeCore {
     pub fn status(&self, now_ns: i64) -> BridgeStatus {
         let ready = self.lifecycle == BridgeLifecycle::Ready
             && self.stop_cause == BridgeStopCause::None
-            && self.writer_gate.ready()
+            && self.writer_ready
             && self.heartbeat_fresh(now_ns);
         // Continuous zero-velocity streaming faster than the sim step rate keeps
         // pending/latest populated with zero commands; only nonzero commands in flight
@@ -681,7 +676,7 @@ impl MujocoDriverBridgeCore {
                     && (now_ns as i128 - since as i128) >= IDLE_LEASE_RELEASE_DELAY_NS as i128
             });
         let lease_valid = !self.terminal()
-            && self.writer_gate.ready()
+            && self.writer_ready
             && self.heartbeat_fresh(now_ns)
             && !idle_lease_released;
         BridgeStatus {
@@ -817,7 +812,7 @@ impl MujocoDriverBridgeCore {
             return;
         }
         if cause.is_recoverable_safety_stop()
-            && self.writer_gate.ready()
+            && self.writer_ready
             && self.heartbeat_fresh(now_ns)
         {
             self.lifecycle = BridgeLifecycle::Ready;

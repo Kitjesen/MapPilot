@@ -1,0 +1,9 @@
+<mujoco model="lingtu_survivor_capsule">
+  <compiler angle="radian"/>
+  <worldbody>
+    <body name="proxy_root" mocap="true">
+      <geom name="collision" type="capsule" pos="0 0 0.85" size="0.26 0.56"
+            contype="1" conaffinity="1" rgba="0.62 0.24 0.14 1"/>
+    </body>
+  </worldbody>
+</mujoco>

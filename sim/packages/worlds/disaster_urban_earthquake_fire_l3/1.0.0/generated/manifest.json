@@ -1,0 +1,159 @@
+{
+  "schema_version": 1,
+  "units": "meters",
+  "world_frame": "world",
+  "world_id": "disaster_urban_earthquake_fire_l3",
+  "whole_map": [
+    [
+      -500.0,
+      -500.0
+    ],
+    [
+      500.0,
+      -500.0
+    ],
+    [
+      500.0,
+      500.0
+    ],
+    [
+      -500.0,
+      500.0
+    ]
+  ],
+  "affected_area": [
+    [
+      -425.0,
+      -425.0
+    ],
+    [
+      425.0,
+      -425.0
+    ],
+    [
+      425.0,
+      425.0
+    ],
+    [
+      -425.0,
+      425.0
+    ]
+  ],
+  "spawn_points": [
+    [
+      -245.11,
+      212.49,
+      0.91
+    ],
+    [
+      320.56,
+      -233.64,
+      1.17
+    ],
+    [
+      320.56,
+      -67.3,
+      0.64
+    ],
+    [
+      123.81,
+      -233.64,
+      0.39
+    ],
+    [
+      -69.76,
+      313.34,
+      0.72
+    ],
+    [
+      320.56,
+      -148.03,
+      0.92
+    ],
+    [
+      -368.37,
+      -67.3,
+      0.95
+    ],
+    [
+      -145.29,
+      136.66,
+      0.51
+    ],
+    [
+      123.81,
+      -67.3,
+      0.56
+    ],
+    [
+      197.81,
+      313.34,
+      0.27
+    ],
+    [
+      -69.76,
+      395.47,
+      0.83
+    ],
+    [
+      41.32,
+      -233.64,
+      0.34
+    ],
+    [
+      -245.11,
+      -233.64,
+      0.86
+    ],
+    [
+      41.32,
+      136.66,
+      0.52
+    ],
+    [
+      197.81,
+      -233.64,
+      0.6
+    ],
+    [
+      123.81,
+      212.49,
+      0.39
+    ]
+  ],
+  "geometry_file": "usd/geometry.usdc",
+  "placement_candidates_file": "candidates.json",
+  "variants": {
+    "1": {
+      "stage_file": "usd/v1.usda",
+      "ground_truth_file": "variants/v1.json"
+    },
+    "2": {
+      "stage_file": "usd/v2.usda",
+      "ground_truth_file": "variants/v2.json"
+    },
+    "3": {
+      "stage_file": "usd/v3.usda",
+      "ground_truth_file": "variants/v3.json"
+    },
+    "4": {
+      "stage_file": "usd/v4.usda",
+      "ground_truth_file": "variants/v4.json"
+    },
+    "5": {
+      "stage_file": "usd/v5.usda",
+      "ground_truth_file": "variants/v5.json"
+    }
+  },
+  "external_artifacts": {
+    "glb": "D:\\inovxio\\brain\\lingtu\\sim\\output\\disaster_world\\disaster_urban_earthquake_fire_l3\\scene_preview.glb",
+    "geometry_usdc": null,
+    "geometry_sha256": "74a6860d241ef840258e8a68d9e65b4ff57f230aad4bf74b01dac1fdcd322ec6",
+    "cycles_renders": [
+      "D:\\inovxio\\brain\\lingtu\\sim\\output\\disaster_world\\disaster_urban_earthquake_fire_l3\\cycles_renders\\cycles_01_aerial_epicenter.png",
+      "D:\\inovxio\\brain\\lingtu\\sim\\output\\disaster_world\\disaster_urban_earthquake_fire_l3\\cycles_renders\\cycles_02_street_daylight.png",
+      "D:\\inovxio\\brain\\lingtu\\sim\\output\\disaster_world\\disaster_urban_earthquake_fire_l3\\cycles_renders\\cycles_03_survivor_closeup.png",
+      "D:\\inovxio\\brain\\lingtu\\sim\\output\\disaster_world\\disaster_urban_earthquake_fire_l3\\cycles_renders\\cycles_04_dusk_fire.png"
+    ]
+  }
+}

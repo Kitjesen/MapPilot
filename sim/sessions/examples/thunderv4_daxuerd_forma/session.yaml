@@ -1,0 +1,20 @@
+schema: lingtu.sim.session.v1
+session_id: thunderv4_daxuerd_forma
+mujoco_version: 4.1.0
+seed: 20261225
+world: daxuerd_forma@1.0.0
+scenario: daxuerd_forma_crossing@1.0.0
+robots:
+  - instance_id: thunder_01
+    package: thunderv4@1.0.3
+    sensor_rig: thunderv4_headless_navigation@1.0.0
+    spawn:
+      position_m: [26.0, -4.5, 0.0]
+      quaternion_wxyz: [1.0, 0.0, 0.0, 0.0]
+runtime:
+  backend: mujoco
+  mode: headless
+  required_bindings:
+    - physics
+    - sensors
+    - control

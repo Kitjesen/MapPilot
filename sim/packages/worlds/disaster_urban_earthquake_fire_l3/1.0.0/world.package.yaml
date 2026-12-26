@@ -1,0 +1,42 @@
+schema: lingtu.sim.world-package.v1
+id: disaster_urban_earthquake_fire_l3
+version: 1.0.0
+kind: world
+description: Photorealistic 1 km x 1 km DisasterWorld-style urban earthquake (level 3) with multi-channel PBR, Bullet-settled terrain debris, BVH-verified survivors, and full-parity MuJoCo physics.
+physics:
+  mjcf: physics/disaster_urban_earthquake_fire_l3.xml
+  global_policy:
+    timestep_s: 0.002
+    integrator: implicitfast
+    solver: newton
+    iterations: 80
+    gravity_mps2: [0.0, 0.0, -9.81]
+visual:
+  binding: WorldVisual:disaster_urban_earthquake_fire_l3
+  level: /Game/RobotSim/Generated/disaster_urban_earthquake_fire_l3/Maps/disaster_urban_earthquake_fire_l3
+  projection: visual/world.visual-projection.json
+entities: []
+provenance:
+  path: provenance/generation.json
+content:
+  files:
+  - path: physics/disaster_urban_earthquake_fire_l3.xml
+    size: 356803
+  - path: generated/heightfield_f32.bin
+    size: 66572
+  - path: generated/candidates.json
+    size: 136847
+  - path: generated/manifest.json
+    size: 2990
+  - path: generated/semantic-entities.json
+    size: 112668
+  - path: generated/damage_map.svg
+    size: 73752
+  - path: provenance/generation.json
+    size: 2237
+  - path: visual/world.visual-projection.json
+    size: 1795
+  provenance:
+    path: provenance/generation.json
+  visual_projection:
+    path: visual/world.visual-projection.json

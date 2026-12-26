@@ -1,0 +1,969 @@
+{
+  "schema": "disasterworld.survivors.v1",
+  "world_id": "disaster_urban_earthquake_fire_l3",
+  "variant": "v3",
+  "mission_budget_s": 600,
+  "count": 48,
+  "survivors": [
+    {
+      "survivor_id": "surv_v3_001",
+      "candidate_id": "cand_0037",
+      "position": [
+        361.11,
+        353.08,
+        0.59
+      ],
+      "yaw_degrees": 326.5,
+      "pose_label": "upright",
+      "occlusion": "unobstructed",
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "extents_m": [
+        0.65,
+        0.55,
+        1.72
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_002",
+      "candidate_id": "cand_0052",
+      "position": [
+        -70.6,
+        27.55,
+        -0.05
+      ],
+      "yaw_degrees": 263.3,
+      "pose_label": "upright",
+      "occlusion": "unobstructed",
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 0.875,
+      "context": "evacuation_route",
+      "extents_m": [
+        0.65,
+        0.55,
+        1.72
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_003",
+      "candidate_id": "cand_0060",
+      "position": [
+        206.15,
+        -236.67,
+        0.13
+      ],
+      "yaw_degrees": 335.1,
+      "pose_label": "upright",
+      "occlusion": "unobstructed",
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.875,
+      "context": "evacuation_route",
+      "extents_m": [
+        0.65,
+        0.55,
+        1.72
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_004",
+      "candidate_id": "cand_0016",
+      "position": [
+        95.34,
+        -90.51,
+        0.03
+      ],
+      "yaw_degrees": 218.5,
+      "pose_label": "upright",
+      "occlusion": "unobstructed",
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "extents_m": [
+        0.65,
+        0.55,
+        1.72
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_005",
+      "candidate_id": "cand_0045",
+      "position": [
+        467.65,
+        148.71,
+        0.14
+      ],
+      "yaw_degrees": 272.3,
+      "pose_label": "upright",
+      "occlusion": "unobstructed",
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "extents_m": [
+        0.65,
+        0.55,
+        1.72
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_006",
+      "candidate_id": "cand_0009",
+      "position": [
+        -163.15,
+        -308.72,
+        0.48
+      ],
+      "yaw_degrees": 0.6,
+      "pose_label": "upright",
+      "occlusion": "unobstructed",
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "extents_m": [
+        0.65,
+        0.55,
+        1.72
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_007",
+      "candidate_id": "cand_0042",
+      "position": [
+        464.84,
+        -372.48,
+        0.62
+      ],
+      "yaw_degrees": 349.5,
+      "pose_label": "crouched",
+      "occlusion": "unobstructed",
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_008",
+      "candidate_id": "cand_0079",
+      "position": [
+        -322.22,
+        5.92,
+        3.25
+      ],
+      "yaw_degrees": 178.9,
+      "pose_label": "crouched",
+      "occlusion": "unobstructed",
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.375,
+      "context": "near_collapsed_building",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_009",
+      "candidate_id": "cand_0025",
+      "position": [
+        147.1,
+        -100.27,
+        0.04
+      ],
+      "yaw_degrees": 153.9,
+      "pose_label": "upright",
+      "occlusion": "unobstructed",
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "extents_m": [
+        0.65,
+        0.55,
+        1.72
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_010",
+      "candidate_id": "cand_0051",
+      "position": [
+        -76.75,
+        -65.11,
+        -0.07
+      ],
+      "yaw_degrees": 166.2,
+      "pose_label": "upright",
+      "occlusion": "unobstructed",
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 1.0,
+      "context": "evacuation_route",
+      "extents_m": [
+        0.65,
+        0.55,
+        1.72
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_011",
+      "candidate_id": "cand_0031",
+      "position": [
+        276.96,
+        154.61,
+        -0.13
+      ],
+      "yaw_degrees": 101.5,
+      "pose_label": "upright",
+      "occlusion": "unobstructed",
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "extents_m": [
+        0.65,
+        0.55,
+        1.72
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_012",
+      "candidate_id": "cand_0007",
+      "position": [
+        -272.55,
+        160.35,
+        0.26
+      ],
+      "yaw_degrees": 55.4,
+      "pose_label": "crouched",
+      "occlusion": "unobstructed",
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_013",
+      "candidate_id": "cand_0003",
+      "position": [
+        -385.83,
+        -272.21,
+        0.66
+      ],
+      "yaw_degrees": 8.2,
+      "pose_label": "lying",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_014",
+      "candidate_id": "cand_0235",
+      "position": [
+        -204.1,
+        -146.95,
+        -0.04
+      ],
+      "yaw_degrees": 253.2,
+      "pose_label": "in_overturned_car",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_015",
+      "candidate_id": "cand_0199",
+      "position": [
+        235.05,
+        -102.02,
+        0.24
+      ],
+      "yaw_degrees": 64.4,
+      "pose_label": "crouched",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 0.45,
+      "visible_fraction_ugv": 0.0,
+      "context": "near_collapsed_building",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_016",
+      "candidate_id": "cand_0237",
+      "position": [
+        -5.02,
+        -152.9,
+        -0.07
+      ],
+      "yaw_degrees": 62.3,
+      "pose_label": "in_overturned_car",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_017",
+      "candidate_id": "cand_0080",
+      "position": [
+        -281.83,
+        -13.6,
+        -0.06
+      ],
+      "yaw_degrees": 115.6,
+      "pose_label": "lying",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 0.55,
+      "visible_fraction_ugv": 0.25,
+      "context": "near_collapsed_building",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_018",
+      "candidate_id": "cand_0109",
+      "position": [
+        -192.46,
+        126.3,
+        0.18
+      ],
+      "yaw_degrees": 235.2,
+      "pose_label": "lying",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 0.7,
+      "visible_fraction_ugv": 0.5,
+      "context": "near_collapsed_building",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_019",
+      "candidate_id": "cand_0242",
+      "position": [
+        179.49,
+        41.17,
+        0.07
+      ],
+      "yaw_degrees": 254.2,
+      "pose_label": "in_overturned_car",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_020",
+      "candidate_id": "cand_sc_veh_0091",
+      "position": [
+        37.14,
+        -49.53,
+        0.03
+      ],
+      "yaw_degrees": 330.5,
+      "pose_label": "in_overturned_car",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_021",
+      "candidate_id": "cand_0181",
+      "position": [
+        50.93,
+        270.33,
+        -0.17
+      ],
+      "yaw_degrees": 213.7,
+      "pose_label": "lying",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.5,
+      "context": "near_collapsed_building",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_022",
+      "candidate_id": "cand_0148",
+      "position": [
+        -60.95,
+        147.33,
+        0.0
+      ],
+      "yaw_degrees": 176.4,
+      "pose_label": "lying",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 0.7,
+      "visible_fraction_ugv": 0.625,
+      "context": "near_collapsed_building",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_023",
+      "candidate_id": "cand_0223",
+      "position": [
+        -147.92,
+        2.78,
+        -0.16
+      ],
+      "yaw_degrees": 342.7,
+      "pose_label": "in_overturned_car",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.75,
+      "context": "overturned_vehicle",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_024",
+      "candidate_id": "cand_0168",
+      "position": [
+        102.19,
+        -326.3,
+        1.11
+      ],
+      "yaw_degrees": 279.5,
+      "pose_label": "lying",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.625,
+      "context": "near_collapsed_building",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_025",
+      "candidate_id": "cand_0093",
+      "position": [
+        -200.05,
+        -202.63,
+        0.75
+      ],
+      "yaw_degrees": 163.7,
+      "pose_label": "lying",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 0.6,
+      "visible_fraction_ugv": 0.375,
+      "context": "near_collapsed_building",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_026",
+      "candidate_id": "cand_0210",
+      "position": [
+        208.04,
+        87.49,
+        0.25
+      ],
+      "yaw_degrees": 141.7,
+      "pose_label": "lying",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.75,
+      "context": "near_collapsed_building",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_027",
+      "candidate_id": "cand_0232",
+      "position": [
+        200.72,
+        6.73,
+        0.06
+      ],
+      "yaw_degrees": 166.8,
+      "pose_label": "in_overturned_car",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_028",
+      "candidate_id": "cand_0202",
+      "position": [
+        258.56,
+        -108.0,
+        1.15
+      ],
+      "yaw_degrees": 259.2,
+      "pose_label": "lying",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 0.4,
+      "visible_fraction_ugv": 0.125,
+      "context": "near_collapsed_building",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_029",
+      "candidate_id": "cand_0224",
+      "position": [
+        -70.95,
+        -43.31,
+        -0.06
+      ],
+      "yaw_degrees": 346.0,
+      "pose_label": "in_overturned_car",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_030",
+      "candidate_id": "cand_sc_veh_0089",
+      "position": [
+        45.17,
+        -118.66,
+        -0.02
+      ],
+      "yaw_degrees": 157.0,
+      "pose_label": "in_overturned_car",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.75,
+      "context": "overturned_vehicle",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_031",
+      "candidate_id": "cand_0222",
+      "position": [
+        -144.42,
+        -123.54,
+        -0.11
+      ],
+      "yaw_degrees": 212.4,
+      "pose_label": "in_overturned_car",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.625,
+      "context": "overturned_vehicle",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_032",
+      "candidate_id": "cand_0110",
+      "position": [
+        -184.3,
+        203.43,
+        2.46
+      ],
+      "yaw_degrees": 101.8,
+      "pose_label": "lying",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.75,
+      "context": "near_collapsed_building",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_033",
+      "candidate_id": "cand_0015",
+      "position": [
+        14.56,
+        -21.1,
+        0.02
+      ],
+      "yaw_degrees": 57.1,
+      "pose_label": "lying",
+      "occlusion": "partially_obstructed",
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "shelter_plaza",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_034",
+      "candidate_id": "cand_0176",
+      "position": [
+        82.63,
+        73.07,
+        0.14
+      ],
+      "yaw_degrees": 177.7,
+      "pose_label": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "visible_fraction_uav": 0.85,
+      "visible_fraction_ugv": 0.25,
+      "context": "under_rubble",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_035",
+      "candidate_id": "cand_0067",
+      "position": [
+        -320.23,
+        -243.14,
+        0.55
+      ],
+      "yaw_degrees": 53.3,
+      "pose_label": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "visible_fraction_uav": 0.8,
+      "visible_fraction_ugv": 0.75,
+      "context": "under_rubble",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_036",
+      "candidate_id": "cand_0098",
+      "position": [
+        -156.17,
+        -98.9,
+        -0.14
+      ],
+      "yaw_degrees": 347.1,
+      "pose_label": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 1.0,
+      "context": "under_rubble",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_037",
+      "candidate_id": "cand_0138",
+      "position": [
+        -16.99,
+        -192.39,
+        -0.09
+      ],
+      "yaw_degrees": 35.8,
+      "pose_label": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 0.625,
+      "context": "under_rubble",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_038",
+      "candidate_id": "cand_0124",
+      "position": [
+        -132.68,
+        109.5,
+        1.96
+      ],
+      "yaw_degrees": 178.8,
+      "pose_label": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.875,
+      "context": "under_rubble",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_039",
+      "candidate_id": "cand_0129",
+      "position": [
+        -107.3,
+        343.66,
+        4.19
+      ],
+      "yaw_degrees": 97.5,
+      "pose_label": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "visible_fraction_uav": 0.65,
+      "visible_fraction_ugv": 0.375,
+      "context": "under_rubble",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_040",
+      "candidate_id": "cand_0092",
+      "position": [
+        -216.69,
+        -159.81,
+        1.43
+      ],
+      "yaw_degrees": 88.5,
+      "pose_label": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "visible_fraction_uav": 0.6,
+      "visible_fraction_ugv": 0.375,
+      "context": "under_rubble",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_041",
+      "candidate_id": "cand_0089",
+      "position": [
+        -191.55,
+        262.12,
+        0.54
+      ],
+      "yaw_degrees": 129.7,
+      "pose_label": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "visible_fraction_uav": 0.55,
+      "visible_fraction_ugv": 0.375,
+      "context": "under_rubble",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_042",
+      "candidate_id": "cand_0154",
+      "position": [
+        -14.59,
+        263.14,
+        0.3
+      ],
+      "yaw_degrees": 37.8,
+      "pose_label": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "visible_fraction_uav": 0.7,
+      "visible_fraction_ugv": 0.5,
+      "context": "under_rubble",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_043",
+      "candidate_id": "cand_0082",
+      "position": [
+        -354.98,
+        88.61,
+        0.53
+      ],
+      "yaw_degrees": 140.9,
+      "pose_label": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "visible_fraction_uav": 0.75,
+      "visible_fraction_ugv": 0.875,
+      "context": "under_rubble",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_044",
+      "candidate_id": "cand_0196",
+      "position": [
+        313.32,
+        -245.88,
+        0.66
+      ],
+      "yaw_degrees": 37.8,
+      "pose_label": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "visible_fraction_uav": 0.65,
+      "visible_fraction_ugv": 0.75,
+      "context": "under_rubble",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_045",
+      "candidate_id": "cand_0140",
+      "position": [
+        30.16,
+        -205.19,
+        0.18
+      ],
+      "yaw_degrees": 8.7,
+      "pose_label": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "visible_fraction_uav": 0.95,
+      "visible_fraction_ugv": 0.875,
+      "context": "under_rubble",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_046",
+      "candidate_id": "cand_0145",
+      "position": [
+        17.3,
+        -113.58,
+        0.11
+      ],
+      "yaw_degrees": 303.0,
+      "pose_label": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.375,
+      "context": "under_rubble",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_047",
+      "candidate_id": "cand_0103",
+      "position": [
+        -240.7,
+        73.1,
+        -0.05
+      ],
+      "yaw_degrees": 177.7,
+      "pose_label": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "visible_fraction_uav": 0.9,
+      "visible_fraction_ugv": 0.625,
+      "context": "under_rubble",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    },
+    {
+      "survivor_id": "surv_v3_048",
+      "candidate_id": "cand_0150",
+      "position": [
+        22.91,
+        48.17,
+        0.04
+      ],
+      "yaw_degrees": 306.1,
+      "pose_label": "under_rubble",
+      "occlusion": "heavily_occluded",
+      "visible_fraction_uav": 1.0,
+      "visible_fraction_ugv": 0.875,
+      "context": "under_rubble",
+      "extents_m": [
+        1.65,
+        0.65,
+        0.55
+      ]
+    }
+  ]
+}
