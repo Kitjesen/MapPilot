@@ -818,7 +818,9 @@ fn string_pull_surface(
         }
     }
 
-    let cost_slack = if gcfg.wall_buffer_weight > 1.5 {
+    // Match `edges::wall_penalty_per_unit`, which promotes any positive `wall_buffer_weight`
+    // to `eff_weight >= 2.0` so string-pulling never spends slack to cut buffered corners.
+    let cost_slack = if gcfg.wall_buffer_weight > 0.0 {
         1.0
     } else {
         1.03
@@ -987,7 +989,7 @@ fn refine_ground_route(
     let outer_wall = clearance + gcfg.wall_buffer_cells.max(0) as f32;
     let (step_tol, _) = step_limits_for_surface(config, surface.has_metric_z());
     let dev_tol = (step_tol + 0.5 * res).max(0.25);
-    let cost_slack = if cost_scale.is_some() || gcfg.wall_buffer_weight > 1.5 {
+    let cost_slack = if cost_scale.is_some() || gcfg.wall_buffer_weight > 0.0 {
         1.01
     } else {
         1.04
@@ -1131,7 +1133,7 @@ fn refine_ground_route(
                 let new_cost = c1_new + c2_new;
                 let new_wasted = (r1_new + r2_new - (c.z - a.z).abs()).max(0.0);
                 let new_turn = xy_turn_deg(a, cand, c);
-                let max_cost = if cost_scale.is_some() {
+                let max_cost = if cost_scale.is_some() || gcfg.wall_buffer_weight > 0.0 {
                     old_cost + 1e-3
                 } else {
                     old_cost * 1.02 + 1e-3

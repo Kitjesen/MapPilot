@@ -729,9 +729,14 @@ impl LocalSurfaceClassifier {
                         while a != 0 {
                             let oz = a.trailing_zeros() as usize;
                             a &= a - 1;
-                            // Ignore overhead handrails/balustrades/twigs (>= +0.24 m above tread)
-                            // separated by open air so they cannot erase the floor/tread below.
-                            if oz >= iz + 3 {
+                            // Ignore narrow overhead handrails/balustrades/twigs (>= +0.24 m above
+                            // tread) separated by open air so they cannot erase the floor/tread
+                            // below; wide multi-level slabs (>= 3x3 cells, e.g. 2F floor over its
+                            // 25 cm slab underside) must block the ceiling underside and keep the
+                            // upper floor surface intact.
+                            if oz >= iz + 3
+                                && is_narrow_overhead(&self.meas_cols, sx, sy, sz, ix, iy, oz)
+                            {
                                 let rf_gap = (rf_col & z_mask(iz + 1, oz - 1, sz)).count_ones();
                                 if rf_gap >= 2
                                     || (rf_gap >= 1
@@ -4577,5 +4582,63 @@ mod tests {
                 "rear uphill stair tread at x={rx_m:.2} m must remain SUPPORT, not obstacle"
             );
         }
+    }
+
+    // A wide 25 cm floor slab (top 3 voxels above its underside with grazed air inside the slab
+    // cavity) must keep the upper floor in support and the underside in obstacle, while a narrow
+    // handrail 3 voxels above a tread still preserves the tread beneath it.
+    #[test]
+    fn floor_slab_keeps_upper_surface() {
+        let (sx, sy, sz, res) = (48usize, 32usize, 32usize, 0.08_f64);
+        let aabb_min = [-1.92, -1.28, -1.20];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        let z_bot = 8usize;
+        let z_top = z_bot + 3; // 24 cm slab thickness
+        for iy in 6..26 {
+            for ix in 6..42 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, z_top);
+            }
+        }
+        // Wide concrete slab underside + grazed known_free air inside the slab cavity.
+        for iy in 10..22 {
+            for ix in 22..38 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, z_bot);
+                mark_voxel(&mut kf, sx, sy, ix, iy, z_bot + 1);
+            }
+        }
+        // Narrow 1-cell handrail 3 voxels above the floor on the far side.
+        for ix in 10..20 {
+            mark_voxel(&mut meas, sx, sy, ix, 8, z_top + 3);
+            mark_voxel(&mut kf, sx, sy, ix, 8, z_top + 1);
+            mark_voxel(&mut kf, sx, sy, ix, 8, z_top + 2);
+        }
+
+        let cfg = LocalSurfaceConfig::default();
+        let floor_z = aabb_min[2] + (z_top as f64 + 0.5) * res;
+        let mut clf = LocalSurfaceClassifier::default();
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [-0.5, 0.0, floor_z + cfg.support_height_m],
+            cfg, &mut sup, &mut obs,
+        ));
+
+        for ix in 24..36 {
+            assert!(
+                has_voxel(&sup, sx, sy, ix, 16, z_top) && !has_voxel(&obs, sx, sy, ix, 16, z_top),
+                "wide 2F floor slab top at ix={ix} must stay SUPPORT"
+            );
+            assert!(
+                !has_voxel(&sup, sx, sy, ix, 16, z_bot) && has_voxel(&obs, sx, sy, ix, 16, z_bot),
+                "slab underside at ix={ix} must stay OBSTACLE"
+            );
+        }
+        assert!(
+            has_voxel(&sup, sx, sy, 15, 8, z_top) && has_voxel(&obs, sx, sy, 15, 8, z_top + 3),
+            "narrow handrail must keep floor below in SUPPORT and rail in OBSTACLE"
+        );
     }
 }
