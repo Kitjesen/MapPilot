@@ -3016,23 +3016,33 @@ impl<'a> ScanGridView<'a> {
                 && g.gfp_identity
                 && g.check_obstacle
                 && g.no_go_boxes.is_empty()
-                && sp == 0.0
-                && cp == 1.0
-                && sr == 0.0
-                && cr == 1.0
+                && cp >= 0.0
+                && cr >= 0.0
+                && cy.is_finite()
+                && sy.is_finite()
+                && sp.is_finite()
+                && cp.is_finite()
+                && sr.is_finite()
+                && cr.is_finite()
                 && base_pos[2].is_finite()
                 && cache.is_valid_for(g)
                 && cache.obs_block4_z.len() == cache.bx * cache.by
                 && self.has_surface_layers()
             {
-                let ax = d.union_hl * cy.abs() + d.union_hw * sy.abs();
-                let ay = d.union_hl * sy.abs() + d.union_hw * cy.abs();
+                let z_max_abs = d.union_z_min.abs().max(d.union_z_max.abs());
+                let ax = d.union_hl * (cp * cy).abs()
+                    + d.union_hw * (-sp * sr * cy - cr * sy).abs()
+                    + z_max_abs * (-sp * cr * cy + sr * sy).abs();
+                let ay = d.union_hl * (cp * sy).abs()
+                    + d.union_hw * (-sp * sr * sy + cr * cy).abs()
+                    + z_max_abs * (-sp * cr * sy - sr * cy).abs();
+                let pad_z = d.union_hl * sp.abs() + d.union_hw * (cp * sr).abs();
                 let x_lo = base_pos[0] - ax;
                 let x_hi = base_pos[0] + ax;
                 let y_lo = base_pos[1] - ay;
                 let y_hi = base_pos[1] + ay;
-                let z_lo = base_pos[2] + d.union_z_min;
-                let z_hi = base_pos[2] + d.union_z_max;
+                let z_lo = base_pos[2] + d.union_z_min - pad_z;
+                let z_hi = base_pos[2] + d.union_z_max + pad_z;
                 if x_lo >= g.aabb_min[0]
                     && x_hi <= g.aabb_max[0]
                     && y_lo >= g.aabb_min[1]

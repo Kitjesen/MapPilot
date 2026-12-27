@@ -1293,6 +1293,50 @@ impl LocalSurfaceClassifier {
             }
         }
 
+        // Mid-360 stationary startup blind cone (-7 deg bottom FoV at h=0.55 m reaches ~4.5 m):
+        // when the 1.35 m inner ring has zero floor hits, seed from exact foot-plane cells up
+        // to 4.6 m with zero intervening below-floor known_free void so flat rooms stay in 3D
+        // surface-layer mode instead of falling back to the legacy inflated-cylinder engine.
+        if self.bfs_queue.is_empty() {
+            let wide_r = ((4.60 / res).ceil() as isize).max(crest_seed_r);
+            let wide_r2 = wide_r * wide_r;
+            for dy in -wide_r..=wide_r {
+                let iy = ry_i + dy;
+                if iy < 0 || iy >= sy as isize {
+                    continue;
+                }
+                for dx in -wide_r..=wide_r {
+                    let ix = rx_i + dx;
+                    if ix < 0 || ix >= sx as isize {
+                        continue;
+                    }
+                    let d2 = dx * dx + dy * dy;
+                    if d2 <= crest_r2 || d2 > wide_r2 {
+                        continue;
+                    }
+                    let col = (iy as usize) * sx + (ix as usize);
+                    let mut cur = self.col_head[col];
+                    while cur >= 0 {
+                        let c = cur as usize;
+                        if (self.cand_reached[c] & CAND_STATE_MASK) == 0 {
+                            let cz = self.cand_z[c] as isize;
+                            if (cz - rz_i).abs() <= 1
+                                && !path_has_drop_air(dx, dy)
+                                && !is_wall_skirt(&self.meas_cols, ix, iy, cz as usize)
+                            {
+                                let score = (cz - rz_i).abs() * 12 + d2;
+                                if best_seed.is_none_or(|b| score < b.0) {
+                                    best_seed = Some((score, cz as usize));
+                                }
+                                push_seed(ix, iy, c, &mut self.bfs_queue, &mut self.cand_reached);
+                            }
+                        }
+                        cur = self.cand_next[c];
+                    }
+                }
+            }
+        }
+
         // Fill physical underbody LiDAR blind-zone footprint (<= 0.30 m) projected along
         // local ground slope ONLY when real ground seeds exist; never cantilever off cliffs.
         if !self.bfs_queue.is_empty() {

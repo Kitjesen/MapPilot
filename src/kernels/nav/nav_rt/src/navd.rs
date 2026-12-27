@@ -1224,7 +1224,7 @@ impl NavdConfig {
             upper_clearance_above_m: self.collision_clearance_above_m.max(0.18),
             lower_half_length_m: lower_hl,
             lower_half_width_m: lower_hw,
-            wheel_ground_margin_m: 0.06,
+            wheel_ground_margin_m: (self.obstacle_voxel_size_m + 0.03).clamp(0.06, 0.11),
             wheelbase_half_m,
             track_half_m,
             max_step_height_m: self.max_step_height_m.clamp(0.12, 0.35),
