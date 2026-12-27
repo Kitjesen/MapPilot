@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Live multi-process Zenoh E2E tests spawning the compiled pure-Rust `slamd`
 //! and `slamctl` binaries with default SHM enabled.
 //!

@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Live Zenoh loopback integration tests proving the compiled `slamctl` binary
 //! and `slamctl_cli` round-trip OMG XCDR1 `RelocalizationRequest`/`Response`
 //! messages on `/slam/relocalization/{request,response}` with exact exit codes

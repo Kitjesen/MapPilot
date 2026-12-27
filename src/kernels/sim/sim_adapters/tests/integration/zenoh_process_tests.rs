@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! End-to-end Zenoh bus and subprocess contract tests for all 7 binaries and
 //! shared writers in `lingtu_sim_adapters`.
 

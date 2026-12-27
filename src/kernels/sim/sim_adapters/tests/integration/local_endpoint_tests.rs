@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Authenticated local TCP endpoint tests mirroring `test_local_endpoint_server.cpp`
 //! plus a live cross-language compatibility test against
 //! `sim/scripts/mujoco/native_runtime_endpoint.py`.

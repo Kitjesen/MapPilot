@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Pure protocol and state-machine contract tests covering the CTests in
 //! `tests/sim/adapters/dds/` (run_plan_process_environment, truth_odom_protocol,
 //! imu_protocol, gnss_protocol, measurement_protocol, sensor_record_protocol,

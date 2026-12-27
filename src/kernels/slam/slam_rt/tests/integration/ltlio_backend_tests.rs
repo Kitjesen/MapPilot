@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! End-to-end unit and integration tests for the pure-Rust LTLIO SLAM backend,
 //! IMU/LiDAR frontend, online loop archive, MapIcp, NativeRelocalizer, and mode switches.
 

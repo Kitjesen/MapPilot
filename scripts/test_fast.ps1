@@ -80,7 +80,7 @@ else {
 $HasXdist = (& $Python -c "import importlib.util; print(1 if importlib.util.find_spec('xdist') else 0)").Trim() -eq "1"
 $PytestArgs = @("-m", "pytest", "-q", "--tb=short")
 if ($HasXdist -and $Workers -ne "0" -and $Workers -ne "1") {
-    $PytestArgs += @("-n", $Workers, "--dist=loadfile")
+    $PytestArgs += @("-n", $Workers, "--dist=load")
 }
 $PytestArgs += $Targets
 
