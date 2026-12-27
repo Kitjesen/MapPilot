@@ -158,7 +158,7 @@ flowchart TD
 
 - **先在已保存、已重定位的地图上做。** 记录 `map_id`、内容版本和坐标系。运行中的 `boot_id` 用于区分导航上下文。重启后可读历史，恢复候选要等当前地图、版本、坐标系匹配并重新定位。沿用[向量检索的地图绑定](../../tests/memory/test_vector_memory_map_binding.py)及原生导航的现有条件。
 - **换图或版本变化保留旧经历。** [禁行区更新](../../src/kernels/maps/maps_rt/src/service.rs)也会推进内容版本，版本变化本身不能证明物体挪动。旧坐标先只读，房间拓扑也要按地图区分。若未来需要跨版本复用，须有明确的空间对应依据。
-- **建图期间的经历先归属当次行程。** [新建图](../../src/lingtu/mode_controller.py)时没有已保存地图的绑定，[保存](../../src/kernels/maps/maps_rt/src/save_coord.rs)还可能校正轨迹。后续需要依据采集时刻和校正轨迹重新投影，再关联保存后的地图。仅替换地图名称会把旧位置带到错误的地方。[原生语义体素](../../src/kernels/slam/slam_rt/src/semantic_map_client.rs)也不能恢复一段带图像和任务结果的经历。
+- **建图期间的经历先归属当次行程。** [新建图](../../src/lingtu/mode_controller.py)时没有已保存地图的绑定，[保存](../../src/kernels/maps/maps_rt/src/save_coord.rs)还可能校正轨迹。后续需要依据采集时刻和校正轨迹重新投影，再关联保存后的地图。仅替换地图名称会把旧位置带到错误的地方。原生语义体素（原 `semantic_map_client.rs`）也不能恢复一段带图像和任务结果的经历。
 - **地图、定位和运动各归原有服务。** mapd 管地图与 POI，SLAM 管定位，navd 通过原生三维规划和 SCAN 决定能否执行。回忆只提供候选，既有取消和停止确认流程不变。
 
 ## 实施顺序与验收

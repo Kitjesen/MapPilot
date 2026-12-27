@@ -59,7 +59,7 @@
 | Python 参数和滚动规划契约 | 35 | `config-contracts.log` |
 
 - [执行图和路径规划](../../src/kernels/nav/nav_rt/src/navd.rs) · [目标和探索段处理](../../src/kernels/nav/nav_rt/src/bin/navd/goal_flow.rs) · [运动层](../../src/kernels/nav/nav_local/src/motion_layer/clusters.rs)
-- [巡检停稳与任务运行](../../src/kernels/nav/nav_rt/src/bin/navd.rs) · [事件归档与报告](../../src/kernels/gateway/gateway_rt/src/routes/inspection.rs) · [进程回归用例](../../src/kernels/nav/nav_rt/tests/navd_e2e.rs)
+- [巡检停稳与任务运行](../../src/kernels/nav/nav_rt/src/bin/navd.rs) · [事件归档与报告](../../src/kernels/gateway/gateway_rt/src/routes/inspection.rs) · [进程回归用例](../../src/kernels/nav/nav_rt/tests/integration/navd_e2e.rs)
 - 本机试验目录为 `build/rolling-fix-baseline-d8c67725/`，含基线日志、复现记录、临时本机取证应答程序及 HTTP 联测脚本。该目录属于构建产物，不进入源码版本。
 
 以上验证没有运行完整 MuJoCo 场景，没有连接或控制实体机器人。规划折线通过检查，仍需在受控环境测量急转弯时机身的实际扫掠范围、真实地形代价、时钟误差、制动距离、近墙行人误清率和取证可读性。未验证打滑预测、隐藏塌陷识别或跨本体直接迁移。

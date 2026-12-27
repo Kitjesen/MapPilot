@@ -769,6 +769,7 @@ pub struct Scenario {
     pub teleop_cmd: LtNavTwist,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct EvalMetrics {
     pub id: &'static str,

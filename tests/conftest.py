@@ -134,7 +134,12 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Keep one CI shard: every test file lands in exactly one of N shards."""
+    """Auto-mark tests/sim/* as `sim` and apply optional CI file sharding."""
+    for item in items:
+        rel_path = item.nodeid.split("::", 1)[0].replace("\\", "/")
+        if rel_path.startswith("tests/sim/"):
+            item.add_marker(pytest.mark.sim)
+
     count = int(os.environ.get("LINGTU_TEST_SHARD_COUNT", "1"))
     if count <= 1:
         return

@@ -1,7 +1,7 @@
 # TriLock — Tri-Tier Gated Cloud-Edge Person-Following Core (`lingtu_follow_core`)
 
 **Status:** Design specification and pure-Rust core implementation  
-**Applies to:** [`lingtu_follow_core`](Cargo.toml), [`lingtu_follow_rt`](../follow_rt/Cargo.toml), [`lingtu_followd`](../follow_rt/src/bin/lingtu_followd.rs), [`lingtu_vision_core`](../vision_core/Cargo.toml)  
+**Applies to:** [`lingtu_follow_core`](Cargo.toml), [`lingtu_follow_rt`](../follow_rt/Cargo.toml), [`lingtu_vision_core`](../vision_core/Cargo.toml)  
 **Contract:** System 2 Cloud VLM (0–1 Hz async, optional) · System 1 Edge Rust (`15–30 Hz` target) · System 0 Native C++ 3D Nav & Safety (`50+ Hz`)
 
 ![TriLock Architecture](docs/trilock-architecture.jpg)

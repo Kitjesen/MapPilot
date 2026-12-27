@@ -14,7 +14,7 @@ from decision.modules.agent_planner import AgentPlannerModule
 from decision.tasks.conversation import ConversationError, ConversationStore
 from decision.tasks.conversation_runtime import _supports_kwarg, build_conversation_instructions
 from decision.tasks.sdk_agent import TurnResult
-from gateway.services.host.event_handlers import handle_agent_message
+from gateway.services.event_handlers import handle_agent_message
 
 
 @pytest.fixture
