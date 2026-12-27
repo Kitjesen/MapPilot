@@ -50,6 +50,9 @@ struct PoseSample {
     xf: PoseTransform,
     kf_a: usize,
     kf_b: usize,
+    // Max vertical grade |dz/ds| in body frame across adjacent trajectory segments;
+    // prevents horizontal body-box overhang from carving stair treads/risers ahead or behind.
+    local_grade: f64,
 }
 
 struct SpatialGrid {
@@ -89,14 +92,41 @@ fn world_to_local(xf: &PoseTransform, p: &LtMapDufoPointXyzi) -> [f64; 3] {
     ]
 }
 
+fn segment_body_grade(xf: &PoseTransform, a: &LtMapDufoPose, b: &LtMapDufoPose) -> f64 {
+    let dx = b.tx - a.tx;
+    let dy = b.ty - a.ty;
+    let dz = b.tz - a.tz;
+    let lx = xf.r00 * dx + xf.r10 * dy + xf.r20 * dz;
+    let ly = xf.r01 * dx + xf.r11 * dy + xf.r21 * dz;
+    let lz = xf.r02 * dx + xf.r12 * dy + xf.r22 * dz;
+    let horiz = lx.hypot(ly);
+    if !horiz.is_finite() || !lz.is_finite() || horiz < 0.05 {
+        return 0.0;
+    }
+    (lz.abs() / horiz).min(1.5)
+}
+
+fn local_body_grade(xf: &PoseTransform, poses: &[LtMapDufoPose], kf_a: usize, kf_b: usize) -> f64 {
+    let lo = kf_a.saturating_sub(1);
+    let hi = (kf_b + 1).min(poses.len().saturating_sub(1));
+    let mut grade = 0.0_f64;
+    for j in lo..hi {
+        grade = grade.max(segment_body_grade(xf, &poses[j], &poses[j + 1]));
+    }
+    grade
+}
+
 fn interpolate_poses(poses: &[LtMapDufoPose]) -> (Vec<PoseSample>, f64) {
     let mut samples = Vec::with_capacity(poses.len() * 4);
     let mut total_travel = 0.0_f64;
     for (i, p0) in poses.iter().enumerate() {
+        let xf = PoseTransform::from_pose(p0);
+        let local_grade = local_body_grade(&xf, poses, i, i);
         samples.push(PoseSample {
-            xf: PoseTransform::from_pose(p0),
+            xf,
             kf_a: i,
             kf_b: i,
+            local_grade,
         });
         let Some(p1) = poses.get(i + 1) else {
             continue;
@@ -125,10 +155,13 @@ fn interpolate_poses(poses: &[LtMapDufoPose]) -> (Vec<PoseSample>, f64) {
                     qy: u * p0.qy + t * sign * p1.qy,
                     qz: u * p0.qz + t * sign * p1.qz,
                 };
+                let xf_i = PoseTransform::from_pose(&interp);
+                let local_grade_i = local_body_grade(&xf_i, poses, i, i + 1);
                 samples.push(PoseSample {
-                    xf: PoseTransform::from_pose(&interp),
+                    xf: xf_i,
                     kf_a: i,
                     kf_b: i + 1,
+                    local_grade: local_grade_i,
                 });
             }
         }
@@ -388,9 +421,10 @@ pub fn mark_pose_corridor(
                         }
                         let loc = world_to_local(xf, &source[idx]);
                         let zs = loc[2] - sz;
+                        let slope_lift = loc[0].abs() * sample.local_grade;
                         if loc[0] < x_lo
                             || loc[0] > x_hi
-                            || zs < -z_below_core
+                            || zs < -z_below_core + slope_lift
                             || zs > CORE_Z_ABOVE_M
                         {
                             continue;
@@ -464,7 +498,8 @@ pub fn mark_pose_corridor(
                             }
                             let loc = world_to_local(xf, q);
                             let zs = loc[2] - sz;
-                            if zs < -z_below_halo || zs > HALO_Z_ABOVE_M {
+                            let slope_lift = loc[0].abs() * samples[s_idx].local_grade;
+                            if zs < -z_below_halo + slope_lift || zs > HALO_Z_ABOVE_M {
                                 continue;
                             }
                             if has_other_kf_support(&grid, source, mask, pkf, q, kf) {
@@ -597,5 +632,68 @@ mod tests {
         assert!(!stats.evaluated);
         assert_eq!(stats.skip_reason, "insufficient_travel");
         assert_eq!(mask[0], 0);
+    }
+
+    // NaN/Inf points, flat-to-stair entry, ascending/descending stairs, and a degenerate
+    // zero-quaternion pose must not panic or carve real stair treads/risers while still
+    // removing a trailing operator walking behind the robot on the stairs.
+    #[test]
+    fn stress_pose_corridor_stairs_and_nan() {
+        let mut poses = vec![
+            pose(-0.70, 0.0, 0.39),
+            pose(-0.35, 0.0, 0.39),
+        ];
+        for i in 0..8 {
+            poses.push(LtMapDufoPose {
+                tx: i as f64 * 0.35,
+                ty: 0.0,
+                tz: 0.39 + i as f64 * 0.18,
+                qw: if i == 3 { 0.0 } else { 1.0 },
+                qx: 0.0,
+                qy: 0.0,
+                qz: 0.0,
+            });
+        }
+        let mut source = Vec::new();
+        let mut spans = Vec::new();
+        let mut tread_idx = Vec::new();
+        for k in 0..9 {
+            let start = source.len();
+            // Flat approach floor plus stair treads and vertical risers.
+            tread_idx.push(source.len());
+            source.push(pt(-0.35, 0.0, 0.0));
+            for s in 0..8 {
+                tread_idx.push(source.len());
+                source.push(pt(s as f32 * 0.35, 0.0, s as f32 * 0.18));
+                if s > 0 {
+                    tread_idx.push(source.len());
+                    source.push(pt(s as f32 * 0.35 - 0.08, 0.0, s as f32 * 0.18 - 0.05));
+                }
+            }
+            if k == 2 {
+                source.push(pt(f32::NAN, 0.0, 0.5));
+                source.push(pt(1.0, f32::INFINITY, 0.5));
+            }
+            spans.push((start, source.len()));
+        }
+        // Final frame observes a trailing operator standing inside step-2's swept stair corridor.
+        let f_last = source.len();
+        let op_idx = source.len();
+        source.push(pt(0.70, 0.02, 0.80));
+        spans.push((f_last, source.len()));
+
+        let mut mask = vec![0u8; source.len()];
+        let stats = mark_pose_corridor(
+            &poses,
+            [0.35, 0.0, 0.06],
+            0.45,
+            Some(&spans),
+            &source,
+            &mut mask,
+        );
+        assert!(stats.evaluated);
+        assert_eq!(mask[op_idx], 1, "trailing operator on stairs must be removed");
+        let tread_fp = tread_idx.iter().filter(|&&i| mask[i] == 1).count();
+        assert_eq!(tread_fp, 0, "stair treads/risers falsely removed: {tread_fp}");
     }
 }

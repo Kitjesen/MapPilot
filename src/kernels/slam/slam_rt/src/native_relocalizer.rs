@@ -40,6 +40,7 @@ const IDENTITY_COL_MAJOR: [f32; 16] = [
 #[derive(Clone, Debug)]
 pub struct GlobalLocalizationResult {
     pub success: bool,
+    pub timed_out: bool,
     pub pose_col_major: [f32; 16],
     pub score_percentage: f64,
     pub elapsed_ms: f64,
@@ -50,6 +51,7 @@ impl Default for GlobalLocalizationResult {
     fn default() -> Self {
         Self {
             success: false,
+            timed_out: false,
             pose_col_major: IDENTITY_COL_MAJOR,
             score_percentage: 0.0,
             elapsed_ms: 0.0,
@@ -105,6 +107,11 @@ impl RelocalizationProgress {
 const BBS3D_CACHE_FILENAME: &str = "bbs3d.cache.bin";
 const PHASE1_PRESCREEN_MIN_SCORE: f64 = 0.35;
 const BBS3D_RUNNER_UP_SCORE_MARGIN: f64 = 0.08;
+const STACKED_FLOOR_PROBE_MIN_SCORE: f64 = 0.72;
+const CROSS_FLOOR_AMBIGUITY_MIN_DZ_M: f64 = 1.8;
+const CROSS_FLOOR_AMBIGUITY_MIN_OVERLAP: f64 = 0.80;
+const CROSS_FLOOR_AMBIGUITY_MAX_FITNESS: f64 = 0.025;
+const CROSS_FLOOR_AMBIGUITY_OVERLAP_GAP: f64 = 0.10;
 const AMBIGUITY_SEP_XY_M: f64 = 0.75;
 const AMBIGUITY_SEP_Z_M: f64 = 0.30;
 const AMBIGUITY_SEP_YAW_RAD: f64 = 15.0 * std::f64::consts::PI / 180.0;
@@ -182,9 +189,11 @@ fn bbs3d_result_to_candidates(
         .iter()
         .map(|c| (c.pose_to_col_major_f32(), c.score_percentage))
         .collect();
+    let timed_out = res.timed_out || res.message == "bbs3d_timeout_best_effort";
     (
         GlobalLocalizationResult {
             success: res.success,
+            timed_out,
             pose_col_major,
             score_percentage: res.score_percentage,
             elapsed_ms: res.elapsed_ms,
@@ -192,6 +201,78 @@ fn bbs3d_result_to_candidates(
         },
         runner_ups,
     )
+}
+
+// Probe other floors directly above/below the top BBS3D match so transient clutter
+// (>8% dynamic points on the true floor) cannot hide a competing stacked floor.
+fn append_stacked_floor_probes<F>(
+    best: &GlobalLocalizationResult,
+    runner_ups: &mut Vec<([f32; 16], f64)>,
+    z_min: f64,
+    z_max: f64,
+    mut score_pose: F,
+) where
+    F: FnMut(&[f32; 16]) -> Option<f64>,
+{
+    if !best.success
+        || best.timed_out
+        || !best.score_percentage.is_finite()
+        || !(z_max - z_min >= MULTI_FLOOR_TOTAL_Z_SPAN_M)
+    {
+        return;
+    }
+    let z0 = best.pose_col_major[14] as f64;
+    if !z0.is_finite() {
+        return;
+    }
+    if runner_ups.iter().any(|&(p, sc)| {
+        sc + BBS3D_RUNNER_UP_SCORE_MARGIN >= best.score_percentage
+            && ((p[14] as f64) - z0).abs() >= CROSS_FLOOR_AMBIGUITY_MIN_DZ_M
+    }) {
+        return;
+    }
+
+    // Left-multiply R by R_z(pi) = diag(-1, -1, 1) to test 180 deg reversed stacked corridors
+    // while keeping gravity roll/pitch (row 2) identical.
+    let mut flip_180 = best.pose_col_major;
+    for col in 0..3 {
+        flip_180[col * 4] = -flip_180[col * 4];
+        flip_180[col * 4 + 1] = -flip_180[col * 4 + 1];
+    }
+
+    let mut peaks: Vec<(f64, f64, [f32; 16])> = Vec::new();
+    let step = 0.5_f64;
+    let steps = ((z_max - z_min) / step).ceil().clamp(0.0, 200.0) as usize;
+    for k in 0..=steps {
+        let z = (z_min + k as f64 * step).min(z_max);
+        if (z - z0).abs() < CROSS_FLOOR_AMBIGUITY_MIN_DZ_M {
+            continue;
+        }
+        for base in [best.pose_col_major, flip_180] {
+            let mut cand = base;
+            cand[14] = z as f32;
+            let Some(sc) = score_pose(&cand) else {
+                continue;
+            };
+            if sc < STACKED_FLOOR_PROBE_MIN_SCORE {
+                continue;
+            }
+            if let Some(existing) = peaks
+                .iter_mut()
+                .find(|p| (p.1 - z).abs() < CROSS_FLOOR_AMBIGUITY_MIN_DZ_M)
+            {
+                if sc > existing.0 {
+                    *existing = (sc, z, cand);
+                }
+            } else {
+                peaks.push((sc, z, cand));
+            }
+        }
+    }
+    peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, _, pose) in peaks.into_iter().take(2) {
+        runner_ups.push((pose, best.score_percentage));
+    }
 }
 
 fn poses_ambiguous_separated(a: &[f32; 16], b: &[f32; 16]) -> bool {
@@ -1148,7 +1229,11 @@ impl NativeRelocalizer {
             cancel.as_deref(),
             Some(&self.progress.bbs_permille),
         );
-        Some(bbs3d_result_to_candidates(res))
+        let (gl_res, mut runner_ups) = bbs3d_result_to_candidates(res);
+        append_stacked_floor_probes(&gl_res, &mut runner_ups, lo[2], hi[2], |p| {
+            local_bbs.score_pose(&scan_f32, p)
+        });
+        Some((gl_res, runner_ups))
     }
 
     fn local_tile_half_extents(&self) -> [f32; 3] {
@@ -1534,13 +1619,24 @@ impl NativeRelocalizer {
         let body_to_level = body_to_gravity_frame(&odom_lt);
         self.progress.set(RELOC_PHASE_GLOBAL_SEARCH, 650);
         let local_search = if self.global_localizer.has_map() {
-            self.global_localizer.localize_in_range_with_progress(
-                scan_body,
-                &body_to_level,
-                local_min,
-                local_max,
-                Some(&self.progress.bbs_permille),
-            )
+            self.global_localizer
+                .localize_in_range_with_progress(
+                    scan_body,
+                    &body_to_level,
+                    local_min,
+                    local_max,
+                    Some(&self.progress.bbs_permille),
+                )
+                .map(|(gl_res, mut runner_ups)| {
+                    append_stacked_floor_probes(
+                        &gl_res,
+                        &mut runner_ups,
+                        local_min[2],
+                        local_max[2],
+                        |p| self.global_localizer.score_pose(icp_scan, p),
+                    );
+                    (gl_res, runner_ups)
+                })
         } else if self.global_localizer.bbs3d_config().is_some() {
             self.localize_local_tile_bbs3d(
                 scan_body,
@@ -1606,6 +1702,15 @@ impl NativeRelocalizer {
                 cancelled: true,
                 engine: engine.to_owned(),
                 message: "relocalization_cancelled".to_owned(),
+                ..RelocalizeOutcome::default()
+            };
+        }
+        // Never accept an incomplete timed-out BBS3D search: the true pose and competing
+        // floors/corridors may never have been visited before the deadline fired.
+        if gl_res.timed_out || gl_res.message == "bbs3d_timeout_best_effort" {
+            return RelocalizeOutcome {
+                engine: engine.to_owned(),
+                message: "global_localization_timed_out".to_owned(),
                 ..RelocalizeOutcome::default()
             };
         }
@@ -1686,7 +1791,13 @@ impl NativeRelocalizer {
             let fitness_gap = (alt.fitness - best.fitness).abs();
             let overlap_gap = (alt.overlap_inlier_ratio - best.overlap_inlier_ratio).abs();
             let fitness_tol = 0.0005_f64.max(best.fitness * 0.5);
-            if fitness_gap <= fitness_tol && overlap_gap <= 0.03 {
+            let dz = ((best.transform_col_major[14] - alt.transform_col_major[14]) as f64).abs();
+            let cross_floor_near_tie = dz >= CROSS_FLOOR_AMBIGUITY_MIN_DZ_M
+                && alt.overlap_inlier_ratio >= CROSS_FLOOR_AMBIGUITY_MIN_OVERLAP
+                && alt.fitness <= CROSS_FLOOR_AMBIGUITY_MAX_FITNESS
+                && fitness_gap <= fitness_tol
+                && overlap_gap <= CROSS_FLOOR_AMBIGUITY_OVERLAP_GAP;
+            if (fitness_gap <= fitness_tol && overlap_gap <= 0.03) || cross_floor_near_tie {
                 return RelocalizeOutcome {
                     ok: false,
                     cancelled: false,
@@ -1858,11 +1969,17 @@ impl NativeRelocalizer {
         if self.global_localizer.available() && self.ensure_global_map_loaded() {
             self.progress.set(RELOC_PHASE_GLOBAL_SEARCH, 200);
             let body_to_level = body_to_gravity_frame(&odom_lt);
-            let (gl_res, runner_ups) = self.global_localizer.localize_candidates_with_progress(
+            let (gl_res, mut runner_ups) = self.global_localizer.localize_candidates_with_progress(
                 scan_body,
                 &body_to_level,
                 Some(&self.progress.bbs_permille),
             );
+            if self.is_multi_floor_map(icp_scan, &odom_lt) {
+                let (z_min, z_max) = self.local_recovery_z_bounds(gl_res.pose_col_major[14] as f64);
+                append_stacked_floor_probes(&gl_res, &mut runner_ups, z_min, z_max, |p| {
+                    self.global_localizer.score_pose(icp_scan, p)
+                });
+            }
             return self.refine_global_candidates(
                 icp_scan,
                 &odom_lt,
@@ -2406,6 +2523,7 @@ mod tests {
 
         let zero_score = GlobalLocalizationResult {
             success: true,
+            timed_out: false,
             pose_col_major: IDENTITY_COL_MAJOR,
             score_percentage: 0.0,
             elapsed_ms: 1.0,
@@ -2417,6 +2535,7 @@ mod tests {
 
         let failed = GlobalLocalizationResult {
             success: false,
+            timed_out: false,
             pose_col_major: IDENTITY_COL_MAJOR,
             score_percentage: 0.0,
             elapsed_ms: 1.0,
@@ -2424,6 +2543,111 @@ mod tests {
         };
         let out2 = reloc.refine_global_candidates(&map, &odom, failed, &[], "bbs3d_gicp");
         assert!(!out2.ok, "success==false BBS3D output must never be accepted");
+
+        // Timed-out best-effort BBS3D must never silently lock onto an unproven partial search.
+        let timed_out = GlobalLocalizationResult {
+            success: true,
+            timed_out: true,
+            pose_col_major: IDENTITY_COL_MAJOR,
+            score_percentage: 0.92,
+            elapsed_ms: 15_000.0,
+            message: "bbs3d_timeout_best_effort".to_owned(),
+        };
+        let out3 = reloc.refine_global_candidates(&map, &odom, timed_out, &[], "bbs3d_gicp");
+        assert!(!out3.ok, "timed-out best-effort BBS3D must never be accepted");
+        assert_eq!(out3.message, "global_localization_timed_out");
+    }
+
+    // Stacked identical 2-floor corridor where 10% transient clutter on Floor 1 lowers true
+    // Floor 1 overlap from 1.00 to ~0.90 while empty Floor 2 scores ~0.95 must return ambiguous
+    // rather than silently locking onto the wrong floor.
+    #[test]
+    fn stress_stacked_floor_clutter_marks_ambiguous() {
+        let mut map = build_room_cloud(0.0, true);
+        map.extend(build_room_cloud(4.0, true));
+        let mut reloc = NativeRelocalizer::new(NativeRelocalizerConfig::default());
+        assert!(reloc.load_points(&map, Vec::new()).is_ok());
+
+        // Scan from Floor 1 (z=0.0) plus ~8% transient dynamic points (human/chair) absent from map.
+        let mut scan = build_room_cloud(0.0, true);
+        let extra = (scan.len() / 12).max(10);
+        for k in 0..extra {
+            let a = (k as f32) * 0.25;
+            scan.push(ChunkPoint {
+                x: 2.0 + 0.3 * a.cos(),
+                y: 2.0 + 0.3 * a.sin(),
+                z: 0.8 + (k % 5) as f32 * 0.15,
+                intensity: 1.0,
+            });
+        }
+        let mut f2_pose = IDENTITY_COL_MAJOR;
+        f2_pose[14] = 4.0;
+        let gl_res = GlobalLocalizationResult {
+            success: true,
+            timed_out: false,
+            pose_col_major: f2_pose,
+            score_percentage: 0.92,
+            elapsed_ms: 100.0,
+            message: "ok".to_owned(),
+        };
+        let odom = LtSlamPose3d::default();
+        let out = reloc.refine_global_candidates(
+            &scan,
+            &odom,
+            gl_res,
+            &[(IDENTITY_COL_MAJOR, 0.88)],
+            "local_bbs3d_gicp",
+        );
+        assert!(
+            !out.ok && out.ambiguous,
+            "stacked floor with 8% transient clutter must be flagged ambiguous, got ok={} amb={} msg={}",
+            out.ok,
+            out.ambiguous,
+            out.message
+        );
+    }
+
+    // Stacked-floor vertical Z probe must discover a competing floor (including 180 deg
+    // reversed corridor) omitted by BBS3D's 8% margin, and stay a no-op on single-floor maps.
+    #[test]
+    fn stress_stacked_floor_probe_finds_hidden_floor() {
+        let mut f2_pose = IDENTITY_COL_MAJOR;
+        f2_pose[14] = 0.1;
+        let best = GlobalLocalizationResult {
+            success: true,
+            timed_out: false,
+            pose_col_major: f2_pose,
+            score_percentage: 0.97,
+            elapsed_ms: 50.0,
+            message: "ok".to_owned(),
+        };
+
+        // 1. Single-floor Z span (< 4.5 m): no probes appended.
+        let mut ru_single = Vec::new();
+        append_stacked_floor_probes(&best, &mut ru_single, -0.5, 2.5, |_| Some(0.95));
+        assert!(ru_single.is_empty());
+
+        // 2. Multi-floor Z span with a 180-deg reversed match on 1F (z = -3.9): probe finds it!
+        let mut ru_multi = Vec::new();
+        append_stacked_floor_probes(&best, &mut ru_multi, -6.0, 4.0, |cand| {
+            let z = cand[14] as f64;
+            let flipped = cand[0] < -0.5 && cand[5] < -0.5 && cand[10] > 0.5;
+            if (z - (-3.9)).abs() < 0.3 && flipped {
+                Some(0.93)
+            } else {
+                Some(0.20)
+            }
+        });
+        assert_eq!(ru_multi.len(), 1, "expected 1 stacked-floor probe candidate");
+        assert!((ru_multi[0].0[14] as f64 - (-3.9)).abs() < 0.35);
+        assert!(ru_multi[0].0[0] < -0.5 && ru_multi[0].0[10] > 0.5);
+
+        // 3. When BBS3D already supplied a cross-floor runner-up within margin: no duplicate probe.
+        let mut f1_pose = IDENTITY_COL_MAJOR;
+        f1_pose[14] = -3.9;
+        let mut ru_existing = vec![(f1_pose, 0.92)];
+        append_stacked_floor_probes(&best, &mut ru_existing, -6.0, 4.0, |_| Some(0.99));
+        assert_eq!(ru_existing.len(), 1);
     }
 
     // Phase-1 single-pose BBS3D pre-screen rejects distant poses.txt endpoints without

@@ -1347,8 +1347,13 @@ pub fn level_map_bundle_in_place_if_tilted(
         .collect();
     let tmp_pcd = map_dir.join("map.pcd.level_tmp");
     let tmp_poses = map_dir.join("poses.txt.level_tmp");
-    write_poses(&tmp_poses, &leveled_kfs)?;
-    write_transformed_map_pcd(&tmp_pcd, &patches_dir, &leveled_kfs)?;
+    let write_res = write_poses(&tmp_poses, &leveled_kfs)
+        .and_then(|()| write_transformed_map_pcd(&tmp_pcd, &patches_dir, &leveled_kfs));
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_poses);
+        let _ = fs::remove_file(&tmp_pcd);
+        return Err(err);
+    }
     fs::rename(&tmp_poses, &poses_path)
         .map_err(|e| format!("failed to replace leveled poses.txt: {e}"))?;
     fs::rename(&tmp_pcd, map_dir.join("map.pcd"))
@@ -1536,6 +1541,88 @@ mod tests {
             assembly2.code,
             assembly2.message
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Auto-leveling must leave flat maps, missing-patch bundles, and path-traversal entries
+    // untouched (Ok(None)), and clean up temp files on corrupt patch read errors.
+    #[test]
+    fn stress_auto_level_faults_and_flat_noop() {
+        use crate::se3::{compose_pose, pose_with_rpy};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu-pipe-level-faults-{}-{nonce}",
+            std::process::id()
+        ));
+        let patches = dir.join("patches");
+        fs::create_dir_all(&patches).unwrap();
+
+        let make_loop = |tilt_deg: f64| -> Vec<LtMapOptPose> {
+            let mut poses = Vec::new();
+            let mut cur = LtMapOptPose::identity();
+            let dirs = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
+            for &(dx, dy) in &dirs {
+                for _ in 0..8 {
+                    cur = compose_pose(cur, LtMapOptPose { x: dx, y: dy, z: 0.0, ..Default::default() });
+                    poses.push(cur);
+                }
+            }
+            for _ in 0..8 {
+                let rel = pose_with_rpy(
+                    LtMapOptPose { x: 0.5, y: 0.0, z: -0.4, ..Default::default() },
+                    0.0,
+                    (tilt_deg / 8.0).to_radians(),
+                    0.0,
+                );
+                cur = compose_pose(cur, rel);
+                poses.push(cur);
+            }
+            for &(dx, dy) in &dirs {
+                for _ in 0..8 {
+                    cur = compose_pose(cur, LtMapOptPose { x: dx, y: dy, z: 0.0, ..Default::default() });
+                    poses.push(cur);
+                }
+            }
+            poses
+        };
+        let write_bundle = |poses: &[LtMapOptPose]| -> String {
+            let mut txt = String::new();
+            for (i, p) in poses.iter().enumerate() {
+                let name = format!("p_{i:04}.pcd");
+                write_pcd_binary(&patches.join(&name), &flat_outdoor_patch()).unwrap();
+                txt.push_str(&format!(
+                    "{name} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6}\n",
+                    p.x, p.y, p.z, p.qw, p.qx, p.qy, p.qz
+                ));
+            }
+            fs::write(dir.join("poses.txt"), &txt).unwrap();
+            write_pcd_binary(&dir.join("map.pcd"), &flat_outdoor_patch()).unwrap();
+            txt
+        };
+
+        // 1. Flat map (0.2 deg < 1.2 deg): Ok(None), poses.txt byte-identical.
+        let flat_txt = write_bundle(&make_loop(0.2));
+        assert!(level_map_bundle_in_place_if_tilted(&dir, 1.2).unwrap().is_none());
+        assert_eq!(fs::read_to_string(dir.join("poses.txt")).unwrap(), flat_txt);
+
+        // 2. Tilted map (3.0 deg) with a missing patch: Ok(None), untouched.
+        let tilted_txt = write_bundle(&make_loop(3.0));
+        fs::remove_file(patches.join("p_0005.pcd")).unwrap();
+        assert!(level_map_bundle_in_place_if_tilted(&dir, 1.2).unwrap().is_none());
+        assert_eq!(fs::read_to_string(dir.join("poses.txt")).unwrap(), tilted_txt);
+
+        // 3. Tilted map with a corrupt patch file: Err, zero orphan *.level_tmp files left behind.
+        fs::write(patches.join("p_0005.pcd"), b"CORRUPT_NOT_A_PCD").unwrap();
+        let err = level_map_bundle_in_place_if_tilted(&dir, 1.2);
+        assert!(err.is_err(), "corrupt patch must return Err");
+        assert!(!dir.join("poses.txt.level_tmp").exists(), "orphan poses tmp left behind");
+        assert!(!dir.join("map.pcd.level_tmp").exists(), "orphan map.pcd tmp left behind");
+        assert_eq!(fs::read_to_string(dir.join("poses.txt")).unwrap(), tilted_txt);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

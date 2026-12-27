@@ -271,6 +271,21 @@ impl LiveMapEngine {
     /// when downstream consumers (e.g. `navd` / `traversability`) maintain their own grids.
     pub fn ingest_observation_masked(&mut self, obs: &msg::MapObservation, mask: LiveIngestMask) {
         self.stats.accepted_observations += 1;
+        if !(obs.sensor_origin.x.is_finite()
+            && obs.sensor_origin.y.is_finite()
+            && obs.sensor_origin.z.is_finite()
+            && obs.map_sensor.translation.x.is_finite()
+            && obs.map_sensor.translation.y.is_finite()
+            && obs.map_sensor.translation.z.is_finite()
+            && obs.map_sensor.rotation.x.is_finite()
+            && obs.map_sensor.rotation.y.is_finite()
+            && obs.map_sensor.rotation.z.is_finite()
+            && obs.map_sensor.rotation.w.is_finite())
+        {
+            self.stats.last_error =
+                "observation pose or sensor_origin contains non-finite values".to_owned();
+            return;
+        }
         let frame = if obs.header.frame_id.is_empty() {
             "map"
         } else {
@@ -1425,5 +1440,68 @@ mod tests {
         assert!(elev.data.is_empty(), "elevation must not allocate all-NaN buffer");
         let scene = engine.build_scene("boot-test");
         assert!(scene.elevation.data.is_empty());
+    }
+
+    // Corrupt observations with NaN/Inf sensor_origin or map_sensor (even with a new
+    // reset_epoch or map-frame scan) must be rejected without wiping maps or poisoning state.
+    #[test]
+    fn stress_live_engine_rejects_nan_pose_and_origin() {
+        let mut engine = LiveMapEngine::new(LiveEngineConfig::default()).expect("engine");
+        let good = msg::MapObservation {
+            header: msg::Header {
+                stamp: msg::Time { sec: 10, nanosec: 0 },
+                frame_id: "map".into(),
+            },
+            observation_sequence: 1,
+            reset_epoch: 1,
+            sensor_frame: "map".into(),
+            map_sensor: msg::Transform {
+                translation: msg::Vector3 { x: 1.0, y: 2.0, z: 0.5 },
+                rotation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+            },
+            sensor_origin: msg::Vector3 { x: 1.0, y: 2.0, z: 0.5 },
+            scan: pack_xyz_cloud(
+                "map",
+                &[
+                    [3.0, 2.0, 0.5],
+                    [3.0, 2.2, 0.5],
+                    [f32::NAN, 0.0, 0.0],
+                    [f32::INFINITY, 1.0, 0.5],
+                ],
+            ),
+            pose_confidence: 0.95,
+            localization_quality: 0.95,
+            pose_state: "TRACKING".into(),
+            ..Default::default()
+        };
+        engine.ingest_observation(&good);
+        let gen_good = engine.stats().generation;
+        let vox_good = engine.stats().voxel_cells;
+        assert!(vox_good >= 2, "finite scan points should populate voxel layer");
+
+        // 1. Corrupt sensor_origin with changed reset_epoch on a map-frame scan.
+        let mut bad_origin = good.clone();
+        bad_origin.reset_epoch = 2;
+        bad_origin.sensor_origin.x = f64::NAN;
+        engine.ingest_observation(&bad_origin);
+        assert_eq!(engine.stats().generation, gen_good);
+        assert_eq!(engine.stats().reset_epoch, 1, "corrupt frame must not trigger epoch reset");
+        assert_eq!(engine.stats().epoch_resets, 0);
+        assert_eq!(engine.stats().voxel_cells, vox_good);
+        assert!(engine.build_voxel_cloud().cloud.width >= 2);
+        assert!(engine.build_accumulated_cloud().cloud.width > 0);
+
+        // 2. Corrupt map_sensor on a map-frame scan (bypassed rigid_transform_matrix before fix).
+        let mut bad_pose = good.clone();
+        bad_pose.reset_epoch = 3;
+        bad_pose.map_sensor.translation.z = f64::INFINITY;
+        engine.ingest_observation(&bad_pose);
+        assert_eq!(engine.stats().generation, gen_good);
+        assert_eq!(engine.stats().reset_epoch, 1);
+        let scene = engine.build_scene("boot-chaos");
+        assert!(scene.map_sensor.position.z.is_finite());
+        assert!(scene.voxel_cloud.cloud.width >= 2);
+        assert!(!scene.occupancy.data.is_empty());
+        assert!(!scene.esdf.data.is_empty());
     }
 }

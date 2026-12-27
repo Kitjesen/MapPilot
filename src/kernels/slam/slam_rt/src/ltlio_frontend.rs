@@ -2016,4 +2016,79 @@ mod tests {
             assert_eq!(state.q_wxyz, q_before);
         }
     }
+
+    // Chaos fuzz: 50-scan sequence combining gyro spikes (25 rad/s), IMU dropout gap (0.6 s),
+    // NaN/Inf LiDAR points, sparse 4-point scan, footstep shocks (+/-4 m/s^2), and quiet pause
+    // must never panic, leak NaN into state/covariance, or permanently lock out updates.
+    #[test]
+    fn stress_frontend_chaos_no_nan_or_lockout() {
+        let mut cfg = LtlioFrontendConfig::default();
+        cfg.imu.imu_init_samples = 5;
+        cfg.init_lidar_accum_frames = 2;
+        cfg.check_livox_tag = false;
+        cfg.skip_first = false;
+        cfg.use_deskew = false;
+        let mut fe = LtlioFrontend::new(cfg);
+
+        let g = 9.80665_f64;
+        let mut t = 1.0_f64;
+        for _ in 0..10 {
+            let _ = fe.feed_imu(&ImuSample { stamp_s: t, az: g, ..Default::default() });
+            t += 0.01;
+        }
+        assert!(fe.is_imu_initialized());
+
+        for step in 0..45usize {
+            // Inject 0.6 s IMU gap on step 15 (> max_imu_gap_s=0.25 -> sample safely dropped).
+            if step == 15 {
+                t += 0.60;
+            }
+            for k in 0..10 {
+                let (gx, az) = if step == 8 && k == 3 {
+                    (25.0, g) // gyro spike
+                } else if (10..14).contains(&step) {
+                    (0.02, g + if k % 2 == 0 { 4.0 } else { -4.0 }) // violent footstep shocks
+                } else if step == 18 && k == 2 {
+                    (f64::NAN, f64::INFINITY) // corrupt IMU sample
+                } else {
+                    (0.0, g)
+                };
+                let _ = fe.feed_imu(&ImuSample { stamp_s: t, gx, az, ..Default::default() });
+                t += 0.01;
+            }
+            let mut frame = room_frame(t - 0.005);
+            if step == 12 {
+                // Corrupt half the scan with NaN/Inf points.
+                for p in frame.points.iter_mut().step_by(2) {
+                    p.x = f32::NAN;
+                    p.z = f32::INFINITY;
+                }
+            } else if step == 20 {
+                // Starved 4-point scan (< min_effective_points).
+                frame.points.truncate(4);
+            }
+            let _ = fe.process_scan(&frame);
+            let st = fe.latest_state().expect("state must survive chaos");
+            assert!(st.p.iter().all(|v| v.is_finite()), "step {step}: non-finite p {:?}", st.p);
+            assert!(st.v.iter().all(|v| v.is_finite()), "step {step}: non-finite v {:?}", st.v);
+            assert!(st.q_wxyz.iter().all(|v| v.is_finite()), "step {step}: non-finite q");
+            assert!(st.cov.iter().all(|v| v.is_finite()), "step {step}: non-finite cov");
+        }
+
+        // After quiet recovery window, normal scans must accept cleanly.
+        let mut accepted_after = false;
+        for _ in 0..15 {
+            for _ in 0..10 {
+                let _ = fe.feed_imu(&ImuSample { stamp_s: t, az: g, ..Default::default() });
+                t += 0.01;
+            }
+            if let Ok(out) = fe.process_scan(&room_frame(t - 0.005)) {
+                if out.update_accepted {
+                    accepted_after = true;
+                    break;
+                }
+            }
+        }
+        assert!(accepted_after, "frontend remained permanently locked out after chaos");
+    }
 }

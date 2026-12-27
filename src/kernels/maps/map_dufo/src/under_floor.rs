@@ -2672,4 +2672,101 @@ mod tests {
         assert_eq!(slope_removed, 0, "slope points falsely removed: {slope_removed}");
         assert!(ghost_removed >= ghost_idx.len() / 2);
     }
+
+    // 180-deg switchback stairwell beneath an upper floor opening plus NaN/Inf points:
+    // upper/lower stair treads, mid-landing, and lower floor stay 100% intact while
+    // specular mirror ghosts behind the solid upper floor slab are removed.
+    #[test]
+    fn stress_switchback_stairwell_and_nan_chaos() {
+        let in_well = |x: f64, y: f64| x >= 4.2 && x <= 8.6 && y.abs() <= 1.6;
+        let upper_floor = move |x: f64, y: f64| (!in_well(x, y) && x >= -1.0 && x <= 10.0 && y.abs() <= 5.0).then_some(4.0);
+        let lower_floor = |x: f64, y: f64| (x >= -1.0 && x <= 10.0 && y.abs() <= 5.0).then_some(0.0);
+
+        let mut poses = Vec::new();
+        let mut source = Vec::new();
+        let mut spans = Vec::new();
+        let mut stair_idx = Vec::new();
+        let mut lower_idx = Vec::new();
+        let mut ghost_idx = Vec::new();
+
+        // Precompute switchback stair treads (upper flight z: 4->2, mid-landing z=2, lower flight z: 2->0).
+        let mut stair_pts = Vec::new();
+        for step in 0..10 {
+            let sx = 4.4 + step as f64 * 0.28;
+            let sz = 3.8 - step as f64 * 0.20;
+            for iy in 0..8 {
+                stair_pts.push([sx, 0.25 + iy as f64 * 0.14, sz]);
+            }
+        }
+        for ix in 0..8 {
+            for iy in -10..=10 {
+                stair_pts.push([7.2 + ix as f64 * 0.15, iy as f64 * 0.13, 2.0]);
+            }
+        }
+        for step in 0..10 {
+            let sx = 7.0 - step as f64 * 0.28;
+            let sz = 1.8 - step as f64 * 0.18;
+            for iy in 0..8 {
+                stair_pts.push([sx, -0.25 - iy as f64 * 0.14, sz]);
+            }
+        }
+
+        // Upper floor robot frames observing upper slab, stair treads through the well,
+        // specular ghosts behind the solid upper slab, and injected NaN/Inf points.
+        for (k, r) in robots(0.5, 4.0, -2.2).into_iter().chain(robots(0.5, 3.8, 0.8)).enumerate() {
+            let start = source.len();
+            let s = [r[0], r[1], 4.0 + SENSOR_Z];
+            for fp in floor_ring(r, &upper_floor) {
+                source.push(pt(fp));
+            }
+            for &sp in &stair_pts {
+                // Only add stair points whose ray from sensor passes through the open stairwell.
+                let t = (s[2] - 4.0) / (s[2] - sp[2]);
+                let fx = s[0] + t * (sp[0] - s[0]);
+                let fy = s[1] + t * (sp[1] - s[1]);
+                if in_well(fx, fy) {
+                    stair_idx.push(source.len());
+                    source.push(pt(sp));
+                }
+            }
+            if r[1] < 0.0 {
+                // Specular ghost sheet directly beneath solid upper floor at x=2.0, y=-2.5.
+                for iz in 0..6 {
+                    ghost_idx.push(source.len());
+                    source.push(pt([2.0, -2.5, 3.3 - iz as f64 * 0.10]));
+                }
+            }
+            if k == 2 {
+                source.push(LtMapDufoPointXyzi { x: f32::NAN, y: 0.0, z: -1.0, intensity: 1.0 });
+                source.push(LtMapDufoPointXyzi { x: 1.0, y: f32::INFINITY, z: 2.0, intensity: 1.0 });
+            }
+            spans.push((start, source.len()));
+            poses.push(LtMapDufoPose { tz: 4.0, ..pose(r[0], r[1]) });
+        }
+        // Lower floor frames walking under the 2F slab.
+        for r in robots(0.5, 4.0, -2.2) {
+            let start = source.len();
+            for fp in floor_ring(r, &lower_floor) {
+                lower_idx.push(source.len());
+                source.push(pt(fp));
+            }
+            spans.push((start, source.len()));
+            poses.push(LtMapDufoPose { tz: 0.0, ..pose(r[0], r[1]) });
+        }
+
+        let mut mask = vec![0u8; source.len()];
+        let stats = mark_under_floor(&poses, [0.0, 0.0, SENSOR_Z as f32], &spans, &source, &mut mask);
+        assert!(stats.evaluated, "{}", stats.skip_reason);
+        let stair_fp = stair_idx.iter().filter(|&&i| mask[i] == 1).count();
+        let lower_fp = lower_idx.iter().filter(|&&i| mask[i] == 1).count();
+        let ghost_hit = ghost_idx.iter().filter(|&&i| mask[i] == 1).count();
+        assert!(!stair_idx.is_empty() && !lower_idx.is_empty() && !ghost_idx.is_empty());
+        assert_eq!(stair_fp, 0, "switchback stair treads falsely removed: {stair_fp}/{}", stair_idx.len());
+        assert_eq!(lower_fp, 0, "lower floor points falsely removed: {lower_fp}/{}", lower_idx.len());
+        assert!(
+            ghost_hit * 5 >= ghost_idx.len() * 4,
+            "expected >=80% solid-slab ghosts removed, got {ghost_hit}/{}",
+            ghost_idx.len()
+        );
+    }
 }
