@@ -326,6 +326,12 @@ install_gateway_sidecar_entrypoints() {
       chmod 0755 "${launcher}"
     fi
   done
+  local script_path
+  for script_path in "${thunder_dir}"/*.sh; do
+    if [[ -f "${script_path}" ]]; then
+      chmod 0755 "${script_path}"
+    fi
+  done
   if [[ -f "${thunder_dir}/lt-agent.service" ]]; then
     chmod 0644 "${thunder_dir}/lt-agent.service"
     if [[ "${TEST_MODE}" != "1" && -d "${systemd_dir}" && -f "${systemd_dir}/lt-host.service" ]]; then
