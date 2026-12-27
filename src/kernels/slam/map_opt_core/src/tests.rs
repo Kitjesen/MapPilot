@@ -991,3 +991,195 @@ fn bench_lane2_map_opt() {
         "[LANE2_BENCH map_opt_core] voxel_ds_200k={vox_ms:.2}ms | preview_add_80k={prev_add_ms:.2}ms | preview_copy={prev_copy_ms:.2}ms | icp6_10k={icp_ms:.2}ms"
     );
 }
+
+// Analytic gravity-prior Jacobian matches central finite differences on SO(3) to <1e-8.
+#[test]
+fn gravity_prior_jacobian_fd() {
+    let pose = se3::pose_with_rpy(LtMapOptPose::identity(), 0.14, -0.21, 0.65);
+    let rot = se3::rot_from_pose(pose);
+    let body_up = [0.08, -0.05, 0.9955];
+    let n = se3::norm3(body_up);
+    let body_up = se3::scale3(body_up, 1.0 / n);
+
+    let (_, jac) = pgo::evaluate_gravity_prior(&rot, body_up);
+    let eps = 1e-6;
+    for col in 0..3 {
+        let mut dp = [0.0; 3];
+        let mut dm = [0.0; 3];
+        dp[col] = eps;
+        dm[col] = -eps;
+        let rp = se3::mat3_mul(&rot, &se3::so3_exp(dp));
+        let rm = se3::mat3_mul(&rot, &se3::so3_exp(dm));
+        let (ep, _) = pgo::evaluate_gravity_prior(&rp, body_up);
+        let (em, _) = pgo::evaluate_gravity_prior(&rm, body_up);
+        for row in 0..3 {
+            let num = (ep[row] - em[row]) / (2.0 * eps);
+            assert!(
+                (jac[row][col] - num).abs() < 1e-8,
+                "gravity jac[{row}][{col}] mismatch: analytic={} numeric={num}",
+                jac[row][col]
+            );
+        }
+    }
+}
+
+// Synthetic 2-floor map (2F -> stair descent with 3.5 deg pitch bend -> 40 m 1F corridor,
+// zero cross-floor loop) levels 1F from 3.5 deg (~2.4 m drop) to <0.2 deg via floor priors.
+#[test]
+fn level_tilted_two_floor_map() {
+    let mut poses = Vec::new();
+    // 2F: 20 keyframes along x=0..19, flat z=0.
+    for i in 0..20 {
+        poses.push(LtMapOptPose {
+            x: i as f64,
+            y: 0.0,
+            z: 0.0,
+            ..Default::default()
+        });
+    }
+    // Stairs: 10 keyframes descending -4.0 m while accumulating a 3.5 deg pitch drift.
+    let total_bend = 3.5_f64.to_radians();
+    let mut cur = *poses.last().unwrap();
+    for s in 1..=10 {
+        let step_pitch = total_bend / 10.0;
+        let rel = se3::pose_with_rpy(
+            LtMapOptPose { x: 0.6, y: 0.0, z: -0.4, ..Default::default() },
+            0.0,
+            -step_pitch,
+            0.0,
+        );
+        cur = se3::compose_pose(cur, rel);
+        let _ = s;
+        poses.push(cur);
+    }
+    // 1F: 40 keyframes walking 40 m along the tilted 1F floor (relative step is locally flat).
+    for _ in 0..40 {
+        let rel = LtMapOptPose { x: 1.0, y: 0.0, z: 0.0, ..Default::default() };
+        cur = se3::compose_pose(cur, rel);
+        poses.push(cur);
+    }
+
+    let f1_start = 30usize;
+    let z_span_before = poses[f1_start..]
+        .iter()
+        .map(|p| p.z)
+        .fold(f64::NEG_INFINITY, f64::max)
+        - poses[f1_start..]
+            .iter()
+            .map(|p| p.z)
+            .fold(f64::INFINITY, f64::min);
+    assert!(z_span_before > 2.0, "expected >2.0 m tilted 1F drop, got {z_span_before:.3}");
+
+    // Floor gravity priors on flat 2F and 1F nodes (body up is [0, 0, 1], stairs excluded).
+    let mut priors = Vec::new();
+    for i in 1..20 {
+        priors.push(LtMapOptGravityPrior {
+            node_index: i,
+            body_gravity: [0.0, 0.0, 1.0],
+            weight: 1.0 / (0.015_f64.powi(2)),
+        });
+    }
+    for i in f1_start..poses.len() {
+        priors.push(LtMapOptGravityPrior {
+            node_index: i,
+            body_gravity: [0.0, 0.0, 1.0],
+            weight: 1.0 / (0.015_f64.powi(2)),
+        });
+    }
+
+    let (solved, rep) = pipeline::level_poses_with_floor_priors(&poses, &[], &priors, 60);
+    assert_eq!(rep.status, LT_MAP_OPT_PGO_OK, "6-DoF floor leveling failed: {rep:?}");
+    assert_eq!(rep.converged, 1);
+
+    let z_span_after = solved[f1_start..]
+        .iter()
+        .map(|p| p.z)
+        .fold(f64::NEG_INFINITY, f64::max)
+        - solved[f1_start..]
+            .iter()
+            .map(|p| p.z)
+            .fold(f64::INFINITY, f64::min);
+    let max_f1_tilt_deg = solved[f1_start..]
+        .iter()
+        .map(|&p| {
+            let r = se3::rot_from_pose(p);
+            r[2][2].clamp(-1.0, 1.0).acos().to_degrees()
+        })
+        .fold(0.0_f64, f64::max);
+    assert!(
+        z_span_after < 0.15,
+        "expected leveled 1F Z span <0.15 m (was {z_span_before:.2} m), got {z_span_after:.3} m"
+    );
+    assert!(
+        max_f1_tilt_deg < 0.25,
+        "expected leveled 1F tilt <0.25 deg, got {max_f1_tilt_deg:.3} deg"
+    );
+}
+
+// 6-DoF soft-gravity PGO closes a cross-floor loop across a 3.5 deg stair pitch drift
+// where 4-DoF gravity-locked PGO rejects with GRAVITY_INCONSISTENT.
+#[test]
+fn pgo6dof_closes_tilted_loop() {
+    let mut truth = Vec::new();
+    for i in 0..10 {
+        truth.push(LtMapOptPose { x: i as f64, y: 0.0, z: 0.0, ..Default::default() });
+    }
+    for i in 1..=5 {
+        truth.push(LtMapOptPose { x: 9.0, y: i as f64, z: -0.6 * i as f64, ..Default::default() });
+    }
+    for i in 1..=9 {
+        truth.push(LtMapOptPose { x: 9.0 - i as f64, y: 5.0, z: -3.0, ..Default::default() });
+    }
+    for i in 1..=5 {
+        truth.push(LtMapOptPose { x: 0.0, y: 5.0 - i as f64, z: -3.0 + 0.6 * i as f64, ..Default::default() });
+    }
+
+    // Build drifted trajectory with a 3.5 deg pitch error injected during descent (edge 10->11).
+    let mut drifted = vec![truth[0]];
+    for i in 0..(truth.len() - 1) {
+        let mut rel = se3::between_poses(truth[i], truth[i + 1]);
+        if i == 10 {
+            rel = se3::pose_with_rpy(rel, 0.0, 3.5_f64.to_radians(), 0.0);
+        }
+        drifted.push(se3::compose_pose(*drifted.last().unwrap(), rel));
+    }
+
+    let loop_meas = se3::between_poses(*truth.last().unwrap(), truth[0]);
+    let loop_edge = make_edge(drifted.len() - 1, 0, loop_meas, 500.0);
+    let mut edges = Vec::new();
+    for i in 0..(drifted.len() - 1) {
+        let rel = se3::between_poses(drifted[i], drifted[i + 1]);
+        let mut info = identity_info(200.0);
+        if (10..15).contains(&i) {
+            info[0] = 20.0;
+            info[6] = 20.0;
+        }
+        edges.push(LtMapOptEdge {
+            from_index: i,
+            to_index: i + 1,
+            pose_from_to: rel,
+            information_upper: info,
+            robust_kernel: LT_MAP_OPT_KERNEL_L2,
+            _pad: 0,
+            robust_delta: 0.0,
+        });
+    }
+    edges.push(loop_edge);
+
+    let priors: Vec<LtMapOptGravityPrior> = (1..drifted.len())
+        .map(|idx| LtMapOptGravityPrior {
+            node_index: idx,
+            body_gravity: [0.0, 0.0, 1.0],
+            weight: 100.0,
+        })
+        .collect();
+
+    let cfg = LtMapOptPgoConfig {
+        max_iterations: 80,
+        ..LtMapOptPgoConfig::default()
+    };
+    let (solved, rep) = pgo::solve_6dof_gravity_pgo(&drifted, &edges, &priors, &cfg);
+    assert_eq!(rep.status, LT_MAP_OPT_PGO_OK, "6-DoF loop closure failed: {rep:?}");
+    let end_err = se3::pose_translation_distance(*solved.last().unwrap(), truth[0]);
+    assert!(end_err < 0.05, "expected closed loop error <5 cm, got {end_err:.4} m");
+}

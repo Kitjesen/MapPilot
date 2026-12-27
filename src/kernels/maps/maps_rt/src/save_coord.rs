@@ -1614,6 +1614,155 @@ fn copy_saved_aux_artifacts(
     Ok(())
 }
 
+/// Estimates canonical Manhattan display yaw (`[-45, +45]` deg), robust inner
+/// 2%–98% XYZ bounds (excluding outdoor window-leak outliers), and median
+/// flat-floor pose tilt for saved-map viewer framing and QA diagnostics.
+fn estimate_map_orientation_json(pts: &[LtMapPointXyz], poses_path: &Path) -> Value {
+    let n = pts.len();
+    if n == 0 {
+        return json!({
+            "display_yaw_deg": 0.0,
+            "robust_bounds_min": [0.0, 0.0, 0.0],
+            "robust_bounds_max": [0.0, 0.0, 0.0],
+        });
+    }
+    let step = (n / 60_000).max(1);
+    let cap = (n + step - 1) / step;
+    let mut xs = Vec::with_capacity(cap);
+    let mut ys = Vec::with_capacity(cap);
+    let mut zs = Vec::with_capacity(cap);
+    for p in pts.iter().step_by(step) {
+        if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
+            xs.push(p.x);
+            ys.push(p.y);
+            zs.push(p.z);
+        }
+    }
+    if xs.is_empty() {
+        return json!({
+            "display_yaw_deg": 0.0,
+            "robust_bounds_min": [0.0, 0.0, 0.0],
+            "robust_bounds_max": [0.0, 0.0, 0.0],
+        });
+    }
+    xs.sort_by(|a, b| a.total_cmp(b));
+    ys.sort_by(|a, b| a.total_cmp(b));
+    zs.sort_by(|a, b| a.total_cmp(b));
+    let m = xs.len();
+    let i_lo = ((m as f64) * 0.02) as usize;
+    let i_hi = (((m as f64) * 0.98) as usize).min(m - 1);
+    let x_lo = xs[i_lo];
+    let x_hi = xs[i_hi];
+    let y_lo = ys[i_lo];
+    let y_hi = ys[i_hi];
+    let z_lo = zs[i_lo];
+    let z_hi = zs[i_hi];
+
+    // Single-pass 0.5 m cell 2D covariance accumulator inside robust XY bounds.
+    let mut cells: FastHashMap<(i32, i32), (u32, f64, f64, f64, f64, f64)> =
+        fast_map_with_capacity(8192);
+    let wall_step = (n / 250_000).max(1);
+    for p in pts.iter().step_by(wall_step) {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            continue;
+        }
+        if p.x < x_lo || p.x > x_hi || p.y < y_lo || p.y > y_hi {
+            continue;
+        }
+        let gx = (p.x * 2.0).floor() as i32;
+        let gy = (p.y * 2.0).floor() as i32;
+        let x = p.x as f64;
+        let y = p.y as f64;
+        let e = cells.entry((gx, gy)).or_insert((0, 0.0, 0.0, 0.0, 0.0, 0.0));
+        e.0 += 1;
+        e.1 += x;
+        e.2 += y;
+        e.3 += x * x;
+        e.4 += y * y;
+        e.5 += x * y;
+    }
+
+    let mut hist = [0.0_f64; 180];
+    let mut hist_sum = 0.0_f64;
+    for &(cnt, sx, sy, sxx, syy, sxy) in cells.values() {
+        if cnt < 12 {
+            continue;
+        }
+        let c = cnt as f64;
+        let mx = sx / c;
+        let my = sy / c;
+        let cxx = (sxx / c - mx * mx).max(0.0);
+        let cyy = (syy / c - my * my).max(0.0);
+        let cxy = sxy / c - mx * my;
+        let tr = cxx + cyy;
+        let det = ((cxx - cyy) * (cxx - cyy) + 4.0 * cxy * cxy).max(0.0).sqrt();
+        let l1 = 0.5 * (tr + det);
+        let l2 = 0.5 * (tr - det);
+        if l1 > 6.0 * l2.max(1e-6) {
+            let ang_deg = (0.5 * (2.0 * cxy).atan2(cxx - cyy)).to_degrees().rem_euclid(90.0);
+            let bin = ((ang_deg * 2.0).round() as usize) % 180;
+            hist[bin] += c;
+            hist_sum += c;
+        }
+    }
+
+    let display_yaw_deg = if hist_sum > 0.0 {
+        let mut best_bin = 0usize;
+        let mut best_val = -1.0_f64;
+        let weights = [1.0, 2.0, 3.0, 2.0, 1.0];
+        for b in 0..180 {
+            let mut sm = 0.0;
+            for (k, &w) in weights.iter().enumerate() {
+                let idx = (b + 180 + k - 2) % 180;
+                sm += hist[idx] * w;
+            }
+            if sm > best_val {
+                best_val = sm;
+                best_bin = b;
+            }
+        }
+        let wall_deg = (best_bin as f64) * 0.5;
+        let rot = if wall_deg <= 45.0 { -wall_deg } else { 90.0 - wall_deg };
+        (rot * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+
+    let round2 = |v: f32| ((v as f64) * 100.0).round() / 100.0;
+    let mut out = json!({
+        "display_yaw_deg": display_yaw_deg,
+        "robust_bounds_min": [round2(x_lo), round2(y_lo), round2(z_lo)],
+        "robust_bounds_max": [round2(x_hi), round2(y_hi), round2(z_hi)],
+    });
+
+    if poses_path.is_file() {
+        if let Ok(kfs) = read_poses(poses_path) {
+            if kfs.len() >= 5 {
+                let mut tilts = Vec::with_capacity(kfs.len());
+                for i in 0..kfs.len() {
+                    let lo = i.saturating_sub(2);
+                    let hi = (i + 2).min(kfs.len() - 1);
+                    let ds = (kfs[hi].pose.x - kfs[lo].pose.x)
+                        .hypot(kfs[hi].pose.y - kfs[lo].pose.y)
+                        .max(0.25);
+                    if (kfs[hi].pose.z - kfs[lo].pose.z).abs() / ds > 0.08 {
+                        continue;
+                    }
+                    let p = kfs[i].pose;
+                    let uz = (1.0 - 2.0 * (p.qx * p.qx + p.qy * p.qy)).clamp(-1.0, 1.0);
+                    tilts.push(uz.acos().to_degrees());
+                }
+                if !tilts.is_empty() {
+                    tilts.sort_by(|a, b| a.total_cmp(b));
+                    let med = tilts[tilts.len() / 2];
+                    out["median_flat_tilt_deg"] = json!((med * 100.0).round() / 100.0);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn write_trajectory_from_poses(dir: &Path) -> Result<(), String> {
     let poses_path = dir.join("poses.txt");
     let ts_path = dir.join("keyframes.timestamps.txt");
@@ -2374,6 +2523,7 @@ where
             "source_profile": "save_map",
         });
     }
+    let orientation = estimate_map_orientation_json(&pts, &staging_dir.join("poses.txt"));
     let mut metadata = json!({
         "schema_version": "lingtu.saved_map_artifacts.v1",
         "map_name": id,
@@ -2382,6 +2532,7 @@ where
         "source_profile": "save_map",
         "created_at": now_unix_ms().to_string(),
         "point_count": point_count,
+        "orientation": orientation,
         "pgo": {
             "performed": pgo_outcome.performed,
             "code": pgo_outcome.code,
@@ -5794,5 +5945,46 @@ mod tests {
         assert_eq!(retry_j["status"]["source_saved"], false);
         assert_eq!(coord.drain_outbound_requests().len(), 1);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Rectangular walls rotated -26.5 deg plus far outdoor outliers yield display_yaw_deg
+    // near +26.5 deg and exclude far outliers from robust_bounds_max.
+    #[test]
+    fn orientation_estimates_rotated_walls() {
+        let theta = (-26.5_f32).to_radians();
+        let (s, c) = theta.sin_cos();
+        let mut pts = Vec::new();
+        for k in 0..400 {
+            let t = -10.0 + (k as f32) * 0.05;
+            for iz in 0..6 {
+                let z = 0.2 + (iz as f32) * 0.25;
+                for &(lx, ly) in &[(t, -4.0), (t, 4.0), (-10.0, t * 0.4), (10.0, t * 0.4)] {
+                    pts.push(LtMapPointXyz {
+                        x: lx * c - ly * s,
+                        y: lx * s + ly * c,
+                        z,
+                    });
+                }
+            }
+        }
+        // Far outdoor window-leak outliers (< 1% of total points).
+        for k in 0..30 {
+            pts.push(LtMapPointXyz {
+                x: 80.0 + k as f32 * 0.2,
+                y: -60.0,
+                z: 1.0,
+            });
+        }
+        let meta = estimate_map_orientation_json(&pts, Path::new("nonexistent_poses.txt"));
+        let yaw = meta["display_yaw_deg"].as_f64().unwrap();
+        let max_x = meta["robust_bounds_max"][0].as_f64().unwrap();
+        assert!(
+            (yaw - 26.5).abs() <= 1.0,
+            "expected display_yaw_deg near +26.5 deg, got {yaw}"
+        );
+        assert!(
+            max_x < 20.0,
+            "expected robust_bounds_max[0] to exclude 80 m outdoor outliers, got {max_x}"
+        );
     }
 }

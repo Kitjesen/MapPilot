@@ -24,13 +24,16 @@ use crate::map::{
     check, json_escape, path_is_within, read_patch_bundle_manifest, MapArtifacts, MapResult,
 };
 use crate::pgo::{
-    connected_pose_indices, solve_gravity_pgo, valid_information_upper, LtMapOptEdge,
-    LtMapOptPgoConfig, LtMapOptPgoReport, LT_MAP_OPT_KERNEL_L2, LT_MAP_OPT_PGO_GRAVITY_INCONSISTENT,
-    LT_MAP_OPT_PGO_INVALID_GRAVITY_REF, LT_MAP_OPT_PGO_OK, LT_MAP_OPT_PGO_QUALITY_FAILED,
-    LT_MAP_OPT_SOLVER_SPARSE_CHOLESKY,
+    connected_pose_indices, solve_6dof_gravity_pgo, solve_gravity_pgo, valid_information_upper,
+    LtMapOptEdge, LtMapOptGravityPrior, LtMapOptPgoConfig, LtMapOptPgoReport, LT_MAP_OPT_KERNEL_L2,
+    LT_MAP_OPT_PGO_GRAVITY_INCONSISTENT, LT_MAP_OPT_PGO_INVALID_GRAVITY_REF, LT_MAP_OPT_PGO_OK,
+    LT_MAP_OPT_PGO_QUALITY_FAILED, LT_MAP_OPT_SOLVER_SPARSE_CHOLESKY,
 };
 use crate::pose_math::is_valid_pose;
-use crate::se3::{between_poses, pose_translation_distance, LtMapOptPoint, LtMapOptPose};
+use crate::se3::{
+    between_poses, mat3_vec, pose_translation_distance, rot_from_pose, sym_eigen, LtMapOptPoint,
+    LtMapOptPose,
+};
 
 #[derive(Clone, Debug)]
 pub struct OptimizeOptions {
@@ -852,6 +855,416 @@ pub fn assemble_pose_graph_constraints(
     result.code = "constraints_ready".to_string();
     result.message = "connected measured graph with verified loops is ready".to_string();
     result
+}
+
+/// Extracts unbiased floor-normal gravity priors from flat 2D floor segments in a
+/// multi-floor trajectory (with tight-band patch fallback for strictly 1D corridors),
+/// excluding steep staircase/ramp transitions (`|dz/ds| > 0.10`).
+pub fn build_floor_gravity_priors(
+    poses: &[LtMapOptPose],
+    body_clouds: &[&[LtMapOptPoint]],
+    weight: f64,
+) -> Vec<LtMapOptGravityPrior> {
+    let n = poses.len();
+    if n < 2 || !weight.is_finite() || !(weight > 0.0) {
+        return Vec::new();
+    }
+
+    // Mark staircase/ramp intervals (`|dz/ds| > 0.10` or step `|dz| > 0.10 m`), dilated by +/-3
+    // frames so stair entries and mid-landings never contaminate flat-floor plane fits.
+    let mut is_stair = vec![false; n];
+    for i in 0..n {
+        let lo = i.saturating_sub(3);
+        let hi = (i + 3).min(n - 1);
+        let ds = (poses[hi].x - poses[lo].x)
+            .hypot(poses[hi].y - poses[lo].y)
+            .max(0.25);
+        let slope = (poses[hi].z - poses[lo].z).abs() / ds;
+        let step_dz = if i + 1 < n {
+            (poses[i + 1].z - poses[i].z).abs()
+        } else {
+            0.0
+        };
+        if slope > 0.10 || step_dz > 0.10 {
+            let d_lo = i.saturating_sub(3);
+            let d_hi = (i + 3).min(n - 1);
+            for slot in &mut is_stair[d_lo..=d_hi] {
+                *slot = true;
+            }
+        }
+    }
+
+    let max_tilt_cos = 8.0_f64.to_radians().cos();
+    let mut priors = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if is_stair[i] {
+            i += 1;
+            continue;
+        }
+        let seg_start = i;
+        while i < n && !is_stair[i] {
+            i += 1;
+        }
+        let seg_end = i;
+        let seg_len = seg_end - seg_start;
+        if seg_len < 12 {
+            continue;
+        }
+
+        // Check 2D XY spread of this flat-floor segment so only true 2D floors (not 1D ramps)
+        // derive their gravity normal directly from the unbiased multi-meter trajectory plane.
+        let inv_m = 1.0 / (seg_len as f64);
+        let (mut mx, mut my) = (0.0, 0.0);
+        for p in &poses[seg_start..seg_end] {
+            mx += p.x;
+            my += p.y;
+        }
+        mx *= inv_m;
+        my *= inv_m;
+        let (mut cxx, mut cyy, mut cxy) = (0.0, 0.0, 0.0);
+        for p in &poses[seg_start..seg_end] {
+            let dx = p.x - mx;
+            let dy = p.y - my;
+            cxx += dx * dx;
+            cyy += dy * dy;
+            cxy += dx * dy;
+        }
+        cxx *= inv_m;
+        cyy *= inv_m;
+        cxy *= inv_m;
+        let tr = cxx + cyy;
+        let det = ((cxx - cyy) * (cxx - cyy) + 4.0 * cxy * cxy).max(0.0).sqrt();
+        let lam_max = 0.5 * (tr + det);
+        let lam_min = 0.5 * (tr - det);
+
+        if lam_max >= 9.0 && lam_min >= 2.0 {
+            // 2-pass least-squares plane `z = a*x + b*y + c` rejecting >0.30 m outlier poses
+            // (e.g. initial standing/crouching offset) for a zero-bias world floor normal.
+            let mut active: Vec<usize> = (seg_start..seg_end).collect();
+            let mut coef = [0.0_f64; 3];
+            let mut resid_std = f64::INFINITY;
+            for _pass in 0..2 {
+                if active.len() < 10 {
+                    resid_std = f64::INFINITY;
+                    break;
+                }
+                let mut ata = [[0.0_f64; 3]; 3];
+                let mut atb = [0.0_f64; 3];
+                for &idx in &active {
+                    let row = [poses[idx].x - mx, poses[idx].y - my, 1.0];
+                    let z = poses[idx].z;
+                    for r in 0..3 {
+                        atb[r] += row[r] * z;
+                        for c in 0..3 {
+                            ata[r][c] += row[r] * row[c];
+                        }
+                    }
+                }
+                let Some(sol) = solve_3x3(&ata, &atb) else {
+                    resid_std = f64::INFINITY;
+                    break;
+                };
+                coef = sol;
+                let mut sum_sq = 0.0;
+                for &idx in &active {
+                    let r = poses[idx].z
+                        - (coef[0] * (poses[idx].x - mx) + coef[1] * (poses[idx].y - my) + coef[2]);
+                    sum_sq += r * r;
+                }
+                resid_std = (sum_sq / (active.len() as f64)).sqrt();
+                let filtered: Vec<usize> = active
+                    .iter()
+                    .copied()
+                    .filter(|&idx| {
+                        let r = poses[idx].z
+                            - (coef[0] * (poses[idx].x - mx)
+                                + coef[1] * (poses[idx].y - my)
+                                + coef[2]);
+                        r.abs() < 0.25
+                    })
+                    .collect();
+                if filtered.len() >= 10 {
+                    active = filtered;
+                }
+            }
+
+            let n_norm = (coef[0] * coef[0] + coef[1] * coef[1] + 1.0).sqrt();
+            let nw = [-coef[0] / n_norm, -coef[1] / n_norm, 1.0 / n_norm];
+            if resid_std < 0.18 && nw[2] >= max_tilt_cos {
+                for idx in seg_start..seg_end {
+                    let rot = rot_from_pose(poses[idx]);
+                    // Transform unbiased world floor normal into keyframe `idx`'s body frame: `R^T * nw`.
+                    let body_up = [
+                        rot[0][0] * nw[0] + rot[1][0] * nw[1] + rot[2][0] * nw[2],
+                        rot[0][1] * nw[0] + rot[1][1] * nw[1] + rot[2][1] * nw[2],
+                        rot[0][2] * nw[0] + rot[1][2] * nw[1] + rot[2][2] * nw[2],
+                    ];
+                    priors.push(LtMapOptGravityPrior {
+                        node_index: idx,
+                        body_gravity: body_up,
+                        weight,
+                    });
+                }
+                continue;
+            }
+        }
+
+        // Fallback for strictly 1D corridor segments: tight floor-only patch fit rejecting baseboards.
+        if body_clouds.len() >= seg_end {
+            for idx in seg_start..seg_end {
+                let rot = rot_from_pose(poses[idx]);
+                let mut floor_pts: Vec<[f64; 3]> = Vec::new();
+                for p in body_clouds[idx] {
+                    if !p.is_finite() {
+                        continue;
+                    }
+                    let pb = [p.x as f64, p.y as f64, p.z as f64];
+                    let pw = mat3_vec(&rot, pb);
+                    if pw[0].hypot(pw[1]) < 4.0 && (-0.58..=-0.26).contains(&pw[2]) {
+                        floor_pts.push(pb);
+                    }
+                }
+                if floor_pts.len() < 60 {
+                    continue;
+                }
+                let inv_f = 1.0 / (floor_pts.len() as f64);
+                let mut mean = [0.0_f64; 3];
+                for p in &floor_pts {
+                    mean[0] += p[0];
+                    mean[1] += p[1];
+                    mean[2] += p[2];
+                }
+                mean = [mean[0] * inv_f, mean[1] * inv_f, mean[2] * inv_f];
+                let mut cov = [[0.0_f64; 3]; 3];
+                for p in &floor_pts {
+                    let d = [p[0] - mean[0], p[1] - mean[1], p[2] - mean[2]];
+                    for r in 0..3 {
+                        for c in r..3 {
+                            cov[r][c] += d[r] * d[c];
+                        }
+                    }
+                }
+                for r in 0..3 {
+                    for c in r..3 {
+                        cov[r][c] *= inv_f;
+                        cov[c][r] = cov[r][c];
+                    }
+                }
+                if let Some((evals, evecs)) = sym_eigen::<3>(&cov) {
+                    let e0 = evals[0].max(0.0);
+                    let e1 = evals[1].max(1e-9);
+                    let mut nb = [evecs[0][0], evecs[1][0], evecs[2][0]];
+                    if mat3_vec(&rot, nb)[2] < 0.0 {
+                        nb = [-nb[0], -nb[1], -nb[2]];
+                    }
+                    let nw = mat3_vec(&rot, nb);
+                    if e0.sqrt() < 0.020 && (e0 / e1) < 0.004 && nw[2] >= max_tilt_cos {
+                        priors.push(LtMapOptGravityPrior {
+                            node_index: idx,
+                            body_gravity: nb,
+                            weight,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    priors
+}
+
+fn solve_3x3(a: &[[f64; 3]; 3], b: &[f64; 3]) -> Option<[f64; 3]> {
+    let mut m = [
+        [a[0][0], a[0][1], a[0][2], b[0]],
+        [a[1][0], a[1][1], a[1][2], b[1]],
+        [a[2][0], a[2][1], a[2][2], b[2]],
+    ];
+    for col in 0..3 {
+        let mut piv = col;
+        for r in (col + 1)..3 {
+            if m[r][col].abs() > m[piv][col].abs() {
+                piv = r;
+            }
+        }
+        if !m[piv][col].is_finite() || m[piv][col].abs() < 1e-12 {
+            return None;
+        }
+        if piv != col {
+            m.swap(col, piv);
+        }
+        let diag = m[col][col];
+        for r in (col + 1)..3 {
+            let f = m[r][col] / diag;
+            for c in col..4 {
+                m[r][c] -= f * m[col][c];
+            }
+        }
+    }
+    let mut x = [0.0; 3];
+    for r in (0..3).rev() {
+        let mut s = m[r][3];
+        for c in (r + 1)..3 {
+            s -= m[r][c] * x[c];
+        }
+        let v = s / m[r][r];
+        if !v.is_finite() {
+            return None;
+        }
+        x[r] = v;
+    }
+    Some(x)
+}
+
+/// Levels tilted multi-floor trajectories using 6-DoF soft-gravity PGO (`solve_6dof_gravity_pgo`),
+/// allowing staircase transitions to absorb accumulated pitch drift while preserving flat-floor
+/// rigidity and any supplied loop constraints.
+pub fn level_poses_with_floor_priors(
+    poses: &[LtMapOptPose],
+    extra_loop_edges: &[LtMapOptEdge],
+    gravity_priors: &[LtMapOptGravityPrior],
+    max_iterations: usize,
+) -> (Vec<LtMapOptPose>, LtMapOptPgoReport) {
+    let n = poses.len();
+    if n < 2 || gravity_priors.is_empty() {
+        let mut rep = LtMapOptPgoReport::default();
+        rep.status = LT_MAP_OPT_PGO_OK;
+        rep.converged = 1;
+        return (poses.to_vec(), rep);
+    }
+
+    let mut edges = Vec::with_capacity((n - 1) + extra_loop_edges.len());
+    for i in 0..(n - 1) {
+        let rel = between_poses(poses[i], poses[i + 1]);
+        let ds = ((poses[i + 1].x - poses[i].x).hypot(poses[i + 1].y - poses[i].y)).max(0.10);
+        let slope = (poses[i + 1].z - poses[i].z).abs() / ds;
+        // High-slope stair transitions carry ~25x higher roll/pitch drift uncertainty than
+        // flat corridors, so relaxing stair roll/pitch stiffness concentrates unbending inside
+        // the stairwell hinge while keeping each floor slab rigid.
+        let is_stair = slope > 0.10 || (poses[i + 1].z - poses[i].z).abs() > 0.08;
+        let rp_info = if is_stair {
+            1.0 / (0.08_f64.powi(2))
+        } else {
+            1.0 / (0.003_f64.powi(2))
+        };
+        let yaw_info = 1.0 / (0.004_f64.powi(2));
+        let trans_info = 1.0 / (0.02_f64.powi(2));
+        let mut info = [0.0_f64; 21];
+        info[0] = rp_info;
+        info[6] = rp_info;
+        info[11] = yaw_info;
+        info[15] = trans_info;
+        info[18] = trans_info;
+        info[20] = trans_info;
+        edges.push(LtMapOptEdge {
+            from_index: i,
+            to_index: i + 1,
+            pose_from_to: rel,
+            information_upper: info,
+            robust_kernel: LT_MAP_OPT_KERNEL_L2,
+            _pad: 0,
+            robust_delta: 0.0,
+        });
+    }
+    edges.extend_from_slice(extra_loop_edges);
+
+    let cfg = LtMapOptPgoConfig {
+        max_iterations: max_iterations.max(20),
+        relative_error_tol: 1e-9,
+        absolute_error_tol: 1e-9,
+        lambda_initial: 1e-4,
+        lambda_factor: 10.0,
+        ..LtMapOptPgoConfig::default()
+    };
+    solve_6dof_gravity_pgo(poses, &edges, gravity_priors, &cfg)
+}
+
+/// Offline-levels an existing saved map bundle (`poses.txt` + `patches/*.pcd`) into
+/// `out_map_dir` (`poses.txt` + `map.pcd`) using 6-DoF floor-normal gravity priors
+/// while keeping same-floor revisited corridor loops rigidly locked together.
+pub fn level_map_bundle(
+    src_map_dir: &Path,
+    out_map_dir: &Path,
+    prior_weight: f64,
+) -> Result<(usize, usize, LtMapOptPgoReport), String> {
+    let poses_path = src_map_dir.join("poses.txt");
+    let patches_dir = src_map_dir.join("patches");
+    let keyframes = read_poses(&poses_path)?;
+    if keyframes.len() < 2 {
+        return Err("level_map_bundle requires at least two keyframes".to_string());
+    }
+    let poses: Vec<LtMapOptPose> = keyframes.iter().map(|k| k.pose).collect();
+
+    let loaded: Vec<Result<Vec<LtMapOptPoint>, String>> = parallel_map(keyframes.len(), |i| {
+        let p = patches_dir.join(&keyframes[i].patch_name);
+        read_point_cloud(&p)
+    });
+    let mut clouds = Vec::with_capacity(keyframes.len());
+    for res in loaded {
+        clouds.push(res?);
+    }
+    let slices: Vec<&[LtMapOptPoint]> = clouds.iter().map(|c| c.as_slice()).collect();
+    let priors = build_floor_gravity_priors(&poses, &slices, prior_weight);
+    if priors.is_empty() {
+        return Err("no flat-floor keyframes found for gravity leveling".to_string());
+    }
+
+    // Preserve already-aligned same-floor revisit closures so leveling bends pitch at the
+    // stairwell hinge without splitting closed corridor loops on 2F or 1F.
+    let mut revisit_edges = Vec::new();
+    let mut info = [0.0_f64; 21];
+    let rot_info = 1.0 / (0.008_f64.powi(2));
+    let trans_info = 1.0 / (0.03_f64.powi(2));
+    info[0] = rot_info;
+    info[6] = rot_info;
+    info[11] = rot_info;
+    info[15] = trans_info;
+    info[18] = trans_info;
+    info[20] = trans_info;
+    let n = poses.len();
+    for i in (0..n).step_by(4) {
+        let mut best_j = None;
+        let mut best_d = 1.5_f64;
+        for j in (i + 25)..n {
+            let d = pose_translation_distance(poses[i], poses[j]);
+            if d < best_d {
+                best_d = d;
+                best_j = Some(j);
+            }
+        }
+        if let Some(j) = best_j {
+            revisit_edges.push(LtMapOptEdge {
+                from_index: i,
+                to_index: j,
+                pose_from_to: between_poses(poses[i], poses[j]),
+                information_upper: info,
+                robust_kernel: LT_MAP_OPT_KERNEL_L2,
+                _pad: 0,
+                robust_delta: 0.0,
+            });
+        }
+    }
+
+    let (solved, report) = level_poses_with_floor_priors(&poses, &revisit_edges, &priors, 80);
+    if report.status != LT_MAP_OPT_PGO_OK || solved.len() != keyframes.len() {
+        return Err(format!(
+            "6-DoF floor leveling failed (status={}, iters={})",
+            report.status, report.iterations
+        ));
+    }
+
+    let leveled_kfs: Vec<Keyframe> = keyframes
+        .into_iter()
+        .zip(solved.into_iter())
+        .map(|(kf, pose)| Keyframe {
+            patch_name: kf.patch_name,
+            pose,
+        })
+        .collect();
+    fs::create_dir_all(out_map_dir)
+        .map_err(|e| format!("failed to create output directory: {e}"))?;
+    write_poses(&out_map_dir.join("poses.txt"), &leveled_kfs)?;
+    write_transformed_map_pcd(&out_map_dir.join("map.pcd"), &patches_dir, &leveled_kfs)?;
+    Ok((priors.len(), revisit_edges.len(), report))
 }
 
 #[cfg(test)]

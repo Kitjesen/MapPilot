@@ -24,12 +24,13 @@ use lingtu_slam_core::elevator::{
 };
 use lingtu_slam_core::esekf::{
     joseph_update, pose6_finalize_cov, pose6_iter_step, quat_conj, quat_mul, quat_normalize,
-    LtSlamEskfState, POSE_DIM, STATE_AZ, STATE_BA, STATE_BW, STATE_DIM, STATE_G, STATE_P, STATE_R,
-    STATE_V, STATE_VZ, STATE_Z,
+    skew3, LtSlamEskfState, POSE_DIM, STATE_AZ, STATE_BA, STATE_BW, STATE_DIM, STATE_G, STATE_P,
+    STATE_R, STATE_V, STATE_VZ, STATE_Z,
 };
 use lingtu_slam_core::ikd_map::{IkdMap, LtSlamIkdMapConfig};
 use lingtu_slam_core::math::{
     add3, mat3_vec, norm3, quat_wxyz_to_rot, row_major_to_mat3, scale3, sub3, sym_eigen,
+    transpose3,
 };
 use lingtu_slam_core::voxel_map::VoxelMapConfig;
 use lingtu_slam_core::voxelizer::{
@@ -858,14 +859,66 @@ impl LtlioFrontend {
             if self.static_frame_count >= self.cfg.zupt_min_static_frames
                 && (scan_end_s - start) >= self.cfg.zupt_min_static_duration_s
             {
-                let mut h = [0.0_f64; 3 * STATE_DIM];
+                let mut h = [0.0_f64; 6 * STATE_DIM];
                 h[STATE_V] = 1.0;
                 h[STATE_DIM + STATE_V + 1] = 1.0;
                 h[2 * STATE_DIM + STATE_V + 2] = 1.0;
-                let r_vec = [-state.v[0], -state.v[1], -state.v[2]];
-                let var = self.cfg.zupt_vel_sigma_mps * self.cfg.zupt_vel_sigma_mps;
-                let r_cov = [var, 0.0, 0.0, 0.0, var, 0.0, 0.0, 0.0, var];
-                if joseph_update(state, 3, &h, &r_vec, &r_cov).is_ok() {
+                let mut r_vec = [-state.v[0], -state.v[1], -state.v[2], 0.0, 0.0, 0.0];
+                let var_v = self.cfg.zupt_vel_sigma_mps * self.cfg.zupt_vel_sigma_mps;
+
+                // Observe static gravity inclination (`a_meas = R^T(-g) + ba`) alongside
+                // ZUPT velocity so stair-accumulated roll/pitch drift levels out on pauses
+                // while leaving yaw in the exact nullspace of `[R^T(-g)]_x`.
+                let mut meas_dim = 3usize;
+                let window = self.imu.entries_in_range(scan_start_s - 0.1, scan_end_s);
+                if !window.is_empty() {
+                    let inv_n = 1.0 / (window.len() as f64);
+                    let mut acc_mean = [0.0_f64; 3];
+                    for (_, raw) in &window {
+                        acc_mean = add3(acc_mean, raw.acc);
+                    }
+                    acc_mean = scale3(acc_mean, inv_n);
+                    let g_norm = norm3(state.g);
+                    if g_norm.is_finite()
+                        && g_norm > 1.0e-3
+                        && (norm3(acc_mean) - g_norm).abs() <= 0.35
+                    {
+                        if let Some(r_wb) = quat_wxyz_to_rot(state.q_wxyz) {
+                            let r_bw = transpose3(&r_wb);
+                            let up_b = mat3_vec(&r_bw, scale3(state.g, -1.0));
+                            let pred = add3(up_b, state.ba);
+                            let innov = sub3(acc_mean, pred);
+                            if innov.iter().all(|v| v.is_finite()) && norm3(innov) <= 2.5 {
+                                let sk = skew3(up_b);
+                                for row in 0..3 {
+                                    let base = (3 + row) * STATE_DIM;
+                                    for col in 0..3 {
+                                        h[base + STATE_R + col] = sk[row][col];
+                                    }
+                                    h[base + STATE_BA + row] = 1.0;
+                                    r_vec[3 + row] = innov[row];
+                                }
+                                meas_dim = 6;
+                            }
+                        }
+                    }
+                }
+
+                let mut r_cov = [0.0_f64; 36];
+                if meas_dim == 3 {
+                    r_cov[0] = var_v;
+                    r_cov[4] = var_v;
+                    r_cov[8] = var_v;
+                } else {
+                    // Conservative 0.20 m/s^2 (~1.1 deg) per quiet frame avoids fighting LiDAR
+                    // while converging residual roll/pitch drift to <0.3 deg across pauses.
+                    let var_g = 0.20_f64 * 0.20_f64;
+                    for i in 0..3 {
+                        r_cov[i * 6 + i] = var_v;
+                        r_cov[(3 + i) * 6 + (3 + i)] = var_g;
+                    }
+                }
+                if joseph_update(state, meas_dim, &h, &r_vec, &r_cov).is_ok() {
                     let _ = self.imu.set_state_at_t(state_t, *state, false);
                     return true;
                 }
@@ -1685,6 +1738,73 @@ mod tests {
         assert!(
             !fe.is_imu_quiet_window(w3_start, t),
             "single shock exceeding 3x peak guard must not be quiet"
+        );
+    }
+
+    // Quiet-window ZUPT gravity observation levels a 4 deg stair-accumulated pitch drift
+    // back to <0.5 deg while leaving heading yaw untouched.
+    #[test]
+    fn zupt_levels_pitched_attitude() {
+        let mut cfg = LtlioFrontendConfig::default();
+        cfg.imu.imu_init_samples = 5;
+        cfg.imu.static_gyro_thresh = 0.05;
+        cfg.imu.static_acc_thresh = 0.35;
+        cfg.zupt_min_static_frames = 3;
+        cfg.zupt_min_static_duration_s = 0.2;
+        let mut fe = LtlioFrontend::new(cfg);
+
+        let mut t = 1.0_f64;
+        for _ in 0..10 {
+            let _ = fe.feed_imu(&ImuSample {
+                stamp_s: t,
+                az: 9.80665,
+                ..Default::default()
+            });
+            t += 0.01;
+        }
+        assert!(fe.is_imu_initialized());
+
+        // Inject 4 deg pitch drift + 30 deg yaw with realistic post-stair attitude covariance.
+        let mut drifted = fe.latest_state().unwrap();
+        let yaw = 30.0_f64.to_radians();
+        let pitch = 4.0_f64.to_radians();
+        let q_yaw = [ (0.5 * yaw).cos(), 0.0, 0.0, (0.5 * yaw).sin() ];
+        let q_pitch = [ (0.5 * pitch).cos(), 0.0, (0.5 * pitch).sin(), 0.0 ];
+        drifted.q_wxyz = quat_normalize(quat_mul(q_yaw, q_pitch)).unwrap();
+        for i in 0..3 {
+            drifted.cov[(STATE_R + i) * STATE_DIM + (STATE_R + i)] = 2.0e-3;
+            drifted.cov[(STATE_BA + i) * STATE_DIM + (STATE_BA + i)] = 1.0e-4;
+        }
+        let latest_t = fe.imu_process().latest_time().unwrap();
+        assert!(fe.imu.set_state_at_t(latest_t, drifted, false));
+
+        // Feed quiet upright IMU frames (body actually level on 1F floor) and invoke ZUPT.
+        let mut state = drifted;
+        for _ in 0..12 {
+            let scan_start = t;
+            for _ in 0..10 {
+                let _ = fe.feed_imu(&ImuSample {
+                    stamp_s: t,
+                    az: 9.80665,
+                    ..Default::default()
+                });
+                t += 0.01;
+            }
+            let scan_end = t - 0.01;
+            state.time = scan_end;
+            let _ = fe.observe_ground_zupt(scan_start, scan_end, scan_end, &mut state);
+        }
+
+        let r_wb = quat_wxyz_to_rot(state.q_wxyz).unwrap();
+        let tilt_deg = r_wb[2][2].clamp(-1.0, 1.0).acos().to_degrees();
+        let yaw_after = r_wb[1][0].atan2(r_wb[0][0]).to_degrees();
+        assert!(
+            tilt_deg < 0.5,
+            "expected ZUPT gravity observation to level 4 deg pitch to <0.5 deg, got {tilt_deg:.3} deg"
+        );
+        assert!(
+            (yaw_after - 30.0).abs() < 0.15,
+            "gravity observation must not alter yaw: expected ~30 deg, got {yaw_after:.3} deg"
         );
     }
 }

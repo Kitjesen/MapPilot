@@ -8,9 +8,10 @@
 //! - 4-DoF Fixed-Gravity LM matching `gravity_graph.cpp` (eliminating GTSAM + Eigen)
 
 use crate::se3::{
-    dot3, evaluate_gravity_relative_rt, is_valid_pose, mat3_mul, mat3_vec, normalize_pose,
-    pose_from_rt, pose_rpy, project_psd_6x6, rot_from_pose, rot_z, unpack_upper_21, LtMapOptPose,
-    Mat3, Mat6, RigidTransform,
+    add3, dot3, evaluate_gravity_relative_rt, is_valid_pose, mat3_mul, mat3_vec, norm3,
+    normalize_pose, pose_from_rt, pose_rpy, project_psd_6x6, rot_from_pose, rot_z, scale3,
+    se3_between_residual_and_jacobians, se3_exp, skew3, unpack_upper_21, LtMapOptPose, Mat3, Mat6,
+    RigidTransform,
 };
 
 pub const LT_MAP_OPT_KERNEL_L2: u32 = 0;
@@ -1033,6 +1034,326 @@ pub fn solve_gravity_pgo(
         }
         let rot = mat3_mul(&rot_z(states[i][0]), &ref_rots[i]);
         out.push(pose_from_rt(&rot, [states[i][1], states[i][2], states[i][3]]));
+    }
+    report.status = LT_MAP_OPT_PGO_OK;
+    (out, report)
+}
+
+// ============================================================================
+// 2. 6-DoF Soft-Gravity Pose-Graph LM Optimizer (`SE(3)` + `LtMapOptGravityPrior`)
+// ============================================================================
+
+struct PreparedGravityPrior {
+    node_index: usize,
+    body_up: [f64; 3],
+    weight: f64,
+}
+
+/// Evaluates world-frame gravity alignment residual `e = R * g_b - e_z` and its
+/// analytic `3 x 3` right-tangent rotation Jacobian `H_r = -R * [g_b]_x`.
+#[inline]
+pub fn evaluate_gravity_prior(rot: &Mat3, body_up: [f64; 3]) -> ([f64; 3], Mat3) {
+    let r_gb = mat3_vec(rot, body_up);
+    let err = [r_gb[0], r_gb[1], r_gb[2] - 1.0];
+    let sk = skew3(body_up);
+    let r_sk = mat3_mul(rot, &sk);
+    let mut jac = [[0.0; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            jac[r][c] = -r_sk[r][c];
+        }
+    }
+    (err, jac)
+}
+
+/// Solve a full 6-DoF `SE(3)` pose graph with soft per-node gravity priors
+/// (`LtMapOptGravityPrior`), holding pose 0 fixed. Unlike 4-DoF `solve_gravity_pgo`,
+/// this lets roll/pitch bend back out across staircases when floor-normal priors or
+/// cross-floor loop closures are present.
+pub fn solve_6dof_gravity_pgo(
+    initial_poses: &[LtMapOptPose],
+    edges: &[LtMapOptEdge],
+    gravity_priors: &[LtMapOptGravityPrior],
+    config: &LtMapOptPgoConfig,
+) -> (Vec<LtMapOptPose>, LtMapOptPgoReport) {
+    let mut report = LtMapOptPgoReport::default();
+    let (_, prepared) = match validate_common(initial_poses, edges, config) {
+        Ok(v) => v,
+        Err(code) => {
+            report.status = code;
+            return (Vec::new(), report);
+        }
+    };
+
+    let n = initial_poses.len();
+    let mut priors = Vec::with_capacity(gravity_priors.len());
+    for p in gravity_priors {
+        let g_norm = norm3(p.body_gravity);
+        if p.node_index >= n
+            || !p.weight.is_finite()
+            || !(p.weight > 0.0)
+            || !g_norm.is_finite()
+            || g_norm <= 1e-6
+        {
+            report.status = LT_MAP_OPT_PGO_INVALID_GRAVITY_REF;
+            return (Vec::new(), report);
+        }
+        priors.push(PreparedGravityPrior {
+            node_index: p.node_index,
+            body_up: scale3(p.body_gravity, 1.0 / g_norm),
+            weight: p.weight,
+        });
+    }
+
+    let mut states: Vec<(Mat3, [f64; 3])> = initial_poses
+        .iter()
+        .map(|&p| {
+            let tf = RigidTransform::from_pose(p);
+            (tf.r, tf.t)
+        })
+        .collect();
+
+    let eval_cost = |st: &[(Mat3, [f64; 3])]| -> f64 {
+        let mut total = 0.0;
+        for edge in &prepared {
+            let (fr, ft) = st[edge.from];
+            let (tr, tt) = st[edge.to];
+            let (err, _, _) =
+                se3_between_residual_and_jacobians(&edge.rel_r, edge.rel_t, &fr, ft, &tr, tt);
+            let (_, s) = quad_form_6(&edge.omega, &err);
+            let (rho, _) = edge.kernel.eval(s);
+            total += rho;
+        }
+        for pr in &priors {
+            let (eg, _) = evaluate_gravity_prior(&st[pr.node_index].0, pr.body_up);
+            total += 0.5 * pr.weight * dot3(eg, eg);
+        }
+        total
+    };
+
+    let initial_cost = eval_cost(&states);
+    report.initial_cost = initial_cost;
+    if n == 1 {
+        report.final_cost = initial_cost;
+        report.iterations = 0;
+        report.converged = 1;
+        report.status = LT_MAP_OPT_PGO_OK;
+        return (initial_poses.iter().map(|&p| normalize_pose(p)).collect(), report);
+    }
+
+    let free_n = n - 1;
+    let mut sys = BlockSparseSystem::<6>::new(free_n);
+    for edge in &prepared {
+        if edge.from > 0 && edge.to > 0 {
+            sys.add_block(edge.from - 1, edge.to - 1, &[[0.0; 6]; 6]);
+        }
+    }
+    let order = sys.compute_min_degree_order();
+
+    let mut current_cost = initial_cost;
+    let mut lambda = config.lambda_initial;
+    let lambda_factor = config.lambda_factor;
+    let max_lambda = 1e12;
+    let mut iterations = 0usize;
+    let mut step_converged = false;
+    let mut solver_failed = false;
+
+    for _iter in 0..config.max_iterations {
+        sys.clear();
+        for edge in &prepared {
+            let (fr, ft) = states[edge.from];
+            let (tr, tt) = states[edge.to];
+            let (err, hf, ht) =
+                se3_between_residual_and_jacobians(&edge.rel_r, edge.rel_t, &fr, ft, &tr, tt);
+            let (we, s) = quad_form_6(&edge.omega, &err);
+            let (_, w_irls) = edge.kernel.eval(s);
+
+            if edge.from > 0 {
+                let fi = edge.from - 1;
+                let mut whf = [[0.0; 6]; 6];
+                for r in 0..6 {
+                    for c in 0..6 {
+                        let mut sum = 0.0;
+                        for k in 0..6 {
+                            sum += edge.omega[r][k] * hf[k][c];
+                        }
+                        whf[r][c] = sum * w_irls;
+                    }
+                }
+                let mut hff = [[0.0; 6]; 6];
+                let mut gf = [0.0; 6];
+                for r in 0..6 {
+                    let mut gsum = 0.0;
+                    for k in 0..6 {
+                        gsum += hf[k][r] * we[k];
+                    }
+                    gf[r] = gsum * w_irls;
+                    for c in 0..6 {
+                        let mut sum = 0.0;
+                        for k in 0..6 {
+                            sum += hf[k][r] * whf[k][c];
+                        }
+                        hff[r][c] = sum;
+                    }
+                }
+                sys.add_block(fi, fi, &hff);
+                sys.add_grad(fi, &gf);
+            }
+            if edge.to > 0 {
+                let ti = edge.to - 1;
+                let mut wht = [[0.0; 6]; 6];
+                for r in 0..6 {
+                    for c in 0..6 {
+                        let mut sum = 0.0;
+                        for k in 0..6 {
+                            sum += edge.omega[r][k] * ht[k][c];
+                        }
+                        wht[r][c] = sum * w_irls;
+                    }
+                }
+                let mut htt = [[0.0; 6]; 6];
+                let mut gt = [0.0; 6];
+                for r in 0..6 {
+                    let mut gsum = 0.0;
+                    for k in 0..6 {
+                        gsum += ht[k][r] * we[k];
+                    }
+                    gt[r] = gsum * w_irls;
+                    for c in 0..6 {
+                        let mut sum = 0.0;
+                        for k in 0..6 {
+                            sum += ht[k][r] * wht[k][c];
+                        }
+                        htt[r][c] = sum;
+                    }
+                }
+                sys.add_block(ti, ti, &htt);
+                sys.add_grad(ti, &gt);
+
+                if edge.from > 0 {
+                    let fi = edge.from - 1;
+                    let mut hft = [[0.0; 6]; 6];
+                    for r in 0..6 {
+                        for c in 0..6 {
+                            let mut sum = 0.0;
+                            for k in 0..6 {
+                                sum += hf[k][r] * wht[k][c];
+                            }
+                            hft[r][c] = sum;
+                        }
+                    }
+                    sys.add_block(fi, ti, &hft);
+                }
+            }
+        }
+
+        for pr in &priors {
+            if pr.node_index == 0 {
+                continue;
+            }
+            let ni = pr.node_index - 1;
+            let (eg, jr) = evaluate_gravity_prior(&states[pr.node_index].0, pr.body_up);
+            let mut h_blk = [[0.0; 6]; 6];
+            let mut g_vec = [0.0; 6];
+            for r in 0..3 {
+                let mut gsum = 0.0;
+                for k in 0..3 {
+                    gsum += jr[k][r] * eg[k];
+                }
+                g_vec[r] = pr.weight * gsum;
+                for c in 0..3 {
+                    let mut sum = 0.0;
+                    for k in 0..3 {
+                        sum += jr[k][r] * jr[k][c];
+                    }
+                    h_blk[r][c] = pr.weight * sum;
+                }
+            }
+            sys.add_block(ni, ni, &h_blk);
+            sys.add_grad(ni, &g_vec);
+        }
+
+        if sys.grad_inf_norm() <= 1e-10 {
+            step_converged = true;
+            break;
+        }
+
+        let prev_cost = current_cost;
+        let mut accepted = false;
+        let mut candidate = states.clone();
+        for _try in 0..24 {
+            if let Some(dx) = sys.solve_sparse_cholesky(lambda, &order) {
+                candidate.copy_from_slice(&states);
+                let mut step_sq = 0.0;
+                for i in 1..n {
+                    let d = &dx[i - 1];
+                    for &v in d {
+                        step_sq += v * v;
+                    }
+                    let (dr, dt) = se3_exp(d);
+                    let (r_i, t_i) = states[i];
+                    candidate[i] = (mat3_mul(&r_i, &dr), add3(t_i, mat3_vec(&r_i, dt)));
+                }
+                let new_cost = eval_cost(&candidate);
+                if new_cost.is_finite()
+                    && (new_cost <= prev_cost + 1e-15 * prev_cost.max(1.0) || step_sq == 0.0)
+                {
+                    states.copy_from_slice(&candidate);
+                    current_cost = new_cost;
+                    lambda = (lambda / lambda_factor).max(1e-12);
+                    accepted = true;
+                    break;
+                }
+            }
+            lambda *= lambda_factor;
+            if lambda > max_lambda {
+                break;
+            }
+        }
+
+        iterations += 1;
+        if !accepted {
+            solver_failed = true;
+            break;
+        }
+        let decrease = (prev_cost - current_cost).abs();
+        let abs_ok = decrease <= config.absolute_error_tol;
+        let rel_ok = if prev_cost > 0.0 {
+            decrease / prev_cost <= config.relative_error_tol
+        } else {
+            true
+        };
+        if abs_ok || rel_ok {
+            step_converged = true;
+            break;
+        }
+    }
+
+    report.iterations = iterations;
+    report.final_cost = current_cost;
+    let converged = step_converged && !solver_failed && iterations < config.max_iterations;
+    report.converged = u8::from(converged);
+    if solver_failed {
+        report.status = LT_MAP_OPT_PGO_SOLVER_FAILED;
+        return (Vec::new(), report);
+    }
+    if !converged
+        || !initial_cost.is_finite()
+        || !current_cost.is_finite()
+        || current_cost > initial_cost + 1e-9
+    {
+        report.status = LT_MAP_OPT_PGO_QUALITY_FAILED;
+        return (Vec::new(), report);
+    }
+
+    let mut out = Vec::with_capacity(n);
+    for (rot, t) in &states {
+        let p = pose_from_rt(rot, *t);
+        if !is_valid_pose(p) {
+            report.status = LT_MAP_OPT_PGO_SOLVER_FAILED;
+            return (Vec::new(), report);
+        }
+        out.push(p);
     }
     report.status = LT_MAP_OPT_PGO_OK;
     (out, report)
