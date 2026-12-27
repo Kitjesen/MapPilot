@@ -196,20 +196,33 @@ struct MapNoGoDoc {
     regions: Vec<MapNoGoRegionDoc>,
 }
 
-pub fn load_map_no_go_zones(map_path: &Path) -> Result<Vec<MapNoGoZone>, String> {
+pub fn load_map_no_go_zones(
+    map_path: &Path,
+    expected_frame: &str,
+) -> Result<Option<Vec<MapNoGoZone>>, String> {
     let dir = match map_path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
     let no_go_path = dir.join("no_go.json");
-    if !no_go_path.is_file() {
-        return Ok(Vec::new());
+    match fs::metadata(&no_go_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("stat no_go.json: {e}")),
+        Ok(m) if !m.is_file() => return Err("no_go.json is not a regular file".to_owned()),
+        Ok(_) => {}
     }
     let text = fs::read_to_string(&no_go_path).map_err(|e| format!("read no_go.json: {e}"))?;
     let doc: MapNoGoDoc =
         serde_json::from_str(&text).map_err(|e| format!("parse no_go.json: {e}"))?;
-    if doc.schema != "lingtu.no_go.v1" || doc.frame_id != "map" {
-        return Err("no_go.json requires schema lingtu.no_go.v1 in frame map".to_owned());
+    let req_frame = if expected_frame.trim().is_empty() {
+        "map"
+    } else {
+        expected_frame.trim()
+    };
+    if doc.schema != "lingtu.no_go.v1" || doc.frame_id != req_frame {
+        return Err(format!(
+            "no_go.json requires schema lingtu.no_go.v1 in frame {req_frame}"
+        ));
     }
     let mut out = Vec::with_capacity(doc.regions.len());
     for (idx, r) in doc.regions.into_iter().enumerate() {
@@ -240,7 +253,7 @@ pub fn load_map_no_go_zones(map_path: &Path) -> Result<Vec<MapNoGoZone>, String>
             polygon,
         });
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 pub struct GeofenceStore {
@@ -249,6 +262,8 @@ pub struct GeofenceStore {
     map_no_go: Vec<LtMlsMetricRegion>,
     map_no_go_zones: Vec<MapNoGoZone>,
     map_no_go_rev: u64,
+    map_no_go_corrupt: bool,
+    map_no_go_error: String,
     persist_path: Option<PathBuf>,
     corrupt_on_load: bool,
     recent_acks: VecDeque<(String, msg::GeofenceCommandAck)>,
@@ -262,6 +277,8 @@ impl GeofenceStore {
             map_no_go: Vec::new(),
             map_no_go_zones: Vec::new(),
             map_no_go_rev: 0,
+            map_no_go_corrupt: false,
+            map_no_go_error: String::new(),
             persist_path,
             corrupt_on_load: false,
             recent_acks: VecDeque::new(),
@@ -272,6 +289,24 @@ impl GeofenceStore {
 
     pub fn corrupt_on_load(&self) -> bool {
         self.corrupt_on_load
+    }
+
+    pub fn map_no_go_corrupt(&self) -> bool {
+        self.map_no_go_corrupt
+    }
+
+    pub fn map_no_go_error(&self) -> &str {
+        &self.map_no_go_error
+    }
+
+    pub fn set_map_no_go_corrupt(&mut self, err: String) {
+        if !self.map_no_go_zones.is_empty() {
+            self.map_no_go.clear();
+            self.map_no_go_zones.clear();
+            self.map_no_go_rev = self.map_no_go_rev.wrapping_add(1);
+        }
+        self.map_no_go_corrupt = true;
+        self.map_no_go_error = err;
     }
 
     pub fn revision(&self) -> u64 {
@@ -297,6 +332,8 @@ impl GeofenceStore {
     }
 
     pub fn set_map_no_go_zones(&mut self, zones: Vec<MapNoGoZone>) {
+        self.map_no_go_corrupt = false;
+        self.map_no_go_error.clear();
         if self.map_no_go_zones != zones {
             self.map_no_go = zones.iter().map(MapNoGoZone::as_metric_region).collect();
             self.map_no_go_zones = zones;
@@ -853,7 +890,9 @@ mod tests {
             }]
         }"#;
         fs::write(dir.join("no_go.json"), no_go_json).unwrap();
-        let zones = load_map_no_go_zones(&dir.join("map.pcd")).unwrap();
+        let zones = load_map_no_go_zones(&dir.join("map.pcd"), "map")
+            .unwrap()
+            .unwrap();
         assert_eq!(zones.len(), 1);
         assert_eq!(zones[0].polygon.len(), 6);
 
@@ -896,6 +935,33 @@ mod tests {
         assert_eq!(store.violated_zone_3d(11.0, 0.5, 0.5), None);
         assert_eq!(store.violated_zone_3d(11.0, 0.5, 3.8), Some("floor2_zone"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_nogo_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("lingtu_nogo_corrupt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let map_pcd = dir.join("map.pcd");
+        assert!(load_map_no_go_zones(&map_pcd, "map").unwrap().is_none());
+
+        fs::write(dir.join("no_go.json"), "{not-json").unwrap();
+        assert!(load_map_no_go_zones(&map_pcd, "map").is_err());
+
+        fs::write(
+            dir.join("no_go.json"),
+            r#"{"schema":"lingtu.no_go.v1","frame_id":"odom","regions":[]}"#,
+        )
+        .unwrap();
+        assert!(load_map_no_go_zones(&map_pcd, "map").is_err());
+        assert!(load_map_no_go_zones(&map_pcd, "odom").unwrap().is_some());
+
+        let mut store = GeofenceStore::new(None);
+        store.set_map_no_go_corrupt("bad".to_owned());
+        assert!(store.map_no_go_corrupt());
+        store.set_map_no_go_zones(Vec::new());
+        assert!(!store.map_no_go_corrupt());
         let _ = fs::remove_dir_all(&dir);
     }
 }

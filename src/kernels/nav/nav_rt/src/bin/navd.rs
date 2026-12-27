@@ -762,7 +762,7 @@ struct NavdRuntime {
     last_geofence_alert_zone: String,
     static_terrain: Option<Arc<TerrainSemanticsGrid>>,
     static_terrain_map_path: String,
-    map_no_go_key: (String, i64),
+    map_no_go_key: (String, i64, String),
     live_terrain: Option<Arc<TerrainSemanticsGrid>>,
     live_terrain_gen: u64,
     combined_terrain: Arc<CombinedTerrainSemantics>,
@@ -975,7 +975,7 @@ impl NavdRuntime {
             last_geofence_alert_zone: String::new(),
             static_terrain: None,
             static_terrain_map_path: String::new(),
-            map_no_go_key: (String::new(), 0),
+            map_no_go_key: (String::new(), 0, String::new()),
             live_terrain: None,
             live_terrain_gen: 0,
             combined_terrain: Arc::new(CombinedTerrainSemantics::default()),
@@ -1017,20 +1017,37 @@ impl NavdRuntime {
     }
 
     fn refresh_map_no_go(&mut self) {
-        let key = (self.map_path.clone(), self.map_content_epoch);
-        if self.map_no_go_key == key {
+        let frame = if self.map_frame.trim().is_empty() {
+            "map".to_owned()
+        } else {
+            self.map_frame.trim().to_owned()
+        };
+        let key = (self.map_path.clone(), self.map_content_epoch, frame.clone());
+        if self.map_no_go_key == key && !self.geofence.map_no_go_corrupt() {
             return;
         }
-        self.map_no_go_key = key;
         if self.map_path.is_empty() {
-            self.geofence.set_map_no_go(Vec::new());
+            self.geofence.set_map_no_go_zones(Vec::new());
+            self.map_no_go_key = key;
             return;
         }
-        match lingtu_nav_rt::geofence::load_map_no_go_zones(Path::new(&self.map_path)) {
-            Ok(zones) => self.geofence.set_map_no_go_zones(zones),
-            Err(err) => {
-                eprintln!("[navd] warning: failed to load map no_go.json for {}: {err}", self.map_path);
+        match lingtu_nav_rt::geofence::load_map_no_go_zones(Path::new(&self.map_path), &frame) {
+            Ok(Some(zones)) => {
+                self.geofence.set_map_no_go_zones(zones);
+                self.map_no_go_key = key;
+            }
+            Ok(None) => {
                 self.geofence.set_map_no_go_zones(Vec::new());
+                self.map_no_go_key = key;
+            }
+            Err(err) => {
+                eprintln!(
+                    "[navd] error: failed to load map no_go.json for {} (frame={frame}): {err}",
+                    self.map_path
+                );
+                // Clear key so switching back to a valid map reloads and clears corrupt latch.
+                self.map_no_go_key = (String::new(), 0, String::new());
+                self.geofence.set_map_no_go_corrupt(err);
             }
         }
     }
@@ -2528,6 +2545,15 @@ impl NavdRuntime {
             self.smoother.reset();
             return LtNavTwist::default();
         }
+        if self.geofence.map_no_go_corrupt() {
+            self.hold_reason = "map_no_go_corrupt".to_owned();
+            self.last_teleop_cmd = LtNavTwist::default();
+            self.last_final_cmd = LtNavTwist::default();
+            self.teleop_avoid.reset();
+            self.mppi_local.reset_shaper();
+            self.smoother.reset();
+            return LtNavTwist::default();
+        }
         if let Some(zone) = breached_zone {
             self.hold_reason = format!("geofence:{zone}");
             self.last_teleop_cmd = LtNavTwist::default();
@@ -3184,6 +3210,8 @@ impl NavdRuntime {
             "estop"
         } else if self.geofence.corrupt_on_load() {
             "geofence_corrupt"
+        } else if self.geofence.map_no_go_corrupt() {
+            "map_no_go_corrupt"
         } else if self.operator.has_authority {
             if self.operator.holding {
                 "manual_hold"
@@ -3246,8 +3274,13 @@ impl NavdRuntime {
                 "pose_uncertainty_m": self.loc_gate.pose_uncertainty_m(mono_s),
             },
             "ready": gate_ready,
-            "navigation_ready": gate_ready && !self.estop && !self.geofence.corrupt_on_load() && !resume_required,
+            "navigation_ready": gate_ready
+                && !self.estop
+                && !self.geofence.corrupt_on_load()
+                && !self.geofence.map_no_go_corrupt()
+                && !resume_required,
             "geofence_corrupt": self.geofence.corrupt_on_load(),
+            "map_no_go_corrupt": self.geofence.map_no_go_corrupt(),
             "stamp_s": now_s,
             "boottime_ns": now_boottime_ns(),
             "domain_id": self.cfg.domain_id,
@@ -4529,6 +4562,25 @@ impl NavdRuntime {
         let Some((start_pos, start_yaw)) = self.pose else {
             return;
         };
+        if self.geofence.map_no_go_corrupt() {
+            let _ = plan_result_pub.publish(&msg::PlanResult {
+                header: now_header(&self.map_frame),
+                request_id: req.request_id,
+                feasible: false,
+                start_valid: false,
+                reason: "map_no_go_corrupt".to_owned(),
+                elapsed_ms: 0.0,
+                planner: "octoplanner3d_rs".to_owned(),
+                start: msg::Point {
+                    x: start_pos[0],
+                    y: start_pos[1],
+                    z: start_pos[2],
+                },
+                goal: req.goal,
+                path: Vec::new(),
+            });
+            return;
+        }
         if self.has_valid_static_map() {
             let req_id = req.request_id.clone();
             if !req_id.is_empty() {

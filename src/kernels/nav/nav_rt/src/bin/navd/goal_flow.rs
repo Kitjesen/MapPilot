@@ -362,6 +362,9 @@ impl NavdRuntime {
         if self.geofence.corrupt_on_load() {
             return Err("geofence_corrupt".to_owned());
         }
+        if self.geofence.map_no_go_corrupt() {
+            return Err("map_no_go_corrupt".to_owned());
+        }
         if self.control_mode != enums::NavigationControlMode::AUTONOMY {
             return Err(format!(
                 "control_mode_not_autonomy:{}",

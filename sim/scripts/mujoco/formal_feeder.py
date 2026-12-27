@@ -1015,6 +1015,7 @@ class _PhysicalMotionEvidence:
     entity_contact_steps: int = 0
     first_contact_geom: str = ""
     first_contact: dict[str, Any] | None = None
+    contacts_by_geom: dict[str, dict[str, Any]] = field(default_factory=dict)
     support_normal_disagreements: int = 0
     first_support_normal_disagreement: dict[str, Any] | None = None
     _contact_model: Any = field(default=None, init=False, repr=False, compare=False)
@@ -1182,6 +1183,27 @@ class _PhysicalMotionEvidence:
             },
         }
 
+    def _record_geom_contact(self, name: str, robot_body: str, dist: float, sim_t: float) -> None:
+        entry = self.contacts_by_geom.get(name)
+        if entry is None:
+            self.contacts_by_geom[name] = {
+                "steps": 0,
+                "first_sim_time_s": sim_t,
+                "last_sim_time_s": sim_t,
+                "min_distance_m": dist,
+                "robot_bodies": [robot_body] if robot_body else [],
+            }
+            return
+        if sim_t < float(entry["first_sim_time_s"]):
+            entry["first_sim_time_s"] = sim_t
+        if sim_t > float(entry["last_sim_time_s"]):
+            entry["last_sim_time_s"] = sim_t
+        if dist < float(entry["min_distance_m"]):
+            entry["min_distance_m"] = dist
+        if robot_body and robot_body not in entry["robot_bodies"]:
+            entry["robot_bodies"].append(robot_body)
+            entry["robot_bodies"].sort()
+
     def observe_contacts(self, model: Any, data: Any, base_body: str = "base_link") -> None:
         """Count non-support contacts and retain geometry/solver disagreements."""
         import mujoco
@@ -1205,10 +1227,11 @@ class _PhysicalMotionEvidence:
                     name in {"front_support", "rear_support"}
                 )
                 support_surface = (
-                    name.startswith(("ground", "floor", "fw_r2_site_paving_", "step_", "ramp"))
-                    or name.endswith(("_landing", "_ramp"))
+                    name.startswith(("ground", "floor", "fw_r2_site_paving_", "step_", "fw_r2_upper_slab", "road_"))
+                    or (name.startswith("ramp") and not name.startswith("ramp_post"))
+                    or name.endswith(("_landing", "_ramp", "_raised_floor", "_ground"))
                     or "_ramp_" in name
-                    or name in {"road_spine", "road_cross", "fw_r2_ground_floor", "fw_r2_site_ground"}
+                    or name in {"fw_r2_ground_floor", "tank_bund_floor"}
                 )
                 is_box = geom_types is not None and int(geom_types[geom_id]) == box_type
                 box_size = (
@@ -1228,6 +1251,8 @@ class _PhysicalMotionEvidence:
         contacts = data.contact
         geom1_arr = getattr(contacts, "geom1", None)
         collision = False
+        hit_geoms: set[str] = set()
+        sim_t = float(getattr(data, "time", 0.0) or 0.0)
         if geom1_arr is not None:
             geom1_list = geom1_arr[:ncon].tolist()
             geom2_list = contacts.geom2[:ncon].tolist()
@@ -1247,7 +1272,7 @@ class _PhysicalMotionEvidence:
                     continue
                 robot_geom = a if geom_a[0] else b
                 _, name, _, _, support_surface, env_is_box, box_size = geom_b if geom_a[0] else geom_a
-                _, _, _, support_part, _, _, _ = geom_a if geom_a[0] else geom_b
+                _, _, robot_body, support_part, _, _, _ = geom_a if geom_a[0] else geom_b
                 dist = dist_list[index]
                 support_normal_z = float(frame_z_list[index]) * (-1 if robot_geom == a else 1)
                 if support_part and support_surface:
@@ -1294,6 +1319,8 @@ class _PhysicalMotionEvidence:
                         continue
                 if dist <= 0:
                     collision = True
+                    hit_geoms.add(name)
+                    self._record_geom_contact(name, robot_body, float(dist), sim_t)
                     if self.first_contact is None:
                         self.first_contact_geom = name
                         self.first_contact = self._contact_snapshot(model, data, index)
@@ -1305,7 +1332,7 @@ class _PhysicalMotionEvidence:
                     continue
                 robot_geom = a if geom_a[0] else b
                 _, name, _, _, support_surface, _, _ = geom_b if geom_a[0] else geom_a
-                _, _, _, support_part, _, _, _ = geom_a if geom_a[0] else geom_b
+                _, _, robot_body, support_part, _, _, _ = geom_a if geom_a[0] else geom_b
                 # MuJoCo's contact normal points from geom1 to geom2. Orient it toward
                 # the robot so tread support is distinct from striking a stair riser.
                 support_normal_z = float(contact.frame[2]) * (-1 if robot_geom == a else 1)
@@ -1333,11 +1360,15 @@ class _PhysicalMotionEvidence:
                         continue
                 if contact.dist <= 0:
                     collision = True
+                    hit_geoms.add(name)
+                    self._record_geom_contact(name, robot_body, float(contact.dist), sim_t)
                     if self.first_contact is None:
                         self.first_contact_geom = name
                         self.first_contact = self._contact_snapshot(model, data, index)
         if collision:
             self.entity_contact_steps += 1
+            for geom_name in hit_geoms:
+                self.contacts_by_geom[geom_name]["steps"] += 1
 
     def record_trace(self, state: Any, step_seq: int, *, force: bool = False) -> None:
         position = _position(state)
@@ -3734,6 +3765,7 @@ def _execute(
                 "entity_contact_steps": motion.entity_contact_steps,
                 "first_contact_geom": motion.first_contact_geom,
                 "first_contact": motion.first_contact,
+                "contacts_by_geom": dict(motion.contacts_by_geom),
                 "support_normal_disagreements": motion.support_normal_disagreements,
                 "first_support_normal_disagreement": motion.first_support_normal_disagreement,
                 "step_seq": step_seq,

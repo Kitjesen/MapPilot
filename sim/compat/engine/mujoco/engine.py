@@ -185,6 +185,8 @@ class MuJoCoEngine(SimEngine):
         self._policy_path: str = ""
         self._policy_idle_hold = False
         self._policy_idle_cmd_eps = 1e-4
+        self._wheel_brake_qpos_mj: np.ndarray | None = None
+        self._wheel_brake_idle_s: float = 0.0
         self._cts_previous_physics_dt: float | None = None
         self._policy_defaults = {
             name: deepcopy(getattr(self._robot_cfg, name))
@@ -497,6 +499,8 @@ class MuJoCoEngine(SimEngine):
         self._policy_path = resolved
         self._velocity_feedback = feedback
         self._policy_idle_hold = False
+        self._wheel_brake_qpos_mj = None
+        self._wheel_brake_idle_s = 0.0
         self._control_dt = 1.0 / self._robot_cfg.policy_freq_hz
 
     def switch_policy(self, policy_path: str) -> bool:
@@ -737,6 +741,8 @@ class MuJoCoEngine(SimEngine):
         self._sensor_tick_residual_s = 0.0
 
         # Reset policy history (use stabilized real sensor data)
+        self._wheel_brake_qpos_mj = None
+        self._wheel_brake_idle_s = 0.0
         if self._policy is not None:
             self._policy.reset()
             if self._velocity_feedback is not None:
@@ -1002,11 +1008,27 @@ class MuJoCoEngine(SimEngine):
             idle_command = self._is_idle_policy_command(direction)
             if idle_command and self._velocity_feedback is not None:
                 self._velocity_feedback.reset()
+            if not idle_command:
+                self._wheel_brake_qpos_mj = None
+                self._wheel_brake_idle_s = 0.0
             if idle_command and not bool(getattr(self._policy, "run_at_idle", False)):
                 self._policy_idle_hold = True
                 standing_dart = self._robot_cfg.standing_pose_array
                 write_ctrl(standing_dart[DART_TO_MJ])
                 return
+            if idle_command and self._data is not None:
+                dadr = self._root_dofadr
+                qvel = self._data.qvel
+                lin_xy = math.hypot(float(qvel[dadr]), float(qvel[dadr + 1]))
+                vz_abs = abs(float(qvel[dadr + 2]))
+                yaw_speed = abs(float(qvel[dadr + 5]))
+                if self._wheel_brake_qpos_mj is None:
+                    if lin_xy <= 0.25 and vz_abs <= 0.15 and yaw_speed <= 0.25:
+                        self._wheel_brake_idle_s += self._control_dt
+                        if self._wheel_brake_idle_s >= 0.25:
+                            self._wheel_brake_qpos_mj = jp.copy()
+                    else:
+                        self._wheel_brake_idle_s = 0.0
             if self._policy_idle_hold:
                 # Refresh temporal observations without rearming the policy's
                 # one-time startup hold. Full reset belongs to simulation reset.
@@ -1165,7 +1187,16 @@ class MuJoCoEngine(SimEngine):
             kp_mj[position_mask] * (targets_mj[position_mask] - joint_pos_mj[position_mask])
             - kd_mj[position_mask] * joint_vel_mj[position_mask]
         )
-        torques[velocity_mask] = kd_mj[velocity_mask] * (targets_mj[velocity_mask] - joint_vel_mj[velocity_mask])
+        wheel_brake_qpos = getattr(self, "_wheel_brake_qpos_mj", None)
+        if wheel_brake_qpos is not None:
+            wheel_kp = 20.0
+            wheel_kd = np.maximum(kd_mj[velocity_mask], 1.5)
+            torques[velocity_mask] = (
+                wheel_kp * (wheel_brake_qpos[velocity_mask] - joint_pos_mj[velocity_mask])
+                - wheel_kd * joint_vel_mj[velocity_mask]
+            )
+        else:
+            torques[velocity_mask] = kd_mj[velocity_mask] * (targets_mj[velocity_mask] - joint_vel_mj[velocity_mask])
         clip_torques = getattr(self._policy, "clip_torques", None)
         if callable(clip_torques):
             from sim.runtime.control.thunder.joints import MJ_TO_DART

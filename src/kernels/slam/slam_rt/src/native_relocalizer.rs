@@ -1670,7 +1670,14 @@ impl NativeRelocalizer {
             };
         }
 
-        passing.sort_by(|a, b| a.fitness.total_cmp(&b.fitness));
+        passing.sort_by(|a, b| {
+            let ov_diff = b.overlap_inlier_ratio - a.overlap_inlier_ratio;
+            if ov_diff.abs() > 0.03 {
+                b.overlap_inlier_ratio.total_cmp(&a.overlap_inlier_ratio)
+            } else {
+                a.fitness.total_cmp(&b.fitness)
+            }
+        });
         let best = passing[0].clone();
         for alt in &passing[1..] {
             if !poses_ambiguous_separated(&best.transform_col_major, &alt.transform_col_major) {
@@ -1678,8 +1685,8 @@ impl NativeRelocalizer {
             }
             let fitness_gap = (alt.fitness - best.fitness).abs();
             let overlap_gap = (alt.overlap_inlier_ratio - best.overlap_inlier_ratio).abs();
-            let fitness_tol = 0.005_f64.max(best.fitness * 0.5);
-            if fitness_gap <= fitness_tol && overlap_gap <= 0.08 {
+            let fitness_tol = 0.0005_f64.max(best.fitness * 0.5);
+            if fitness_gap <= fitness_tol && overlap_gap <= 0.03 {
                 return RelocalizeOutcome {
                     ok: false,
                     cancelled: false,
@@ -2281,26 +2288,27 @@ mod tests {
     #[test]
     fn outdoor_25m_truncation_fallback() {
         let mut map = Vec::new();
-        // Flat plaza ground within [-16, 16] x [-16, 16] (inside 25 m).
-        let mut gx = -16.0_f32;
-        while gx <= 16.0 + 1e-4 {
-            let mut gy = -16.0_f32;
-            while gy <= 16.0 + 1e-4 {
+        // Flat plaza ground within [-6, 6] x [-6, 6] (inside 25 m, 0.25 m spacing
+        // giving >= 9 neighbors within PreparedTargetCloud's 0.5 m PCA normal radius).
+        let mut gx = -6.0_f32;
+        while gx <= 6.0 + 1e-4 {
+            let mut gy = -6.0_f32;
+            while gy <= 6.0 + 1e-4 {
                 map.push(ChunkPoint { x: gx, y: gy, z: 0.0, intensity: 1.0 });
-                gy += 1.0;
+                gy += 0.25;
             }
-            gx += 1.0;
+            gx += 0.25;
         }
         // Orthogonal building walls outside 25 m (at x = 32 m and y = 32 m, inside 45 m).
-        let mut s = -6.0_f32;
-        while s <= 6.0 + 1e-4 {
+        let mut s = -4.0_f32;
+        while s <= 4.0 + 1e-4 {
             let mut z = 0.0_f32;
-            while z <= 4.0 + 1e-4 {
+            while z <= 3.0 + 1e-4 {
                 map.push(ChunkPoint { x: 32.0, y: s, z, intensity: 1.0 });
                 map.push(ChunkPoint { x: s, y: 32.0, z, intensity: 1.0 });
-                z += 0.4;
+                z += 0.25;
             }
-            s += 0.4;
+            s += 0.25;
         }
 
         let mut cfg = NativeRelocalizerConfig::default();

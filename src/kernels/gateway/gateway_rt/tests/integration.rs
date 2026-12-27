@@ -8597,7 +8597,7 @@ async fn navd_gateway_sync_contracts() {
     drop(ws_r);
 
     // I4: estop/stop/mode-switch never publish unclaimed no-op operator samples.
-    let (st, _) = http_json(srv.addr, Method::POST, "/api/v1/stop", &[], None).await;
+    let (st, _) = http_json(srv.addr, Method::POST, "/api/v1/motion/stop", &[], None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(
         !srv.mock.recorded_velocities().iter().any(|v| {

@@ -428,7 +428,7 @@ class DoorGlassMutator:
         for g in wb.findall("geom"):
             name = g.get("name", "")
             lname = name.lower()
-            if g.get("type") != "box" or g.get("contype") == "0":
+            if g.get("type") != "box" or g.get("contype") == "0" or g.get("group") == "4":
                 continue
             if any(k in lname for k in ("perim_", "fence_", "lintel", "_gl_", "mut_", "gate_")):
                 continue

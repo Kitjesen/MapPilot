@@ -532,31 +532,48 @@ impl DdsEndpoint {
         self.command_reader.matched_publishers()
     }
 
-    fn take_latest(&self) -> Result<Option<NavCommand>, String> {
+    fn build_nav_command(m: msg::FinalVelocityCommand, arrival_time_ns: i64) -> NavCommand {
+        let source_time_ns = if m.source_boottime_ns <= i64::MAX as u64 {
+            m.source_boottime_ns as i64
+        } else {
+            0
+        };
+        NavCommand {
+            host_boot_id: m.host_boot_id,
+            producer_boot_id: m.producer_boot_id,
+            output_sequence: m.output_seq,
+            source_time_ns,
+            arrival_time_ns,
+            frame: "body".to_owned(),
+            vx: m.twist.linear.x,
+            vy: m.twist.linear.y,
+            wz: m.twist.angular.z,
+        }
+    }
+
+    fn take_latest_with(
+        mut take_one: impl FnMut() -> Result<Option<msg::FinalVelocityCommand>, String>,
+        now_ns: impl FnOnce() -> Result<i64, String>,
+    ) -> Result<Option<NavCommand>, String> {
         let mut latest = None;
-        let arrival_time_ns = bridge_now_ns()?;
         for _ in 0..32 {
-            let Some((m, _)) = self.command_reader.take()? else {
+            let Some(m) = take_one()? else {
                 break;
             };
-            let source_time_ns = if m.source_boottime_ns <= i64::MAX as u64 {
-                m.source_boottime_ns as i64
-            } else {
-                0
-            };
-            latest = Some(NavCommand {
-                host_boot_id: m.host_boot_id,
-                producer_boot_id: m.producer_boot_id,
-                output_sequence: m.output_seq,
-                source_time_ns,
-                arrival_time_ns,
-                frame: "body".to_owned(),
-                vx: m.twist.linear.x,
-                vy: m.twist.linear.y,
-                wz: m.twist.angular.z,
-            });
+            latest = Some(m);
         }
-        Ok(latest)
+        let Some(m) = latest else {
+            return Ok(None);
+        };
+        // Sample arrival after draining so commands published during take never look future-stamped.
+        Ok(Some(Self::build_nav_command(m, now_ns()?)))
+    }
+
+    fn take_latest(&self) -> Result<Option<NavCommand>, String> {
+        Self::take_latest_with(
+            || Ok(self.command_reader.take()?.map(|(m, _)| m)),
+            bridge_now_ns,
+        )
     }
 
     fn take_profile_request(&self) -> Result<Option<ProfileRequest>, String> {
@@ -1033,5 +1050,115 @@ fn main() -> ExitCode {
             eprintln!("lingtu_mujoco_driver_bridge: fatal: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lingtu_sim_adapters::mujoco_driver_bridge_protocol::{
+        ActivateMessage, AppliedMessage, HeartbeatMessage,
+    };
+
+    fn make_ready_core() -> MujocoDriverBridgeCore {
+        let bridge_id = "0123456789abcdef0123456789abcdef".to_owned();
+        let ctrl_id = "fedcba9876543210fedcba9876543210".to_owned();
+        let mut core = MujocoDriverBridgeCore::new(BridgeConfig {
+            bridge_boot_id: bridge_id.clone(),
+            expected_product_session_id: "sess_1".to_owned(),
+            limits: Limits::default(),
+            heartbeat_timeout_ns: 500_000_000,
+            apply_timeout_ns: 500_000_000,
+        })
+        .expect("bridge core");
+        assert!(core.on_writer_count(1, 1_000).is_none());
+        let act = core
+            .on_activate(
+                &ActivateMessage {
+                    bridge_boot_id: bridge_id.clone(),
+                    controller_boot_id: ctrl_id.clone(),
+                    control_seq: 1,
+                },
+                2_000,
+            )
+            .expect("activation zero");
+        assert!(core
+            .on_applied(
+                &AppliedMessage {
+                    bridge_boot_id: bridge_id.clone(),
+                    controller_boot_id: ctrl_id.clone(),
+                    bridge_command_seq: act.bridge_command_seq,
+                    kind: act.kind,
+                    producer_boot_id: act.producer_boot_id,
+                    output_sequence: act.output_sequence,
+                    walk_x: act.walk.x,
+                    walk_y: act.walk.y,
+                    walk_z: act.walk.z,
+                    applied_step_seq: 1,
+                },
+                3_000,
+            )
+            .is_none());
+        assert!(core
+            .on_heartbeat(
+                &HeartbeatMessage {
+                    bridge_boot_id: bridge_id,
+                    controller_boot_id: ctrl_id,
+                    control_seq: 2,
+                    step_seq: 1,
+                },
+                4_000,
+            )
+            .is_none());
+        assert_eq!(core.status(4_000).lifecycle, BridgeLifecycle::Ready);
+        core
+    }
+
+    #[test]
+    fn take_latest_avoids_false_source_future() {
+        let clock = std::cell::Cell::new(10_000_i64);
+        let mut drained = false;
+        let fresh = DdsEndpoint::take_latest_with(
+            || {
+                if drained {
+                    return Ok(None);
+                }
+                drained = true;
+                // Simulate a command stamped just after the drain loop started.
+                let ts = clock.get() + 5_000;
+                clock.set(ts);
+                Ok(Some(msg::FinalVelocityCommand {
+                    host_boot_id: "sess_1".to_owned(),
+                    producer_boot_id: "navd:1:1".to_owned(),
+                    output_seq: 1,
+                    source_boottime_ns: ts as u64,
+                    ..Default::default()
+                }))
+            },
+            || Ok(clock.get() + 1_000),
+        )
+        .unwrap()
+        .expect("fresh command");
+        assert!(fresh.arrival_time_ns >= fresh.source_time_ns);
+
+        let mut core = make_ready_core();
+        let accepted = core.submit_nav(&fresh);
+        assert!(accepted.is_some());
+        assert_eq!(core.status(fresh.arrival_time_ns).stop_cause, BridgeStopCause::None);
+
+        let mut core_future = make_ready_core();
+        let future_cmd = NavCommand {
+            host_boot_id: "sess_1".to_owned(),
+            producer_boot_id: "navd:1:1".to_owned(),
+            output_sequence: 1,
+            source_time_ns: 25_000,
+            arrival_time_ns: 20_000,
+            frame: "body".to_owned(),
+            vx: 0.2,
+            vy: 0.0,
+            wz: 0.0,
+        };
+        let _ = core_future.submit_nav(&future_cmd);
+        assert_eq!(core_future.status(20_000).stop_cause, BridgeStopCause::InvalidCommand);
     }
 }

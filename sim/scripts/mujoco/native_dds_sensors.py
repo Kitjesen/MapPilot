@@ -300,6 +300,8 @@ class ParentSensorDiagnostics:
         self.path = Path(path).expanduser().resolve()
         self.period_s = period
         self._lock = threading.RLock()
+        self._io_lock = threading.Lock()
+        self._async_publish_busy = False
         self.started_wall_time_ns = time.time_ns()
         self.started_monotonic_ns = time.monotonic_ns()
         self._next_publish_monotonic_ns = self.started_monotonic_ns + int(period * 1_000_000_000)
@@ -531,44 +533,68 @@ class ParentSensorDiagnostics:
         if committed:
             metric["total"] += amount
 
+    def _record_flush_unlocked(self, *, success: bool, duration_us: float) -> None:
+        records = sum(item["records"] for item in self._pending_flush.values())
+        pipe_bytes = sum(item["bytes"] for item in self._pending_flush.values())
+        self._flush["attempt"] += 1
+        self._flush["success" if success else "error"] += 1
+        self._flush["duration_us"].observe(duration_us)
+        self._update_since_flush_metric(
+            self._flush["records_since_flush"],
+            records,
+            committed=success,
+        )
+        self._update_since_flush_metric(
+            self._flush["bytes_since_flush"],
+            pipe_bytes,
+            committed=success,
+        )
+        for name, pending in self._pending_flush.items():
+            if pending["records"] <= 0:
+                continue
+            counters = self._flush["record_types"][name]
+            counters["attempt"] += 1
+            counters["success" if success else "error"] += 1
+            counters["duration_us"].observe(duration_us)
+            self._update_since_flush_metric(
+                counters["records_since_flush"],
+                pending["records"],
+                committed=success,
+            )
+            self._update_since_flush_metric(
+                counters["bytes_since_flush"],
+                pending["bytes"],
+                committed=success,
+            )
+        if success:
+            for pending in self._pending_flush.values():
+                pending["records"] = 0
+                pending["bytes"] = 0
+
     def record_flush(self, *, success: bool, duration_us: float) -> None:
         with self._lock:
-            records = sum(item["records"] for item in self._pending_flush.values())
-            pipe_bytes = sum(item["bytes"] for item in self._pending_flush.values())
-            self._flush["attempt"] += 1
-            self._flush["success" if success else "error"] += 1
-            self._flush["duration_us"].observe(duration_us)
-            self._update_since_flush_metric(
-                self._flush["records_since_flush"],
-                records,
-                committed=success,
-            )
-            self._update_since_flush_metric(
-                self._flush["bytes_since_flush"],
-                pipe_bytes,
-                committed=success,
-            )
-            for name, pending in self._pending_flush.items():
-                if pending["records"] <= 0:
-                    continue
-                counters = self._flush["record_types"][name]
-                counters["attempt"] += 1
-                counters["success" if success else "error"] += 1
-                counters["duration_us"].observe(duration_us)
-                self._update_since_flush_metric(
-                    counters["records_since_flush"],
-                    pending["records"],
-                    committed=success,
-                )
-                self._update_since_flush_metric(
-                    counters["bytes_since_flush"],
-                    pending["bytes"],
-                    committed=success,
-                )
-            if success:
-                for pending in self._pending_flush.values():
-                    pending["records"] = 0
-                    pending["bytes"] = 0
+            self._record_flush_unlocked(success=success, duration_us=duration_us)
+
+    def record_batch_io(
+        self,
+        record_ios: Sequence[tuple[str, int, int, float]],
+        *,
+        flush_success: bool,
+        flush_duration_us: float,
+    ) -> None:
+        """Record write+flush metrics in one lock acquisition after inflight batch completion."""
+        with self._lock:
+            for record_type, payload_bytes, pipe_bytes, duration_us in record_ios:
+                counters = self._record(record_type)
+                counters["pipe_write_attempt"] += 1
+                counters["pipe_write_success"] += 1
+                counters["payload_bytes"] += max(0, int(payload_bytes))
+                counters["pipe_bytes"] += max(0, int(pipe_bytes))
+                counters["pipe_write_duration_us"].observe(duration_us)
+                pending = self._pending_flush[record_type]
+                pending["records"] += 1
+                pending["bytes"] += max(0, int(pipe_bytes))
+            self._record_flush_unlocked(success=flush_success, duration_us=flush_duration_us)
 
     def snapshot(self, reason: str) -> dict[str, Any]:
         with self._lock:
@@ -635,27 +661,53 @@ class ParentSensorDiagnostics:
             "async_queue": dict(self._async_queue),
         }
 
+    def _write_snapshot(self, reason: str) -> bool:
+        with self._io_lock:
+            with self._lock:
+                snapshot = self._snapshot_unlocked(reason)
+            try:
+                _write_atomic_json_object(self.path, snapshot)
+            except (OSError, TypeError, ValueError):
+                with self._lock:
+                    self._diagnostic_write_failures += 1
+                return False
+            with self._lock:
+                self._sequence += 1
+                self.last_published_reason = str(reason)
+                self._next_publish_monotonic_ns = time.monotonic_ns() + int(self.period_s * 1_000_000_000)
+            return True
+
     def maybe_publish(self) -> bool:
         with self._lock:
             if time.monotonic_ns() < self._next_publish_monotonic_ns:
                 return False
-            return self.force_publish("periodic")
+        return self._write_snapshot("periodic")
+
+    def maybe_publish_async(self) -> bool:
+        """Trigger a non-blocking coalesced periodic snapshot write off the hot loop."""
+        with self._lock:
+            now_ns = time.monotonic_ns()
+            if now_ns < self._next_publish_monotonic_ns or self._async_publish_busy:
+                return False
+            self._async_publish_busy = True
+            self._next_publish_monotonic_ns = now_ns + int(self.period_s * 1_000_000_000)
+
+        def _worker() -> None:
+            try:
+                self._write_snapshot("periodic")
+            finally:
+                with self._lock:
+                    self._async_publish_busy = False
+
+        threading.Thread(target=_worker, name="parent-diag-publish", daemon=True).start()
+        return True
 
     def publish_due(self) -> bool:
         with self._lock:
             return time.monotonic_ns() >= self._next_publish_monotonic_ns
 
     def force_publish(self, reason: str) -> bool:
-        with self._lock:
-            try:
-                _write_atomic_json_object(self.path, self._snapshot_unlocked(reason))
-            except (OSError, TypeError, ValueError):
-                self._diagnostic_write_failures += 1
-                return False
-            self._sequence += 1
-            self.last_published_reason = str(reason)
-            self._next_publish_monotonic_ns = time.monotonic_ns() + int(self.period_s * 1_000_000_000)
-            return True
+        return self._write_snapshot(reason)
 
 
 def _strict_json_object(raw: bytes) -> dict[str, Any]:
@@ -1784,6 +1836,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--stop-on-nav-goal-reached",
         action="store_true",
         help="End the simulation cleanly once native navigation reports goal_reached.",
+    )
+    parser.add_argument(
+        "--stop-on-done-marker",
+        default="",
+        help="End the simulation cleanly once the given marker file exists.",
     )
     parser.add_argument(
         "--motion-complete-marker",
@@ -4315,6 +4372,7 @@ def _start_native_publisher(args: argparse.Namespace) -> subprocess.Popen[bytes]
         launch_command,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE if clock_handshake else subprocess.DEVNULL,
+        bufsize=262144,
     )
     if not managed_wsl:
         process._lingtu_publisher_kind = "local"
@@ -4790,18 +4848,48 @@ class AsyncFifoPublisher:
                 batches = self._take_next_batches()
                 if batches is None:
                     break
+                diag = self._parent_diagnostics
+                if diag is None:
+                    for batch in batches:
+                        for record in batch.records:
+                            self._stream.write(record.header)
+                            self._stream.write(record.payload)
+                    self._stream.flush()
+                    self._complete_batches(batches)
+                    continue
+                rec_ios: list[tuple[str, int, int, float]] = []
                 for batch in batches:
                     for record in batch.records:
-                        _write_serialized_record(
-                            self._stream,
-                            record,
-                            parent_diagnostics=self._parent_diagnostics,
-                        )
-                _flush_native_publisher(
-                    self._stream,
-                    parent_diagnostics=self._parent_diagnostics,
-                )
+                        started_ns = time.monotonic_ns()
+                        try:
+                            self._stream.write(record.header)
+                            self._stream.write(record.payload)
+                        except Exception:
+                            fail_us = (time.monotonic_ns() - started_ns) / 1_000.0
+                            for rtype, plen, wlen, rus in rec_ios:
+                                diag.record_pipe_write_attempt(rtype)
+                                diag.record_pipe_write_success(
+                                    rtype, payload_bytes=plen, pipe_bytes=wlen, duration_us=rus,
+                                )
+                            diag.record_pipe_write_attempt(record.diagnostic_record_type)
+                            diag.record_pipe_write_error(record.diagnostic_record_type, duration_us=fail_us)
+                            raise
+                        rec_ios.append((
+                            record.diagnostic_record_type,
+                            len(record.payload),
+                            record.wire_bytes,
+                            (time.monotonic_ns() - started_ns) / 1_000.0,
+                        ))
+                flush_started_ns = time.monotonic_ns()
+                try:
+                    self._stream.flush()
+                except Exception:
+                    flush_fail_us = (time.monotonic_ns() - flush_started_ns) / 1_000.0
+                    diag.record_batch_io(rec_ios, flush_success=False, flush_duration_us=flush_fail_us)
+                    raise
+                flush_us = (time.monotonic_ns() - flush_started_ns) / 1_000.0
                 self._complete_batches(batches)
+                diag.record_batch_io(rec_ios, flush_success=True, flush_duration_us=flush_us)
         except BaseException as exc:
             self._set_failure("writer_error", exc)
         finally:
@@ -5543,7 +5631,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 if parent_diagnostics is not None:
                     if parent_diagnostics.stop_requested:
                         break
-                    parent_diagnostics.maybe_publish()
+                    parent_diagnostics.maybe_publish_async()
                 _step_engine_for_sensor_tick(engine, hold_cmd, imu_period_s)
 
         initial_state = engine.get_robot_state()
@@ -5573,7 +5661,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 if parent_diagnostics is not None:
                     if parent_diagnostics.stop_requested:
                         break
-                    parent_diagnostics.maybe_publish()
+                    parent_diagnostics.maybe_publish_async()
                 if _start_anchor_active(start_anchor, motion_started=motion_started):
                     _step_static_engine_for_sensor_tick(engine, imu_period_s)
                 else:
@@ -5709,7 +5797,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                                 monotonic_now_s=time.monotonic(),
                             )
                         )
-                    parent_diagnostics.maybe_publish()
+                    parent_diagnostics.maybe_publish_async()
             loop_start = time.monotonic()
             if previous_loop_end_wall_s is not None:
                 runtime_stage_profiler.record(
@@ -6246,14 +6334,19 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 )
             nav_status_snapshot: dict[str, Any] | None = None
             goal_reached_this_tick = False
+            done_marker_path = str(getattr(args, "stop_on_done_marker", "") or "")
+            stop_on_nav_goal = bool(getattr(args, "stop_on_nav_goal_reached", False))
             if (
-                bool(getattr(args, "stop_on_nav_goal_reached", False))
+                (stop_on_nav_goal or done_marker_path)
                 and driving
                 and sim_time_s + 1e-9 >= next_nav_goal_check_sim_s
             ):
                 goal_check_stage_start = time.monotonic()
-                nav_status_snapshot = _read_json_object(str(getattr(args, "nav_status_json", "") or ""))
-                goal_reached_this_tick = _native_nav_goal_reached(nav_status_snapshot)
+                if stop_on_nav_goal:
+                    nav_status_snapshot = _read_json_object(str(getattr(args, "nav_status_json", "") or ""))
+                    goal_reached_this_tick = _native_nav_goal_reached(nav_status_snapshot)
+                if not goal_reached_this_tick and done_marker_path and Path(done_marker_path).exists():
+                    goal_reached_this_tick = True
                 runtime_stage_profiler.record(
                     "goal_status_check",
                     time.monotonic() - goal_check_stage_start,
@@ -6605,6 +6698,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "contact_steps": entity_contacts.entity_contact_steps,
         "first_contact_geom": entity_contacts.first_contact_geom,
         "first_contact": entity_contacts.first_contact,
+        "contacts_by_geom": dict(entity_contacts.contacts_by_geom),
         "support_normal_disagreements": entity_contacts.support_normal_disagreements,
         "first_support_normal_disagreement": entity_contacts.first_support_normal_disagreement,
         "coverage": "every visible simulation step; excludes self contact and floor support",

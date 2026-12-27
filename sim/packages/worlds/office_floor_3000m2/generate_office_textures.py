@@ -895,6 +895,12 @@ def generate_all_textures(tex_dir: Path) -> list[Path]:
     _make_room_sign(tex_dir / "sign_cafe.png", "1802", "ESPRESSO CAFE", flip_h=False)
     _make_room_sign(tex_dir / "sign_server.png", "1805", "SERVER ROOM · TIER 4", flip_h=False)
     _make_room_sign(tex_dir / "sign_studio.png", "1806", "HARDWARE STUDIO", flip_h=True)
+    _make_room_sign(tex_dir / "sign_lobby.png", "1800", "GRAND RECEPTION", flip_h=True)
+    _make_room_sign(tex_dir / "sign_nova.png", "1803", "NOVA MEETING", flip_h=True)
+    _make_room_sign(tex_dir / "sign_showroom.png", "1804", "ROBOTICS SHOWROOM", flip_h=True)
+    _make_room_sign(tex_dir / "sign_library.png", "1807", "FOCUS LIBRARY", flip_h=False)
+    _make_room_sign(tex_dir / "sign_noc.png", "1808", "IT NOC OPS", flip_h=False)
+    _make_room_sign(tex_dir / "sign_mail.png", "1809", "MAIL & PRINT HUB", flip_h=False)
 
     _make_server_floor_tile(rng, tex_dir / "server_floor_tile.png")
     _make_rack_front_42u(rng, tex_dir / "rack_front_42u.png")

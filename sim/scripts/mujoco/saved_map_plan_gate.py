@@ -1200,6 +1200,57 @@ def multifloor_mapping_trajectory(
     return _interpolate_mapping_waypoints(waypoints, spacing_m=spacing_m)
 
 
+def industrial_park_mapping_trajectory(
+    *,
+    spacing_m: float = 0.85,
+) -> list[list[float]]:
+    """Return a bidirectional loop-back LiDAR route across the 60 x 40 m park."""
+    body_z = 0.55
+    waypoints = [
+        # Loop around spawn (3, 4) from south/west/north so both near-tilted and far-ring beams cover endpoints.
+        [3.0, 4.0, body_z],
+        [3.0, 1.8, body_z],
+        [1.8, 1.8, body_z],
+        [1.8, 12.5, body_z],
+        [2.8, 12.5, body_z],
+        [2.8, 14.5, body_z],
+        [1.8, 14.5, body_z],
+        [2.6, 11.2, body_z],
+        [3.0, 11.2, body_z],
+        [3.0, 1.8, body_z],
+        [3.0, 10.5, body_z],
+        [20.5, 10.5, body_z],
+        [20.5, 6.8, body_z],
+        [31.0, 6.8, body_z],
+        [31.0, 21.0, body_z],
+        [22.0, 21.0, body_z],
+        [22.0, 31.0, body_z],
+        [29.5, 31.0, body_z],
+        [29.5, 21.0, body_z],
+        [35.5, 21.0, body_z],
+        [35.5, 15.0, body_z],
+        [41.5, 15.0, body_z],
+        [41.5, 11.2, body_z],
+        # Bidirectional east corridor sweep + loop around goal (56, 32) from south/east/northeast.
+        [58.0, 11.2, body_z],
+        [58.0, 19.5, body_z],
+        [56.5, 19.5, body_z],
+        [56.5, 11.2, body_z],
+        [51.0, 11.2, body_z],
+        [56.5, 11.2, body_z],
+        [56.5, 30.0, body_z],
+        [58.2, 32.0, body_z],
+        [58.2, 37.8, body_z],
+        [54.5, 37.8, body_z],
+        [58.2, 37.8, body_z],
+        [58.2, 23.0, body_z],
+        [56.5, 23.0, body_z],
+        [56.5, 31.0, body_z],
+        [56.0, 32.0, body_z],
+    ]
+    return _interpolate_mapping_waypoints(waypoints, spacing_m=spacing_m)
+
+
 def _stairs3d_scene_xml(scene_preset: str = "stairs3d") -> str:
     geom_lines: list[str] = []
     for geom in _stairs3d_geoms(scene_preset):
@@ -2040,6 +2091,29 @@ def filter_points_to_scene(
     return [(x, y, z) for x, y, z in points if x_min <= x <= x_max and y_min <= y <= y_max and z_min <= z <= z_max]
 
 
+def industrial_park_scene_clip(
+    *,
+    length: float | None = None,
+    width: float | None = None,
+) -> dict[str, float]:
+    """Return default 64x80 m clip bounds for industrial_park unless explicitly overridden."""
+    return {
+        "length": float(64.0 if length is None else length),
+        "width": float(80.0 if width is None else width),
+    }
+
+
+def _resolve_industrial_park_clip(args: argparse.Namespace) -> dict[str, float]:
+    explicit_cli = getattr(args, "_explicit_cli_args", None)
+    if explicit_cli is None:
+        clip_length = args.length if abs(float(args.length) - 3.0) > 1e-9 else None
+        clip_width = args.width if abs(float(args.width) - 1.8) > 1e-9 else None
+    else:
+        clip_length = args.length if "length" in explicit_cli else None
+        clip_width = args.width if "width" in explicit_cli else None
+    return industrial_park_scene_clip(length=clip_length, width=clip_width)
+
+
 def building_scene_clip(margin: float = 0.5) -> dict[str, float]:
     x_min = y_min = z_min = float("inf")
     x_max = y_max = z_max = float("-inf")
@@ -2510,10 +2584,16 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
         clip: dict[str, Any] = {"length": args.length, "width": args.width}
         if scene_preset == "building":
             clip.update(building_scene_clip())
+        elif scene_preset == "industrial_park":
+            clip.update(_resolve_industrial_park_clip(args))
         elif scene_preset in MULTILEVEL_SCENE_PRESETS:
             clip.update(stairs3d_scene_clip(scene_preset=scene_preset))
         mapping_trajectory = (
-            multifloor_mapping_trajectory(scene_preset) if scene_preset == "multifloor_stack_3" else None
+            multifloor_mapping_trajectory(scene_preset)
+            if scene_preset == "multifloor_stack_3"
+            else industrial_park_mapping_trajectory()
+            if scene_preset == "industrial_park"
+            else None
         )
         points, scan_report = collect_mujoco_lidar_points(
             scene_xml,
@@ -2544,6 +2624,8 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
         scan_report["clipped_point_count"] = len(points)
         scan_report["scene_preset"] = scene_preset
         scan_report["scene_clip"] = clip
+        if scene_preset == "industrial_park" and mapping_trajectory:
+            scan_report["mapping_trajectory_mode"] = "ground_truth_industrial_park_route"
     elif scene_preset == "building":
         points = generate_building_points(
             spacing=args.spacing,
@@ -2648,6 +2730,22 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+class _ExplicitClipAction(argparse.Action):
+    """Track explicit CLI length/width overrides while preserving parser defaults."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        explicit = set(getattr(namespace, "_explicit_cli_args", ()))
+        explicit.add(self.dest)
+        namespace._explicit_cli_args = explicit
+
+
 def build_parser() -> argparse.ArgumentParser:
     from drivers.sim.mujoco.runtime import (
         DEFAULT_MID360_PATTERN,
@@ -2666,8 +2764,8 @@ def build_parser() -> argparse.ArgumentParser:
             "are named multilevel acceptance scenes for OctoPlanner3D validation"
         ),
     )
-    parser.add_argument("--length", type=float, default=3.0)
-    parser.add_argument("--width", type=float, default=1.8)
+    parser.add_argument("--length", type=float, default=3.0, action=_ExplicitClipAction)
+    parser.add_argument("--width", type=float, default=1.8, action=_ExplicitClipAction)
     parser.add_argument("--spacing", type=float, default=0.2)
     parser.add_argument("--hits-per-cell", type=int, default=4)
     parser.add_argument(

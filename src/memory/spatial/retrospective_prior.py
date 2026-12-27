@@ -10,17 +10,38 @@ from typing import Any
 
 _SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
     ("cup", "mug", "teacup", "tumbler", "杯子", "杯", "马克杯", "水杯"),
-    ("bottle", "flask", "thermos", "瓶", "瓶子", "水瓶"),
-    ("laptop", "notebook", "computer", "pc", "macbook", "笔记本", "电脑"),
+    ("bottle", "flask", "thermos", "vacuum_flask", "瓶", "瓶子", "水瓶", "保温杯"),
+    ("laptop", "notebook", "computer", "pc", "macbook", "笔记本", "笔记本电脑", "电脑"),
     ("monitor", "screen", "display", "显示器", "屏幕"),
     ("chair", "armchair", "stool", "seat", "椅子", "座椅"),
     ("desk", "table", "workbench", "counter", "桌子", "桌", "工位", "工作台", "吧台"),
     ("sofa", "couch", "沙发"),
-    ("box", "crate", "carton", "package", "箱子", "纸箱"),
-    ("bag", "backpack", "tote", "包", "背包"),
+    ("box", "crate", "carton", "package", "parcel_box", "plastic_crate", "箱子", "纸箱", "快递纸箱", "周转箱"),
+    ("bag", "backpack", "tote", "包", "背包", "双肩包"),
     ("keycard", "badge", "card", "keys", "key", "工牌", "门禁卡", "钥匙"),
-    ("coffee", "espresso", "kettle", "咖啡", "咖啡机", "水壶"),
-    ("book", "binder", "folder", "书", "文件夹"),
+    ("coffee", "coffee_cart", "espresso", "kettle", "electric_kettle", "咖啡", "咖啡餐车", "咖啡机", "水壶", "电热水壶", "热水壶"),
+    ("book", "book_set", "books", "binder", "folder", "clipboard", "书", "书籍", "文件夹", "活页本"),
+    ("tea_set", "tea set", "茶具"),
+    ("first_aid_kit", "first aid kit", "medical_kit", "急救箱"),
+    ("fire_extinguisher", "fire extinguisher", "灭火器"),
+    ("fire_alarm", "fire alarm", "火灾报警器"),
+    ("tool_chest", "toolbox", "tool_cart", "工具柜", "手提工具箱", "移动工具车"),
+    ("screwdrivers", "screwdriver", "螺丝刀"),
+    ("multimeter", "万用表"),
+    ("microscope", "显微镜"),
+    ("cable_reel", "cable reel", "绕线盘"),
+    ("power_box", "power box", "配电箱"),
+    ("hand_truck", "storage_cart", "手推车", "物料推车"),
+    ("traffic_cone", "cone", "安全锥桶", "锥桶"),
+    ("wet_floor_sign", "wet floor sign", "小心地滑牌"),
+    ("hard_hat", "helmet", "安全帽"),
+    ("desk_lamp", "lamp", "台灯"),
+    ("wall_clock", "clock", "挂钟"),
+    ("waste_bin", "trash_can", "bin", "垃圾桶"),
+    ("vase", "花瓶"),
+    ("chalkboard", "blackboard", "黑板立牌", "黑板"),
+    ("security_camera", "cctv", "安防摄像头", "摄像头"),
+    ("stapler", "stationery", "订书机", "文具"),
 )
 
 _TOKEN_SYNONYMS: dict[str, str] = {}
@@ -98,10 +119,36 @@ class RetrospectivePrevalenceField:
     def __init__(self) -> None:
         self._zone_obs: dict[str, dict[str, Any]] = {}
         self._stats: dict[tuple[str, str], ZoneConceptStats] = {}
+        self._observation_events: int = 0
 
     def clear(self) -> None:
         self._zone_obs.clear()
         self._stats.clear()
+        self._observation_events = 0
+
+    def observation_count(self) -> int:
+        """Return count of recorded observation updates across zones."""
+        if self._observation_events > 0:
+            return int(self._observation_events)
+        return int(round(sum(float(z.get("obs_weight", 0.0)) for z in self._zone_obs.values())))
+
+    def swept_empty_zones(
+        self,
+        query_concept: str,
+        *,
+        now_ts: float,
+        min_obs_weight: float = 2.0,
+    ) -> list[str]:
+        """Return zone IDs thoroughly observed without detecting ``query_concept``."""
+        swept: list[str] = []
+        for zid, zinfo in self._zone_obs.items():
+            req_w = float(min_obs_weight)
+            if str(zinfo.get("room_label") or "unknown") == "unknown":
+                req_w = max(req_w, 3.0)
+            stats = self.predict_prevalence(zid, query_concept, now_ts=now_ts)
+            if stats["observed_weight"] >= req_w and stats["positive_weight"] <= 0.05:
+                swept.append(zid)
+        return swept
 
     def record_observation(
         self,
@@ -120,6 +167,7 @@ class RetrospectivePrevalenceField:
         cov = max(0.05, min(1.0, float(coverage)))
         eff_ts = float(ts)
         room = str(room_label or "unknown").strip().lower() or "unknown"
+        self._observation_events += 1
 
         zinfo = self._zone_obs.get(zid)
         if zinfo is None:

@@ -3721,6 +3721,10 @@ def _run_phase(
                 str(motion_log_lidar_points),
             ]
         )
+    if manifest.get("rgbd_visual_explore"):
+        explore_done_marker = phase_dir / "rgbd-explore.done"
+        explore_done_marker.unlink(missing_ok=True)
+        sensor_args.extend(["--stop-on-done-marker", str(explore_done_marker)])
     sensor_env = (
         {**native_map_env, "LINGTU_MUJOCO_HEADLESS_PHYSICS_ONLY": "1"}
         if manifest.get("rgbd_visual_explore")

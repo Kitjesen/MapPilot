@@ -10,8 +10,15 @@ from dataclasses import dataclass
 from typing import Any
 
 _ROOM_SYNONYMS: dict[str, tuple[str, ...]] = {
-    "kitchen": ("kitchen", "厨房", "茶水间", "咖啡茶水间", "咖啡吧台", "cafe_pantry", "cafe"),
-    "office": ("office", "办公室", "工位", "办公区", "研发办公区", "研发工位", "eng_bullpen", "bullpen"),
+    "kitchen": (
+        "kitchen", "pantry", "cafe_pantry", "cafe pantry", "cafe",
+        "厨房", "茶水间", "咖啡茶水间", "咖啡吧台",
+    ),
+    "office": (
+        "office", "eng_bullpen", "engineering bullpen", "bullpen",
+        "办公室", "工位", "办公区", "研发办公区", "研发工位",
+    ),
+    "ceo_suite": ("ceo_suite", "ceo suite", "executive_office", "总裁办公室", "总裁室"),
     "living_room": ("living_room", "living room", "客厅", "休息室", "会客厅"),
     "bedroom": ("bedroom", "卧室", "睡房"),
     "bathroom": ("bathroom", "restroom", "toilet", "卫生间", "洗手间", "厕所"),
@@ -20,19 +27,45 @@ _ROOM_SYNONYMS: dict[str, tuple[str, ...]] = {
     "loading_dock": ("loading_dock", "loading dock", "装卸区", "装货区"),
     "qc_lab": ("qc_lab", "lab", "质检室", "实验室"),
     "electrical_room": ("electrical_room", "配电室"),
-    "server_room": ("server_room", "data_center", "server_aisle", "机房", "机房巡检道"),
-    "warehouse_racks": ("warehouse_racks", "storage", "仓库", "货架区"),
-    "corridor": ("corridor", "hallway", "north_boulevard", "boulevard", "走廊", "过道", "机房坡道口"),
-    "reception": ("reception", "grand_reception", "lobby", "前台", "大堂", "前台广场", "大堂充电位"),
-    "meeting_room": (
-        "meeting_room", "boardroom", "conference", "horizon_boardroom", "nova_meeting",
-        "会议室", "天际会议室", "新星会议室",
+    "server_room": (
+        "server_room", "server room", "server room (+0.12m)", "data_center",
+        "server_aisle", "机房", "数据中心机房", "机房巡检道",
     ),
-    "showroom": ("showroom", "robotics_showroom", "exhibition", "展厅", "机器人展厅", "展厅快充区"),
-    "design_studio": ("design_studio", "hardware_studio", "studio", "硬件设计坊", "原型坊", "设计坊"),
-    "noc": ("noc", "it_noc", "ops", "运维指挥室", "指挥室"),
-    "mailroom": ("mailroom", "hr_mailroom", "print_room", "文印室", "收发室", "文印收发室"),
-    "library": ("library", "exec_library", "executive_wing", "reading_room", "阅览室", "静思阅览室"),
+    "warehouse_racks": ("warehouse_racks", "storage", "仓库", "货架区"),
+    "corridor": (
+        "corridor", "hallway", "boulevard", "avenue",
+        "north_boulevard", "north boulevard", "south_boulevard", "south boulevard",
+        "west_avenue", "west avenue", "east_avenue", "east avenue",
+        "走廊", "过道", "北主干道", "南主干道", "西纵廊", "东纵廊", "机房坡道口",
+    ),
+    "reception": (
+        "reception", "grand_reception", "grand reception", "lobby",
+        "前台", "大堂", "大堂接待区", "前台广场", "大堂充电位",
+    ),
+    "meeting_room": (
+        "meeting_room", "boardroom", "conference",
+        "horizon_boardroom", "horizon boardroom",
+        "atlas_meeting", "atlas meeting",
+        "nova_meeting", "nova meeting", "nova meeting room",
+        "会议室", "天际会议室", "阿特拉斯会议室", "新星会议室",
+    ),
+    "showroom": (
+        "showroom", "robotics_showroom", "robotics showroom", "exhibition",
+        "展厅", "机器人展厅", "展厅快充区",
+    ),
+    "design_studio": (
+        "design_studio", "design studio", "hardware_studio", "studio",
+        "硬件设计坊", "原型坊", "设计坊",
+    ),
+    "noc": ("noc", "it_noc", "it noc", "ops", "运维指挥室", "指挥室"),
+    "mailroom": (
+        "mailroom", "mailroom_hub", "hr_mailroom", "hr & mailroom", "print_room",
+        "文印室", "收发室", "文印收发室",
+    ),
+    "library": (
+        "library", "exec_library", "executive_wing", "executive wing", "reading_room",
+        "阅览室", "静思阅览室",
+    ),
 }
 
 _ALIAS_TO_ROOM: dict[str, str] = {
@@ -227,7 +260,7 @@ class SemanticPlaceForest:
             if node.level != 1 or node.room_label != room:
                 continue
             d = math.hypot(node.center_xy[0] - x, node.center_xy[1] - y)
-            if d <= radius_m and d < best_dist:
+            if d <= max(float(radius_m), float(node.radius_m)) and d < best_dist:
                 best = node
                 best_dist = d
 
@@ -473,6 +506,29 @@ class SemanticPlaceForest:
         self._nodes[place_id] = PlaceNode.from_row(row)
         return merged
 
+    def visited_rooms(self) -> list[str]:
+        """Return sorted canonical room labels directly observed outside static map seeding."""
+        return sorted({
+            node.room_label
+            for node in self._nodes.values()
+            if node.level == 1
+            and node.room_label not in {"", "unknown"}
+            and (node.source != "map_poi" or node.updated_ts > 0.0)
+        })
+
+    def unvisited_rooms(self) -> list[str]:
+        """Return sorted room labels seeded as prior knowledge without any camera visit yet."""
+        visited = set(self.visited_rooms())
+        return sorted({
+            node.room_label
+            for node in self._nodes.values()
+            if node.level == 1
+            and node.room_label not in {"", "unknown"}
+            and node.room_label not in visited
+            and node.source == "map_poi"
+            and node.updated_ts <= 0.0
+        })
+
     def to_rows(self) -> list[dict[str, Any]]:
         return [node.to_row() for node in self._nodes.values()]
 
@@ -483,3 +539,6 @@ class SemanticPlaceForest:
             prefix, _, tail = node.place_id.rpartition(":")
             if prefix and tail.isdigit():
                 self._counters[prefix] = max(self._counters.get(prefix, 0), int(tail))
+
+
+PlaceForest = SemanticPlaceForest

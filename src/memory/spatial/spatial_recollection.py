@@ -27,14 +27,77 @@ class LocalSplatMemory:
         self._max_surfels = max(256, int(max_surfels))
         self._max_sites = max(1, int(max_sites))
         self._sites: OrderedDict[str, _SplatCloud] = OrderedDict()
+        self._site_observers: dict[str, tuple[float, float, float]] = {}
 
     def clear(self) -> None:
         self._sites.clear()
+        self._site_observers.clear()
 
     def has_site(self, site: str) -> bool:
         key = str(site or "").strip()
         cloud = self._sites.get(key)
         return cloud is not None and cloud.xyz.shape[0] > 0
+
+    def sites(self) -> list[str]:
+        return [key for key, cloud in self._sites.items() if cloud.xyz.shape[0] > 0]
+
+    def all_site_summaries(self) -> list[dict[str, Any]]:
+        """Return centroid, observer pose, and surfel counts across all stored sites."""
+        out: list[dict[str, Any]] = []
+        for key, cloud in self._sites.items():
+            if cloud.xyz.shape[0] == 0:
+                continue
+            center = cloud.xyz.mean(axis=0)
+            out.append({
+                "site": key,
+                "surfels": int(cloud.xyz.shape[0]),
+                "centroid": (float(center[0]), float(center[1]), float(center[2])),
+                "observer_xyz": self._site_observers.get(key),
+            })
+        return out
+
+    def site_count(self) -> int:
+        """Return number of sites/zones with stored colored surfels."""
+        return sum(1 for cloud in self._sites.values() if cloud.xyz.shape[0] > 0)
+
+    def site_centroid(self, site: str) -> tuple[float, float, float] | None:
+        cloud = self._sites.get(str(site or "").strip())
+        if cloud is None or cloud.xyz.shape[0] == 0:
+            return None
+        c = cloud.xyz.mean(axis=0)
+        return (float(c[0]), float(c[1]), float(c[2]))
+
+    def site_observer(self, site: str) -> tuple[float, float, float] | None:
+        return self._site_observers.get(str(site or "").strip())
+
+    def nearest_sites(
+        self,
+        xy: tuple[float, float],
+        *,
+        max_dist_m: float = 4.0,
+        limit: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Return stored surfel sites ordered by planar centroid distance to ``xy``."""
+        px, py = float(xy[0]), float(xy[1])
+        hits: list[tuple[float, dict[str, Any]]] = []
+        for key, cloud in self._sites.items():
+            if cloud.xyz.shape[0] == 0:
+                continue
+            center = cloud.xyz.mean(axis=0)
+            dist = math.hypot(float(center[0]) - px, float(center[1]) - py)
+            if dist <= float(max_dist_m):
+                hits.append((
+                    dist,
+                    {
+                        "site": key,
+                        "dist_m": round(dist, 3),
+                        "surfels": int(cloud.xyz.shape[0]),
+                        "centroid": [round(float(v), 3) for v in center],
+                        "observer_xyz": self._site_observers.get(key),
+                    },
+                ))
+        hits.sort(key=lambda pair: pair[0])
+        return [row for _, row in hits[: max(1, int(limit))]]
 
     def site_stats(self, site: str) -> dict[str, Any]:
         key = str(site or "").strip()
@@ -127,9 +190,12 @@ class LocalSplatMemory:
 
         merged_xyz, merged_bgr, merged_w = self._voxel_merge(pts_w, cols, wts)
         self._sites[key] = _SplatCloud(merged_xyz, merged_bgr, merged_w)
+        if np.isfinite(T[:3, 3]).all():
+            self._site_observers[key] = (float(T[0, 3]), float(T[1, 3]), float(T[2, 3]))
         self._sites.move_to_end(key)
         while len(self._sites) > self._max_sites:
-            self._sites.popitem(last=False)
+            evicted_key, _ = self._sites.popitem(last=False)
+            self._site_observers.pop(evicted_key, None)
         return int(merged_xyz.shape[0])
 
     def _voxel_merge(
@@ -244,3 +310,61 @@ class LocalSplatMemory:
             "virtual_cam_xyz": [round(float(x), 3) for x in cam_pos],
             "azimuth_rad": round(az, 4),
         }
+
+    def render_best_view(
+        self,
+        site: str,
+        *,
+        target_xyz: tuple[float, float, float] | None = None,
+        preferred_observer_xy: tuple[float, float] | None = None,
+        elevation_rad: float = 0.25,
+        distance_m: float = 1.45,
+        size: tuple[int, int] = (192, 144),
+        min_coverage: float = 0.08,
+    ) -> tuple[np.ndarray | None, dict[str, Any]]:
+        """Render the highest-coverage surfel view toward ``target_xyz`` starting from its observed side."""
+        key = str(site or "").strip()
+        cloud = self._sites.get(key)
+        if cloud is None or cloud.xyz.shape[0] == 0:
+            return None, {"ok": False, "error": "site_splats_unavailable", "site": key}
+        center = (
+            tuple(float(v) for v in target_xyz[:3])
+            if target_xyz is not None
+            else tuple(float(v) for v in cloud.xyz.mean(axis=0))
+        )
+        obs = preferred_observer_xy or self._site_observers.get(key)
+        base_az = 0.0
+        if obs is not None:
+            dx, dy = float(obs[0]) - center[0], float(obs[1]) - center[1]
+            if math.hypot(dx, dy) > 1e-3:
+                base_az = math.atan2(dy, dx)
+
+        raw_azs = [base_az, base_az + 0.45, base_az - 0.45, 0.0, math.pi * 0.5, math.pi, -math.pi * 0.5]
+        azs: list[float] = []
+        for az in raw_azs:
+            wrapped = math.atan2(math.sin(az), math.cos(az))
+            if not any(abs(math.atan2(math.sin(wrapped - prev), math.cos(wrapped - prev))) < 0.18 for prev in azs):
+                azs.append(wrapped)
+
+        best_img: np.ndarray | None = None
+        best_meta: dict[str, Any] = {"ok": False, "error": "render_unavailable", "site": key}
+        best_cov = -1.0
+        for az in azs[:4]:
+            img, meta = self.render_novel_view(
+                key,
+                target_xyz=center,
+                azimuth_rad=az,
+                elevation_rad=elevation_rad,
+                distance_m=distance_m,
+                size=size,
+            )
+            if img is None or not meta.get("ok"):
+                continue
+            cov = float(meta.get("coverage_ratio", 0.0))
+            if cov > best_cov:
+                best_cov = cov
+                best_img = img
+                best_meta = {**meta, "target_xyz": [round(float(v), 3) for v in center]}
+            if cov >= float(min_coverage):
+                break
+        return best_img, best_meta

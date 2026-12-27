@@ -103,7 +103,7 @@ def main():
     parser.add_argument("--no-auto-switch-mode", action="store_true", help="Start directly in autonomy instead of standby teleop_avoid -> confirm -> autonomy")
     parser.add_argument("--lost-search-probe", action="store_true", help="Walk the person out of camera FOV to verify bounded in-place yaw search")
     parser.add_argument("--engine", choices=("legacy", "trilock"), default="legacy", help="Select VisualServo engine: Python legacy or Rust TriLock")
-    parser.add_argument("--depth-noise", choices=DEPTH_NOISE_PROFILES, default="none", help="Inject realistic RGB-D depth degradation (none, d435i, harsh)")
+    parser.add_argument("--depth-noise", choices=DEPTH_NOISE_PROFILES, default="orbbec_355", help="Inject realistic RGB-D depth degradation (none, orbbec_355, d435i, harsh)")
     args = parser.parse_args()
     out = args.out_dir.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -148,13 +148,26 @@ def main():
             (native.ROOT / "config/robots/doso/thunder_v4/robot.yaml").read_text(encoding="utf-8")
         ) or {}
         geom = dict(robot_cfg.get("geometry") or {})
+        pkg_cfg = yaml.safe_load(
+            (native.ROOT / "sim/packages/robots/doso/thunder_v4/robot.package.yaml").read_text(encoding="utf-8")
+        ) or {}
+        nav_geom = dict(pkg_cfg.get("navigation_geometry") or {})
         manifest["collision_geometry"] = {
-            "vehicle_length": geom.get("vehicle_length", 1.0),
-            "vehicle_width": geom.get("vehicle_width", 0.6),
-            "collision_cylinder_radius": geom.get("collision_cylinder_radius", 0.32),
-            "collision_cylinder_offset": geom.get("collision_cylinder_offset", 0.23),
-            "collision_clearance_below": geom.get("collision_clearance_below", 0.05),
-            "collision_clearance_above": geom.get("collision_clearance_above", 0.35),
+            "vehicle_length_m": geom.get("vehicle_length", 1.0),
+            "vehicle_width_m": geom.get("vehicle_width", 0.6),
+            "collision_hard_margin_m": geom.get("collision_hard_margin", 0.05),
+            "collision_cylinder_radius_m": nav_geom.get(
+                "collision_cylinder_radius_m", geom.get("collision_cylinder_radius", 0.34)
+            ),
+            "collision_cylinder_offset_m": nav_geom.get(
+                "collision_cylinder_offset_m", geom.get("collision_cylinder_offset", 0.23)
+            ),
+            "collision_clearance_below_m": nav_geom.get(
+                "collision_clearance_below_m", geom.get("collision_clearance_below", 0.05)
+            ),
+            "collision_clearance_above_m": nav_geom.get(
+                "collision_clearance_above_m", geom.get("collision_clearance_above", 0.35)
+            ),
         }
         native._write_json(path, manifest)
         plan = None

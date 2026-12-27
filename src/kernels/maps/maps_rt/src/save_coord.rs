@@ -681,6 +681,13 @@ impl SaveCoordinator {
                 "wait for the current map save to finish",
             ));
         }
+        if !source.source_saved {
+            return Err(save_failure(
+                "reoptimize_save_map",
+                "source_not_acknowledged",
+                "the archived map source has no acknowledged snapshot",
+            ));
+        }
         if !source.output_path.is_file() {
             return Err(save_failure(
                 "reoptimize_save_map",
@@ -742,13 +749,21 @@ impl SaveCoordinator {
         let mut work = match self.begin_commit_job(req_id) {
             Ok(Some(w)) => w,
             Ok(None) => {
+                self.jobs.remove(req_id);
+                self.job_order.retain(|id| id != req_id);
+                self.request_to_job.remove(req_id);
                 return Err(save_failure(
                     "reoptimize_save_map",
                     "invalid_job_state",
                     "reoptimization job could not start",
                 ));
             }
-            Err((code, msg)) => return Err(save_failure("reoptimize_save_map", &code, &msg)),
+            Err((code, msg)) => {
+                self.jobs.remove(req_id);
+                self.job_order.retain(|id| id != req_id);
+                self.request_to_job.remove(req_id);
+                return Err(save_failure("reoptimize_save_map", &code, &msg));
+            }
         };
         work.clone_from_dir = Some(source.capture_dir);
         if let Some(j) = self.jobs.get_mut(req_id) {
@@ -819,6 +834,12 @@ impl SaveCoordinator {
                 return Err((
                     "invalid_job_state".into(),
                     format!("save job {job_id} is in state {}", job.state),
+                ));
+            }
+            if job.state == "FAILED" && !job.source_saved {
+                return Err((
+                    "source_not_acknowledged".into(),
+                    format!("save job {job_id} has no acknowledged snapshot source"),
                 ));
             }
             job.map_id.clone()
@@ -1047,14 +1068,14 @@ impl SaveCoordinator {
         }
     }
 
-    /// Retries a save job asynchronously: returns commit work when a cached capture PCD exists.
+    /// Retries a save job asynchronously: reuses cached capture PCD only when acknowledged or archived.
     pub fn start_retry_save_map_async(&mut self, job_id: &str) -> (String, Option<SaveCommitWork>) {
-        let Some((state, map_id, output_path, has_pcd)) = self.jobs.get(job_id).map(|j| {
+        let Some((state, map_id, output_path, can_reuse_source)) = self.jobs.get(job_id).map(|j| {
             (
                 j.state.clone(),
                 j.map_id.clone(),
                 j.output_path.clone(),
-                j.output_path.is_file(),
+                j.source_saved && j.output_path.is_file(),
             )
         }) else {
             return (
@@ -1076,12 +1097,11 @@ impl SaveCoordinator {
                 None,
             );
         }
-        if has_pcd {
+        if can_reuse_source {
             if let Some(j) = self.jobs.get_mut(job_id) {
                 j.state = "QUEUED".into();
                 j.phase = "VALIDATE".into();
                 j.progress = 0.20;
-                j.source_saved = true;
                 j.completed_at_ms = 0;
                 j.updated_at_ms = now_unix_ms();
             }
@@ -5580,6 +5600,199 @@ mod tests {
         assert_eq!(disabled.source_report["dynamic_filter"]["code"], "disabled");
         assert_no_temp_dirs(store.root_dir());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // F-07: unacknowledged FAILED jobs with a stray PCD must reject process and re-capture on retry.
+    #[test]
+    fn reject_unacked_process_retry() {
+        let tmp = temp_root("unacked_retry");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let mut coord = SaveCoordinator::new(
+            store,
+            SaveCoordinatorConfig {
+                snapshot_timeout_ms: 1_000,
+                ..SaveCoordinatorConfig::default()
+            },
+        );
+        let resp: Value =
+            serde_json::from_str(&coord.save_map_json("req-unack", "site", false)).unwrap();
+        let job_id = resp["status"]["job_id"].as_str().unwrap().to_owned();
+        let created_at = resp["status"]["created_at_ms"].as_u64().unwrap();
+        let _ = coord.drain_outbound_requests();
+        assert_eq!(coord.expire_timed_out_snapshots_at(created_at + 1_000), 1);
+
+        let pcd = PathBuf::from(resp["status"]["capture_dir"].as_str().unwrap()).join("map.pcd");
+        write_binary_xyz_pcd_file(&pcd, &[LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 }]).unwrap();
+
+        let proc_sync: Value = serde_json::from_str(&coord.process_save_map_json(&job_id)).unwrap();
+        assert_eq!(proc_sync["success"], false);
+        assert_eq!(proc_sync["reason_code"], "source_not_acknowledged");
+
+        let (proc_async_s, work) = coord.start_process_save_map_async(&job_id);
+        let proc_async: Value = serde_json::from_str(&proc_async_s).unwrap();
+        assert!(work.is_none());
+        assert_eq!(proc_async["reason_code"], "source_not_acknowledged");
+
+        let (retry_s, retry_work) = coord.start_retry_save_map_async(&job_id);
+        let retry_async: Value = serde_json::from_str(&retry_s).unwrap();
+        assert!(retry_work.is_none());
+        assert_eq!(retry_async["status"]["state"], "WAITING_SNAPSHOT");
+        assert_eq!(retry_async["status"]["source_saved"], false);
+        assert_eq!(coord.drain_outbound_requests().len(), 1);
+
+        let retry_sync: Value = serde_json::from_str(&coord.retry_save_map_json(&job_id)).unwrap();
+        assert_eq!(retry_sync["status"]["state"], "WAITING_SNAPSHOT");
+        assert_eq!(retry_sync["status"]["source_saved"], false);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // F-07: acknowledged FAILED commit jobs reuse the verified PCD without re-capturing.
+    #[test]
+    fn reuse_acked_failed_commit() {
+        let tmp = temp_root("acked_retry");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let mut coord = SaveCoordinator::new(store, SaveCoordinatorConfig::default());
+        let resp: Value =
+            serde_json::from_str(&coord.save_map_json("req-ack", "site", false)).unwrap();
+        let job_id = resp["status"]["job_id"].as_str().unwrap().to_owned();
+        let req = coord.drain_outbound_requests().pop().unwrap();
+        let pcd = PathBuf::from(resp["status"]["capture_dir"].as_str().unwrap()).join("map.pcd");
+        fs::write(&pcd, b"not a valid pcd").unwrap();
+
+        let _ = coord.handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
+            request_id: req.request_id,
+            map_id: "site".into(),
+            product_session_id: "persistent".into(),
+            output_path: pcd.to_string_lossy().into_owned(),
+            success: true,
+            frame_id: "map".into(),
+            point_count: 1,
+            ..Default::default()
+        });
+        let failed: Value = serde_json::from_str(&coord.process_save_map_json(&job_id)).unwrap();
+        assert_eq!(failed["success"], false);
+        assert_eq!(coord.jobs[&job_id].state, "FAILED");
+        assert!(coord.jobs[&job_id].source_saved);
+
+        write_binary_xyz_pcd_file(
+            &pcd,
+            &[
+                LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+                LtMapPointXyz { x: 0.5, y: 0.0, z: 0.0 },
+            ],
+        )
+        .unwrap();
+        let (retry_s, work) = coord.start_retry_save_map_async(&job_id);
+        let retry_j: Value = serde_json::from_str(&retry_s).unwrap();
+        assert_eq!(retry_j["success"], true);
+        assert!(work.is_some());
+        assert!(coord.drain_outbound_requests().is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // R-05: unacked FAILED/CANCELLED jobs with full bundles cannot be reoptimized.
+    #[test]
+    fn reject_unacked_reopt_bundle() {
+        let tmp = temp_root("unacked_reopt");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let mut coord = SaveCoordinator::new(
+            store,
+            SaveCoordinatorConfig {
+                snapshot_timeout_ms: 1_000,
+                ..SaveCoordinatorConfig::default()
+            },
+        );
+        for (req_id, state) in [("req-fail", "FAILED"), ("req-cancel", "CANCELLED")] {
+            let resp: Value =
+                serde_json::from_str(&coord.save_map_json(req_id, "site", false)).unwrap();
+            let job_id = resp["status"]["job_id"].as_str().unwrap().to_owned();
+            let _ = coord.drain_outbound_requests();
+            let cap = PathBuf::from(resp["status"]["capture_dir"].as_str().unwrap());
+            fs::create_dir_all(cap.join("patches")).unwrap();
+            write_binary_xyz_pcd_file(
+                &cap.join("map.pcd"),
+                &[LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 }],
+            )
+            .unwrap();
+            fs::write(cap.join("poses.txt"), "0 0 0 0 0 0 0 1\n").unwrap();
+            let j = coord.jobs.get_mut(&job_id).unwrap();
+            j.state = state.into();
+            j.source_saved = false;
+
+            let before_n = coord.jobs.len();
+            let reopt_req = format!("reopt-{req_id}");
+            let (out_s, work) = coord.start_reoptimize_save_map_async(&job_id, &reopt_req);
+            let out: Value = serde_json::from_str(&out_s).unwrap();
+            assert!(work.is_none());
+            assert_eq!(out["success"], false);
+            assert_eq!(out["reason_code"], "source_not_acknowledged");
+            assert_eq!(coord.jobs.len(), before_n);
+            assert!(!coord.request_to_job.contains_key(&reopt_req));
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // R-05: acked FAILED job (downstream error) with full bundle remains reoptimizable.
+    #[test]
+    fn reopt_acked_failed_ok() {
+        let tmp = temp_root("acked_reopt");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let mut coord = SaveCoordinator::new(store, SaveCoordinatorConfig::default());
+        let resp: Value =
+            serde_json::from_str(&coord.save_map_json("req-src", "site", false)).unwrap();
+        let job_id = resp["status"]["job_id"].as_str().unwrap().to_owned();
+        let req = coord.drain_outbound_requests().pop().unwrap();
+        let cap = PathBuf::from(resp["status"]["capture_dir"].as_str().unwrap());
+        fs::create_dir_all(cap.join("patches")).unwrap();
+        let pcd = cap.join("map.pcd");
+        write_binary_xyz_pcd_file(&pcd, &[LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 }]).unwrap();
+        fs::write(cap.join("poses.txt"), "0 0 0 0 0 0 0 1\n").unwrap();
+        let _ = coord.handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
+            request_id: req.request_id,
+            map_id: "site".into(),
+            product_session_id: "persistent".into(),
+            output_path: pcd.to_string_lossy().into_owned(),
+            success: true,
+            frame_id: "map".into(),
+            point_count: 1,
+            ..Default::default()
+        });
+        coord.jobs.get_mut(&job_id).unwrap().state = "FAILED".into();
+        let (out_s, work) = coord.start_reoptimize_save_map_async(&job_id, "reopt-ok");
+        let out: Value = serde_json::from_str(&out_s).unwrap();
+        assert_eq!(out["success"], true);
+        assert!(work.is_some());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // M-02: non-empty source_job_id does not bypass source_saved on process or retry.
+    #[test]
+    fn reject_unacked_source_job_id() {
+        let tmp = temp_root("unacked_src_id");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let mut coord = SaveCoordinator::new(store, SaveCoordinatorConfig::default());
+        let resp: Value =
+            serde_json::from_str(&coord.save_map_json("req-sid", "site", false)).unwrap();
+        let job_id = resp["status"]["job_id"].as_str().unwrap().to_owned();
+        let _ = coord.drain_outbound_requests();
+        let pcd = PathBuf::from(resp["status"]["capture_dir"].as_str().unwrap()).join("map.pcd");
+        write_binary_xyz_pcd_file(&pcd, &[LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 }]).unwrap();
+        let j = coord.jobs.get_mut(&job_id).unwrap();
+        j.state = "FAILED".into();
+        j.source_saved = false;
+        j.source_job_id = "archived-parent".into();
+
+        let proc_j: Value = serde_json::from_str(&coord.process_save_map_json(&job_id)).unwrap();
+        assert_eq!(proc_j["success"], false);
+        assert_eq!(proc_j["reason_code"], "source_not_acknowledged");
+
+        let (retry_s, work) = coord.start_retry_save_map_async(&job_id);
+        let retry_j: Value = serde_json::from_str(&retry_s).unwrap();
+        assert!(work.is_none());
+        assert_eq!(retry_j["status"]["state"], "WAITING_SNAPSHOT");
+        assert_eq!(retry_j["status"]["source_saved"], false);
+        assert_eq!(coord.drain_outbound_requests().len(), 1);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

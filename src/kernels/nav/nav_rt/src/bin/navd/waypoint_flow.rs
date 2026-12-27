@@ -902,6 +902,10 @@ impl NavdRuntime {
             publish_err(req.request_id, "invalid_waypoint_coordinates", true, start_pos);
             return;
         }
+        if self.geofence.map_no_go_corrupt() {
+            publish_err(req.request_id, "map_no_go_corrupt", false, start_pos);
+            return;
+        }
 
         let radius = if req.acceptance_radius_m.is_finite() && req.acceptance_radius_m > 0.01 {
             req.acceptance_radius_m

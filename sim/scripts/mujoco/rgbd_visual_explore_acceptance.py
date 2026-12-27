@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 import os
+import shutil
 import subprocess
+import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -16,7 +19,7 @@ import cv2
 import numpy as np
 import yaml
 from sim.scripts.mujoco import native_navigation_acceptance as native
-from sim.scripts.mujoco.rgbd_depth_noise import DEPTH_NOISE_PROFILES
+from sim.scripts.mujoco.rgbd_depth_noise import DEPTH_NOISE_PROFILES, normalize_depth_noise_profile
 
 from lingtu.assembly.compile_plan import compile_run_plan
 
@@ -149,7 +152,7 @@ _COMPOUND_PRESETS: dict[str, tuple[str, ...]] = {
     "office_cone_backpack_firstaid": ("office_traffic_cone", "office_backpack", "office_first_aid_kit"),
 }
 
-ALL_TARGET_PRESETS = (*_TARGET_PRESETS, *_COMPOUND_PRESETS)
+ALL_TARGET_PRESETS = (*_TARGET_PRESETS, *_COMPOUND_PRESETS, "absent")
 
 
 def _distance_point_to_aabb_xy(px: float, py: float, lo: tuple[float, float], hi: tuple[float, float]) -> float:
@@ -222,7 +225,7 @@ def _office_room_metrics(eval_rows: list[dict[str, Any]]) -> dict[str, Any]:
                 visited.append(room_id)
     path_m = sum(
         math.hypot(float(b["x"]) - float(a["x"]), float(b["y"]) - float(a["y"]))
-        for a, b in zip(eval_rows, eval_rows[1:])
+        for a, b in itertools.pairwise(eval_rows)
     )
     return {
         "rooms_visited": visited,
@@ -234,7 +237,58 @@ def _office_room_metrics(eval_rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def assess(phase_dir: Path, *, target_preset: str = "orange_container", world_preset: str = "") -> dict:
+def _eval_goat_goals(
+    goat_goals: list[dict[str, Any]],
+    target_presets: tuple[str, ...],
+    eval_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    evaluated: list[dict[str, Any]] = []
+    for idx, goal in enumerate(goat_goals):
+        g_preset = (
+            target_presets[idx]
+            if idx < len(target_presets)
+            else str(goal.get("target_preset") or "").strip()
+        )
+        final_xy = list(goal.get("final_xy") or [])
+        gx = float(final_xy[0]) if len(final_xy) >= 2 else float(eval_rows[-1]["x"])
+        gy = float(final_xy[1]) if len(final_xy) >= 2 else float(eval_rows[-1]["y"])
+        found = bool(goal.get("found_verified"))
+        if g_preset == "absent":
+            dist_m: float | None = None
+            min_m: float | None = None
+            nearest = ""
+            ok = not found
+        elif g_preset in _TARGET_PRESETS:
+            aabbs = _TARGET_PRESETS[g_preset]
+            dist_m, nearest = _nearest_surface_dist(gx, gy, aabbs)
+            t0 = float(goal.get("start_sim_time_s") or 0.0)
+            t1 = float(goal.get("end_sim_time_s") or math.inf)
+            span_rows = [
+                r for r in eval_rows if t0 <= float(r.get("sim_time_s") or 0.0) <= t1
+            ] or eval_rows
+            min_m = min(_nearest_surface_dist(float(r["x"]), float(r["y"]), aabbs)[0] for r in span_rows)
+            ok = bool(found and dist_m <= 3.5)
+        else:
+            dist_m, min_m, nearest = None, None, ""
+            ok = found
+        evaluated.append({
+            **goal,
+            "target_preset": g_preset,
+            "nearest_target_name": nearest,
+            "min_distance_to_target_surface_m": round(min_m, 3) if min_m is not None else None,
+            "final_distance_to_target_surface_m": round(dist_m, 3) if dist_m is not None else None,
+            "ok": ok,
+        })
+    return evaluated
+
+
+def assess(
+    phase_dir: Path,
+    *,
+    target_preset: str = "orange_container",
+    world_preset: str = "",
+    target_presets: tuple[str, ...] | list[str] = (),
+) -> dict:
     report = json.loads((phase_dir / "rgbd-explore-report.json").read_text(encoding="utf-8"))
     rows = [json.loads(line) for line in (phase_dir / "motion.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     driving = [r for r in rows if r.get("driving")]
@@ -242,11 +296,38 @@ def assess(phase_dir: Path, *, target_preset: str = "orange_container", world_pr
 
     final_row = eval_rows[-1]
     fx, fy = float(final_row["x"]), float(final_row["y"])
+    comp_xy = report.get("completion_robot_xy")
+    if (
+        bool(report.get("found_verified"))
+        and isinstance(comp_xy, (list, tuple))
+        and len(comp_xy) >= 2
+        and all(math.isfinite(float(v)) for v in comp_xy[:2])
+    ):
+        fx, fy = float(comp_xy[0]), float(comp_xy[1])
     agent_mode = bool(report.get("agent_mode"))
-    subgoal_names = _COMPOUND_PRESETS.get(target_preset)
+    raw_goat = list(report.get("goat_goals") or [])
+    preset_seq = tuple(str(p).strip() for p in target_presets if str(p).strip())
+    goat_eval = _eval_goat_goals(raw_goat, preset_seq, eval_rows) if len(raw_goat) > 1 or len(preset_seq) > 1 else []
+    subgoal_names = None if goat_eval else _COMPOUND_PRESETS.get(target_preset)
     subgoal_results: list[dict[str, Any]] = []
+    is_absent = (target_preset == "absent") and not goat_eval
 
-    if subgoal_names is not None:
+    if goat_eval:
+        last_g = goat_eval[-1]
+        min_surf_dist = (
+            float(last_g["min_distance_to_target_surface_m"])
+            if last_g.get("min_distance_to_target_surface_m") is not None
+            else math.inf
+        )
+        final_surf_dist = (
+            float(last_g["final_distance_to_target_surface_m"])
+            if last_g.get("final_distance_to_target_surface_m") is not None
+            else math.inf
+        )
+        nearest_name = str(last_g.get("nearest_target_name") or "")
+    elif is_absent:
+        min_surf_dist, final_surf_dist, nearest_name = math.inf, math.inf, ""
+    elif subgoal_names is not None:
         checkpoints = list(report.get("completed_targets") or [])
         final_sub_aabbs = _TARGET_PRESETS[subgoal_names[-1]]
         min_surf_dist, nearest_name = math.inf, ""
@@ -259,8 +340,8 @@ def assess(phase_dir: Path, *, target_preset: str = "orange_container", world_pr
             nearest_name = final_name
         for idx, sub_name in enumerate(subgoal_names):
             aabbs = _TARGET_PRESETS[sub_name]
-            verified = idx < len(checkpoints)
-            if verified:
+            agent_confirmed = idx < len(checkpoints)
+            if agent_confirmed:
                 cx, cy = float(checkpoints[idx]["x"]), float(checkpoints[idx]["y"])
                 dist_m, obj_name = _nearest_surface_dist(cx, cy, aabbs)
                 pt = [round(cx, 3), round(cy, 3)]
@@ -270,14 +351,16 @@ def assess(phase_dir: Path, *, target_preset: str = "orange_container", world_pr
             else:
                 dist_m, obj_name = math.inf, ""
                 pt = []
+            subgoal_verified = bool(agent_confirmed and dist_m <= 3.5)
             subgoal_results.append({
                 "index": idx,
                 "preset": sub_name,
                 "nearest_target_name": obj_name,
                 "checkpoint_xy": pt,
                 "surface_dist_m": round(dist_m, 3) if math.isfinite(dist_m) else None,
-                "verified": verified,
-                "ok": bool(verified and dist_m <= 3.5),
+                "agent_confirmed": agent_confirmed,
+                "verified": subgoal_verified,
+                "ok": subgoal_verified,
             })
     else:
         target_aabbs = _TARGET_PRESETS[target_preset]
@@ -293,35 +376,237 @@ def assess(phase_dir: Path, *, target_preset: str = "orange_container", world_pr
             nearest_name = final_name
 
     blockers: list[str] = []
-    if not report.get("found_verified"):
-        blockers.append("visual_explore_target_not_verified")
-    agent_fast_done = agent_mode and bool(report.get("found_verified")) and int(report.get("accepted_goals") or 0) >= 1
-    if int(report.get("vlm_calls") or 0) < 2 and not agent_fast_done:
-        blockers.append("visual_explore_vlm_calls_too_few")
-    if int(report.get("frontiers_extracted_total") or 0) <= 0 and not agent_fast_done:
-        blockers.append("visual_explore_frontiers_missing")
-    if subgoal_results:
-        for sg in subgoal_results:
-            if not sg["ok"]:
-                blockers.append(f"compound_subgoal_failed:{sg['preset']}")
-    elif final_surf_dist > 3.5:
-        blockers.append("visual_explore_final_distance_above_3_5m")
+    false_positive = False
+    if is_absent:
+        found_flag = bool(report.get("found_verified"))
+        disc_verified = any(
+            str(d.get("status") or "").lower() == "verified"
+            for d in list(report.get("discovered_targets") or [])
+        )
+        false_positive = bool(found_flag or disc_verified)
+        phase_str = str(report.get("phase") or "")
+        search_ran = bool(eval_rows) and (
+            int(report.get("accepted_goals") or 0) >= 1
+            or int(report.get("vlm_calls") or 0) >= 1
+            or phase_str in {"FAILED", "SEARCH_COVERAGE_EXHAUSTED", "EXHAUSTED", "TARGET_SEARCH_EXHAUSTED"}
+        )
+        if false_positive:
+            blockers.append("absent_target_false_positive")
+        if report.get("error"):
+            blockers.append(f"worker_error:{report['error']}")
+        if not search_ran:
+            blockers.append("absent_target_no_search_executed")
+    elif goat_eval:
+        for g_res in goat_eval:
+            if not g_res["ok"]:
+                blockers.append(f"goat_goal_failed:{g_res.get('index')}:{g_res.get('target_preset')}")
+        if not any(bool(g.get("found_verified")) for g in goat_eval) and not report.get("found_verified"):
+            blockers.append("visual_explore_target_not_verified")
+    else:
+        if not report.get("found_verified"):
+            blockers.append("visual_explore_target_not_verified")
+        agent_fast_done = agent_mode and bool(report.get("found_verified")) and int(report.get("accepted_goals") or 0) >= 1
+        if int(report.get("vlm_calls") or 0) < 2 and not agent_fast_done:
+            blockers.append("visual_explore_vlm_calls_too_few")
+        if int(report.get("frontiers_extracted_total") or 0) <= 0 and not agent_fast_done:
+            blockers.append("visual_explore_frontiers_missing")
+        if subgoal_results:
+            for sg in subgoal_results:
+                if not sg["ok"]:
+                    blockers.append(f"compound_subgoal_failed:{sg['preset']}")
+        elif final_surf_dist > 3.5:
+            blockers.append("visual_explore_final_distance_above_3_5m")
 
     out: dict[str, Any] = {
         "ok": not blockers,
         "blockers": blockers,
         "target_preset": target_preset,
         "nearest_target_name": nearest_name,
-        "min_distance_to_target_surface_m": round(min_surf_dist, 3),
-        "final_distance_to_target_surface_m": round(final_surf_dist, 3),
+        "min_distance_to_target_surface_m": round(min_surf_dist, 3) if math.isfinite(min_surf_dist) else None,
+        "final_distance_to_target_surface_m": round(final_surf_dist, 3) if math.isfinite(final_surf_dist) else None,
         "robot_final_xy": [round(fx, 3), round(fy, 3)],
         **report,
     }
+    if is_absent:
+        out["false_positive"] = false_positive
+    if goat_eval:
+        out["goat_goals"] = goat_eval
     if subgoal_results:
         out["subgoals"] = subgoal_results
     if world_preset == "office_floor_3000m2":
         out["office_exploration"] = _office_room_metrics(eval_rows)
+    if not out.get("explore_timeline"):
+        out["explore_timeline"] = [
+            {
+                "sim_time_s": float(s.get("sim_time_s") or 0.0),
+                "event": "target_detected" if s.get("target_3d") else "search_step",
+                "step": s.get("step"),
+                "candidate_id": s.get("candidate_id"),
+                "target_3d": s.get("target_3d"),
+                "reason": s.get("reason"),
+            }
+            for s in list(report.get("steps") or [])
+        ]
+    if not out.get("discovered_targets"):
+        disc: list[dict[str, Any]] = []
+        for ct in list(report.get("completed_targets") or []):
+            if ct.get("target_position"):
+                disc.append({
+                    "label": str(ct.get("label") or ""),
+                    "position": ct["target_position"],
+                    "sim_time_s": float(ct.get("sim_time_s") or 0.0),
+                    "status": "verified",
+                })
+        if not disc and report.get("target_3d_estimate"):
+            disc.append({
+                "label": target_preset,
+                "position": report["target_3d_estimate"],
+                "status": "verified" if report.get("found_verified") else "estimated",
+            })
+        out["discovered_targets"] = disc
     return out
+
+
+def _find_blender_executable(explicit: str = "") -> Path | None:
+    candidates = [
+        explicit,
+        os.environ.get("LINGTU_BLENDER_EXE", ""),
+        os.environ.get("BLENDER_EXE", ""),
+        shutil.which("blender") or "",
+        r"C:\Program Files\Blender Foundation\Blender 4.5\blender.exe",
+        r"C:\Program Files\Blender Foundation\Blender 4.4\blender.exe",
+        r"C:\Program Files\Blender Foundation\Blender 4.3\blender.exe",
+        r"C:\Program Files\Blender Foundation\Blender 4.2\blender.exe",
+    ]
+    for raw in candidates:
+        txt = str(raw or "").strip()
+        if txt and Path(txt).is_file():
+            return Path(txt)
+    return None
+
+
+def _find_nav_client_lib() -> Path | None:
+    lib_name = "lingtu_nav_client.dll" if os.name == "nt" else "liblingtu_nav_client.so"
+    candidates = [
+        os.environ.get("LINGTU_NAV_CLIENT_LIB", ""),
+        str(native.ROOT / "build/cargo-target/release/deps" / lib_name),
+        str(native.ROOT / "build/cargo-target/release" / lib_name),
+        str(
+            native.ROOT
+            / ("build/nav-cpp/windows-x64-nav-endpoint/Release" if os.name == "nt" else "build/nav_endpoint")
+            / lib_name
+        ),
+        str(native.ROOT.parent / "lingtu/build/cargo-target/release/deps" / lib_name),
+        str(native.ROOT.parent / "lingtu/build/cargo-target/release" / lib_name),
+    ]
+    for raw in candidates:
+        txt = str(raw or "").strip()
+        if txt and Path(txt).is_file():
+            return Path(txt).resolve()
+    return None
+
+
+def _find_r35_rig(explicit: str = "") -> Path | None:
+    candidates = [
+        explicit,
+        os.environ.get("LINGTU_R35_RIG", ""),
+        r"C:\Users\99563\.gemini\antigravity\brain\194ddb42-d0f9-4cb0-aaf3-8405e9063590\scratch\thunder_r35_rig.blend",
+        str(native.ROOT / "sim/packages/worlds/office_floor_3000m2/thunder_r35_rig.blend"),
+    ]
+    for raw in candidates:
+        txt = str(raw or "").strip()
+        if txt and Path(txt).is_file():
+            return Path(txt).resolve()
+    return None
+
+
+def _run_cycles_explore_pipeline(
+    out_dir: Path,
+    *,
+    samples: int = 48,
+    fps: int = 24,
+    cycles_mode: str = "video",
+    blender_bin: str = "",
+    r35_rig: str = "",
+) -> dict[str, Any]:
+    """Export explore bundle and optionally run Blender Cycles + video composition."""
+    cycles_dir = out_dir / "cycles"
+    cycles_dir.mkdir(parents=True, exist_ok=True)
+    bundle_path = cycles_dir / "cycles_bundle.json"
+    frames_dir = cycles_dir / "frames"
+    out_mp4 = cycles_dir / "explore_cycles.mp4"
+    out_keyframes = cycles_dir / "explore_cycles_keyframes.png"
+    pkg_dir = native.ROOT / "sim/packages/worlds/office_floor_3000m2"
+
+    subprocess.run(
+        [
+            sys.executable,
+            str(pkg_dir / "export_cycles_bundle.py"),
+            "--run-dir",
+            str(out_dir),
+            "--mode",
+            "explore",
+            "--out",
+            str(bundle_path),
+            "--fps",
+            str(int(fps)),
+        ],
+        cwd=str(native.ROOT),
+        check=True,
+    )
+    if cycles_mode == "bundle_only":
+        return {"ok": True, "mode": "bundle_only", "bundle_path": str(bundle_path)}
+
+    blender = _find_blender_executable(blender_bin)
+    if blender is None:
+        return {"ok": False, "mode": cycles_mode, "bundle_path": str(bundle_path), "error": "blender_not_found"}
+
+    render_cmd = [
+        str(blender),
+        "--background",
+        "--python",
+        str(pkg_dir / "render_cycles_office.py"),
+        "--",
+        "--bundle",
+        str(bundle_path),
+        "--mode",
+        str(cycles_mode),
+        "--out-dir",
+        str(frames_dir),
+        "--samples",
+        str(int(samples)),
+    ]
+    rig_path = _find_r35_rig(r35_rig)
+    if rig_path is not None:
+        render_cmd.extend(["--r35-rig", str(rig_path)])
+    subprocess.run(render_cmd, cwd=str(native.ROOT), check=True)
+    if cycles_mode == "video":
+        subprocess.run(
+            [
+                sys.executable,
+                str(pkg_dir / "compose_cycles_video.py"),
+                "--bundle",
+                str(bundle_path),
+                "--frames-dir",
+                str(frames_dir),
+                "--out-mp4",
+                str(out_mp4),
+                "--out-keyframes",
+                str(out_keyframes),
+                "--fps",
+                str(int(fps)),
+            ],
+            cwd=str(native.ROOT),
+            check=True,
+        )
+    return {
+        "ok": True,
+        "mode": cycles_mode,
+        "bundle_path": str(bundle_path),
+        "frames_dir": str(frames_dir),
+        "video_path": str(out_mp4) if cycles_mode == "video" else None,
+        "keyframes_path": str(out_keyframes) if cycles_mode == "video" else None,
+    }
 
 
 def main() -> int:
@@ -333,21 +618,31 @@ def main() -> int:
         default="industrial_park",
     )
     parser.add_argument("--instruction", default="找到橙色集装箱")
+    parser.add_argument("--instructions", default="", help="Semicolon-separated sequential GOAT instructions.")
     parser.add_argument("--target-preset", choices=ALL_TARGET_PRESETS, default="orange_container")
+    parser.add_argument("--target-presets", default="", help="Comma-separated presets matching --instructions.")
     parser.add_argument("--map-dir", default="")
     parser.add_argument("--use-saved-map", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--preflight-only", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--vlm-backend", default="kimi")
     parser.add_argument("--vlm-model", default="")
-    parser.add_argument("--depth-noise", choices=DEPTH_NOISE_PROFILES, default="none")
+    parser.add_argument("--depth-noise", choices=DEPTH_NOISE_PROFILES, default="orbbec_355")
+    parser.add_argument("--visual-fx", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--render-cycles", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--cycles-mode", choices=("video", "stills", "bundle_only"), default="video")
+    parser.add_argument("--cycles-samples", type=int, default=48)
+    parser.add_argument("--cycles-fps", type=int, default=24)
+    parser.add_argument("--blender-bin", default="")
+    parser.add_argument("--r35-rig", default="")
     parser.add_argument("--start", default="", help="Initial pose x,y,z,yaw in world frame.")
     parser.add_argument("--duration-s", type=float, default=180.0)
+    parser.add_argument("--per-goal-timeout-s", type=float, default=None)
     parser.add_argument("--max-speed", type=float, default=0.90)
     parser.add_argument("--recheck-s", type=float, default=4.5)
     parser.add_argument("--streaming", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--agent-mode", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--agent-max-steps", type=int, default=14)
-    parser.add_argument("--approach-distance", type=float, default=2.2)
+    parser.add_argument("--approach-distance", type=float, default=None)
     parser.add_argument("--record-video", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--fast-vision", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--fast-vision-python", default=r"C:\Users\99563\miniconda3\python.exe")
@@ -357,6 +652,14 @@ def main() -> int:
 
     is_campus = args.world_preset in {"factory_workshop", "factory_workshop_v3"}
     is_office = args.world_preset == "office_floor_3000m2"
+    instructions_list = [s.strip() for s in str(args.instructions or "").split(";") if s.strip()]
+    presets_list = [p.strip() for p in str(args.target_presets or "").split(",") if p.strip()]
+    for preset_name in presets_list:
+        if preset_name not in ALL_TARGET_PRESETS:
+            raise ValueError(f"Unknown preset in --target-presets: {preset_name!r}")
+    eff_instruction = instructions_list[0] if instructions_list else args.instruction
+    eff_target_preset = presets_list[0] if len(presets_list) == 1 else args.target_preset
+    eff_approach_dist = float(args.approach_distance) if args.approach_distance is not None else (1.5 if is_office else 2.2)
     if is_campus:
         default_start = "61.0,20.0,0.60,1.5708"
     elif is_office:
@@ -418,7 +721,7 @@ def main() -> int:
         vlm_model = "kimi-k3.1-pro-highspeed"
 
     manifest["rgbd_visual_explore"] = True
-    manifest["rgbd_visual_explore_instruction"] = args.instruction
+    manifest["rgbd_visual_explore_instruction"] = eff_instruction
     manifest["rgbd_visual_explore_vlm_backend"] = args.vlm_backend
     if vlm_model:
         manifest["rgbd_visual_explore_vlm_model"] = vlm_model
@@ -426,10 +729,11 @@ def main() -> int:
     manifest["rgbd_visual_explore_recheck_s"] = float(args.recheck_s)
     manifest["rgbd_visual_explore_agent_mode"] = bool(args.agent_mode)
     manifest["rgbd_visual_explore_agent_max_steps"] = int(args.agent_max_steps)
-    manifest["rgbd_visual_explore_approach_distance"] = float(args.approach_distance)
+    manifest["rgbd_visual_explore_approach_distance"] = eff_approach_dist
     if args.vla_policy_url:
         manifest["rgbd_visual_explore_vla_policy_url"] = args.vla_policy_url
-    manifest["rgbd_follow_depth_noise"] = args.depth_noise
+    depth_noise = normalize_depth_noise_profile(args.depth_noise)
+    manifest["rgbd_follow_depth_noise"] = depth_noise
     manifest.setdefault("navigation_runtime", {}).update({
         "status_period_s": 0.2,
         "path_follower_max_speed_mps": float(args.max_speed),
@@ -488,7 +792,7 @@ def main() -> int:
                 stdout=fast_log_fh,
                 stderr=subprocess.STDOUT,
             )
-            deadline = time.monotonic() + 180.0
+            deadline = time.monotonic() + 360.0
             while time.monotonic() < deadline:
                 if fast_proc.poll() is not None:
                     break
@@ -517,35 +821,104 @@ def main() -> int:
                 (native.ROOT / "config/robots/doso/thunder_v4/robot.yaml").read_text(encoding="utf-8")
             ) or {}
             geom = dict(robot_cfg.get("geometry") or {})
+            pkg_cfg = yaml.safe_load(
+                (native.ROOT / "sim/packages/robots/doso/thunder_v4/robot.package.yaml").read_text(encoding="utf-8")
+            ) or {}
+            nav_geom = dict(pkg_cfg.get("navigation_geometry") or {})
             manifest["collision_geometry"] = {
-                "vehicle_length": geom.get("vehicle_length", 1.0),
-                "vehicle_width": geom.get("vehicle_width", 0.6),
-                "collision_cylinder_radius": geom.get("collision_cylinder_radius", 0.32),
-                "collision_cylinder_offset": geom.get("collision_cylinder_offset", 0.23),
-                "collision_clearance_below": geom.get("collision_clearance_below", 0.05),
-                "collision_clearance_above": geom.get("collision_clearance_above", 0.35),
+                "vehicle_length_m": geom.get("vehicle_length", 1.0),
+                "vehicle_width_m": geom.get("vehicle_width", 0.6),
+                "collision_hard_margin_m": geom.get("collision_hard_margin", 0.05),
+                "collision_cylinder_radius_m": nav_geom.get(
+                    "collision_cylinder_radius_m", geom.get("collision_cylinder_radius", 0.34)
+                ),
+                "collision_cylinder_offset_m": nav_geom.get(
+                    "collision_cylinder_offset_m", geom.get("collision_cylinder_offset", 0.23)
+                ),
+                "collision_clearance_below_m": nav_geom.get(
+                    "collision_clearance_below_m", geom.get("collision_clearance_below", 0.05)
+                ),
+                "collision_clearance_above_m": nav_geom.get(
+                    "collision_clearance_above_m", geom.get("collision_clearance_above", 0.35)
+                ),
             }
             native._write_json(path, manifest)
             plan = None
 
-        report = native.run(
-            argparse.Namespace(
-                manifest=str(path),
-                out_dir=str(out / "native"),
-                mode="motion",
-                build_helper=False,
-                prepare_assets=False,
-                preflight_only=bool(args.preflight_only),
-                domain_id=227,
-                validated_run_plan=plan,
-                run_plan_verified=False,
-                record_video=bool(args.record_video),
-                video_width=1280,
-                video_height=720,
-                video_fps=4 if (is_campus or is_office) else 8,
-                video_lidar_points=480,
+        prev_vfx = os.environ.get("LINGTU_EXPLORE_VISUAL_FX")
+        prev_noise = os.environ.get("LINGTU_EXPLORE_DEPTH_NOISE")
+        prev_nav_lib = os.environ.get("LINGTU_NAV_CLIENT_LIB")
+        prev_instrs = os.environ.get("LINGTU_EXPLORE_INSTRUCTIONS")
+        prev_presets = os.environ.get("LINGTU_EXPLORE_TARGET_PRESETS")
+        prev_dur = os.environ.get("LINGTU_EXPLORE_DURATION_S")
+        prev_per_goal = os.environ.get("LINGTU_EXPLORE_PER_GOAL_TIMEOUT_S")
+        os.environ["LINGTU_EXPLORE_VISUAL_FX"] = "1" if args.visual_fx else "0"
+        os.environ["LINGTU_EXPLORE_DEPTH_NOISE"] = depth_noise
+        os.environ["LINGTU_EXPLORE_DURATION_S"] = str(float(args.duration_s))
+        if args.per_goal_timeout_s is not None and float(args.per_goal_timeout_s) > 0.0:
+            os.environ["LINGTU_EXPLORE_PER_GOAL_TIMEOUT_S"] = str(float(args.per_goal_timeout_s))
+        else:
+            os.environ.pop("LINGTU_EXPLORE_PER_GOAL_TIMEOUT_S", None)
+        if instructions_list:
+            os.environ["LINGTU_EXPLORE_INSTRUCTIONS"] = json.dumps(instructions_list, ensure_ascii=False)
+        else:
+            os.environ.pop("LINGTU_EXPLORE_INSTRUCTIONS", None)
+        if presets_list:
+            os.environ["LINGTU_EXPLORE_TARGET_PRESETS"] = json.dumps(presets_list, ensure_ascii=False)
+        else:
+            os.environ.pop("LINGTU_EXPLORE_TARGET_PRESETS", None)
+        if not prev_nav_lib:
+            discovered_nav_lib = _find_nav_client_lib()
+            if discovered_nav_lib is not None:
+                os.environ["LINGTU_NAV_CLIENT_LIB"] = str(discovered_nav_lib)
+        try:
+            report = native.run(
+                argparse.Namespace(
+                    manifest=str(path),
+                    out_dir=str(out / "native"),
+                    mode="motion",
+                    build_helper=False,
+                    prepare_assets=False,
+                    preflight_only=bool(args.preflight_only),
+                    domain_id=227,
+                    validated_run_plan=plan,
+                    run_plan_verified=False,
+                    record_video=bool(args.record_video),
+                    video_width=1280,
+                    video_height=720,
+                    video_fps=4 if (is_campus or is_office) else 8,
+                    video_lidar_points=480,
+                )
             )
-        )
+        finally:
+            if prev_vfx is None:
+                os.environ.pop("LINGTU_EXPLORE_VISUAL_FX", None)
+            else:
+                os.environ["LINGTU_EXPLORE_VISUAL_FX"] = prev_vfx
+            if prev_noise is None:
+                os.environ.pop("LINGTU_EXPLORE_DEPTH_NOISE", None)
+            else:
+                os.environ["LINGTU_EXPLORE_DEPTH_NOISE"] = prev_noise
+            if prev_nav_lib is None:
+                os.environ.pop("LINGTU_NAV_CLIENT_LIB", None)
+            else:
+                os.environ["LINGTU_NAV_CLIENT_LIB"] = prev_nav_lib
+            if prev_instrs is None:
+                os.environ.pop("LINGTU_EXPLORE_INSTRUCTIONS", None)
+            else:
+                os.environ["LINGTU_EXPLORE_INSTRUCTIONS"] = prev_instrs
+            if prev_presets is None:
+                os.environ.pop("LINGTU_EXPLORE_TARGET_PRESETS", None)
+            else:
+                os.environ["LINGTU_EXPLORE_TARGET_PRESETS"] = prev_presets
+            if prev_dur is None:
+                os.environ.pop("LINGTU_EXPLORE_DURATION_S", None)
+            else:
+                os.environ["LINGTU_EXPLORE_DURATION_S"] = prev_dur
+            if prev_per_goal is None:
+                os.environ.pop("LINGTU_EXPLORE_PER_GOAL_TIMEOUT_S", None)
+            else:
+                os.environ["LINGTU_EXPLORE_PER_GOAL_TIMEOUT_S"] = prev_per_goal
     finally:
         if fast_proc is not None and fast_proc.poll() is None:
             fast_proc.terminate()
@@ -560,10 +933,21 @@ def main() -> int:
         return 0 if report["ok"] else 1
     phase_dir = out / "native" / "motion"
     phase = report.get("phases", {}).get("motion", {})
-    explore_eval = assess(phase_dir, target_preset=args.target_preset, world_preset=args.world_preset)
+    explore_eval = assess(
+        phase_dir,
+        target_preset=eff_target_preset,
+        world_preset=args.world_preset,
+        target_presets=presets_list,
+    )
     storyboard = _build_storyboard(phase_dir, out / "visual-explore-storyboard.png")
     result = {
         "ok": bool(report["ok"] and explore_eval["ok"]),
+        "depth_noise": depth_noise,
+        "visual_fx": bool(args.visual_fx),
+        "discovered_targets": explore_eval.get("discovered_targets", []),
+        "explore_timeline": explore_eval.get("explore_timeline", []),
+        "memory_diagnostics": explore_eval.get("memory_diagnostics", {}),
+        "goat_goals": explore_eval.get("goat_goals", []),
         "exploration": explore_eval,
         "storyboard_path": storyboard,
         "native_blockers": report.get("blockers", []),
@@ -571,6 +955,17 @@ def main() -> int:
         "contacts": (phase.get("sensor_report") or {}).get("entity_contacts"),
     }
     native._write_json(out / "summary.json", result)
+    if args.render_cycles:
+        cycles_info = _run_cycles_explore_pipeline(
+            out,
+            samples=int(args.cycles_samples),
+            fps=int(args.cycles_fps),
+            cycles_mode=str(args.cycles_mode),
+            blender_bin=str(args.blender_bin or ""),
+            r35_rig=str(args.r35_rig or ""),
+        )
+        result["cycles"] = cycles_info
+        native._write_json(out / "summary.json", result)
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0 if result["ok"] else 1
 

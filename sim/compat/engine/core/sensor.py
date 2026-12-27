@@ -27,6 +27,15 @@ class CameraConfig:
     fps: float = 30.0  # desired frame rate Hz
 
     @property
+    def fovx(self) -> float:
+        """Compute horizontal field of view in degrees from fovy and aspect ratio."""
+        import math
+
+        return 2.0 * math.degrees(
+            math.atan(math.tan(math.radians(self.fovy) / 2.0) * self.width / self.height)
+        )
+
+    @property
     def intrinsics(self) -> Tuple[float, float, float, float]:
         """Compute camera intrinsics (fx, fy, cx, cy).
 
@@ -37,11 +46,35 @@ class CameraConfig:
 
         fy = self.height / (2.0 * math.tan(math.radians(self.fovy) / 2.0))
         # MuJoCo camera aspect ratio is determined by width/height; fovx matches automatically
-        fovx = 2.0 * math.degrees(math.atan(math.tan(math.radians(self.fovy) / 2.0) * self.width / self.height))
-        fx = self.width / (2.0 * math.tan(math.radians(fovx) / 2.0))
+        fx = self.width / (2.0 * math.tan(math.radians(self.fovx) / 2.0))
         cx = self.width / 2.0
         cy = self.height / 2.0
         return (fx, fy, cx, cy)
+
+    @classmethod
+    def orbbec_355(
+        cls,
+        *,
+        name: str = "front_camera",
+        width: int = 640,
+        height: int = 480,
+        fovy: float = 65.0,
+        render_depth: bool = True,
+        depth_near: float = 0.1,
+        depth_far: float = 10.0,
+        fps: float = 30.0,
+    ) -> "CameraConfig":
+        """Return Orbbec Gemini 335/355 preset (90x65 deg depth FOV, 80.7x65 @ 4:3, 0.25-10 m)."""
+        return cls(
+            name=name,
+            width=width,
+            height=height,
+            fovy=fovy,
+            render_depth=render_depth,
+            depth_near=depth_near,
+            depth_far=depth_far,
+            fps=fps,
+        )
 
 
 @dataclass

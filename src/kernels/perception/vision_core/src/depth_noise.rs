@@ -1,4 +1,4 @@
-//! Single-pass stereo-IR RGB-D depth degradation kernel (`d435i` and `harsh` profiles).
+//! Single-pass stereo-IR RGB-D depth degradation kernel (`orbbec_355`, `d435i`, `harsh`).
 
 #[cfg(feature = "extension-module")]
 use pyo3::buffer::{ElementType, PyUntypedBuffer, ReadOnlyCell};
@@ -10,7 +10,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 #[cfg(feature = "extension-module")]
-use crate::py_array::{make_f32_array2, read_f32_vec, read_u8_vec};
+use crate::py_array::{make_f32_array2, mask_u8_buffer, read_f32_vec, read_u8_vec};
 
 #[derive(Clone, Copy)]
 struct NoiseParams {
@@ -25,13 +25,77 @@ struct NoiseParams {
     patch_drop_prob: f32,
     quad_a: f32,
     lin_b: f32,
+    disparity_fb: f32,
+    disparity_step_px: f32,
+    disparity_jitter_px: f32,
     outlier_prob: f32,
+    far_outlier_prob: f32,
+    far_drop_prob: f32,
+    min_range: f32,
+    optimal_range: f32,
     max_range: f32,
+    glass_drop_prob: f32,
+    glass_pass_prob: f32,
+}
+
+/// Normalize canonical profile names and hardware aliases (e.g. `gemini_335` -> `orbbec_355`).
+pub fn normalize_profile(profile: &str) -> Result<&'static str, &'static str> {
+    let key: String = profile
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|ch| if ch == '-' || ch == ' ' { '_' } else { ch })
+        .collect();
+    match key.as_str() {
+        "none" => Ok("none"),
+        "orbbec_355"
+        | "orbbec355"
+        | "orbbec"
+        | "orbbec_335"
+        | "orbbec335"
+        | "orbbec_gemini_335"
+        | "orbbec_gemini_355"
+        | "gemini_335"
+        | "gemini335"
+        | "gemini_355"
+        | "gemini355"
+        | "335"
+        | "355"
+        | "奥比中光355"
+        | "奥比中光_355" => Ok("orbbec_355"),
+        "d435i" => Ok("d435i"),
+        "harsh" => Ok("harsh"),
+        _ => Err("Unsupported depth noise profile"),
+    }
 }
 
 fn profile_params(profile: &str) -> Result<Option<NoiseParams>, &'static str> {
-    match profile {
+    match normalize_profile(profile)? {
         "none" => Ok(None),
+        "orbbec_355" => Ok(Some(NoiseParams {
+            shift_x: 0.8,
+            shift_y: -0.4,
+            shift_jitter: 0.4,
+            edge_span_m: 0.25,
+            edge_drop_prob: 0.42,
+            edge_fly_prob: 0.14,
+            dark_luma: 40.0,
+            dark_drop_prob: 0.05,
+            patch_drop_prob: 0.025,
+            quad_a: 0.0028,
+            lin_b: 0.0016,
+            disparity_fb: 28.0,
+            disparity_step_px: 0.0625,
+            disparity_jitter_px: 0.075,
+            outlier_prob: 0.0,
+            far_outlier_prob: 0.004,
+            far_drop_prob: 0.14,
+            min_range: 0.25,
+            optimal_range: 6.0,
+            max_range: 10.0,
+            glass_drop_prob: 0.68,
+            glass_pass_prob: 0.18,
+        })),
         "d435i" => Ok(Some(NoiseParams {
             shift_x: 2.0,
             shift_y: -1.0,
@@ -44,8 +108,17 @@ fn profile_params(profile: &str) -> Result<Option<NoiseParams>, &'static str> {
             patch_drop_prob: 0.07,
             quad_a: 0.0045,
             lin_b: 0.0030,
+            disparity_fb: 0.0,
+            disparity_step_px: 0.0,
+            disparity_jitter_px: 0.0,
             outlier_prob: 0.005,
+            far_outlier_prob: 0.0,
+            far_drop_prob: 0.0,
+            min_range: 0.30,
+            optimal_range: 6.5,
             max_range: 6.5,
+            glass_drop_prob: 0.78,
+            glass_pass_prob: 0.12,
         })),
         "harsh" => Ok(Some(NoiseParams {
             shift_x: 4.0,
@@ -59,8 +132,17 @@ fn profile_params(profile: &str) -> Result<Option<NoiseParams>, &'static str> {
             patch_drop_prob: 0.18,
             quad_a: 0.0090,
             lin_b: 0.0060,
+            disparity_fb: 0.0,
+            disparity_step_px: 0.0,
+            disparity_jitter_px: 0.0,
             outlier_prob: 0.020,
+            far_outlier_prob: 0.0,
+            far_drop_prob: 0.0,
+            min_range: 0.30,
+            optimal_range: 5.5,
             max_range: 5.5,
+            glass_drop_prob: 0.84,
+            glass_pass_prob: 0.08,
         })),
         _ => Err("Unsupported depth noise profile"),
     }
@@ -425,6 +507,18 @@ fn prepare_shifted_row(
     }
 }
 
+struct ExtraFields<'a> {
+    glass_mask: Option<&'a [u8]>,
+    sp_noise: &'a [f32],
+    sp_h: usize,
+    sp_w: usize,
+    sp_xtab: Option<&'a BilinearXTable>,
+    g_noise: &'a [f32],
+    g_h: usize,
+    g_w: usize,
+    g_xtab: Option<&'a BilinearXTable>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn degrade_row_band(
     depth: &[f32],
@@ -441,11 +535,16 @@ fn degrade_row_band(
     low_w: usize,
     xtab: &BilinearXTable,
     patch_thresh: f32,
+    extra: &ExtraFields<'_>,
     r_start: usize,
     r_end: usize,
     out_band: &mut [f32],
     band_seed: u64,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
+    let has_disp = cfg.disparity_fb > 0.0 && extra.sp_xtab.is_some();
+    let has_far = cfg.max_range > cfg.optimal_range;
+    let has_glass = extra.glass_mask.is_some() && extra.g_xtab.is_some();
+
     // 5-row L1-resident ring buffers (~38 KB at width=640) fit cleanly per core.
     let mut ring_val = vec![0.0_f32; 5 * w];
     let mut ring_hmax = vec![0_i32; 5 * w];
@@ -457,6 +556,11 @@ fn degrade_row_band(
     let mut row_y = vec![0.0_f32; low_w];
     let mut row_patch = vec![0.0_f32; w];
     let mut row_dark = vec![0_u8; w];
+    let mut sp_y = vec![0.0_f32; if has_disp { extra.sp_w } else { 0 }];
+    let mut row_sp = vec![0.0_f32; if has_disp { w } else { 0 }];
+    let mut gb_y = vec![0.0_f32; if has_glass { extra.g_w } else { 0 }];
+    let mut row_gb = vec![0.0_f32; if has_glass { w } else { 0 }];
+    let mut row_glass = vec![0_u8; if has_glass { w } else { 0 }];
     let mut uniform = vec![0_u32; w];
     let mut gaussian = vec![0_u32; w];
 
@@ -481,6 +585,7 @@ fn degrade_row_band(
 
     const INV_U16: f32 = 1.0_f32 / 65_536.0_f32;
     let out_span = (cfg.max_range - 0.35) * INV_U16;
+    let inv_far_span = 1.0_f32 / (cfg.max_range - cfg.optimal_range).max(1e-3_f32);
     let dark_thr_u16 = (cfg.dark_drop_prob * 65_536.0) as u32;
     let edge_drop_u16 = (cfg.edge_drop_prob * 65_536.0) as u32;
     let edge_fly_u16 = ((cfg.edge_drop_prob + cfg.edge_fly_prob) * 65_536.0) as u32;
@@ -491,6 +596,7 @@ fn degrade_row_band(
     let mut weyl = band_rng.weyl;
     let mut edge_count = 0usize;
     let mut valid_count = 0usize;
+    let mut glass_count = 0usize;
 
     for r in r_start..r_end {
         if r + 2 < h {
@@ -560,6 +666,65 @@ fn degrade_row_band(
             &mut row_y,
             &mut row_patch,
         );
+        if has_disp {
+            if let Some(sp_xtab) = extra.sp_xtab {
+                fill_bilinear_row(
+                    extra.sp_noise,
+                    extra.sp_h,
+                    extra.sp_w,
+                    sp_xtab,
+                    r,
+                    h,
+                    &mut sp_y,
+                    &mut row_sp,
+                );
+            }
+        }
+        if has_glass {
+            if let Some(g_xtab) = extra.g_xtab {
+                fill_bilinear_row(
+                    extra.g_noise,
+                    extra.g_h,
+                    extra.g_w,
+                    g_xtab,
+                    r,
+                    h,
+                    &mut gb_y,
+                    &mut row_gb,
+                );
+            }
+            row_glass.fill(0);
+            if let Some(gm) = extra.glass_mask {
+                let sr = row_src[r];
+                if sr >= 0 && (sr as usize) < h {
+                    let src_row = &gm[(sr as usize) * w..((sr as usize) + 1) * w];
+                    if let Some(sx) = uniform_shift_x {
+                        if sx >= 0 {
+                            let s = sx as usize;
+                            if s < w {
+                                for c in 0..(w - s) {
+                                    row_glass[c] = (src_row[c + s] != 0) as u8;
+                                }
+                            }
+                        } else {
+                            let d = (-sx) as usize;
+                            if d < w {
+                                for c in d..w {
+                                    row_glass[c] = (src_row[c - d] != 0) as u8;
+                                }
+                            }
+                        }
+                    } else {
+                        for c in 0..w {
+                            let sc = col_src[c];
+                            if sc >= 0 && (sc as usize) < w {
+                                row_glass[c] = (src_row[sc as usize] != 0) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let row_off = r * w;
         if let Some((rgb, ch)) = rgb_u8 {
@@ -601,6 +766,11 @@ fn degrade_row_band(
         for c in 0..w {
             let base_v = cur_val[c];
             let valid = base_v > 0.0;
+            let range_ok = if has_disp || has_far {
+                (base_v >= cfg.min_range) & (base_v <= cfg.max_range)
+            } else {
+                true
+            };
             let lmax_b = row_max[c];
             let lmin_b = row_min[c];
             let lmax = f32::from_bits(lmax_b as u32);
@@ -620,20 +790,103 @@ fn degrade_row_band(
             let u_fly = ((rw & 0xFFFF) as f32) * INV_U16;
             let gauss = irwin_hall4_u32(rg);
             let mut val = f32_select(edge_fly, lmin + u_fly * (lmax - lmin), base_v);
-            let z_safe = fclamp_bits(val, 0.3, 12.0);
-            let sigma = cfg.quad_a * (z_safe * z_safe) + cfg.lin_b * z_safe;
+            if has_disp {
+                let z_sp = fclamp_bits(val, cfg.min_range, cfg.max_range.max(12.0));
+                let raw_disp =
+                    cfg.disparity_fb / z_sp + (row_sp[c] * 1.45_f32) * cfg.disparity_jitter_px;
+                let disp = if cfg.disparity_step_px > 0.0 {
+                    (raw_disp / cfg.disparity_step_px).round_ties_even() * cfg.disparity_step_px
+                } else {
+                    raw_disp
+                }
+                .max(0.25);
+                val = f32_select(valid & range_ok, cfg.disparity_fb / disp, val);
+            }
+
+            let z_safe = fclamp_bits(val, cfg.min_range, cfg.max_range.max(12.0));
+            let far_t = if has_far {
+                ((z_safe - cfg.optimal_range) * inv_far_span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let sigma = cfg.quad_a * (z_safe * z_safe)
+                + cfg.lin_b * z_safe
+                + if has_far { far_t * 0.025 * z_safe } else { 0.0 };
             val += gauss * sigma;
 
-            let is_out = (rw >> 16) < out_thr_u16;
+            let eff_out_u16 = if has_far {
+                out_thr_u16.saturating_add((far_t * cfg.far_outlier_prob * 65_536.0) as u32)
+            } else {
+                out_thr_u16
+            };
+            let is_out = (rw >> 16) < eff_out_u16;
             let out_val = 0.35 + ((rw.rotate_right(7)) & 0xFFFF) as f32 * out_span;
             val = f32_select(is_out, out_val, val);
 
-            let keep = valid
+            let far_hole = has_far
+                && (far_t > 0.0)
+                && ((rw.rotate_right(11) & 0xFFFF)
+                    < ((far_t * cfg.far_drop_prob * 65_536.0) as u32));
+
+            let mut keep = valid
+                & range_ok
                 & !patch_hole
                 & !dark_hole
                 & !edge_drop
-                & (val >= 0.30)
+                & !far_hole
+                & (val >= cfg.min_range)
                 & (val <= cfg.max_range);
+
+            if has_glass && row_glass[c] != 0 {
+                glass_count += 1;
+                if valid & range_ok {
+                    let blob_s = ((row_gb[c] - 0.5_f32) * 1.75_f32 + 0.5_f32).clamp(0.0_f32, 1.0);
+                    let u_g = ((rw.rotate_right(3) & 0xFFFF) as f32) * INV_U16;
+                    let g_draw = 0.65_f32 * blob_s + 0.35_f32 * u_g;
+                    if g_draw <= cfg.glass_drop_prob {
+                        keep = false;
+                    } else if g_draw <= (cfg.glass_drop_prob + cfg.glass_pass_prob).min(1.0_f32) {
+                        let mut deeper = 0.0_f32;
+                        for off in [-12_isize, -6, 6, 12] {
+                            let nc_i = (c as isize) + off;
+                            if nc_i >= 0 && (nc_i as usize) < w {
+                                let nc = nc_i as usize;
+                                let nv = cur_val[nc];
+                                if row_glass[nc] == 0
+                                    && nv > base_v + 0.35_f32
+                                    && nv <= cfg.max_range
+                                {
+                                    deeper = deeper.max(nv);
+                                }
+                            }
+                        }
+                        let u_s = ((rw.rotate_right(19) & 0xFFFF) as f32) * INV_U16;
+                        let synth_lo = (base_v + 0.45_f32).min(cfg.max_range - 0.1_f32);
+                        let synth =
+                            (base_v * (1.45_f32 + 1.30_f32 * u_s)).clamp(synth_lo, cfg.max_range);
+                        let pass_z = if deeper > 0.0_f32 { deeper } else { synth } + gauss * 0.12;
+                        val = pass_z.clamp(cfg.min_range, cfg.max_range);
+                        keep = true;
+                    } else {
+                        let mode = ((rw.rotate_right(23) & 0xFFFF) as f32) * INV_U16;
+                        let u_m = ((rw.rotate_right(13) & 0xFFFF) as f32) * INV_U16;
+                        let spike_z = if mode < 0.40_f32 {
+                            let near_hi = (base_v * 0.85_f32).max(cfg.min_range + 0.25_f32);
+                            cfg.min_range + u_m * (near_hi - cfg.min_range)
+                        } else if mode < 0.75_f32 {
+                            let far_lo = (base_v + 0.15_f32).min(cfg.max_range - 0.2_f32);
+                            far_lo + u_m * (cfg.max_range - far_lo)
+                        } else {
+                            base_v + gauss * 0.35_f32
+                        };
+                        val = spike_z.clamp(cfg.min_range, cfg.max_range);
+                        keep = true;
+                    }
+                } else {
+                    keep = false;
+                }
+            }
+
             let val_q = quantize_mm(val);
             let keep_q = keep & (val_q > 0.0);
             out_row[c] = f32_mask(keep_q, val_q);
@@ -642,7 +895,7 @@ fn degrade_row_band(
         }
     }
 
-    (valid_count, edge_count)
+    (valid_count, edge_count, glass_count)
 }
 
 /// Core pure-Rust slice kernel free of `UnsafeCell` aliasing so LLVM auto-vectorizes loops.
@@ -655,13 +908,36 @@ pub fn degrade_depth_slices(
     profile: &str,
     seed: u64,
 ) -> Result<(Vec<f32>, f64, f64, f64), &'static str> {
+    let (out, vf, hf, ef, _) =
+        degrade_depth_slices_with_glass(depth, h, w, rgb_u8, dark_mask, None, profile, seed)?;
+    Ok((out, vf, hf, ef))
+}
+
+/// Extended slice kernel supporting `orbbec_355` and material-aware glass IR degradation.
+#[allow(clippy::too_many_arguments)]
+pub fn degrade_depth_slices_with_glass(
+    depth: &[f32],
+    h: usize,
+    w: usize,
+    rgb_u8: Option<(&[u8], usize)>,
+    dark_mask: Option<&[u8]>,
+    glass_mask: Option<&[u8]>,
+    profile: &str,
+    seed: u64,
+) -> Result<(Vec<f32>, f64, f64, f64, Option<f64>), &'static str> {
     let total = h * w;
     if depth.len() < total {
         return Err("depth buffer smaller than h * w");
     }
+    if let Some(gm) = glass_mask {
+        if gm.len() < total {
+            return Err("glass_mask buffer smaller than h * w");
+        }
+    }
     let Some(cfg) = profile_params(profile)? else {
         if total == 0 {
-            return Ok((Vec::new(), 0.0, 0.0, 0.0));
+            let gf = glass_mask.map(|_| 0.0);
+            return Ok((Vec::new(), 0.0, 0.0, 0.0, gf));
         }
         let mut valid_cnt = 0usize;
         let out: Vec<f32> = depth[..total].to_vec();
@@ -669,11 +945,16 @@ pub fn degrade_depth_slices(
             valid_cnt += (v > 0.0) as usize;
         }
         let vf = (valid_cnt as f64) / (total as f64);
-        return Ok((out, vf, 1.0 - vf, 0.0));
+        let gf = glass_mask.map(|gm| {
+            let cnt = gm[..total].iter().filter(|&&v| v != 0).count();
+            (cnt as f64) / (total as f64)
+        });
+        return Ok((out, vf, 1.0 - vf, 0.0, gf));
     };
 
     if total == 0 {
-        return Ok((Vec::new(), 0.0, 0.0, 0.0));
+        let gf = glass_mask.map(|_| 0.0);
+        return Ok((Vec::new(), 0.0, 0.0, 0.0, gf));
     }
 
     let mut rng = FastRng::new(seed);
@@ -701,6 +982,42 @@ pub fn degrade_depth_slices(
     let xtab = build_bilinear_x(low_w, w);
     let patch_thresh =
         estimate_bilinear_quantile(&low_noise, low_h, low_w, &xtab, h, w, cfg.patch_drop_prob);
+
+    let (sp_h, sp_w, sp_noise, sp_xtab) = if cfg.disparity_fb > 0.0 {
+        let sh = (h / 8).max(8);
+        let sw = (w / 8).max(8);
+        let mut sn = Vec::with_capacity(sh * sw);
+        for i in 0..(sh * sw) {
+            sn.push(irwin_hall4_u32(rng.next_u32_lane(i & 3)));
+        }
+        (sh, sw, sn, Some(build_bilinear_x(sw, w)))
+    } else {
+        (0, 0, Vec::new(), None)
+    };
+
+    let (g_h, g_w, g_noise, g_xtab) = if glass_mask.is_some() {
+        let gh = (h / 10).max(8);
+        let gw = (w / 10).max(8);
+        let mut gn = Vec::with_capacity(gh * gw);
+        for i in 0..(gh * gw) {
+            gn.push(rng.next_u01(i & 3));
+        }
+        (gh, gw, gn, Some(build_bilinear_x(gw, w)))
+    } else {
+        (0, 0, Vec::new(), None)
+    };
+
+    let extra = ExtraFields {
+        glass_mask,
+        sp_noise: &sp_noise,
+        sp_h,
+        sp_w,
+        sp_xtab: sp_xtab.as_ref(),
+        g_noise: &g_noise,
+        g_h,
+        g_w,
+        g_xtab: g_xtab.as_ref(),
+    };
 
     let mut out = vec![0.0_f32; total];
     let n_threads = if total >= 65_536 {
@@ -731,6 +1048,7 @@ pub fn degrade_depth_slices(
             low_w,
             &xtab,
             patch_thresh,
+            &extra,
             start,
             start + chunk.len() / w,
             chunk,
@@ -738,7 +1056,7 @@ pub fn degrade_depth_slices(
         )
     };
 
-    let (valid_count, edge_count) = if n_threads == 1 {
+    let (valid_count, edge_count, glass_count) = if n_threads == 1 {
         run_band(0, &mut out)
     } else {
         // Keep band boundaries and RNG streams fixed while the caller handles band zero.
@@ -748,19 +1066,21 @@ pub fn degrade_depth_slices(
             for (i, chunk) in rest.chunks_mut(rows_per * w).enumerate() {
                 handles.push(scope.spawn(move || run_band(i + 1, chunk)));
             }
-            let (mut vc, mut ec) = run_band(0, first);
+            let (mut vc, mut ec, mut gc) = run_band(0, first);
             for handle in handles {
-                let (v, e) = handle.join().unwrap_or((0, 0));
+                let (v, e, g) = handle.join().unwrap_or((0, 0, 0));
                 vc += v;
                 ec += e;
+                gc += g;
             }
-            (vc, ec)
+            (vc, ec, gc)
         })
     };
 
     let valid_frac = (valid_count as f64) / (total as f64);
     let edge_frac = (edge_count as f64) / (total as f64);
-    Ok((out, valid_frac, 1.0 - valid_frac, edge_frac))
+    let glass_frac = glass_mask.map(|_| (glass_count as f64) / (total as f64));
+    Ok((out, valid_frac, 1.0 - valid_frac, edge_frac, glass_frac))
 }
 
 #[inline]
@@ -853,13 +1173,14 @@ fn build_dark_mask_from_rgb(
 
 #[cfg(feature = "extension-module")]
 #[pyfunction]
-#[pyo3(signature = (depth_m, rgb=None, profile="d435i", seed=0))]
+#[pyo3(signature = (depth_m, rgb=None, profile="d435i", seed=0, glass_mask=None))]
 pub fn apply_depth_degradation(
     py: Python<'_>,
     depth_m: &Bound<'_, PyAny>,
     rgb: Option<&Bound<'_, PyAny>>,
     profile: &str,
     seed: i64,
+    glass_mask: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<(Py<PyAny>, Py<PyDict>)> {
     let shape: Vec<usize> = depth_m.getattr("shape")?.extract()?;
     if shape.len() < 2 {
@@ -892,13 +1213,33 @@ pub fn apply_depth_degradation(
         (Some(cfg), Some(rgb_obj)) => build_dark_mask_from_rgb(py, rgb_obj, h, w, cfg.dark_luma)?,
         _ => None,
     };
+    let glass_vec: Option<Vec<u8>> = match glass_mask {
+        Some(gm_obj) if !gm_obj.is_none() => {
+            let gm_arr = crate::py_array::ensure_array(py, gm_obj)?;
+            let gm_shape: Vec<usize> = gm_arr.getattr("shape")?.extract()?;
+            if gm_shape.len() < 2 || gm_shape[0] != h || gm_shape[1] != w {
+                return Err(PyValueError::new_err(format!(
+                    "glass_mask shape {:?} does not match depth shape ({h}, {w})",
+                    &gm_shape[..gm_shape.len().min(2)]
+                )));
+            }
+            let buf = mask_u8_buffer(&gm_arr)?;
+            let raw = buf.to_vec(py)?;
+            if raw.len() < total {
+                return Err(PyValueError::new_err("glass_mask buffer smaller than h * w"));
+            }
+            Some(raw)
+        }
+        _ => None,
+    };
 
-    let (out, valid_frac, hole_frac, edge_frac) = degrade_depth_slices(
+    let (out, valid_frac, hole_frac, edge_frac, glass_frac) = degrade_depth_slices_with_glass(
         &depth_vec,
         h,
         w,
         None,
         dark_mask.as_deref(),
+        glass_vec.as_deref(),
         profile,
         seed as u64,
     )
@@ -909,6 +1250,9 @@ pub fn apply_depth_degradation(
     stats.set_item("valid_fraction", valid_frac)?;
     stats.set_item("hole_fraction", hole_frac)?;
     stats.set_item("edge_fraction", edge_frac)?;
+    if let Some(gf) = glass_frac {
+        stats.set_item("glass_fraction", gf)?;
+    }
     Ok((out_arr, stats.unbind()))
 }
 
@@ -974,5 +1318,111 @@ mod tests {
             degrade_depth_core(|idx| clean[idx], clean.len(), h, w, Some(luma), "harsh", 7)
                 .unwrap();
         assert!(hf_h > hf1);
+    }
+
+    #[test]
+    fn orbbec_355_calibration_range_and_glass_ir() {
+        assert_eq!(normalize_profile("Gemini-335").unwrap(), "orbbec_355");
+        assert_eq!(normalize_profile("355").unwrap(), "orbbec_355");
+        assert!(normalize_profile("bad_profile").is_err());
+
+        // 2.0 m planar target: RMSE <= 1.5% (30 mm) and high valid rate.
+        let (h, w) = (120, 160);
+        let plane_2m = vec![2.0_f32; h * w];
+        let (out_2m, vf_2m, _, _, gf_none) = degrade_depth_slices_with_glass(
+            &plane_2m,
+            h,
+            w,
+            None,
+            None,
+            None,
+            "orbbec_355",
+            42,
+        )
+        .unwrap();
+        assert!(gf_none.is_none());
+        assert!(vf_2m > 0.90, "expected high valid fraction at 2m, got {vf_2m}");
+        let mut sq_err = 0.0_f64;
+        let mut n_val = 0usize;
+        for &v in &out_2m {
+            if v > 0.0 {
+                let d = (v - 2.0_f32) as f64;
+                sq_err += d * d;
+                n_val += 1;
+            }
+        }
+        let rmse = (sq_err / (n_val.max(1) as f64)).sqrt();
+        assert!(rmse <= 0.03, "expected 2m RMSE <= 0.03m, got {rmse}");
+
+        // Blind zone < 0.25m drops out; 8.5m far-field remains mostly measurable.
+        let near = vec![0.22_f32; h * w];
+        let (out_near, vf_near, ..) = degrade_depth_slices_with_glass(
+            &near,
+            h,
+            w,
+            None,
+            None,
+            None,
+            "orbbec_355",
+            42,
+        )
+        .unwrap();
+        assert_eq!(vf_near, 0.0);
+        assert!(out_near.iter().all(|&v| v == 0.0));
+
+        let far = vec![8.5_f32; h * w];
+        let (_, vf_far, ..) = degrade_depth_slices_with_glass(
+            &far,
+            h,
+            w,
+            None,
+            None,
+            None,
+            "orbbec_355",
+            42,
+        )
+        .unwrap();
+        assert!(vf_far > 0.70, "expected 8.5m pass-rate > 0.70, got {vf_far}");
+
+        // Glass mask injects substantial IR dropout + pass-through/specular scatter.
+        let mut glass = vec![0_u8; h * w];
+        for r in 20..100 {
+            for c in 30..130 {
+                glass[r * w + c] = 1;
+            }
+        }
+        let (out_glass, _, _, _, gf) = degrade_depth_slices_with_glass(
+            &plane_2m,
+            h,
+            w,
+            None,
+            None,
+            Some(&glass),
+            "gemini_355",
+            7,
+        )
+        .unwrap();
+        let gf_val = gf.expect("glass_fraction should be Some");
+        assert!((gf_val - (80.0 * 100.0) / ((h * w) as f64)).abs() < 0.05);
+
+        let mut g_holes = 0usize;
+        let mut g_pass_or_spike = 0usize;
+        let g_total = 80 * 96;
+        for r in 20..100 {
+            for c in 34..130 {
+                let v = out_glass[r * w + c];
+                if v == 0.0 {
+                    g_holes += 1;
+                } else if (v - 2.0_f32).abs() > 0.15 {
+                    g_pass_or_spike += 1;
+                }
+            }
+        }
+        let hole_ratio = (g_holes as f64) / (g_total as f64);
+        assert!(
+            (0.45..=0.85).contains(&hole_ratio),
+            "glass hole ratio out of range: {hole_ratio}"
+        );
+        assert!(g_pass_or_spike > 50, "expected glass pass/spike pixels, got {g_pass_or_spike}");
     }
 }
