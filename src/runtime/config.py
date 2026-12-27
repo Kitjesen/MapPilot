@@ -24,6 +24,8 @@ import yaml
 
 from .msgs.numpy_compat import np, numpy_import_is_safe
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
 
 @dataclass
 class SpeedConfig:
@@ -446,7 +448,7 @@ def load_config(path: str | None = None, *, required: bool = False) -> RobotConf
     if config_path:
         try:
             with open(config_path, encoding="utf-8") as fh:
-                raw = yaml.safe_load(fh) or {}
+                raw = yaml.load(fh, Loader=_YAML_LOADER) or {}
         except (FileNotFoundError, OSError) as exc:
             if required:
                 raise FileNotFoundError(f"RobotConfig not found: {config_path}") from exc

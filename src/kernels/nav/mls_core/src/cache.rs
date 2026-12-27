@@ -20,7 +20,7 @@ use crate::{
 };
 
 const MAGIC: &[u8; 5] = b"LTMLS";
-const FORMAT_VERSION: u32 = 10;
+const FORMAT_VERSION: u32 = 11;
 const ENDIAN_MARKER: u32 = 0x0102_0304;
 const MAX_META_STR_LEN: usize = 4096;
 const MAX_PROFILE_LEN: usize = 256;

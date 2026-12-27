@@ -799,31 +799,52 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
     let mut cand_dxy = vec![f32::INFINITY; n];
     let mut cand_fz = vec![0.0_f32; n];
 
-    let col_structural_flags = |cidx: u32, fz: f32| -> (bool, bool) {
+    // Check whether voxel `k` in sorted column `cidx` is vertically contiguous (<= 2-voxel
+    // gap, tolerating a 1-voxel scanline miss) with floor-level structure (`fz + 0.12..0.35`)
+    // or overhead ceiling/lintel structure (`fz + 1.80..2.00`). Per-voxel contiguity prevents
+    // a normal 1.85-2.10 m doorway transom from protecting a floating post-DUFO ghost speck
+    // 80+ cm below it while keeping real low lintels, table legs, and grounded walls intact.
+    let voxel_attached = |cidx: u32, k: usize, fz: f32| -> bool {
         let (_, _, cs, ce) = cols[cidx as usize];
-        let mut has_low = false;
-        let mut has_hi = false;
-        for k in cs as usize..ce as usize {
-            let zmin = map.occupied_min_z[k];
-            let zmax = map.occupied_max_z[k];
-            if zmax > fz + 0.12 && zmin < fz + 0.35 {
-                has_low = true;
+        let cs = cs as usize;
+        let ce = ce as usize;
+        debug_assert!(k >= cs && k < ce);
+        let is_low = |j: usize| {
+            map.occupied_max_z[j] > fz + 0.12 && map.occupied_min_z[j] < fz + 0.35
+        };
+        let is_hi = |j: usize| {
+            map.occupied_max_z[j] > fz + 1.80 && map.occupied_min_z[j] < fz + 2.00
+        };
+        if is_low(k) || is_hi(k) {
+            return true;
+        }
+        let mut j = k;
+        while j > cs {
+            if map.occupied[j].z - map.occupied[j - 1].z > 2 {
+                break;
             }
-            // Only flag overhead structure directly contiguous with the 1.85 m ceiling band
-            // (real low lintels/arches), not normal >= 2.00 m doorway headers above a walking
-            // operator's head.
-            if zmax > fz + 1.80 && zmin < fz + 2.00 {
-                has_hi = true;
+            j -= 1;
+            if is_low(j) {
+                return true;
             }
         }
-        (has_low, has_hi)
+        let mut j = k;
+        while j + 1 < ce {
+            if map.occupied[j + 1].z - map.occupied[j].z > 2 {
+                break;
+            }
+            j += 1;
+            if is_hi(j) {
+                return true;
+            }
+        }
+        false
     };
 
     // Zone 1 (TGS filterExecutedBody) + Zone 2 floating operator-trail candidate marking.
     for (&cidx, entries) in &col_traj {
         let (_, _, cs, ce) = cols[cidx as usize];
         for &(dxy, fz, pz) in entries {
-            let (has_low, has_hi) = col_structural_flags(cidx, fz);
             let zone1_hi = (pz + 0.12).min(fz + 0.55);
             for k in cs as usize..ce as usize {
                 let zmin = map.occupied_min_z[k];
@@ -832,12 +853,11 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
                     removed[k] = true;
                     continue;
                 }
-                if !has_low
-                    && !has_hi
-                    && !removed[k]
+                if !removed[k]
                     && zmin >= fz + 0.30
                     && zmax <= fz + 1.85
                     && dxy < cand_dxy[k]
+                    && !voxel_attached(cidx, k, fz)
                 {
                     cand_dxy[k] = dxy;
                     cand_fz[k] = fz;
@@ -938,8 +958,7 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
                             }
                             if dx.abs() + dy.abs() + dz.abs() == 1 {
                                 if let Some(ci) = nb_col {
-                                    let (nl, nh) = col_structural_flags(ci, fz);
-                                    if nl || nh {
+                                    if voxel_attached(ci, nb, fz) {
                                         u_touch_wall6 = true;
                                     }
                                 }
@@ -980,13 +999,11 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
             continue;
         }
         let sz = members.len();
-        if sz < 10 {
-            continue;
-        }
         let vox_per_col = sz as f32 / xy_seen.len().max(1) as f32;
-        let wall_ratio = touches_solid_wall6 as f32 / sz as f32;
-        let outer_ratio = outer_contacts as f32 / sz as f32;
-        if min_dxy <= 0.65
+        let wall_ratio = touches_solid_wall6 as f32 / sz.max(1) as f32;
+        let outer_ratio = outer_contacts as f32 / sz.max(1) as f32;
+        let is_operator_torso = sz >= 10
+            && min_dxy <= 0.65
             && outer_contacts <= 10
             && outer_ratio <= 0.08
             && touches_ceil_above == 0
@@ -996,8 +1013,20 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
             && rel_hi >= 1.28
             && rel_hi - rel_lo >= 0.45
             && vox_per_col >= 1.5
-            && wall_ratio <= 0.25
-        {
+            && wall_ratio <= 0.25;
+        // Post-DUFO isolated mid-air ghost fragment suspended directly above a walked
+        // corridor (zero floor/ceiling/wall/outer-corridor attachment, <= 8 voxels / <= 4 cols).
+        let is_floating_dufo_speck = sz > 0
+            && sz <= 8
+            && xy_seen.len() <= 4
+            && min_dxy <= 0.45
+            && outer_contacts == 0
+            && touches_ceil_above == 0
+            && touches_floor_below == 0
+            && touches_solid_wall6 == 0
+            && rel_lo >= 0.30
+            && rel_hi <= 1.85;
+        if is_operator_torso || is_floating_dufo_speck {
             for &u in &members {
                 removed[u] = true;
             }
@@ -1784,6 +1813,34 @@ DATA binary_compressed\n"
         assert!(
             map_table.occupied.iter().any(|c| c.x == 30 && c.y == 30 && c.z == 6),
             "0.65 m 4-leg table must remain intact"
+        );
+
+        // (5) Isolated post-DUFO 2-voxel floating ghost speck at +0.70..0.76 m directly over
+        // walked corridor underneath a normal 1.65..2.10 m doorway transom -> speck is carved
+        // cleanly while the overhead transom remains 100% intact.
+        let mut dufo_speck = Vec::new();
+        for k in 0..6 {
+            dufo_speck.push((3.05, 3.05, 0.70 + k as f64 * 0.008));
+            dufo_speck.push((3.05, 3.15, 0.76 + k as f64 * 0.006));
+        }
+        for iz in 16..=21 {
+            dufo_speck.push((3.05, 3.05, iz as f64 * 0.10 + 0.08));
+            dufo_speck.push((3.05, 3.15, iz as f64 * 0.10 + 0.08));
+        }
+        let map_speck = build(&dufo_speck, &straight_traj);
+        let leftover: Vec<SurfaceCell> = map_speck
+            .occupied
+            .iter()
+            .copied()
+            .filter(|c| c.z > 0 && c.z < 16)
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "isolated mid-air post-DUFO ghost speck under doorway transom must be carved, leftover={leftover:?}"
+        );
+        assert!(
+            map_speck.occupied.iter().any(|c| c.x == 30 && c.y == 30 && c.z == 16),
+            "overhead doorway transom above carved speck must remain intact"
         );
     }
 

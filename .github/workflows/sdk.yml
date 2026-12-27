@@ -27,8 +27,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
       - run: python -m pip install -e ".[dev]" "setuptools>=77" "websockets>=15"
-      - run: python -m pytest -q tests/lingtu/sdk tests/gateway/test_body_http.py tests/contracts/test_public_proto.py tests/contracts/test_sdk_package.py
+      - run: python -m pytest -q -n auto tests/lingtu/sdk tests/gateway/test_body_http.py tests/contracts/test_public_proto.py tests/contracts/test_sdk_package.py
       - run: python tools/sdk/package_python.py
       - uses: actions/upload-artifact@v4
         with:
@@ -45,6 +47,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sdk/rust
+          shared-key: sdk-rust-${{ matrix.os }}
       - run: python -m pip install "websockets>=15"
       - run: cargo test --locked --manifest-path sdk/rust/Cargo.toml --all-targets
       - run: cargo fmt --manifest-path sdk/rust/Cargo.toml -- --check
