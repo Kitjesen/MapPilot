@@ -110,7 +110,7 @@ async def test_conversation_navigation_tools_use_native_gateway_owners(monkeypat
     }
     assert (await invoke("start_navigation", {"x": 1.0, "y": 2.0}))["task_id"] == "nav-task-1"
     assert (await invoke("get_navigation_status", {"task_id": "nav-task-1"}))["found"] is True
-    assert calls == [("preview", 1.0, 2.0, 0.4), ("start", 1.0, 2.0, 0.0, "goal"),
+    assert calls == [("preview", 1.0, 2.0, 0.4), ("start", 1.0, 2.0, None, "goal"),
                      ("status", "nav-task-1")]
 
 

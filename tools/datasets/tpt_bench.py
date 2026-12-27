@@ -166,6 +166,10 @@ def source_clock() -> Iterator[Callable[[float], None]]:
         def time() -> float:
             return current[0]
 
+        @staticmethod
+        def monotonic() -> float:
+            return current[0]
+
     original = person_module.time
     person_module.time = _Clock
     try:

@@ -3,6 +3,7 @@
 use crate::types::{CameraIntrinsics, DepthBuffer, Transform3D};
 
 const PERSON_DEPTH_BIN_M: f64 = 0.12;
+const PERSON_DEPTH_MAX_BINS: f64 = 100_000.0;
 const PERSON_DEPTH_MIN_PIXELS: usize = 12;
 const PERSON_DEPTH_MIN_FRACTION: f64 = 0.04;
 const PERSON_DEPTH_ANCHOR_X: f64 = 0.50;
@@ -39,6 +40,9 @@ pub fn undistort_normalized_ray(u: f64, v: f64, k: &CameraIntrinsics) -> [f64; 2
     for _ in 0..5 {
         let r2 = x * x + y * y;
         let radial = 1.0 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2;
+        if !radial.is_finite() || radial.abs() < 1e-12 {
+            return [f64::NAN, f64::NAN];
+        }
         let dx = 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
         let dy = p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
         x = (x0 - dx) / radial;
@@ -77,7 +81,11 @@ fn histogram_layers(depths: &[f64], min_depth: f64, max_depth: f64, first_only: 
     if !span.is_finite() || span <= 0.0 {
         return Vec::new();
     }
-    let bin_count = (span / PERSON_DEPTH_BIN_M).ceil().max(1.0) as usize;
+    let bins_f = (span / PERSON_DEPTH_BIN_M).ceil().max(1.0);
+    if !bins_f.is_finite() || bins_f > PERSON_DEPTH_MAX_BINS {
+        return Vec::new();
+    }
+    let bin_count = bins_f as usize;
     let step = span / bin_count as f64;
     let inv_span = (bin_count as f64) / span;
     let required = (PERSON_DEPTH_MIN_PIXELS as i64)
@@ -296,6 +304,8 @@ pub fn project_person_3d(
 ) -> Option<[f64; 3]> {
     if !(intrinsics.fx.is_finite()
         && intrinsics.fy.is_finite()
+        && intrinsics.cx.is_finite()
+        && intrinsics.cy.is_finite()
         && intrinsics.fx > 0.0
         && intrinsics.fy > 0.0)
     {
@@ -304,6 +314,9 @@ pub fn project_person_3d(
     let [u, v, z] = person_depth_sample(depth, bbox)?;
     let [rx, ry] = undistort_normalized_ray(u, v, intrinsics);
     let cam = [rx * z, ry * z, z];
+    if !cam.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     match map_from_camera {
         None => Some(cam),
         Some(tf) => {

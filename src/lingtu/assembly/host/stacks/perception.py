@@ -102,7 +102,8 @@ def _perception_runtime_config(robot_config, detector_name: str, config: dict):
         ),
         max_objects=int(_explicit(config, "max_objects", tracking_config.max_objects)),
     )
-    same_backend = (not detector_config.backend) or (detector_name == detector_config.backend)
+    configured_backend = str(getattr(detector_config, "backend", "") or "")
+    same_backend = (not configured_backend) or (detector_name == configured_backend)
     detector = DetectorSpec(
         name=detector_name,
         model_size=str(_explicit(config, "model_size", detector_config.model_size)),

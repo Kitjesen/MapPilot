@@ -527,7 +527,11 @@ fn load_compressed_points_from_reader<R: Read>(
     reader: &mut R,
     header: &PcdHeader,
     layout: &ScalarLayout,
+    remaining_bytes: u64,
 ) -> MapResult<Vec<LtMapPointXyz>> {
+    if remaining_bytes < 8 {
+        return Err(MapError::format("PCD binary_compressed header is truncated"));
+    }
     let mut size_buf = [0u8; 8];
     reader
         .read_exact(&mut size_buf)
@@ -535,6 +539,9 @@ fn load_compressed_points_from_reader<R: Read>(
     let comp_size = u32::from_le_bytes([size_buf[0], size_buf[1], size_buf[2], size_buf[3]]) as usize;
     let uncomp_size =
         u32::from_le_bytes([size_buf[4], size_buf[5], size_buf[6], size_buf[7]]) as u64;
+    if (comp_size as u64) > remaining_bytes - 8 {
+        return Err(MapError::format("PCD binary_compressed payload is truncated"));
+    }
     let point_count = if header.points_declared {
         header.points as u64
     } else {
@@ -628,7 +635,10 @@ pub fn parse_pcd_bytes(bytes: &[u8]) -> MapResult<Vec<LtMapPointXyz>> {
                 point_count as usize,
             ))
         }
-        "binary_compressed" => load_compressed_points_from_reader(&mut cursor, &header, &layout),
+        "binary_compressed" => {
+            let remaining = (bytes.len() - data_start) as u64;
+            load_compressed_points_from_reader(&mut cursor, &header, &layout, remaining)
+        }
         other => Err(MapError::format(format!(
             "unsupported PCD DATA format: {other}"
         ))),
@@ -797,7 +807,12 @@ pub fn load_pcd_file(path: &Path) -> MapResult<Vec<LtMapPointXyz>> {
             }
             load_binary_points_from_reader(&mut reader, &layout, point_count)
         }
-        "binary_compressed" => load_compressed_points_from_reader(&mut reader, &header, &layout),
+        "binary_compressed" => {
+            let remaining = file_len
+                .checked_sub(data_start)
+                .ok_or_else(|| MapError::io("PCD payload size is unreadable"))?;
+            load_compressed_points_from_reader(&mut reader, &header, &layout, remaining)
+        }
         other => Err(MapError::format(format!(
             "unsupported PCD DATA format: {other}"
         ))),
@@ -1037,7 +1052,12 @@ pub fn load_pcd_sampled_file(path: &Path, max_points: u64) -> MapResult<PcdSampl
 
     let loaded = match header.data.as_str() {
         "ascii" => load_ascii_points(&mut reader, &layout)?,
-        "binary_compressed" => load_compressed_points_from_reader(&mut reader, &header, &layout)?,
+        "binary_compressed" => {
+            let remaining = file_len
+                .checked_sub(data_start)
+                .ok_or_else(|| MapError::io("PCD payload size is unreadable"))?;
+            load_compressed_points_from_reader(&mut reader, &header, &layout, remaining)?
+        }
         other => {
             return Err(MapError::format(format!(
                 "unsupported PCD DATA format: {other}"
@@ -1115,7 +1135,7 @@ pub fn filter_pcd_points(
         bounded.push(pt);
     }
 
-    if bounded.is_empty() || options.voxel_size <= 0.0 {
+    if bounded.is_empty() || !options.voxel_size.is_finite() || options.voxel_size <= 0.0 {
         return bounded;
     }
 
@@ -1178,5 +1198,24 @@ mod tests {
         let _ = fs::remove_file(&path);
         assert_eq!(par.len(), ser.len());
         assert_eq!(par, ser);
+    }
+
+    // Reject oversized binary_compressed comp_size without OOM and preserve points on NaN voxel_size.
+    #[test]
+    fn pcd_chaos_corrupt_and_nan() {
+        let mut corrupt = b"VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 1\nHEIGHT 1\nPOINTS 1\nDATA binary_compressed\n".to_vec();
+        corrupt.extend_from_slice(&u32::MAX.to_le_bytes()); // 4 GiB claimed compressed size
+        corrupt.extend_from_slice(&12u32.to_le_bytes());
+        assert!(parse_pcd_bytes(&corrupt).is_err());
+
+        let pts = vec![
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 5.0, y: 0.0, z: 0.0 },
+        ];
+        let opts = LtMapPcdFilterOptions {
+            voxel_size: f64::NAN,
+            ..Default::default()
+        };
+        assert_eq!(filter_pcd_points(&pts, &opts).len(), 2);
     }
 }

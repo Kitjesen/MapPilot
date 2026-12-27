@@ -134,6 +134,9 @@ pub fn has_diagonal_support(
     if row_a == row_b || col_a == col_b {
         return true;
     }
+    if !max_step_m.is_finite() || max_step_m < 0.0 || !z_a.is_finite() || !z_b.is_finite() {
+        return false;
+    }
     let mid_z = 0.5 * (z_a + z_b);
     let max_dz = max_step_m + STEP_EPS_M;
     let has_side = |sr: i32, sc: i32| {
@@ -157,8 +160,14 @@ pub fn for_each_surface_neighbor(
     max_step_m: f64,
     mut visit: impl FnMut(usize, f64, f64),
 ) {
+    if !max_step_m.is_finite() || max_step_m < 0.0 {
+        return;
+    }
     let cur = nodes[idx];
     let cz = f64::from(cur.z_m);
+    if !cz.is_finite() {
+        return;
+    }
     let max_dz = max_step_m + STEP_EPS_M;
     for &(dr, dc, xy_cells) in &NEIGHBOR_8 {
         let nr = cur.row + dr;
@@ -200,7 +209,14 @@ pub fn analyze_surfaces_3d(
     min_frontier_size: i32,
 ) -> SurfaceAnalysis3D {
     let mut out = SurfaceAnalysis3D::default();
-    if nodes.is_empty() || !grid.valid() {
+    if nodes.is_empty()
+        || !grid.valid()
+        || !robot.x.is_finite()
+        || !robot.y.is_finite()
+        || !robot.z.is_finite()
+        || !max_step_m.is_finite()
+        || max_step_m < 0.0
+    {
         return out;
     }
     let w = grid.width;
@@ -401,7 +417,12 @@ pub fn surface_path_clear_3d(
     risk_limit: u8,
     max_step_m: f64,
 ) -> bool {
-    if nodes.is_empty() || !grid.valid() {
+    if nodes.is_empty()
+        || !grid.valid()
+        || !start.iter().all(|v| v.is_finite())
+        || !max_step_m.is_finite()
+        || max_step_m < 0.0
+    {
         return false;
     }
     let Some(mut prev) = world_to_cell(grid, start[0], start[1]) else {
@@ -452,7 +473,7 @@ pub fn surface_path_clear_3d(
     };
     let mut from = start;
     for &to in path {
-        if world_to_cell(grid, to[0], to[1]).is_none() {
+        if !to.iter().all(|v| v.is_finite()) || world_to_cell(grid, to[0], to[1]).is_none() {
             return false;
         }
         let dx = to[0] - from[0];
@@ -505,6 +526,15 @@ pub fn plan_surface_path_3d(
     max_step_m: f64,
     max_distance_m: f64,
 ) -> Result<Vec<[f64; 3]>, &'static str> {
+    if !start_xyz.iter().all(|v| v.is_finite())
+        || !target_xyz.iter().all(|v| v.is_finite())
+        || !max_step_m.is_finite()
+        || max_step_m < 0.0
+        || !max_distance_m.is_finite()
+        || max_distance_m < 0.0
+    {
+        return Err("segment_start_not_traversable");
+    }
     let dist_direct = (target_xyz[0] - start_xyz[0])
         .hypot(target_xyz[1] - start_xyz[1])
         .hypot(target_xyz[2] - start_xyz[2]);

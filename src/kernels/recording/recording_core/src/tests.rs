@@ -642,3 +642,42 @@ fn recording_manager_lifecycle_and_manifest_roundtrip() {
         PathBuf::from("a/c/d")
     );
 }
+
+// Verify every prefix truncation and corrupt summary_offset fails cleanly without panicking.
+#[test]
+fn mcap_truncation_and_fuzz() {
+    let sink = VecSink::default();
+    let opts = McapWriterOptions::new("lingtu.dds.v1", "test/0.1", 64);
+    let mut writer = McapWriter::open(sink, opts).unwrap();
+    let s1 = writer.add_schema("Imu", "omgidl", b"struct Imu {};".to_vec());
+    let c1 = writer.add_channel(s1, "rt/imu/raw", "cdr", BTreeMap::new());
+    for seq in 1u32..=4 {
+        writer.write_message(c1, seq, seq as u64 * 100, seq as u64 * 100, &[seq as u8; 40]).unwrap();
+    }
+    writer.close().unwrap();
+    let bytes = writer.into_sink().bytes;
+    assert!(read_mcap_bytes(&bytes).is_ok());
+
+    for cut in 0..bytes.len() {
+        if let Ok(partial) = read_mcap_bytes(&bytes[..cut]) {
+            // Only complete-record prefixes before footer may parse, never claiming a valid footer.
+            assert!(partial.footer.is_none(), "cut={cut} must not claim footer");
+            assert!(partial.messages.len() <= 4);
+        }
+    }
+
+    // Corrupt summary_offset_start < summary_start with summary_crc=0 must be rejected.
+    let mut bad_off = bytes.clone();
+    let footer_off = bad_off.len() - (1 + 8 + 20 + 8);
+    bad_off[footer_off + 17..footer_off + 25].copy_from_slice(&1u64.to_le_bytes());
+    bad_off[footer_off + 25..footer_off + 29].copy_from_slice(&0u32.to_le_bytes());
+    assert!(read_mcap_bytes(&bad_off).is_err());
+
+    // Corrupt data-section record length bleeding across data_limit into Footer must be rejected.
+    let mut bleed = bytes.clone();
+    let hdr_len = u64::from_le_bytes(bleed[9..17].try_into().unwrap()) as usize;
+    let first_data_rec = 8 + 1 + 8 + hdr_len;
+    let huge_len = (bleed.len() - first_data_rec - 9) as u64;
+    bleed[first_data_rec + 1..first_data_rec + 9].copy_from_slice(&huge_len.to_le_bytes());
+    assert!(read_mcap_bytes(&bleed).is_err());
+}

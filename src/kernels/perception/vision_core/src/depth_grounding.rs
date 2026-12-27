@@ -40,6 +40,80 @@ fn percentile_pos(n: usize, pct: f64) -> (usize, usize, f64) {
 }
 
 #[cfg(any(feature = "extension-module", test))]
+fn percentile_f32_sorted(sorted: &[f32], pct: f64) -> f64 {
+    let n = sorted.len();
+    if n == 1 {
+        return f64::from(sorted[0]);
+    }
+    let (lo, hi, frac) = percentile_pos(n, pct);
+    let a = f64::from(sorted[lo]);
+    let b = f64::from(sorted[hi]);
+    a + frac * (b - a)
+}
+
+#[cfg(any(feature = "extension-module", test))]
+fn foreground_cluster_values(values: &mut Vec<f32>) {
+    if values.len() < 5 {
+        return;
+    }
+    values.sort_unstable_by(f32::total_cmp);
+    let n = values.len();
+    let med_all = if n % 2 == 1 {
+        f64::from(values[n / 2])
+    } else {
+        f64::from(0.5_f32 * (values[n / 2 - 1] + values[n / 2]))
+    };
+    let mut start = 0usize;
+    if med_all > 0.90 {
+        let n_glint = values.partition_point(|&v| f64::from(v) < 0.35);
+        if n_glint > 0 && n_glint <= (0.15 * n as f64) as usize && (n - n_glint) >= 5 {
+            start = n_glint;
+        }
+    }
+    let sub = &values[start..];
+    let q12 = percentile_f32_sorted(sub, 12.0);
+    let q25 = percentile_f32_sorted(sub, 25.0);
+    let q75 = percentile_f32_sorted(sub, 75.0);
+    let iqr = q75 - q25;
+    let band_q25 = (0.22 * q25).clamp(0.35, 1.2);
+    let fg_anchor = if iqr > band_q25 {
+        Some(if (q25 - q12) > band_q25 { q12 } else { q25 })
+    } else {
+        let band_q12 = (0.35 * q12).clamp(0.55, 1.2);
+        ((q75 - q12) > band_q12).then_some(q12)
+    };
+
+    if let Some(anchor) = fg_anchor {
+        let anchor_band = (0.22 * anchor).clamp(0.35, 1.2);
+        let lo = (anchor - anchor_band).min(q12 - 0.25);
+        let hi = anchor + anchor_band;
+        let fg_lo = start + sub.partition_point(|&v| f64::from(v) < lo);
+        let fg_hi = start + sub.partition_point(|&v| f64::from(v) <= hi);
+        let min_fg = 5usize.max((0.10 * sub.len() as f64).ceil() as usize);
+        if fg_hi - fg_lo >= min_fg {
+            let fg_ds = &values[fg_lo..fg_hi];
+            let fq25 = percentile_f32_sorted(fg_ds, 25.0);
+            let fq75 = percentile_f32_sorted(fg_ds, 75.0);
+            let fiqr = (fq75 - fq25).max(0.05);
+            let cap = if fiqr > 0.25 { (1.5 * fiqr).min(0.45) } else { 1.5 * fiqr };
+            let r_lo = fg_lo + fg_ds.partition_point(|&v| f64::from(v) < fq25 - cap);
+            let r_hi = fg_lo + fg_ds.partition_point(|&v| f64::from(v) <= fq75 + cap.max(1.5 * fiqr));
+            let (keep_lo, keep_hi) = if r_hi - r_lo >= 5 { (r_lo, r_hi) } else { (fg_lo, fg_hi) };
+            values.copy_within(keep_lo..keep_hi, 0);
+            values.truncate(keep_hi - keep_lo);
+            return;
+        }
+    }
+
+    let step = 1.5 * iqr.max(0.08);
+    let in_lo = start + sub.partition_point(|&v| f64::from(v) < q25 - step);
+    let in_hi = start + sub.partition_point(|&v| f64::from(v) <= q75 + step);
+    let (keep_lo, keep_hi) = if in_hi - in_lo >= 5 { (in_lo, in_hi) } else { (start, values.len()) };
+    values.copy_within(keep_lo..keep_hi, 0);
+    values.truncate(keep_hi - keep_lo);
+}
+
+#[cfg(any(feature = "extension-module", test))]
 fn patch_p25(
     width: usize,
     (x0, y0, x1, y1): (usize, usize, usize, usize),
@@ -47,12 +121,14 @@ fn patch_p25(
     scale: f32,
     min_valid: usize,
 ) -> Option<f64> {
-    let mut values = Vec::with_capacity((x1 - x0) * (y1 - y0));
+    let patch_size = (x1 - x0) * (y1 - y0);
+    let mut values = Vec::with_capacity(patch_size);
     for y in y0..y1 {
         for idx in (y * width + x0)..(y * width + x1) {
-            // The verification reference converts samples to float32 before scaling.
-            let depth = depth_at(idx) as f32 * scale;
-            if depth.is_finite() && depth >= 0.25 {
+            // Match Python's float32 scaling, [0.25, 20.0] range, sparse-glint and cluster filter.
+            let raw = depth_at(idx) as f32;
+            let depth = if scale != 1.0 { raw * scale } else { raw };
+            if depth.is_finite() && depth >= 0.25 && depth <= 20.0 {
                 values.push(depth);
             }
         }
@@ -60,13 +136,18 @@ fn patch_p25(
     if values.len() < min_valid.max(1) {
         return None;
     }
-    let (lo, hi, frac) = percentile_pos(values.len(), 25.0);
-    let (lower, upper, _) = values.select_nth_unstable_by(hi, f32::total_cmp);
-    if lo == hi {
-        return Some(f64::from(*upper));
+    if patch_size >= 100 && (values.len() as f64 / patch_size as f64) < 0.03 {
+        return None;
     }
-    let left = lower.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    Some(f64::from(left) * (1.0 - frac) + f64::from(*upper) * frac)
+    if values.len() >= 5 {
+        foreground_cluster_values(&mut values);
+    } else {
+        values.sort_unstable_by(f32::total_cmp);
+    }
+    if values.len() < 3usize.max(min_valid / 2) {
+        return None;
+    }
+    Some(percentile_f32_sorted(&values, 25.0))
 }
 
 /// Compute `p10`, `p15`, `p20`, and `p75` in O(N), returning `(d_cutoff, slender)` when depth spread > 0.70m.
@@ -243,7 +324,17 @@ pub fn project_visual_point_core<D: Fn(usize) -> f64>(
     max_z: Option<f64>,
     max_depth_iqr_m: Option<f64>,
 ) -> Option<([f64; 3], [i64; 4])> {
-    if h == 0 || w == 0 || fx <= 0.0 || fy <= 0.0 {
+    if h == 0
+        || w == 0
+        || !(u_norm.is_finite()
+            && v_norm.is_finite()
+            && fx.is_finite()
+            && fy.is_finite()
+            && cx.is_finite()
+            && cy.is_finite()
+            && fx > 0.0
+            && fy > 0.0)
+    {
         return None;
     }
     let u = u_norm.clamp(0.0, 1000.0) * 0.001 * ((w - 1) as f64);
@@ -409,7 +500,16 @@ pub fn project_bbox_target_core<D: Fn(usize) -> f64>(
     min_z: Option<f64>,
     max_z: Option<f64>,
 ) -> Option<([f64; 3], [i64; 4])> {
-    if h == 0 || w == 0 || fx <= 0.0 || fy <= 0.0 {
+    if h == 0
+        || w == 0
+        || !raw_bbox.iter().all(|v| v.is_finite())
+        || !(fx.is_finite()
+            && fy.is_finite()
+            && cx.is_finite()
+            && cy.is_finite()
+            && fx > 0.0
+            && fy > 0.0)
+    {
         return None;
     }
     let x0 = (raw_bbox[0].round_ties_even() as isize).max(0);
@@ -933,7 +1033,17 @@ pub fn project_visual_point_coords(
     let Some((h, w)) = depth_2d_dims(depth_f32)? else {
         return Ok(None);
     };
-    if h == 0 || w == 0 || fx <= 0.0 || fy <= 0.0 {
+    if h == 0
+        || w == 0
+        || !(u_norm.is_finite()
+            && v_norm.is_finite()
+            && fx.is_finite()
+            && fy.is_finite()
+            && cx.is_finite()
+            && cy.is_finite()
+            && fx > 0.0
+            && fy > 0.0)
+    {
         return Ok(None);
     }
     let u = u_norm.clamp(0.0, 1000.0) * 0.001 * ((w - 1) as f64);
@@ -995,7 +1105,16 @@ pub fn project_bbox_target_coords(
     let Some((h, w)) = depth_2d_dims(depth_f32)? else {
         return Ok(None);
     };
-    if h == 0 || w == 0 || fx <= 0.0 || fy <= 0.0 {
+    if h == 0
+        || w == 0
+        || ![x0, y0, x1, y1].iter().all(|v| v.is_finite())
+        || !(fx.is_finite()
+            && fy.is_finite()
+            && cx.is_finite()
+            && cy.is_finite()
+            && fx > 0.0
+            && fy > 0.0)
+    {
         return Ok(None);
     }
     let bx0 = (x0.round_ties_even() as isize).max(0);
@@ -1530,5 +1649,54 @@ mod tests {
         assert_eq!(pts.len(), 20);
         assert_eq!(nearby.len(), 25);
         assert!((margin - (0.05 + 0.02 * 1.10)).abs() < 1e-9);
+    }
+
+    // Reject NaN VLM coordinates, bboxes, and intrinsics instead of clamping to pixel (0, 0).
+    #[test]
+    fn rejects_nonfinite_grounding() {
+        let (h, w) = (64usize, 64usize);
+        let depth = vec![2.0_f64; h * w];
+        let mat = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        assert!(project_visual_point_core(
+            f64::NAN, 500.0, &|i| depth[i], h, w, 100.0, 100.0, 32.0, 32.0, &mat, 0.2, 8.0,
+            None, None, None,
+        )
+        .is_none());
+        assert!(project_visual_point_core(
+            500.0, 500.0, &|i| depth[i], h, w, f64::NAN, 100.0, 32.0, 32.0, &mat, 0.2, 8.0,
+            None, None, None,
+        )
+        .is_none());
+        assert!(project_bbox_target_core(
+            [f64::NAN, 10.0, 50.0, 50.0], &|i| depth[i], h, w, 100.0, 100.0, 32.0, 32.0, &mat,
+            0.2, 8.0, None, None,
+        )
+        .is_none());
+    }
+
+    // Reject <3% sparse glass glints and isolate foreground cluster in patch_p25.
+    #[test]
+    fn patch_p25_rejects_glints_and_isolates_fg() {
+        let (h, w) = (480usize, 640usize);
+        let mut glass = vec![0.0_f64; h * w];
+        for (dy, dx) in [(0, 0), (3, 4), (-2, 5), (10, -8)] {
+            glass[(240 + dy) as usize * w + (320 + dx) as usize] = 0.42;
+            glass[(260 + dy) as usize * w + (340 + dx) as usize] = 8.90;
+        }
+        assert!(patch_p25(w, (100, 100, 540, 380), |i| glass[i], 1.0, 8).is_none());
+
+        let mut mixed = vec![7.5_f64; 40 * 40];
+        for y in 0..15 {
+            for x in 0..20 {
+                mixed[y * 40 + x] = 1.2;
+            }
+        }
+        let d = patch_p25(40, (0, 0, 40, 40), |i| mixed[i], 1.0, 8).expect("foreground cluster");
+        assert!((d - 1.2).abs() < 1e-5, "got {d}");
     }
 }

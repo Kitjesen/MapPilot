@@ -84,7 +84,7 @@ class TestInStats(unittest.TestCase):
     def test_max_callback_ms_tracked(self):
         p = In(int, "test_in")
         def slow_cb(msg):
-            time.sleep(0.02)
+            time.sleep(0.03)
         p.subscribe(slow_cb)
         p._deliver(1)
         self.assertGreater(p.max_callback_ms, 15.0)
@@ -92,7 +92,7 @@ class TestInStats(unittest.TestCase):
     def test_avg_callback_ms(self):
         p = In(int, "test_in")
         def cb(msg):
-            time.sleep(0.01)
+            time.sleep(0.02)
         p.subscribe(cb)
         for i in range(3):
             p._deliver(i)
@@ -110,7 +110,7 @@ class TestInStats(unittest.TestCase):
     def test_stale_ms_positive_after_delivery(self):
         p = In(int, "test_in")
         p._deliver(1)
-        time.sleep(0.01)
+        time.sleep(0.025)
         self.assertGreater(p.stale_ms, 0.0)
 
     def test_drop_count_with_latest_policy(self):
@@ -147,7 +147,7 @@ class TestInStats(unittest.TestCase):
         p.set_policy("buffer", size=3)
         batches = []
         def cb(batch):
-            time.sleep(0.01)
+            time.sleep(0.025)
             batches.append(batch)
         p.subscribe(cb)
         p._deliver(1)

@@ -3684,4 +3684,89 @@ mod tests {
             "segment_exceeds_max_distance"
         );
     }
+
+    // Reject NaN robot poses, NaN path Z, and NaN/negative max_step_m across 3D surface APIs.
+    #[test]
+    fn surface3d_rejects_nonfinite() {
+        let cells = make_cells(4, 4, CELL_FREE);
+        let grid = GridView {
+            width: 4,
+            height: 4,
+            resolution: 0.5,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            cells: &cells,
+        };
+        let nodes = vec![
+            SurfaceNode3D { row: 0, col: 0, z_m: 0.0, terrain_cost: 0, flags: SURFACE_FLAG_FRONTIER },
+            SurfaceNode3D { row: 0, col: 1, z_m: 0.0, terrain_cost: 0, flags: SURFACE_FLAG_FRONTIER },
+            SurfaceNode3D { row: 0, col: 1, z_m: 3.0, terrain_cost: 0, flags: SURFACE_FLAG_FRONTIER },
+        ];
+        let cols = build_surface_columns(&nodes, 4, 4);
+        let p0 = cell_to_world(&grid, 0, 0);
+        let p1 = cell_to_world(&grid, 0, 1);
+
+        let nan_pose = analyze_surfaces_3d(
+            &nodes,
+            &cols,
+            &grid,
+            LtExplorePose3D { x: f64::NAN, y: p0.1, z: 0.4, yaw: 0.0 },
+            68,
+            DEFAULT_SURFACE_MAX_STEP_M,
+            1,
+        );
+        assert!(!nan_pose.valid);
+
+        let nan_z_pose = analyze_surfaces_3d(
+            &nodes,
+            &cols,
+            &grid,
+            LtExplorePose3D { x: p0.0, y: p0.1, z: f64::NAN, yaw: 0.0 },
+            68,
+            DEFAULT_SURFACE_MAX_STEP_M,
+            1,
+        );
+        assert!(!nan_z_pose.valid);
+
+        let nan_step = analyze_surfaces_3d(
+            &nodes,
+            &cols,
+            &grid,
+            LtExplorePose3D { x: p0.0, y: p0.1, z: 0.4, yaw: 0.0 },
+            68,
+            f64::NAN,
+            1,
+        );
+        assert!(!nan_step.valid);
+
+        assert!(!surface_path_clear_3d(
+            &nodes,
+            &cols,
+            &grid,
+            [p0.0, p0.1, 0.4],
+            &[[p1.0, p1.1, f64::NAN]],
+            68,
+            DEFAULT_SURFACE_MAX_STEP_M,
+        ));
+        assert!(!surface_path_clear_3d(
+            &nodes,
+            &cols,
+            &grid,
+            [p0.0, p0.1, f64::NAN],
+            &[[p1.0, p1.1, 0.4]],
+            68,
+            DEFAULT_SURFACE_MAX_STEP_M,
+        ));
+        assert!(plan_surface_path_3d(
+            &nodes,
+            &cols,
+            &grid,
+            [p0.0, p0.1, 0.4],
+            [p1.0, p1.1, 0.4],
+            68,
+            f64::NAN,
+            5.0,
+        )
+        .is_err());
+    }
 }

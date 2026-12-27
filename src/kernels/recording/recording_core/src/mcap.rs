@@ -1071,7 +1071,7 @@ pub fn read_mcap_bytes(bytes: &[u8]) -> Result<ParsedMcap, String> {
 
     while pos < data_limit {
         let record_start = pos;
-        let (op, payload) = read_record(bytes, &mut pos)?;
+        let (op, payload) = read_record(&bytes[..data_limit], &mut pos)?;
         match op {
             OP_SCHEMA => {
                 let s = parse_schema_record(payload)?;
@@ -1153,12 +1153,17 @@ pub fn read_mcap_bytes(bytes: &[u8]) -> Result<ParsedMcap, String> {
         if f.summary_start != 0 {
             let mut spos = f.summary_start as usize;
             let send = if f.summary_offset_start != 0 {
-                (f.summary_offset_start as usize).min(footer_offset)
+                let s_off = usize::try_from(f.summary_offset_start)
+                    .map_err(|_| "summary_offset_start overflow".to_string())?;
+                if s_off < spos || s_off > footer_offset {
+                    return Err("summary_offset_start out of bounds".into());
+                }
+                s_off
             } else {
                 footer_offset
             };
             while spos < send {
-                let (sop, spayload) = read_record(bytes, &mut spos)?;
+                let (sop, spayload) = read_record(&bytes[..send], &mut spos)?;
                 match sop {
                     OP_CHUNK_INDEX => chunk_indexes.push(parse_chunk_index_record(spayload)?),
                     OP_STATISTICS => statistics = Some(parse_statistics_record(spayload)?),

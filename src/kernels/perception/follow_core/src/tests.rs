@@ -1633,3 +1633,42 @@ fn one_euro_spike_derivative_guard() {
     let dx = (pt.get_person_position(1.02).unwrap()[0] - 2.0).abs();
     assert!(dx < 0.008, "expected damped spike shift, got {dx}");
 }
+
+// Reject extreme depth range OOM, non-finite intrinsics, and singular distortion rays.
+#[test]
+fn projection_chaos_bounds() {
+    let w = 64u32;
+    let h = 64u32;
+    let pixels = DepthPixels::F32(vec![2.0_f32; (w * h) as usize]);
+    let huge_range = DepthBuffer {
+        width: w,
+        height: h,
+        ts: 1.0,
+        scale_m: 1.0,
+        range_m: [0.1, 1.0e9],
+        pixels: pixels.clone(),
+    };
+    let intr = intrinsics_640();
+    assert!(project_person_3d([4.0, 4.0, 60.0, 60.0], &huge_range, &intr, None).is_none());
+
+    let normal = DepthBuffer {
+        width: w,
+        height: h,
+        ts: 1.0,
+        scale_m: 1.0,
+        range_m: [0.3, 8.0],
+        pixels,
+    };
+    let mut nan_cx = intr.clone();
+    nan_cx.cx = f64::NAN;
+    assert!(project_person_3d([4.0, 4.0, 60.0, 60.0], &normal, &nan_cx, None).is_none());
+
+    let mut bad_dist = intr;
+    bad_dist.cx = 0.0;
+    bad_dist.cy = 0.0;
+    bad_dist.fx = 1.0;
+    bad_dist.fy = 1.0;
+    bad_dist.dist = [-1.0e6, 0.0, 0.0, 0.0, 0.0];
+    let _ = project_person_3d([4.0, 4.0, 60.0, 60.0], &normal, &bad_dist, None);
+    assert!(project_person_3d([f64::NAN, 4.0, 60.0, 60.0], &normal, &bad_dist, None).is_none());
+}

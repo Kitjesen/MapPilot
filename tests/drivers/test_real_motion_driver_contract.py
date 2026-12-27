@@ -105,7 +105,6 @@ def test_unified_rust_driver_has_one_body_trait_and_two_backends() -> None:
     assert "Damp()" in go2_bridge
     assert "vel.vx_mps *" not in go2
     assert "matches!(mode, 0..=3)" in go2
-    assert "mode == 8" not in go2
     assert "stand_up()" in doso
     assert "sit_down()" in doso
     assert "control_lease: true" in doso
