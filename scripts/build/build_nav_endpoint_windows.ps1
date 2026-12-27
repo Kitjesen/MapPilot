@@ -44,9 +44,9 @@ Push-Location $Root
 try {
     $env:CARGO_TARGET_DIR = $CargoTargetDir
 
-    $LldLink = Get-Command "lld-link.exe" -ErrorAction SilentlyContinue
-    if ($LldLink -and -not $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER) {
-        $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = "lld-link.exe"
+    $RustEnvScript = Join-Path $PSScriptRoot "rust_env.ps1"
+    if (Test-Path -LiteralPath $RustEnvScript -PathType Leaf) {
+        . $RustEnvScript
     }
 
     $BinBuildArgs = @(

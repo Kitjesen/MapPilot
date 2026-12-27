@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import os
 import shutil
 import sys
@@ -44,18 +45,26 @@ class _CompatEventLoopPolicy(asyncio.DefaultEventLoopPolicy):
 asyncio.set_event_loop_policy(_CompatEventLoopPolicy())
 
 
+_CREDS_SEQ = itertools.count()
+
+
+@pytest.fixture(scope="session")
+def _session_creds_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return tmp_path_factory.mktemp("lingtu_creds")
+
+
 @pytest.fixture(autouse=True)
 def _isolate_operator_model_connections(
-    tmp_path_factory: pytest.TempPathFactory,
+    _session_creds_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Keep host ~/.lingtu/model_connections.json from leaking keys/defaults into tests."""
     if "LINGTU_MODEL_CONNECTIONS_PATH" not in os.environ:
-        isolated = tmp_path_factory.mktemp("lingtu_creds") / "model_connections.json"
+        isolated = _session_creds_dir / f"t{next(_CREDS_SEQ)}" / "model_connections.json"
         monkeypatch.setenv("LINGTU_MODEL_CONNECTIONS_PATH", str(isolated))
-    from decision.llm import provider_credentials
-
-    provider_credentials._ORIGINAL_ENV.clear()
+    creds = sys.modules.get("decision.llm.provider_credentials")
+    if creds is not None:
+        creds._ORIGINAL_ENV.clear()
 
 
 @pytest.fixture
@@ -102,7 +111,11 @@ def _should_assign_windows_basetemp(
     *,
     platform: str | None = None,
 ) -> bool:
-    return (platform or sys.platform) == "win32" and getattr(config.option, "basetemp", None) is None
+    return (
+        (platform or sys.platform) == "win32"
+        and getattr(config.option, "basetemp", None) is None
+        and not hasattr(config, "workerinput")
+    )
 
 
 @pytest.hookimpl(tryfirst=True)

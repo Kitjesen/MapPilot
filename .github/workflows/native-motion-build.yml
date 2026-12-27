@@ -84,6 +84,11 @@ jobs:
       - name: Configure stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native-motion-driver-nav
+
       - name: Install native build dependencies
         run: |
           sudo apt-get update
@@ -151,6 +156,11 @@ jobs:
 
       - name: Configure stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native-motion-gateway
 
       - name: Install native build dependencies
         run: |

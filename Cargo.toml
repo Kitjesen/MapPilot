@@ -99,25 +99,47 @@ debug = 0
 debug = 0
 opt-level = 0
 
-# Keep external deps and runtime/integration test glue at -O0 for fast iteration,
-# while optimizing compute-heavy pure-Rust navigation kernels so simulation tests stay fast.
+# Keep external deps and runtime/integration glue at -O0 for fast iteration.
+# Pure-Rust nav kernels use -O1 in default `test` (2x+ faster incremental compile
+# while keeping numeric rollouts quick); use `--profile nav-opt` for full -O2 sim tests.
 [profile.test.package."*"]
 opt-level = 0
 
 [profile.test.package.lingtu_nav_core]
-opt-level = 2
+opt-level = 1
 
 [profile.test.package.lingtu_nav_geom]
-opt-level = 2
+opt-level = 1
 
 [profile.test.package.lingtu_nav_local]
-opt-level = 2
+opt-level = 1
 
 [profile.test.package.lingtu_nav_ctrl]
-opt-level = 2
+opt-level = 1
 
 [profile.test.package.lingtu_mls_core]
-opt-level = 2
+opt-level = 1
 
 [profile.test.package.lingtu_nav_rt]
+opt-level = 0
+
+[profile.nav-opt]
+inherits = "test"
+
+[profile.nav-opt.package.lingtu_nav_core]
+opt-level = 2
+
+[profile.nav-opt.package.lingtu_nav_geom]
+opt-level = 2
+
+[profile.nav-opt.package.lingtu_nav_local]
+opt-level = 2
+
+[profile.nav-opt.package.lingtu_nav_ctrl]
+opt-level = 2
+
+[profile.nav-opt.package.lingtu_mls_core]
+opt-level = 2
+
+[profile.nav-opt.package.lingtu_nav_rt]
 opt-level = 2
