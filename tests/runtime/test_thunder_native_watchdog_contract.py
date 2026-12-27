@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._bash_paths import to_bash_path
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 THUNDER_DEPLOY = REPO_ROOT / "scripts" / "deploy" / "thunder"
 
@@ -16,28 +18,7 @@ def _read(name: str) -> str:
 
 
 def _bash_path(path: Path) -> str:
-    if os.name != "nt":
-        return str(path)
-    probe = subprocess.run(
-        ["bash", "-lc", "command -v wslpath"],
-        check=False,
-        cwd=REPO_ROOT,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    if probe.returncode != 0:
-        pytest.skip("WSL bash with wslpath is required")
-    result = subprocess.run(
-        ["bash", "-lc", f"wslpath -a {shlex.quote(str(path))}"],
-        check=True,
-        cwd=REPO_ROOT,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        encoding="utf-8",
-        errors="ignore",
-    )
-    return result.stdout.strip()
+    return to_bash_path(path)
 
 
 def _write_shell(path: Path, source: str) -> None:

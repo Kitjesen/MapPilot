@@ -111,7 +111,7 @@ fn cross_process_shm_stream_no_stall() {
         Command::new(exe)
             .args([
                 "--exact",
-                "cross_process_shm_stream_no_stall",
+                "shm_cross_process::cross_process_shm_stream_no_stall",
                 "--nocapture",
             ])
             .env(CHILD_ROLE_ENV, "1")
@@ -255,7 +255,7 @@ fn concurrent_process_seed_mesh() {
             Command::new(&exe)
                 .args([
                     "--exact",
-                    "concurrent_process_seed_mesh",
+                    "shm_cross_process::concurrent_process_seed_mesh",
                     "--nocapture",
                 ])
                 .env(MESH_CHILD_ID_ENV, pub_id.to_string())
@@ -352,7 +352,11 @@ fn typed_shm_zero_copy_stats() {
     let exe = std::env::current_exe().expect("current test binary path");
     let mut child = ChildGuard(
         Command::new(exe)
-            .args(["--exact", "typed_shm_zero_copy_stats", "--nocapture"])
+            .args([
+                "--exact",
+                "shm_cross_process::typed_shm_zero_copy_stats",
+                "--nocapture",
+            ])
             .env(TYPED_CHILD_ENV, "1")
             .env_remove("LINGTU_ZENOH_DISABLE_SHM")
             .stdin(Stdio::null())
@@ -490,7 +494,7 @@ fn crash_recovery_rebinds_slot_and_resumes_transient_local() {
         Command::new(&exe)
             .args([
                 "--exact",
-                "crash_recovery_rebinds_slot_and_resumes_transient_local",
+                "shm_cross_process::crash_recovery_rebinds_slot_and_resumes_transient_local",
                 "--nocapture",
             ])
             .env(CRASH_CHILD_GEN_ENV, "1")
@@ -534,7 +538,7 @@ fn crash_recovery_rebinds_slot_and_resumes_transient_local() {
         Command::new(&exe)
             .args([
                 "--exact",
-                "crash_recovery_rebinds_slot_and_resumes_transient_local",
+                "shm_cross_process::crash_recovery_rebinds_slot_and_resumes_transient_local",
                 "--nocapture",
             ])
             .env(CRASH_CHILD_GEN_ENV, "2")

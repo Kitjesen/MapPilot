@@ -60,24 +60,20 @@ Push-Location $Root
 try {
     $env:CARGO_TARGET_DIR = $CargoTargetDir
 
+    $RustEnvScript = Join-Path $PSScriptRoot "rust_env.ps1"
+    if (Test-Path -LiteralPath $RustEnvScript -PathType Leaf) {
+        . $RustEnvScript
+    }
+
     $BuildArgs = @(
         "build",
         "-p", "lingtu_maps_rt",
+        "-p", "lingtu_map_core_rs",
         "--bins"
     ) + $CargoProfileArgs
     & $CargoCommand.Source @BuildArgs
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build (lingtu_maps_rt) failed with exit code $LASTEXITCODE"
-    }
-
-    $PruneBuildArgs = @(
-        "build",
-        "-p", "lingtu_map_core_rs",
-        "--bin", "prune"
-    ) + $CargoProfileArgs
-    & $CargoCommand.Source @PruneBuildArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "cargo build (prune) failed with exit code $LASTEXITCODE"
+        throw "cargo build (lingtu_maps_rt + prune) failed with exit code $LASTEXITCODE"
     }
 
     $OutDir = Join-Path $CargoTargetDir $CargoOutSubdir

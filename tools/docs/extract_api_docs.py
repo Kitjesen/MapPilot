@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 import ast
+import os
 import re
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 
@@ -59,22 +61,44 @@ def _is_real_module(path: Path) -> bool:
     )
 
 
+_SKILL_SKIP_DIRS = frozenset({"tests", "legacy", "__pycache__", "target", "build", "node_modules", "kernels"})
+
+
+def _tree_module_docstring(tree: ast.Module) -> str:
+    if tree.body and isinstance(tree.body[0], ast.Expr) and isinstance(tree.body[0].value, ast.Constant):
+        raw = tree.body[0].value.value
+        if isinstance(raw, str):
+            return raw.strip().split("\n")[0]
+    return ""
+
+
 def extract_skills() -> list[dict]:
     """Scan all Module files for @skill-decorated methods.
 
     Returns list of dicts with: module, class_name, method_name, params, return_type, description
     """
     skills: list[dict] = []
+    py_files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(SRC):
+        dirnames[:] = [d for d in dirnames if d not in _SKILL_SKIP_DIRS and not d.startswith(".")]
+        for fname in filenames:
+            if fname.endswith(".py") and fname != "__init__.py":
+                py_files.append(Path(dirpath) / fname)
+    py_files.sort()
 
-    for py_file in sorted(SRC.rglob("*.py")):
-        if not _is_real_module(py_file):
-            continue
-
+    for py_file in py_files:
         try:
-            tree = ast.parse(py_file.read_text(encoding="utf-8"))
-        except (SyntaxError, UnicodeDecodeError):
+            source = py_file.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        if "@skill" not in source:
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
             continue
 
+        module_doc: str | None = None
         for node in ast.walk(tree):
             if not isinstance(node, ast.ClassDef):
                 continue
@@ -112,7 +136,8 @@ def extract_skills() -> list[dict]:
                         if keyword.arg == "description" and isinstance(keyword.value, ast.Constant):
                             description = str(keyword.value.value).strip()
 
-                module_doc = _module_docstring(py_file)
+                if module_doc is None:
+                    module_doc = _tree_module_docstring(tree)
 
                 skills.append({
                     "file": rel_path.as_posix(),
@@ -312,18 +337,21 @@ def _routes_from_file(py_file: Path) -> list[dict]:
     return routes
 
 
-def extract_gateway_routes() -> list[dict]:
-    """Extract every static FastAPI route decorator, including stacked aliases."""
-
+@lru_cache(maxsize=1)
+def _cached_gateway_routes() -> tuple[dict, ...]:
     files = [
         path for path in sorted(GATEWAY.rglob("*.py"))
-        if path.name != "__init__.py"
+        if path.name != "__init__.py" and "__pycache__" not in path.parts
     ]
-
     routes = [route for py_file in files for route in _routes_from_file(py_file)]
     routes.extend(_routes_from_rust_gateway())
     routes.sort(key=lambda route: (route["path"], route["method"], route["file"]))
-    return routes
+    return tuple(routes)
+
+
+def extract_gateway_routes() -> list[dict]:
+    """Extract every static FastAPI route decorator, including stacked aliases."""
+    return [dict(r) for r in _cached_gateway_routes()]
 
 
 def generate_gateway_rest_md(routes: list[dict]) -> str:

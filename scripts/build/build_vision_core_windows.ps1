@@ -9,6 +9,10 @@ try {
             Where-Object { Test-Path -LiteralPath $_ }
     }
     if (-not $Python) { throw 'Specify a Python executable with -Python.' }
+    $RustEnvScript = Join-Path $PSScriptRoot 'rust_env.ps1'
+    if (Test-Path -LiteralPath $RustEnvScript -PathType Leaf) {
+        . $RustEnvScript
+    }
     New-Item -ItemType Directory -Force -Path build/kernels | Out-Null
     foreach ($exe in $Python) {
         $env:PYO3_PYTHON = (Resolve-Path -LiteralPath $exe).Path

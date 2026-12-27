@@ -21,238 +21,245 @@ from pathlib import Path
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT / "src"))
 
-print("=" * 80)
-print("3D Semantic Navigation System - End-to-End Test")
-print("=" * 80)
-print()
 
-# ============================================================================
-# Test 1: Module imports
-# ============================================================================
-print("Test 1: Module imports...")
-try:
-    from decision.goals.resolver import GoalResolver
-    from decision.goals.tokenizer import extract_keywords
-    from perception.detection.yolo_world_detector import YOLOWorldDetector
-    from perception.encoding.clip_encoder import CLIPEncoder
-    from perception.tracking.instance_tracker import InstanceTracker
+def main() -> None:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
 
-    print("[OK] All modules imported successfully")
-except ImportError as e:
-    print(f"[FAIL] Module import failed: {e}")
-    sys.exit(1)
+    print("=" * 80)
+    print("3D Semantic Navigation System - End-to-End Test")
+    print("=" * 80)
+    print()
 
-print()
+    # ============================================================================
+    # Test 1: Module imports
+    # ============================================================================
+    print("Test 1: Module imports...")
+    try:
+        from decision.goals.resolver import GoalResolver
+        from decision.goals.tokenizer import extract_keywords
+        from perception.detection.yolo_world_detector import YOLOWorldDetector
+        from perception.encoding.clip_encoder import CLIPEncoder
+        from perception.tracking.instance_tracker import InstanceTracker
 
-# ============================================================================
-# Test 2: Chinese tokenizer
-# ============================================================================
-print("Test 2: Chinese tokenizer...")
-try:
-    test_instructions = [
-        "go to the red fire extinguisher",
-        "find the table in the kitchen",
-        "navigate to the sofa in the living room",
-    ]
+        print("[OK] All modules imported successfully")
+    except ImportError as e:
+        print(f"[FAIL] Module import failed: {e}")
+        sys.exit(1)
 
-    for instruction in test_instructions:
-        keywords = extract_keywords(instruction)
-        print(f"  '{instruction}' -> {keywords}")
+    print()
 
-    print("[OK] Tokenizer test passed")
-except Exception as e:
-    print(f"[FAIL] Tokenizer test failed: {e}")
+    # ============================================================================
+    # Test 2: Chinese tokenizer
+    # ============================================================================
+    print("Test 2: Chinese tokenizer...")
+    try:
+        test_instructions = [
+            "go to the red fire extinguisher",
+            "find the table in the kitchen",
+            "navigate to the sofa in the living room",
+        ]
 
-print()
+        for instruction in test_instructions:
+            keywords = extract_keywords(instruction)
+            print(f"  '{instruction}' -> {keywords}")
 
-# ============================================================================
-# Test 3: Instance tracker
-# ============================================================================
-print("Test 3: Instance tracker...")
-try:
-    tracker = InstanceTracker()
+        print("[OK] Tokenizer test passed")
+    except Exception as e:
+        print(f"[FAIL] Tokenizer test failed: {e}")
 
-    # Simulate detection results
-    from perception.tracking.projection import Detection3D
+    print()
 
-    det1 = Detection3D(label="chair", confidence=0.85, position=np.array([1.0, 0.5, 0.0]), bbox_2d=[100, 100, 200, 200])
+    # ============================================================================
+    # Test 3: Instance tracker
+    # ============================================================================
+    print("Test 3: Instance tracker...")
+    try:
+        tracker = InstanceTracker()
 
-    det2 = Detection3D(label="table", confidence=0.90, position=np.array([2.0, 0.5, 0.0]), bbox_2d=[300, 300, 400, 400])
+        # Simulate detection results
+        from perception.tracking.projection import Detection3D
 
-    # Update tracker
-    tracker.update([det1, det2])
+        det1 = Detection3D(label="chair", confidence=0.85, position=np.array([1.0, 0.5, 0.0]), bbox_2d=[100, 100, 200, 200])
 
-    # Get scene graph
-    scene_graph = tracker.get_scene_graph()
+        det2 = Detection3D(label="table", confidence=0.90, position=np.array([2.0, 0.5, 0.0]), bbox_2d=[300, 300, 400, 400])
 
-    print(f"  Detected {len(scene_graph['objects'])} objects")
-    print(f"  Spatial relations: {len(scene_graph['relations'])}")
-    print(f"  Regions: {len(scene_graph['regions'])}")
+        # Update tracker
+        tracker.update([det1, det2])
 
-    # Test text query
-    results = tracker.query_by_text("chair")
-    print(f"  Query 'chair': found {len(results)} result(s)")
+        # Get scene graph
+        scene_graph = tracker.get_scene_graph()
 
-    print("[OK] Instance tracker test passed")
-except Exception as e:
-    print(f"[FAIL] Instance tracker test failed: {e}")
-    import traceback
+        print(f"  Detected {len(scene_graph['objects'])} objects")
+        print(f"  Spatial relations: {len(scene_graph['relations'])}")
+        print(f"  Regions: {len(scene_graph['regions'])}")
 
-    traceback.print_exc()
+        # Test text query
+        results = tracker.query_by_text("chair")
+        print(f"  Query 'chair': found {len(results)} result(s)")
 
-print()
+        print("[OK] Instance tracker test passed")
+    except Exception as e:
+        print(f"[FAIL] Instance tracker test failed: {e}")
+        import traceback
 
-# ============================================================================
-# Test 4: Goal resolver (Fast Path)
-# ============================================================================
-print("Test 4: Goal resolver (Fast Path)...")
-try:
-    # Create mock scene graph
-    mock_scene_graph = {
-        "objects": [
-            {
-                "id": 0,
-                "label": "chair",
-                "position": {"x": 1.0, "y": 0.5, "z": 0.0},
-                "confidence": 0.85,
-                "clip_feature": np.random.randn(512).tolist(),
-            },
-            {
-                "id": 1,
-                "label": "table",
-                "position": {"x": 2.0, "y": 0.5, "z": 0.0},
-                "confidence": 0.90,
-                "clip_feature": np.random.randn(512).tolist(),
-            },
-            {
-                "id": 2,
-                "label": "door",
-                "position": {"x": 3.0, "y": 0.0, "z": 0.0},
-                "confidence": 0.75,
-                "clip_feature": np.random.randn(512).tolist(),
-            },
-        ],
-        "relations": [{"subject_id": 0, "relation": "near", "object_id": 1, "distance": 1.2}],
-        "regions": [],
-    }
+        traceback.print_exc()
 
-    # Test Fast Path (no LLM required)
-    from decision.goals.resolver import GoalResolver
+    print()
 
-    resolver = GoalResolver(llm_config=None)
+    # ============================================================================
+    # Test 4: Goal resolver (Fast Path)
+    # ============================================================================
+    print("Test 4: Goal resolver (Fast Path)...")
+    try:
+        # Create mock scene graph
+        mock_scene_graph = {
+            "objects": [
+                {
+                    "id": 0,
+                    "label": "chair",
+                    "position": {"x": 1.0, "y": 0.5, "z": 0.0},
+                    "confidence": 0.85,
+                    "clip_feature": np.random.randn(512).tolist(),
+                },
+                {
+                    "id": 1,
+                    "label": "table",
+                    "position": {"x": 2.0, "y": 0.5, "z": 0.0},
+                    "confidence": 0.90,
+                    "clip_feature": np.random.randn(512).tolist(),
+                },
+                {
+                    "id": 2,
+                    "label": "door",
+                    "position": {"x": 3.0, "y": 0.0, "z": 0.0},
+                    "confidence": 0.75,
+                    "clip_feature": np.random.randn(512).tolist(),
+                },
+            ],
+            "relations": [{"subject_id": 0, "relation": "near", "object_id": 1, "distance": 1.2}],
+            "regions": [],
+        }
 
-    test_instructions = [
-        "go to the chair",
-        "find the table",
-        "navigate to the door",
-    ]
+        # Test Fast Path (no LLM required)
+        from decision.goals.resolver import GoalResolver
 
-    for instruction in test_instructions:
-        keywords = extract_keywords(instruction)
-        print(f"  '{instruction}' -> keywords: {keywords}")
+        GoalResolver(llm_config=None)
 
-        # Simple matching test
-        for obj in mock_scene_graph["objects"]:
-            if any(kw in obj["label"] for kw in keywords):
-                print(f"    match: {obj['label']} at ({obj['position']['x']:.1f}, {obj['position']['y']:.1f})")
-                break
+        test_instructions = [
+            "go to the chair",
+            "find the table",
+            "navigate to the door",
+        ]
 
-    print("[OK] Goal resolver test passed")
-except Exception as e:
-    print(f"[FAIL] Goal resolver test failed: {e}")
-    import traceback
+        for instruction in test_instructions:
+            keywords = extract_keywords(instruction)
+            print(f"  '{instruction}' -> keywords: {keywords}")
 
-    traceback.print_exc()
+            # Simple matching test
+            for obj in mock_scene_graph["objects"]:
+                if any(kw in obj["label"] for kw in keywords):
+                    print(f"    match: {obj['label']} at ({obj['position']['x']:.1f}, {obj['position']['y']:.1f})")
+                    break
 
-print()
+        print("[OK] Goal resolver test passed")
+    except Exception as e:
+        print(f"[FAIL] Goal resolver test failed: {e}")
+        import traceback
 
-# ============================================================================
-# Test 5: Action executor
-# ============================================================================
-print("Test 5: Action executor...")
-try:
-    from decision.tasks.actions import ActionCommand, ActionExecutor
+        traceback.print_exc()
 
-    executor = ActionExecutor()
+    print()
 
-    # Test navigate command
-    cmd = executor.create_navigate_command(target_x=2.0, target_y=1.0, target_yaw=0.0)
+    # ============================================================================
+    # Test 5: Action executor
+    # ============================================================================
+    print("Test 5: Action executor...")
+    try:
+        from decision.tasks.actions import ActionCommand, ActionExecutor
 
-    print(f"  Navigate command: type={cmd.command_type}, goal=({cmd.goal_x:.1f}, {cmd.goal_y:.1f})")
+        executor = ActionExecutor()
 
-    # Test approach command
-    cmd = executor.create_approach_command(target_x=2.0, target_y=1.0, current_x=0.0, current_y=0.0)
+        # Test navigate command
+        cmd = executor.create_navigate_command(target_x=2.0, target_y=1.0, target_yaw=0.0)
 
-    print(f"  Approach command: type={cmd.command_type}")
+        print(f"  Navigate command: type={cmd.command_type}, goal=({cmd.goal_x:.1f}, {cmd.goal_y:.1f})")
 
-    print("[OK] Action executor test passed")
-except Exception as e:
-    print(f"[FAIL] Action executor test failed: {e}")
-    import traceback
+        # Test approach command
+        cmd = executor.create_approach_command(target_x=2.0, target_y=1.0, current_x=0.0, current_y=0.0)
 
-    traceback.print_exc()
+        print(f"  Approach command: type={cmd.command_type}")
 
-print()
+        print("[OK] Action executor test passed")
+    except Exception as e:
+        print(f"[FAIL] Action executor test failed: {e}")
+        import traceback
 
-# ============================================================================
-# Test 6: Task decomposer
-# ============================================================================
-print("Test 6: Task decomposer...")
-try:
-    from decision.tasks.decomposition import SubGoalAction, TaskDecomposer
+        traceback.print_exc()
 
-    decomposer = TaskDecomposer()
+    print()
 
-    test_cases = [
-        ("go to the kitchen", "en"),
-        ("find the red cup", "en"),
-        ("navigate to the sofa", "en"),
-    ]
+    # ============================================================================
+    # Test 6: Task decomposer
+    # ============================================================================
+    print("Test 6: Task decomposer...")
+    try:
+        from decision.tasks.decomposition import SubGoalAction, TaskDecomposer
 
-    for instruction, lang in test_cases:
-        subgoals = decomposer.decompose_rule_based(instruction, lang)
-        if subgoals:
-            print(f"  '{instruction}' -> {len(subgoals)} subgoal(s)")
-            for sg in subgoals:
-                print(f"    - {sg.action.value}: {sg.target}")
-        else:
-            print(f"  '{instruction}' -> requires LLM decomposition")
+        decomposer = TaskDecomposer()
 
-    print("[OK] Task decomposer test passed")
-except Exception as e:
-    print(f"[FAIL] Task decomposer test failed: {e}")
-    import traceback
+        test_cases = [
+            ("go to the kitchen", "en"),
+            ("find the red cup", "en"),
+            ("navigate to the sofa", "en"),
+        ]
 
-    traceback.print_exc()
+        for instruction, lang in test_cases:
+            subgoals = decomposer.decompose_rule_based(instruction, lang)
+            if subgoals:
+                print(f"  '{instruction}' -> {len(subgoals)} subgoal(s)")
+                for sg in subgoals:
+                    print(f"    - {sg.action.value}: {sg.target}")
+            else:
+                print(f"  '{instruction}' -> requires LLM decomposition")
 
-print()
+        print("[OK] Task decomposer test passed")
+    except Exception as e:
+        print(f"[FAIL] Task decomposer test failed: {e}")
+        import traceback
 
-# ============================================================================
-# Summary
-# ============================================================================
-print("=" * 80)
-print("Test Summary")
-print("=" * 80)
-print()
-print("[OK] Core module functionality verified")
-print("[OK] Chinese tokenizer working")
-print("[OK] Scene graph construction working")
-print("[OK] Goal resolution logic working")
-print("[OK] Action executor working")
-print("[OK] Task decomposer working")
-print()
-print("[NOTE] The following were NOT tested:")
-print("   - YOLO-World detector (requires model file)")
-print("   - CLIP encoder (requires model file)")
-print("   - LLM client (requires API key)")
-print("   - Product navigation through native DDS (requires a running Product)")
-print()
-print("Next steps:")
-print("   1. Test detector and encoder in a real environment")
-print("   2. Configure an LLM API key to test Slow Path")
-print("   3. Validate the full pipeline through ProductControl and native DDS in simulation")
-print("   4. Measure native runtime performance on the S100P/RDK X5 target")
-print()
-print("=" * 80)
+        traceback.print_exc()
+
+    print()
+
+    # ============================================================================
+    # Summary
+    # ============================================================================
+    print("=" * 80)
+    print("Test Summary")
+    print("=" * 80)
+    print()
+    print("[OK] Core module functionality verified")
+    print("[OK] Chinese tokenizer working")
+    print("[OK] Scene graph construction working")
+    print("[OK] Goal resolution logic working")
+    print("[OK] Action executor working")
+    print("[OK] Task decomposer working")
+    print()
+    print("[NOTE] The following were NOT tested:")
+    print("   - YOLO-World detector (requires model file)")
+    print("   - CLIP encoder (requires model file)")
+    print("   - LLM client (requires API key)")
+    print("   - Product navigation through native DDS (requires a running Product)")
+    print()
+    print("Next steps:")
+    print("   1. Test detector and encoder in a real environment")
+    print("   2. Configure an LLM API key to test Slow Path")
+    print("   3. Validate the full pipeline through ProductControl and native DDS in simulation")
+    print("   4. Measure native runtime performance on the S100P/RDK X5 target")
+    print()
+    print("=" * 80)
+
+
+if __name__ == "__main__":
+    main()

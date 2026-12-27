@@ -91,6 +91,11 @@ Push-Location $Root
 try {
     $env:CARGO_TARGET_DIR = $CargoTargetDir
 
+    $RustEnvScript = Join-Path $PSScriptRoot "rust_env.ps1"
+    if (Test-Path -LiteralPath $RustEnvScript -PathType Leaf) {
+        . $RustEnvScript
+    }
+
     $BuildArgs = @(
         "build",
         "-p", "lingtu_slam_rt",

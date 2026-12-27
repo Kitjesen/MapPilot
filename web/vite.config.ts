@@ -1,9 +1,14 @@
 import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
-import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { readFile, writeFile } from 'node:fs/promises'
 import { extname, join, resolve } from 'node:path'
 import { fileURLToPath, URL } from 'node:url'
-import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
+import { promisify } from 'node:util'
+import { brotliCompress, constants as zlibConstants, gzip } from 'node:zlib'
+
+const brotliCompressAsync = promisify(brotliCompress)
+const gzipAsync = promisify(gzip)
 
 // Change ROBOT_HOST to your robot's IP for local development
 const ROBOT_HOST = process.env.ROBOT_HOST || 'localhost:5050'
@@ -86,27 +91,39 @@ function precompressAssetsPlugin(): Plugin {
     configResolved(config) {
       outDir = resolve(config.root, config.build.outDir)
     },
-    closeBundle() {
+    async closeBundle() {
+      if (process.env.LINGTU_SKIP_PRECOMPRESS === '1') return
+      const releaseCompress = process.env.LINGTU_RELEASE_COMPRESS === '1'
+      const brotliQuality = releaseCompress ? 10 : 6
+      const gzipLevel = releaseCompress ? 9 : 6
       const assetsDir = join(outDir, 'assets')
-      for (const file of walkFiles(assetsDir)) {
+      const files = walkFiles(assetsDir).filter((file) => {
         const ext = extname(file).toLowerCase()
-        if (!COMPRESSIBLE_EXTS.has(ext)) continue
-        if (statSync(file).size < MIN_COMPRESS_BYTES) continue
-        const raw = readFileSync(file)
-        const mode = TEXT_EXTS.has(ext)
-          ? zlibConstants.BROTLI_MODE_TEXT
-          : zlibConstants.BROTLI_MODE_GENERIC
-        const br = brotliCompressSync(raw, {
-          params: {
-            [zlibConstants.BROTLI_PARAM_MODE]: mode,
-            [zlibConstants.BROTLI_PARAM_QUALITY]: 10,
-            [zlibConstants.BROTLI_PARAM_SIZE_HINT]: raw.length,
-          },
-        })
-        if (br.length < raw.length) writeFileSync(`${file}.br`, br)
-        const gz = gzipSync(raw, { level: 9 })
-        if (gz.length < raw.length) writeFileSync(`${file}.gz`, gz)
-      }
+        return COMPRESSIBLE_EXTS.has(ext) && statSync(file).size >= MIN_COMPRESS_BYTES
+      })
+      await Promise.all(
+        files.map(async (file) => {
+          const ext = extname(file).toLowerCase()
+          const raw = await readFile(file)
+          const mode = TEXT_EXTS.has(ext)
+            ? zlibConstants.BROTLI_MODE_TEXT
+            : zlibConstants.BROTLI_MODE_GENERIC
+          const [br, gz] = await Promise.all([
+            brotliCompressAsync(raw, {
+              params: {
+                [zlibConstants.BROTLI_PARAM_MODE]: mode,
+                [zlibConstants.BROTLI_PARAM_QUALITY]: brotliQuality,
+                [zlibConstants.BROTLI_PARAM_SIZE_HINT]: raw.length,
+              },
+            }),
+            gzipAsync(raw, { level: gzipLevel }),
+          ])
+          const writes: Promise<void>[] = []
+          if (br.length < raw.length) writes.push(writeFile(`${file}.br`, br))
+          if (gz.length < raw.length) writes.push(writeFile(`${file}.gz`, gz))
+          await Promise.all(writes)
+        }),
+      )
     },
   }
 }

@@ -139,105 +139,148 @@ def test_p0_supervised_scripts_authenticate_without_real_motion(
     field_dir = tmp_path / "scripts" / "gates" / "field"
     field_dir.mkdir(parents=True)
     log_dir = tmp_path / "logs"
-    for name in (script_name, "p0_route_safety.sh"):
-        source = (REPO_ROOT / "scripts" / "gates" / "field" / name).read_text(encoding="utf-8")
-        source = source.replace('LOG_DIR="${HOME}/data/nav_logs"', f"LOG_DIR={shlex.quote(log_dir.as_posix())}")
-        (field_dir / name).write_text(source, encoding="utf-8", newline="\n")
-
-    # Replace both side-effect boundaries before executing any copied script.
-    mock_curl = tmp_path / "mock_curl.py"
-    mock_curl.write_text('''import json, os, sys
-from pathlib import Path
-from urllib.parse import urlparse
-
-args = iter(sys.argv[1:])
-method, path, body, headers = "GET", "", None, []
-for arg in args:
-    if arg in ("-H", "--header"):
-        headers.append(next(args))
-    elif arg == "-X":
-        method = next(args)
-    elif arg in ("-d", "--data-binary"):
-        body = json.loads(next(args))
-    elif arg.startswith("http"):
-        path = urlparse(arg).path
-auth = [h for h in headers if h.startswith(("X-API-Key:", "Authorization:"))]
-key = os.environ["LINGTU_API_KEY"]
-if len(auth) != 1 or auth[0] not in ("X-API-Key: " + key, "Authorization: Bearer " + key):
-    raise SystemExit(22)
-log = Path(os.environ["MOCK_REQUESTS"])
-prior = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-with log.open("a") as handle:
-    handle.write(json.dumps({"method": method, "path": path, "body": body}) + "\\n")
-goal_sent = any(row.get("path") == "/api/v1/goal" for row in prior)
-if (method, path) == ("GET", "/api/v1/health"):
-    payload = {"has_odom": True}
-elif (method, path) == ("GET", "/api/v1/navigation/status"):
-    payload = {
-        "schema_version": 3,
-        "task": {"state": os.environ["MOCK_OUTCOME"] if goal_sent else "IDLE"},
-        "goal_admission": {"state": "ACCEPTING"},
-        "control": {"authority": "NONE", "resume_required": False},
-        "motion": {"permission": "CLEAR", "observation": "QUIET", "stop_confirmation": "NOT_REQUESTED"},
-    }
-elif (method, path) == ("POST", "/api/v1/navigation/plan"):
-    assert body == {"x": 1.25, "y": 0.5, "z": 0.0, "frame_id": "map"}
-    payload = {"feasible": True, "count": 2, "planner": "mock-native-planner"}
-elif (method, path) == ("POST", "/api/v1/goal"):
-    assert body["x"] == 1.25 and body["y"] == 0.5 and body["z"] == 0.0
-    assert body["frame_id"] == "map" and body["client_id"] == "p0_goto"
-    assert body["request_id"].startswith("p0-goto-")
-    payload = {"accepted": True}
-elif (method, path) == ("GET", "/api/v1/explore/status"):
-    started = any(row.get("path") == "/api/v1/explore/start" for row in prior)
-    ready = os.environ["MOCK_OUTCOME"] == "ready"
-    payload = {
-        "available": True,
-        "ready": ready,
-        "backend": "mock-native-explorer",
-        "state": "running" if started else "idle",
-        "exploring": started,
-        "planner": {"frontier_clusters": 1} if ready else None,
-        "reason": "" if ready else "waiting_snapshot",
-    }
-elif (method, path) == ("POST", "/api/v1/explore/start"):
-    assert body == {}
-    payload = {"accepted": True}
-else:
-    raise SystemExit(22)
-print(json.dumps(payload))
-''', encoding="utf-8")
-    (tmp_path / "scripts" / "lingtu").write_text('''#!/usr/bin/env bash
-python3 - "$@" <<'PY'
-import json, os, sys
-with open(os.environ["MOCK_REQUESTS"], "a") as handle:
-    handle.write(json.dumps({"method": "ProductControl", "args": sys.argv[1:]}) + "\\n")
-PY
-''', encoding="utf-8", newline="\n")
     request_log = tmp_path / "requests.jsonl"
-    environment = {
-        **os.environ,
-        "LINGTU_API_KEY": "supervised-script-test-key",
-        "TEST_PYTHON": Path(sys.executable).as_posix(),
-        "TEST_BASH": Path(bash).as_posix(),
-        "MOCK_CURL": mock_curl.as_posix(),
-        "MOCK_REQUESTS": request_log.as_posix(),
-        "MOCK_OUTCOME": outcome,
-        "MOCK_CONFIRMATION": confirmation,
-    }
-    for name in ("LINGTU_P0_GOAL_X", "LINGTU_P0_GOAL_Y", "LINGTU_P0_GOTO_TIMEOUT"):
-        environment.pop(name, None)
-    args = ["1.25", "0.5", "10"] if script_name == "p0_goto.sh" else ["1"]
-    if script_name == "p0_explore.sh" and outcome == "ready":
-        args += ["--map", "fixture-map"]
-    result = subprocess.run(
-        [bash, "-c", 'python3() { "$TEST_PYTHON" "$@"; }; '
-         'curl() { "$TEST_PYTHON" "$MOCK_CURL" "$@"; }; '
-         'export -f python3 curl; printf "%s\\n" "$MOCK_CONFIRMATION" | "$TEST_BASH" "$@"',
-         "supervised-script-test", (field_dir / script_name).as_posix(), *args],
-        env=environment, capture_output=True, text=True,
-        timeout=30, check=False,
+    api_key = "supervised-script-test-key"
+    lock = threading.Lock()
+    recorded_http: list[dict[str, object]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            self.reply()
+
+        def do_POST(self):
+            self.reply()
+
+        def reply(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length) if length else b""
+            body = json.loads(raw_body) if raw_body else None
+            auth = [
+                f"{name}: {value}"
+                for name, value in self.headers.items()
+                if name.lower() in ("x-api-key", "authorization")
+            ]
+            if len(auth) != 1 or auth[0].lower() not in (
+                f"x-api-key: {api_key}",
+                f"authorization: bearer {api_key}",
+            ):
+                self.send_response(401)
+                self.end_headers()
+                return
+            with lock:
+                prior = list(recorded_http)
+                entry = {"method": self.command, "path": self.path, "body": body}
+                recorded_http.append(entry)
+                with request_log.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(entry) + "\n")
+            goal_sent = any(row.get("path") == "/api/v1/goal" for row in prior)
+            status = 200
+            if (self.command, self.path) == ("GET", "/api/v1/health"):
+                payload = {"has_odom": True}
+            elif (self.command, self.path) == ("GET", "/api/v1/navigation/status"):
+                payload = {
+                    "schema_version": 3,
+                    "task": {"state": outcome if goal_sent else "IDLE"},
+                    "goal_admission": {"state": "ACCEPTING"},
+                    "control": {"authority": "NONE", "resume_required": False},
+                    "motion": {
+                        "permission": "CLEAR",
+                        "observation": "QUIET",
+                        "stop_confirmation": "NOT_REQUESTED",
+                    },
+                }
+            elif (self.command, self.path) == ("POST", "/api/v1/navigation/plan"):
+                assert body == {"x": 1.25, "y": 0.5, "z": 0.0, "frame_id": "map"}
+                payload = {"feasible": True, "count": 2, "planner": "mock-native-planner"}
+            elif (self.command, self.path) == ("POST", "/api/v1/goal"):
+                assert body["x"] == 1.25 and body["y"] == 0.5 and body["z"] == 0.0
+                assert body["frame_id"] == "map" and body["client_id"] == "p0_goto"
+                assert body["request_id"].startswith("p0-goto-")
+                payload = {"accepted": True}
+            elif (self.command, self.path) == ("GET", "/api/v1/explore/status"):
+                started = any(row.get("path") == "/api/v1/explore/start" for row in prior)
+                ready = outcome == "ready"
+                payload = {
+                    "available": True,
+                    "ready": ready,
+                    "backend": "mock-native-explorer",
+                    "state": "running" if started else "idle",
+                    "exploring": started,
+                    "planner": {"frontier_clusters": 1} if ready else None,
+                    "reason": "" if ready else "waiting_snapshot",
+                }
+            elif (self.command, self.path) == ("POST", "/api/v1/explore/start"):
+                assert body == {}
+                payload = {"accepted": True}
+            else:
+                status, payload = 404, {"error": "unexpected endpoint"}
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode())
+
+    (tmp_path / "scripts" / "lingtu").write_text(
+        '#!/usr/bin/env bash\n'
+        'printf \'{"method": "ProductControl", "args": [\' >> "$MOCK_REQUESTS"\n'
+        'sep=""\n'
+        'for a in "$@"; do\n'
+        '  printf \'%s"%s"\' "$sep" "$a" >> "$MOCK_REQUESTS"\n'
+        '  sep=", "\n'
+        'done\n'
+        'printf \']}\\n\' >> "$MOCK_REQUESTS"\n',
+        encoding="utf-8",
+        newline="\n",
     )
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        for name in (script_name, "p0_route_safety.sh"):
+            source = (REPO_ROOT / "scripts" / "gates" / "field" / name).read_text(encoding="utf-8")
+            source = source.replace("http://localhost:5050", base_url)
+            source = source.replace("http://127.0.0.1:5050", base_url)
+            source = source.replace('LOG_DIR="${HOME}/data/nav_logs"', f"LOG_DIR={shlex.quote(log_dir.as_posix())}")
+            (field_dir / name).write_text(source, encoding="utf-8", newline="\n")
+
+        environment = {
+            **os.environ,
+            "LINGTU_API_KEY": api_key,
+            "TEST_PYTHON": Path(sys.executable).as_posix(),
+            "TEST_BASH": Path(bash).as_posix(),
+            "MOCK_REQUESTS": request_log.as_posix(),
+            "MOCK_CONFIRMATION": confirmation,
+            "NO_PROXY": "127.0.0.1",
+        }
+        for name in ("LINGTU_P0_GOAL_X", "LINGTU_P0_GOAL_Y", "LINGTU_P0_GOTO_TIMEOUT"):
+            environment.pop(name, None)
+        args = ["1.25", "0.5", "10"] if script_name == "p0_goto.sh" else ["1"]
+        if script_name == "p0_explore.sh" and outcome == "ready":
+            args += ["--map", "fixture-map"]
+        try:
+            result = subprocess.run(
+                [
+                    bash,
+                    "-c",
+                    'python3() { "$TEST_PYTHON" "$@"; }; '
+                    'sleep() { SECONDS=$((SECONDS + ${1:-1})); }; '
+                    'export -f python3 sleep; printf "%s\\n" "$MOCK_CONFIRMATION" | "$TEST_BASH" "$@"',
+                    "supervised-script-test",
+                    (field_dir / script_name).as_posix(),
+                    *args,
+                ],
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
     assert result.returncode == expected_code, result.stdout + result.stderr
     calls = [json.loads(line) for line in request_log.read_text().splitlines()]
     requests = [(row["method"], row.get("path")) for row in calls]

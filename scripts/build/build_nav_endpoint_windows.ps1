@@ -49,25 +49,17 @@ try {
         . $RustEnvScript
     }
 
-    $BinBuildArgs = @(
+    $BuildArgs = @(
         "build",
         "-p", "lingtu_nav_rt",
-        "--bins"
-    ) + $CargoProfileArgs
-    & $CargoCommand.Source @BinBuildArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "cargo build (nav_rt bins) failed with exit code $LASTEXITCODE"
-    }
-
-    $LibBuildArgs = @(
-        "build",
         "-p", "lingtu_nav_client",
         "-p", "lingtu_inspection_core_rs",
+        "--bins",
         "--lib"
     ) + $CargoProfileArgs
-    & $CargoCommand.Source @LibBuildArgs
+    & $CargoCommand.Source @BuildArgs
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build (cdylibs) failed with exit code $LASTEXITCODE"
+        throw "cargo build (nav_rt bins + cdylibs) failed with exit code $LASTEXITCODE"
     }
 
     $OutDir = Join-Path $CargoTargetDir $CargoOutSubdir

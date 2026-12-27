@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 _REPO = Path(__file__).resolve().parents[1]
+_SIM_DIR = _REPO / "tests" / "sim"
 _WINDOWS_BASETEMP_ROOT = "ltp"
 
 for _path in (_REPO, _REPO / "src"):
@@ -131,6 +132,15 @@ def pytest_configure(config: pytest.Config) -> None:
                     os.environ["PATH"] = f"{git_bin}{os.pathsep}{os.environ.get('PATH', '')}"
     if _should_assign_windows_basetemp(config):
         config.option.basetemp = _make_windows_basetemp()
+
+
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """Skip collecting tests/sim when the marker expression unconditionally excludes `sim`."""
+    if collection_path == _SIM_DIR:
+        expr = f" {(getattr(config.option, 'markexpr', '') or '').strip().lower()} "
+        if " or " not in expr and " not sim " in expr:
+            return True
+    return None
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
