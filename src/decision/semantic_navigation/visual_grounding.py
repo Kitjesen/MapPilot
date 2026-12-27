@@ -941,3 +941,418 @@ def project_target_to_bbox(
     if x1 - x0 < 8 or y1 - y0 < 8:
         return None
     return x0, y0, x1, y1
+
+
+def _parse_distortion(D: Sequence[float] | np.ndarray | None) -> np.ndarray | None:
+    if D is None:
+        return None
+    arr = np.asarray(D, dtype=np.float64).reshape(-1)
+    if arr.size == 0:
+        return None
+    if not np.isfinite(arr).all():
+        raise ValueError("non_finite_distortion")
+    if float(np.max(np.abs(arr))) <= 1e-12:
+        return None
+    return arr
+
+
+def _unproject_pixels(
+    us: np.ndarray,
+    vs: np.ndarray,
+    ds: np.ndarray,
+    k_arr: np.ndarray,
+    T: np.ndarray,
+    d_arr: np.ndarray | None = None,
+) -> np.ndarray:
+    """Unproject image pixels (us, vs) at depths ds into Nx3 map-frame points."""
+    if d_arr is not None:
+        import cv2
+
+        pts = np.stack([us, vs], axis=1).reshape(-1, 1, 2).astype(np.float64)
+        rays = cv2.undistortPoints(pts, k_arr, d_arr).reshape(-1, 2)
+        xn, yn = rays[:, 0], rays[:, 1]
+    else:
+        fx, fy = float(k_arr[0, 0]), float(k_arr[1, 1])
+        cx, cy = float(k_arr[0, 2]), float(k_arr[1, 2])
+        xn = (us - cx) / fx
+        yn = (vs - cy) / fy
+    pts_c = np.column_stack((xn * ds, yn * ds, ds))
+    return pts_c @ T[:3, :3].T + T[:3, 3]
+
+
+def _foreground_cluster_mask(ds: np.ndarray, *, max_jump_m: float = 0.45) -> np.ndarray:
+    """Isolate foreground object depth cluster while rejecting rear wall and glass specular spikes."""
+    if ds.size < 5:
+        return np.ones(ds.size, dtype=bool)
+
+    work_mask = np.ones(ds.size, dtype=bool)
+    # Suppress sparse ultra-near specular glints (<0.35m) when the bbox lies in mid/far field.
+    med_all = float(np.median(ds))
+    if med_all > 0.90:
+        near_glint = ds < 0.35
+        n_glint = int(np.count_nonzero(near_glint))
+        if 0 < n_glint <= int(0.15 * ds.size) and (ds.size - n_glint) >= 5:
+            work_mask &= ~near_glint
+
+    sub = ds[work_mask]
+    q12, q25, q75 = (float(v) for v in np.percentile(sub, [12.0, 25.0, 75.0]))
+    iqr = q75 - q25
+    fg_anchor: float | None = None
+    band_q25 = min(1.2, max(0.35, 0.22 * q25))
+    if iqr > band_q25:
+        fg_anchor = q12 if (q25 - q12) > band_q25 else q25
+    else:
+        band_q12 = min(1.2, max(0.55, 0.35 * q12))
+        if (q75 - q12) > band_q12:
+            fg_anchor = q12
+
+    if fg_anchor is not None:
+        anchor_band = min(1.2, max(0.35, 0.22 * fg_anchor))
+        lo = min(fg_anchor - anchor_band, q12 - 0.25)
+        fg_mask = work_mask & (ds >= lo) & (ds <= fg_anchor + anchor_band)
+        min_fg = max(5, int(math.ceil(0.10 * sub.size)))
+        if int(np.count_nonzero(fg_mask)) >= min_fg:
+            fg_ds = ds[fg_mask]
+            fq25, fq75 = (float(v) for v in np.percentile(fg_ds, [25.0, 75.0]))
+            fiqr = max(0.05, fq75 - fq25)
+            cap = min(max_jump_m, 1.5 * fiqr) if fiqr > 0.25 else 1.5 * fiqr
+            refined = fg_mask & (ds >= fq25 - cap) & (ds <= fq75 + max(cap, 1.5 * fiqr))
+            if int(np.count_nonzero(refined)) >= 5:
+                return refined
+            return fg_mask
+
+    step = 1.5 * max(iqr, 0.08)
+    inliers = work_mask & (ds >= q25 - step) & (ds <= q75 + step)
+    return inliers if int(np.count_nonzero(inliers)) >= 5 else work_mask
+
+
+def _clip_scaled_bbox(
+    bbox: Sequence[int | float],
+    depth_h: int,
+    depth_w: int,
+    img_shape: Sequence[int] | None,
+) -> tuple[int, int, int, int] | None:
+    if not isinstance(bbox, Sequence) or len(bbox) < 4:
+        return None
+    coords = [float(v) for v in bbox[:4]]
+    if not all(math.isfinite(v) for v in coords):
+        return None
+    sx = 1.0
+    sy = 1.0
+    if img_shape is not None and len(img_shape) >= 2:
+        ih, iw = int(img_shape[0]), int(img_shape[1])
+        if iw > 0 and ih > 0:
+            sx = float(depth_w) / float(iw)
+            sy = float(depth_h) / float(ih)
+    x0 = max(0, min(depth_w, int(round(coords[0] * sx))))
+    y0 = max(0, min(depth_h, int(round(coords[1] * sy))))
+    x1 = max(0, min(depth_w, int(round(coords[2] * sx))))
+    y1 = max(0, min(depth_h, int(round(coords[3] * sy))))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return x0, y0, x1, y1
+
+
+def bbox_depth_quality(
+    depth_m: np.ndarray | None,
+    bbox: Sequence[int | float] | None,
+    *,
+    img_shape: Sequence[int] | None = None,
+    glass_mask: np.ndarray | None = None,
+    min_depth_m: float = 0.12,
+    max_depth_m: float = 20.0,
+) -> dict[str, Any]:
+    """Compute depth validity, glass IR-dropout ratio, bbox area ratio, and foreground depth."""
+    if depth_m is None or getattr(depth_m, "ndim", 0) < 2 or getattr(depth_m, "size", 0) == 0:
+        return {
+            "ok": False,
+            "valid_frac": 0.0,
+            "invalid_frac": 1.0,
+            "area_frac": 0.0,
+            "foreground_depth_m": None,
+            "glass_suspected": True,
+            "valid_pixels": 0,
+            "total_pixels": 0,
+            "bbox_px": [0, 0, 0, 0],
+        }
+    dh, dw = depth_m.shape[:2]
+    clipped = _clip_scaled_bbox(bbox, dh, dw, img_shape) if bbox is not None else None
+    if clipped is None:
+        return {
+            "ok": False,
+            "valid_frac": 0.0,
+            "invalid_frac": 1.0,
+            "area_frac": 0.0,
+            "foreground_depth_m": None,
+            "glass_suspected": False,
+            "valid_pixels": 0,
+            "total_pixels": 0,
+            "bbox_px": [0, 0, 0, 0],
+        }
+    x0, y0, x1, y1 = clipped
+    bw, bh = x1 - x0, y1 - y0
+    total_px = max(1, bw * bh)
+    area_frac = min(1.0, float(total_px) / float(max(1, dh * dw)))
+    roi_d = np.asarray(depth_m[y0:y1, x0:x1], dtype=np.float64)
+    valid_mask = np.isfinite(roi_d) & (roi_d >= float(min_depth_m)) & (roi_d <= float(max_depth_m))
+
+    glass_px = 0
+    if glass_mask is not None:
+        g_arr = np.asarray(glass_mask, dtype=bool)
+        if g_arr.shape[:2] == (dh, dw):
+            roi_g = g_arr[y0:y1, x0:x1]
+        elif g_arr.shape[:2] == (bh, bw):
+            roi_g = g_arr
+        else:
+            roi_g = None
+        if roi_g is not None:
+            glass_px = int(np.count_nonzero(roi_g))
+            valid_mask &= ~roi_g
+
+    valid_px = int(np.count_nonzero(valid_mask))
+    valid_frac = float(valid_px) / float(total_px)
+    invalid_frac = max(0.0, min(1.0, 1.0 - valid_frac))
+    glass_frac = float(glass_px) / float(total_px)
+
+    fg_depth: float | None = None
+    if valid_px > 0:
+        ds = roi_d[valid_mask]
+        inlier = _small_box_foreground_mask(ds) if area_frac < 0.015 else _foreground_cluster_mask(ds)
+        fg_depth = round(float(np.median(ds[inlier])), 4)
+
+    glass_suspected = bool(
+        invalid_frac > 0.45 or glass_frac > 0.25 or (area_frac > 0.55 and invalid_frac > 0.35)
+    )
+    return {
+        "ok": valid_px > 0,
+        "valid_frac": round(valid_frac, 4),
+        "invalid_frac": round(invalid_frac, 4),
+        "area_frac": round(area_frac, 4),
+        "foreground_depth_m": fg_depth,
+        "glass_suspected": glass_suspected,
+        "valid_pixels": valid_px,
+        "total_pixels": total_px,
+        "bbox_px": [x0, y0, x1, y1],
+    }
+
+
+def _small_box_foreground_mask(ds: np.ndarray, *, max_jump_m: float = 0.28) -> np.ndarray:
+    """Isolate the nearest compact depth mode for small tabletop boxes (<1.5% frame area)."""
+    if ds.size < 5:
+        return np.ones(ds.size, dtype=bool)
+    work_mask = np.ones(ds.size, dtype=bool)
+    med_all = float(np.median(ds))
+    if med_all > 0.90:
+        near_glint = ds < 0.35
+        n_glint = int(np.count_nonzero(near_glint))
+        if 0 < n_glint <= int(0.15 * ds.size) and (ds.size - n_glint) >= 5:
+            work_mask &= ~near_glint
+
+    sub = np.sort(ds[work_mask])
+    q08 = float(np.percentile(sub, 8.0))
+    span_lo = max(0.12, q08 - 0.10)
+    span_hi = min(float(sub[-1]) + 0.05, q08 + 1.25)
+    bin_w = max(0.06, min(0.14, 0.05 * max(0.4, q08)))
+    n_bins = max(2, min(28, int(math.ceil((span_hi - span_lo) / bin_w))))
+    hist, edges = np.histogram(sub, bins=n_bins, range=(span_lo, span_lo + n_bins * bin_w))
+    min_bin = max(3, int(math.ceil(0.14 * sub.size)))
+    peak_idx = next((idx for idx, cnt in enumerate(hist) if int(cnt) >= min_bin), -1)
+    if peak_idx >= 0:
+        mode_c = 0.5 * float(edges[peak_idx] + edges[peak_idx + 1])
+        half_w = min(max_jump_m, max(0.16, 0.10 * mode_c))
+        band = work_mask & (ds >= mode_c - half_w) & (ds <= mode_c + half_w)
+        if int(np.count_nonzero(band)) >= 5:
+            return band
+    return _foreground_cluster_mask(ds, max_jump_m=max_jump_m)
+
+
+def bbox_to_map_coords(
+    bbox_px: Sequence[int | float] | None,
+    depth: np.ndarray,
+    K: np.ndarray,
+    cam_to_world: np.ndarray,
+    *,
+    mask: np.ndarray | None = None,
+    glass_mask: np.ndarray | None = None,
+    label: str = "",
+    standoff_m: float = 0.85,
+    robot_xy: tuple[float, float] | None = None,
+    D: Sequence[float] | np.ndarray | None = None,
+    min_depth_m: float = 0.12,
+    max_depth_m: float = 20.0,
+) -> dict[str, Any]:
+    """Convert a 2D object box or mask into map (x, y, z) and approach pose, filtering background/glass leakage."""
+    if depth is None or getattr(depth, "ndim", 0) < 2 or getattr(depth, "size", 0) == 0:
+        return {"ok": False, "error": "depth_unavailable"}
+    k_arr = np.asarray(K, dtype=np.float64)
+    T = np.asarray(cam_to_world, dtype=np.float64)
+    if k_arr.shape != (3, 3) or T.shape != (4, 4) or not np.isfinite(k_arr).all() or not np.isfinite(T).all():
+        return {"ok": False, "error": "invalid_camera_calibration"}
+    fx, fy = float(k_arr[0, 0]), float(k_arr[1, 1])
+    if fx <= 1e-6 or fy <= 1e-6:
+        return {"ok": False, "error": "invalid_intrinsics"}
+    try:
+        d_arr = _parse_distortion(D)
+    except (ValueError, TypeError):
+        return {"ok": False, "error": "invalid_distortion"}
+
+    h, w = depth.shape[:2]
+    mask_arr = np.asarray(mask, dtype=bool) if mask is not None else None
+    glass_arr = np.asarray(glass_mask, dtype=bool) if glass_mask is not None else None
+    if bbox_px is None:
+        if mask_arr is None or mask_arr.shape[:2] != (h, w):
+            return {"ok": False, "error": "invalid_bbox"}
+        mys, mxs = np.nonzero(mask_arr)
+        if mys.size == 0:
+            return {"ok": False, "error": "empty_mask"}
+        x0, y0, x1, y1 = int(mxs.min()), int(mys.min()), int(mxs.max()) + 1, int(mys.max()) + 1
+    else:
+        if not isinstance(bbox_px, Sequence) or len(bbox_px) != 4:
+            return {"ok": False, "error": "invalid_bbox"}
+        coords = [float(v) for v in bbox_px]
+        if not all(math.isfinite(v) for v in coords):
+            return {"ok": False, "error": "invalid_bbox"}
+        x0 = max(0, min(w, int(round(coords[0]))))
+        y0 = max(0, min(h, int(round(coords[1]))))
+        x1 = max(0, min(w, int(round(coords[2]))))
+        y1 = max(0, min(h, int(round(coords[3]))))
+        if x1 <= x0 or y1 <= y0:
+            return {"ok": False, "error": "invalid_bbox"}
+
+    roi_d = np.asarray(depth[y0:y1, x0:x1], dtype=np.float64)
+    valid_mask = np.isfinite(roi_d) & (roi_d >= float(min_depth_m)) & (roi_d <= float(max_depth_m))
+    if mask_arr is not None:
+        if mask_arr.shape[:2] == (h, w):
+            roi_m = mask_arr[y0:y1, x0:x1]
+        elif mask_arr.shape[:2] == (y1 - y0, x1 - x0):
+            roi_m = mask_arr
+        else:
+            return {"ok": False, "error": "invalid_mask_shape"}
+        valid_mask &= roi_m
+
+    glass_filtered = 0
+    if glass_arr is not None:
+        if glass_arr.shape[:2] == (h, w):
+            roi_g = glass_arr[y0:y1, x0:x1]
+        elif glass_arr.shape[:2] == (y1 - y0, x1 - x0):
+            roi_g = glass_arr
+        else:
+            return {"ok": False, "error": "invalid_glass_mask_shape"}
+        glass_filtered = int(np.count_nonzero(valid_mask & roi_g))
+        valid_mask &= ~roi_g
+
+    ys_rel, xs_rel = np.nonzero(valid_mask)
+    valid_count = int(ys_rel.size)
+    bw, bh = x1 - x0, y1 - y0
+    total_px = max(1, bw * bh)
+    area_frac = min(1.0, float(total_px) / float(max(1, h * w)))
+    valid_frac_box = float(valid_count) / float(total_px)
+    invalid_frac_box = max(0.0, min(1.0, 1.0 - valid_frac_box))
+    glass_suspected = bool(
+        invalid_frac_box > 0.45
+        or (float(glass_filtered) / float(total_px)) > 0.25
+        or (area_frac > 0.55 and invalid_frac_box > 0.35)
+    )
+    if valid_count == 0:
+        return {"ok": False, "error": "no_valid_depth_in_bbox", "bbox_px": [x0, y0, x1, y1]}
+
+    # Reject projecting sparse glass-pane speckles on oversized CLIP/sub-crop regions.
+    if mask_arr is None and area_frac > 0.55 and invalid_frac_box > 0.45:
+        return {
+            "ok": False,
+            "error": "glass_dropout_oversized_bbox",
+            "bbox_px": [x0, y0, x1, y1],
+            "area_frac": round(area_frac, 4),
+            "valid_frac": round(valid_frac_box, 4),
+            "invalid_frac": round(invalid_frac_box, 4),
+            "glass_suspected": True,
+            "valid_pixels": valid_count,
+            "glass_filtered_pixels": glass_filtered,
+        }
+
+    is_small_box = mask_arr is None and area_frac < 0.015
+    used_inner = False
+    if is_small_box and bw >= 6 and bh >= 6:
+        # Restrict sampling to the central 55% of small tabletop boxes to suppress desk/wall bleed.
+        in_w = max(4, int(round(0.55 * bw)))
+        in_h = max(4, int(round(0.55 * bh)))
+        mx0 = max(0, (bw - in_w) // 2)
+        my0 = max(0, (bh - in_h) // 2)
+        mx1 = min(bw, mx0 + in_w)
+        my1 = min(bh, my0 + in_h)
+        inner_y, inner_x = np.nonzero(valid_mask[my0:my1, mx0:mx1])
+        if inner_y.size >= 5:
+            ys_rel = inner_y + my0
+            xs_rel = inner_x + mx0
+            used_inner = True
+
+    ds = roi_d[ys_rel, xs_rel]
+    if mask_arr is None:
+        inlier_mask = _small_box_foreground_mask(ds) if (is_small_box or used_inner) else _foreground_cluster_mask(ds)
+    elif ds.size >= 5:
+        q25, q75 = (float(v) for v in np.percentile(ds, [25.0, 75.0]))
+        step = 1.5 * max(q75 - q25, 0.10)
+        cand = (ds >= q25 - step) & (ds <= q75 + step)
+        inlier_mask = cand if int(np.count_nonzero(cand)) >= max(3, ds.size // 2) else np.ones(ds.size, dtype=bool)
+    else:
+        inlier_mask = np.ones(ds.size, dtype=bool)
+
+    fg_us = xs_rel[inlier_mask].astype(np.float64) + float(x0)
+    fg_vs = ys_rel[inlier_mask].astype(np.float64) + float(y0)
+    fg_ds = ds[inlier_mask]
+    try:
+        fg_pts_w = _unproject_pixels(fg_us, fg_vs, fg_ds, k_arr, T, d_arr)
+    except Exception:
+        return {"ok": False, "error": "invalid_distortion"}
+
+    center_w = np.median(fg_pts_w, axis=0)
+    cx_w, cy_w, cz_w = (float(center_w[0]), float(center_w[1]), float(center_w[2]))
+    fg_depth_m = float(np.median(fg_ds))
+    extent_w = (np.max(fg_pts_w, axis=0) - np.min(fg_pts_w, axis=0)) if fg_pts_w.shape[0] >= 2 else np.zeros(3)
+
+    inlier_n = int(fg_pts_w.shape[0])
+    fg_iqr = float(np.percentile(fg_ds, 75.0) - np.percentile(fg_ds, 25.0)) if inlier_n >= 4 else 0.0
+    support = min(1.0, inlier_n / 25.0)
+    tightness = math.exp(-max(0.0, fg_iqr))
+    valid_frac = min(1.0, (inlier_n / max(1, valid_count)) * 2.0)
+    confidence = max(0.0, min(1.0, 0.55 * support + 0.30 * tightness + 0.15 * valid_frac))
+
+    ox, oy = (float(robot_xy[0]), float(robot_xy[1])) if robot_xy is not None else (float(T[0, 3]), float(T[1, 3]))
+    dx, dy = cx_w - ox, cy_w - oy
+    planar = math.hypot(dx, dy)
+    eff_standoff = max(0.0, float(standoff_m))
+    if planar <= 1e-6:
+        gx, gy = ox, oy
+        goal_yaw = math.atan2(float(T[1, 2]), float(T[0, 2]))
+    else:
+        ux, uy = dx / planar, dy / planar
+        travel = max(0.0, planar - eff_standoff)
+        gx = ox + ux * travel
+        gy = oy + uy * travel
+        goal_yaw = math.atan2(dy, dx)
+
+    return {
+        "ok": True,
+        "label": str(label or ""),
+        "frame_id": "map",
+        "bbox_px": [x0, y0, x1, y1],
+        "x": round(cx_w, 3),
+        "y": round(cy_w, 3),
+        "z": round(cz_w, 3),
+        "map_xyz": [round(cx_w, 3), round(cy_w, 3), round(cz_w, 3)],
+        "depth_m": round(fg_depth_m, 3),
+        "extent_m": [round(float(v), 3) for v in extent_w],
+        "confidence": round(confidence, 3),
+        "foreground_pixels": inlier_n,
+        "valid_pixels": valid_count,
+        "area_frac": round(area_frac, 4),
+        "valid_frac": round(valid_frac_box, 4),
+        "invalid_frac": round(invalid_frac_box, 4),
+        "glass_suspected": glass_suspected,
+        "glass_filtered_pixels": glass_filtered,
+        "goal_xy": [round(gx, 3), round(gy, 3)],
+        "goal_z": round(cz_w, 3),
+        "goal_yaw": round(goal_yaw, 4),
+        "standoff_m": round(eff_standoff, 3),
+    }
+

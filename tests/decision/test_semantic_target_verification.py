@@ -405,3 +405,87 @@ def test_real_llm_module_routes_image_request_and_response(harness):
         assert len(seen[0][1]["content"]) == 3
     finally:
         llm.stop()
+
+
+def _confirm_at_1_85m(h, *, preview_fn=None, reject_dispatch=False):
+    mod = h.module
+    mod._approach_dist = 1.5
+    mod._visual_search = True
+    mod._instruction_owner = "owner-close-in"
+    h.reach()
+    mod._visual_grounded_targets["chair-1"] = mod._verification.target
+    if preview_fn is not None:
+        h.modules["nav.commands"].preview_plan = preview_fn
+    if reject_dispatch:
+        h.modules["nav.commands"].send_goal = (
+            lambda x, y, z, yaw, *, task_id, request_id, acceptance_radius_m=None, continue_motion=False:
+            NavigationCommandReceipt(
+                accepted=False, kind=NavigationCommandKind.GOAL,
+                task_id=task_id, request_id=request_id, reason="close_in_rejected",
+                endpoint_timestamp_s=100.0,
+            )
+        )
+    h.observe(100.1, robot_position=(0.15, 0.0, 0.3))
+    h.await_request()
+    h.reply("match")
+    h.observe(100.7, robot_position=(0.15, 0.0, 0.3))
+    h.await_request()
+    h.goal_sent.clear()
+    h.completed.clear()
+    h.reply("match")
+    return mod
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_state", "expected_status", "expected_reason"),
+    [
+        ("preview_unavailable", "unavailable", "TARGET_VERIFICATION_UNAVAILABLE", "close_in_preview_unavailable"),
+        ("no_feasible_path", "uncertain", "TARGET_UNCONFIRMED", "close_in_no_feasible_path"),
+        ("dispatch_rejected", "unavailable", "TARGET_VERIFICATION_UNAVAILABLE", "observation_goal_rejected"),
+        ("arrival_too_far", "uncertain", "TARGET_UNCONFIRMED", "close_in_distance_exceeded"),
+        ("timeout", "timeout", "TARGET_VERIFICATION_TIMEOUT", "close_in_verification_timeout"),
+        ("nav_failed", "uncertain", "TARGET_UNCONFIRMED", "observation_navigation_failed"),
+    ],
+)
+def test_close_in_failure_exits_at_1_85m_never_confirm(
+    harness, mode, expected_state, expected_status, expected_reason,
+):
+    h = harness
+    if mode == "preview_unavailable":
+        h.modules["nav.commands"].preview_plan = None
+    preview_fn = (lambda *args: {"feasible": False}) if mode == "no_feasible_path" else None
+    mod = _confirm_at_1_85m(h, preview_fn=preview_fn, reject_dispatch=(mode == "dispatch_rejected"))
+    ver = mod._verification
+    assert ver is not None
+    if mode in {"arrival_too_far", "timeout", "nav_failed"}:
+        assert h.goal_sent.wait(1.0)
+        assert len(h.goals) == 2
+        if mode == "arrival_too_far":
+            # Robot pose remained at 1.85 m on REACHED; must fail rather than confirm.
+            h.reach(NavigationGoalState.REACHED)
+        elif mode == "nav_failed":
+            h.reach(NavigationGoalState.FAILED)
+        else:
+            mod._expire_target_verification(ver)
+    assert h.completed.wait(1.0)
+    assert ver.state == expected_state
+    assert ver.reason == expected_reason
+    assert h.statuses[-1] == expected_status
+    assert "COMPLETED" not in h.statuses
+    owned = mod.owned_instruction_status("owner-close-in")
+    assert owned["terminal"] is True and owned["success"] is False
+
+
+def test_close_in_happy_path_confirms_within_approach_dist(harness):
+    h = harness
+    mod = _confirm_at_1_85m(h)
+    assert h.goal_sent.wait(1.0)
+    assert len(h.goals) == 2
+    assert "COMPLETED" not in h.statuses
+    h.observe(101.2, robot_position=(0.80, 0.0, 0.3))
+    h.reach(NavigationGoalState.REACHED)
+    assert h.completed.wait(1.0)
+    assert mod._verification.state == "confirmed"
+    assert h.statuses[-1] == "COMPLETED"
+    owned = mod.owned_instruction_status("owner-close-in")
+    assert owned["terminal"] is True and owned["success"] is True

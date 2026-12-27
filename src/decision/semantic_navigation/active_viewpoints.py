@@ -31,6 +31,10 @@ _FRONTIER_REASON_LABELS = (
     "checked_absent_support",
     "room_semantic_prior",
     "low_prior_room",
+    "taboo_zone",
+    "stale_zone_revisit",
+    "unvisited_room_curiosity",
+    "cross_room_doorway_exit",
 )
 
 
@@ -289,6 +293,140 @@ def propose_inspection_views(
     return selected
 
 
+def _segment_point_dist(
+    ax: float, ay: float, bx: float, by: float, px: float, py: float,
+) -> float:
+    vx, vy = bx - ax, by - ay
+    denom = vx * vx + vy * vy
+    if denom <= 1e-12:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / denom))
+    return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
+
+
+def propose_nbv_verification_pose(
+    target_xyz: Sequence[float],
+    failed_observer_xy: Sequence[float],
+    *,
+    standoff_m: float = 1.45,
+    obstacles_xy: Sequence[Sequence[float]] = (),
+    angle_offsets_deg: Sequence[float] = (45.0, -45.0, 90.0, -90.0, 135.0),
+) -> InspectionCandidate | None:
+    """Propose an unobstructed offset inspection pose after occluded/glass close-up verification fails."""
+    if len(target_xyz) < 2 or len(failed_observer_xy) < 2:
+        return None
+    tx, ty = float(target_xyz[0]), float(target_xyz[1])
+    tz = float(target_xyz[2]) if len(target_xyz) >= 3 else 0.0
+    ox, oy = float(failed_observer_xy[0]), float(failed_observer_xy[1])
+    if not all(math.isfinite(v) for v in (tx, ty, tz, ox, oy)):
+        return None
+
+    rad = max(0.55, float(standoff_m))
+    res = 0.20
+    half_extent = max(3.6, rad + 1.8)
+    n_cells = int(math.ceil((2.0 * half_extent) / res))
+    origin = -0.5 * n_cells * res
+    # Build target-centered occupancy so scalar grid origin works at arbitrary world coordinates.
+    grid = np.full((n_cells, n_cells), _CELL_FREE, dtype=np.uint8)
+
+    local_obs: list[tuple[float, float]] = []
+    infl_cells = max(1, int(round(0.40 / res)))
+    tix = int(math.floor((0.0 - origin) / res))
+    tiy = int(math.floor((0.0 - origin) / res))
+    for obs in obstacles_xy:
+        if len(obs) < 2:
+            continue
+        lx, ly = float(obs[0]) - tx, float(obs[1]) - ty
+        if not (math.isfinite(lx) and math.isfinite(ly)):
+            continue
+        local_obs.append((lx, ly))
+        cix = int(math.floor((lx - origin) / res))
+        ciy = int(math.floor((ly - origin) / res))
+        for dy in range(-infl_cells, infl_cells + 1):
+            for dx in range(-infl_cells, infl_cells + 1):
+                gx, gy = cix + dx, ciy + dy
+                if 0 <= gx < n_cells and 0 <= gy < n_cells and math.hypot(dx * res, dy * res) <= 0.42:
+                    if math.hypot((gx + 0.5) * res + origin, (gy + 0.5) * res + origin) > 0.30:
+                        grid[gy, gx] = _CELL_OCCUPIED
+    if 0 <= tix < n_cells and 0 <= tiy < n_cells:
+        grid[tiy, tix] = _CELL_FREE
+
+    local_failed = (ox - tx, oy - ty)
+    base_az = math.atan2(local_failed[1], local_failed[0]) if math.hypot(*local_failed) > 1e-4 else 0.0
+    hint = MemorySiteHint(
+        site="nbv_verify",
+        label="",
+        position=(0.0, 0.0, tz),
+        state="blocked",
+        age_s=0.0,
+        blocked_observer_poses=(local_failed,),
+    )
+    local_cands = propose_inspection_views(
+        grid,
+        origin,
+        res,
+        hint,
+        local_failed,
+        robot_z=tz,
+        radii=(rad,),
+        n_angles=24,
+        dist_weight=0.15,
+        max_views=12,
+    )
+    if not local_cands:
+        return None
+
+    min_escape_rad = math.radians(20.0)
+    clear_cands: list[tuple[InspectionCandidate, float]] = []
+    for cand in local_cands:
+        az = math.atan2(cand.y, cand.x)
+        if abs(_wrap_angle(az - base_az)) < min_escape_rad:
+            continue
+        if any(
+            math.hypot(cand.x - lx, cand.y - ly) < 0.42
+            or (math.hypot(lx, ly) > 0.30 and _segment_point_dist(cand.x, cand.y, 0.0, 0.0, lx, ly) < 0.32)
+            for lx, ly in local_obs
+        ):
+            continue
+        clear_cands.append((cand, az))
+    if not clear_cands:
+        return None
+
+    chosen: InspectionCandidate | None = None
+    tol = math.radians(26.0)
+    for deg in angle_offsets_deg:
+        desired_az = _wrap_angle(base_az + math.radians(float(deg)))
+        matching = [
+            (abs(_wrap_angle(az - desired_az)), cand)
+            for cand, az in clear_cands
+            if abs(_wrap_angle(az - desired_az)) <= tol
+        ]
+        if matching:
+            matching.sort(key=lambda pair: (pair[0], -pair[1].score))
+            chosen = matching[0][1]
+            break
+    if chosen is None:
+        chosen = max(clear_cands, key=lambda pair: pair[0].score)[0]
+
+    wx = round(tx + chosen.x, 4)
+    wy = round(ty + chosen.y, 4)
+    yaw = round(math.atan2(ty - wy, tx - wx), 4)
+    return InspectionCandidate(
+        x=wx,
+        y=wy,
+        z=round(tz, 4),
+        yaw=yaw,
+        score=chosen.score,
+        gain=chosen.gain,
+        occlusion_escape=chosen.occlusion_escape,
+        mark_vis=chosen.mark_vis,
+        travel_m=round(math.hypot(wx - ox, wy - oy), 4),
+        site=chosen.site,
+        reason="occlusion_escape",
+        requires_authorization=False,
+    )
+
+
 def _label_matches(hint_label: str, target_label: str) -> bool:
     q = target_label.strip().lower()
     if not q:
@@ -328,18 +466,33 @@ _HARD_SUPPRESS_REASONS = frozenset(
 
 def _apply_frontier_modifiers(
     ranked: list[dict[str, Any]],
-    taboo_penalties: Sequence[float] | None,
-    freshness_bonuses: Sequence[float] | None,
+    taboo_penalties: Sequence[float] | None = None,
+    freshness_bonuses: Sequence[float] | None = None,
+    *,
+    doorway_exit_bonuses: Sequence[float] | None = None,
+    unvisited_bonuses: Sequence[float] | None = None,
 ) -> None:
     n_taboo = len(taboo_penalties) if taboo_penalties is not None else 0
     n_fresh = len(freshness_bonuses) if freshness_bonuses is not None else 0
+    n_door = len(doorway_exit_bonuses) if doorway_exit_bonuses is not None else 0
+    n_unvis = len(unvisited_bonuses) if unvisited_bonuses is not None else 0
     for idx, item in enumerate(ranked):
         taboo_adj = _norm_taboo(taboo_penalties[idx]) if idx < n_taboo else 0.0
         raw_fresh = _norm_freshness(freshness_bonuses[idx]) if idx < n_fresh else 0.0
         fresh_adj = raw_fresh if raw_fresh >= 0.005 else 0.0
+        door_adj = 0.0
+        if idx < n_door:
+            d_val = float(doorway_exit_bonuses[idx])
+            if math.isfinite(d_val) and d_val > 1e-6:
+                door_adj = min(0.35, d_val)
+        unvis_adj = 0.0
+        if idx < n_unvis:
+            u_val = float(unvisited_bonuses[idx])
+            if math.isfinite(u_val) and u_val > 1e-6:
+                unvis_adj = min(0.30, u_val)
         reasons = [r for r in str(item.get("memory_reason", "")).split(",") if r]
         hard_suppressed = any(r in _HARD_SUPPRESS_REASONS for r in reasons)
-        if taboo_adj == 0.0 and fresh_adj == 0.0 and not hard_suppressed:
+        if taboo_adj == 0.0 and fresh_adj == 0.0 and door_adj == 0.0 and unvis_adj == 0.0 and not hard_suppressed:
             continue
 
         prev_score = float(item.get("score", 0.0))
@@ -347,14 +500,16 @@ def _apply_frontier_modifiers(
         base_score = prev_score - prev_delta
 
         if taboo_adj < -1e-6 or hard_suppressed:
-            # Keep hard blockages and active taboo strictly dominant over stale/prior bonuses.
+            # Keep hard blockages and active taboo strictly dominant over stale/prior/curiosity bonuses.
             fresh_adj = 0.0
+            door_adj = 0.0
+            unvis_adj = 0.0
             capped_prev = min(prev_delta, -0.10) if hard_suppressed else min(prev_delta, 0.0)
             new_delta = capped_prev + taboo_adj
         else:
-            new_delta = prev_delta + fresh_adj
+            new_delta = prev_delta + fresh_adj + door_adj + unvis_adj
 
-        if new_delta == prev_delta and taboo_adj >= -1e-6 and fresh_adj <= 1e-6:
+        if new_delta == prev_delta and taboo_adj >= -1e-6 and fresh_adj <= 1e-6 and door_adj <= 1e-6 and unvis_adj <= 1e-6:
             continue
 
         item["score"] = round(base_score + new_delta, 5)
@@ -363,6 +518,10 @@ def _apply_frontier_modifiers(
             reasons.append("taboo_zone")
         if fresh_adj > 1e-6:
             reasons.append("stale_zone_revisit")
+        if door_adj > 1e-6:
+            reasons.append("cross_room_doorway_exit")
+        if unvis_adj > 1e-6:
+            reasons.append("unvisited_room_curiosity")
         if reasons:
             item["memory_reason"] = ",".join(dict.fromkeys(reasons))
 
@@ -386,12 +545,16 @@ def score_frontiers_with_memory(
     absent_penalty: float = 0.25,
     taboo_penalties: Sequence[float] = (),
     freshness_bonuses: Sequence[float] = (),
+    doorway_exit_bonuses: Sequence[float] = (),
+    unvisited_bonuses: Sequence[float] = (),
 ) -> list[dict[str, Any]]:
-    """Re-rank frontier candidates using site refutation, relocation halos, anchors, and room priors."""
+    """Re-rank frontier candidates using site refutation, relocation halos, anchors, ECROM priors, taboo, freshness, and cross-room curiosity."""
     if not frontiers:
         return []
     has_taboo = taboo_penalties is not None and len(taboo_penalties) > 0
     has_fresh = freshness_bonuses is not None and len(freshness_bonuses) > 0
+    has_door = doorway_exit_bonuses is not None and len(doorway_exit_bonuses) > 0
+    has_unvis = unvisited_bonuses is not None and len(unvisited_bonuses) > 0
     matching_hints = [h for h in hints if _label_matches(h.label, target_label)]
     anchor_xy = [(float(ax), float(ay)) for ax, ay in anchor_positions]
     absent_xy = [(float(ex), float(ey)) for ex, ey in absent_support_positions]
@@ -457,7 +620,13 @@ def score_frontiers_with_memory(
             if codes:
                 item["memory_reason"] = ",".join(_FRONTIER_REASON_LABELS[c] for c in codes)
             ranked.append(item)
-        _apply_frontier_modifiers(ranked, taboo_penalties if has_taboo else None, freshness_bonuses if has_fresh else None)
+        _apply_frontier_modifiers(
+            ranked,
+            taboo_penalties if has_taboo else None,
+            freshness_bonuses if has_fresh else None,
+            doorway_exit_bonuses=doorway_exit_bonuses if has_door else None,
+            unvisited_bonuses=unvisited_bonuses if has_unvis else None,
+        )
         ranked.sort(key=lambda row: float(row.get("score", 0.0)), reverse=True)
         return ranked
 
@@ -557,6 +726,12 @@ def score_frontiers_with_memory(
             item["memory_reason"] = ",".join(dict.fromkeys(reasons))
         ranked.append(item)
 
-    _apply_frontier_modifiers(ranked, taboo_penalties if has_taboo else None, freshness_bonuses if has_fresh else None)
+    _apply_frontier_modifiers(
+        ranked,
+        taboo_penalties if has_taboo else None,
+        freshness_bonuses if has_fresh else None,
+        doorway_exit_bonuses=doorway_exit_bonuses if has_door else None,
+        unvisited_bonuses=unvisited_bonuses if has_unvis else None,
+    )
     ranked.sort(key=lambda row: float(row.get("score", 0.0)), reverse=True)
     return ranked

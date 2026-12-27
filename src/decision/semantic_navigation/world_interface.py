@@ -12,6 +12,7 @@ import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any
 
 import cv2
@@ -35,6 +36,17 @@ _LANDMARK_COLORS: dict[str, tuple[int, int, int]] = {
     "desk": (135, 185, 235),
     "refrigerator": (220, 220, 220),
     "houseplant": (90, 225, 110),
+    "laptop": (240, 190, 110),
+    "coffee cart": (100, 185, 250),
+    "tool chest": (95, 210, 255),
+    "tool cart": (95, 210, 255),
+    "workbench": (140, 195, 230),
+    "server rack": (225, 150, 120),
+    "fire extinguisher": (70, 90, 245),
+    "first aid kit": (90, 235, 175),
+    "hard hat": (80, 220, 250),
+    "cable reel": (160, 195, 235),
+    "hand truck": (180, 200, 210),
 }
 _LANDMARK_COLORS_LIST: list[tuple[str, tuple[int, int, int]]] = list(_LANDMARK_COLORS.items())
 
@@ -168,6 +180,149 @@ def _unpack_occupancy_overlay(
     return raw, origin_x, origin_y, res_m
 
 
+def _boxes_overlap(
+    a: tuple[int, int, int, int],
+    b: tuple[int, int, int, int],
+    margin: int = 5,
+) -> bool:
+    return not (
+        a[2] + margin <= b[0]
+        or a[0] >= b[2] + margin
+        or a[3] + margin <= b[1]
+        or a[1] >= b[3] + margin
+    )
+
+
+def plan_topdown_label_boxes(
+    requests: Sequence[tuple[int, int, str, tuple[int, int, int], float, int]],
+    size_px: int,
+    *,
+    reserved_boxes: Sequence[tuple[int, int, int, int]] = (),
+    avoid_mask: np.ndarray | None = None,
+) -> list[dict[str, Any]]:
+    """Place top-down labels without 2D bounding-box overlaps using radial offset search.
+
+    Each request is ``(anchor_x, anchor_y, text, color_bgr, font_scale, priority)`` where
+    smaller ``priority`` values are placed first. When ``avoid_mask`` is given (e.g.
+    occupied wall geometry), placements that stay off ``avoid_mask`` are preferred first.
+    """
+    occupied: list[tuple[int, int, int, int]] = [tuple(int(v) for v in b) for b in reserved_boxes]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    pad_x, pad_y = 4, 3
+    base_offsets: tuple[tuple[int, int], ...] = (
+        (8, -6),
+        (8, 14),
+        (-1, -6),   # sentinel: left of anchor (-w - 8)
+        (-1, 14),   # sentinel: left-below
+        (-2, -14),  # sentinel: centered above
+        (-2, 18),   # sentinel: centered below
+    )
+    ring_radii = (24, 38, 54, 72)
+    ring_angles = (0.0, 0.785, -0.785, 1.571, -1.571, 2.356, -2.356, math.pi)
+    has_mask = avoid_mask is not None and getattr(avoid_mask, "shape", ())[:2] == (size_px, size_px)
+    placed: list[dict[str, Any]] = []
+
+    ordered = sorted(enumerate(requests), key=lambda item: (item[1][5], item[0]))
+    for _, (ax, ay, raw_text, color, font_scale, priority) in ordered:
+        text = "".join(ch if 32 <= ord(ch) < 127 else "" for ch in str(raw_text or "")).strip()
+        if not text:
+            continue
+        if ax < -16 or ay < -16 or ax >= size_px + 16 or ay >= size_px + 16:
+            continue
+        (tw, th), baseline = cv2.getTextSize(text, font, float(font_scale), 1)
+        bw = tw + 2 * pad_x
+        bh = th + baseline + 2 * pad_y
+
+        candidates: list[tuple[int, int]] = []
+        for ox, oy in base_offsets:
+            if ox == -1:
+                candidates.append((ax - bw - 10, ay + oy - bh // 2))
+            elif ox == -2:
+                candidates.append((ax - bw // 2, ay + oy - bh // 2))
+            else:
+                candidates.append((ax + ox + 2, ay + oy - bh // 2))
+        for rad in ring_radii:
+            for ang in ring_angles:
+                cx_t = int(round(ax + rad * math.cos(ang))) - bw // 2
+                cy_t = int(round(ay + rad * math.sin(ang))) - bh // 2
+                candidates.append((cx_t, cy_t))
+
+        chosen_box: tuple[int, int, int, int] | None = None
+        fallback_box: tuple[int, int, int, int] | None = None
+        fallback_hits = 10**9
+        for bx0, by0 in candidates:
+            bx1 = bx0 + bw
+            by1 = by0 + bh
+            if bx0 < 4 or by0 < 4 or bx1 > size_px - 4 or by1 > size_px - 4:
+                continue
+            # Include 1px pill border in collision check so adjacent pill borders never touch.
+            padded = (bx0 - 1, by0 - 1, bx1 + 1, by1 + 1)
+            if any(_boxes_overlap(padded, occ) for occ in occupied):
+                continue
+            cand = (bx0, by0, bx1, by1)
+            if has_mask:
+                hits = int(np.count_nonzero(avoid_mask[by0:by1, bx0:bx1]))
+                if hits == 0:
+                    chosen_box = cand
+                    break
+                if hits < fallback_hits:
+                    fallback_hits = hits
+                    fallback_box = cand
+            else:
+                chosen_box = cand
+                break
+        if chosen_box is None:
+            chosen_box = fallback_box
+        if chosen_box is None:
+            continue
+        occupied.append((chosen_box[0] - 1, chosen_box[1] - 1, chosen_box[2] + 1, chosen_box[3] + 1))
+        placed.append({
+            "anchor": (ax, ay),
+            "box": chosen_box,
+            "text": text,
+            "color": tuple(int(c) for c in color),
+            "font_scale": float(font_scale),
+            "baseline": int(baseline),
+            "pad_x": pad_x,
+            "pad_y": pad_y,
+            "priority": int(priority),
+        })
+    return placed
+
+
+def _draw_topdown_labels(
+    canvas: np.ndarray,
+    placed: Sequence[Mapping[str, Any]],
+) -> None:
+    """Render collision-free backing pills, subtle leader lines, and crisp labels."""
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    # Draw leader lines behind all label boxes first so lines never slice across another label pill.
+    for item in placed:
+        ax, ay = item["anchor"]
+        bx0, by0, bx1, by1 = item["box"]
+        nearest_x = max(bx0, min(bx1, ax))
+        nearest_y = max(by0, min(by1, ay))
+        if math.hypot(ax - nearest_x, ay - nearest_y) > 10.0:
+            cv2.line(canvas, (ax, ay), (nearest_x, nearest_y), (110, 120, 132), 1, cv2.LINE_AA)
+    for item in placed:
+        bx0, by0, bx1, by1 = item["box"]
+        col = item["color"]
+        cv2.rectangle(canvas, (bx0, by0), (bx1, by1), (20, 24, 30), -1)
+        cv2.rectangle(canvas, (bx0, by0), (bx1, by1), (68, 76, 88), 1)
+        tx = bx0 + int(item["pad_x"])
+        ty = by1 - int(item["pad_y"]) - int(item["baseline"])
+        cv2.putText(
+            canvas,
+            item["text"],
+            (tx, ty),
+            font,
+            float(item["font_scale"]),
+            col,
+            1,
+            cv2.LINE_AA,
+        )
+
+
 def render_semantic_topdown(
     memory: OnlineSceneMemory,
     robot_pose: PoseStamped | Sequence[float] | None,
@@ -182,7 +337,7 @@ def render_semantic_topdown(
     frontier_xy: Sequence[Any] | np.ndarray | None = None,
     rejected_xy: Sequence[Any] | np.ndarray | None = None,
 ) -> tuple[np.ndarray, WorldTopdownMeta]:
-    """Render a north-up (+X up, +Y left) metric top-down map over semantic memory."""
+    """Render a north-up (+X up, +Y left) metric top-down map with non-overlapping labels."""
     sz = max(256, int(size_px))
     rx, ry, _rz, ryaw = _pose_xy_z_yaw(robot_pose)
 
@@ -219,32 +374,10 @@ def render_semantic_topdown(
     frontier_arr = _to_xy2_array(frontier_xy)
     rejected_arr = _to_xy2_array(rejected_xy)
 
-    core = memory._active_rust_core()
-    if core is not None:
-        canvas, cx, cy, eff_range, out_sz = core.render_semantic_topdown(
-            rx,
-            ry,
-            ryaw,
-            focus_xy,
-            float(range_m),
-            sz,
-            snap_xyyaw,
-            snap_tags,
-            _LANDMARK_COLORS_LIST,
-            (200, 185, 135),
-            occ_grid=occ_arr,
-            occ_origin_x=float(occ_origin_x),
-            occ_origin_y=float(occ_origin_y),
-            occ_res_m=float(occ_res_m),
-            frontier_xy=frontier_arr,
-            rejected_xy=rejected_arr,
-        )
-        return canvas, WorldTopdownMeta(center_x=cx, center_y=cy, range_m=eff_range, size_px=out_sz)
-
     cx, cy, eff_range = _choose_topdown_viewport(memory, rx, ry, focus_xy, range_m)
     meta = WorldTopdownMeta(center_x=cx, center_y=cy, range_m=eff_range, size_px=sz)
 
-    clusters = memory.room_clusters(anchor_xy=(rx, ry))[:6]
+    clusters = memory.room_clusters(anchor_xy=(rx, ry))[:8]
     cluster_xy = (
         np.asarray([(float(c["x"]), float(c["y"])) for c in clusters], dtype=np.float64)
         if clusters
@@ -271,20 +404,13 @@ def render_semantic_topdown(
         if nodes
         else np.empty((0, 3), dtype=np.uint8)
     )
-    lm_tags = [f"{n.label[:10]}({n.x:.1f},{n.y:.1f})" for n in nodes]
 
     vnodes = memory.visited_nodes[:32]
-    visited_xy = (
-        np.asarray([(v.x, v.y) for v in vnodes], dtype=np.float64)
-        if vnodes
-        else np.empty((0, 2), dtype=np.float64)
-    )
-    visited_ids = (
-        np.asarray([int(v.node_id) for v in vnodes], dtype=np.int64)
-        if vnodes
-        else np.empty((0,), dtype=np.int64)
-    )
+    empty_tags_snap = [""] * len(snapshots)
+    empty_tags_cluster = [""] * len(clusters)
+    empty_tags_lm = [""] * len(nodes)
 
+    # Render base metric map, occupancy, camera cones, and markers via fast Rust/Python kernel without stacked text.
     canvas = _rk.render_semantic_topdown(
         rx,
         ry,
@@ -294,22 +420,100 @@ def render_semantic_topdown(
         eff_range,
         sz,
         snap_xyyaw,
-        snap_tags,
+        empty_tags_snap,
         cluster_xy,
-        cluster_tags,
+        empty_tags_cluster,
         lm_xy,
         lm_is_doorway,
         lm_bgr,
-        lm_tags,
-        visited_xy,
-        visited_ids,
+        empty_tags_lm,
+        np.empty((0, 2), dtype=np.float64),
+        np.empty((0,), dtype=np.int64),
         occ_grid=occ_arr,
         occ_origin_x=float(occ_origin_x),
         occ_origin_y=float(occ_origin_y),
         occ_res_m=float(occ_res_m),
-        frontier_xy=frontier_arr,
+        frontier_xy=None,
         rejected_xy=rejected_arr,
     )
+
+    # Draw topological breadcrumb trail and node markers before placing text.
+    if len(vnodes) >= 2:
+        pts_px = [meta.world_to_px(v.x, v.y) for v in vnodes]
+        for p0, p1 in pairwise(pts_px):
+            cv2.line(canvas, p0, p1, (165, 145, 70), 1, cv2.LINE_AA)
+    cur_nid = getattr(memory, "current_node_id", None)
+    for v in vnodes:
+        vx, vy = meta.world_to_px(v.x, v.y)
+        if 0 <= vx < sz and 0 <= vy < sz:
+            vcol = (240, 225, 120) if v.node_id == cur_nid else (195, 175, 95)
+            cv2.circle(canvas, (vx, vy), 4, vcol, -1, cv2.LINE_AA)
+            cv2.circle(canvas, (vx, vy), 4, (30, 35, 42), 1, cv2.LINE_AA)
+
+    if frontier_arr is not None and len(frontier_arr) > 0:
+        for fxy in frontier_arr[:24]:
+            fx, fy = meta.world_to_px(float(fxy[0]), float(fxy[1]))
+            if 0 <= fx < sz and 0 <= fy < sz:
+                diamond = np.array([[fx, fy - 5], [fx + 5, fy], [fx, fy + 5], [fx - 5, fy]], dtype=np.int32)
+                cv2.fillPoly(canvas, [diamond], (0, 210, 255))
+                cv2.polylines(canvas, [diamond], True, (25, 30, 36), 1, cv2.LINE_AA)
+
+    # Reserve robot marker, top-left north header, and metric axis gutters.
+    rpx, rpy = meta.world_to_px(rx, ry)
+    reserved: list[tuple[int, int, int, int]] = [
+        (rpx - 12, rpy - 12, rpx + 12, rpy + 12),
+        (0, 0, min(sz, 165), 24),
+        (0, 0, 44, sz),
+        (0, max(0, sz - 22), sz, sz),
+    ]
+    requests: list[tuple[int, int, str, tuple[int, int, int], float, int]] = []
+
+    kept_room_px: list[tuple[str, int, int]] = []
+    for c, tag in zip(clusters, cluster_tags):
+        px, py = meta.world_to_px(float(c["x"]), float(c["y"]))
+        rkey = str(tag).upper()
+        # Deduplicate tightly clustered identical room badges while keeping distinct rooms.
+        if any(rt == rkey and math.hypot(px - rx_p, py - ry_p) < 55.0 for rt, rx_p, ry_p in kept_room_px):
+            continue
+        kept_room_px.append((rkey, px, py))
+        requests.append((px, py, tag, (175, 225, 255), 0.42, 0))
+
+    places_store = getattr(memory, "_places", None)
+    if places_store is not None and len(clusters) < 6:
+        seen_rooms = {str(c.get("room", "")).lower() for c in clusters}
+        for pnode in getattr(places_store, "_nodes", {}).values():
+            if getattr(pnode, "level", 1) != 1 or pnode.room_label.lower() in seen_rooms:
+                continue
+            px, py = meta.world_to_px(pnode.center_xy[0], pnode.center_xy[1])
+            if 10 <= px <= sz - 10 and 10 <= py <= sz - 10:
+                requests.append((px, py, pnode.room_label.upper(), (175, 225, 255), 0.40, 1))
+                seen_rooms.add(pnode.room_label.lower())
+
+    for n in nodes:
+        px, py = meta.world_to_px(n.x, n.y)
+        reserved.append((px - 4, py - 4, px + 4, py + 4))
+        col = _LANDMARK_COLORS.get(n.label, (200, 185, 135))
+        prio = 2 if n.label == "doorway" else (3 if n.confirmed else 6)
+        requests.append((px, py, f"{n.label[:12]}({n.x:.1f},{n.y:.1f})", col, 0.35, prio))
+
+    for v in vnodes:
+        px, py = meta.world_to_px(v.x, v.y)
+        prio = 2 if v.node_id == cur_nid else 4
+        requests.append((px, py, f"N{int(v.node_id)}", (240, 225, 120), 0.36, prio))
+
+    for s, tag in zip(snapshots, snap_tags):
+        px, py = meta.world_to_px(s.x, s.y)
+        requests.append((px, py, tag, (170, 235, 200), 0.35, 5))
+
+    if frontier_arr is not None:
+        for fi, fxy in enumerate(frontier_arr[:12]):
+            px, py = meta.world_to_px(float(fxy[0]), float(fxy[1]))
+            reserved.append((px - 6, py - 6, px + 6, py + 6))
+            requests.append((px, py, f"F{fi}", (0, 215, 255), 0.35, 4))
+
+    wall_mask = np.all(canvas == (195, 205, 215), axis=2) if occ_arr is not None else None
+    placed = plan_topdown_label_boxes(requests, sz, reserved_boxes=reserved, avoid_mask=wall_mask)
+    _draw_topdown_labels(canvas, placed)
     return canvas, meta
 
 

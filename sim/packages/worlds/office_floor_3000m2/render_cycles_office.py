@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import pathlib
 import sys
 import time
@@ -19,6 +20,39 @@ from typing import Any
 import bmesh
 import bpy
 from mathutils import Euler, Matrix, Quaternion, Vector
+
+
+def discover_r35_rig(explicit: pathlib.Path | None = None) -> pathlib.Path | None:
+    """Locate thunder_r35_rig.blend via explicit arg, env var, local assets, or scratch cache."""
+    if explicit is not None:
+        return explicit if explicit.exists() else None
+    env_rig = os.environ.get("LINGTU_R35_RIG", "").strip()
+    if env_rig:
+        p = pathlib.Path(env_rig)
+        if p.exists():
+            return p
+    script_dir = pathlib.Path(__file__).resolve().parent
+    candidates = [
+        script_dir / "assets" / "thunder_r35_rig.blend",
+        script_dir / "thunder_r35_rig.blend",
+        script_dir.parents[3] / "artifacts" / "thunder_r35_rig.blend",
+        pathlib.Path(
+            r"C:\Users\99563\.gemini\antigravity\brain\194ddb42-d0f9-4cb0-aaf3-8405e9063590\scratch\thunder_r35_rig.blend"
+        ),
+    ]
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    brain_root = pathlib.Path.home() / ".gemini" / "antigravity" / "brain"
+    if brain_root.exists():
+        matches = sorted(
+            brain_root.glob("*/scratch/thunder_r35_rig.blend"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if matches:
+            return matches[0]
+    return None
 
 
 def parse_args() -> argparse.Namespace:
@@ -40,9 +74,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--r35-rig",
         type=pathlib.Path,
-        default=pathlib.Path(
-            r"C:\Users\99563\.gemini\antigravity\brain\194ddb42-d0f9-4cb0-aaf3-8405e9063590\scratch\thunder_r35_rig.blend"
-        ),
+        default=None,
+        help="Optional path to thunder_r35_rig.blend (auto-discovered if omitted; falls back to STLs).",
     )
     parser.add_argument("--save-blend", type=pathlib.Path, default=None)
     return parser.parse_args(argv)
@@ -1796,6 +1829,7 @@ def build_web_trajectory_ribbon(
     path_pts: list[list[float]],
     path_s: list[float],
     col_fx: bpy.types.Collection,
+    mode: str = "tour",
 ) -> tuple[bpy.types.Object, bpy.types.Node, bpy.types.Node]:
     """1:1 Web UI trajectoryRibbon.ts: flat frameless translucent blue floor light-ribbon with travelling pulse."""
     mesh = bpy.data.meshes.new("Web_TrajectoryRibbon")
@@ -1887,6 +1921,37 @@ def build_web_trajectory_ribbon(
     ahead_mask.operation = "MULTIPLY"
     nt.links.new(mr_in.outputs["Result"], ahead_mask.inputs[0])
     nt.links.new(mr_far.outputs["Result"], ahead_mask.inputs[1])
+
+    ribbon_mask = ahead_mask
+    if mode == "explore":
+        # Subtle trailing explored wake behind robot [-10.0m .. -0.35m] so finale frames show explored path cleanly
+        tr_far = nt.nodes.new("ShaderNodeMapRange")
+        tr_far.clamp = True
+        tr_far.interpolation_type = "SMOOTHSTEP"
+        tr_far.inputs["From Min"].default_value = -10.5
+        tr_far.inputs["From Max"].default_value = -1.2
+        tr_far.inputs["To Min"].default_value = 0.0
+        tr_far.inputs["To Max"].default_value = 0.52
+        nt.links.new(sub_ahead.outputs["Value"], tr_far.inputs["Value"])
+
+        tr_near = nt.nodes.new("ShaderNodeMapRange")
+        tr_near.clamp = True
+        tr_near.interpolation_type = "SMOOTHSTEP"
+        tr_near.inputs["From Min"].default_value = -0.85
+        tr_near.inputs["From Max"].default_value = -0.28
+        tr_near.inputs["To Min"].default_value = 1.0
+        tr_near.inputs["To Max"].default_value = 0.0
+        nt.links.new(sub_ahead.outputs["Value"], tr_near.inputs["Value"])
+
+        trail_mask = nt.nodes.new("ShaderNodeMath")
+        trail_mask.operation = "MULTIPLY"
+        nt.links.new(tr_far.outputs["Result"], trail_mask.inputs[0])
+        nt.links.new(tr_near.outputs["Result"], trail_mask.inputs[1])
+
+        ribbon_mask = nt.nodes.new("ShaderNodeMath")
+        ribbon_mask.operation = "MAXIMUM"
+        nt.links.new(ahead_mask.outputs["Value"], ribbon_mask.inputs[0])
+        nt.links.new(trail_mask.outputs["Value"], ribbon_mask.inputs[1])
 
     # Across-width coordinate: abs_v = |2*v - 1| in [0, 1]
     mul_v2 = nt.nodes.new("ShaderNodeMath")
@@ -1993,7 +2058,7 @@ def build_web_trajectory_ribbon(
     final_alpha = nt.nodes.new("ShaderNodeMath")
     final_alpha.operation = "MULTIPLY"
     nt.links.new(op3.outputs["Value"], final_alpha.inputs[0])
-    nt.links.new(ahead_mask.outputs["Value"], final_alpha.inputs[1])
+    nt.links.new(ribbon_mask.outputs["Value"], final_alpha.inputs[1])
 
     # Restrained silk emission 0.68 + 0.28 * pulse (never blows out to white under AgX!)
     em_str = nt.nodes.new("ShaderNodeMath")
@@ -2099,46 +2164,87 @@ def build_web_waypoints_and_robot_ring(
     m_bull = make_annulus_mesh("Web_WP_Bull", 0.055, 0.095, segs=32, dashed=False)
     m_dot = make_annulus_mesh("Web_WP_Dot", 0.0, 0.032, segs=24, dashed=False)
     m_hover = make_annulus_mesh("Web_WP_HoverRing", 0.135, 0.152, segs=36, dashed=False)
+    m_tgt_outer = make_annulus_mesh("Web_Tgt_Outer", 0.49, 0.535, segs=48, dashed=True)
+    m_tgt_inner = make_annulus_mesh("Web_Tgt_Inner", 0.22, 0.255, segs=40, dashed=False)
+    m_tgt_fill = make_annulus_mesh("Web_Tgt_Fill", 0.08, 0.49, segs=40, dashed=False)
+    m_tgt_halo = make_annulus_mesh("Web_Tgt_Halo", 0.30, 0.34, segs=48, dashed=False)
 
-    for m in (m_tol_ring, m_tol_fill, m_bull, m_dot, m_hover):
+    for m in (m_tol_ring, m_tol_fill, m_bull, m_dot, m_hover, m_tgt_outer, m_tgt_inner, m_tgt_fill, m_tgt_halo):
         m.materials.append(fx_mats["ring_pending"])
+
+    amber_rgb = (0.96, 0.48, 0.04)  # Target candidate pulse amber
+    emerald_rgb = (0.02, 0.68, 0.34)  # Confirmed target lock emerald
+
+    def make_wp_anim_mat(
+        mname: str,
+        col_a: tuple[float, float, float],
+        col_b: tuple[float, float, float],
+        alpha: float,
+        emission: float,
+        use_detect_pulse: bool = False,
+    ) -> tuple[bpy.types.Material, bpy.types.Node, bpy.types.Node | None, bpy.types.Node | None]:
+        mat = bpy.data.materials.new(mname)
+        mat.use_nodes = True
+        nt = mat.node_tree
+        nt.nodes.clear()
+        out = nt.nodes.new("ShaderNodeOutputMaterial")
+        val_r = nt.nodes.new("ShaderNodeValue")
+        val_r.name = "Reached"
+        val_r.outputs[0].default_value = 0.0
+        cmix = nt.nodes.new("ShaderNodeMix")
+        cmix.data_type = "RGBA"
+        cmix.inputs["A"].default_value = (*col_a, 1.0)
+        cmix.inputs["B"].default_value = (*col_b, 1.0)
+        nt.links.new(val_r.outputs[0], cmix.inputs["Factor"])
+        tr = nt.nodes.new("ShaderNodeBsdfTransparent")
+        em = nt.nodes.new("ShaderNodeEmission")
+        nt.links.new(cmix.outputs["Result"], em.inputs["Color"])
+        smix = nt.nodes.new("ShaderNodeMixShader")
+        val_d = None
+        val_p = None
+        if use_detect_pulse:
+            val_d = nt.nodes.new("ShaderNodeValue")
+            val_d.name = "Detected"
+            val_d.outputs[0].default_value = 1.0
+            val_p = nt.nodes.new("ShaderNodeValue")
+            val_p.name = "Pulse"
+            val_p.outputs[0].default_value = 1.0
+            em_mul = nt.nodes.new("ShaderNodeMath")
+            em_mul.operation = "MULTIPLY"
+            em_mul.inputs[1].default_value = emission
+            nt.links.new(val_p.outputs[0], em_mul.inputs[0])
+            nt.links.new(em_mul.outputs["Value"], em.inputs["Strength"])
+
+            alpha_map = nt.nodes.new("ShaderNodeMapRange")
+            alpha_map.inputs["From Min"].default_value = 0.0
+            alpha_map.inputs["From Max"].default_value = 1.0
+            alpha_map.inputs["To Min"].default_value = alpha * 0.14
+            alpha_map.inputs["To Max"].default_value = alpha
+            nt.links.new(val_d.outputs[0], alpha_map.inputs["Value"])
+            nt.links.new(alpha_map.outputs["Result"], smix.inputs["Fac"])
+        else:
+            em.inputs["Strength"].default_value = emission
+            smix.inputs["Fac"].default_value = alpha
+        nt.links.new(tr.outputs["BSDF"], smix.inputs[1])
+        nt.links.new(em.outputs["Emission"], smix.inputs[2])
+        nt.links.new(smix.outputs["Shader"], out.inputs["Surface"])
+        return mat, val_r, val_d, val_p
 
     wp_records = []
     for wp in waypoints:
         wx, wy, wz = wp["xyz"]
+        kind = wp.get("kind", "waypoint")
         tag = f"WP_{wp['index']}_{wp['id']}"
 
-        # Per-waypoint animated shader (mixes pending #2563eb -> reached #059669 with ZERO slot swaps for persistent BVH!)
-        def make_wp_anim_mat(mname: str, alpha: float, emission: float) -> tuple[bpy.types.Material, bpy.types.Node]:
-            mat = bpy.data.materials.new(mname)
-            mat.use_nodes = True
-            nt = mat.node_tree
-            nt.nodes.clear()
-            out = nt.nodes.new("ShaderNodeOutputMaterial")
-            val_r = nt.nodes.new("ShaderNodeValue")
-            val_r.name = "Reached"
-            val_r.outputs[0].default_value = 0.0
-            cmix = nt.nodes.new("ShaderNodeMix")
-            cmix.data_type = "RGBA"
-            cmix.inputs["A"].default_value = (*blue_rgb, 1.0)
-            cmix.inputs["B"].default_value = (*green_rgb, 1.0)
-            nt.links.new(val_r.outputs[0], cmix.inputs["Factor"])
-            tr = nt.nodes.new("ShaderNodeBsdfTransparent")
-            em = nt.nodes.new("ShaderNodeEmission")
-            em.inputs["Strength"].default_value = emission
-            nt.links.new(cmix.outputs["Result"], em.inputs["Color"])
-            smix = nt.nodes.new("ShaderNodeMixShader")
-            smix.inputs["Fac"].default_value = alpha
-            nt.links.new(tr.outputs["BSDF"], smix.inputs[1])
-            nt.links.new(em.outputs["Emission"], smix.inputs[2])
-            nt.links.new(smix.outputs["Shader"], out.inputs["Surface"])
-            return mat, val_r
-
-        rmat, rval = make_wp_anim_mat(f"{tag}_RingMat", alpha=0.52, emission=1.25)
-        fmat, fval = make_wp_anim_mat(f"{tag}_FillMat", alpha=0.065, emission=1.0)
-
-        def add_part(suffix: str, mdata: bpy.types.Mesh, loc: tuple[float, float, float], sc=(1.0, 1.0, 1.0), mat=None):
-            o = bpy.data.objects.new(f"{tag}_{suffix}", mdata)
+        def add_part(
+            suffix: str,
+            mdata: bpy.types.Mesh,
+            loc: tuple[float, float, float],
+            sc=(1.0, 1.0, 1.0),
+            mat=None,
+            prefix: str = tag,
+        ):
+            o = bpy.data.objects.new(f"{prefix}_{suffix}", mdata)
             o.location = loc
             o.scale = sc
             o.visible_shadow = False
@@ -2148,18 +2254,45 @@ def build_web_waypoints_and_robot_ring(
             o.material_slots[0].material = mat
             return o
 
-        add_part("ring", m_tol_ring, (wx, wy, wz + 0.012), mat=rmat)
-        add_part("fill", m_tol_fill, (wx, wy, wz + 0.011), mat=fmat)
-        add_part("bull", m_bull, (wx, wy, wz + 0.013), mat=rmat)
-        add_part("dot", m_dot, (wx, wy, wz + 0.014), mat=fx_mats["white_halo"])
-        add_part("hover", m_hover, (wx, wy, wz + 0.045), mat=rmat)
-
-        wp_records.append(
-            {
-                "reached_t": wp["reached_t"],
-                "val_nodes": [rval, fval],
-            }
-        )
+        if kind == "target":
+            rmat, rval, dval, pval = make_wp_anim_mat(f"{tag}_RingMat", amber_rgb, emerald_rgb, alpha=0.68, emission=1.7, use_detect_pulse=True)
+            fmat, fval, dfval, pfval = make_wp_anim_mat(f"{tag}_FillMat", amber_rgb, emerald_rgb, alpha=0.11, emission=1.1, use_detect_pulse=True)
+            t3d = wp.get("target_3d") or [wx, wy, wz + 0.35]
+            halo_z = max(wz + 0.68, float(t3d[2]) + 0.42)
+            add_part("tgt_outer", m_tgt_outer, (wx, wy, wz + 0.014), mat=rmat)
+            add_part("tgt_fill", m_tgt_fill, (wx, wy, wz + 0.011), mat=fmat)
+            add_part("tgt_inner", m_tgt_inner, (wx, wy, wz + 0.015), mat=rmat)
+            add_part("tgt_halo", m_tgt_halo, (float(t3d[0]), float(t3d[1]), halo_z), mat=rmat)
+            add_part("tgt_dot", m_bull, (wx, wy, wz + 0.016), mat=fx_mats["white_halo"])
+            wp_records.append(
+                {
+                    "kind": "target",
+                    "detected_t": float(wp.get("detected_t", 0.0)),
+                    "reached_t": float(wp["reached_t"]),
+                    "val_nodes": [rval, fval],
+                    "det_nodes": [dval, dfval],
+                    "pulse_nodes": [pval, pfval],
+                }
+            )
+        else:
+            ring_alpha = 0.38 if kind == "checkpoint" else 0.52
+            fill_alpha = 0.045 if kind == "checkpoint" else 0.065
+            rmat, rval, _, _ = make_wp_anim_mat(f"{tag}_RingMat", blue_rgb, green_rgb, alpha=ring_alpha, emission=1.25)
+            fmat, fval, _, _ = make_wp_anim_mat(f"{tag}_FillMat", blue_rgb, green_rgb, alpha=fill_alpha, emission=1.0)
+            add_part("ring", m_tol_ring, (wx, wy, wz + 0.012), mat=rmat)
+            add_part("fill", m_tol_fill, (wx, wy, wz + 0.011), mat=fmat)
+            add_part("bull", m_bull, (wx, wy, wz + 0.013), mat=rmat)
+            add_part("dot", m_dot, (wx, wy, wz + 0.014), mat=fx_mats["white_halo"])
+            add_part("hover", m_hover, (wx, wy, wz + 0.045), mat=rmat)
+            wp_records.append(
+                {
+                    "kind": kind,
+                    "reached_t": float(wp["reached_t"]),
+                    "val_nodes": [rval, fval],
+                    "det_nodes": [],
+                    "pulse_nodes": [],
+                }
+            )
 
     # Robot quiet sky-blue footprint ring (robotFxLayer.ts)
     m_rr = make_annulus_mesh("Web_RobotFootprintRing", 0.360, 0.388, segs=48, dashed=False)
@@ -2192,10 +2325,16 @@ def update_web_fx(
         fz = 0.12 * max(0.0, min(1.0, (ry - 35.9) / 2.05))
     robot_ring.location = (rx, ry, fz + 0.011)
 
+    pulse = 0.78 + 0.22 * math.sin(t * 3.8)
     for rec in wp_records:
         v = 1.0 if t >= rec["reached_t"] else 0.0
         for vn in rec["val_nodes"]:
             vn.outputs[0].default_value = v
+        d = 1.0 if t >= rec.get("detected_t", 0.0) else 0.0
+        for dn in rec.get("det_nodes", []):
+            dn.outputs[0].default_value = d
+        for pn in rec.get("pulse_nodes", []):
+            pn.outputs[0].default_value = pulse
 
 
 def setup_camera(scene: bpy.types.Scene) -> bpy.types.Object:
@@ -2230,7 +2369,8 @@ def main() -> None:
 
     clear_scene()
     scene = bpy.context.scene
-    configure_cycles(scene, args.width, args.height, args.samples, motion_blur=(args.mode == "video"))
+    is_explore = bundle.get("mode", "tour") == "explore"
+    configure_cycles(scene, args.width, args.height, args.samples, motion_blur=(args.mode == "video" and not is_explore))
     build_nishita_world(scene)
 
     col_world = bpy.data.collections.new("Office_3000m2")
@@ -2241,8 +2381,15 @@ def main() -> None:
         scene.collection.children.link(c)
 
     import_office_world(world_xml, world_dir, col_world, col_lights)
-    robot_objs = import_thunderv4(bundle["robot_links"], col_robot, r35_rig=args.r35_rig)
-    _, val_cur_s, val_phase = build_web_trajectory_ribbon(bundle["path_points"], bundle["path_s"], col_fx)
+    resolved_rig = discover_r35_rig(args.r35_rig)
+    if resolved_rig is not None:
+        print(f"[Robot] Using R35 rig: {resolved_rig}")
+    else:
+        print("[Robot] thunder_r35_rig.blend not found; falling back to ThunderV4 STL links")
+    robot_objs = import_thunderv4(bundle["robot_links"], col_robot, r35_rig=resolved_rig)
+    _, val_cur_s, val_phase = build_web_trajectory_ribbon(
+        bundle["path_points"], bundle["path_s"], col_fx, mode=bundle.get("mode", "tour")
+    )
     wp_records, robot_ring, fx_mats = build_web_waypoints_and_robot_ring(bundle["waypoints"], col_fx)
     cam = setup_camera(scene)
 
@@ -2296,11 +2443,26 @@ def main() -> None:
             for rec in wp_records:
                 for vn in rec["val_nodes"]:
                     vn.outputs[0].keyframe_insert(data_path="default_value", frame=idx)
+                for dn in rec.get("det_nodes", []):
+                    dn.outputs[0].keyframe_insert(data_path="default_value", frame=idx)
+                for pn in rec.get("pulse_nodes", []):
+                    pn.outputs[0].keyframe_insert(data_path="default_value", frame=idx)
 
         # Keep camera/clip cuts crisp (constant interpolation right across clip jumps)
-        for obj in list(robot_objs.values()) + [cam, robot_ring]:
-            if obj.animation_data and obj.animation_data.action:
-                pass
+        cut_prev_frames = {
+            float(idx - 1)
+            for idx in range(s_idx + 1, e_idx)
+            if frames[idx].get("clip_id") != frames[idx - 1].get("clip_id")
+        }
+        if cut_prev_frames:
+            anim_targets = [*list(robot_objs.values()), cam, cam.data, cam.data.dof, robot_ring]
+            for tgt_id in anim_targets:
+                ad = getattr(tgt_id, "animation_data", None)
+                if ad and ad.action and ad.action.fcurves:
+                    for fcu in ad.action.fcurves:
+                        for kp in fcu.keyframe_points:
+                            if round(kp.co.x) in cut_prev_frames:
+                                kp.interpolation = "CONSTANT"
         print(f"[Video] Keyframed {e_idx - s_idx} frames in {time.perf_counter() - t_key:.2f}s; starting OptiX animation render...")
 
         scene.frame_start = s_idx

@@ -115,8 +115,11 @@ if [[ "${LINGTU_USE_CCACHE:-1}" != "0" ]] && command -v ccache >/dev/null 2>&1; 
 fi
 LD_FLAGS=()
 if [[ "${LINGTU_FAST_LINKER:-1}" != "0" ]] && [[ "$(uname -s 2>/dev/null || echo)" == "Linux" ]]; then
-  if command -v mold >/dev/null 2>&1; then
+  _cc_major="$("$CXX_BIN" -dumpversion 2>/dev/null | cut -d. -f1 || true)"
+  if command -v mold >/dev/null 2>&1 && [[ "$_cc_major" =~ ^[0-9]+$ ]] && (( _cc_major >= 12 )); then
     LD_FLAGS+=(-fuse-ld=mold)
+  elif command -v mold >/dev/null 2>&1 && [[ -x /usr/libexec/mold/ld ]]; then
+    LD_FLAGS+=(-B/usr/libexec/mold)
   elif command -v ld.lld >/dev/null 2>&1; then
     LD_FLAGS+=(-fuse-ld=lld)
   fi

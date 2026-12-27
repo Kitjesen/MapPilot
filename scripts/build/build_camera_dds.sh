@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "${ROOT}/scripts/build/cargo_fast.sh"
+lingtu_cargo_fast_env
 OUT_DIR="${LINGTU_CAMERA_DDS_BUILD_DIR:-${ROOT}/build/camera_dds}"
 TARGET_DIR="${LINGTU_CAMERA_CARGO_TARGET_DIR:-${CARGO_TARGET_DIR:-${ROOT}/build/cargo-target}}"
 BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
@@ -28,12 +30,14 @@ if [[ -n "${LINGTU_BUILD_JOBS:-}" ]]; then
 fi
 
 mkdir -p "${OUT_DIR}"
-(
-  cd "${ROOT}"
-  CARGO_TARGET_DIR="${TARGET_DIR}" \
-    cargo build "${CARGO_ARGS[@]}" -p lingtu_camera_rt --bin lingtu_camera_dds \
-      --manifest-path "${ROOT}/Cargo.toml"
-)
+if ! lingtu_cargo_can_skip "${TARGET_DIR}" "${PROFILE_DIR}"; then
+  (
+    cd "${ROOT}"
+    CARGO_TARGET_DIR="${TARGET_DIR}" \
+      cargo build "${CARGO_ARGS[@]}" -p lingtu_camera_rt --bin lingtu_camera_dds \
+        --manifest-path "${ROOT}/Cargo.toml"
+  )
+fi
 
 BUILT_BIN="${TARGET_DIR}/${PROFILE_DIR}/lingtu_camera_dds"
 BIN="${OUT_DIR}/lingtu_camera_dds"

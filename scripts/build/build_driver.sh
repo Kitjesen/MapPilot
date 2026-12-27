@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "${ROOT}/scripts/build/cargo_fast.sh"
+lingtu_cargo_fast_env
 OUT_DIR="${ROOT}/build/driver"
 BACKEND="${LINGTU_DRIVER_BACKEND:?set LINGTU_DRIVER_BACKEND to doso or go2}"
 case "${BACKEND}" in
@@ -63,8 +65,10 @@ fi
 mkdir -p "${OUT_DIR}"
 (
   cd "${ROOT}"
-  CARGO_TARGET_DIR="${TARGET_DIR}" \
-    cargo build "${CARGO_ARGS[@]}" -p lingtu_motion_core_rs --bin lingtu_driver
+  if ! lingtu_cargo_can_skip "${TARGET_DIR}" "${PROFILE_DIR}"; then
+    CARGO_TARGET_DIR="${TARGET_DIR}" \
+      cargo build "${CARGO_ARGS[@]}" -p lingtu_motion_core_rs --bin lingtu_driver
+  fi
   case "${RUN_TESTS}" in
     1|on|ON|true|TRUE|yes|YES)
       if [[ "${IS_CROSS}" == "1" && "${HAS_RUNNER}" == "0" ]]; then

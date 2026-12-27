@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import re
 import time
 import uuid
 from bisect import bisect_right
@@ -46,6 +47,7 @@ from decision.semantic_navigation.evidence_store import (
     _local_cue_similarity,
     _match_target_key,
     _match_target_key_cached,
+    _parse_relation_query,
     _query_colour,
     _region_crop_bgr,
     _region_extent,
@@ -138,6 +140,8 @@ class OnlineSceneMemory:
         self._prevalence = RetrospectivePrevalenceField()
         self._surprise = SurpriseEventGate()
         self._splats = LocalSplatMemory()
+        self._room_keyframes: list[dict[str, Any]] = []
+        self._layout_rooms: dict[str, tuple[float, float, float, float]] = {}
         self._metacognition = MetacognitiveMonitor()
         self._interactions = InteractionGraph()
         self._last_zone_id = ""
@@ -181,6 +185,11 @@ class OnlineSceneMemory:
 
     def set_metacognition(self, monitor: MetacognitiveMonitor) -> None:
         self._metacognition = monitor
+
+    def attach_metacognition(self, monitor: Any | None) -> None:
+        """Attach a MetaNav `MetacognitiveMonitor` instance for automatic taboo penalties."""
+        if monitor is not None:
+            self._metacognition = monitor
 
     @property
     def interactions(self) -> InteractionGraph:
@@ -332,6 +341,8 @@ class OnlineSceneMemory:
         self._prevalence.clear()
         self._surprise.clear()
         self._splats.clear()
+        self._room_keyframes.clear()
+        self._layout_rooms.clear()
         self._metacognition.reset()
         self._interactions.reset()
         self._last_zone_id = ""
@@ -829,6 +840,7 @@ class OnlineSceneMemory:
                 self._prevalence.clear()
                 self._surprise.clear()
                 self._splats.clear()
+                self._room_keyframes.clear()
                 self._interactions.reset()
                 self._last_zone_id = ""
                 if map_id and epoch > 0:
@@ -1079,6 +1091,7 @@ class OnlineSceneMemory:
         K: np.ndarray | None = None,
         cam_to_world: np.ndarray | None = None,
         D: np.ndarray | Sequence[float] | None = None,
+        cleared_labels: Sequence[str] = (),
     ) -> ViewSnapshot | None:
         """Retain a pose-anchored view thumbnail (plus high-res copy for newest views)."""
         if bgr is None:
@@ -1190,7 +1203,9 @@ class OnlineSceneMemory:
             snap.visit = self._snapshots[-1].visit
             self._support_tail = snap
             return None
-        self._retain_view(snap, index, bgr=frame, depth=depth, K=K, cam_to_world=cam_to_world, D=D)
+        self._retain_view(
+            snap, index, bgr=frame, depth=depth, K=K, cam_to_world=cam_to_world, D=D, cleared_labels=cleared_labels,
+        )
         return snap
 
     def finish_visit(self) -> None:
@@ -1214,6 +1229,7 @@ class OnlineSceneMemory:
         K: np.ndarray | None = None,
         cam_to_world: np.ndarray | None = None,
         D: np.ndarray | Sequence[float] | None = None,
+        cleared_labels: Sequence[str] = (),
     ) -> None:
         self._name_view(snap)
         appending_tail = index == len(self._snapshots)
@@ -1266,7 +1282,10 @@ class OnlineSceneMemory:
             self._relations_tail_clock = (snap.ts, snap.sequence)
         else:
             self._relations_dirty = True
-        self._persist_snapshot_derived(snap, bgr=bgr, depth=depth, K=K, cam_to_world=cam_to_world, D=D)
+        self._persist_snapshot_derived(
+            snap, bgr=bgr, depth=depth, K=K, cam_to_world=cam_to_world, D=D, extra_cleared=cleared_labels,
+        )
+        self._record_room_keyframe(snap, bgr if bgr is not None else snap.full_bgr)
 
     def _ingest_snapshot_splats(
         self,
@@ -1340,6 +1359,18 @@ class OnlineSceneMemory:
             return f"zone:{room_lbl}"
         return f"zone:grid:{int(round(px / 4.0))}_{int(round(py / 4.0))}"
 
+    def _layout_room_at(self, x: float, y: float) -> str:
+        px, py = float(x), float(y)
+        matches: list[tuple[float, str]] = []
+        for room_name, (x0, y0, x1, y1) in self._layout_rooms.items():
+            if x0 <= px <= x1 and y0 <= py <= y1:
+                area = max(1e-3, (x1 - x0) * (y1 - y0))
+                matches.append((area, room_name))
+        if matches:
+            matches.sort(key=lambda item: item[0])
+            return matches[0][1]
+        return "unknown"
+
     def _nearest_observed_zone(self, x: float, y: float, *, max_dist_m: float = 6.0) -> str:
         best_id = ""
         best_d = float(max_dist_m)
@@ -1367,16 +1398,20 @@ class OnlineSceneMemory:
         cam_to_world: np.ndarray | None = None,
         D: np.ndarray | Sequence[float] | None = None,
         record_2026: bool = True,
+        extra_cleared: Sequence[str] = (),
     ) -> None:
         """Update place forest, ECROM prevalence, surprise gate, surfels, and persist asynchronously."""
         updated_protos = self._update_prototypes(snap)
         room_lbl = snap.room if snap.room != "unknown" else self.infer_zone_room(snap.x, snap.y, radius_m=3.0)[0]
         cleared_labels = tuple(
-            dict.fromkeys(
-                str(r.get("label") or str(r.get("site") or "").rpartition(":")[0].replace("_", " ")).strip().lower()
-                for r in snap.reviews
-                if r.get("state") in {"clear", "appearance_changed"} and (r.get("label") or r.get("site"))
-            )
+            dict.fromkeys([
+                *(
+                    str(r.get("label") or str(r.get("site") or "").rpartition(":")[0].replace("_", " ")).strip().lower()
+                    for r in snap.reviews
+                    if r.get("state") in {"clear", "appearance_changed"} and (r.get("label") or r.get("site"))
+                ),
+                *(str(lbl).strip().lower() for lbl in extra_cleared if str(lbl).strip()),
+            ])
         )
 
         place = None
@@ -1478,15 +1513,86 @@ class OnlineSceneMemory:
                 self._history.save_places(map_id, epoch, [self._places._nodes[p].to_row() for p in pids])
         return node.to_dict()
 
+    def record_negative_search(
+        self,
+        x: float,
+        y: float,
+        cleared_labels: Sequence[str],
+        *,
+        observed_labels: Sequence[str] = (),
+        coverage: float = 1.0,
+        ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Record an explicit negative ECROM room sweep without requiring a full snapshot."""
+        px, py = float(x), float(y)
+        eff_ts = float(ts if ts is not None else time.time())
+        room_lbl = self.infer_zone_room(px, py, radius_m=3.0)[0]
+        zone_id = self._zone_key_for_pose(px, py, room_lbl)
+        place = None
+        if room_lbl != "unknown" or observed_labels:
+            place = self._places.upsert_zone(room_lbl, (px, py), observed_labels, ts=eff_ts)
+            zone_id = place.place_id
+            if cleared_labels:
+                self._places.reconcile_visit(zone_id, observed_labels, ts=eff_ts, cleared_labels=cleared_labels)
+        self._last_zone_id = zone_id
+        rows = self._prevalence.record_observation(
+            zone_id,
+            room_lbl,
+            observed_labels,
+            ts=eff_ts,
+            coverage=coverage,
+            cleared_labels=cleared_labels,
+        )
+        if self._history is not None and self._map_context:
+            _, map_id, epoch = self._map_context
+            if map_id and epoch > 0:
+                if place is not None:
+                    self._history.save_places(map_id, epoch, [place.to_row()])
+                if rows:
+                    self._history.save_zone_observations(map_id, epoch, rows)
+        return {"zone_id": zone_id, "room_label": room_lbl, "rows": len(rows)}
+
     def seed_layout_metadata(
         self,
         meta: Mapping[str, Any] | str | Path,
         *,
         ts: float | None = None,
     ) -> dict[str, Any]:
-        """Seed level-1 room zones, level-2 POIs, and tour edges from layout_metadata.json."""
+        """Seed level-1 room zones, room bounds, level-2 POIs, and tour edges from layout_metadata.json."""
         data = json.loads(Path(meta).read_text(encoding="utf-8")) if isinstance(meta, (str, Path)) else dict(meta)
-        eff_ts = float(ts if ts is not None else time.time())
+        eff_ts = float(ts) if ts is not None else 0.0
+        zone_nodes: dict[str, Any] = {}
+        poi_to_zone: dict[str, str] = {}
+        touched_ids: set[str] = set()
+
+        rooms = data.get("rooms") or {}
+        if isinstance(rooms, Mapping):
+            for room_key, rinfo in rooms.items():
+                if not isinstance(rinfo, Mapping):
+                    continue
+                b = rinfo.get("bounds_xy")
+                if not isinstance(b, Sequence) or len(b) < 4:
+                    continue
+                x0, y0, x1, y1 = (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
+                rname = str(room_key).strip().lower()
+                self._layout_rooms[rname] = (x0, y0, x1, y1)
+                cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+                rad = max(2.5, min(14.0, 0.55 * math.hypot(x1 - x0, y1 - y0)))
+                lbl_zh = str(rinfo.get("label_zh") or "").strip()
+                znode = self._places.upsert_zone(
+                    rname,
+                    (cx, cy),
+                    [lbl_zh] if lbl_zh else (),
+                    ts=eff_ts,
+                    center_z=float(rinfo.get("floor_z", 0.0)),
+                    radius_m=rad,
+                    summary=f"{rname} ({lbl_zh})" if lbl_zh else rname,
+                    source="map_poi",
+                    link_last=False,
+                )
+                zone_nodes[rname] = znode
+                touched_ids.add(znode.place_id)
+
         pois = data.get("pois") or {}
         zone_buckets: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
         for poi_key, info in pois.items():
@@ -1495,9 +1601,6 @@ class OnlineSceneMemory:
             zone = str(info.get("zone") or poi_key)
             zone_buckets.setdefault(zone, []).append((str(poi_key), info))
 
-        zone_nodes: dict[str, Any] = {}
-        poi_to_zone: dict[str, str] = {}
-        touched_ids: set[str] = set()
         for zone, items in zone_buckets.items():
             xs = [float(info["xyz"][0]) for _, info in items]
             ys = [float(info["xyz"][1]) for _, info in items]
@@ -1515,19 +1618,32 @@ class OnlineSceneMemory:
                         if p_rooms:
                             canon = next(iter(sorted(p_rooms)))
                             break
-            znode = self._places.upsert_zone(
-                canon,
-                (sum(xs) / len(xs), sum(ys) / len(ys)),
-                [str(info.get("label") or pk) for pk, info in items],
-                ts=eff_ts,
-                center_z=sum(zs) / len(zs),
-                radius_m=4.5,
-                summary=zone,
-                source="map_poi",
-                link_last=False,
+            existing_zone = next(
+                (
+                    z for z in zone_nodes.values()
+                    if z.room_label == canon
+                    and math.hypot(z.center_xy[0] - (sum(xs) / len(xs)), z.center_xy[1] - (sum(ys) / len(ys)))
+                    <= max(6.0, z.radius_m)
+                ),
+                None,
             )
-            zone_nodes[zone] = znode
-            touched_ids.add(znode.place_id)
+            if existing_zone is None:
+                znode = self._places.upsert_zone(
+                    canon,
+                    (sum(xs) / len(xs), sum(ys) / len(ys)),
+                    [str(info.get("label") or pk) for pk, info in items],
+                    ts=eff_ts,
+                    center_z=sum(zs) / len(zs),
+                    radius_m=4.5,
+                    summary=zone,
+                    source="map_poi",
+                    link_last=False,
+                )
+                zone_nodes[zone] = znode
+                touched_ids.add(znode.place_id)
+            else:
+                znode = existing_zone
+                zone_nodes[zone] = znode
             for poi_key, _info in items:
                 poi_to_zone[poi_key] = znode.place_id
 
@@ -2788,8 +2904,9 @@ class OnlineSceneMemory:
         search_since_ts: float | None = None,
         taboo_penalties: Sequence[float] | None = None,
         freshness_bonuses: Sequence[float] | None = None,
+        metacognition: Any | None = None,
     ) -> list[dict[str, Any]]:
-        """Re-rank frontiers using site clearance, uncertainty, anchors, absent supports, priors, taboo, and freshness."""
+        """Re-rank frontiers using site clearance, uncertainty, anchors, absent supports, priors, taboo, freshness, and cross-room curiosity."""
         del anchor_predicate
         subject, _, parsed_anchor = parse_relation_filter(target_label)
         eff_anchor = str(anchor_label or parsed_anchor or "").strip()
@@ -2809,16 +2926,18 @@ class OnlineSceneMemory:
             self.frontier_room_priors(
                 [(float(f.get("x", 0.0)), float(f.get("y", 0.0))) for f in frontiers],
                 subject,
+                now_ts=eff_ts,
             )
             if frontiers
             else ()
         )
+        eff_meta = metacognition if metacognition is not None else self._metacognition
         eff_taboo: Sequence[float]
         if taboo_penalties is not None:
             eff_taboo = taboo_penalties
         else:
             eff_taboo = [
-                self._metacognition.penalty_at(float(f.get("x", 0.0)), float(f.get("y", 0.0)), now_ts=eff_ts)
+                eff_meta.penalty_at(float(f.get("x", 0.0)), float(f.get("y", 0.0)), now_ts=eff_ts)
                 for f in frontiers
             ]
         eff_fresh: Sequence[float]
@@ -2833,6 +2952,24 @@ class OnlineSceneMemory:
                 else:
                     fresh_vals.append(0.0)
             eff_fresh = fresh_vals
+
+        swept_ids = set(self._swept_empty_zones(subject, now_ts=eff_ts))
+        unvisited = set(self._places.unvisited_rooms())
+        doorway_bonuses: list[float] = []
+        unvisited_bonuses: list[float] = []
+        for f in frontiers:
+            fx, fy = float(f.get("x", 0.0)), float(f.get("y", 0.0))
+            d_b = 0.22 if (swept_ids and self._is_doorway_exit(fx, fy, swept_ids)) else 0.0
+            u_b = 0.0
+            if unvisited or swept_ids:
+                rm, _ = self.infer_zone_room(fx, fy, radius_m=3.0)
+                if rm in unvisited:
+                    u_b = 0.18
+                elif swept_ids and not self._nearest_observed_zone(fx, fy, max_dist_m=5.0):
+                    u_b = 0.14
+            doorway_bonuses.append(d_b)
+            unvisited_bonuses.append(u_b)
+
         return rank_memory_frontiers(
             frontiers,
             subject,
@@ -2846,6 +2983,8 @@ class OnlineSceneMemory:
             search_since_ts=search_since_ts,
             taboo_penalties=eff_taboo,
             freshness_bonuses=eff_fresh,
+            doorway_exit_bonuses=doorway_bonuses,
+            unvisited_bonuses=unvisited_bonuses,
         )
 
     def list_snapshots(
@@ -2876,14 +3015,18 @@ class OnlineSceneMemory:
         core = self._active_rust_core()
         if core is not None:
             inferred: tuple[str, list[str]] = core.infer_zone_room(float(x), float(y), float(radius_m))
-            return inferred
+            if inferred[0] != "unknown" or not self._layout_rooms:
+                return inferred
+            layout_room = self._layout_room_at(x, y)
+            return (layout_room, inferred[1]) if layout_room != "unknown" else inferred
         nearby = [
             node
             for node in self._nodes
             if node.label != "doorway" and math.hypot(node.x - x, node.y - y) <= radius_m
         ]
         if not nearby:
-            return "unknown", []
+            layout_room = self._layout_room_at(x, y)
+            return (layout_room, []) if layout_room != "unknown" else ("unknown", [])
         nearby.sort(key=lambda n: (n.confirmed, n.hits, n.conf), reverse=True)
         labels: list[str] = []
         for node in nearby:
@@ -2892,14 +3035,16 @@ class OnlineSceneMemory:
         # Gate room voting on multi-frame hits so single-frame noise never pollutes zone priors.
         confirmed = [node for node in nearby if node.confirmed]
         if not confirmed:
-            return "unknown", labels[:4]
+            layout_room = self._layout_room_at(x, y)
+            return (layout_room, labels[:4]) if layout_room != "unknown" else ("unknown", labels[:4])
         room_scores = {
             room: sum(weights.get(node.label.lower(), 0.0) * max(0.2, node.conf) for node in confirmed)
             for room, weights in _ROOM_WEIGHTS.items()
         }
         best_room, best_score = max(room_scores.items(), key=lambda kv: kv[1])
         if best_score <= 0.0:
-            return "unknown", labels[:4]
+            layout_room = self._layout_room_at(x, y)
+            return (layout_room, labels[:4]) if layout_room != "unknown" else ("unknown", labels[:4])
         return best_room, labels[:4]
 
     def room_clusters(self, *, anchor_xy: tuple[float, float] = (0.0, 0.0)) -> list[dict[str, Any]]:
@@ -3042,7 +3187,13 @@ class OnlineSceneMemory:
             return 0.0
         target_key = _match_target_key(instruction)
         if target_key and target_key in _TARGET_ROOM_AFFINITY:
-            return float(_TARGET_ROOM_AFFINITY[target_key].get(room, 0.0))
+            affs = _TARGET_ROOM_AFFINITY[target_key]
+            if room in affs:
+                return float(affs[room])
+            for alias in _ROOM_PRIOR_ALIASES.get(room, ()):
+                if alias in affs:
+                    return float(affs[alias])
+            return 0.0
         if self._semantic_prior is None:
             from memory.knowledge.semantic_prior import SemanticPriorEngine
 
@@ -3063,8 +3214,11 @@ class OnlineSceneMemory:
             return 0.0
         prob_map = {rt: float(prob) for rt, prob, _ in predicted}
         prob = prob_map.get(room)
-        if prob is None and room in _ROOM_PRIOR_ALIASES:
-            prob = prob_map.get(_ROOM_PRIOR_ALIASES[room])
+        if prob is None:
+            for alias in _ROOM_PRIOR_ALIASES.get(room, ()):
+                if alias in prob_map:
+                    prob = prob_map[alias]
+                    break
         if prob is not None:
             return float(min(0.25, 0.25 * prob))
         if float(predicted[0][1]) >= 0.50:
@@ -3155,6 +3309,608 @@ class OnlineSceneMemory:
             size=size,
         )
 
+    def _record_room_keyframe(self, snap: ViewSnapshot, frame: np.ndarray | None) -> None:
+        if frame is None or getattr(frame, "ndim", 0) < 2 or getattr(frame, "size", 0) == 0:
+            return
+        fh, fw = frame.shape[:2]
+        if fh < 120 or fw < 160:
+            return
+        room = self._resolve_recollection_room(snap.x, snap.y, snap.room)
+        is_hi = fw >= 480 and fh >= 360
+        for idx, existing in enumerate(self._room_keyframes):
+            dist = math.hypot(existing["x"] - snap.x, existing["y"] - snap.y)
+            ang = abs(math.atan2(math.sin(snap.yaw - existing["yaw"]), math.cos(snap.yaw - existing["yaw"])))
+            if dist < 2.6 and ang < math.radians(42.0):
+                if is_hi and not existing["highres"]:
+                    self._room_keyframes[idx] = {
+                        "snapshot_id": snap.snapshot_id,
+                        "room": room,
+                        "x": float(snap.x),
+                        "y": float(snap.y),
+                        "z": float(snap.z),
+                        "yaw": float(snap.yaw),
+                        "ts": float(snap.ts),
+                        "bgr": np.ascontiguousarray(frame, dtype=np.uint8).copy(),
+                        "highres": True,
+                    }
+                return
+
+        if len(self._room_keyframes) >= 20:
+            room_counts: dict[str, int] = {}
+            for kf in self._room_keyframes:
+                room_counts[kf["room"]] = room_counts.get(kf["room"], 0) + 1
+            evict_idx = max(
+                range(len(self._room_keyframes)),
+                key=lambda i: (room_counts.get(self._room_keyframes[i]["room"], 0), -i),
+            )
+            self._room_keyframes.pop(evict_idx)
+
+        self._room_keyframes.append({
+            "snapshot_id": snap.snapshot_id,
+            "room": room,
+            "x": float(snap.x),
+            "y": float(snap.y),
+            "z": float(snap.z),
+            "yaw": float(snap.yaw),
+            "ts": float(snap.ts),
+            "bgr": np.ascontiguousarray(frame, dtype=np.uint8).copy(),
+            "highres": is_hi,
+        })
+
+    @staticmethod
+    def _resize_recollection_crop(img: np.ndarray | None, size: tuple[int, int] | None) -> np.ndarray | None:
+        if img is None or getattr(img, "size", 0) == 0:
+            return None
+        arr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR) if img.ndim == 2 else img
+        if size is not None:
+            w, h = size
+            if arr.shape[1] != w or arr.shape[0] != h:
+                interp = cv2.INTER_AREA if (arr.shape[1] >= w and arr.shape[0] >= h) else cv2.INTER_LINEAR
+                arr = cv2.resize(arr, (w, h), interpolation=interp)
+        return np.ascontiguousarray(arr, dtype=np.uint8)
+
+    @staticmethod
+    def _padded_region_crop(snap: ViewSnapshot, reg: FrameObject | None) -> np.ndarray | None:
+        if reg is not None and reg.box is not None:
+            src = snap.full_bgr if (snap.full_bgr is not None and snap.full_bgr.size) else snap.bgr
+            if src is not None and src.size:
+                sh, sw = src.shape[:2]
+                fw, fh = snap.frame_size if snap.frame_size else (sw, sh)
+                sx = float(sw) / max(1.0, float(fw))
+                sy = float(sh) / max(1.0, float(fh))
+                bx0, by0, bx1, by1 = reg.box
+                rx0, ry0 = float(bx0) * sx, float(by0) * sy
+                rx1, ry1 = float(bx1) * sx, float(by1) * sy
+                pad_x = max(8.0, 0.28 * max(1.0, rx1 - rx0))
+                pad_y = max(8.0, 0.28 * max(1.0, ry1 - ry0))
+                cx0 = max(0, min(sw - 1, int(math.floor(rx0 - pad_x))))
+                cy0 = max(0, min(sh - 1, int(math.floor(ry0 - pad_y))))
+                cx1 = max(cx0 + 1, min(sw, int(math.ceil(rx1 + pad_x))))
+                cy1 = max(cy0 + 1, min(sh, int(math.ceil(ry1 + pad_y))))
+                if (cx1 - cx0) >= 12 and (cy1 - cy0) >= 12:
+                    return src[cy0:cy1, cx0:cx1]
+            if reg.detail is not None and reg.detail.size:
+                return reg.detail
+        if snap.full_bgr is not None and snap.full_bgr.size:
+            return snap.full_bgr
+        return snap.bgr if snap.bgr is not None and snap.bgr.size else None
+
+    def _recollection_view_pose(
+        self,
+        xyz: tuple[float, float, float],
+        *,
+        standoff_m: float,
+        obs_xy: tuple[float, float] | None = None,
+        snap: ViewSnapshot | None = None,
+    ) -> list[float]:
+        tx, ty, tz = float(xyz[0]), float(xyz[1]), float(xyz[2])
+        ref_xy = obs_xy if obs_xy is not None else ((snap.x, snap.y) if snap is not None else None)
+        if ref_xy is not None:
+            dx, dy = float(ref_xy[0]) - tx, float(ref_xy[1]) - ty
+            d = math.hypot(dx, dy)
+            if d > 0.25:
+                vx = tx + standoff_m * (dx / d)
+                vy = ty + standoff_m * (dy / d)
+                vz = float(snap.z) if snap is not None else tz
+                vyaw = math.atan2(ty - vy, tx - vx)
+                return [round(vx, 4), round(vy, 4), round(vz, 4), round(vyaw, 4)]
+        if snap is not None:
+            return [round(float(snap.x), 4), round(float(snap.y), 4), round(float(snap.z), 4), round(float(snap.yaw), 4)]
+        return [round(tx, 4), round(ty, 4), round(tz, 4), 0.0]
+
+    def _resolve_recollection_room(self, x: float, y: float, fallback: str = "") -> str:
+        room, _ = self.infer_zone_room(x, y, radius_m=3.0)
+        if room == "unknown":
+            place = self._places.place_at(x, y)
+            if place is not None and place.room_label not in {"", "unknown"}:
+                room = place.room_label
+        if room == "unknown" and fallback and fallback != "unknown":
+            room = _canonical_room(fallback)
+        return room or "unknown"
+
+    def _effective_room_prior(
+        self,
+        room: str,
+        instruction: str,
+        room_priors: Mapping[str, float] | None = None,
+    ) -> float:
+        key = str(instruction or "").strip().lower()
+        override = self._room_affinity_overrides.get(key)
+        static = float(override.get(room, 0.0)) if override is not None else self._room_prior_delta(room, instruction)
+        if not room_priors or not room or room == "unknown":
+            return static
+
+        ext: float | None = None
+        candidates = [
+            room.strip().lower(),
+            _canonical_room(room),
+            *_ROOM_PRIOR_ALIASES.get(room.strip().lower(), ()),
+            *(k for k, vals in _ROOM_PRIOR_ALIASES.items() if room.strip().lower() in vals),
+        ]
+        norm_map = {str(rk).strip().lower().replace(" ", "_"): float(rv) for rk, rv in room_priors.items()}
+        for cand in candidates:
+            c_key = str(cand or "").strip().lower().replace(" ", "_")
+            if c_key in norm_map and math.isfinite(norm_map[c_key]):
+                ext = float(max(-0.42, min(0.42, norm_map[c_key])))
+                break
+        if ext is None:
+            return static
+        if abs(static) > 1e-6:
+            return 0.65 * ext + 0.35 * static
+        return ext
+
+    def _recollect_from_splats(
+        self,
+        site_key: str,
+        target_xyz: tuple[float, float, float] | None,
+        *,
+        obs_xy: tuple[float, float] | None,
+        standoff_m: float,
+        size: tuple[int, int] | None,
+    ) -> tuple[np.ndarray | None, dict[str, Any]]:
+        if not self._splats.has_site(site_key):
+            return None, {}
+        render_wh = size if size is not None else (320, 240)
+        img, meta = self._splats.render_best_view(
+            site_key,
+            target_xyz=target_xyz,
+            preferred_observer_xy=obs_xy,
+            distance_m=standoff_m,
+            size=render_wh,
+        )
+        if img is None or not meta.get("ok") or float(meta.get("coverage_ratio", 0.0)) < 0.03:
+            return None, {}
+        return self._resize_recollection_crop(img, size), meta
+
+    def recollect_candidates_for_query(
+        self,
+        instruction: str,
+        *,
+        max_views: int = 8,
+        render_size: tuple[int, int] | None = None,
+        standoff_m: float = 1.45,
+        room_priors: Mapping[str, float] | None = None,
+        min_separation_m: float = 1.8,
+    ) -> list[dict[str, Any]]:
+        """Recall ranked sharp keyframes, snapshots, and GSMem splat views across visited rooms."""
+        raw_q = str(instruction or "").strip()
+        if not raw_q:
+            return []
+        sub_q, _ = _parse_relation_query(raw_q)
+        q_text = (sub_q or raw_q).strip()
+        limit = max(1, int(max_views))
+        size = (max(32, int(render_size[0])), max(32, int(render_size[1]))) if render_size is not None else None
+        eff_standoff = max(0.55, float(standoff_m))
+        eff_ts = self._effective_ecrom_ts()
+        eff_sep = max(0.60, float(min_separation_m))
+
+        cands: list[dict[str, Any]] = []
+        seen_sites: set[str] = set()
+        seen_snaps: set[str] = set()
+
+        def _too_close(x: float, y: float, min_dist: float = 0.85) -> bool:
+            return any(math.hypot(c["xyz"][0] - x, c["xyz"][1] - y) <= min_dist for c in cands)
+
+        def _view_duplicate(rx: float, ry: float, ryaw: float) -> bool:
+            for c in cands:
+                vp = c.get("view_pose")
+                if not vp or len(vp) < 4:
+                    continue
+                if math.hypot(float(vp[0]) - rx, float(vp[1]) - ry) < eff_sep:
+                    ang = abs(math.atan2(math.sin(float(vp[3]) - ryaw), math.cos(float(vp[3]) - ryaw)))
+                    if ang < math.radians(40.0):
+                        return True
+            return False
+
+        # Tier 1: Direct observed sites matching the queried concept (not refuted).
+        for site, events in self._site_events(q_text).items():
+            latest = events[-1]
+            if latest.state in {"clear", "appearance_changed"}:
+                continue
+            seen_ev = next((e for e in reversed(events) if e.state == "seen"), None)
+            if seen_ev is None:
+                continue
+            xyz = (float(seen_ev.position[0]), float(seen_ev.position[1]), float(seen_ev.position[2]))
+            snap = self.get_snapshot(seen_ev.snapshot_id)
+            reg = next((r for r in snap.regions if r.site == site), None) if snap is not None else None
+            obs_xy = tuple(seen_ev.observer[:2]) if seen_ev.observer is not None else None
+
+            crop: np.ndarray | None = None
+            source = ""
+            cov = 1.0
+            vcam_xy = obs_xy
+            prefer_splat = self._splats.has_site(site) and (snap is None or snap.full_bgr is None or reg is None)
+            if prefer_splat:
+                crop, smeta = self._recollect_from_splats(
+                    site, xyz, obs_xy=obs_xy, standoff_m=eff_standoff, size=size,
+                )
+                if crop is not None:
+                    source = "local_splat_memory"
+                    cov = float(smeta.get("coverage_ratio", 0.0))
+                    vcam = smeta.get("virtual_cam_xyz")
+                    if isinstance(vcam, list) and len(vcam) >= 2:
+                        vcam_xy = (float(vcam[0]), float(vcam[1]))
+            if crop is None and snap is not None:
+                crop = self._resize_recollection_crop(self._padded_region_crop(snap, reg), size)
+                if crop is not None:
+                    source = "stored_region_crop" if (reg is not None and reg.box is not None) else "stored_snapshot"
+            if crop is None and self._splats.has_site(site):
+                crop, smeta = self._recollect_from_splats(
+                    site, xyz, obs_xy=obs_xy, standoff_m=eff_standoff, size=size,
+                )
+                if crop is not None:
+                    source = "local_splat_memory"
+                    cov = float(smeta.get("coverage_ratio", 0.0))
+            if crop is None:
+                continue
+
+            room = self._resolve_recollection_room(xyz[0], xyz[1], snap.room if snap is not None else "")
+            score = 1.0 + (0.15 if latest.state == "seen" else 0.0) + (0.05 if cov >= 0.25 else 0.0)
+            cands.append({
+                "site": site,
+                "room": room,
+                "xyz": [round(xyz[0], 4), round(xyz[1], 4), round(xyz[2], 4)],
+                "view_pose": self._recollection_view_pose(xyz, standoff_m=eff_standoff, obs_xy=vcam_xy, snap=snap),
+                "bgr_crop": crop,
+                "source": source,
+                "label": seen_ev.label,
+                "snapshot_id": snap.snapshot_id if snap is not None else seen_ev.snapshot_id,
+                "coverage_ratio": round(cov, 4),
+                "score": round(score, 4),
+            })
+            seen_sites.add(site)
+            if snap is not None and snap.snapshot_id:
+                seen_snaps.add(snap.snapshot_id)
+
+        # Tier 2: Matching landmarks or named GSMem surfel clouds without region events.
+        for node in self.matching_sites(q_text):
+            if _too_close(node.x, node.y):
+                continue
+            xyz = (float(node.x), float(node.y), float(node.z))
+            room = self._resolve_recollection_room(node.x, node.y)
+            cand_sites = [node.site] if node.site else []
+            zone_id = self._nearest_observed_zone(node.x, node.y, max_dist_m=4.5)
+            if zone_id:
+                cand_sites.append(zone_id)
+            cand_sites.extend(hit["site"] for hit in self._splats.nearest_sites((node.x, node.y), max_dist_m=3.5, limit=2))
+
+            crop = None
+            source = ""
+            used_site = node.site or zone_id or node.label
+            cov = 0.0
+            vcam_xy = None
+            snap_match = next(
+                (
+                    s for s in reversed(self._snapshots)
+                    if math.hypot(s.x - node.x, s.y - node.y) <= 4.0
+                    or any(_label_matches_query(lbl, q_text) for lbl in s.labels)
+                ),
+                None,
+            )
+            obs_hint = (snap_match.x, snap_match.y) if snap_match is not None else None
+            for skey in cand_sites:
+                if not skey or not self._splats.has_site(skey):
+                    continue
+                crop, smeta = self._recollect_from_splats(
+                    skey, xyz, obs_xy=obs_hint, standoff_m=eff_standoff, size=size,
+                )
+                if crop is not None:
+                    used_site = skey
+                    source = "local_splat_memory"
+                    cov = float(smeta.get("coverage_ratio", 0.0))
+                    vcam = smeta.get("virtual_cam_xyz")
+                    if isinstance(vcam, list) and len(vcam) >= 2:
+                        vcam_xy = (float(vcam[0]), float(vcam[1]))
+                    break
+            if crop is None and snap_match is not None:
+                crop = self._resize_recollection_crop(self._padded_region_crop(snap_match, None), size)
+                if crop is not None:
+                    source = "stored_snapshot"
+                    cov = 1.0
+            if crop is None:
+                continue
+
+            cands.append({
+                "site": used_site,
+                "room": room,
+                "xyz": [round(xyz[0], 4), round(xyz[1], 4), round(xyz[2], 4)],
+                "view_pose": self._recollection_view_pose(xyz, standoff_m=eff_standoff, obs_xy=vcam_xy, snap=snap_match),
+                "bgr_crop": crop,
+                "source": source,
+                "label": node.label,
+                "snapshot_id": snap_match.snapshot_id if snap_match is not None else "",
+                "coverage_ratio": round(cov, 4),
+                "score": round(0.88 + 0.06 * min(1.0, node.conf), 4),
+            })
+            seen_sites.add(used_site)
+
+        q_tokens = {tok for tok in re.findall(r"[a-z0-9]+", q_text.lower()) if len(tok) >= 3}
+        for skey in self._splats.sites():
+            if skey in seen_sites or skey.startswith("room:") or skey.startswith("zone:"):
+                continue
+            s_norm = skey.replace("_", " ").replace(":", " ").lower()
+            if not (_label_matches_query(s_norm, q_text) or any(tok in s_norm for tok in q_tokens)):
+                continue
+            centroid = self._splats.site_centroid(skey)
+            if centroid is None or _too_close(centroid[0], centroid[1]):
+                continue
+            crop, smeta = self._recollect_from_splats(
+                skey, centroid, obs_xy=self._splats.site_observer(skey), standoff_m=eff_standoff, size=size,
+            )
+            if crop is None:
+                continue
+            vcam = smeta.get("virtual_cam_xyz")
+            vcam_xy = (float(vcam[0]), float(vcam[1])) if isinstance(vcam, list) and len(vcam) >= 2 else None
+            cands.append({
+                "site": skey,
+                "room": self._resolve_recollection_room(centroid[0], centroid[1]),
+                "xyz": [round(centroid[0], 4), round(centroid[1], 4), round(centroid[2], 4)],
+                "view_pose": self._recollection_view_pose(centroid, standoff_m=eff_standoff, obs_xy=vcam_xy),
+                "bgr_crop": crop,
+                "source": "local_splat_memory",
+                "label": q_text,
+                "snapshot_id": "",
+                "coverage_ratio": round(float(smeta.get("coverage_ratio", 0.0)), 4),
+                "score": 0.85,
+            })
+            seen_sites.add(skey)
+
+        for snap in reversed(self._snapshots):
+            if snap.snapshot_id in seen_snaps or not any(_label_matches_query(lbl, q_text) for lbl in snap.labels):
+                continue
+            focus_xyz = (
+                float(snap.x) + eff_standoff * math.cos(float(snap.yaw)),
+                float(snap.y) + eff_standoff * math.sin(float(snap.yaw)),
+                float(snap.z),
+            )
+            if _too_close(focus_xyz[0], focus_xyz[1]):
+                continue
+            crop = self._resize_recollection_crop(self._padded_region_crop(snap, None), size)
+            if crop is None:
+                continue
+            cands.append({
+                "site": snap.snapshot_id or f"snap@{round(snap.x, 1)},{round(snap.y, 1)}",
+                "room": self._resolve_recollection_room(snap.x, snap.y, snap.room),
+                "xyz": [round(focus_xyz[0], 4), round(focus_xyz[1], 4), round(focus_xyz[2], 4)],
+                "view_pose": [round(float(snap.x), 4), round(float(snap.y), 4), round(float(snap.z), 4), round(float(snap.yaw), 4)],
+                "bgr_crop": crop,
+                "source": "stored_snapshot",
+                "label": q_text,
+                "snapshot_id": snap.snapshot_id,
+                "coverage_ratio": 1.0,
+                "score": 0.80,
+            })
+            if snap.snapshot_id:
+                seen_snaps.add(snap.snapshot_id)
+
+        # Tier 3: GOAT-Bench recall across spatially diverse stored keyframes/snapshots and unlabeled splat clouds.
+        has_prior_signal = bool(room_priors) or bool(_match_target_key(raw_q)) or (
+            raw_q.lower() in self._room_affinity_overrides
+        )
+        if has_prior_signal and len(cands) < limit:
+            frame_pool: dict[str, tuple[float, float, str, float, float, float, float, np.ndarray, str, bool]] = {}
+            for idx, kf in enumerate(self._room_keyframes):
+                sid = str(kf.get("snapshot_id") or f"kf_{idx}")
+                rm = str(kf.get("room") or "unknown")
+                if rm == "unknown":
+                    rm = self._resolve_recollection_room(float(kf["x"]), float(kf["y"]), rm)
+                prior = self._effective_room_prior(rm, raw_q, room_priors)
+                if prior < -0.04:
+                    continue
+                zid = self._nearest_observed_zone(float(kf["x"]), float(kf["y"]), max_dist_m=5.0)
+                if zid and self._prevalence.has_zone_observations(zid):
+                    if self._prevalence.score_zone_delta(zid, raw_q, now_ts=eff_ts, static_prior_delta=prior) < -0.15:
+                        continue
+                sc = 0.45 + prior + (0.08 if kf.get("highres") else 0.0)
+                frame_pool[sid] = (
+                    sc,
+                    float(kf.get("ts", 0.0)),
+                    rm,
+                    float(kf["x"]),
+                    float(kf["y"]),
+                    float(kf["z"]),
+                    float(kf["yaw"]),
+                    kf["bgr"],
+                    sid,
+                    bool(kf.get("highres")),
+                )
+
+            for snap in reversed(self._snapshots):
+                sid = snap.snapshot_id or f"snap_{id(snap)}"
+                if sid in seen_snaps:
+                    continue
+                prev = frame_pool.get(sid)
+                is_hi = snap.full_bgr is not None and snap.full_bgr.size > 0
+                if prev is not None and (prev[9] or not is_hi):
+                    continue
+                raw_img = snap.full_bgr if is_hi else snap.bgr
+                if raw_img is None or getattr(raw_img, "size", 0) == 0:
+                    continue
+                rm = self._resolve_recollection_room(snap.x, snap.y, snap.room)
+                prior = self._effective_room_prior(rm, raw_q, room_priors)
+                if prior < -0.04:
+                    continue
+                zid = self._nearest_observed_zone(snap.x, snap.y, max_dist_m=5.0)
+                if zid and self._prevalence.has_zone_observations(zid):
+                    if self._prevalence.score_zone_delta(zid, raw_q, now_ts=eff_ts, static_prior_delta=prior) < -0.15:
+                        continue
+                sc = 0.45 + prior + (0.08 if is_hi else 0.0)
+                frame_pool[sid] = (
+                    sc, float(snap.ts), rm, float(snap.x), float(snap.y), float(snap.z), float(snap.yaw), raw_img, sid, is_hi,
+                )
+
+            ranked_frames = sorted(frame_pool.values(), key=lambda row: (row[0], row[1]), reverse=True)
+            for sc, _ts, rm, rx, ry, rz, ryaw, raw_img, sid, _is_hi in ranked_frames:
+                if len(cands) >= limit:
+                    break
+                if sid in seen_snaps or _view_duplicate(rx, ry, ryaw):
+                    continue
+                focus_xyz = (
+                    rx + eff_standoff * math.cos(ryaw),
+                    ry + eff_standoff * math.sin(ryaw),
+                    rz,
+                )
+                crop = self._resize_recollection_crop(raw_img, size)
+                if crop is None:
+                    continue
+                cands.append({
+                    "site": sid,
+                    "room": rm,
+                    "xyz": [round(focus_xyz[0], 4), round(focus_xyz[1], 4), round(focus_xyz[2], 4)],
+                    "view_pose": [round(rx, 4), round(ry, 4), round(rz, 4), round(ryaw, 4)],
+                    "bgr_crop": crop,
+                    "source": "visited_room_snapshot",
+                    "label": q_text,
+                    "snapshot_id": sid,
+                    "coverage_ratio": 1.0,
+                    "score": round(sc, 4),
+                })
+                seen_snaps.add(sid)
+
+            if len(cands) < limit:
+                splat_ranked: list[tuple[float, str, str, tuple[float, float, float], tuple[float, float, float] | None]] = []
+                for summary in self._splats.all_site_summaries():
+                    skey = str(summary["site"])
+                    if skey in seen_sites:
+                        continue
+                    cx, cy, cz = summary["centroid"]
+                    rm = self._resolve_recollection_room(cx, cy)
+                    prior = self._effective_room_prior(rm, raw_q, room_priors)
+                    if prior < -0.02:
+                        continue
+                    splat_ranked.append((0.40 + prior, skey, rm, (cx, cy, cz), summary["observer_xyz"]))
+                splat_ranked.sort(key=lambda row: row[0], reverse=True)
+                for sc, skey, rm, centroid, obs in splat_ranked:
+                    if len(cands) >= limit:
+                        break
+                    if _too_close(centroid[0], centroid[1], min_dist=eff_sep):
+                        continue
+                    obs_xy = (obs[0], obs[1]) if obs is not None else None
+                    crop, smeta = self._recollect_from_splats(
+                        skey, centroid, obs_xy=obs_xy, standoff_m=eff_standoff, size=size,
+                    )
+                    if crop is None:
+                        continue
+                    vcam = smeta.get("virtual_cam_xyz")
+                    vcam_xy = (float(vcam[0]), float(vcam[1])) if isinstance(vcam, list) and len(vcam) >= 2 else obs_xy
+                    cands.append({
+                        "site": skey,
+                        "room": rm,
+                        "xyz": [round(centroid[0], 4), round(centroid[1], 4), round(centroid[2], 4)],
+                        "view_pose": self._recollection_view_pose(centroid, standoff_m=eff_standoff, obs_xy=vcam_xy),
+                        "bgr_crop": crop,
+                        "source": "local_splat_memory",
+                        "label": q_text,
+                        "snapshot_id": "",
+                        "coverage_ratio": round(float(smeta.get("coverage_ratio", 0.0)), 4),
+                        "score": round(sc, 4),
+                    })
+                    seen_sites.add(skey)
+
+        cands.sort(key=lambda row: (float(row["score"]), float(row["coverage_ratio"])), reverse=True)
+        return cands[:limit]
+
+    def _zone_center(self, zone_id: str) -> tuple[float, float] | None:
+        node = self._places._nodes.get(zone_id)
+        if node is not None:
+            return node.center_xy
+        if zone_id.startswith("zone:grid:"):
+            tail = zone_id.split("zone:grid:", 1)[1]
+            parts = tail.split("_", 1)
+            if len(parts) == 2:
+                try:
+                    return (float(parts[0]) * 4.0, float(parts[1]) * 4.0)
+                except ValueError:
+                    return None
+        return None
+
+    def _effective_ecrom_ts(self, now_ts: float | None = None) -> float:
+        if now_ts is not None and float(now_ts) > 0.0:
+            return float(now_ts)
+        if self._snapshots and self._snapshots[-1].ts > 0.0:
+            return float(self._snapshots[-1].ts)
+        return max(
+            (float(z.get("last_obs_ts", 0.0)) for z in self._prevalence._zone_obs.values()),
+            default=0.0,
+        ) or time.time()
+
+    def _swept_empty_zones(self, instruction: str, *, now_ts: float | None = None) -> list[str]:
+        if not self._prevalence._zone_obs:
+            return []
+        eff_ts = self._effective_ecrom_ts(now_ts)
+        return self._prevalence.swept_empty_zones(instruction, now_ts=eff_ts, min_obs_weight=2.0)
+
+    def _is_doorway_exit(self, x: float, y: float, swept_ids: set[str]) -> bool:
+        if not swept_ids:
+            return False
+        door_nodes = [
+            node for node in self._nodes
+            if node.label == "doorway" and math.hypot(node.x - x, node.y - y) <= 2.8
+        ]
+        if not door_nodes:
+            return False
+        local_zid = self._nearest_observed_zone(x, y, max_dist_m=3.2)
+        if local_zid not in swept_ids:
+            return True
+        swept_centers = [c for zid in swept_ids if (c := self._zone_center(zid)) is not None]
+        if not swept_centers:
+            return False
+        for dnode in door_nodes:
+            for sx, sy in swept_centers:
+                if math.hypot(x - sx, y - sy) >= math.hypot(dnode.x - sx, dnode.y - sy) - 0.25:
+                    return True
+        return False
+
+    def memory_diagnostics(self) -> dict[str, Any]:
+        """Return live telemetry across PlaceForest, ECROM, SurpriseEventGate, and LocalSplatMemory."""
+        visited_rooms = set(self._places.visited_rooms())
+        for cluster in self.room_clusters():
+            rm = str(cluster.get("room") or "").strip().lower()
+            if rm and rm != "unknown":
+                visited_rooms.add(rm)
+        ordered_rooms = sorted(visited_rooms)
+        ecrom_zones = len(self._prevalence._zone_obs)
+        return {
+            "visited_rooms": ordered_rooms,
+            "visited_room_count": len(ordered_rooms),
+            "unvisited_rooms": self._places.unvisited_rooms(),
+            "place_nodes": len(self._places._nodes),
+            "ecrom_zones": ecrom_zones,
+            "ecrom_observations": max(self._prevalence.observation_count(), ecrom_zones),
+            "ecrom_concept_stats": sum(
+                1 for (_, concept) in self._prevalence._stats if concept != "__zone__"
+            ),
+            "surprise_events": len(self._surprise._events),
+            "splat_sites": self._splats.site_count(),
+            "landmarks": len(self._nodes),
+            "snapshots": len(self._snapshots),
+            "taboo_zones": (
+                len(self._metacognition.active_taboo_zones())
+                if self._metacognition is not None
+                else 0
+            ),
+        }
+
     def _fuse_frontier_prior(
         self,
         x: float,
@@ -3162,37 +3918,42 @@ class OnlineSceneMemory:
         instruction: str,
         static_adj: float,
         *,
+        room: str = "unknown",
         now_ts: float | None = None,
     ) -> float:
+        eff_ts = self._effective_ecrom_ts(now_ts)
+        swept_ids = set(self._swept_empty_zones(instruction, now_ts=eff_ts))
+        door_exit = self._is_doorway_exit(x, y, swept_ids)
         zone_id = self._nearest_observed_zone(x, y, max_dist_m=6.0)
         if not zone_id:
-            return float(max(-0.25, min(0.35, static_adj)))
-        if now_ts is not None:
-            eff_ts = float(now_ts)
-        elif self._snapshots:
-            eff_ts = float(self._snapshots[-1].ts)
-        else:
-            eff_ts = max(
-                (float(z.get("last_obs_ts", 0.0)) for z in self._prevalence._zone_obs.values()),
-                default=0.0,
-            ) or time.time()
+            curiosity = (0.16 if door_exit else 0.14) if swept_ids else 0.0
+            return float(max(-0.42, min(0.42, static_adj + curiosity)))
+        zinfo = self._prevalence._zone_obs.get(zone_id) or {}
+        zroom = str(zinfo.get("room_label") or room or "unknown")
+        if room == "unknown" and zroom == "unknown" and float(zinfo.get("obs_weight", 0.0)) < 3.0:
+            return float(max(-0.42, min(0.35, static_adj)))
         fused = self._prevalence.score_zone_delta(
             zone_id,
             instruction,
             now_ts=eff_ts,
             static_prior_delta=static_adj,
         )
-        return float(max(-0.28, min(0.35, fused)))
+        if door_exit and zone_id not in swept_ids:
+            fused += 0.16
+        elif door_exit and zone_id in swept_ids:
+            fused = max(fused, static_adj) + 0.18
+        return float(max(-0.42, min(0.42, fused)))
 
-    def frontier_room_prior(self, x: float, y: float, instruction: str) -> float:
+    def frontier_room_prior(
+        self,
+        x: float,
+        y: float,
+        instruction: str,
+        *,
+        now_ts: float | None = None,
+    ) -> float:
         key = str(instruction or "").strip().lower()
         override = self._room_affinity_overrides.get(key)
-        target_key = _match_target_key(key)
-        if override is None and target_key in _TARGET_ROOM_AFFINITY and self._nodes:
-            core = self._active_rust_core()
-            if core is not None:
-                static_adj = float(core.frontier_room_prior(float(x), float(y), str(instruction or "")))
-                return self._fuse_frontier_prior(x, y, instruction, static_adj)
         room, _ = self.infer_zone_room(x, y, radius_m=3.0)
         if room == "unknown":
             place = self._places.place_at(x, y)
@@ -3200,30 +3961,50 @@ class OnlineSceneMemory:
                 room = place.room_label
         if override is not None:
             adj = float(override.get(room, 0.0)) if room != "unknown" else 0.0
-        else:
-            adj = self._room_prior_delta(room, instruction)
+            if any(node.label == "doorway" and math.hypot(node.x - x, node.y - y) <= 2.4 for node in self._nodes):
+                adj += 0.10
+            return self._fuse_frontier_prior(x, y, instruction, adj, room=room, now_ts=now_ts)
+
+        target_key = _match_target_key(key)
+        if target_key in _TARGET_ROOM_AFFINITY and self._nodes:
+            core = self._active_rust_core()
+            if core is not None:
+                static_adj = float(core.frontier_room_prior(float(x), float(y), str(instruction or "")))
+                if static_adj == 0.0 and room != "unknown":
+                    static_adj = self._room_prior_delta(room, instruction)
+                    if any(node.label == "doorway" and math.hypot(node.x - x, node.y - y) <= 2.4 for node in self._nodes):
+                        static_adj += 0.10
+                return self._fuse_frontier_prior(x, y, instruction, static_adj, room=room, now_ts=now_ts)
+
+        adj = self._room_prior_delta(room, instruction)
         if any(node.label == "doorway" and math.hypot(node.x - x, node.y - y) <= 2.4 for node in self._nodes):
             adj += 0.10
-        return self._fuse_frontier_prior(x, y, instruction, adj)
+        return self._fuse_frontier_prior(x, y, instruction, adj, room=room, now_ts=now_ts)
 
-    def frontier_room_priors(self, points_xy: Sequence[tuple[float, float]], instruction: str) -> list[float]:
+    def frontier_room_priors(
+        self,
+        points_xy: Sequence[tuple[float, float]],
+        instruction: str,
+        *,
+        now_ts: float | None = None,
+    ) -> list[float]:
         """Batch-evaluate frontier room priors for candidate XY coordinates."""
         pts = [(float(x), float(y)) for x, y in points_xy]
         key = str(instruction or "").strip().lower()
         target_key = _match_target_key(key)
-        if key not in self._room_affinity_overrides and target_key in _TARGET_ROOM_AFFINITY and self._nodes:
+        if key not in self._room_affinity_overrides and target_key in _TARGET_ROOM_AFFINITY and self._nodes and not self._layout_rooms:
             core = self._active_rust_core()
             if core is not None:
                 base = [float(v) for v in core.frontier_room_priors_batch(pts, str(instruction or ""))]
                 if not self._prevalence._zone_obs:
                     return base
                 return [
-                    self._fuse_frontier_prior(px, py, instruction, val)
+                    self._fuse_frontier_prior(px, py, instruction, val, now_ts=now_ts)
                     for (px, py), val in zip(pts, base, strict=False)
                 ]
-        if not self._nodes and not self._prevalence._zone_obs and not self._places._nodes:
+        if not self._nodes and not self._prevalence._zone_obs and not self._places._nodes and not self._layout_rooms:
             return [0.0 for _ in pts]
-        return [self.frontier_room_prior(x, y, instruction) for x, y in pts]
+        return [self.frontier_room_prior(x, y, instruction, now_ts=now_ts) for x, y in pts]
 
     def summarize_for_prompt(self, robot_xy: tuple[float, float], candidates: Sequence[Any] = ()) -> str:
         core = self._active_rust_core()

@@ -30,14 +30,16 @@ if [[ -n "${LINGTU_BUILD_JOBS:-}" ]]; then
 fi
 
 mkdir -p "${OUT_DIR}"
-(
-  cd "${ROOT}"
-  CARGO_TARGET_DIR="${TARGET_DIR}" \
-    cargo build "${CARGO_ARGS[@]}" \
-      -p lingtu_camera_rt --bin lingtu_camera_webrtc --bin lingtu_video_enc \
-      -p lingtu_whep --bin lingtu_whep \
-      --manifest-path "${ROOT}/Cargo.toml"
-)
+if ! lingtu_cargo_can_skip "${TARGET_DIR}" "${PROFILE_DIR}"; then
+  (
+    cd "${ROOT}"
+    CARGO_TARGET_DIR="${TARGET_DIR}" \
+      cargo build "${CARGO_ARGS[@]}" \
+        -p lingtu_camera_rt --bin lingtu_camera_webrtc --bin lingtu_video_enc \
+        -p lingtu_whep --bin lingtu_whep \
+        --manifest-path "${ROOT}/Cargo.toml"
+  )
+fi
 
 for bin in lingtu_camera_webrtc lingtu_video_enc lingtu_whep; do
   BUILT_BIN="${TARGET_DIR}/${PROFILE_DIR}/${bin}"

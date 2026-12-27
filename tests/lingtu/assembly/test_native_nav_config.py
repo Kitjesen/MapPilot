@@ -87,7 +87,7 @@ def test_nav_product_compiles_native_endpoint_motion_parameters() -> None:
         "collision_cylinder_radius_m": 0.25,
         "collision_hard_margin_m": 0.05,
         "goal_height_tolerance_m": 0.75,
-        "goal_reached_m": 0.15,
+        "goal_reached_m": 0.28,
         "path_follower_max_accel_mps2": 0.75,
         "path_follower_max_speed_mps": 1.0,
         "path_follower_max_yaw_accel_rad_s2": 4.0,
@@ -106,7 +106,7 @@ def test_nav_product_compiles_native_endpoint_motion_parameters() -> None:
     }
     assert {key: payload["parameters"][key] for key in expected_parameters} == expected_parameters
     expected_environment = {
-        "LINGTU_NAV_GOAL_REACHED_M": "0.15",
+        "LINGTU_NAV_GOAL_REACHED_M": "0.28",
         "LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M": "0.75",
         "LINGTU_NAV_CONTROL_MODE": "autonomy",
         "NAV_GLOBAL_PLANNER": "octoplanner3d",
@@ -200,7 +200,7 @@ def test_snapped_global_goal_does_not_change_execution_arrival_tolerance() -> No
     config["native_nav"]["octoplanner3d_terminal_goal_xy_tolerance_m"] = 0.35
     compiled = compile_native_nav_config("nav", config)
 
-    assert compiled.environment["LINGTU_NAV_GOAL_REACHED_M"] == "0.15"
+    assert compiled.environment["LINGTU_NAV_GOAL_REACHED_M"] == "0.28"
     assert compiled.environment["LINGTU_NAV_OCTO_TERMINAL_GOAL_XY_TOLERANCE_M"] == "0.35"
 
 

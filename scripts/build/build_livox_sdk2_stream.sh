@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "${ROOT}/scripts/build/cargo_fast.sh"
+lingtu_cargo_fast_env
 OUT_DIR="${ROOT}/build/livox_sdk2_stream"
 RUN_TESTS="${LINGTU_LIVOX_RUN_TESTS:-1}"
 if [[ "${LINGTU_SKIP_TESTS:-0}" == "1" ]]; then
@@ -34,8 +36,10 @@ fi
 mkdir -p "${OUT_DIR}"
 (
   cd "${ROOT}"
-  CARGO_TARGET_DIR="${TARGET_DIR}" \
-    cargo build "${CARGO_ARGS[@]}" -p lingtu_livox_lidar --bin livox_sdk2_stream
+  if ! lingtu_cargo_can_skip "${TARGET_DIR}" "${PROFILE_DIR}"; then
+    CARGO_TARGET_DIR="${TARGET_DIR}" \
+      cargo build "${CARGO_ARGS[@]}" -p lingtu_livox_lidar --bin livox_sdk2_stream
+  fi
   case "${RUN_TESTS}" in
     1|on|ON|true|TRUE|yes|YES)
       CARGO_TARGET_DIR="${TARGET_DIR}" \

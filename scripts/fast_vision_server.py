@@ -102,7 +102,7 @@ _CATEGORY_TERMS: tuple[tuple[tuple[str, ...], str, tuple[str, ...]], ...] = (
     (("梳妆台", "斗柜", "衣柜", "dresser", "chest of drawers"), "dresser", ("dresser", "chest of drawers", "cabinet")),
     (("边桌", "茶几", "床头柜", "side table", "coffee table", "nightstand", "end table"), "side table", ("side table", "coffee table", "nightstand", "table")),
     (("餐桌", "dining table"), "dining table", ("dining table", "table")),
-    (("笔记本", "笔记本电脑", "laptop"), "laptop", ("laptop", "notebook computer", "open laptop", "computer")),
+    (("笔记本", "笔记本电脑", "laptop", "notebook computer"), "laptop", ("laptop", "notebook computer", "open laptop", "computer")),
     (("画", "挂画", "油画", "painting", "framed art", "picture"), "framed painting", ("painting", "picture", "wall art")),
     (("花瓶", "vase"), "vase", ("vase", "ceramic vase", "glass vase", "flower vase")),
     (("镜子", "mirror"), "mirror", ("mirror",)),
@@ -129,29 +129,151 @@ _CATEGORY_TERMS: tuple[tuple[tuple[str, ...], str, tuple[str, ...]], ...] = (
     (("配电柜", "开关柜", "高压柜", "electrical cabinet", "switchgear"), "electrical cabinet", ("electrical cabinet", "control cabinet", "cabinet", "panel")),
     (("充电桩", "充电站", "charging station", "charger"), "charging station", ("charging station", "ev charger", "kiosk")),
     (("传送带", "流水线", "conveyor belt", "conveyor"), "conveyor belt", ("conveyor belt", "conveyor", "assembly line")),
-    (("灭火器", "fire extinguisher"), "fire extinguisher", ("fire extinguisher", "extinguisher", "red cylinder")),
+    (("灭火器", "消防灭火器", "fire extinguisher", "extinguisher"), "fire extinguisher", ("fire extinguisher", "extinguisher", "red cylinder")),
     (("售货机", "自动售货机", "vending machine"), "vending machine", ("vending machine", "snack machine", "kiosk")),
     (("栈板", "托盘", "pallet"), "pallet", ("pallet", "wooden pallet", "crate")),
     (("楼梯", "staircase", "stairs"), "staircase", ("staircase", "stairs", "metal stairs")),
     (("卡车", "货车", "delivery truck", "truck"), "delivery truck", ("delivery truck", "truck")),
     (("汽车", "轿车", "parked car", "car"), "parked car", ("car", "vehicle")),
+    (("自行车", "单车", "bicycle", "bike"), "bicycle", ("bicycle", "bike")),
     (("机器", "设备", "machine", "equipment"), "industrial machine", ("machine", "cabinet")),
-    (("急救箱", "医药箱", "医疗箱", "first aid", "first aid kit", "medical kit"), "first aid kit", ("first aid kit", "medical box", "white box")),
-    (("安全锥", "路锥", "交通锥", "锥桶", "traffic cone", "safety cone", "cone"), "traffic cone", ("traffic cone", "orange cone", "cone")),
-    (("双肩包", "背包", "书包", "backpack", "rucksack"), "backpack", ("backpack", "bag")),
-    (("安全帽", "头盔", "hard hat", "safety helmet", "helmet"), "hard hat", ("hard hat", "yellow helmet", "helmet")),
+    (("急救箱", "医药箱", "医疗箱", "first aid", "first aid kit", "medical kit", "medicine box"), "first aid kit", ("first aid kit", "medical box", "medicine box", "white box")),
+    (("安全锥", "路锥", "交通锥", "锥桶", "雪糕筒", "traffic cone", "safety cone", "orange cone", "cone"), "traffic cone", ("traffic cone", "safety cone", "orange cone", "cone")),
+    (("双肩包", "背包", "书包", "backpack", "rucksack", "daypack"), "backpack", ("backpack", "rucksack", "daypack", "bag")),
+    (("安全帽", "头盔", "工程帽", "hard hat", "safety helmet", "construction helmet", "helmet"), "hard hat", ("hard hat", "safety helmet", "yellow helmet", "helmet")),
     (("绕线盘", "电缆盘", "接线盘", "cable reel", "cable drum", "extension reel"), "cable reel", ("cable reel", "cable spool", "reel")),
     (("小心地滑", "警示牌", "地滑牌", "wet floor sign", "warning sign"), "wet floor sign", ("wet floor sign", "yellow sign", "warning sign")),
     (("咖啡车", "咖啡机", "coffee cart", "coffee machine", "espresso machine"), "coffee cart", ("coffee cart", "coffee machine", "cart")),
-    (("工具箱", "金属工具箱", "tool chest", "toolbox"), "tool chest", ("tool chest", "toolbox", "cabinet")),
+    (("工具箱", "金属工具箱", "tool chest", "toolbox", "tool box"), "tool chest", ("tool chest", "toolbox", "tool cabinet", "cabinet")),
     (("工具车", "utility cart", "tool cart", "trolley"), "utility cart", ("utility cart", "cart", "trolley")),
     (("手推车", "拉车", "hand truck", "dolly"), "hand truck", ("hand truck", "dolly", "cart")),
     (("塑料箱", "周转箱", "整理箱", "plastic crate", "storage crate", "crate"), "plastic crate", ("plastic crate", "crate", "storage box")),
-    (("热水壶", "电热水壶", "electric kettle", "kettle"), "electric kettle", ("electric kettle", "kettle")),
-    (("笔记本", "笔记本电脑", "laptop", "notebook computer"), "laptop", ("laptop", "computer")),
+    (("热水壶", "电热水壶", "烧水壶", "水壶", "electric kettle", "kettle", "tea kettle"), "electric kettle", ("electric kettle", "kettle", "tea kettle", "water kettle")),
+    (("保温杯", "保温瓶", "随行杯", "thermos", "vacuum flask", "insulated bottle", "water tumbler", "flask"), "thermos", ("thermos", "water bottle", "insulated bottle", "flask", "tumbler")),
     (("垃圾桶", "废纸篓", "waste bin", "trash can", "garbage bin"), "waste bin", ("trash can", "waste bin", "bin")),
     (("挂钟", "时钟", "wall clock", "clock"), "wall clock", ("wall clock", "clock")),
 )
+
+# Visually specific synonym prompts for small/occluded office targets.
+_SYNONYM_PROMPTS: dict[str, tuple[str, ...]] = {
+    "electric kettle": (
+        "countertop electric water kettle",
+        "cordless electric tea kettle with handle and spout",
+    ),
+    "thermos": (
+        "insulated stainless steel thermos flask",
+        "cylindrical vacuum thermos bottle",
+    ),
+    "first aid kit": (
+        "white first aid medical kit box with red cross",
+        "emergency medical first aid case",
+    ),
+    "fire extinguisher": (
+        "red pressurized fire extinguisher with hose and nozzle",
+        "cylindrical red emergency fire extinguisher",
+    ),
+    "laptop": (
+        "open laptop computer with screen and keyboard",
+        "portable notebook laptop computer",
+    ),
+    "backpack": (
+        "fabric shoulder backpack with straps",
+        "commuter daypack rucksack bag",
+        "school backpack with front pocket",
+        "black backpack with top handle",
+    ),
+    "traffic cone": (
+        "orange plastic traffic safety cone with reflective stripes",
+        "conical road safety cone",
+    ),
+    "tool chest": (
+        "multi-drawer metal mechanic tool chest cabinet",
+        "workshop metal toolbox with drawers",
+    ),
+    "hard hat": (
+        "rigid industrial safety hard hat helmet",
+        "construction protective hard hat",
+    ),
+    "wet floor sign": (
+        "yellow folding A-frame wet floor caution sign",
+    ),
+    "cable reel": (
+        "coiled electrical extension cable reel drum",
+    ),
+}
+
+# Office-specific hard negatives paired with target categories that must exclude them.
+_OFFICE_HARD_NEGATIVES: tuple[tuple[str, frozenset[str]], ...] = (
+    ("an office chair", frozenset({"chair"})),
+    ("a wooden desk", frozenset({"desk", "table", "dining table", "side table", "workbench", "countertop"})),
+    ("a glass wall reflection", frozenset({"mirror", "door"})),
+    ("a potted plant", frozenset({"potted plant"})),
+    ("a conference table", frozenset({"table", "dining table", "desk", "side table", "workbench", "countertop"})),
+    ("a cardboard box", frozenset({"wooden crate", "plastic crate", "shipping container", "pallet"})),
+)
+
+_SMALL_OBJECT_CATEGORIES: frozenset[str] = frozenset({
+    "electric kettle",
+    "thermos",
+    "first aid kit",
+    "fire extinguisher",
+    "laptop",
+    "backpack",
+    "traffic cone",
+    "tool chest",
+    "hard hat",
+    "wet floor sign",
+    "cable reel",
+    "desk lamp",
+    "mug",
+    "bowl",
+    "bottle",
+    "vase",
+    "toaster",
+    "book",
+    "wall clock",
+    "waste bin",
+    "garbage can",
+})
+
+_SMALL_OBJECT_TOKENS: tuple[str, ...] = (
+    "kettle",
+    "thermos",
+    "flask",
+    "first aid",
+    "extinguisher",
+    "laptop",
+    "backpack",
+    "cone",
+    "tool chest",
+    "toolbox",
+    "hard hat",
+    "helmet",
+    "stapler",
+    "clipboard",
+    "multimeter",
+    "microscope",
+    "mug",
+    "tumbler",
+    "bottle",
+    "clock",
+    "camera",
+)
+
+_TABLETOP_SUPPORT_LANDMARKS: frozenset[str] = frozenset({
+    "desk",
+    "conference table",
+    "reception desk",
+    "dining table",
+    "table",
+    "workbench",
+    "counter",
+    "countertop",
+    "side table",
+    "bookshelf",
+    "shelf",
+    "coffee cart",
+})
 
 _HUE_BUCKETS: tuple[tuple[str, tuple[tuple[int, int], ...]], ...] = (
     ("orange_red", ((0, 18), (165, 180))),
@@ -233,6 +355,15 @@ _DISTRACTOR_NEGATIVES: dict[str, tuple[str, ...]] = {
     "fire extinguisher": (
         "a large 200-liter industrial barrel drum",
         "an orange traffic cone",
+        "a red tool chest or rolling cart",
+        "a red thermos bottle",
+        "a red office chair",
+    ),
+    "bicycle": (
+        "a red fire extinguisher",
+        "a rolling office chair",
+        "a red tool chest or rolling cart",
+        "a hand truck dolly",
     ),
     "shipping container": (
         "cardboard boxes on a wooden pallet",
@@ -261,7 +392,14 @@ _DISTRACTOR_NEGATIVES: dict[str, tuple[str, ...]] = {
     "tv stand": ("a wall-mounted television screen", "a bed frame", "a tall bookshelf"),
     "potted plant": ("a table lamp or floor lamp", "a wooden side table", "a decorative ceramic vase"),
     "bed": ("a living room sofa or couch", "a white charging station", "a dining table"),
-    "microwave": ("a television screen", "a kitchen sink", "a small toaster"),
+    "microwave": (
+        "a television screen",
+        "a desktop computer monitor",
+        "an office printer",
+        "a kitchen sink",
+        "a small toaster",
+        "a black server cabinet",
+    ),
     "coffee machine": ("a microwave oven", "a table lamp", "a bottle or thermos"),
     "garbage can": (
         "a tied black plastic garbage bag on the floor",
@@ -270,7 +408,13 @@ _DISTRACTOR_NEGATIVES: dict[str, tuple[str, ...]] = {
         "a potted plant",
         "a cardboard box",
     ),
-    "laptop": ("a wall-mounted television", "a closed book", "an empty flat desk"),
+    "laptop": (
+        "a wall-mounted television",
+        "a desktop computer monitor",
+        "a closed book or notebook",
+        "an empty flat desk",
+        "a clipboard",
+    ),
     "desk lamp": ("a potted houseplant", "a coffee maker"),
     "floor lamp": ("a potted plant", "a small desk lamp", "a coat rack"),
     "dresser": (
@@ -293,17 +437,63 @@ _DISTRACTOR_NEGATIVES: dict[str, tuple[str, ...]] = {
     "toaster": ("a microwave oven", "a coffee maker", "a tissue box"),
     "shelving unit": ("a closed wooden wardrobe", "a bedroom dresser", "a dining table"),
     "mirror": ("a wall television screen", "a framed landscape painting", "a window"),
-    "first aid kit": ("an empty white wall", "a cardboard parcel box", "a desk monitor"),
-    "traffic cone": ("an orange chair", "a brown wooden table leg", "a potted plant"),
-    "backpack": ("an office chair", "a cardboard box", "a black sofa cushion"),
-    "hard hat": ("a yellow traffic cone", "a yellow safety sign", "a ceiling light"),
+    "first aid kit": (
+        "an empty white wall",
+        "a cardboard parcel box",
+        "a desk monitor",
+        "a white electrical panel",
+        "a laptop computer",
+        "a binder or notebook",
+    ),
+    "traffic cone": (
+        "an orange chair",
+        "a brown wooden table leg",
+        "a potted plant",
+        "a yellow wet floor sign",
+        "a red fire extinguisher",
+    ),
+    "backpack": (
+        "an office chair",
+        "a cardboard box",
+        "a black sofa cushion",
+    ),
+    "hard hat": (
+        "a yellow traffic cone",
+        "a yellow safety sign",
+        "a ceiling light",
+        "a bowl or lamp shade",
+        "a yellow chair",
+    ),
     "cable reel": ("a round chair base", "a trash can", "a metal cabinet"),
     "wet floor sign": ("an orange traffic cone", "a chair leg", "a bright floor reflection"),
     "coffee cart": ("an office desk", "a tool chest", "a bookshelf"),
-    "tool chest": ("a kitchen counter", "an office pedestal cabinet", "a cardboard box"),
+    "tool chest": (
+        "a kitchen counter",
+        "an office pedestal cabinet",
+        "a cardboard box",
+        "a computer server rack",
+        "a refrigerator",
+    ),
+    "electric kettle": (
+        "a coffee mug or teacup",
+        "a water bottle or thermos",
+        "a coffee maker",
+        "a desk lamp",
+        "a trash can",
+        "a ceramic vase",
+    ),
+    "thermos": (
+        "a red fire extinguisher",
+        "a large electric kettle",
+        "a table lamp",
+        "a ceramic vase",
+        "a trash can",
+        "a coffee mug",
+    ),
     "hand truck": ("an office chair", "a glass door frame", "a potted plant"),
 }
 
+# Keep residential (0..5) and industrial (6..14) prefix order for domain normalization compatibility.
 _ROOM_DESCRIPTIONS: tuple[tuple[str, str], ...] = (
     ("bathroom", "a photo of a bathroom"),
     ("bedroom", "a photo of a bedroom"),
@@ -323,6 +513,74 @@ _ROOM_DESCRIPTIONS: tuple[tuple[str, str], ...] = (
     ("showroom", "a photo of a robotics showroom with displays and robot exhibits"),
     ("lobby", "a photo of a corporate office lobby reception with sofas and turnstiles"),
     ("corridor", "a photo of a wide glass-walled office corridor"),
+    (
+        "grand_reception",
+        "a photo of a corporate grand reception lobby with front desk, lounge sofas, potted plants, and turnstiles",
+    ),
+    (
+        "horizon_boardroom",
+        "a photo of an executive boardroom conference room with long conference table, projector screen, laptops, and tea service",
+    ),
+    (
+        "atlas_meeting",
+        "a photo of a small glass-walled office meeting room with conference table, chairs, whiteboard, and laptops",
+    ),
+    (
+        "nova_meeting",
+        "a photo of a modern team meeting room with conference table, office chairs, display screen, and thermoses",
+    ),
+    (
+        "robotics_showroom",
+        "a photo of a robotics exhibition showroom with robot exhibits, display stands, hard hats, and demo tools",
+    ),
+    (
+        "south_boulevard",
+        "a photo of a wide main corporate office hallway corridor with glass walls and security cameras",
+    ),
+    (
+        "west_avenue",
+        "a photo of a long glass-walled office side corridor connecting reception, cafe, and executive suites",
+    ),
+    (
+        "east_avenue",
+        "a photo of a long office corridor hallway with wall-mounted fire extinguisher, fire alarm, and glass doors",
+    ),
+    (
+        "cafe_pantry",
+        "a photo of an office cafe pantry breakroom with coffee cart, electric kettle, tea set, refrigerator, and sink",
+    ),
+    (
+        "eng_bullpen",
+        "a photo of an open-plan engineering office bullpen with rows of desks, laptops, desk lamps, chairs, and stationery",
+    ),
+    (
+        "design_studio",
+        "a photo of a hardware prototyping workshop design studio with workbenches, tool chests, multimeters, microscopes, and hard hats",
+    ),
+    (
+        "north_boulevard",
+        "a photo of a wide north office corridor hallway with safety traffic cones, floor signs, and glass partitions",
+    ),
+    (
+        "ceo_suite",
+        "a photo of a private executive CEO corner office with executive desk, leather sofa, desk lamp, books, and kettle",
+    ),
+    (
+        "exec_library",
+        "a photo of a quiet corporate executive reading library with wooden bookshelves, book sets, reading lamps, and study desks",
+    ),
+    (
+        "server_room",
+        "a photo of a data center server room with rows of black server racks, electrical power boxes, cable reels, and fire extinguisher",
+    ),
+    (
+        "it_noc",
+        "a photo of an IT network operations command center with multi-monitor desks, wall monitors, clipboards, and thermoses",
+    ),
+    (
+        "mailroom_hub",
+        "a photo of an office mailroom and print shipping hub with parcel boxes, hand truck dolly, plastic crates, printers, and supply carts",
+    ),
 )
 
 _RESIDENTIAL_ROOMS: frozenset[str] = frozenset({
@@ -334,15 +592,43 @@ _RESIDENTIAL_ROOMS: frozenset[str] = frozenset({
     "office",
 })
 
+_OFFICE_3000M2_ROOMS: frozenset[str] = frozenset({
+    "grand_reception",
+    "horizon_boardroom",
+    "atlas_meeting",
+    "nova_meeting",
+    "robotics_showroom",
+    "south_boulevard",
+    "west_avenue",
+    "east_avenue",
+    "cafe_pantry",
+    "eng_bullpen",
+    "design_studio",
+    "north_boulevard",
+    "ceo_suite",
+    "exec_library",
+    "server_room",
+    "it_noc",
+    "mailroom_hub",
+})
+
+
+def _room_domain(name: str) -> str:
+    if name in _RESIDENTIAL_ROOMS:
+        return "residential"
+    if name in _OFFICE_3000M2_ROOMS:
+        return "office_3000m2"
+    return "industrial"
+
 
 def _normalize_room_priors(room_names: Sequence[str], sims: Sequence[float]) -> dict[str, float]:
-    """Zero-mean and rescale room similarities independently per domain (residential vs non-residential)."""
+    """Zero-mean and rescale room similarities independently per domain."""
     priors: dict[str, float] = {}
-    for is_res in (True, False):
+    for domain in ("residential", "industrial", "office_3000m2"):
         group = [
             (name, float(sim))
             for name, sim in zip(room_names, sims)
-            if (name in _RESIDENTIAL_ROOMS) == is_res
+            if _room_domain(name) == domain
         ]
         if not group:
             continue
@@ -510,12 +796,13 @@ def _extract_head_phrase(text: str) -> str:
 
 
 def _build_clip_prompts(instruction: str) -> tuple[list[str], list[str], list[str]]:
-    """Build open-vocabulary positive prompts, general contrastive negatives, and YOLO-World classes."""
+    """Build open-vocabulary positive prompts, contrastive negatives, and YOLO-World classes."""
     text = str(instruction or "").strip()
-    lower = text.lower()
-    target_phrase = _strip_query_prefixes(text).lower()
-    head_phrase = _extract_head_phrase(text).lower()
-    color = _extract_color(head_phrase if head_phrase else text)
+    text_norm = text.replace("_", " ")
+    lower = text_norm.lower()
+    target_phrase = _strip_query_prefixes(text_norm).lower()
+    head_phrase = _extract_head_phrase(text_norm).lower()
+    color = _extract_color(head_phrase if head_phrase else text_norm)
 
     category = ""
     yw_classes: list[str] = []
@@ -559,11 +846,20 @@ def _build_clip_prompts(instruction: str) -> tuple[list[str], list[str], list[st
     base_prompt = f"{_article(pos_phrase)} {pos_phrase}"
     if base_prompt not in pos_prompts:
         pos_prompts.append(base_prompt)
+    for syn in _SYNONYM_PROMPTS.get(category, ()):
+        syn_color = _extract_color(syn)
+        if color and syn_color and syn_color != color:
+            continue
+        syn_phrase = syn if (not color or syn_color == color) else f"{color} {syn}"
+        syn_prompt = f"{_article(syn_phrase)} {syn_phrase}"
+        if syn_prompt not in pos_prompts:
+            pos_prompts.append(syn_prompt)
     if "container" in category and color:
         pos_prompts.append(f"a large {color} rectangular box or container")
     if category == "desk lamp" and not color:
         pos_prompts.append("a table or floor lamp")
 
+    office_negs = [neg for neg, skip_cats in _OFFICE_HARD_NEGATIVES if category not in skip_cats]
     negs: list[str] = [
         "an empty wall",
         "wooden or tiled floor",
@@ -571,8 +867,89 @@ def _build_clip_prompts(instruction: str) -> tuple[list[str], list[str], list[st
         "a window",
         "a hallway corner",
         *_DISTRACTOR_NEGATIVES.get(category, ()),
+        *office_negs,
     ]
     return pos_prompts, list(dict.fromkeys(negs)), yw_classes
+
+
+def _is_small_object_query(instruction: str, yw_classes: Sequence[str] = ()) -> bool:
+    """Return True when the target benefits from a zoomed center/tabletop proposal pass."""
+    for cls_name in yw_classes:
+        low = str(cls_name or "").strip().lower().replace("_", " ")
+        if low in _SMALL_OBJECT_CATEGORIES:
+            return True
+    head = _extract_head_phrase(str(instruction or "").replace("_", " ")).lower()
+    if head in _SMALL_OBJECT_CATEGORIES:
+        return True
+    return any(tok in head for tok in _SMALL_OBJECT_TOKENS)
+
+
+def _compute_small_object_zoom_rois(
+    w: int,
+    h: int,
+    lm_cands: Sequence[tuple[int, int, int, int, float, str]] = (),
+) -> list[tuple[int, int, int, int]]:
+    """Build center tabletop zoom ROI plus up to one disjoint desk/surface ROI."""
+    if w < 200 or h < 160:
+        return []
+    center_roi = (
+        int(round(0.20 * w)),
+        int(round(0.18 * h)),
+        int(round(0.80 * w)),
+        int(round(0.84 * h)),
+    )
+    rois: list[tuple[int, int, int, int]] = [center_roi]
+    min_w = max(160, int(round(0.32 * w)))
+    min_h = max(120, int(round(0.32 * h)))
+    for lx0, ly0, lx1, ly1, _lconf, label in lm_cands:
+        if str(label or "").strip().lower() not in _TABLETOP_SUPPORT_LANDMARKS:
+            continue
+        dw, dh = max(1, lx1 - lx0), max(1, ly1 - ly0)
+        rx0 = max(0, int(round(lx0 - 0.15 * dw)))
+        rx1 = min(w, int(round(lx1 + 0.15 * dw)))
+        ry0 = max(0, int(round(ly0 - 0.45 * dh)))
+        ry1 = min(h, int(round(ly0 + 0.65 * dh)))
+        if rx1 - rx0 < min_w:
+            cx = (rx0 + rx1) // 2
+            rx0 = max(0, min(w - min_w, cx - min_w // 2))
+            rx1 = min(w, rx0 + min_w)
+        if ry1 - ry0 < min_h:
+            cy = (ry0 + ry1) // 2
+            ry0 = max(0, min(h - min_h, cy - min_h // 2))
+            ry1 = min(h, ry0 + min_h)
+        roi = (rx0, ry0, rx1, ry1)
+        if (rx1 - rx0) >= 120 and (ry1 - ry0) >= 96 and _box_iou(roi, center_roi) < 0.65:
+            rois.append(roi)
+            break
+    return rois
+
+
+def _merge_zoom_proposals(
+    props: Sequence[tuple[int, int, int, int, float, str]],
+    zoom_boxes: Sequence[tuple[int, int, int, int, float]],
+) -> list[tuple[int, int, int, int, float, str]]:
+    """Merge Stage-2 zoomed target boxes into proposals and drop coarse tiles when localized."""
+    if not zoom_boxes:
+        return list(props)
+    tgt_props: list[tuple[int, int, int, int, float, str]] = [
+        p for p in props if p[5] in {"yw", "yw_zoom"}
+    ]
+    other_props: list[tuple[int, int, int, int, float, str]] = [
+        p for p in props if p[5] not in {"yw", "yw_zoom", "tile"}
+    ]
+    for zx0, zy0, zx1, zy1, zc in zoom_boxes[:4]:
+        cand = (zx0, zy0, zx1, zy1)
+        replaced = False
+        for idx, existing in enumerate(tgt_props):
+            if _box_iou(cand, existing[:4]) > 0.65:
+                if zc > existing[4]:
+                    tgt_props[idx] = (zx0, zy0, zx1, zy1, zc, "yw_zoom")
+                replaced = True
+                break
+        if not replaced:
+            tgt_props.append((zx0, zy0, zx1, zy1, zc, "yw_zoom"))
+    tgt_props.sort(key=lambda item: item[4], reverse=True)
+    return [*tgt_props[:8], *other_props][:16]
 
 
 def _hsv_color_ratio(hue: np.ndarray, sat: np.ndarray, val: np.ndarray, color: str) -> float:
@@ -726,6 +1103,46 @@ def _siglip_verify_match(score: float, rel_prob: float, margin: float, sig_prob:
         or (score >= 0.098 and rel_prob >= 0.93 and margin >= 0.028)
         or (score >= 0.110 and rel_prob >= 0.90 and margin >= 0.028)
     )
+
+
+def _clip_verify_match(score: float, rel_prob: float, margin: float) -> bool:
+    """Return True when a CLIP ViT-B-32 crop shows margin-calibrated positive evidence."""
+    return score >= 0.280 and rel_prob >= 0.68 and margin >= 0.015
+
+
+def _recall_region_match(
+    is_siglip: bool,
+    mode: str,
+    yw_conf: float,
+    score: float,
+    rel_prob: float,
+    margin: float,
+    sig_prob: float,
+) -> bool:
+    """Apply hypothesis-generation thresholds for GOAT memory-recall snapshot/splat crops."""
+    if is_siglip:
+        if mode == "yw_recall":
+            return (
+                (sig_prob >= 0.04 and rel_prob >= 0.72 and margin >= 0.010)
+                or (yw_conf >= 0.12 and score >= 0.105 and rel_prob >= 0.80 and margin >= 0.018)
+            )
+        if mode == "full":
+            return (
+                (sig_prob >= 0.045 and rel_prob >= 0.76 and margin >= 0.012)
+                or (score >= 0.098 and rel_prob >= 0.90 and margin >= 0.024)
+            )
+        return (
+            (sig_prob >= 0.06 and rel_prob >= 0.84 and margin >= 0.020)
+            or (score >= 0.112 and rel_prob >= 0.92 and margin >= 0.030)
+        )
+    if mode == "yw_recall":
+        return (
+            (yw_conf >= 0.14 and score >= 0.270 and rel_prob >= 0.58 and margin >= 0.010)
+            or (score >= 0.284 and rel_prob >= 0.74 and margin >= 0.016)
+        )
+    if mode == "full":
+        return score >= 0.276 and rel_prob >= 0.72 and margin >= 0.016
+    return score >= 0.286 and rel_prob >= 0.86 and margin >= 0.024
 
 
 def _clip_subbox_match(mode: str, score: float, rel_prob: float, margin: float) -> bool:
@@ -1136,7 +1553,7 @@ class FastVisionEngine:
             and bgr.dtype == np.uint8
         ):
             np.copyto(self._pin_bgr_np, bgr)
-            t = self._pin_bgr.to(self._device, non_blocking=True)
+            t = self._pin_bgr.to(self._device, non_blocking=False)
         else:
             arr = np.require(bgr, dtype=np.uint8, requirements=("C", "W"))
             t = self._torch.from_numpy(arr).to(self._device)
@@ -1207,6 +1624,9 @@ class FastVisionEngine:
         *,
         w: int,
         h: int,
+        min_side: int = 10,
+        min_long: int = 16,
+        min_area: int = 180,
     ) -> list[tuple[int, int, int, int, float]]:
         frame_area = float(max(1, h * w))
         filtered: list[tuple[int, int, int, int, float]] = []
@@ -1216,7 +1636,7 @@ class FastVisionEngine:
             cx0, cy0, cx1, cy1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
             bw, bh = cx1 - cx0, cy1 - cy0
             area = bw * bh
-            if min(bw, bh) >= 10 and max(bw, bh) >= 16 and area >= 180 and float(area) <= 0.78 * frame_area:
+            if min(bw, bh) >= min_side and max(bw, bh) >= min_long and area >= min_area and float(area) <= 0.78 * frame_area:
                 filtered.append((cx0, cy0, cx1, cy1, float(conf)))
         filtered.sort(key=lambda item: item[4], reverse=True)
         out: list[tuple[int, int, int, int, float]] = []
@@ -1370,6 +1790,72 @@ class FastVisionEngine:
         hue_cands = self._filtered_hue_cands(bgr, tgt_boxes, color, w=w, h=h)
         props = self._assemble_proposals(tgt_boxes, lm_cands, hue_cands, w=w, h=h)
         return props, lm_cands
+
+    def _propose_zoom_target_boxes(
+        self,
+        bgr: np.ndarray,
+        gpu_rgb_f32: Any | None,
+        rois: Sequence[tuple[int, int, int, int]],
+        yw_classes: list[str],
+    ) -> list[tuple[int, int, int, int, float]]:
+        """Run Stage-2 YOLO-World target proposal on zoomed tabletop/center ROIs."""
+        h, w = bgr.shape[:2]
+        raw_zoom: list[tuple[int, int, int, int, float]] = []
+        if self._yw_graph is not None and gpu_rgb_f32 is not None:
+            for rx0, ry0, rx1, ry1 in rois:
+                crop_gpu = gpu_rgb_f32[:, :, ry0:ry1, rx0:rx1]
+                ratio, pad_x, pad_y = self._prepare_yw_input_gpu(crop_gpu)
+                with self._torch.no_grad():
+                    self._yw_graph.replay()
+                    t_cxywh = self._yw_out_tbox.float().T.cpu().tolist()
+                    t_conf = self._yw_out_tconf.float().cpu().tolist()
+                inv_ratio = 1.0 / ratio
+                for (cx, cy, bw_t, bh_t), cv in zip(t_cxywh, t_conf):
+                    if cv < 0.030:
+                        continue
+                    bx0 = rx0 + int(round(((cx - 0.5 * bw_t) - pad_x) * inv_ratio))
+                    by0 = ry0 + int(round(((cy - 0.5 * bh_t) - pad_y) * inv_ratio))
+                    bx1 = rx0 + int(round(((cx + 0.5 * bw_t) - pad_x) * inv_ratio))
+                    by1 = ry0 + int(round(((cy + 0.5 * bh_t) - pad_y) * inv_ratio))
+                    raw_zoom.append((bx0, by0, bx1, by1, float(cv)))
+        elif getattr(self, "_yw", None) is not None:
+            all_classes = list(self._active_classes) if getattr(self, "_active_classes", None) else list(yw_classes[:6])
+            target_set = {c.lower() for c in yw_classes[:6]}
+            for rx0, ry0, rx1, ry1 in rois:
+                res = self._yw.predict(bgr[ry0:ry1, rx0:rx1], conf=0.030, verbose=False)[0]
+                if res.boxes is None:
+                    continue
+                for box in res.boxes:
+                    x1, y1, x2, y2 = (int(round(v)) for v in box.xyxy[0].tolist())
+                    yw_conf = float(box.conf[0].item()) if box.conf is not None else 0.0
+                    cls_idx = int(box.cls[0].item()) if getattr(box, "cls", None) is not None else -1
+                    if 0 <= cls_idx < len(all_classes) and all_classes[cls_idx].lower() in target_set:
+                        raw_zoom.append((rx0 + x1, ry0 + y1, rx0 + x2, ry0 + y2, yw_conf))
+        return self._decode_target_boxes(raw_zoom, w=w, h=h, min_side=8, min_long=12, min_area=110)
+
+    def _augment_small_object_proposals(
+        self,
+        bgr: np.ndarray,
+        gpu_rgb_f32: Any | None,
+        props: list[tuple[int, int, int, int, float, str]],
+        lm_cands: Sequence[tuple[int, int, int, int, float, str]],
+        yw_classes: list[str],
+        *,
+        color: str,
+    ) -> list[tuple[int, int, int, int, float, str]]:
+        """Run Stage-2 zoomed proposal pass when full-frame misses or weakly detects a small target."""
+        h, w = bgr.shape[:2]
+        if w < 200 or h < 160:
+            return props
+        if max((p[4] for p in props if p[5] == "yw"), default=0.0) >= 0.35:
+            return props
+        rois = _compute_small_object_zoom_rois(w, h, lm_cands)
+        if not rois:
+            return props
+        zoom_boxes = self._propose_zoom_target_boxes(bgr, gpu_rgb_f32, rois, yw_classes)
+        if color:
+            zoom_boxes = [zb for zb in zoom_boxes if _verify_box_color(bgr, zb[:4], color)[0]]
+        return _merge_zoom_proposals(props, zoom_boxes)
 
     def _gpu_clip_crops_batch(self, gpu_rgb_f32: Any, boxes: Sequence[tuple[int, int, int, int]]) -> Any:
         if not boxes:
@@ -1692,6 +2178,8 @@ class FastVisionEngine:
             "detected": False,
             "point_norm": None,
             "bbox": None,
+            "bbox_area_frac": 0.0,
+            "coarse_match": False,
             "yw_conf": 0.0,
             "score": 0.0,
             "prob": 0.0,
@@ -1735,6 +2223,12 @@ class FastVisionEngine:
                         or (yw_conf >= 0.70 and sig_prob >= 0.08 and rel_prob >= 0.68 and margin >= 0.010)
                         or (yw_conf >= 0.25 and sig_prob >= 0.155 and rel_prob >= 0.69 and margin >= 0.011)
                     )
+                elif src == "yw_zoom":
+                    ok = (
+                        (sig_prob >= 0.06 and rel_prob >= 0.80 and margin >= 0.015)
+                        or (yw_conf >= 0.14 and score >= 0.112 and rel_prob >= 0.88 and margin >= 0.024)
+                        or (yw_conf >= 0.35 and sig_prob >= 0.10 and rel_prob >= 0.76 and margin >= 0.014)
+                    )
                 elif src == "hue":
                     ok = sig_prob >= 0.12 and rel_prob >= 0.85 and margin >= 0.020
                 elif src == "agnostic":
@@ -1748,10 +2242,19 @@ class FastVisionEngine:
                         ok = score >= 0.278 and rel_prob >= 0.60 and margin >= 0.010
                     else:
                         ok = score >= 0.290 and rel_prob >= 0.78 and margin >= 0.022
+                elif src == "yw_zoom":
+                    if yw_conf >= 0.22:
+                        ok = score >= 0.278 and rel_prob >= 0.60 and margin >= 0.010
+                    elif yw_conf >= 0.14:
+                        ok = score >= 0.280 and rel_prob >= 0.65 and margin >= 0.014
+                    else:
+                        ok = score >= 0.292 and rel_prob >= 0.80 and margin >= 0.024
                 elif src == "hue":
                     ok = score >= 0.290 and rel_prob >= 0.78 and margin >= 0.020
+                elif src == "agnostic":
+                    ok = score >= 0.300 and rel_prob >= 0.85 and margin >= 0.022
                 else:
-                    ok = score >= 0.295 and rel_prob >= 0.80 and margin >= 0.016
+                    ok = score >= 0.305 and rel_prob >= 0.88 and margin >= 0.025
                 rank = (10.0 if ok else 0.0) + rel_prob + 4.0 * margin + 0.5 * score + 0.5 * yw_conf
             if best is None or rank > best[0]:
                 best = (rank, ok, score, rel_prob, sig_prob, margin, best_neg_idx, box)
@@ -1762,11 +2265,16 @@ class FastVisionEngine:
         _rank, detected, score, rel_prob, sig_prob, margin, best_neg_idx, (x0, y0, x1, y1, yw_conf, src) = best
         cx_norm = round(((x0 + x1) * 0.5 / max(1, w)) * 1000.0, 1)
         cy_norm = round(((y0 + y1) * 0.5 / max(1, h)) * 1000.0, 1)
+        bbox_area_frac = round(float(max(0, x1 - x0) * max(0, y1 - y0)) / float(max(1, w * h)), 4)
+        tight_yw = src in {"yw", "yw_zoom"} and bbox_area_frac <= 0.60
+        coarse_match = bool(detected and (src == "tile" or (bbox_area_frac > 0.60 and not tight_yw)))
         reason_tail = f" sig={sig_prob:.3f}" if self._is_siglip else ""
         return {
             "detected": bool(detected),
             "point_norm": [cx_norm, cy_norm] if detected else None,
             "bbox": [x0, y0, x1, y1],
+            "bbox_area_frac": bbox_area_frac,
+            "coarse_match": coarse_match,
             "yw_conf": round(yw_conf, 4),
             "score": round(score, 4),
             "prob": round(rel_prob, 4),
@@ -1788,6 +2296,8 @@ class FastVisionEngine:
         yw_classes: list[str],
         det_feats: Any,
         t0: float,
+        *,
+        multiscale: bool = True,
     ) -> dict[str, Any]:
         h, w = bgr.shape[:2]
         color = _extract_color(instruction)
@@ -1797,6 +2307,11 @@ class FastVisionEngine:
         else:
             gpu_rgb_f32 = None
             props, lm_cands = self._propose_regions(bgr, yw_classes, color=color)
+
+        if multiscale and _is_small_object_query(instruction, yw_classes):
+            props = self._augment_small_object_proposals(
+                bgr, gpu_rgb_f32, props, lm_cands, yw_classes, color=color
+            )
 
         lm_verify_cands = [c for c in lm_cands if c[4] >= 0.25][:_MAX_LM_VERIFY]
         unique_boxes, box_to_idx = self._collect_unique_boxes(props, lm_verify_cands)
@@ -1823,11 +2338,13 @@ class FastVisionEngine:
             bgr, props, landmarks, scored, pos_prompts, neg_prompts, color=color, w=w, h=h, t0=t0
         )
 
-    def detect(self, bgr: np.ndarray, instruction: str) -> dict[str, Any]:
+    def detect(self, bgr: np.ndarray, instruction: str, *, multiscale: bool = True) -> dict[str, Any]:
         t0 = time.monotonic()
         with self._lock:
             pos_prompts, neg_prompts, yw_classes, det_feats, _ = self._get_prompts_and_features(instruction)
-            return self._detect_locked(bgr, instruction, pos_prompts, neg_prompts, yw_classes, det_feats, t0)
+            return self._detect_locked(
+                bgr, instruction, pos_prompts, neg_prompts, yw_classes, det_feats, t0, multiscale=multiscale
+            )
 
     def value(self, bgr: np.ndarray, instruction: str) -> dict[str, Any]:
         t0 = time.monotonic()
@@ -1851,7 +2368,7 @@ class FastVisionEngine:
             "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
         }
 
-    def detect_and_value(self, bgr: np.ndarray, instruction: str) -> dict[str, Any]:
+    def detect_and_value(self, bgr: np.ndarray, instruction: str, *, multiscale: bool = True) -> dict[str, Any]:
         t0 = time.monotonic()
         with self._lock:
             pos_prompts, neg_prompts, yw_classes, det_feats, val_feats = self._get_prompts_and_features(instruction)
@@ -1860,6 +2377,10 @@ class FastVisionEngine:
                 color = _extract_color(instruction)
                 gpu_rgb_f32 = self._upload_bgr_gpu(bgr)
                 props, lm_cands = self._propose_regions_gpu(bgr, gpu_rgb_f32, yw_classes, color=color)
+                if multiscale and _is_small_object_query(instruction, yw_classes):
+                    props = self._augment_small_object_proposals(
+                        bgr, gpu_rgb_f32, props, lm_cands, yw_classes, color=color
+                    )
                 lm_verify_cands = [c for c in lm_cands if c[4] >= 0.25][:_MAX_LM_VERIFY]
                 unique_boxes, box_to_idx = self._collect_unique_boxes(props, lm_verify_cands)
                 if self._is_siglip:
@@ -1890,14 +2411,374 @@ class FastVisionEngine:
                     )
             else:
                 rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                det = self._detect_locked(bgr, instruction, pos_prompts, neg_prompts, yw_classes, det_feats, t0)
+                det = self._detect_locked(
+                    bgr, instruction, pos_prompts, neg_prompts, yw_classes, det_feats, t0, multiscale=multiscale
+                )
                 values_lcr, full_value = self._compute_value_sectors(rgb, val_feats)
         det["values_lcr"] = values_lcr
         det["full_value"] = full_value
         det["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
         return det
 
-    def verify(self, crop_bgr: np.ndarray, instruction: str) -> dict[str, Any]:
+    def _encode_crop_images(self, bgr_list: Sequence[np.ndarray]) -> Any:
+        if not bgr_list:
+            return self._torch.empty((0, self._embed_dim), device=self._device, dtype=self._torch.float32)
+        if self._clip_graphs:
+            patches = []
+            for img in bgr_list:
+                gpu_rgb = self._upload_bgr_gpu(img)
+                patches.append(
+                    self._F.interpolate(
+                        gpu_rgb, size=(224, 224), mode="bicubic", align_corners=False, antialias=True
+                    ).clamp_(0.0, 1.0)
+                )
+            stacked = patches[0] if len(patches) == 1 else self._torch.cat(patches, dim=0)
+            return self._encode_gpu_crops(((stacked - self._clip_mean) / self._clip_std).half())
+        return self._encode_crops([cv2.cvtColor(im, cv2.COLOR_BGR2RGB) for im in bgr_list])
+
+    def _propose_recall_yw_boxes(
+        self,
+        crop_bgr: np.ndarray,
+        yw_classes: list[str],
+    ) -> list[tuple[int, int, int, int, float]]:
+        """Run fast target-only YOLO-World proposals inside one recalled snapshot."""
+        ch, cw = crop_bgr.shape[:2]
+        if min(cw, ch) < 120:
+            return []
+        raw_t: list[tuple[int, int, int, int, float]] = []
+        if self._yw_graph is not None:
+            gpu_rgb = self._upload_bgr_gpu(crop_bgr)
+            ratio, pad_x, pad_y = self._prepare_yw_input_gpu(gpu_rgb)
+            with self._torch.no_grad():
+                self._yw_graph.replay()
+                t_cxywh = self._yw_out_tbox.float().T.cpu().tolist()
+                t_conf = self._yw_out_tconf.float().cpu().tolist()
+            inv_ratio = 1.0 / ratio
+            for (cx, cy, bw_t, bh_t), cv in zip(t_cxywh, t_conf):
+                if cv < 0.035:
+                    continue
+                bx0 = int(round(((cx - 0.5 * bw_t) - pad_x) * inv_ratio))
+                by0 = int(round(((cy - 0.5 * bh_t) - pad_y) * inv_ratio))
+                bx1 = int(round(((cx + 0.5 * bw_t) - pad_x) * inv_ratio))
+                by1 = int(round(((cy + 0.5 * bh_t) - pad_y) * inv_ratio))
+                raw_t.append((bx0, by0, bx1, by1, float(cv)))
+        elif getattr(self, "_yw", None) is not None:
+            all_classes = list(self._active_classes) if getattr(self, "_active_classes", None) else list(yw_classes[:6])
+            target_set = {c.lower() for c in yw_classes[:6]}
+            res = self._yw.predict(crop_bgr, conf=0.035, verbose=False)[0]
+            if res.boxes is not None:
+                for box in res.boxes:
+                    x1, y1, x2, y2 = (int(round(v)) for v in box.xyxy[0].tolist())
+                    yw_conf = float(box.conf[0].item()) if box.conf is not None else 0.0
+                    cls_idx = int(box.cls[0].item()) if getattr(box, "cls", None) is not None else -1
+                    if 0 <= cls_idx < len(all_classes) and all_classes[cls_idx].lower() in target_set:
+                        raw_t.append((x1, y1, x2, y2, yw_conf))
+        return self._decode_target_boxes(raw_t, w=cw, h=ch, min_side=8, min_long=12, min_area=110)[:3]
+
+    def verify_crops(
+        self,
+        crops_bgr: Sequence[np.ndarray],
+        instruction: str,
+        *,
+        fast_only: bool = True,
+        include_center_zoom: bool = True,
+        recall_mode: bool = False,
+    ) -> dict[str, Any]:
+        """Batch zero-shot CLIP/SigLIP2 verification for GSMem recalled snapshots/splat views."""
+        t0 = time.monotonic()
+        if not crops_bgr:
+            return {
+                "results": [],
+                "best_index": None,
+                "matched": False,
+                "recall_mode": bool(recall_mode),
+                "model": self._clip_model_tag,
+                "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            }
+        color = _extract_color(instruction)
+        results: list[dict[str, Any] | None] = [None] * len(crops_bgr)
+        queued_imgs: list[np.ndarray] = []
+        queued_meta: list[tuple[int, str, tuple[int, int, int, int], float]] = []
+        shapes: list[tuple[int, int]] = []
+
+        with self._lock:
+            pos_prompts, neg_prompts, yw_classes, det_feats, _ = self._get_prompts_and_features(instruction)
+            if recall_mode:
+                if self._yw_graph is not None:
+                    self._fill_yw_txt_slots(yw_classes)
+                elif getattr(self, "_yw", None) is not None:
+                    all_cls = list(dict.fromkeys([*yw_classes[:6], *self._landmark_classes]))[:_MAX_YW_CLASSES]
+                    if tuple(all_cls) != getattr(self, "_active_classes", ()):
+                        self._yw.set_classes(all_cls)
+                        self._active_classes = tuple(all_cls)
+
+            for idx, crop in enumerate(crops_bgr):
+                if crop is None or getattr(crop, "size", 0) == 0:
+                    shapes.append((0, 0))
+                    results[idx] = {
+                        "index": idx,
+                        "verdict": "mismatch",
+                        "matched": False,
+                        "score": 0.0,
+                        "prob": 0.0,
+                        "margin": -1.0,
+                        "reason": "empty crop",
+                        "model": self._clip_model_tag,
+                        "bbox": None,
+                        "sub_bbox": None,
+                        "bbox_area_frac": 0.0,
+                        "tight_yolo": False,
+                        "coarse_match": False,
+                        "crop_shape": [0, 0],
+                    }
+                    continue
+                ch, cw = crop.shape[:2]
+                shapes.append((ch, cw))
+                if not recall_mode:
+                    col_ok, col_ratio = _verify_box_color(crop, (0, 0, cw, ch), color)
+                    if not col_ok:
+                        results[idx] = {
+                            "index": idx,
+                            "verdict": "mismatch",
+                            "matched": False,
+                            "score": 0.0,
+                            "prob": 0.0,
+                            "margin": -1.0,
+                            "reason": f"color mismatch: expected {color} ratio={col_ratio:.2f}",
+                            "model": self._clip_model_tag,
+                            "bbox": None,
+                            "sub_bbox": None,
+                            "bbox_area_frac": 0.0,
+                            "tight_yolo": False,
+                            "coarse_match": False,
+                            "crop_shape": [ch, cw],
+                        }
+                        continue
+                    queued_imgs.append(_letterbox_square(crop))
+                    queued_meta.append((idx, "full", (0, 0, cw, ch), 0.0))
+                    if include_center_zoom and min(cw, ch) >= 120:
+                        zw = max(64, int(round(cw * 0.62)))
+                        zh = max(64, int(round(ch * 0.62)))
+                        zx0, zy0 = (cw - zw) // 2, (ch - zh) // 2
+                        zbox = (zx0, zy0, zx0 + zw, zy0 + zh)
+                        if _verify_box_color(crop, zbox, color)[0]:
+                            queued_imgs.append(_letterbox_square(crop[zy0 : zy0 + zh, zx0 : zx0 + zw]))
+                            queued_meta.append((idx, "center_zoom", zbox, 0.0))
+                else:
+                    # Recall mode avoids global color rejection on wide room keyframes so small colored targets surface.
+                    added = 0
+                    yw_boxes = self._propose_recall_yw_boxes(crop, yw_classes)
+                    strong_yw = False
+                    for bx0, by0, bx1, by1, yw_conf in yw_boxes:
+                        if not _verify_box_color(crop, (bx0, by0, bx1, by1), color)[0]:
+                            continue
+                        px0, py0, px1, py1 = _padded_square_box((bx0, by0, bx1, by1), cw, ch, 1.18)
+                        queued_imgs.append(_letterbox_square(crop[py0:py1, px0:px1]))
+                        queued_meta.append((idx, "yw_recall", (bx0, by0, bx1, by1), yw_conf))
+                        added += 1
+                        if yw_conf >= 0.25:
+                            strong_yw = True
+                    col_ok, col_ratio = _verify_box_color(crop, (0, 0, cw, ch), color)
+                    if col_ok:
+                        queued_imgs.append(_letterbox_square(crop))
+                        queued_meta.append((idx, "full", (0, 0, cw, ch), 0.0))
+                        added += 1
+                    if include_center_zoom and min(cw, ch) >= 120:
+                        zw = max(64, int(round(cw * 0.55)))
+                        zh = max(64, int(round(ch * 0.55)))
+                        zx0, zy0 = (cw - zw) // 2, (ch - zh) // 2
+                        zbox = (zx0, zy0, zx0 + zw, zy0 + zh)
+                        if _verify_box_color(crop, zbox, color)[0]:
+                            queued_imgs.append(_letterbox_square(crop[zy0 : zy0 + zh, zx0 : zx0 + zw]))
+                            queued_meta.append((idx, "center_zoom", zbox, 0.0))
+                            added += 1
+                    if not strong_yw and cw >= 240 and ch >= 160:
+                        y0_m, y1_m = int(round(0.15 * ch)), int(round(0.90 * ch))
+                        for m_name, m_box in (
+                            ("left_mid", (0, y0_m, int(round(0.55 * cw)), y1_m)),
+                            ("right_mid", (int(round(0.45 * cw)), y0_m, cw, y1_m)),
+                        ):
+                            if _verify_box_color(crop, m_box, color)[0]:
+                                queued_imgs.append(_letterbox_square(crop[m_box[1] : m_box[3], m_box[0] : m_box[2]]))
+                                queued_meta.append((idx, m_name, m_box, 0.0))
+                                added += 1
+                    if added == 0:
+                        results[idx] = {
+                            "index": idx,
+                            "verdict": "mismatch",
+                            "matched": False,
+                            "score": 0.0,
+                            "prob": 0.0,
+                            "margin": -1.0,
+                            "recall_score": -1.0,
+                            "reason": f"color mismatch: expected {color} ratio={col_ratio:.2f}",
+                            "model": self._clip_model_tag,
+                            "bbox": None,
+                            "sub_bbox": None,
+                            "bbox_area_frac": 0.0,
+                            "tight_yolo": False,
+                            "coarse_match": False,
+                            "crop_shape": [ch, cw],
+                        }
+
+            if queued_imgs:
+                feats = self._encode_crop_images(queued_imgs)
+                scored = self._score_features(feats, det_feats, len(pos_prompts))
+                per_idx: dict[int, list[tuple[str, tuple[int, int, int, int], float, tuple[float, float, float, int, float]]]] = {}
+                for (idx, mode, rbox, ywc), sc in zip(queued_meta, scored):
+                    per_idx.setdefault(idx, []).append((mode, rbox, ywc, sc))
+                for idx, entries in per_idx.items():
+                    ch, cw = shapes[idx]
+                    frame_area = float(max(1, ch * cw))
+                    if not recall_mode:
+                        mode_map = {m: (b, sc) for m, b, _y, sc in entries}
+                        full_box, full_sc = mode_map["full"]
+                        score, rel_prob, margin, best_neg_idx, sig_prob = full_sc
+                        win_box = full_box
+                        win_mode = "full"
+                        sub_note = ""
+                        full_matched = (
+                            _siglip_verify_match(score, rel_prob, margin, sig_prob)
+                            if self._is_siglip
+                            else _clip_verify_match(score, rel_prob, margin)
+                        )
+                        if full_matched:
+                            verdict = "match"
+                        else:
+                            z_entry = mode_map.get("center_zoom")
+                            z_matched = False
+                            if z_entry is not None:
+                                zb, z_sc = z_entry
+                                zs, zp, zm, _zn, zsig = z_sc
+                                z_matched = (
+                                    _siglip_subbox_match("center_zoom", zs, zp, zm, zsig)
+                                    if self._is_siglip
+                                    else _clip_subbox_match("center_zoom", zs, zp, zm)
+                                )
+                                if z_matched:
+                                    score, rel_prob, margin, best_neg_idx, sig_prob = z_sc
+                                    win_box = zb
+                                    win_mode = "center_zoom"
+                                    verdict = "match"
+                                    sub_note = "(zoom)"
+                            if not z_matched:
+                                if self._is_siglip and rel_prob <= 0.25 and margin <= -0.015:
+                                    verdict = "mismatch"
+                                elif not self._is_siglip and rel_prob <= 0.30 and margin <= -0.015:
+                                    verdict = "mismatch"
+                                else:
+                                    verdict = "uncertain"
+                        win_area = float(max(0, win_box[2] - win_box[0]) * max(0, win_box[3] - win_box[1]))
+                        area_frac = round(win_area / frame_area, 4)
+                        sig_note = f" sig={sig_prob:.3f}" if self._is_siglip else ""
+                        results[idx] = {
+                            "index": idx,
+                            "verdict": verdict,
+                            "matched": verdict == "match",
+                            "score": round(score, 4),
+                            "prob": round(rel_prob, 4),
+                            "margin": round(margin, 4),
+                            "reason": (
+                                f"clip {verdict}{sub_note}: {pos_prompts[0]} p={rel_prob:.2f}{sig_note} "
+                                f"s={score:.3f} m={margin:+.3f} vs {neg_prompts[best_neg_idx]}"
+                            ),
+                            "model": self._clip_model_tag,
+                            "bbox": list(win_box),
+                            "sub_bbox": list(win_box) if win_mode != "full" else None,
+                            "sub_mode": win_mode,
+                            "bbox_area_frac": area_frac,
+                            "tight_yolo": False,
+                            "coarse_match": bool(verdict == "match" and area_frac > 0.60 and min(cw, ch) >= 360),
+                            "crop_shape": [ch, cw],
+                        }
+                    else:
+                        best_cand: tuple[float, bool, str, tuple[int, int, int, int], float, tuple[float, float, float, int, float]] | None = None
+                        for mode, rbox, ywc, sc in entries:
+                            s_sc, s_prob, s_mar, _s_neg, s_sig = sc
+                            ok = _recall_region_match(self._is_siglip, mode, ywc, s_sc, s_prob, s_mar, s_sig)
+                            base = s_sig if self._is_siglip else s_sc
+                            rank = (10.0 if ok else 0.0) + base + 0.5 * s_prob + 4.0 * s_mar + 0.3 * ywc
+                            if best_cand is None or rank > best_cand[0]:
+                                best_cand = (rank, ok, mode, rbox, ywc, sc)
+                        assert best_cand is not None
+                        rank, ok, win_mode, win_box, _ywc, sc = best_cand
+                        score, rel_prob, margin, best_neg_idx, sig_prob = sc
+                        if ok:
+                            verdict = "match"
+                        elif self._is_siglip and rel_prob <= 0.25 and margin <= -0.015:
+                            verdict = "mismatch"
+                        elif not self._is_siglip and rel_prob <= 0.30 and margin <= -0.015:
+                            verdict = "mismatch"
+                        else:
+                            verdict = "uncertain"
+                        win_area = float(max(0, win_box[2] - win_box[0]) * max(0, win_box[3] - win_box[1]))
+                        area_frac = round(win_area / frame_area, 4)
+                        tight_yolo = bool(win_mode == "yw_recall" and area_frac <= 0.60)
+                        sig_note = f" sig={sig_prob:.3f}" if self._is_siglip else ""
+                        mode_tag = f"({win_mode})" if win_mode != "full" else ""
+                        results[idx] = {
+                            "index": idx,
+                            "verdict": verdict,
+                            "matched": verdict == "match",
+                            "score": round(score, 4),
+                            "prob": round(rel_prob, 4),
+                            "margin": round(margin, 4),
+                            "recall_score": round(rank - (10.0 if ok else 0.0), 4),
+                            "reason": (
+                                f"recall {verdict}{mode_tag}: {pos_prompts[0]} p={rel_prob:.2f}{sig_note} "
+                                f"s={score:.3f} m={margin:+.3f} vs {neg_prompts[best_neg_idx]}"
+                            ),
+                            "model": self._clip_model_tag,
+                            "bbox": list(win_box),
+                            "sub_bbox": list(win_box) if win_mode != "full" else None,
+                            "sub_mode": win_mode,
+                            "bbox_area_frac": area_frac,
+                            "tight_yolo": tight_yolo,
+                            "coarse_match": bool(verdict == "match" and not tight_yolo and area_frac > 0.60),
+                            "crop_shape": [ch, cw],
+                        }
+
+        if not fast_only and not recall_mode:
+            for idx, crop in enumerate(crops_bgr):
+                cur = results[idx]
+                if cur is not None and not cur.get("matched") and crop is not None and getattr(crop, "size", 0) > 0:
+                    refined = self.verify(crop, instruction)
+                    refined["index"] = idx
+                    refined["matched"] = refined.get("verdict") == "match"
+                    results[idx] = refined
+
+        final_results = [r for r in results if r is not None]
+        best_idx: int | None = None
+        best_rank = -1e9
+        for item in final_results:
+            if item.get("verdict") != "match":
+                continue
+            rank = float(item["score"]) + 0.5 * float(item["prob"]) + 4.0 * float(item["margin"])
+            if rank > best_rank:
+                best_rank = rank
+                best_idx = int(item["index"])
+        return {
+            "results": final_results,
+            "best_index": best_idx,
+            "matched": best_idx is not None,
+            "recall_mode": bool(recall_mode),
+            "model": self._clip_model_tag,
+            "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        }
+
+    def verify(
+        self,
+        crop_bgr: np.ndarray,
+        instruction: str,
+        *,
+        fast_only: bool = False,
+        recall_mode: bool = False,
+    ) -> dict[str, Any]:
+        if fast_only or recall_mode:
+            batch = self.verify_crops([crop_bgr], instruction, fast_only=True, recall_mode=recall_mode)
+            item = dict(batch["results"][0])
+            item["latency_ms"] = batch["latency_ms"]
+            return item
         t0 = time.monotonic()
         h, w = crop_bgr.shape[:2]
         color = _extract_color(instruction)
@@ -1911,7 +2792,12 @@ class FastVisionEngine:
                 "margin": -1.0,
                 "reason": f"color mismatch: expected {color} ratio={col_ratio:.2f}",
                 "model": self._clip_model_tag,
+                "bbox": None,
                 "sub_bbox": None,
+                "sub_mode": "color_mismatch",
+                "bbox_area_frac": 0.0,
+                "tight_yolo": False,
+                "coarse_match": False,
                 "crop_shape": [h, w],
                 "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
             }
@@ -1919,6 +2805,7 @@ class FastVisionEngine:
                 return color_rejection
         sub_note = ""
         matched_sub_box: tuple[int, int, int, int] | None = None
+        matched_sub_mode = ""
         score, rel_prob, margin, best_neg_idx, sig_prob = 0.0, 0.0, -1.0, 0, 0.0
         with self._lock:
             pos_prompts, neg_prompts, yw_classes, det_feats, _ = self._get_prompts_and_features(instruction)
@@ -1957,12 +2844,37 @@ class FastVisionEngine:
                     verdict = "mismatch"
                 else:
                     verdict = "uncertain"
-            elif score >= 0.278 and rel_prob >= 0.60 and margin >= 0.010:
+            elif _clip_verify_match(score, rel_prob, margin):
                 verdict = "match"
-            elif rel_prob <= 0.25 and margin <= -0.02:
+            elif rel_prob <= 0.30 and margin <= -0.015:
                 verdict = "mismatch"
             else:
                 verdict = "uncertain"
+
+            if verdict == "match" and min(w, h) >= 240 and (
+                self._yw_graph is not None or getattr(self, "_yw", None) is not None
+            ):
+                # Snap large full-crop matches onto a tight YOLO target box for accurate 3D depth checks.
+                if self._yw_graph is not None:
+                    self._fill_yw_txt_slots(yw_classes)
+                elif getattr(self, "_yw", None) is not None:
+                    all_cls = list(dict.fromkeys([*yw_classes[:6], *self._landmark_classes]))[:_MAX_YW_CLASSES]
+                    if tuple(all_cls) != getattr(self, "_active_classes", ()):
+                        self._yw.set_classes(all_cls)
+                        self._active_classes = tuple(all_cls)
+                area = float(max(1, w * h))
+                for bx0, by0, bx1, by1, yw_conf in self._propose_recall_yw_boxes(crop_bgr, yw_classes):
+                    if yw_conf < 0.08:
+                        continue
+                    if _is_border_clipped_sofa(pos_prompts, (bx0, by0, bx1, by1), w):
+                        continue
+                    if float(max(0, bx1 - bx0) * max(0, by1 - by0)) / area > 0.60:
+                        continue
+                    if not _verify_box_color(crop_bgr, (bx0, by0, bx1, by1), color)[0]:
+                        continue
+                    matched_sub_box = (bx0, by0, bx1, by1)
+                    matched_sub_mode = "regular"
+                    break
 
             if verdict != "match" and can_refine:
                 orig_gpu = self._upload_bgr_gpu(crop_bgr) if (self._yw_graph is not None or self._clip_graphs) else None
@@ -1970,10 +2882,14 @@ class FastVisionEngine:
                     props, _lm = self._propose_regions_gpu(crop_bgr, orig_gpu, yw_classes, color=color)
                 else:
                     props, _lm = self._propose_regions(crop_bgr, yw_classes, color=color)
+                if _is_small_object_query(instruction, yw_classes):
+                    props = self._augment_small_object_proposals(
+                        crop_bgr, orig_gpu, props, _lm, yw_classes, color=color
+                    )
                 area = float(max(1, w * h))
                 fg_boxes: list[tuple[int, int, int, int, float, str]] = []
                 for bx0, by0, bx1, by1, yw_conf, src in props:
-                    if src != "yw" or yw_conf < 0.04:
+                    if src not in {"yw", "yw_zoom"} or yw_conf < 0.04:
                         continue
                     if _is_border_clipped_sofa(pos_prompts, (bx0, by0, bx1, by1), w):
                         continue
@@ -2005,6 +2921,12 @@ class FastVisionEngine:
                         zy1 = zy0 + zh
                         if _verify_box_color(crop_bgr, (zx0, zy0, zx1, zy1), color)[0]:
                             fg_boxes.append((zx0, zy0, zx1, zy1, 0.0, "center_zoom"))
+                    # Shifted horizontal sub-crops recover close-up off-center objects (e.g. backpack on table edge).
+                    if w >= 260 and h >= 200:
+                        y0_s, y1_s = int(round(0.15 * h)), int(round(0.88 * h))
+                        for sx0, sx1 in ((0, int(round(0.55 * w))), (int(round(0.45 * w)), w)):
+                            if _verify_box_color(crop_bgr, (sx0, y0_s, sx1, y1_s), color)[0]:
+                                fg_boxes.append((sx0, y0_s, sx1, y1_s, 0.0, "center_zoom"))
                 if fg_boxes:
                     sub_coords = [b[:4] for b in fg_boxes]
                     if self._clip_graphs and orig_gpu is not None:
@@ -2019,7 +2941,7 @@ class FastVisionEngine:
                     else:
                         sub_feats = self._encode_multiscale_cpu(crop_bgr, sub_coords)
                     sub_scored = self._score_features(sub_feats, det_feats, len(pos_prompts))
-                    best_sub: tuple[float, tuple[float, float, float, int, float], tuple[int, int, int, int]] | None = None
+                    best_sub: tuple[float, tuple[float, float, float, int, float], tuple[int, int, int, int], str] | None = None
                     for (x0, y0, x1, y1, yw_conf, mode), sc in zip(fg_boxes, sub_scored):
                         s_sc, s_prob, s_mar, _s_neg, s_sig = sc
                         matched = (
@@ -2032,15 +2954,30 @@ class FastVisionEngine:
                         base_rank = s_sig if self._is_siglip else s_sc
                         rank = base_rank + 0.5 * s_prob + 4.0 * s_mar + 0.3 * yw_conf
                         if best_sub is None or rank > best_sub[0]:
-                            best_sub = (rank, sc, (x0, y0, x1, y1))
+                            best_sub = (rank, sc, (x0, y0, x1, y1), mode)
                     if best_sub is not None:
                         score, rel_prob, margin, best_neg_idx, sig_prob = best_sub[1]
                         matched_sub_box = best_sub[2]
+                        matched_sub_mode = best_sub[3]
                         verdict = "match"
                         sub_note = "(sub)"
                 if not col_ok and matched_sub_box is None:
                     color_rejection["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
                     return color_rejection
+        win_box = list(matched_sub_box) if matched_sub_box is not None else [0, 0, w, h]
+        win_area = float(max(0, win_box[2] - win_box[0]) * max(0, win_box[3] - win_box[1]))
+        bbox_area_frac = round(win_area / float(max(1, w * h)), 4)
+        tight_yolo = bool(
+            matched_sub_box is not None
+            and matched_sub_mode in {"regular", "low_yw_large", "small_center", "small_center_low_yw"}
+            and bbox_area_frac <= 0.60
+        )
+        coarse_match = bool(
+            verdict == "match"
+            and not tight_yolo
+            and bbox_area_frac > 0.60
+            and (matched_sub_box is not None or min(w, h) >= 360)
+        )
         sig_note = f" sig={sig_prob:.3f}" if self._is_siglip else ""
         return {
             "verdict": verdict,
@@ -2052,7 +2989,12 @@ class FastVisionEngine:
                 f"s={score:.3f} m={margin:+.3f} vs {neg_prompts[best_neg_idx]}"
             ),
             "model": self._clip_model_tag,
+            "bbox": win_box,
             "sub_bbox": list(matched_sub_box) if matched_sub_box is not None else None,
+            "sub_mode": matched_sub_mode or "full",
+            "bbox_area_frac": bbox_area_frac,
+            "tight_yolo": tight_yolo,
+            "coarse_match": coarse_match,
             "crop_shape": [h, w],
             "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
         }
@@ -2070,12 +3012,17 @@ class FastVisionEngine:
                     "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
                 }
             _pos_prompts, _negs, yw_classes, _det_feats, _val_feats = self._get_prompts_and_features(instruction)
-            head_txt = yw_classes[0] if yw_classes else _extract_head_phrase(instruction)
-            q_phrase = f"a photo of {_article(head_txt)} {head_txt}"
+            head_txt = yw_classes[0] if yw_classes else _extract_head_phrase(instruction.replace("_", " "))
+            q_phrases = [
+                f"a photo of {_article(head_txt)} {head_txt}",
+                f"an indoor room containing {_article(head_txt)} {head_txt}",
+            ]
             with self._torch.no_grad():
-                toks = self._tokenizer([q_phrase]).to(self._device)
-                q_feat = self._clip.encode_text(toks).float()
-                q_feat = (q_feat / q_feat.norm(dim=-1, keepdim=True))[0]
+                toks = self._tokenizer(q_phrases).to(self._device)
+                q_feats = self._clip.encode_text(toks).float()
+                q_feats = q_feats / q_feats.norm(dim=-1, keepdim=True)
+                q_feat = q_feats.mean(dim=0)
+                q_feat = q_feat / q_feat.norm(dim=-1, keepdim=True)
             sims = (self._room_feats @ q_feat).float().cpu().tolist()
             priors = _normalize_room_priors(self._room_names, sims)
             if len(self._room_prior_cache) > 128:
@@ -2090,7 +3037,8 @@ class FastVisionEngine:
 
 class _FastVisionServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # Avoid Windows SO_REUSEADDR dual-bind port hijacking across sequential episodes.
+    allow_reuse_address = os.name != "nt"
 
 
 def make_handler(engine: Any):
@@ -2146,7 +3094,15 @@ def make_handler(engine: Any):
                     elif self.path == "/detect_and_value_raw":
                         self._send_json(200, engine.detect_and_value(bgr, inst))
                     else:
-                        self._send_json(200, engine.verify(bgr, inst))
+                        fast_only = str(self.headers.get("X-Fast-Only") or "").strip().lower() in {"1", "true", "yes"}
+                        recall_mode = str(self.headers.get("X-Recall-Mode") or "").strip().lower() in {"1", "true", "yes"}
+                        if recall_mode:
+                            res = engine.verify(bgr, inst, fast_only=True, recall_mode=True)
+                        elif fast_only:
+                            res = engine.verify(bgr, inst, fast_only=True)
+                        else:
+                            res = engine.verify(bgr, inst)
+                        self._send_json(200, res)
                     return
                 if self.path in {"/detect_bin", "/value_bin", "/detect_and_value_bin", "/verify_bin"}:
                     inst = urllib.parse.unquote(str(self.headers.get("X-Instruction") or ""))
@@ -2158,7 +3114,15 @@ def make_handler(engine: Any):
                     elif self.path == "/detect_and_value_bin":
                         self._send_json(200, engine.detect_and_value(bgr, inst))
                     else:
-                        self._send_json(200, engine.verify(bgr, inst))
+                        fast_only = str(self.headers.get("X-Fast-Only") or "").strip().lower() in {"1", "true", "yes"}
+                        recall_mode = str(self.headers.get("X-Recall-Mode") or "").strip().lower() in {"1", "true", "yes"}
+                        if recall_mode:
+                            res = engine.verify(bgr, inst, fast_only=True, recall_mode=True)
+                        elif fast_only:
+                            res = engine.verify(bgr, inst, fast_only=True)
+                        else:
+                            res = engine.verify(bgr, inst)
+                        self._send_json(200, res)
                     return
                 payload = json.loads(raw_body.decode("utf-8"))
                 inst = str(payload.get("instruction") or "")
@@ -2176,7 +3140,26 @@ def make_handler(engine: Any):
                     return
                 if self.path == "/verify":
                     bgr = _decode_image_b64(str(payload["crop_b64"]))
-                    self._send_json(200, engine.verify(bgr, inst))
+                    if payload.get("recall_mode"):
+                        res = engine.verify(bgr, inst, fast_only=True, recall_mode=True)
+                    elif payload.get("fast_only"):
+                        res = engine.verify(bgr, inst, fast_only=True)
+                    else:
+                        res = engine.verify(bgr, inst)
+                    self._send_json(200, res)
+                    return
+                if self.path == "/verify_crops":
+                    raw_list = payload.get("crops_b64")
+                    if not isinstance(raw_list, list):
+                        raise ValueError("crops_b64 must be a list")
+                    crops = [_decode_image_b64(str(item)) for item in raw_list[:16]]
+                    fast_only = bool(payload.get("fast_only", True))
+                    recall_mode = bool(payload.get("recall_mode", False))
+                    if recall_mode:
+                        res = engine.verify_crops(crops, inst, fast_only=fast_only, recall_mode=True)
+                    else:
+                        res = engine.verify_crops(crops, inst, fast_only=fast_only)
+                    self._send_json(200, res)
                     return
                 if self.path == "/room_prior":
                     self._send_json(200, engine.room_prior(inst))
@@ -2185,6 +3168,7 @@ def make_handler(engine: Any):
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 return
             except Exception as exc:
+                logger.warning("FastVision request %s failed: %s: %s", self.path, type(exc).__name__, exc)
                 self._send_json(400, {"error": f"{type(exc).__name__}: {exc}"})
 
     return Handler

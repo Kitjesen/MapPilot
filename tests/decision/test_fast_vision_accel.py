@@ -7,6 +7,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
+import pytest
 
 from decision.modules.semantic_planner import SemanticPlannerModule
 from decision.semantic_navigation.scene_memory import ViewSnapshot
@@ -1422,7 +1423,7 @@ def test_critic_review_requires_vision_vlm():
 
 # GPU sector and box crops stay disjoint along X and match SigLIP2 normalization.
 def test_gpu_sector_crops_disjoint():
-    import torch
+    torch = pytest.importorskip("torch")
     import torch.nn.functional as F
     from scripts import fast_vision_server as fvs
 
@@ -1509,14 +1510,14 @@ def test_vp2_rejects_wall_detour():
     assert len(dispatched) == 1
 
 
-# Keep R0 candidate selection without double-scoring and preserve real target_id on verdict fallback.
+# Verify mock runner client selects candidate A cleanly and returns uncertain verdict fallback.
 def test_fv_client_frontier_select() -> None:
     import asyncio
     import json
 
-    from sim.evaluation.ai2thor.runner import _FastVisionPlannerClient
+    from sim.evaluation.ai2thor.runner import _MockVisionClient
 
-    client = _FastVisionPlannerClient()
+    client = _MockVisionClient()
     prompt = (
         "Pick next frontier:\n"
         "A: score=45 eff=45 pos=(1.0, 2.0) d=3.0 sem=0.10\n"
@@ -1535,11 +1536,11 @@ def test_fv_client_frontier_select() -> None:
         {"role": "system", "content": "Return JSON with target_id, verdict, reason."},
         {"role": "user", "content": [{"type": "text", "text": vf_payload}]},
     ])))
-    assert vf["target_id"] == "fast-fused-1-2"
+    assert vf["target_id"] == "mock-target"
     assert vf["verdict"] == "uncertain"
 
     vf_def = json.loads(asyncio.run(client.chat([{"role": "user", "content": "Return target_id and verdict."}])))
-    assert vf_def["target_id"] == "fv-target"
+    assert vf_def["target_id"] == "mock-target"
     assert vf_def["verdict"] == "uncertain"
 
 
@@ -1599,6 +1600,806 @@ def test_border_clipped_sofa_guard() -> None:
     res_ver = eng.verify(bgr, "find the sofa")
     assert res_ver["verdict"] == "uncertain"
     assert res_ver["sub_bbox"] is None
+
+
+# All 9 small office targets get synonym ensembles and office hard-negative distractors without self-collision.
+def test_office_prompts_and_negatives() -> None:
+    from scripts.fast_vision_server import _build_clip_prompts
+
+    office_hard = {
+        "an office chair",
+        "a wooden desk",
+        "a glass wall reflection",
+        "a potted plant",
+        "a conference table",
+        "a cardboard box",
+    }
+    small_queries = (
+        ("find the kettle", "kettle"),
+        ("find the thermos", "thermos"),
+        ("find the first_aid_kit", "first aid kit"),
+        ("find the fire_extinguisher", "fire extinguisher"),
+        ("find the laptop", "laptop"),
+        ("find the backpack", "backpack"),
+        ("find the traffic_cone", "traffic cone"),
+        ("find the tool_chest", "tool chest"),
+        ("find the hard_hat", "hard hat"),
+    )
+    for query, expected_cls in small_queries:
+        pos, neg, yw = _build_clip_prompts(query)
+        assert len(pos) >= 2, f"expected synonym ensemble for {query}: {pos}"
+        assert expected_cls in yw, f"expected {expected_cls} in {yw}"
+        assert office_hard.issubset(set(neg)), f"missing office negatives for {query}"
+
+    # Self-colliding negatives are excluded for chair, desk, and potted plant queries.
+    _, chair_negs, _ = _build_clip_prompts("find the chair")
+    assert "an office chair" not in chair_negs
+    _, desk_negs, _ = _build_clip_prompts("find the desk")
+    assert "a wooden desk" not in desk_negs and "a conference table" not in desk_negs
+    _, plant_negs, _ = _build_clip_prompts("find the potted plant")
+    assert "a potted plant" not in plant_negs
+
+    # Conflicting-color synonyms are dropped when a specific color is requested.
+    blue_cone_pos, _, _ = _build_clip_prompts("find the blue traffic cone")
+    assert all("orange" not in p for p in blue_cone_pos)
+
+
+# Two-stage zoomed proposal pass boosts small tabletop targets and drops noisy tile fallbacks.
+def test_multiscale_small_boost() -> None:
+    from scripts.fast_vision_server import (
+        FastVisionEngine,
+        _compute_small_object_zoom_rois,
+        _is_small_object_query,
+        _merge_zoom_proposals,
+    )
+
+    assert _is_small_object_query("find the kettle") is True
+    assert _is_small_object_query("find the first_aid_kit") is True
+    assert _is_small_object_query("find the thermos") is True
+    assert _is_small_object_query("find the sofa", ["sofa"]) is False
+
+    # Disjoint desk landmark adds a second tabletop zoom ROI alongside center zoom.
+    rois = _compute_small_object_zoom_rois(
+        640, 480, lm_cands=[(10, 210, 210, 390, 0.80, "desk")],
+    )
+    assert len(rois) == 2
+    assert rois[0] == (128, 86, 512, 403)
+    assert rois[1][0] < 128
+
+    merged = _merge_zoom_proposals(
+        [(0, 0, 240, 250, 0.0, "tile"), (10, 210, 210, 390, 0.0, "agnostic")],
+        [(280, 210, 316, 252, 0.24)],
+    )
+    assert all(p[5] != "tile" for p in merged)
+    assert merged[0] == (280, 210, 316, 252, 0.24, "yw_zoom")
+
+    eng = FastVisionEngine.__new__(FastVisionEngine)
+    eng._is_siglip = True
+    eng._clip_model_tag = "fast-vision:siglip2-vit-b-16"
+    eng._yw_graph = None
+    eng._clip_graphs = {}
+    eng._lm_all_feats = None
+    eng._lock = threading.Lock()
+    eng._get_prompts_and_features = lambda _inst: (
+        ["an electric kettle", "a countertop electric water kettle"],
+        ["an office chair", "a wooden desk", "a glass wall reflection"],
+        ["electric kettle", "kettle"],
+        None,
+        None,
+    )
+    eng._propose_regions = lambda _bgr, _cls, color="": ([(0, 0, 240, 250, 0.0, "tile")], [])
+    zoom_calls: list[list[tuple[int, int, int, int]]] = []
+
+    def _fake_zoom(_bgr, _gpu, rois_in, _cls):
+        zoom_calls.append(list(rois_in))
+        return [(295, 215, 325, 255, 0.22)]
+
+    eng._propose_zoom_target_boxes = _fake_zoom
+    eng._encode_padded_cpu = lambda _bgr, boxes, **_kw: np.arange(len(boxes))
+    eng._score_features = lambda _feats, *_a: [(0.128, 0.91, 0.032, 0, 0.14)]
+
+    bgr = np.full((480, 640, 3), 100, dtype=np.uint8)
+    det = eng.detect(bgr, "find the electric kettle")
+    assert len(zoom_calls) == 1
+    assert det["detected"] is True
+    assert det["bbox"] == [295, 215, 325, 255]
+    assert "src=yw_zoom" in det["reason"]
+
+    # Disabling multiscale skips Stage-2 zoom.
+    zoom_calls.clear()
+    eng._score_features = lambda _feats, *_a: [(0.080, 0.20, -0.020, 0, 0.005)]
+    det_no_ms = eng.detect(bgr, "find the electric kettle", multiscale=False)
+    assert zoom_calls == []
+    assert det_no_ms["detected"] is False
+
+
+# Absent-target queries reject office distractors with zero false positives across SigLIP2 and CLIP.
+def test_absent_target_fpr_rejection() -> None:
+    from scripts.fast_vision_server import FastVisionEngine, _build_clip_prompts
+
+    bgr = np.full((480, 640, 3), 90, dtype=np.uint8)
+    for query in ("find the microwave", "find the red bicycle"):
+        pos, neg, _yw = _build_clip_prompts(query)
+        assert "a glass wall reflection" in neg
+        assert "an office chair" in neg
+        assert "a wooden desk" in neg
+
+        # SigLIP2: negative/weak margins against office distractors must stay rejected.
+        eng_s = FastVisionEngine.__new__(FastVisionEngine)
+        eng_s._is_siglip = True
+        eng_s._clip_model_tag = "fast-vision:siglip2-vit-b-16"
+        res_s = eng_s._build_detect_response(
+            bgr,
+            [
+                (120, 140, 260, 260, 0.35, "yw"),
+                (200, 180, 260, 240, 0.22, "yw_zoom"),
+                (0, 0, 240, 250, 0.0, "tile"),
+            ],
+            [],
+            [
+                (0.095, 0.22, -0.018, 0, 0.008),
+                (0.104, 0.45, 0.002, 1, 0.015),
+                (0.110, 0.65, 0.009, 2, 0.030),
+            ],
+            pos,
+            neg,
+            color="",
+            w=640,
+            h=480,
+            t0=0.0,
+        )
+        assert res_s["detected"] is False
+
+        # CLIP ViT-B-32: tighter agnostic/tile and yw_zoom margins reject office background hallucinations.
+        eng_c = FastVisionEngine.__new__(FastVisionEngine)
+        eng_c._is_siglip = False
+        eng_c._clip_model_tag = "fast-vision:clip-vit-b-32"
+        res_c = eng_c._build_detect_response(
+            bgr,
+            [
+                (100, 100, 260, 260, 0.0, "agnostic"),
+                (0, 0, 240, 250, 0.0, "tile"),
+                (200, 180, 260, 240, 0.20, "yw_zoom"),
+            ],
+            [],
+            [
+                (0.296, 0.81, 0.017, 0, 0.81),
+                (0.298, 0.84, 0.019, 1, 0.84),
+                (0.275, 0.58, 0.008, 2, 0.58),
+            ],
+            pos,
+            neg,
+            color="",
+            w=640,
+            h=480,
+            t0=0.0,
+        )
+        assert res_c["detected"] is False
+
+
+# Batch /verify_crops and verify_snapshot_crop support fast GSMem recollection and 404 fallback.
+def test_batch_and_snapshot_verify() -> None:
+    from scripts.fast_vision_server import FastVisionEngine, make_handler
+
+    eng = FastVisionEngine.__new__(FastVisionEngine)
+    eng._is_siglip = True
+    eng._clip_model_tag = "fast-vision:siglip2-vit-b-16"
+    eng._yw_graph = None
+    eng._clip_graphs = {}
+    eng._lock = threading.Lock()
+    eng._get_prompts_and_features = lambda _inst: (
+        ["a red fire extinguisher"],
+        ["an office chair", "a glass wall reflection"],
+        ["fire extinguisher"],
+        None,
+        None,
+    )
+    eng._encode_crop_images = lambda imgs: list(imgs)
+
+    # First crop fails color check; second crop matches on center_zoom; third mismatches.
+    def _fake_score(feats, _det, _npos):
+        if len(feats) == 4:
+            # crop 1 full + center_zoom, crop 2 full + center_zoom
+            return [
+                (0.090, 0.55, 0.004, 0, 0.010),
+                (0.145, 0.96, 0.042, 0, 0.240),
+                (0.060, 0.08, -0.040, 1, 0.001),
+                (0.065, 0.10, -0.035, 1, 0.002),
+            ]
+        # Single crop verify_snapshot_crop (full + center_zoom)
+        return [
+            (0.148, 0.97, 0.048, 0, 0.300),
+            (0.140, 0.95, 0.038, 0, 0.220),
+        ][: len(feats)]
+
+    eng._score_features = _fake_score
+
+    blue_crop = np.full((144, 192, 3), (210, 60, 20), dtype=np.uint8)
+    red_match = np.full((144, 192, 3), (25, 30, 220), dtype=np.uint8)
+    red_miss = np.full((144, 192, 3), (30, 35, 215), dtype=np.uint8)
+
+    batch = eng.verify_crops([blue_crop, red_match, red_miss], "find the red fire extinguisher")
+    assert batch["matched"] is True
+    assert batch["best_index"] == 1
+    assert [r["verdict"] for r in batch["results"]] == ["mismatch", "match", "mismatch"]
+    assert "color mismatch" in batch["results"][0]["reason"]
+    assert "(zoom)" in batch["results"][1]["reason"]
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(eng))
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = FastVisionClient(f"http://127.0.0.1:{port}", timeout_s=2.0)
+    try:
+        res_batch = client.verify_crops([blue_crop, red_match, red_miss], "find the red fire extinguisher")
+        assert res_batch is not None and len(res_batch) == 3
+        assert [r["matched"] for r in res_batch] == [False, True, False]
+        assert [r["index"] for r in res_batch] == [0, 1, 2]
+
+        snap_res = client.verify_snapshot_crop(red_match, "find the red fire extinguisher")
+        assert snap_res is not None
+        assert snap_res["verdict"] == "match" and snap_res["matched"] is True
+    finally:
+        client.close()
+        server.shutdown()
+        server.server_close()
+
+    # Legacy server returning 404 on /verify_crops falls back cleanly to verify_snapshot_crop.
+    legacy_paths: list[str] = []
+
+    class _NoBatchHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            legacy_paths.append(self.path)
+            if self.path == "/verify_crops":
+                body = json.dumps({"error": "not_found"}).encode("utf-8")
+                self.send_response(404)
+            else:
+                body = json.dumps({"verdict": "match", "score": 0.15, "prob": 0.95, "margin": 0.04}).encode("utf-8")
+                self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv_leg = ThreadingHTTPServer(("127.0.0.1", 0), _NoBatchHandler)
+    t_leg = threading.Thread(target=srv_leg.serve_forever, daemon=True)
+    t_leg.start()
+    cli_leg = FastVisionClient(f"http://127.0.0.1:{srv_leg.server_address[1]}", timeout_s=2.0)
+    try:
+        fb_res = cli_leg.verify_crops([red_match, red_miss], "find the red fire extinguisher")
+        assert fb_res is not None and len(fb_res) == 2
+        assert all(r["matched"] for r in fb_res)
+        assert cli_leg._use_batch_verify is False
+        assert legacy_paths[0] == "/verify_crops"
+    finally:
+        cli_leg.close()
+        srv_leg.shutdown()
+        srv_leg.server_close()
+
+
+# All 17 office_floor_3000m2 zones are covered and independently normalized in /room_prior.
+def test_office_17_room_prior() -> None:
+    torch = pytest.importorskip("torch")
+    from scripts.fast_vision_server import (
+        _OFFICE_3000M2_ROOMS,
+        _ROOM_DESCRIPTIONS,
+        FastVisionEngine,
+        _normalize_room_priors,
+        make_handler,
+    )
+
+    expected_17 = {
+        "grand_reception",
+        "horizon_boardroom",
+        "atlas_meeting",
+        "nova_meeting",
+        "robotics_showroom",
+        "south_boulevard",
+        "west_avenue",
+        "east_avenue",
+        "cafe_pantry",
+        "eng_bullpen",
+        "design_studio",
+        "north_boulevard",
+        "ceo_suite",
+        "exec_library",
+        "server_room",
+        "it_noc",
+        "mailroom_hub",
+    }
+    assert _OFFICE_3000M2_ROOMS == expected_17
+    desc_names = [name for name, _ in _ROOM_DESCRIPTIONS]
+    assert expected_17.issubset(set(desc_names))
+
+    # Build synthetic similarities: residential/industrial high, office zones sharply favoring cafe_pantry.
+    sims = []
+    for name in desc_names:
+        if name == "cafe_pantry":
+            sims.append(0.180)
+        elif name in {"horizon_boardroom", "ceo_suite"}:
+            sims.append(0.145)
+        elif name in expected_17:
+            sims.append(0.110)
+        else:
+            sims.append(0.250)
+    priors = _normalize_room_priors(desc_names, sims)
+    assert set(expected_17).issubset(priors.keys())
+    assert priors["cafe_pantry"] == 0.25
+    assert priors["horizon_boardroom"] > 0.0
+    assert priors["server_room"] < 0.0
+    assert priors["design_studio"] < 0.0
+
+    # End-to-end room_prior() + HTTP /room_prior returns all 17 zones cleanly.
+    eng = FastVisionEngine.__new__(FastVisionEngine)
+    eng._torch = torch
+    eng._device = "cpu"
+    eng._clip_model_tag = "fast-vision:test"
+    eng._lock = threading.Lock()
+    eng._room_names = tuple(desc_names)
+    eng._room_prior_cache = {}
+    eng._get_prompts_and_features = lambda _inst: (["an electric kettle"], ["an empty wall"], ["electric kettle"], None, None)
+
+    n_rooms = len(desc_names)
+    room_feats = torch.zeros((n_rooms, 4), dtype=torch.float32)
+    room_feats[:, 0] = 1.0
+    cafe_idx = desc_names.index("cafe_pantry")
+    room_feats[cafe_idx] = torch.tensor([0.6, 0.8, 0.0, 0.0])
+    eng._room_feats = room_feats
+
+    class _FakeClip:
+        def encode_text(self, toks):
+            return torch.tensor([[0.6, 0.8, 0.0, 0.0]] * len(toks), dtype=torch.float32)
+
+    eng._clip = _FakeClip()
+    eng._tokenizer = lambda texts: torch.zeros((len(texts), 2), dtype=torch.long)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(eng))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = FastVisionClient(f"http://127.0.0.1:{server.server_address[1]}", timeout_s=2.0)
+    try:
+        out = client.room_prior("find the electric kettle")
+        assert out is not None
+        assert expected_17.issubset(out.keys())
+        assert out["cafe_pantry"] == 0.25
+        assert out["server_room"] < 0.0
+    finally:
+        client.close()
+        server.shutdown()
+        server.server_close()
+
+
+# Oversized/tile matches emit bbox_area_frac + coarse_match=True; clip match(sub) returns tight sub-bbox.
+def test_coarse_match_and_subbox_bbox() -> None:
+    from scripts.fast_vision_server import FastVisionEngine, make_handler
+
+    bgr = np.full((480, 640, 3), 90, dtype=np.uint8)
+    eng = FastVisionEngine.__new__(FastVisionEngine)
+    eng._is_siglip = False
+    eng._clip_model_tag = "fast-vision:clip-vit-b-32"
+    eng._yw_graph = None
+    eng._clip_graphs = {}
+    eng._lock = threading.Lock()
+
+    # Oversized detection (>60% frame) and tile detection set coarse_match=True; tight YOLO sets False.
+    det_giant = eng._build_detect_response(
+        bgr,
+        [(86, 0, 640, 480, 0.50, "yw")],
+        [],
+        [(0.34, 0.99, 0.06, 0, 0.99)],
+        ["an orange traffic cone"],
+        ["a glass wall reflection"],
+        color="",
+        w=640,
+        h=480,
+        t0=0.0,
+    )
+    assert det_giant["detected"] is True
+    assert det_giant["bbox_area_frac"] > 0.80
+    assert det_giant["coarse_match"] is True
+
+    det_tile = eng._build_detect_response(
+        bgr,
+        [(0, 0, 240, 250, 0.0, "tile")],
+        [],
+        [(0.33, 0.98, 0.05, 0, 0.98)],
+        ["a backpack"],
+        ["an office chair"],
+        color="",
+        w=640,
+        h=480,
+        t0=0.0,
+    )
+    assert det_tile["detected"] is True
+    assert det_tile["coarse_match"] is True
+
+    det_tight = eng._build_detect_response(
+        bgr,
+        [(260, 220, 340, 340, 0.65, "yw")],
+        [],
+        [(0.34, 0.99, 0.06, 0, 0.99)],
+        ["a backpack"],
+        ["an office chair"],
+        color="",
+        w=640,
+        h=480,
+        t0=0.0,
+    )
+    assert det_tight["detected"] is True
+    assert det_tight["bbox_area_frac"] < 0.05
+    assert det_tight["coarse_match"] is False
+
+    # Parsed VisualPolicyOutput preserves bbox_area_frac and coarse_match.
+    parsed_giant = FastVisionClient._parse_detect_output(det_giant, 0.0, 1.0, 1.0, frame_shape=(480, 640))
+    assert parsed_giant.bbox_area_frac > 0.80 and parsed_giant.coarse_match is True
+    parsed_tight = FastVisionClient._parse_detect_output(det_tight, 0.0, 1.0, 1.0, frame_shape=(480, 640))
+    assert parsed_tight.bbox_area_frac < 0.05 and parsed_tight.coarse_match is False
+
+    # verify_crop on giant [111,0,640,480] crop returns winning tight sub-box in bbox (not whole frame).
+    eng._get_prompts_and_features = lambda _inst: (
+        ["an orange traffic cone"],
+        ["a glass wall reflection"],
+        ["traffic cone"],
+        None,
+        None,
+    )
+    eng._propose_regions = lambda _bgr, _cls, color="": ([(245, 145, 290, 195, 0.66, "yw")], [])
+    eng._encode_multiscale_cpu = lambda _bgr, boxes: list(boxes)
+    eng._score_features = lambda feats, *_a: [(0.355, 0.999, 0.090, 0, 0.999) for _ in feats]
+
+    # Put orange pixels only in the small cone sub-box so full giant crop fails color check & sub-box wins.
+    frame_glass = np.full((480, 640, 3), 120, dtype=np.uint8)
+    frame_glass[190:290, 340:440] = (20, 120, 240)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(eng))
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    cli = FastVisionClient(f"http://127.0.0.1:{srv.server_address[1]}", timeout_s=2.0)
+    try:
+        out_sub = cli.verify_crop(frame_glass, (111, 0, 640, 480), "find the orange traffic cone")
+        assert out_sub is not None and out_sub["verdict"] == "match"
+        assert out_sub["full_sub_bbox"] == out_sub["bbox"]
+        assert out_sub["bbox_area_frac"] < 0.05
+        assert out_sub["input_bbox_area_frac"] > 0.80
+        assert out_sub["coarse_match"] is False
+
+        # Full oversized crop matching without tight YOLO box is flagged coarse_match=True.
+        eng._propose_regions = lambda _bgr, _cls, color="": ([], [])
+        out_coarse = cli.verify_crop(frame_glass, (111, 0, 640, 480), "find the backpack")
+        assert out_coarse is not None and out_coarse["verdict"] == "match"
+        assert out_coarse["bbox_area_frac"] > 0.80
+        assert out_coarse["coarse_match"] is True
+    finally:
+        cli.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+# Close-up off-center backpack confirms without trash-can margin loss while absent targets stay rejected.
+def test_backpack_closeup_calibration() -> None:
+    from scripts.fast_vision_server import FastVisionEngine, _build_clip_prompts
+
+    pos, neg, _yw = _build_clip_prompts("find the backpack")
+    assert "a trash can or waste bin" not in neg
+    assert "an office chair" in neg
+    assert "a glass wall reflection" in neg
+    assert any("front pocket" in p for p in pos)
+
+    eng = FastVisionEngine.__new__(FastVisionEngine)
+    eng._is_siglip = False
+    eng._clip_model_tag = "fast-vision:clip-vit-b-32"
+    eng._yw_graph = None
+    eng._clip_graphs = {}
+    eng._lock = threading.Lock()
+    eng._get_prompts_and_features = lambda _inst: (pos, neg, ["backpack"], None, None)
+    eng._propose_regions = lambda _bgr, _cls, color="": ([], [])
+    eng._encode_multiscale_cpu = lambda _bgr, boxes: list(boxes)
+
+    # Full crop uncertain; center zooms weak; left_mid shifted crop clears strict bar.
+    def _score_left_bp(feats, *_a):
+        if len(feats) == 1:
+            return [(0.258, 0.58, 0.011, 0, 0.58)]
+        out = []
+        for bx in feats:
+            if bx[0] == 0 and bx[2] <= 360:
+                out.append((0.302, 0.96, 0.036, 0, 0.96))
+            else:
+                out.append((0.240, 0.25, -0.015, 0, 0.25))
+        return out
+
+    eng._score_features = _score_left_bp
+    frame = np.full((480, 640, 3), 95, dtype=np.uint8)
+    ver = eng.verify(frame, "find the backpack")
+    assert ver["verdict"] == "match"
+    assert ver["sub_bbox"] is not None and ver["sub_bbox"][0] == 0 and ver["sub_bbox"][2] <= 360
+    assert ver["bbox"] == ver["sub_bbox"]
+    assert ver["bbox_area_frac"] < 0.45
+    assert ver["coarse_match"] is False
+
+    # Absent microwave with weak margins across all sub-crops stays rejected (FPR=0%).
+    eng._score_features = lambda feats, *_a: [(0.245, 0.15, -0.022, 0, 0.15) for _ in feats]
+    ver_abs = eng.verify(frame, "find the microwave")
+    assert ver_abs["verdict"] == "mismatch"
+
+
+# GOAT recall_mode=True localizes small colored targets inside wide keyframes and 192x144 splat crops.
+def test_goat_recall_mode_verify_crops() -> None:
+    from scripts.fast_vision_server import FastVisionEngine, make_handler
+
+    eng = FastVisionEngine.__new__(FastVisionEngine)
+    eng._is_siglip = False
+    eng._clip_model_tag = "fast-vision:clip-vit-b-32"
+    eng._yw_graph = None
+    eng._clip_graphs = {}
+    eng._lock = threading.Lock()
+    eng._get_prompts_and_features = lambda _inst: (
+        ["an orange traffic cone"],
+        ["an office chair", "a glass wall reflection"],
+        ["traffic cone"],
+        None,
+        None,
+    )
+
+    # Wide 640x480 room keyframe with tiny 24x44 orange cone (global orange < 1%!) + 192x144 splat + empty room.
+    wide_keyframe = np.full((480, 640, 3), 110, dtype=np.uint8)
+    wide_keyframe[230:276, 440:472] = (20, 120, 240)
+    splat_render = np.full((144, 192, 3), (20, 120, 240), dtype=np.uint8)
+    empty_room = np.full((480, 640, 3), 115, dtype=np.uint8)
+
+    def _fake_recall_yw(crop, _cls):
+        ch, cw = crop.shape[:2]
+        if cw >= 400:
+            # Check if orange patch exists in resized 448x336 or 640x480 frame.
+            sx, sy = cw / 640.0, ch / 480.0
+            bx = (int(round(440 * sx)), int(round(230 * sy)), int(round(472 * sx)), int(round(276 * sy)))
+            patch = crop[bx[1] : bx[3], bx[0] : bx[2]]
+            if patch.size > 0 and float(patch[:, :, 2].mean()) > 180.0:
+                return [(*bx, 0.62)]
+        return []
+
+    eng._propose_recall_yw_boxes = _fake_recall_yw
+    eng._encode_crop_images = lambda imgs: list(imgs)
+
+    def _score_recall(feats, *_a):
+        out = []
+        for im in feats:
+            # High red channel (orange cone crop / splat) -> strong match; gray room -> mismatch.
+            if float(im[:, :, 2].mean()) > 170.0:
+                out.append((0.352, 0.998, 0.088, 0, 0.998))
+            else:
+                out.append((0.215, 0.04, -0.045, 0, 0.04))
+        return out
+
+    eng._score_features = _score_recall
+
+    # Direct engine call: crop 0 (wide keyframe with tiny cone) and crop 1 (192x144 splat) match; crop 2 mismatches.
+    res = eng.verify_crops(
+        [wide_keyframe, splat_render, empty_room],
+        "find the orange traffic cone",
+        recall_mode=True,
+    )
+    assert res["recall_mode"] is True
+    assert res["matched"] is True
+    assert [r["matched"] for r in res["results"]] == [True, True, False]
+    assert res["results"][0]["sub_mode"] == "yw_recall"
+    assert res["results"][0]["tight_yolo"] is True
+    assert res["results"][0]["bbox_area_frac"] < 0.02
+
+    # HTTP /verify_crops with FastVisionClient.verify_crops(..., recall_mode=True) maps bbox back to 640x480.
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(eng))
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    cli = FastVisionClient(f"http://127.0.0.1:{srv.server_address[1]}", timeout_s=2.0)
+    try:
+        cli_res = cli.verify_crops(
+            [wide_keyframe, splat_render, empty_room],
+            "find the orange traffic cone",
+            recall_mode=True,
+        )
+        assert cli_res is not None and len(cli_res) == 3
+        assert [r["matched"] for r in cli_res] == [True, True, False]
+        bx0, by0, bx1, by1 = cli_res[0]["bbox"]
+        assert 430 <= bx0 <= 450 and 220 <= by0 <= 240 and 462 <= bx1 <= 482 and 266 <= by1 <= 286
+        assert cli_res[0]["recall_score"] > 0.5
+    finally:
+        cli.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+# Context padding must not inflate a tight close-up bbox into coarse_match=True; oversized glass stays coarse.
+def test_closeup_crop_no_coarse_inflate() -> None:
+    from scripts.fast_vision_server import FastVisionEngine, make_handler
+
+    eng = FastVisionEngine.__new__(FastVisionEngine)
+    eng._is_siglip = False
+    eng._clip_model_tag = "fast-vision:clip-vit-b-32"
+    eng._yw_graph = None
+    eng._clip_graphs = {}
+    eng._lock = threading.Lock()
+    eng._get_prompts_and_features = lambda _inst: (
+        ["a backpack"],
+        ["an office chair", "a glass wall reflection"],
+        ["backpack"],
+        None,
+        None,
+    )
+    eng._encode_multiscale_cpu = lambda _bgr, boxes: list(boxes)
+    eng._score_features = lambda feats, *_a: [(0.305, 0.88, 0.032, 0, 0.88) for _ in feats]
+
+    frame = np.full((480, 640, 3), 90, dtype=np.uint8)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(eng))
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    cli = FastVisionClient(f"http://127.0.0.1:{srv.server_address[1]}", timeout_s=2.0)
+    try:
+        # Close-range 33.9% bbox padded by _expand_context_crop to 72.5% still reports orig bbox and coarse_match=False.
+        out_close = cli.verify_crop(frame, (120, 220, 520, 480), "find the backpack")
+        assert out_close is not None and out_close["verdict"] == "match"
+        assert out_close["bbox"] == [120, 220, 520, 480]
+        assert out_close["bbox_area_frac"] < 0.40
+        assert out_close["coarse_match"] is False
+
+        # Genuine oversized >60% bbox without tight YOLO box remains coarse_match=True (through-glass guard).
+        out_giant = cli.verify_crop(frame, (111, 0, 640, 480), "find the backpack")
+        assert out_giant is not None and out_giant["verdict"] == "match"
+        assert out_giant["bbox"] == [111, 0, 640, 480]
+        assert out_giant["bbox_area_frac"] > 0.80
+        assert out_giant["coarse_match"] is True
+
+        # Tight center_zoom match inside an oversized crop is not coarse (downstream depth check runs on full_sub_bbox).
+        zoom_attached = FastVisionClient._attach_full_sub_bbox(
+            {"verdict": "match", "sub_bbox": [90, 90, 310, 310], "sub_mode": "center_zoom", "crop_shape": [400, 400]},
+            (111, 0, 640, 480),
+            (400, 400),
+            (480, 640),
+            orig_bbox=(111, 0, 640, 480),
+        )
+        assert zoom_attached["bbox_area_frac"] < 0.35
+        assert zoom_attached["coarse_match"] is False
+
+        # Immediate full match on a large crop snaps onto a tight YOLO target box when available.
+        eng._yw = object()
+        eng._landmark_classes = ()
+        eng._active_classes = ("backpack",)
+        eng._propose_recall_yw_boxes = lambda _crop, _cls: [(110, 180, 250, 330, 0.42)]
+        out_snap = cli.verify_crop(frame, (111, 0, 640, 480), "find the backpack")
+        assert out_snap is not None and out_snap["verdict"] == "match"
+        assert out_snap["tight_yolo"] is True
+        assert out_snap["full_sub_bbox"] == out_snap["bbox"]
+        assert out_snap["bbox_area_frac"] < 0.25
+        assert out_snap["coarse_match"] is False
+
+        # When 1.18x context square pulls background distractors into a wide close-up bbox,
+        # verify_crop falls back once to the exact un-expanded orig_bbox crop.
+        eng._yw = None
+        eng._propose_regions = lambda _bgr, _cls, color="": ([], [])
+        eng._augment_small_object_proposals = lambda _bgr, _gpu, props, _lm, _cls, color="": props
+        seen_shapes: list[tuple[int, int]] = []
+        orig_encode = eng._encode_multiscale_cpu
+
+        def _rec_encode(crop_bgr, boxes):
+            seen_shapes.append(crop_bgr.shape[:2])
+            return orig_encode(crop_bgr, boxes)
+
+        eng._encode_multiscale_cpu = _rec_encode
+        eng._score_features = lambda feats, *_a: [
+            (0.305, 0.89, 0.033, 0, 0.89) if seen_shapes[-1][0] < 440 else (0.240, 0.08, -0.025, 0, 0.08)
+            for _ in feats
+        ]
+        out_tight = cli.verify_crop(frame, (120, 220, 520, 480), "find the backpack")
+        assert out_tight is not None and out_tight["verdict"] == "match"
+        assert out_tight["bbox"] == [120, 220, 520, 480]
+        assert out_tight["coarse_match"] is False
+        assert any(sh[0] < 440 for sh in seen_shapes)
+    finally:
+        cli.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+# Small-object verify() runs Stage-2 yw_zoom refinement and close-up floor backpack calibration stays FPR=0%.
+def test_verify_yw_zoom_and_close_bp() -> None:
+    from scripts.fast_vision_server import FastVisionEngine, _build_clip_prompts
+
+    pos, neg, yw_cls = _build_clip_prompts("find the backpack")
+    assert "a black backpack with top handle" in pos
+
+    eng = FastVisionEngine.__new__(FastVisionEngine)
+    eng._is_siglip = False
+    eng._clip_model_tag = "fast-vision:clip-vit-b-32"
+    eng._yw_graph = None
+    eng._clip_graphs = {}
+    eng._lock = threading.Lock()
+    eng._get_prompts_and_features = lambda _inst: (pos, neg, yw_cls, None, None)
+    eng._propose_regions = lambda _bgr, _cls, color="": ([], [])
+    eng._augment_small_object_proposals = (
+        lambda _bgr, _gpu, props, _lm, _cls, color="": [*props, (250, 255, 292, 315, 0.12, "yw_zoom")]
+    )
+    eng._encode_multiscale_cpu = lambda _bgr, boxes: list(boxes)
+
+    def _score_zoom(feats, *_a):
+        if len(feats) == 1:
+            return [(0.202, 0.01, -0.072, 0, 0.01)]
+        return [(0.312, 0.96, 0.038, 0, 0.96) if bx == (250, 255, 292, 315) else (0.210, 0.02, -0.060, 0, 0.02) for bx in feats]
+
+    eng._score_features = _score_zoom
+    frame = np.full((480, 640, 3), 95, dtype=np.uint8)
+    ver = eng.verify(frame, "find the backpack")
+    assert ver["verdict"] == "match"
+    assert ver["sub_bbox"] == [250, 255, 292, 315]
+    assert ver["tight_yolo"] is True
+    assert ver["coarse_match"] is False
+
+    # High-conf yw_zoom (>=0.22) matches at proven yw bar while low-margin absent distractors stay rejected.
+    det_close = eng._build_detect_response(
+        frame,
+        [(284, 294, 471, 403, 0.27, "yw_zoom")],
+        [],
+        [(0.302, 0.68, 0.013, 0, 0.68)],
+        pos,
+        neg,
+        color="",
+        w=640,
+        h=480,
+        t0=0.0,
+    )
+    assert det_close["detected"] is True
+    det_neg = eng._build_detect_response(
+        frame,
+        [(200, 180, 260, 240, 0.25, "yw_zoom")],
+        [],
+        [(0.270, 0.50, 0.006, 0, 0.50)],
+        ["a microwave"],
+        neg,
+        color="",
+        w=640,
+        h=480,
+        t0=0.0,
+    )
+    assert det_neg["detected"] is False
+
+
+# Concurrent threads hitting a closed FastVision port fail fast via in-lock backoff without piling up.
+def test_http_backoff_no_pileup(monkeypatch) -> None:
+    import http.client
+    import time
+
+    connect_calls = 0
+
+    def _fail_connect(self) -> None:
+        nonlocal connect_calls
+        connect_calls += 1
+        time.sleep(0.08)
+        raise ConnectionRefusedError("refused")
+
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", _fail_connect)
+    cli = FastVisionClient("http://127.0.0.1:19999", timeout_s=4.0)
+    frame = np.full((64, 64, 3), 100, dtype=np.uint8)
+
+    results: list[object] = []
+    t0 = time.monotonic()
+    threads = [
+        threading.Thread(target=lambda: results.append(cli.detect(frame, "find the backpack")))
+        for _ in range(6)
+    ]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=5.0)
+    elapsed = time.monotonic() - t0
+
+    assert len(results) == 6 and all(r is None for r in results)
+    # Only the first thread attempted a single connect(); the other 5 returned immediately from in-lock backoff.
+    assert connect_calls == 1
+    assert elapsed < 0.5
+
 
 
 

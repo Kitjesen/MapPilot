@@ -10,11 +10,13 @@ import re
 import sys
 import threading
 import uuid
+from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any
 
 from decision.modules.llm import LLMRequest, LLMResponse
 from decision.semantic_navigation._rust_kernels import get_vision_fn
+from decision.semantic_navigation.active_viewpoints import propose_nbv_verification_pose
 from decision.semantic_navigation.execution import GoalExecution
 from decision.semantic_navigation.intent import (
     HybridSemanticIntentParser,
@@ -50,7 +52,11 @@ from decision.semantic_navigation.verification import (
     parse_verdict,
     verification_messages,
 )
-from decision.semantic_navigation.visual_grounding import project_target_to_bbox
+from decision.semantic_navigation.visual_grounding import (
+    _foreground_cluster_mask,
+    bbox_depth_quality,
+    project_target_to_bbox,
+)
 from memory.spatial.identity import (
     bhattacharyya_sim,
     extent_compatibility,
@@ -93,10 +99,161 @@ class _VerificationMixin(_GroundingMixin):
                     self._verification.reason = "instruction_or_context_changed"
                     self._verification.sample = None
                     self._verification.request_id = ""
+                self._close_in_pending = ""
+                self._close_in_active = None
                 self._verification = None
                 if self._verification_timer is not None:
                     self._verification_timer.cancel()
                     self._verification_timer = None
+
+    def _close_in_match(self, state: TargetVerification, task_id: str | None = None) -> tuple[str, TargetVerification, str] | None:
+        entry = getattr(self, "_close_in_active", None)
+        if not entry or entry[1] is not state:
+            return None
+        if task_id is not None and entry[0] != task_id:
+            return None
+        return entry
+
+    def _close_in_preview_ok(self, plan: Any, cur_d: float) -> bool:
+        if not isinstance(plan, Mapping):
+            return False
+        if (
+            plan.get("feasible") is not True
+            or plan.get("start_valid") is not True
+            or plan.get("frame_id") != SEMANTIC_PLANNER_MAP_FRAME_ID
+            or not plan.get("path")
+        ):
+            return False
+        pts = plan["path"]
+        if len(pts) >= 2:
+            if isinstance(pts[0], Mapping) and "x" in pts[0] and "y" in pts[0]:
+                plen = sum(
+                    math.hypot(float(pts[i]["x"]) - float(pts[i - 1]["x"]), float(pts[i]["y"]) - float(pts[i - 1]["y"]))
+                    for i in range(1, len(pts))
+                )
+            elif isinstance(pts[0], (list, tuple)) and len(pts[0]) >= 2:
+                plen = sum(
+                    math.hypot(float(pts[i][0]) - float(pts[i - 1][0]), float(pts[i][1]) - float(pts[i - 1][1]))
+                    for i in range(1, len(pts))
+                )
+            else:
+                plen = 0.0
+            if plen > max(2.5, cur_d + 1.0):
+                return False
+        return True
+
+    def _close_in_approach_limit(self) -> float:
+        return max(0.35, float(getattr(self, "_approach_dist", 1.5) or 1.5))
+
+    def _close_in_target_dist(self, state: TargetVerification) -> float | None:
+        robot = self._current_robot_pose
+        tx, ty = float(state.target.position[0]), float(state.target.position[1])
+        if robot is None or not all(math.isfinite(v) for v in (float(robot.x), float(robot.y), tx, ty)):
+            return None
+        return math.hypot(float(robot.x) - tx, float(robot.y) - ty)
+
+    def _maybe_start_close_in(self, state: TargetVerification, reason: str) -> bool:
+        # Never finalize visual confirmation beyond approach_dist; finish failed if close-in cannot run.
+        if not self._visual_search or state.target.object_id not in self._visual_grounded_targets:
+            return False
+        approach_limit = self._close_in_approach_limit()
+        cur_d = self._close_in_target_dist(state)
+        if cur_d is not None and cur_d <= approach_limit:
+            return False
+        if getattr(self, "_close_in_done_for", "") == state.task_id:
+            self._finish_target_verification(state, "uncertain", "close_in_distance_exceeded")
+            return True
+        if getattr(self, "_close_in_pending", "") or getattr(self, "_close_in_active", None) is not None:
+            return True
+        if cur_d is None:
+            self._finish_target_verification(state, "unavailable", "close_in_pose_unavailable")
+            return True
+        commands = self._backends.get("nav.commands") if self._backends else None
+        preview = getattr(commands, "preview_plan", None)
+        if not callable(preview):
+            self._finish_target_verification(state, "unavailable", "close_in_preview_unavailable")
+            return True
+        robot = self._current_robot_pose
+        assert robot is not None
+        self._close_in_done_for = state.task_id
+        self._close_in_pending = state.task_id
+        state.state = "waiting"
+        state.reason = reason
+        _pkg().threading.Thread(
+            target=self._run_close_in,
+            args=(state, reason, (float(robot.x), float(robot.y), float(robot.z), str(robot.frame_id or SEMANTIC_PLANNER_MAP_FRAME_ID)), cur_d, preview),
+            daemon=True,
+            name="semantic-close-in",
+        ).start()
+        return True
+
+    def _run_close_in(
+        self,
+        state: TargetVerification,
+        reason: str,
+        robot_xyzf: tuple[float, float, float, str],
+        cur_d: float,
+        preview: Any,
+    ) -> None:
+        rx, ry, rz, frame_id = robot_xyzf
+        tx, ty = float(state.target.position[0]), float(state.target.position[1])
+        ux, uy = (rx - tx) / cur_d, (ry - ty) / cur_d
+        approach_limit = self._close_in_approach_limit()
+        radii = (
+            (1.18, 1.28, 1.35, 1.45)
+            if approach_limit >= 1.45
+            else (round(approach_limit * 0.78, 3), round(approach_limit * 0.88, 3))
+        )
+        chosen: PoseStamped | None = None
+        for radius_m in radii:
+            if radius_m > approach_limit or radius_m >= cur_d - 0.12:
+                continue
+            px, py = tx + radius_m * ux, ty + radius_m * uy
+            try:
+                plan = preview(px, py, rz)
+            except Exception:
+                logger.debug("Close-in preview failed at r=%.2f", radius_m, exc_info=True)
+                continue
+            if self._close_in_preview_ok(plan, cur_d):
+                chosen = PoseStamped(
+                    Pose(Vector3(px, py, rz), Quaternion.from_yaw(math.atan2(ty - py, tx - px))),
+                    frame_id=frame_id,
+                    ts=_pkg().time.time(),
+                )
+                break
+        with self._instruction_lock:
+            with self._verification_lock:
+                if getattr(self, "_close_in_pending", "") == state.task_id:
+                    self._close_in_pending = ""
+                if (
+                    self._verification is not state
+                    or state.terminal
+                    or not self._symbolic_llm_epoch_is_current(state.instruction_epoch)
+                ):
+                    return
+                cur_now = self._close_in_target_dist(state)
+                if chosen is None:
+                    if cur_now is not None and cur_now <= approach_limit:
+                        self._finish_target_verification(state, "confirmed", reason)
+                    else:
+                        self._finish_target_verification(state, "uncertain", "close_in_no_feasible_path")
+                    return
+                self._current_goal_pose = chosen
+                task = self._dispatch_navigation_goal(
+                    chosen,
+                    instruction=state.instruction,
+                    purpose="object",
+                    target=state.target,
+                    verification=state,
+                )
+                if task is None or task.state == "rejected":
+                    if cur_now is not None and cur_now <= approach_limit:
+                        self._finish_target_verification(state, "confirmed", reason)
+                    else:
+                        self._finish_target_verification(state, "unavailable", "close_in_goal_rejected")
+                    return
+                self._close_in_done_for = task.task_id
+                self._close_in_active = (task.task_id, state, reason)
 
     def _verification_goal(self, state: TargetVerification) -> GoalExecution | None:
         goal = self._active_goal
@@ -109,6 +266,17 @@ class _VerificationMixin(_GroundingMixin):
     def _start_target_verification(self, task: GoalExecution, arrived_at: float) -> None:
         with self._instruction_lock:
             state = task.verification
+            close_in = self._close_in_match(state, task.task_id) if state is not None else None
+            if close_in is not None:
+                self._close_in_active = None
+                cur_now = self._close_in_target_dist(state)
+                if cur_now is not None and cur_now <= self._close_in_approach_limit():
+                    self._finish_target_verification(state, "confirmed", close_in[2])
+                elif cur_now is None:
+                    self._finish_target_verification(state, "unavailable", "close_in_pose_unavailable")
+                else:
+                    self._finish_target_verification(state, "uncertain", "close_in_distance_exceeded")
+                return
             if state is not None and self._verification_goal(state) is not None:
                 # Reaching another view does not renew the original time/call budget.
                 with self._verification_lock:
@@ -123,9 +291,7 @@ class _VerificationMixin(_GroundingMixin):
             with self._verification_lock:
                 state.viewpoints.append((task.pose.x, task.pose.y, task.pose.z))
                 task.verification = self._verification = state
-                llm = self._backends.llm_module if self._backends else None
-                client = getattr(llm, "client", None)
-                if getattr(client, "supports_vision", False) is not True:
+                if not self._verification_backend_available(state):
                     self._finish_target_verification(state, "unavailable", "vision_model_unavailable")
                     return
                 self.planner_status.publish("VERIFYING_TARGET")
@@ -136,15 +302,23 @@ class _VerificationMixin(_GroundingMixin):
                 self._verification_timer.daemon = True
                 self._verification_timer.start()
 
-    def _record_visual_demotion(self, state: TargetVerification) -> None:
+    def _verification_backend_available(self, state: TargetVerification) -> bool:
+        llm = self._backends.llm_module if self._backends else None
+        client = getattr(llm, "client", None)
+        if getattr(client, "supports_vision", False) is True:
+            return True
+        return self._fast_vision is not None and (
+            self._visual_search or state.target.object_id in self._visual_grounded_targets
+        )
+
+    def _record_visual_demotion(self, state: TargetVerification, *, ttl_s: float = 25.0) -> None:
         if not (self._visual_search and state.target.object_id in self._visual_grounded_targets):
             return
-        now_mono = _pkg().time.monotonic()
         tx, ty, _ = state.target.position
         poses = state.viewpoints or ([self._robot_pos] if self._robot_pos is not None else ())
         for vp in poses:
             az = math.atan2(float(vp[1]) - float(ty), float(vp[0]) - float(tx))
-            self._visual_demoted_targets.append((state.target.position, az, now_mono + 25.0))
+            self._add_visual_demotion(state.target.position, az, ttl_s=ttl_s)
 
     def _expire_target_verification(self, state: TargetVerification) -> None:
         resume_search = False
@@ -153,11 +327,24 @@ class _VerificationMixin(_GroundingMixin):
                 if self._verification_goal(state) is None:
                     return
                 self._pending_observation = None
+                close_in = self._close_in_match(state)
+                pending_close = getattr(self, "_close_in_pending", "") == state.task_id
+                if close_in is not None:
+                    self._close_in_active = None
+                if pending_close:
+                    self._close_in_pending = ""
                 resume_search = self._visual_search and state.target.object_id in self._visual_grounded_targets
                 if resume_search:
                     self._record_visual_demotion(state)
-                self._finish_target_verification(state, "timeout", "verification_deadline_exceeded")
-                self._cancel_owned_goals("semantic_verification_timeout")
+                timeout_reason = (
+                    "close_in_verification_timeout"
+                    if (close_in is not None or pending_close)
+                    else "verification_deadline_exceeded"
+                )
+                self._cancel_owned_goals(
+                    "semantic_close_in_timeout" if close_in is not None else "semantic_verification_timeout"
+                )
+                self._finish_target_verification(state, "timeout", timeout_reason)
             if resume_search:
                 self._resume_native_search(state)
 
@@ -183,6 +370,9 @@ class _VerificationMixin(_GroundingMixin):
     def _finish_target_verification(self, state: TargetVerification, outcome: str, reason: str) -> None:
         with self._instruction_lock:
             with self._verification_lock:
+                close_in = self._close_in_match(state)
+                if close_in is not None and outcome != "waiting":
+                    self._close_in_active = None
                 if self._verification_goal(state) is None:
                     return
                 state.reason = reason
@@ -192,8 +382,33 @@ class _VerificationMixin(_GroundingMixin):
                 if outcome in {"mismatch", "uncertain"} and self._visual_search and state.target.object_id in self._visual_grounded_targets:
                     if outcome == "mismatch":
                         self._visual_rejected_positions.append(state.target.position)
+                        self._ensure_frontier_state()
+                        self._metacognition.add_taboo(
+                            (state.target.position[0], state.target.position[1]),
+                            ts=_pkg().time.time(),
+                            kind="target_mismatch",
+                            reason=reason,
+                        )
+                        zone_fn = getattr(self._scene_memory, "_nearest_observed_zone", None)
+                        prev_field = getattr(self._scene_memory, "_prevalence", None)
+                        if callable(zone_fn) and prev_field is not None:
+                            zid = zone_fn(state.target.position[0], state.target.position[1], max_dist_m=6.0)
+                            if zid:
+                                prev_field.record_observation(
+                                    zid, "unknown", (), ts=_pkg().time.time(), coverage=1.0,
+                                    cleared_labels=(state.target.label,),
+                                )
                     else:
-                        self._record_visual_demotion(state)
+                        ttl_s = 45.0 if str(reason or "").startswith("glass_dropout") else 25.0
+                        self._record_visual_demotion(state, ttl_s=ttl_s)
+                        if str(reason or "").startswith("glass_dropout") and state.sample is not None:
+                            self._ensure_frontier_state()
+                            self._metacognition.add_taboo(
+                                (float(state.sample.robot_position[0]), float(state.sample.robot_position[1])),
+                                ts=_pkg().time.time(),
+                                kind="glass_viewpoint",
+                                reason=reason,
+                            )
                 state.state = outcome
                 self._scene_memory.record_action(
                     self._attempt_id, outcome, task_id=state.task_id, site=state.target.site,
@@ -291,8 +506,7 @@ class _VerificationMixin(_GroundingMixin):
     def _retry_target_view(self, state: TargetVerification) -> None:
         if self._verification_goal(state) is None:
             return
-        llm = self._backends.llm_module if self._backends else None
-        if getattr(getattr(llm, "client", None), "supports_vision", False) is not True:
+        if not self._verification_backend_available(state):
             self._finish_target_verification(state, "unavailable", "vision_model_unavailable")
             return
         if len(state.viewpoints) >= 3:
@@ -388,6 +602,8 @@ class _VerificationMixin(_GroundingMixin):
                     self._finish_target_verification(state, "uncertain", "target_site_no_longer_supported")
                     return
                 if state.request_id:
+                    return
+                if getattr(self, "_close_in_pending", "") or getattr(self, "_close_in_active", None) is not None:
                     return
                 if _pkg().time.monotonic() >= state.deadline:
                     self._expire_target_verification(state)
@@ -513,8 +729,14 @@ class _VerificationMixin(_GroundingMixin):
         patch = np.asarray(depth_raw[iy0:iy1, ix0:ix1], dtype=np.float32)
         if d_scale != 1.0:
             patch = patch * d_scale
-        valid = patch[np.isfinite(patch) & (patch >= 0.25)]
+        valid = patch[np.isfinite(patch) & (patch >= 0.25) & (patch <= 20.0)]
         if valid.size < min_valid:
+            return None
+        if patch.size >= 100 and (valid.size / float(patch.size)) < 0.03:
+            return None
+        if valid.size >= 5:
+            valid = valid[_foreground_cluster_mask(valid)]
+        if valid.size < max(3, min_valid // 2):
             return None
         # NumPy 2 otherwise rounds the interpolated result back to float32.
         return float(np.percentile(valid.astype(np.float64), 25, overwrite_input=True))
@@ -604,6 +826,142 @@ class _VerificationMixin(_GroundingMixin):
                 for r in rels[:6]
             ]
         return appearance_ev, spatial_rels
+
+    def _detect_glass_dropout(
+        self,
+        observation: SemanticObservation | None,
+        bbox: tuple[int, int, int, int] | list[int],
+    ) -> str | None:
+        if observation is None or len(bbox) != 4:
+            return None
+        raw_depth = self._extract_depth_raw(observation)
+        if raw_depth is None or raw_depth[0].ndim != 2:
+            return None
+        depth_raw, d_scale = raw_depth
+        depth_m = depth_raw if d_scale == 1.0 else (depth_raw.astype(np.float32) * float(d_scale))
+        dh, dw = depth_m.shape[:2]
+        x0 = max(0, min(dw, int(bbox[0])))
+        y0 = max(0, min(dh, int(bbox[1])))
+        x1 = max(x0, min(dw, int(bbox[2])))
+        y1 = max(y0, min(dh, int(bbox[3])))
+        if (x1 - x0) * (y1 - y0) < 36:
+            return None
+        img = getattr(observation, "image", None)
+        img_shape = (int(img.height), int(img.width)) if img is not None and getattr(img, "height", 0) > 0 else (dh, dw)
+        dq = bbox_depth_quality(
+            depth_m,
+            bbox,
+            img_shape=img_shape,
+            glass_mask=self._observation_glass_mask(observation),
+        )
+        if dq.get("glass_suspected"):
+            return f"glass_dropout(invalid={float(dq['invalid_frac']):.2f},area={float(dq['area_frac']):.2f})"
+        return None
+
+    def _reject_coarse_glass(
+        self,
+        fv: Mapping[str, Any],
+        observation: SemanticObservation | None,
+        sample: VerificationSample,
+    ) -> str | None:
+        if str(fv.get("verdict") or "") != "match":
+            return None
+        sub_box = fv.get("full_sub_bbox") or fv.get("bbox") or sample.bbox
+        raw_depth = self._extract_depth_raw(observation) if observation is not None else None
+        dq: dict[str, Any] | None = None
+        if raw_depth is not None and raw_depth[0].ndim == 2:
+            depth_raw, d_scale = raw_depth
+            depth_m = depth_raw if d_scale == 1.0 else (depth_raw.astype(np.float32) * float(d_scale))
+            dq = bbox_depth_quality(
+                depth_m,
+                sub_box,
+                img_shape=sample.bgr.shape[:2],
+                glass_mask=self._observation_glass_mask(observation),
+            )
+            if dq.get("glass_suspected") or float(dq.get("invalid_frac", 0.0)) > 0.45:
+                return f"glass_dropout(invalid={float(dq['invalid_frac']):.2f},area={float(dq['area_frac']):.2f})"
+        coarse = bool(fv.get("coarse_match", False))
+        area_frac = float(fv.get("bbox_area_frac", 0.0) or 0.0)
+        in_area = float(fv.get("input_bbox_area_frac", 0.0) or 0.0)
+        max_area = max(area_frac, in_area if coarse else 0.0)
+        if coarse or area_frac > 0.60:
+            fg_depth = dq.get("foreground_depth_m") if dq is not None else None
+            clean_close = (
+                not coarse
+                and dq is not None
+                and dq.get("ok") is True
+                and float(dq.get("invalid_frac", 1.0)) <= 0.24
+                and fg_depth is not None
+                and float(fg_depth) <= max(1.65, float(getattr(self, "_approach_dist", 1.5) or 1.5) + 0.15)
+            )
+            if not clean_close:
+                return f"glass_dropout_coarse_crop(area={max_area:.2f})"
+        return None
+
+    def _nbv_obstacles_xy(
+        self,
+        target_xyz: tuple[float, float, float],
+        target_site: str,
+    ) -> list[tuple[float, float]]:
+        obstacles: list[tuple[float, float]] = []
+        tx, ty = float(target_xyz[0]), float(target_xyz[1])
+        for node in getattr(self._scene_memory, "nodes", ()):
+            if target_site and getattr(node, "site", "") == target_site:
+                continue
+            d = math.hypot(float(node.x) - tx, float(node.y) - ty)
+            if 0.35 <= d <= 4.5:
+                obstacles.append((float(node.x), float(node.y)))
+        return obstacles
+
+    def _maybe_schedule_nbv_retry(
+        self,
+        state: TargetVerification,
+        sample: VerificationSample,
+        reason: str,
+        *,
+        margin: float | None = None,
+        verdict: str = "",
+        observation: SemanticObservation | None = None,
+    ) -> bool:
+        """Schedule up to 1 NBV occlusion-escape pose on glass dropout, sub-box mismatch, or low margin."""
+        if not (self._visual_search and state.target.object_id in self._visual_grounded_targets):
+            return False
+        self._ensure_frontier_state()
+        oid = state.target.object_id
+        if oid in self._nbv_retried_targets or len(state.viewpoints) >= 3:
+            return False
+        if _pkg().time.monotonic() >= state.deadline:
+            return False
+        r_low = str(reason or "").lower()
+        if "color mismatch" in r_low or "observation_changed" in r_low:
+            return False
+        obs_cur = observation if observation is not None else self._latest_observation
+        eligible = (
+            "glass_dropout" in r_low
+            or "background_subbox_depth" in r_low
+            or "low_margin" in r_low
+            or "occlu" in r_low
+            or ("no_surface_at_target_depth" in r_low and self._detect_glass_dropout(obs_cur, sample.bbox) is not None)
+            or (verdict == "uncertain" and margin is not None and margin <= 0.06)
+            or (verdict == "mismatch" and margin is not None and margin >= -0.05)
+        )
+        if not eligible:
+            return False
+        cand = propose_nbv_verification_pose(
+            state.target.position,
+            (float(sample.robot_position[0]), float(sample.robot_position[1])),
+            standoff_m=max(0.95, float(getattr(self, "_approach_dist", 1.45) or 1.45)),
+            obstacles_xy=self._nbv_obstacles_xy(state.target.position, state.target.site),
+        )
+        if cand is None:
+            return False
+        self._nbv_retried_targets.add(oid)
+        self._nbv_pose_for_target[oid] = PoseStamped(
+            Pose(Vector3(float(cand.x), float(cand.y), float(sample.robot_position[2])), Quaternion.from_yaw(float(cand.yaw))),
+            frame_id=SEMANTIC_PLANNER_MAP_FRAME_ID,
+        )
+        self._nbv_retries += 1
+        return True
 
     @staticmethod
     def _augment_verification_messages(
@@ -714,11 +1072,50 @@ class _VerificationMixin(_GroundingMixin):
                 pass
         return messages
 
+    def _verify_crop_with_fast_vision(
+        self,
+        bgr: np.ndarray,
+        bbox: Any,
+        instruction: str,
+    ) -> dict[str, Any] | None:
+        fv_client = self._fast_vision
+        if fv_client is None:
+            return None
+        in_backoff_fn = getattr(fv_client, "_in_backoff", None)
+        if callable(in_backoff_fn) and in_backoff_fn():
+            return None
+        fv = fv_client.verify_crop(bgr, bbox, instruction)
+        bump_fn = getattr(self, "_bump_fast_vision_calls", None)
+        if callable(bump_fn):
+            bump_fn()
+        else:
+            self._fast_vision_calls += 1
+        return fv
+
     def _publish_verification_request(
         self, state: TargetVerification, request_id: str, sample: VerificationSample,
         observation: SemanticObservation | None,
     ) -> None:
         ctx = self._target_depth_context(state, observation)
+        is_visual_target = self._visual_search and state.target.object_id in self._visual_grounded_targets
+        if is_visual_target:
+            self._ensure_frontier_state()
+            # Never allow completion through glass, even after NBV sidestep has run once.
+            glass_err = self._detect_glass_dropout(observation, sample.bbox)
+            if glass_err is not None:
+                self._on_verification_response(
+                    LLMResponse(
+                        request_id=request_id,
+                        model="depth-check",
+                        text=_json.dumps({
+                            "target_id": state.target.object_id,
+                            "verdict": "uncertain",
+                            "reason": glass_err,
+                            "margin": 0.0,
+                        }),
+                    )
+                )
+                return
         depth_err = self._visual_target_depth_mismatch(ctx, sample)
         if depth_err is not None:
             self._on_verification_response(
@@ -735,23 +1132,34 @@ class _VerificationMixin(_GroundingMixin):
             return
         llm = self._backends.llm_module if self._backends else None
         llm_client = getattr(llm, "client", None)
-        is_local_vlm = bool(getattr(llm_client, "is_fast_vision_local", False))
+        throttled = self._vlm_throttled() or getattr(llm_client, "supports_vision", False) is not True
+        is_local_vlm = bool(getattr(llm_client, "is_fast_vision_local", False)) or throttled
         reference = self._target_reference
-        if reference is None and self._fast_vision is not None and state.target.object_id in self._visual_grounded_targets:
-            fv = self._fast_vision.verify_crop(sample.bgr, sample.bbox, state.instruction)
+        if reference is None and self._fast_vision is not None and (
+            state.target.object_id in self._visual_grounded_targets or is_local_vlm
+        ):
+            fv = self._verify_crop_with_fast_vision(sample.bgr, sample.bbox, state.instruction)
             if fv is not None:
+                state._fv_none_count = 0
                 verdict = str(fv.get("verdict") or "uncertain")
                 prob = float(fv.get("prob", 0.0) or 0.0)
                 margin = float(fv.get("margin", 0.0) or 0.0)
                 model_tag = str(fv.get("model") or "fast-vision:siglip2-vit-b-16")
                 reason_txt = str(fv.get("reason") or f"fast_vision_{verdict}")
-                if verdict == "match" and fv.get("full_sub_bbox") is not None:
-                    sub_err = self._subbox_depth_mismatch(ctx, fv["full_sub_bbox"])
-                    if sub_err is not None:
-                        verdict = "mismatch"
+                if verdict == "match":
+                    glass_coarse = self._reject_coarse_glass(fv, observation, sample)
+                    if glass_coarse is not None:
+                        verdict = "uncertain"
                         prob = 0.0
-                        margin = -1.0
-                        reason_txt = sub_err
+                        margin = 0.0
+                        reason_txt = glass_coarse
+                    elif fv.get("full_sub_bbox") is not None:
+                        sub_err = self._subbox_depth_mismatch(ctx, fv["full_sub_bbox"])
+                        if sub_err is not None:
+                            verdict = "mismatch"
+                            prob = 0.0
+                            margin = -1.0
+                            reason_txt = sub_err
                 shot1_match = verdict == "match" and (is_local_vlm or (prob >= 0.88 and margin >= 0.025))
                 shot1_reject = verdict == "mismatch" and (is_local_vlm or (prob <= 0.15 and margin <= -0.025))
                 shot2_decisive = state.confirmations >= 1 and verdict in {"match", "mismatch"}
@@ -770,10 +1178,25 @@ class _VerificationMixin(_GroundingMixin):
                                 "target_id": state.target.object_id,
                                 "verdict": verdict,
                                 "reason": reason_txt,
+                                "margin": round(margin, 4),
                             }),
                         )
                     )
                     return
+        if throttled:
+            if reference is None and self._fast_vision is not None:
+                misses = int(getattr(state, "_fv_none_count", 0) or 0) + 1
+                state._fv_none_count = misses
+                if misses < 3:
+                    with self._verification_lock:
+                        if self._verification is state and state.request_id == request_id and not state.terminal:
+                            state.request_id = ""
+                            state.sample = None
+                            state.state = "waiting"
+                            state.view_attempts = max(0, int(state.view_attempts) - 1)
+                            return
+            self._finish_target_verification(state, "unavailable", "vlm_throttled_local_verify_unavailable")
+            return
         try:
             appearance_ev, spatial_rels = self._verification_memory_context(state, sample)
             sh, sw = sample.bgr.shape[:2]
@@ -816,8 +1239,32 @@ class _VerificationMixin(_GroundingMixin):
                     self._expire_target_verification(state)
                     return
                 if response.error:
-                    self._finish_target_verification(state, "unavailable", "vision_model_error")
-                    return
+                    throttled = self._note_vlm_error(response.error)
+                    if throttled and self._fast_vision is not None and self._target_reference is None:
+                        fv = self._verify_crop_with_fast_vision(state.sample.bgr, state.sample.bbox, state.instruction)
+                        if fv is not None:
+                            verdict = str(fv.get("verdict") or "uncertain")
+                            reason = str(fv.get("reason") or f"fast_vision_{verdict}")
+                            model_tag = str(fv.get("model") or "fast-vision:local-fallback")
+                            if verdict == "match":
+                                glass_coarse = self._reject_coarse_glass(fv, self._latest_observation, state.sample)
+                                if glass_coarse is not None:
+                                    verdict = "uncertain"
+                                    reason = glass_coarse
+                            if verdict == "match":
+                                self._fast_vision_verify_hits += 1
+                            response = LLMResponse(
+                                request_id=response.request_id,
+                                model=model_tag,
+                                text=_json.dumps({
+                                    "target_id": state.target.object_id,
+                                    "verdict": verdict,
+                                    "reason": reason,
+                                }),
+                            )
+                    if response.error:
+                        self._finish_target_verification(state, "unavailable", "vision_model_error")
+                        return
                 try:
                     verdict, reason = parse_verdict(
                         response.text, state.target.object_id, specific=self._target_reference is not None,
@@ -825,6 +1272,13 @@ class _VerificationMixin(_GroundingMixin):
                 except (ValueError, TypeError):
                     self._finish_target_verification(state, "unavailable", "invalid_vision_response")
                     return
+                resp_margin: float | None = None
+                try:
+                    raw_meta = _json.loads(response.text.strip())
+                    if isinstance(raw_meta, dict) and raw_meta.get("margin") is not None:
+                        resp_margin = float(raw_meta["margin"])
+                except (TypeError, ValueError):
+                    resp_margin = None
                 sample = state.sample
                 state.request_id, state.sample = "", None
                 is_visual_target = self._visual_search and state.target.object_id in self._visual_grounded_targets
@@ -843,6 +1297,24 @@ class _VerificationMixin(_GroundingMixin):
                         )
                     if not keep_visual and verdict != "mismatch":
                         verdict, reason = "uncertain", "observation_changed_during_verification"
+                if verdict in {"mismatch", "uncertain"} and self._maybe_schedule_nbv_retry(
+                    state, sample, reason, margin=resp_margin, verdict=verdict,
+                ):
+                    esc_reason = f"nbv_escape:{reason}"
+                    state.reason = esc_reason
+                    state.state = "waiting"
+                    state.evidence.append({
+                        "task_id": state.task_id, "view_index": len(state.viewpoints) - 1,
+                        "snapshot_id": sample.snapshot_id, "site": sample.site or state.target.site,
+                        "timestamp": sample.timestamp, "robot_position": list(sample.robot_position),
+                        "object_position": list(sample.position), "bbox_pixels": list(sample.bbox),
+                        "verdict": "uncertain", "reason": esc_reason, "model": response.model,
+                    })
+                    self._scene_memory.record_action(
+                        self._attempt_id, "reviewed", **state.evidence[-1],
+                    )
+                    self._retry_target_view(state)
+                    return
                 state.evidence.append({
                     "task_id": state.task_id, "view_index": len(state.viewpoints) - 1,
                     "snapshot_id": sample.snapshot_id, "site": sample.site or state.target.site,
@@ -864,8 +1336,11 @@ class _VerificationMixin(_GroundingMixin):
                     )
                 if verdict == "mismatch":
                     self._finish_target_verification(state, "mismatch", reason)
+                elif verdict == "uncertain" and str(reason or "").startswith("glass_dropout"):
+                    self._finish_target_verification(state, "uncertain", reason)
                 elif confirmed:
-                    self._finish_target_verification(state, "confirmed", reason)
+                    if not self._maybe_start_close_in(state, reason):
+                        self._finish_target_verification(state, "confirmed", reason)
                 else:
                     state.state = "waiting"
                 if not state.terminal and (
@@ -957,8 +1432,62 @@ class _VerificationMixin(_GroundingMixin):
         self._scene_memory.finish_visit()
         self._clear_context_state(reason=reason_str, reset_scene_memory=True)
 
+    def _handle_visual_approach_failure(self, task: GoalExecution) -> bool:
+        with self._instruction_lock:
+            if not self._current_instruction or task is not self._active_goal or task.state != "failed":
+                return False
+            target = task.target
+            if target is None:
+                return False
+            oid = target.object_id
+            self._ensure_frontier_state()
+            robot = self._current_robot_pose
+            if task.verification is None and self._try_inplace_close_verify(
+                self._current_instruction or task.instruction,
+                target,
+                task=task,
+            ):
+                return True
+            failed = self._failed_approach_poses.setdefault(oid, [])
+            failed.append((float(task.pose.x), float(task.pose.y)))
+            if len(failed) <= 2:
+                self._active_goal = None
+                self._current_goal_pose = None
+                self._current_instruction = self._current_instruction or task.instruction
+                self._observation_retry_after = 0.0
+                self._queue_observation_goal(self._current_instruction, oid)
+                if self._pending_observation is not None or self._active_goal is not None:
+                    return True
+            self._object_candidates[oid] = "path_blocked"
+            self._failed_approach_poses.pop(oid, None)
+            pos = target.position
+            if robot is not None:
+                az = math.atan2(float(robot.y) - float(pos[1]), float(robot.x) - float(pos[0]))
+                self._add_visual_demotion(pos, az, ttl_s=6.0)
+            else:
+                self._visual_rejected_positions.append(pos)
+            self._active_goal = None
+            self._current_goal_pose = None
+            self._current_instruction = self._current_instruction or task.instruction
+            self._explore_frontier(self._current_instruction)
+            return True
+
     def _request_recovery(self, task: GoalExecution) -> None:
         """Recover only a failed goal owned by the current semantic instruction."""
+        if (
+            self._visual_search
+            and task.purpose == "object"
+            and task.target is not None
+            and task.target.object_id in self._visual_grounded_targets
+            and str(task.reason or "") in {
+                "recovery_retries_exhausted",
+                "no_path",
+                "motion_blocked",
+                "execution_grid_path_blocked",
+            }
+        ):
+            if self._handle_visual_approach_failure(task):
+                return
         with self._lera_lock:
             if not self._current_instruction or task is not self._active_goal or task.state != "failed":
                 return
@@ -1136,6 +1665,7 @@ class _VerificationMixin(_GroundingMixin):
                 if verdict is not None:
                     return verdict
             except Exception as exc:
+                self._note_vlm_error(str(exc))
                 logger.warning("[RouteReview] VLM review failed, falling back: %s", exc)
             finally:
                 if close_client:
@@ -1179,6 +1709,28 @@ class _VerificationMixin(_GroundingMixin):
                 return
             branch_note = verdict.prediction_errors[0] if verdict.prediction_errors else verdict.evidence[:60]
             self._scene_memory.mark_branch_rejected(node.node_id, branch_note)
+            commands = self._backends.get("nav.commands") if self._backends else None
+            preview = getattr(commands, "preview_plan", None)
+            if callable(preview):
+                plan = preview(float(node.x), float(node.y), float(node.z))
+                if (
+                    plan.get("feasible") is not True
+                    or plan.get("start_valid") is not True
+                    or plan.get("frame_id") != SEMANTIC_PLANNER_MAP_FRAME_ID
+                    or not plan.get("path")
+                ):
+                    self._ensure_frontier_state()
+                    self._metacognition.add_taboo(
+                        (float(node.x), float(node.y)),
+                        ts=_pkg().time.time(),
+                        kind="backtrack_rejected",
+                        reason=str(plan.get("reason") or "no_reachable_view"),
+                    )
+                    if self._search is not None and self._search_is_current(self._search):
+                        self._search.rejected.append((float(node.x), float(node.y), float(node.z), float(node.yaw)))
+                        self._search.pending = False
+                    self._dispatch_recovery("expand_search")
+                    return
             pose = PoseStamped(
                 Pose(
                     Vector3(float(node.x), float(node.y), float(node.z)),
@@ -1192,7 +1744,11 @@ class _VerificationMixin(_GroundingMixin):
             self._last_goal_publish_signature = None
             if self._active_goal is not None:
                 self._active_goal.state = "failed"
-            self._dispatch_navigation_goal(pose, instruction=self._current_instruction, purpose="search")
+            bt_instr = self._current_instruction or (self._search.instruction if self._search is not None else "")
+            task = self._dispatch_navigation_goal(pose, instruction=bt_instr, purpose="search")
+            if task is not None and task.state == "rejected" and self._search is not None and self._search_is_current(self._search):
+                self._recover_rejected_search(task, self._search)
+                self._dispatch_recovery("expand_search")
             return
         if verdict.decision == "inspect_required":
             self._critic_notes.append(f"review_inspect: {verdict.next_check}")

@@ -44,6 +44,8 @@ class VisualPolicyOutput:
     waypoints: tuple[tuple[float, float, float], ...] = ()
     is_stop: bool = False
     is_wait: bool = False
+    bbox_area_frac: float = 0.0
+    coarse_match: bool = False
 
 
 def _resize_image(bgr: np.ndarray, max_width: int) -> np.ndarray:
@@ -175,17 +177,24 @@ class _BaseHTTPClient:
         headers: dict[str, str],
         *,
         timeout_s: float,
+        respect_backoff: bool = True,
     ) -> tuple[int, bytes]:
         full_path = f"{self._base_path}{path}"
         req_headers = {"Connection": "keep-alive", **headers}
+        connect_timeout = min(timeout_s, 1.5) if self._is_local else timeout_s
         with self._conn_lock:
+            if respect_backoff and self._in_backoff():
+                return 0, b""
             for attempt in range(2):
+                reused = self._conn is not None
                 try:
                     if self._conn is None:
-                        conn = http.client.HTTPConnection(self._netloc, timeout=timeout_s)
+                        conn = http.client.HTTPConnection(self._netloc, timeout=connect_timeout)
                         conn.connect()
                         if conn.sock is not None:
                             conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                            conn.sock.settimeout(timeout_s)
+                        conn.timeout = timeout_s
                         self._conn = conn
                     else:
                         self._conn.timeout = timeout_s
@@ -200,7 +209,7 @@ class _BaseHTTPClient:
                     return status, raw
                 except (http.client.HTTPException, OSError, TimeoutError):
                     self._close_conn_locked()
-                    if attempt == 1:
+                    if attempt == 1 or not reused:
                         raise
         raise OSError("unreachable keepalive retry")
 
@@ -210,7 +219,9 @@ class _BaseHTTPClient:
         timeout = timeout_s or self._timeout_s
         if self._use_keepalive:
             try:
-                status, raw = self._request_keepalive("GET", path, None, {}, timeout_s=timeout)
+                status, raw = self._request_keepalive(
+                    "GET", path, None, {}, timeout_s=timeout, respect_backoff=False
+                )
                 if status != 200:
                     return None
                 data = json.loads(raw.decode("utf-8"))
@@ -239,13 +250,19 @@ class _BaseHTTPClient:
         if self._use_keepalive:
             try:
                 status, raw = self._request_keepalive("POST", path, body, headers, timeout_s=timeout)
+                if status == 0:
+                    return 0, None
                 if status == 404:
                     return 404, None
                 if status >= 400:
                     self._trip_backoff()
                     return status, None
+                self._backoff_until_s = 0.0
                 data = json.loads(raw.decode("utf-8"))
                 return status, (data if isinstance(data, dict) else None)
+            except ConnectionRefusedError:
+                self._trip_backoff(2.0)
+                return 0, None
             except (http.client.HTTPException, TimeoutError, OSError, json.JSONDecodeError, ValueError):
                 self._trip_backoff()
                 return 0, None
@@ -289,6 +306,7 @@ class FastVisionClient(_BaseHTTPClient):
         super().__init__(base_url, timeout_s=timeout_s, local_lan=local_lan)
         self._use_raw: bool = bool(self._is_local)
         self._use_binary: bool = True
+        self._use_batch_verify: bool = True
         self._room_prior_cache: dict[str, dict[str, float]] = {}
 
     def _post_image(
@@ -300,26 +318,33 @@ class FastVisionClient(_BaseHTTPClient):
         *,
         json_field: str = "image_b64",
         timeout_s: float | None = None,
+        extra_headers: dict[str, str] | None = None,
+        extra_json: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         if self._use_binary:
+            headers = {
+                "Content-Type": "image/jpeg",
+                "X-Instruction": urllib.parse.quote(str(instruction or ""), safe=""),
+            }
+            if extra_headers:
+                headers.update(extra_headers)
             status, data = self._post_bytes_raw(
                 bin_path,
                 jpeg_bytes,
-                {
-                    "Content-Type": "image/jpeg",
-                    "X-Instruction": urllib.parse.quote(str(instruction or ""), safe=""),
-                },
+                headers,
                 timeout_s=timeout_s,
             )
             if status == 404:
                 self._use_binary = False
             else:
                 return data
-        return self._post_json(
-            json_path,
-            {json_field: base64.b64encode(jpeg_bytes).decode("ascii"), "instruction": instruction},
-            timeout_s=timeout_s,
-        )
+        payload: dict[str, Any] = {
+            json_field: base64.b64encode(jpeg_bytes).decode("ascii"),
+            "instruction": instruction,
+        }
+        if extra_json:
+            payload.update(extra_json)
+        return self._post_json(json_path, payload, timeout_s=timeout_s)
 
     def _post_image_auto(
         self,
@@ -332,18 +357,23 @@ class FastVisionClient(_BaseHTTPClient):
         quality: int,
         json_field: str = "image_b64",
         timeout_s: float | None = None,
+        extra_headers: dict[str, str] | None = None,
+        extra_json: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         if self._use_raw:
             arr = np.ascontiguousarray(bgr, dtype=np.uint8)
             ih, iw = arr.shape[:2]
+            headers = {
+                "Content-Type": "application/octet-stream",
+                "X-Shape": f"{ih},{iw},3",
+                "X-Instruction": urllib.parse.quote(str(instruction or ""), safe=""),
+            }
+            if extra_headers:
+                headers.update(extra_headers)
             status, data = self._post_bytes_raw(
                 raw_path,
                 arr.tobytes(),
-                {
-                    "Content-Type": "application/octet-stream",
-                    "X-Shape": f"{ih},{iw},3",
-                    "X-Instruction": urllib.parse.quote(str(instruction or ""), safe=""),
-                },
+                headers,
                 timeout_s=timeout_s,
             )
             if status == 404:
@@ -361,6 +391,8 @@ class FastVisionClient(_BaseHTTPClient):
             instruction,
             json_field=json_field,
             timeout_s=timeout_s,
+            extra_headers=extra_headers,
+            extra_json=extra_json,
         )
 
     def health(self) -> bool:
@@ -369,13 +401,39 @@ class FastVisionClient(_BaseHTTPClient):
 
     @staticmethod
     def _parse_detect_output(
-        data: dict[str, Any], t0: float, scale_x: float, scale_y: float,
+        data: dict[str, Any],
+        t0: float,
+        scale_x: float,
+        scale_y: float,
+        *,
+        frame_shape: tuple[int, int] | None = None,
     ) -> VisualPolicyOutput:
         detected = bool(data.get("detected", False))
         point = _clamp_norm_point(data.get("point_norm")) if detected else None
         score = float(data.get("score", 0.0) or 0.0)
         prob = float(data.get("prob", 0.0) or 0.0)
         lat_ms = float(data.get("latency_ms", (time.monotonic() - t0) * 1000.0) or 0.0)
+        parsed_bbox = _parse_bbox(data.get("bbox"), scale_x, scale_y)
+        reason = str(data.get("reason") or "")[:120]
+        raw_area = data.get("bbox_area_frac")
+        if raw_area is not None:
+            try:
+                area_frac = max(0.0, min(1.0, float(raw_area)))
+            except (TypeError, ValueError):
+                area_frac = 0.0
+        elif parsed_bbox is not None and frame_shape is not None:
+            fh, fw = frame_shape
+            area_frac = round(
+                float(max(0, parsed_bbox[2] - parsed_bbox[0]) * max(0, parsed_bbox[3] - parsed_bbox[1]))
+                / float(max(1, fh * fw)),
+                4,
+            )
+        else:
+            area_frac = 0.0
+        coarse_match = bool(
+            data.get("coarse_match", False)
+            or (detected and ("src=tile" in reason or area_frac > 0.60))
+        )
         landmarks: list[dict[str, Any]] = []
         raw_lms = data.get("landmarks")
         if isinstance(raw_lms, list):
@@ -406,11 +464,13 @@ class FastVisionClient(_BaseHTTPClient):
             confidence=prob if detected else 0.0,
             score=score,
             prob=prob,
-            bbox=_parse_bbox(data.get("bbox"), scale_x, scale_y),
-            reason=str(data.get("reason") or "")[:120],
+            bbox=parsed_bbox,
+            reason=reason,
             latency_ms=lat_ms,
             source="fast_vision",
             landmarks=tuple(landmarks),
+            bbox_area_frac=area_frac,
+            coarse_match=coarse_match,
         )
 
     def _detect_image(
@@ -428,7 +488,7 @@ class FastVisionClient(_BaseHTTPClient):
         h, w = bgr.shape[:2]
         ih, iw = image.shape[:2]
         # Detection boxes use transmitted pixels; grounding uses the source RGB-D frame.
-        return self._parse_detect_output(data, t0, w / iw, h / ih), data
+        return self._parse_detect_output(data, t0, w / iw, h / ih, frame_shape=(h, w)), data
 
     def detect(self, bgr: np.ndarray, instruction: str) -> VisualPolicyOutput | None:
         """Run open-vocabulary region proposals + CLIP attribute scoring on one frame."""
@@ -455,6 +515,87 @@ class FastVisionClient(_BaseHTTPClient):
                 values_lcr = None
         return out, values_lcr
 
+    @staticmethod
+    def _expand_context_crop(
+        bgr: np.ndarray,
+        bbox: tuple[int, int, int, int] | None,
+    ) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+        h, w = bgr.shape[:2]
+        if bbox is None:
+            return bgr, (0, 0, w, h)
+        x0, y0, x1, y1 = max(0, int(bbox[0])), max(0, int(bbox[1])), min(w, int(bbox[2])), min(h, int(bbox[3]))
+        bw, bh = x1 - x0, y1 - y0
+        if bw >= 8 and bh >= 8:
+            side = min(float(max(w, h)), max(float(bw), float(bh)) * 1.18)
+            cx, cy = 0.5 * float(x0 + x1), 0.5 * float(y0 + y1)
+            rx0 = int(round(max(0.0, min(float(w) - side, cx - 0.5 * side)) if side < w else 0.0))
+            ry0 = int(round(max(0.0, min(float(h) - side, cy - 0.5 * side)) if side < h else 0.0))
+            rx1 = min(w, max(rx0 + 1, int(round(rx0 + side))))
+            ry1 = min(h, max(ry0 + 1, int(round(ry0 + side))))
+            return bgr[ry0:ry1, rx0:rx1], (rx0, ry0, rx1, ry1)
+        return bgr, (0, 0, w, h)
+
+    @staticmethod
+    def _clamp_bbox(
+        bbox: tuple[int, int, int, int] | None,
+        w: int,
+        h: int,
+    ) -> tuple[int, int, int, int]:
+        if bbox is None:
+            return (0, 0, w, h)
+        x0 = max(0, min(w, int(bbox[0])))
+        y0 = max(0, min(h, int(bbox[1])))
+        x1 = max(x0, min(w, int(bbox[2])))
+        y1 = max(y0, min(h, int(bbox[3])))
+        return (x0, y0, x1, y1) if (x1 - x0) >= 8 and (y1 - y0) >= 8 else (0, 0, w, h)
+
+    @staticmethod
+    def _attach_full_sub_bbox(
+        data: dict[str, Any],
+        crop_rect: tuple[int, int, int, int],
+        image_shape: tuple[int, int],
+        frame_shape: tuple[int, int],
+        *,
+        orig_bbox: tuple[int, int, int, int] | None = None,
+    ) -> dict[str, Any]:
+        rx0, ry0, rx1, ry1 = crop_rect
+        ox0, oy0, ox1, oy1 = orig_bbox if orig_bbox is not None else crop_rect
+        h, w = frame_shape
+        frame_area = float(max(1, h * w))
+        input_area_frac = round(float(max(0, ox1 - ox0) * max(0, oy1 - oy0)) / frame_area, 4)
+        out = dict(data)
+        raw_sub = data.get("sub_bbox")
+        if isinstance(raw_sub, (list, tuple)) and len(raw_sub) == 4:
+            shape = data.get("crop_shape")
+            if isinstance(shape, (list, tuple)) and len(shape) == 2 and float(shape[0]) > 0 and float(shape[1]) > 0:
+                sh, sw = float(shape[0]), float(shape[1])
+            else:
+                sh, sw = float(image_shape[0]), float(image_shape[1])
+            scale_x = float(max(1, rx1 - rx0)) / sw
+            scale_y = float(max(1, ry1 - ry0)) / sh
+            fx0 = max(0, min(w, int(round(rx0 + float(raw_sub[0]) * scale_x))))
+            fy0 = max(0, min(h, int(round(ry0 + float(raw_sub[1]) * scale_y))))
+            fx1 = max(fx0, min(w, int(round(rx0 + float(raw_sub[2]) * scale_x))))
+            fy1 = max(fy0, min(h, int(round(ry0 + float(raw_sub[3]) * scale_y))))
+            win_box = [fx0, fy0, fx1, fy1]
+            out["full_sub_bbox"] = win_box
+            out["bbox"] = win_box
+            area_frac = round(float(max(0, fx1 - fx0) * max(0, fy1 - fy0)) / frame_area, 4)
+        else:
+            out["bbox"] = [ox0, oy0, ox1, oy1]
+            area_frac = input_area_frac
+        out["bbox_area_frac"] = area_frac
+        out["input_bbox_area_frac"] = input_area_frac
+        tight_yolo = bool(data.get("tight_yolo", False))
+        # Context padding must not inflate a tight close-range bbox into coarse_match=True;
+        # downstream bbox_depth_quality checks full_sub_bbox/bbox directly for glass dropout.
+        out["coarse_match"] = bool(
+            data.get("verdict") == "match"
+            and not tight_yolo
+            and area_frac > 0.60
+        )
+        return out
+
     def verify_crop(
         self,
         bgr: np.ndarray,
@@ -465,19 +606,8 @@ class FastVisionClient(_BaseHTTPClient):
         if bgr is None or bgr.size == 0:
             return None
         h, w = bgr.shape[:2]
-        x0, y0, x1, y1 = max(0, int(bbox[0])), max(0, int(bbox[1])), min(w, int(bbox[2])), min(h, int(bbox[3]))
-        bw, bh = x1 - x0, y1 - y0
-        if bw >= 8 and bh >= 8:
-            side = min(float(max(w, h)), max(float(bw), float(bh)) * 1.18)
-            cx, cy = 0.5 * float(x0 + x1), 0.5 * float(y0 + y1)
-            rx0 = int(round(max(0.0, min(float(w) - side, cx - 0.5 * side)) if side < w else 0.0))
-            ry0 = int(round(max(0.0, min(float(h) - side, cy - 0.5 * side)) if side < h else 0.0))
-            rx1 = min(w, max(rx0 + 1, int(round(rx0 + side))))
-            ry1 = min(h, max(ry0 + 1, int(round(ry0 + side))))
-            crop = bgr[ry0:ry1, rx0:rx1]
-        else:
-            rx0, ry0, rx1, ry1 = 0, 0, w, h
-            crop = bgr
+        orig_bbox = self._clamp_bbox(bbox, w, h)
+        crop, rect = self._expand_context_crop(bgr, bbox)
         image = _resize_image(crop, 448)
         data = self._post_image_auto(
             "/verify_raw",
@@ -491,22 +621,167 @@ class FastVisionClient(_BaseHTTPClient):
         )
         if data is None or data.get("verdict") not in {"match", "mismatch", "uncertain"}:
             return None
-        raw_sub = data.get("sub_bbox")
-        if isinstance(raw_sub, (list, tuple)) and len(raw_sub) == 4:
-            shape = data.get("crop_shape")
-            if isinstance(shape, (list, tuple)) and len(shape) == 2 and float(shape[0]) > 0 and float(shape[1]) > 0:
-                sh, sw = float(shape[0]), float(shape[1])
+        # When 1.18x square context padding pulls ceiling/adjacent distractors into a large close-range
+        # bbox and drops it below match, re-check the caller's exact un-expanded crop once.
+        ox0, oy0, ox1, oy1 = orig_bbox
+        ow, oh = ox1 - ox0, oy1 - oy0
+        rx0, ry0, rx1, ry1 = rect
+        orig_area = max(1, ow * oh)
+        rect_area = max(1, (rx1 - rx0) * (ry1 - ry0))
+        if data.get("verdict") != "match" and min(ow, oh) >= 96 and rect_area > int(1.35 * orig_area):
+            tight_img = _resize_image(bgr[oy0:oy1, ox0:ox1], 448)
+            tight_data = self._post_image_auto(
+                "/verify_raw",
+                "/verify_bin",
+                "/verify",
+                tight_img,
+                instruction,
+                quality=85,
+                json_field="crop_b64",
+                timeout_s=max(self._timeout_s, 1.0),
+            )
+            if tight_data is not None and tight_data.get("verdict") == "match":
+                return self._attach_full_sub_bbox(
+                    tight_data, orig_bbox, tight_img.shape[:2], (h, w), orig_bbox=orig_bbox
+                )
+        return self._attach_full_sub_bbox(data, rect, image.shape[:2], (h, w), orig_bbox=orig_bbox)
+
+    def verify_snapshot_crop(
+        self,
+        bgr: np.ndarray,
+        instruction: str,
+        bbox: tuple[int, int, int, int] | None = None,
+        *,
+        fast_only: bool = True,
+        recall_mode: bool = False,
+        max_width: int | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Zero-shot CLIP verify a recalled GSMem snapshot or splat crop without moving the robot."""
+        if bgr is None or bgr.size == 0:
+            return None
+        h, w = bgr.shape[:2]
+        orig_bbox = self._clamp_bbox(bbox, w, h)
+        crop, rect = self._expand_context_crop(bgr, bbox)
+        eff_width = int(max_width) if max_width is not None else (448 if recall_mode else 320)
+        image = _resize_image(crop, eff_width)
+        extra_headers: dict[str, str] = {}
+        extra_json: dict[str, Any] = {}
+        if fast_only or recall_mode:
+            extra_headers["X-Fast-Only"] = "1"
+            extra_json["fast_only"] = True
+        if recall_mode:
+            extra_headers["X-Recall-Mode"] = "1"
+            extra_json["recall_mode"] = True
+        data = self._post_image_auto(
+            "/verify_raw",
+            "/verify_bin",
+            "/verify",
+            image,
+            instruction,
+            quality=82,
+            json_field="crop_b64",
+            timeout_s=timeout_s or min(self._timeout_s, 1.5),
+            extra_headers=extra_headers or None,
+            extra_json=extra_json or None,
+        )
+        if data is None or data.get("verdict") not in {"match", "mismatch", "uncertain"}:
+            return None
+        out = self._attach_full_sub_bbox(data, rect, image.shape[:2], (h, w), orig_bbox=orig_bbox)
+        if "matched" not in out:
+            out = dict(out)
+            out["matched"] = out.get("verdict") == "match"
+        return out
+
+    def verify_crops(
+        self,
+        crops_bgr: Sequence[np.ndarray],
+        instruction: str,
+        *,
+        fast_only: bool = True,
+        recall_mode: bool = False,
+        max_width: int | None = None,
+        quality: int = 82,
+        timeout_s: float | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """Batch-verify multiple recalled snapshot/splat crops in one CLIP server call."""
+        if not crops_bgr:
+            return []
+        if not self._base_url or self._in_backoff():
+            return None
+        capped = list(crops_bgr[:16])
+        eff_width = int(max_width) if max_width is not None else (448 if recall_mode else 256)
+        if self._use_batch_verify:
+            valid_indices: list[int] = []
+            valid_shapes: list[tuple[tuple[int, int], tuple[int, int]]] = []
+            crops_b64: list[str] = []
+            for idx, crop in enumerate(capped):
+                if crop is None or getattr(crop, "size", 0) == 0:
+                    continue
+                try:
+                    resized = _resize_image(crop, eff_width)
+                    crops_b64.append(base64.b64encode(_encode_jpeg_bytes(resized, quality=quality)).decode("ascii"))
+                    valid_indices.append(idx)
+                    valid_shapes.append((crop.shape[:2], resized.shape[:2]))
+                except ValueError:
+                    continue
+            if not crops_b64:
+                return [
+                    {"index": idx, "verdict": "mismatch", "matched": False, "score": 0.0, "prob": 0.0, "margin": -1.0}
+                    for idx in range(len(capped))
+                ]
+            payload_dict: dict[str, Any] = {
+                "instruction": str(instruction or ""),
+                "crops_b64": crops_b64,
+                "fast_only": bool(fast_only),
+            }
+            if recall_mode:
+                payload_dict["recall_mode"] = True
+            body = json.dumps(payload_dict).encode("utf-8")
+            status, data = self._post_bytes_raw(
+                "/verify_crops",
+                body,
+                {"Content-Type": "application/json"},
+                timeout_s=timeout_s or min(self._timeout_s, 3.0 if recall_mode else 2.0),
+            )
+            if status == 404:
+                self._use_batch_verify = False
             else:
-                sh, sw = image.shape[:2]
-            scale_x = float(max(1, rx1 - rx0)) / sw
-            scale_y = float(max(1, ry1 - ry0)) / sh
-            fx0 = max(0, min(w, int(round(rx0 + float(raw_sub[0]) * scale_x))))
-            fy0 = max(0, min(h, int(round(ry0 + float(raw_sub[1]) * scale_y))))
-            fx1 = max(fx0, min(w, int(round(rx0 + float(raw_sub[2]) * scale_x))))
-            fy1 = max(fy0, min(h, int(round(ry0 + float(raw_sub[3]) * scale_y))))
-            data = dict(data)
-            data["full_sub_bbox"] = [fx0, fy0, fx1, fy1]
-        return data
+                if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+                    return None
+                aligned: list[dict[str, Any]] = [
+                    {"index": idx, "verdict": "mismatch", "matched": False, "score": 0.0, "prob": 0.0, "margin": -1.0}
+                    for idx in range(len(capped))
+                ]
+                for orig_idx, (orig_hw, sent_hw), item in zip(valid_indices, valid_shapes, data["results"]):
+                    if isinstance(item, dict) and item.get("verdict") in {"match", "mismatch", "uncertain"}:
+                        oh, ow = orig_hw
+                        entry = self._attach_full_sub_bbox(item, (0, 0, ow, oh), sent_hw, (oh, ow))
+                        entry["index"] = orig_idx
+                        entry["matched"] = entry.get("verdict") == "match"
+                        aligned[orig_idx] = entry
+                return aligned
+
+        fallback_out: list[dict[str, Any]] = []
+        for idx, crop in enumerate(capped):
+            res = self.verify_snapshot_crop(
+                crop,
+                instruction,
+                fast_only=fast_only,
+                recall_mode=recall_mode,
+                max_width=eff_width,
+                timeout_s=timeout_s,
+            )
+            if res is None:
+                fallback_out.append(
+                    {"index": idx, "verdict": "mismatch", "matched": False, "score": 0.0, "prob": 0.0, "margin": -1.0}
+                )
+            else:
+                entry = dict(res)
+                entry["index"] = idx
+                entry["matched"] = entry.get("verdict") == "match"
+                fallback_out.append(entry)
+        return fallback_out
 
     def room_prior(self, instruction: str) -> dict[str, float] | None:
         """Fetch zero-shot CLIP/SigLIP2 room affinity deltas for an unseen instruction."""

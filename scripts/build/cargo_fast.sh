@@ -3,7 +3,8 @@
 # skip-guard validation. Pure-Rust build scripts source this directly without
 # depending on CMake helpers.
 
-_lingtu_cargo_root="${ROOT:-${REPO_ROOT:-${WORK:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}}}"
+_lingtu_cargo_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_lingtu_cargo_root="${ROOT:-${REPO_ROOT:-${WORK:-$(cd "${_lingtu_cargo_script_dir}/../.." && pwd)}}}"
 _lingtu_is_wsl=0
 if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
   _lingtu_is_wsl=1
@@ -56,26 +57,10 @@ lingtu_cargo_fast_env() {
     LINGTU_CARGO_COMMON_ARGS+=(--jobs "${LINGTU_BUILD_JOBS}")
   fi
 
-  if [[ -z "${RUSTC_WRAPPER:-}" ]] && [[ "${LINGTU_USE_SCCACHE:-1}" != "0" ]] \
-    && command -v sccache >/dev/null 2>&1; then
-    export RUSTC_WRAPPER="sccache"
-  fi
-
-  if [[ "${LINGTU_FAST_LINKER:-1}" != "0" ]] && [[ "$(uname -s 2>/dev/null || echo)" == "Linux" ]]; then
-    if [[ "${RUSTFLAGS:-}" != *"-fuse-ld="* ]]; then
-      local fast_ld=""
-      if command -v mold >/dev/null 2>&1; then
-        fast_ld="mold"
-      elif command -v ld.lld >/dev/null 2>&1; then
-        fast_ld="lld"
-      elif command -v ld.gold >/dev/null 2>&1; then
-        fast_ld="gold"
-      fi
-      if [[ -n "${fast_ld}" ]]; then
-        export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=${fast_ld}"
-      fi
-    fi
-  fi
+  # Delegate fast-linker and sccache setup to rust_env.sh so every Cargo wrapper
+  # applies the GCC >= 12 mold check and shares identical RUSTFLAGS.
+  # shellcheck source=scripts/build/rust_env.sh
+  source "${_lingtu_cargo_script_dir}/rust_env.sh"
 }
 
 # Allow skipping a wrapper's Cargo invocation only when the unified pre-build

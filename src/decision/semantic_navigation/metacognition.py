@@ -387,6 +387,29 @@ class MetacognitiveMonitor:
         self._rule_mono_exp[rule.rule_id] = mono_now + eff_ttl
         return rule
 
+    def add_taboo(
+        self,
+        center_xy: tuple[float, float],
+        *,
+        ts: float,
+        kind: str = "manual_taboo",
+        reason: str = "navigation_failure",
+        site: str = "",
+        action_hint: str = "mark_taboo",
+    ) -> CorrectiveRule | None:
+        """Record an explicit failure taboo center at `ts`."""
+        with self._lock:
+            now_ts = float(ts)
+            self._prune(now_ts)
+            return self._add_rule(
+                kind,
+                reason,
+                (float(center_xy[0]), float(center_xy[1])),
+                ts=now_ts,
+                site=site,
+                action_hint=action_hint,
+            )
+
     def record_failure(
         self,
         xy: tuple[float, float],

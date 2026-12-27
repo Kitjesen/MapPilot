@@ -234,7 +234,11 @@ if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
     for build_script in "${NATIVE_BUILD_SCRIPTS[@]}"; do
         echo "  -> ${build_script}"
         if [ "${build_script}" = "scripts/build/build_driver.sh" ]; then
-            LINGTU_DRIVER_BACKEND="${BACKEND}" bash "${REPO}/${build_script}"
+            LINGTU_DRIVER_BACKEND="${BACKEND}" \
+            LINGTU_SKIP_CARGO_BUILD="${unified_rust_ok}" \
+            LINGTU_PREBUILT_CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-}" \
+            LINGTU_PREBUILT_CARGO_PROFILE="${unified_profile}" \
+                bash "${REPO}/${build_script}"
         else
             LINGTU_SKIP_CARGO_BUILD="${unified_rust_ok}" \
             LINGTU_PREBUILT_CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-}" \

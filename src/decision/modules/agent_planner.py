@@ -1002,10 +1002,12 @@ class AgentPlannerModule(Module, layer=4):
         run.stop_nav_seq = None
 
     def _waypoint_motion_pending(self, run: AgentRun, *, allow_fallback_guide: bool = False) -> bool:
+        guide = getattr(self, "_guide", None)
         if run.guide_stop_confirmed is False and not (
-            self._guide.active
-            and self._guide.state is not None
-            and self._guide.state.stage == "cancelling"
+            guide is not None
+            and guide.active
+            and guide.state is not None
+            and guide.state.stage == "cancelling"
         ):
             with self._run_lock:
                 if run.guide_stop_confirmed is False:
@@ -1014,8 +1016,8 @@ class AgentPlannerModule(Module, layer=4):
             return True
         if run.domain_task_type == "waypoints" and bool(run.domain_task_id):
             return True
-        if self._guide.active and self._guide_owner_run_id == run.run_id:
-            state = self._guide.state
+        if guide is not None and guide.active and getattr(self, "_guide_owner_run_id", "") == run.run_id:
+            state = guide.state
             if (
                 allow_fallback_guide
                 and _GUIDE_DELEGATE_RUN.get() == run.run_id
@@ -1758,7 +1760,8 @@ class AgentPlannerModule(Module, layer=4):
         return None
 
     def _cancel_run_motion(self, run: AgentRun, reason: str) -> bool:
-        if self._guide.active and self._guide_owner_run_id == run.run_id:
+        guide = getattr(self, "_guide", None)
+        if guide is not None and guide.active and getattr(self, "_guide_owner_run_id", "") == run.run_id:
             receipt = self._retire_guide(reason, owner_run_id=run.run_id)
             if run.domain_task_type == "waypoints" or (
                 isinstance(receipt, dict) and run.follow_ref is None and not run.domain_task_id
@@ -1813,12 +1816,52 @@ class AgentPlannerModule(Module, layer=4):
                 if self._motion_was_superseded(run):
                     raise asyncio.CancelledError
                 refusal = self._check_run_completion(run)
-                success = state is not None and state.completed and not state.failure_reason and refusal is None
-                run.state = "done" if success else "failed"
-                run.failure_reason = "" if success else str(
-                    refusal or (state.failure_reason if state is not None else "") or "llm_unavailable"
+                state_err = str(state.failure_reason if state is not None else "")
+                state_sum = str(state.summary if state is not None else "")
+                success = state is not None and state.completed and not state_err and refusal is None
+                fail_msg = str(
+                    state_err or refusal or "llm_unavailable"
+                    if state is None or not state.completed or state_err
+                    else refusal or "llm_unavailable"
                 )
-                run.summary = str(state.summary if state is not None else "")
+                err_blob = f"{fail_msg} {state_sum}".lower()
+                quota_or_llm_fail = (
+                    state_err.strip().lower() != "step_limit"
+                    and any(
+                        tok in err_blob
+                        for tok in (
+                            "429", "rate_limit", "rate limit", "too many requests",
+                            "quota", "exhaust", "circuit", "insufficient", "llm_unavailable",
+                        )
+                    )
+                )
+                planner = self._backends.get("SemanticPlannerModule") if self._backends else None
+                can_scout_fallback = (
+                    not success
+                    and quota_or_llm_fail
+                    and not run.motion_attempted
+                    and planner is not None
+                    and (run.requires_object_confirmation or parse_object_query(run.instruction) is not None)
+                )
+            if can_scout_fallback:
+                query_text = run.object_query_instruction or run.instruction
+                await self._tool_navigate_to_object(query_text, run=run)
+                with self._run_lock:
+                    if not self._run_is_current(run):
+                        return state
+                    refusal = self._check_run_completion(run)
+                    success = refusal is None and (not run.requires_object_confirmation or run.object_confirmed)
+                    run.state = "done" if success else "failed"
+                    run.failure_reason = "" if success else str(refusal or "scout_fallback_unconfirmed")
+                    run.summary = "local_scout_fallback_done" if success else run.failure_reason
+            else:
+                with self._run_lock:
+                    if not self._run_is_current(run):
+                        return state
+                    run.state = "done" if success else "failed"
+                    run.failure_reason = "" if success else fail_msg
+                    run.summary = str(state.summary if state is not None else "")
+            with self._run_lock:
                 if not success:
                     self._cancel_run_motion(run, "agent_failed")
                 self.planner_status.publish("AGENT_DONE" if success else "AGENT_FAILED")
@@ -2784,6 +2827,17 @@ class AgentPlannerModule(Module, layer=4):
         world_note = self._world_tools.world_summary()
         if world_note:
             memory_context = world_note if memory_context == "none" else f"{memory_context} | {world_note}"
+        planner = self._backends.get("SemanticPlannerModule") if self._backends else None
+        diag_fn = getattr(planner, "get_explore_diagnostics", None) if planner is not None else None
+        if callable(diag_fn):
+            try:
+                diag = diag_fn()
+                taboos = int((diag.get("metacognition") or {}).get("active_taboo_count", 0))
+                if taboos > 0 or diag.get("vlm_throttled"):
+                    scout_note = f"taboo_zones={taboos}, vlm_throttled={bool(diag.get('vlm_throttled'))}"
+                    memory_context = scout_note if memory_context == "none" else f"{memory_context} | {scout_note}"
+            except Exception:
+                pass
         with self._run_lock:
             run = self._active_run
             clause_note = run.clause_ledger.summary_line() if (run is not None and run.clause_ledger is not None) else ""
@@ -3019,9 +3073,10 @@ class AgentPlannerModule(Module, layer=4):
             if run.motion_submitted:
                 self._sync_planner_revision(run)
                 self._clear_stop_wait(run)
+                guide = getattr(self, "_guide", None)
                 if run.domain_completion_reported or (
                     run.domain_task_type == "waypoints"
-                    and not (self._guide.active and self._guide_owner_run_id == run.run_id)
+                    and not (guide is not None and guide.active and getattr(self, "_guide_owner_run_id", "") == run.run_id)
                 ):
                     # Cancellation now belongs to the semantic task, not the finished native leg.
                     run.domain_task_id = run.domain_task_type = ""
@@ -3032,7 +3087,7 @@ class AgentPlannerModule(Module, layer=4):
                 raise asyncio.CancelledError
             if result.get("state") == "SUPERSEDED":
                 raise asyncio.CancelledError
-            if self._guide_motion_active and run.run_id == self._guide_owner_run_id:
+            if getattr(self, "_guide_motion_active", False) and run.run_id == getattr(self, "_guide_owner_run_id", ""):
                 self._sync_guide_hold_status(result, run=run)
             if result.get("terminal") is True:
                 if run.follow_submitted and str(result.get("state") or "").lower() == "cancelled":
@@ -3050,7 +3105,8 @@ class AgentPlannerModule(Module, layer=4):
                 run.motion_success = result.get("success") is True
                 state_upper = str(result.get("state") or "").upper()
                 fail_reason = str(result.get("reason") or state_upper or "nav_failed")
-                planner_owns_meta = getattr(planner, "metacognition", None) is self._metacognition
+                meta = getattr(self, "_metacognition", None)
+                planner_owns_meta = meta is None or getattr(planner, "metacognition", None) is meta
                 if (
                     pose is not None
                     and not run.motion_success
@@ -3060,7 +3116,7 @@ class AgentPlannerModule(Module, layer=4):
                     and is_spatial_failure(state_upper)
                     and is_spatial_failure(fail_reason)
                 ):
-                    self._metacognition.record_failure(
+                    meta.record_failure(
                         (float(pose.x), float(pose.y)),
                         ts=self._event_ts(result, pose=pose),
                         reason=fail_reason,

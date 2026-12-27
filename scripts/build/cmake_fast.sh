@@ -94,10 +94,17 @@ lingtu_cmake_fast_args() {
   fi
 
   if [[ "${LINGTU_FAST_LINKER:-1}" != "0" ]] && [[ "$(uname -s 2>/dev/null || echo)" == "Linux" ]]; then
-    if command -v mold >/dev/null 2>&1; then
+    local _cc_major
+    _cc_major="$(cc -dumpversion 2>/dev/null | cut -d. -f1 || true)"
+    if command -v mold >/dev/null 2>&1 && [[ "${_cc_major}" =~ ^[0-9]+$ ]] && (( _cc_major >= 12 )); then
       LINGTU_CMAKE_FAST_ARGS+=(
         -DCMAKE_EXE_LINKER_FLAGS_INIT=-fuse-ld=mold
         -DCMAKE_SHARED_LINKER_FLAGS_INIT=-fuse-ld=mold
+      )
+    elif command -v mold >/dev/null 2>&1 && [[ -x /usr/libexec/mold/ld ]]; then
+      LINGTU_CMAKE_FAST_ARGS+=(
+        -DCMAKE_EXE_LINKER_FLAGS_INIT=-B/usr/libexec/mold
+        -DCMAKE_SHARED_LINKER_FLAGS_INIT=-B/usr/libexec/mold
       )
     elif command -v ld.lld >/dev/null 2>&1; then
       LINGTU_CMAKE_FAST_ARGS+=(
