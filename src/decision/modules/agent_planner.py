@@ -2789,6 +2789,12 @@ class AgentPlannerModule(Module, layer=4):
             clause_note = run.clause_ledger.summary_line() if (run is not None and run.clause_ledger is not None) else ""
         if clause_note:
             memory_context = clause_note if memory_context == "none" else f"{memory_context} | {clause_note}"
+        mem_obj = self._world_tools.get_memory()
+        if mem_obj is not None and hasattr(mem_obj, "interactions"):
+            pose_now = self._current_robot_pose
+            inter_note = mem_obj.interactions.summary_text(now_ts=float(getattr(pose_now, "ts", 0.0) or 0.0) or None)
+            if inter_note:
+                memory_context = inter_note if memory_context == "none" else f"{memory_context} | {inter_note}"
         if search_hint:
             memory_context += " | Prior search evidence (historical only) " + search_hint
         camera_image = None

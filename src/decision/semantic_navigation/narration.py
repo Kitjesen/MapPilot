@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -83,6 +83,10 @@ _OBJ_LABELS_ZH: dict[str, str] = {
     "shelf": "货架",
     "storage rack": "货架",
     "refrigerator": "冰箱",
+    "fridge": "冰箱",
+    "cabinet": "储物柜",
+    "drawer": "抽屉",
+    "door": "门",
     "microwave": "微波炉",
     "sink": "水槽",
     "doorway": "门口",
@@ -556,3 +560,53 @@ class NarrationRouter:
             }
         finally:
             self.ledger.resume_after_qa()
+
+    def on_trajectory_cue(
+        self,
+        action_or_marker: Mapping[str, Any],
+        robot_xy: tuple[float, float],
+        ts: float,
+    ) -> NarrationCue | None:
+        """Emit concise grounded cues for interactive actions, aborts, and S-curve bypasses."""
+        kind = str(action_or_marker.get("kind") or "")
+        mode = str(action_or_marker.get("mode") or "")
+        state = str(action_or_marker.get("state") or "")
+        reason = str(action_or_marker.get("reason") or "")
+        shape = str(action_or_marker.get("shape") or "")
+        label = str(action_or_marker.get("label") or "").strip().lower()
+        node_id = str(action_or_marker.get("node_id") or action_or_marker.get("marker") or "")
+
+        text = ""
+        cue_kind = "trajectory_cue"
+        epistemic = "observed"
+        priority = 2
+        if kind == "UNLOCK_ROUTE" or (mode == "interact" and label == "door"):
+            text = "前方门体半掩，尝试轻推通过。"
+            cue_kind = "interact_door"
+        elif kind == "PUSH_CLUTTER" or mode == "interact":
+            text = "前方有可移杂物，轻推让出通道。"
+            cue_kind = "interact_clutter"
+        elif kind == "REVEAL_CONTAINER":
+            text = f"目标可能在{_object_name_zh(label)}内，请协助打开。"
+            cue_kind = "reveal_container"
+            epistemic = "uncertain"
+        elif state == "immovable" or reason == "immovable_abort":
+            text = "前方障碍无法推动，改为绕行。"
+            cue_kind = "immovable_abort"
+        elif shape == "s_curve":
+            text = "前方绕过障碍后继续前进。"
+            cue_kind = "scurve_bypass"
+            priority = 1
+        else:
+            return None
+
+        entity_id = f"{cue_kind}:{node_id}" if node_id else cue_kind
+        return self._emit(
+            cue_kind,
+            text,
+            entity_id,
+            robot_xy,
+            ts,
+            epistemic=epistemic,
+            priority=priority,
+        )

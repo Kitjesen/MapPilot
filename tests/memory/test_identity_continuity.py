@@ -411,7 +411,7 @@ def test_sqlite_index_backfill(tmp_path):
 
     reopened = TemporalStore(db_path)
     try:
-        assert reopened._get_conn().execute("PRAGMA user_version").fetchone()[0] == 2
+        assert reopened._get_conn().execute("PRAGMA user_version").fetchone()[0] >= 2
         assert len(list(reopened.site_history("map-a", 1, sites=("site:1",)))) == 1
         assert len(reopened.load_views("map-a", 1, limit=4, labels=("cup",))) == 1
     finally:

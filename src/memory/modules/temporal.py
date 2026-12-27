@@ -251,6 +251,15 @@ class TemporalMemoryModule(OdomTrackingMixin, Module, layer=3):
         except queue.Full:
             logger.warning("TemporalStore queue full, dropping episodic event updates")
 
+    def save_affordance_node(self, map_id: str, epoch: int, node: dict[str, Any]) -> None:
+        """Queue one persisted interaction-graph affordance node update asynchronously."""
+        if self.store is None or not node:
+            return
+        try:
+            self._write_queue.put_nowait({"affordance": {"map_id": map_id, "epoch": epoch, "node": node}})
+        except queue.Full:
+            logger.warning("TemporalStore queue full, dropping affordance update")
+
     def _write_worker(self) -> None:
         """Background thread: drain the write queue into SQLite."""
         if self.store is None:
@@ -282,6 +291,8 @@ class TemporalMemoryModule(OdomTrackingMixin, Module, layer=3):
                             self.store.save_zone_observations(**item["zone_obs"])
                         elif "episodic_events" in item:
                             self.store.save_episodic_events(**item["episodic_events"])
+                        elif "affordance" in item:
+                            self.store.save_affordance_node(**item["affordance"])
                         elif photos:
                             self.store.save_view(**item)
                             self._index_ready.set()

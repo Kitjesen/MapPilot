@@ -84,6 +84,7 @@ from memory.spatial.identity import (
     extract_lab_hist,
     patch_mnn_score,
 )
+from memory.spatial.interaction_graph import InteractionGraph
 from memory.spatial.place_forest import SemanticPlaceForest, _canonical_room, _room_terms
 from memory.spatial.relations import LocatedEntity, TemporalRelationGraph
 from memory.spatial.retrospective_prior import RetrospectivePrevalenceField
@@ -138,6 +139,7 @@ class OnlineSceneMemory:
         self._surprise = SurpriseEventGate()
         self._splats = LocalSplatMemory()
         self._metacognition = MetacognitiveMonitor()
+        self._interactions = InteractionGraph()
         self._last_zone_id = ""
         self._site_events_cache: tuple[tuple[int, int, str], dict[str, list[SiteEvent]]] | None = None
         self._current_node_id: int | None = None
@@ -179,6 +181,112 @@ class OnlineSceneMemory:
 
     def set_metacognition(self, monitor: MetacognitiveMonitor) -> None:
         self._metacognition = monitor
+
+    @property
+    def interactions(self) -> InteractionGraph:
+        return self._interactions
+
+    def upsert_affordance(
+        self,
+        node_id: str,
+        label: str,
+        kind: str,
+        position_xy: tuple[float, float],
+        *,
+        state: str = "uncertain",
+        radius_m: float = 0.55,
+        interaction_cost_m: float = 4.5,
+        confidence: float = 0.6,
+        ts: float = 0.0,
+        source: str = "visual",
+    ) -> Any:
+        """Create or update an affordance node and persist it to TemporalStore when bound."""
+        node = self._interactions.upsert_node(
+            node_id,
+            label,
+            kind,
+            position_xy,
+            state=state,
+            radius_m=radius_m,
+            interaction_cost_m=interaction_cost_m,
+            confidence=confidence,
+            ts=ts,
+            source=source,
+        )
+        self._persist_affordance(node)
+        return node
+
+    def _persist_affordance(self, node: Any) -> None:
+        if node is None or self._history is None or not self._map_context:
+            return
+        _, map_id, epoch = self._map_context
+        if not map_id or epoch <= 0:
+            return
+        save_fn = getattr(self._history, "save_affordance_node", None)
+        if callable(save_fn):
+            save_fn(map_id, epoch, node.to_dict())
+        else:
+            store = getattr(self._history, "store", None)
+            if store is not None and callable(getattr(store, "save_affordance_node", None)):
+                store.save_affordance_node(map_id, epoch, node.to_dict())
+
+    def record_interaction_outcome(
+        self,
+        node_id: str,
+        *,
+        displaced_m: float = 0.0,
+        opened_deg: float = 0.0,
+        stalled: bool = False,
+        contact_confirmed: bool = True,
+        body_disp_m: float | None = None,
+        ts: float = 0.0,
+    ) -> Any:
+        """Record physical push outcome, persist it, and sync immovable obstacles into taboo zones."""
+        node = self._interactions.record_push_outcome(
+            node_id,
+            displaced_m=displaced_m,
+            opened_deg=opened_deg,
+            stalled=stalled,
+            contact_confirmed=contact_confirmed,
+            body_disp_m=body_disp_m,
+            ts=ts,
+        )
+        if node is not None:
+            if node.state == "immovable":
+                self._metacognition.record_failure(
+                    node.position_xy,
+                    ts=ts,
+                    reason="immovable_obstacle",
+                    ttl_s=86400.0,
+                )
+            self._persist_affordance(node)
+        return node
+
+    def verify_portal_clear(
+        self,
+        node_id: str,
+        depth: np.ndarray,
+        K: np.ndarray,
+        cam_to_world: np.ndarray,
+        *,
+        robot_z: float = 0.0,
+        min_clear_m: float = 0.65,
+        ts: float = 0.0,
+    ) -> dict[str, Any]:
+        """Verify portal opening via depth probes and persist verified or revoked updates."""
+        res = self._interactions.verify_portal_clear(
+            node_id,
+            depth,
+            K,
+            cam_to_world,
+            robot_z=robot_z,
+            min_clear_m=min_clear_m,
+            ts=ts,
+        )
+        if res.get("verified") or res.get("revoked"):
+            node = self._interactions.get_node(node_id)
+            self._persist_affordance(node)
+        return res
 
     @property
     def nodes(self) -> list[LandmarkNode]:
@@ -225,6 +333,7 @@ class OnlineSceneMemory:
         self._surprise.clear()
         self._splats.clear()
         self._metacognition.reset()
+        self._interactions.reset()
         self._last_zone_id = ""
         self._site_events_cache = None
         self._current_node_id = None
@@ -556,6 +665,24 @@ class OnlineSceneMemory:
         )
         return select_uniform_history(snaps, max_frames=max_frames, key_indices=key_indices)
 
+    def _restore_affordances(self, map_id: str, epoch: int) -> None:
+        if self._history is None or not map_id or epoch <= 0:
+            return
+        load_aff = getattr(self._history.store, "load_affordance_nodes", None)
+        if not callable(load_aff):
+            return
+        self._interactions.load_rows(load_aff(map_id, epoch))
+        now_wall = time.time()
+        for node in self._interactions.nodes():
+            now_ref = now_wall if node.updated_ts > 1e8 else None
+            if self._interactions.effective_state(node, now_ref) == "immovable":
+                self._metacognition.record_failure(
+                    node.position_xy,
+                    ts=node.updated_ts,
+                    reason="immovable_obstacle",
+                    ttl_s=86400.0,
+                )
+
     def use_history(self, temporal: Any, session_id: str, vectors: Any = None) -> None:
         """Bind the existing Host writer. A named view must remain unique across restarts."""
         self._session_id = session_id
@@ -563,6 +690,10 @@ class OnlineSceneMemory:
         if temporal is not None and temporal.store is not None:
             self._history = temporal
             self._snapshot_seq = temporal.store.view_number()
+            if self._map_context is not None:
+                _, map_id, epoch = self._map_context
+                self._interactions.reset()
+                self._restore_affordances(map_id, epoch)
 
     def start_attempt(
         self, run_id: str, instruction: str, target: str, snapshot_id: str = "",
@@ -698,6 +829,7 @@ class OnlineSceneMemory:
                 self._prevalence.clear()
                 self._surprise.clear()
                 self._splats.clear()
+                self._interactions.reset()
                 self._last_zone_id = ""
                 if map_id and epoch > 0:
                     self._places.load_rows(self._history.store.load_places(map_id, epoch))
@@ -705,6 +837,7 @@ class OnlineSceneMemory:
                     self._prototypes.load_rows(self._history.store.load_prototypes(map_id, epoch))
                     self._prevalence.load_rows(self._history.store.load_zone_observations(map_id, epoch))
                     self._surprise.load_rows(self._history.store.load_episodic_events(map_id, epoch))
+                    self._restore_affordances(map_id, epoch)
                 self._restore_history(self._history.store.site_history(map_id, epoch))
                 self._warm_surprise_baselines()
                 if getattr(self._vectors, "image_model", ""):

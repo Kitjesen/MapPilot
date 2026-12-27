@@ -16,6 +16,7 @@ pub mod image_ops;
 pub mod online_grid;
 pub mod patch_match;
 pub mod projection;
+pub mod rollout_4state;
 pub mod scene_graph;
 pub mod semantic_mem;
 pub mod splat_io;
@@ -105,6 +106,7 @@ fn lingtu_vision_core(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRes
     m.add_function(wrap_pyfunction!(depth_grounding::project_bbox_target_coords, m)?)?;
     m.add_function(wrap_pyfunction!(depth_grounding::project_view_candidates, m)?)?;
     m.add_function(wrap_pyfunction!(depth_grounding::sample_surface_patches, m)?)?;
+    m.add_function(wrap_pyfunction!(rollout_4state::sweep_rollouts_4state, m)?)?;
     m.add_function(wrap_pyfunction!(topdown_render::render_topdown_minimap, m)?)?;
     m.add_function(wrap_pyfunction!(topdown_render::render_semantic_topdown_map, m)?)?;
     m.add_function(wrap_pyfunction!(topdown_render::annotate_som_bgr, m)?)?;

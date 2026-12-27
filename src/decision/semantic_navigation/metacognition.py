@@ -356,16 +356,18 @@ class MetacognitiveMonitor:
         site: str,
         action_hint: str,
         radius_m: float | None = None,
+        ttl_s: float | None = None,
     ) -> CorrectiveRule | None:
         eff_radius = max(0.5, float(radius_m)) if radius_m is not None else self._taboo_radius_m
+        eff_ttl = max(1.0, float(ttl_s)) if ttl_s is not None else self._taboo_ttl_s
         mono_now = time.monotonic()
         for idx, existing in enumerate(self._rules):
             if math.hypot(center_xy[0] - existing.center_xy[0], center_xy[1] - existing.center_xy[1]) <= 0.6 * existing.radius_m:
-                refreshed = replace(existing, expires_ts=max(existing.expires_ts, float(ts) + self._taboo_ttl_s))
+                refreshed = replace(existing, expires_ts=max(existing.expires_ts, float(ts) + eff_ttl))
                 self._rules[idx] = refreshed
                 self._rule_mono_exp[existing.rule_id] = max(
                     self._rule_mono_exp.get(existing.rule_id, mono_now),
-                    mono_now + self._taboo_ttl_s,
+                    mono_now + eff_ttl,
                 )
                 return refreshed
         self._seq += 1
@@ -377,12 +379,12 @@ class MetacognitiveMonitor:
             radius_m=eff_radius,
             penalty=-0.42,
             created_ts=float(ts),
-            expires_ts=float(ts) + self._taboo_ttl_s,
+            expires_ts=float(ts) + eff_ttl,
             site=str(site or ""),
             action_hint=action_hint,
         )
         self._rules.append(rule)
-        self._rule_mono_exp[rule.rule_id] = mono_now + self._taboo_ttl_s
+        self._rule_mono_exp[rule.rule_id] = mono_now + eff_ttl
         return rule
 
     def record_failure(
@@ -393,6 +395,7 @@ class MetacognitiveMonitor:
         reason: str = "nav_failed",
         site: str = "",
         radius_m: float | None = None,
+        ttl_s: float | None = None,
     ) -> CorrectiveRule | None:
         """Record an explicit navigation failure at xy into spatial taboo memory."""
         with self._lock:
@@ -406,6 +409,7 @@ class MetacognitiveMonitor:
                 site=site,
                 action_hint="avoid_failed_spot",
                 radius_m=radius_m,
+                ttl_s=ttl_s,
             )
 
     def _pick_alternate(

@@ -190,6 +190,28 @@ CREATE TABLE IF NOT EXISTS episodic_events (
     PRIMARY KEY(map_id, epoch, event_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_ee_time ON episodic_events(map_id, epoch, ts DESC);
+
+CREATE TABLE IF NOT EXISTS affordance_nodes (
+    map_id               TEXT    NOT NULL,
+    epoch                INTEGER NOT NULL,
+    node_id              TEXT    NOT NULL,
+    label                TEXT    NOT NULL DEFAULT '',
+    kind                 TEXT    NOT NULL DEFAULT 'movable_clutter',
+    x                    REAL    NOT NULL DEFAULT 0.0,
+    y                    REAL    NOT NULL DEFAULT 0.0,
+    radius_m             REAL    NOT NULL DEFAULT 0.55,
+    state                TEXT    NOT NULL DEFAULT 'uncertain',
+    confidence           REAL    NOT NULL DEFAULT 0.6,
+    interaction_cost_m   REAL    NOT NULL DEFAULT 4.5,
+    attempts             INTEGER NOT NULL DEFAULT 0,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    p_success            REAL    NOT NULL DEFAULT 0.65,
+    portal_verified      INTEGER NOT NULL DEFAULT 0,
+    evidence_source      TEXT    NOT NULL DEFAULT 'visual',
+    updated_ts           REAL    NOT NULL DEFAULT 0.0,
+    extra_json           TEXT    NOT NULL DEFAULT '{}',
+    PRIMARY KEY(map_id, epoch, node_id)
+) WITHOUT ROWID;
 """
 
 from kernels.perception.vision_core.loader import is_vision_core_disabled, load_vision_fn
@@ -370,6 +392,37 @@ class TemporalStore:
                         """
                     )
                     conn.execute("PRAGMA user_version = 4")
+                if ver < 5:
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS affordance_nodes (
+                            map_id               TEXT    NOT NULL,
+                            epoch                INTEGER NOT NULL,
+                            node_id              TEXT    NOT NULL,
+                            label                TEXT    NOT NULL DEFAULT '',
+                            kind                 TEXT    NOT NULL DEFAULT 'movable_clutter',
+                            x                    REAL    NOT NULL DEFAULT 0.0,
+                            y                    REAL    NOT NULL DEFAULT 0.0,
+                            radius_m             REAL    NOT NULL DEFAULT 0.55,
+                            state                TEXT    NOT NULL DEFAULT 'uncertain',
+                            confidence           REAL    NOT NULL DEFAULT 0.6,
+                            interaction_cost_m   REAL    NOT NULL DEFAULT 4.5,
+                            attempts             INTEGER NOT NULL DEFAULT 0,
+                            consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                            p_success            REAL    NOT NULL DEFAULT 0.65,
+                            portal_verified      INTEGER NOT NULL DEFAULT 0,
+                            evidence_source      TEXT    NOT NULL DEFAULT 'visual',
+                            updated_ts           REAL    NOT NULL DEFAULT 0.0,
+                            PRIMARY KEY(map_id, epoch, node_id)
+                        ) WITHOUT ROWID
+                        """
+                    )
+                    conn.execute("PRAGMA user_version = 5")
+                if ver < 6:
+                    cols = {row[1] for row in conn.execute("PRAGMA table_info(affordance_nodes)").fetchall()}
+                    if "extra_json" not in cols:
+                        conn.execute("ALTER TABLE affordance_nodes ADD COLUMN extra_json TEXT NOT NULL DEFAULT '{}'")
+                    conn.execute("PRAGMA user_version = 6")
                 conn.commit()
                 self._conn = conn
             return self._conn
@@ -972,6 +1025,106 @@ class TemporalStore:
                 "clear_weight": float(r[5]),
                 "last_obs_ts": float(r[6]),
                 "last_pos_ts": float(r[7]),
+            }
+            for r in rows
+        ]
+
+    def save_affordance_node(
+        self,
+        map_id: str,
+        epoch: int,
+        node: dict[str, Any],
+    ) -> None:
+        """Persist one interaction-graph affordance node scoped by (map_id, epoch)."""
+        if not map_id or epoch <= 0:
+            return
+        nid = str(node.get("node_id") or "")
+        if not nid:
+            return
+        pos = node.get("position_xy") or (node.get("x", 0.0), node.get("y", 0.0))
+        extra_val = node.get("extra_json")
+        if extra_val is None:
+            extra_val = json.dumps(node.get("extra") or {}, ensure_ascii=False)
+        with self._lock, self._get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO affordance_nodes (
+                    map_id, epoch, node_id, label, kind, x, y, radius_m, state,
+                    confidence, interaction_cost_m, attempts, consecutive_failures,
+                    p_success, portal_verified, evidence_source, updated_ts, extra_json
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(map_id, epoch, node_id) DO UPDATE SET
+                    label=excluded.label,
+                    kind=excluded.kind,
+                    x=excluded.x,
+                    y=excluded.y,
+                    radius_m=excluded.radius_m,
+                    state=excluded.state,
+                    confidence=excluded.confidence,
+                    interaction_cost_m=excluded.interaction_cost_m,
+                    attempts=excluded.attempts,
+                    consecutive_failures=excluded.consecutive_failures,
+                    p_success=excluded.p_success,
+                    portal_verified=excluded.portal_verified,
+                    evidence_source=excluded.evidence_source,
+                    updated_ts=excluded.updated_ts,
+                    extra_json=excluded.extra_json
+                """,
+                (
+                    map_id,
+                    int(epoch),
+                    nid,
+                    str(node.get("label") or ""),
+                    str(node.get("kind") or "movable_clutter"),
+                    float(pos[0]),
+                    float(pos[1]),
+                    float(node.get("radius_m", 0.55)),
+                    str(node.get("state") or "uncertain"),
+                    float(node.get("confidence", 0.6)),
+                    float(node.get("interaction_cost_m", 4.5)),
+                    int(node.get("attempts", 0)),
+                    int(node.get("consecutive_failures", 0)),
+                    float(node.get("p_success", 0.65)),
+                    1 if node.get("portal_verified") else 0,
+                    str(node.get("evidence_source") or "visual"),
+                    float(node.get("updated_ts", 0.0)),
+                    str(extra_val),
+                ),
+            )
+
+    def load_affordance_nodes(
+        self,
+        map_id: str,
+        epoch: int,
+    ) -> list[dict[str, Any]]:
+        """Load persisted affordance nodes for one map/epoch without refreshing timestamps."""
+        if not map_id or epoch <= 0:
+            return []
+        with self._lock:
+            rows = self._get_conn().execute(
+                "SELECT node_id, label, kind, x, y, radius_m, state, confidence, "
+                "interaction_cost_m, attempts, consecutive_failures, p_success, "
+                "portal_verified, evidence_source, updated_ts, extra_json "
+                "FROM affordance_nodes WHERE map_id=? AND epoch=?",
+                (map_id, int(epoch)),
+            ).fetchall()
+        return [
+            {
+                "node_id": r[0],
+                "label": r[1],
+                "kind": r[2],
+                "position_xy": [float(r[3]), float(r[4])],
+                "radius_m": float(r[5]),
+                "state": r[6],
+                "confidence": float(r[7]),
+                "interaction_cost_m": float(r[8]),
+                "attempts": int(r[9]),
+                "consecutive_failures": int(r[10]),
+                "p_success": float(r[11]),
+                "portal_verified": bool(r[12]),
+                "evidence_source": str(r[13]),
+                "updated_ts": float(r[14]),
+                "extra": json.loads(r[15] or "{}"),
             }
             for r in rows
         ]
